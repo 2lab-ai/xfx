@@ -56333,19 +56333,79 @@ mod tests {
         "rename",
     ];
 
+    /// Whether `text` holds any of `searched`, ASCII case-insensitively, as
+    /// `skills_menu::rank` reads each skill's path.
+    fn holds_any(text: &str, searched: &[&str]) -> bool {
+        let lower = text.to_ascii_lowercase();
+        searched
+            .iter()
+            .any(|word| lower.contains(&word.to_ascii_lowercase()))
+    }
+
+    /// Where a case-insensitive search for one of `searched` finds `root`:
+    /// nowhere, in the random leaf name (which a fresh `tempdir` redraws), or
+    /// in an ancestor above the leaf (which no redraw changes).
+    #[derive(Debug, PartialEq, Eq)]
+    enum RootMatch {
+        Nowhere,
+        InName,
+        InAncestor,
+    }
+
+    fn root_holds(root: &std::path::Path, searched: &[&str]) -> RootMatch {
+        if root
+            .parent()
+            .is_some_and(|parent| holds_any(&parent.to_string_lossy(), searched))
+        {
+            RootMatch::InAncestor
+        } else if holds_any(&root.to_string_lossy(), searched) {
+            RootMatch::InName
+        } else {
+            RootMatch::Nowhere
+        }
+    }
+
+    /// A temporary skills root whose path holds none of `searched` (ASCII
+    /// case-insensitively, as `skills_menu::rank` reads each skill's path).
+    /// Redraws while the random leaf name holds a word; panics clearly if an
+    /// ancestor above the leaf holds one, since no redraw can change `TMPDIR`.
+    fn skills_root(searched: &[&str]) -> tempfile::TempDir {
+        skills_root_from(tempfile::tempdir().expect("a skills root"), searched)
+    }
+
+    fn skills_root_from(mut root: tempfile::TempDir, searched: &[&str]) -> tempfile::TempDir {
+        for _ in 0..100 {
+            match root_holds(root.path(), searched) {
+                RootMatch::Nowhere => return root,
+                RootMatch::InName => root = tempfile::tempdir().expect("a skills root"),
+                RootMatch::InAncestor => panic!(
+                    "the directory temporary roots are made in, {:?}, holds one of {searched:?}: \
+                     a `$` search reads every skill's path, so it would match every skill; \
+                     run with a TMPDIR whose path holds none of them",
+                    root.path().parent().unwrap_or(root.path())
+                ),
+            }
+        }
+        panic!("a hundred temporary roots named with one of {searched:?}");
+    }
+
     /// The fixture over `root`, or over a root drawn again while the name of
     /// the one in hand holds a [`SEARCHED`] word: that name is `.tmp` and six
     /// random letters and digits, which held `zz` one run in two hundred.
     /// Only the name is drawn; the directory it is in is the machine's, and
     /// the same on every run.
     fn skilled_in(mut root: tempfile::TempDir, rows: u16, cols: u16) -> Skilled {
-        while root.path().file_name().is_some_and(|name| {
-            let name = name.to_string_lossy().to_ascii_lowercase();
-            SEARCHED.iter().any(|word| name.contains(word))
-        }) {
+        for _ in 0..100 {
+            if root
+                .path()
+                .file_name()
+                .is_none_or(|name| !holds_any(&name.to_string_lossy(), &SEARCHED))
+            {
+                return skilled_over(root, rows, cols);
+            }
             root = tempfile::tempdir().expect("a root");
         }
-        skilled_over(root, rows, cols)
+        panic!("a hundred temporary roots named with one of {SEARCHED:?}");
     }
 
     /// [`skilled_at`], its temporary root's name `prefix` and six random
@@ -56478,7 +56538,7 @@ mod tests {
         // skill marked binds it (`:1998-2040`); one nothing matches closes
         // and hands Enter on (`:2005-2009`), to a list that has been eligible
         // and shown all along.
-        let skills = tempfile::tempdir().expect("a skills root");
+        let skills = skills_root(&["zz"]);
         let demo = skills.path().join(".xfx/skills/demo");
         std::fs::create_dir_all(&demo).expect("a skill");
         std::fs::write(
@@ -56536,6 +56596,81 @@ mod tests {
         assert!(empty.skills_menu.is_none(), "Enter left the menu");
         assert!(empty.file_picker.is_none(), "the list took no Enter");
         assert!(empty.sent.try_recv().is_err(), "Enter sent the line");
+    }
+
+    #[test]
+    fn a_skills_root_redraws_a_colliding_leaf_because_dollar_search_reads_paths() {
+        use std::path::Path;
+        // Predicate: case-insensitive match in the random leaf vs an ancestor.
+        assert_eq!(
+            root_holds(Path::new("some/dir/.tmpaZZ123"), &["zz"]),
+            RootMatch::InName
+        );
+        assert_eq!(
+            root_holds(Path::new("some/dir/.tmpzz1234"), &["zz"]),
+            RootMatch::InName
+        );
+        assert_eq!(
+            root_holds(Path::new("some/dir/.tmpab12cd"), &["zz"]),
+            RootMatch::Nowhere
+        );
+        assert_eq!(
+            root_holds(Path::new("some/buzz/.tmpab12cd"), &["zz"]),
+            RootMatch::InAncestor
+        );
+        assert_eq!(
+            root_holds(Path::new("some/BUZZ/.tmpzZ123"), &["zz"]),
+            RootMatch::InAncestor
+        );
+
+        // Why the redraw is load-bearing: `skills_menu::rank` searches each
+        // skill's path case-insensitively, so a `demo` skill under a root
+        // whose leaf holds `zZ` matches `$zz` and keeps the mention menu shown.
+        let write_demo = |root: &Path| {
+            let demo = root.join(".xfx/skills/demo");
+            std::fs::create_dir_all(&demo).expect("a skill");
+            std::fs::write(
+                demo.join("SKILL.md"),
+                "---\nname: demo\ndescription: Demo skill\n---\n",
+            )
+            .expect("SKILL.md");
+        };
+        let open_zz = |root: &Path| {
+            let (workspace, mut shell) = in_ws2(40, 120);
+            shell.skills = HeldSkills::new(root, None);
+            shell.skills.settle_now();
+            shell.route_bytes(b"$");
+            shell.route_bytes(b"\x1b[200~zz @src/\x1b[201~");
+            (workspace, shell)
+        };
+
+        let colliding = root_named(".tmpzZ");
+        write_demo(colliding.path());
+        let (_workspace, shown) = open_zz(colliding.path());
+        assert!(
+            shown.skills_menu.as_ref().is_some_and(SkillsMenu::visible),
+            "a skill whose path holds `zZ` should match `$zz`"
+        );
+
+        // Handed a colliding leaf, `skills_root_from` redraws to a clean root
+        // so `$zz` matches nothing and leaves the mention menu hidden.
+        for prefix in [".tmpzz", ".tmpzZ"] {
+            let seed = root_named(prefix);
+            let seed_path = seed.path().to_path_buf();
+            let clean = skills_root_from(seed, &["zz"]);
+            assert_ne!(clean.path(), seed_path, "colliding leaf was not redrawn");
+            assert_eq!(root_holds(clean.path(), &["zz"]), RootMatch::Nowhere);
+            write_demo(clean.path());
+            let (_workspace, hidden) = open_zz(clean.path());
+            assert!(
+                hidden
+                    .skills_menu
+                    .as_ref()
+                    .is_some_and(|menu| !menu.visible()),
+                "redrawn root still matched `$zz`: {:?}",
+                clean.path()
+            );
+        }
     }
 
     fn a_dollar_word_becomes_a_token(mut shell: Skilled) {
