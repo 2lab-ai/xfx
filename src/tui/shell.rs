@@ -56365,47 +56365,67 @@ mod tests {
         }
     }
 
-    /// A temporary skills root whose path holds none of `searched` (ASCII
-    /// case-insensitively, as `skills_menu::rank` reads each skill's path).
-    /// Redraws while the random leaf name holds a word; panics clearly if an
-    /// ancestor above the leaf holds one, since no redraw can change `TMPDIR`.
+    /// Canonical path of `path`, matching `HeldSkills::new`, so the guard checks
+    /// the exact path a `$` search reads.
+    fn canonical_root(path: &std::path::Path) -> std::path::PathBuf {
+        std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    }
+
+    /// A temporary skills root whose canonical path holds none of `searched`
+    /// (ASCII case-insensitively, as `skills_menu::rank` reads each skill's
+    /// path). Redraws while the random leaf name holds a word; panics clearly
+    /// if a canonical ancestor above the leaf holds one, since no redraw can
+    /// change `TMPDIR`.
     fn skills_root(searched: &[&str]) -> tempfile::TempDir {
         skills_root_from(tempfile::tempdir().expect("a skills root"), searched)
     }
 
     fn skills_root_from(mut root: tempfile::TempDir, searched: &[&str]) -> tempfile::TempDir {
-        for _ in 0..100 {
-            match root_holds(root.path(), searched) {
+        let mut draws = 0;
+        loop {
+            let canonical = canonical_root(root.path());
+            match root_holds(&canonical, searched) {
                 RootMatch::Nowhere => return root,
-                RootMatch::InName => root = tempfile::tempdir().expect("a skills root"),
+                RootMatch::InName => {
+                    draws += 1;
+                    assert!(
+                        draws < 100,
+                        "a hundred temporary roots named with one of {searched:?}"
+                    );
+                    root = tempfile::tempdir().expect("a skills root");
+                }
                 RootMatch::InAncestor => panic!(
-                    "the directory temporary roots are made in, {:?}, holds one of {searched:?}: \
+                    "the canonical directory temporary roots resolve to, {:?}, holds one of {searched:?}: \
                      a `$` search reads every skill's path, so it would match every skill; \
-                     run with a TMPDIR whose path holds none of them",
-                    root.path().parent().unwrap_or(root.path())
+                     run with a TMPDIR whose canonical path holds none of them",
+                    canonical.parent().unwrap_or(&canonical)
                 ),
             }
         }
-        panic!("a hundred temporary roots named with one of {searched:?}");
     }
 
-    /// The fixture over `root`, or over a root drawn again while the name of
-    /// the one in hand holds a [`SEARCHED`] word: that name is `.tmp` and six
-    /// random letters and digits, which held `zz` one run in two hundred.
-    /// Only the name is drawn; the directory it is in is the machine's, and
-    /// the same on every run.
+    /// The fixture over `root`, or over a root drawn again while the canonical
+    /// name of the one in hand holds a [`SEARCHED`] word: that name is `.tmp`
+    /// and six random letters and digits, which held `zz` one run in two
+    /// hundred. Only the name is drawn; the directory it is in is the
+    /// machine's, and the same on every run.
     fn skilled_in(mut root: tempfile::TempDir, rows: u16, cols: u16) -> Skilled {
-        for _ in 0..100 {
-            if root
-                .path()
+        let mut draws = 0;
+        loop {
+            let canonical = canonical_root(root.path());
+            if canonical
                 .file_name()
                 .is_none_or(|name| !holds_any(&name.to_string_lossy(), &SEARCHED))
             {
                 return skilled_over(root, rows, cols);
             }
+            draws += 1;
+            assert!(
+                draws < 100,
+                "a hundred temporary roots named with one of {SEARCHED:?}"
+            );
             root = tempfile::tempdir().expect("a root");
         }
-        panic!("a hundred temporary roots named with one of {SEARCHED:?}");
     }
 
     /// [`skilled_at`], its temporary root's name `prefix` and six random
@@ -56580,7 +56600,12 @@ mod tests {
                 .skills_menu
                 .as_ref()
                 .is_some_and(|menu| !menu.visible()),
-            "no mention menu with nothing to show"
+            "no mention menu with nothing to show (editor={:?}, menu_present={}, menu_visible={:?}, skills={}, root={:?})",
+            empty.editor.text(),
+            empty.skills_menu.is_some(),
+            empty.skills_menu.as_ref().map(SkillsMenu::visible),
+            empty.skills.skills().len(),
+            canonical_root(skills.path()),
         );
         listed(&mut empty);
         assert_eq!(
@@ -56647,6 +56672,8 @@ mod tests {
         let colliding = root_named(".tmpzZ");
         write_demo(colliding.path());
         let (_workspace, shown) = open_zz(colliding.path());
+        assert_eq!(shown.skills.skills().len(), 1);
+        assert_eq!(shown.skills.skills()[0].name, "demo");
         assert!(
             shown.skills_menu.as_ref().is_some_and(SkillsMenu::visible),
             "a skill whose path holds `zZ` should match `$zz`"
@@ -56656,19 +56683,128 @@ mod tests {
         // so `$zz` matches nothing and leaves the mention menu hidden.
         for prefix in [".tmpzz", ".tmpzZ"] {
             let seed = root_named(prefix);
-            let seed_path = seed.path().to_path_buf();
+            let seed_canonical = canonical_root(seed.path());
             let clean = skills_root_from(seed, &["zz"]);
-            assert_ne!(clean.path(), seed_path, "colliding leaf was not redrawn");
-            assert_eq!(root_holds(clean.path(), &["zz"]), RootMatch::Nowhere);
+            let clean_canonical = canonical_root(clean.path());
+            assert_ne!(
+                clean_canonical, seed_canonical,
+                "colliding leaf was not redrawn"
+            );
+            assert_eq!(root_holds(&clean_canonical, &["zz"]), RootMatch::Nowhere);
             write_demo(clean.path());
             let (_workspace, hidden) = open_zz(clean.path());
+            assert_eq!(
+                hidden.skills.skills().len(),
+                1,
+                "demo skill was not discovered under redrawn root {:?}",
+                clean_canonical
+            );
+            assert_eq!(hidden.skills.skills()[0].name, "demo");
             assert!(
                 hidden
                     .skills_menu
                     .as_ref()
                     .is_some_and(|menu| !menu.visible()),
                 "redrawn root still matched `$zz`: {:?}",
-                clean.path()
+                clean_canonical
+            );
+        }
+
+        // `HeldSkills::new` canonicalizes `workspace`, so `skills_root_from`
+        // must inspect the canonical path in both symlink directions.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let base = skills_root(&["zz"]);
+            let base_canonical = canonical_root(base.path());
+
+            // (a) Colliding symlink name pointing to a clean real directory:
+            // lexical path looks like an ancestor collision, but canonical
+            // path is clean, so `skills_root_from` succeeds and `$zz` matches
+            // nothing.
+            let clean_real = base_canonical.join("clean-real");
+            let buzz_link = base_canonical.join("buzz-link");
+            std::fs::create_dir(&clean_real).expect("clean-real");
+            symlink(&clean_real, &buzz_link).expect("buzz-link symlink");
+
+            let via_colliding_link = tempfile::Builder::new()
+                .prefix("clean-leaf")
+                .rand_bytes(0)
+                .tempdir_in(&buzz_link)
+                .expect("leaf under buzz-link");
+            let via_colliding_link_path = via_colliding_link.path().to_path_buf();
+            assert_eq!(
+                root_holds(&via_colliding_link_path, &["zz"]),
+                RootMatch::InAncestor,
+                "lexical path should look like an ancestor collision"
+            );
+            let kept = skills_root_from(via_colliding_link, &["zz"]);
+            assert_eq!(
+                kept.path(),
+                via_colliding_link_path,
+                "clean canonical path should be kept without redrawing"
+            );
+            let kept_canonical = canonical_root(kept.path());
+            assert_eq!(root_holds(&kept_canonical, &["zz"]), RootMatch::Nowhere);
+            write_demo(kept.path());
+            let (_workspace, hidden) = open_zz(kept.path());
+            assert_eq!(hidden.skills.skills().len(), 1);
+            assert_eq!(hidden.skills.skills()[0].name, "demo");
+            assert!(
+                hidden
+                    .skills_menu
+                    .as_ref()
+                    .is_some_and(|menu| !menu.visible()),
+                "clean canonical root under colliding symlink still matched `$zz`: {:?}",
+                kept_canonical
+            );
+
+            // (b) Clean symlink name pointing to a colliding real directory:
+            // lexical path looks clean, but canonical path hits `buzz-real`,
+            // so `HeldSkills::new` matches `$zz` and `skills_root_from` panics
+            // with the `TMPDIR` diagnostic.
+            let buzz_real = base_canonical.join("buzz-real");
+            let clean_link = base_canonical.join("clean-link");
+            std::fs::create_dir(&buzz_real).expect("buzz-real");
+            symlink(&buzz_real, &clean_link).expect("clean-link symlink");
+
+            let via_clean_link = tempfile::Builder::new()
+                .prefix("clean-leaf")
+                .rand_bytes(0)
+                .tempdir_in(&clean_link)
+                .expect("leaf under clean-link");
+            assert_eq!(
+                root_holds(via_clean_link.path(), &["zz"]),
+                RootMatch::Nowhere,
+                "lexical path should look clean"
+            );
+            let via_clean_link_canonical = canonical_root(via_clean_link.path());
+            assert_eq!(
+                root_holds(&via_clean_link_canonical, &["zz"]),
+                RootMatch::InAncestor,
+                "canonical path should report colliding real ancestor"
+            );
+            write_demo(via_clean_link.path());
+            let (_workspace, shown) = open_zz(via_clean_link.path());
+            assert_eq!(shown.skills.skills().len(), 1);
+            assert_eq!(shown.skills.skills()[0].name, "demo");
+            assert!(
+                shown.skills_menu.as_ref().is_some_and(SkillsMenu::visible),
+                "clean symlink into colliding real dir should match `$zz` once canonicalized"
+            );
+            let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                skills_root_from(via_clean_link, &["zz"])
+            }))
+            .expect_err("clean symlink to colliding real dir must panic");
+            let msg = err
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| err.downcast_ref::<&str>().copied())
+                .unwrap_or("");
+            assert!(
+                msg.contains("TMPDIR") && msg.contains("buzz-real"),
+                "expected TMPDIR diagnostic naming canonical ancestor, got: {msg:?}"
             );
         }
     }
