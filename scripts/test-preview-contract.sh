@@ -62,8 +62,10 @@ tree_for() {
 # One edit to the workflow text, refused unless it lands exactly once: a
 # mutation that matched nothing would leave the real workflow, which passes,
 # and report that as a check that failed to catch it.
+#
+#   mutate <root> <case> [workflow file, preview.yml when left out]
 mutate() {
-	ruby - "$1/.github/workflows/preview.yml" "$2" <<'RUBY'
+	ruby - "$1/.github/workflows/${3:-preview.yml}" "$2" <<'RUBY'
 path, name = ARGV
 text = File.read(path)
 
@@ -84,6 +86,11 @@ unconditional = lambda do |job|
   at = text.index(job_condition, start)
   abort "mutation #{name}: #{job} has no condition to remove" if at.nil? || at > finish
   text = text[0...at] + text[(at + job_condition.length)..]
+end
+
+# The exact release the build's `rustup <verb>` line names today.
+pinned = lambda do |verb|
+  text[/^ *rustup #{verb} ([0-9]+(?:\.[0-9]+)+)[ \n]/, 1] or abort "mutation #{name}: no `rustup #{verb}` of an exact release"
 end
 
 case name
@@ -134,6 +141,17 @@ when "publish-action-whole-context"
   once.("      - name: Collect every asset\n",
         "      - name: Report\n        uses: actions/github-script@v7\n        with:\n" \
         "          script: ${{ toJSON(secrets) }}\n\n      - name: Collect every asset\n")
+# The build's toolchain moved off ci.yml's pin: to a channel, to another exact
+# release, or in its default alone. The pin is read from the workflow, as the
+# check reads it from ci.yml, so moving the pin leaves these mutants standing.
+# The same three edits break release.yml, sweep.yml and sweep-full.yml, which
+# are held to ci.yml's pin as well.
+when "toolchain-stable", "release-stable"
+  once.("rustup toolchain install #{pinned.("toolchain install")} ", "rustup toolchain install stable ")
+when "toolchain-other-version", "sweep-other-version"
+  once.("rustup toolchain install #{pinned.("toolchain install")} ", "rustup toolchain install 1.98.0 ")
+when "default-stable", "sweep-full-default-stable"
+  once.("rustup default #{pinned.("default")}\n", "rustup default stable\n")
 else abort "mutation #{name}: unknown"
 end
 
@@ -168,6 +186,9 @@ if ! "$check" "$control/.github/workflows/preview.yml" "$control" >"$work/contro
 fi
 
 # --- the workflow ------------------------------------------------------------
+#
+# A row is `case|problem`, or `case|problem|workflow file` for a case that
+# breaks another workflow than preview.yml.
 
 for row in \
 	"paths-dropped|the push trigger's paths are nil" \
@@ -190,16 +211,30 @@ for row in \
 	"build-whole-context|the jobs reading secrets are [\"build\", \"publish\"]" \
 	"build-bracket-key|the jobs reading secrets are [\"build\", \"publish\"]" \
 	"build-brace-literal|the jobs reading secrets are [\"build\", \"publish\"]" \
-	"publish-action-whole-context|hands a secret to the action actions/github-script@v7"; do
+	"publish-action-whole-context|hands a secret to the action actions/github-script@v7" \
+	"toolchain-stable|a build job installs the floating channel stable" \
+	"toolchain-other-version|a build job does not install ci.yml's toolchain" \
+	"default-stable|a build job does not make ci.yml's toolchain" \
+	"release-stable|release.yml installs the floating channel stable|release.yml" \
+	"sweep-other-version|sweep.yml installs 1.98.0, not ci.yml's toolchain|sweep.yml" \
+	"sweep-full-default-stable|sweep-full.yml makes the floating channel stable its default|sweep-full.yml"; do
 	name="${row%%|*}"
+	problem="${row#*|}"
+	target=preview.yml
+	case "$problem" in
+	*'|'*)
+		target="${problem##*|}"
+		problem="${problem%|*}"
+		;;
+	esac
 	root="$(tree_for "$name")"
-	mutate "$root" "$name"
-	if cmp -s .github/workflows/preview.yml "$root/.github/workflows/preview.yml"; then
-		printf 'test-preview-contract: mutation %s left the workflow unchanged\n' "$name" >&2
+	mutate "$root" "$name" "$target"
+	if cmp -s ".github/workflows/$target" "$root/.github/workflows/$target"; then
+		printf 'test-preview-contract: mutation %s left %s unchanged\n' "$name" "$target" >&2
 		failures=$((failures + 1))
 		continue
 	fi
-	expect "$name" "$root" "${row#*|}"
+	expect "$name" "$root" "$problem"
 done
 
 # --- the other workflows -----------------------------------------------------

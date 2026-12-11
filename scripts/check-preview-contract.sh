@@ -579,6 +579,111 @@ if preflight
          "the publication does not re-run its own contract check")
 end
 
+# --------------------------------------------------------------- toolchain ---
+#
+# Every workflow builds with the compiler the CI gate passed on: ci.yml's pin,
+# read out of ci.yml rather than written here a second time, so a pin moved in
+# one workflow and not another fails here instead of on a runner. A channel
+# name is the failure this exists for: `stable` moved to 1.100.0 on 2026-11-12,
+# and ci.yml's Lints -- the clippy a preview and a release build run too --
+# went red on code no commit had changed (PR #101). ci.yml is read from the
+# same tree as every other workflow, so a mutant's scratch copy is checked
+# against its own ci.yml.
+
+# `stable`, `beta` and `nightly`, alone or with a host (`stable-x86_64-...`);
+# a dated toolchain (`nightly-2026-11-01`) names one compiler, not a channel.
+FLOATING_TOOLCHAIN = /\A(?:stable|beta|nightly)(?:-[^0-9]\S*)?\z/
+
+# The options of `rustup toolchain install` whose next word is their value,
+# not a toolchain.
+RUSTUP_VALUE_OPTIONS = %w[--profile -c --component -t --target].freeze
+
+# Every `rustup toolchain install` and `rustup default` in a run script, as
+# [verb, the toolchains it names, all its words, the command as written]. A
+# command's words end at the next command or a trailing comment; its
+# toolchains are the words that are neither an option nor an option's value.
+def rustup_toolchain_commands(text)
+  text.scan(/\brustup[ \t]+(toolchain[ \t]+install|default)\b([^\n;&|#]*)/).map do |verb, args|
+    verb = verb.split.join(" ")
+    words = args.split
+    toolchains = []
+    value_next = false
+    words.each do |word|
+      if value_next
+        value_next = false
+      elsif word.start_with?("-")
+        value_next = RUSTUP_VALUE_OPTIONS.include?(word)
+      else
+        toolchains << word
+      end
+    end
+    [verb, toolchains, words, "rustup #{verb}#{args.rstrip}"]
+  end
+end
+
+ci_pin = nil
+ci_path = File.join(workflows_dir, "ci.yml")
+ci_document = nil
+if File.file?(ci_path)
+  begin
+    ci_document = YAML.safe_load(File.read(ci_path), aliases: true)
+  rescue Psych::Exception => e
+    problems << "ci.yml is not YAML this check can read (#{e.message.lines.first.to_s.strip}), so the toolchain it pins is unknown"
+  end
+else
+  problems << "there is no ci.yml beside the preview workflow, so the toolchain every workflow is built with has no pin to match"
+end
+unless ci_document.nil?
+  ci_jobs = ci_document.is_a?(Hash) && ci_document["jobs"].is_a?(Hash) ? ci_document["jobs"].values : []
+  installs = ci_jobs.flat_map { |job| runs_of(job.is_a?(Hash) ? job : {}) }
+                    .flat_map(&:lines)
+                    .map(&:strip)
+                    .select { |line| line.match?(/\brustup[ \t]+toolchain[ \t]+install\b/) }
+  if installs.length != 1
+    problems << "ci.yml runs `rustup toolchain install` on #{installs.length} line(s) #{installs.inspect}, expected exactly one; " \
+                "without a single pin there is no toolchain the other workflows can be held to"
+  else
+    version = installs.first[/\brustup[ \t]+toolchain[ \t]+install[ \t]+(\S+)/, 1]
+    if version.to_s.match?(/\A[0-9]+\.[0-9]+\.[0-9]+\z/)
+      ci_pin = version
+    else
+      problems << "ci.yml installs the toolchain #{version.inspect}, not an exact N.N.N release; " \
+                  "a channel or a partial version moves under the gate, so it pins nothing the other workflows can match"
+    end
+  end
+end
+
+# Each other workflow, in any job: every `rustup toolchain install` and
+# `rustup default` names ci.yml's toolchain and no channel. A workflow with no
+# such line has nothing to check. Preview's build job is held further below:
+# it must also run both commands.
+if ci_pin
+  Dir.glob(File.join(workflows_dir, "*.{yml,yaml}")).sort.each do |path|
+    label = File.basename(path)
+    next if label == "ci.yml"
+
+    begin
+      parsed = YAML.safe_load(File.read(path), aliases: true)
+    rescue Psych::Exception
+      next # refused by name with the secrets above, which read the same file
+    end
+    parsed_jobs = parsed.is_a?(Hash) && parsed["jobs"].is_a?(Hash) ? parsed["jobs"].values : []
+    script = parsed_jobs.map { |job| run_text(job.is_a?(Hash) ? job : {}) }.join("\n")
+    rustup_toolchain_commands(script).each do |verb, toolchains, words, command|
+      action = verb == "default" ? "makes %s its default" : "installs %s"
+      channels = words.select { |word| word.match?(FLOATING_TOOLCHAIN) }
+      channels.each do |channel|
+        problems << "#{label} #{format(action, "the floating channel #{channel}")} (`#{command}`); " \
+                    "a channel moves under the workflow, so code no commit changed can break it the day it moves"
+      end
+      (toolchains - channels - [ci_pin]).each do |toolchain|
+        problems << "#{label} #{format(action, toolchain)}, not ci.yml's toolchain #{ci_pin} (`#{command}`); " \
+                    "every workflow builds with the compiler the CI gate passed on"
+      end
+    end
+  end
+end
+
 # ------------------------------------------------------------ native build ---
 
 if build
@@ -601,8 +706,28 @@ if build
          "a build job never confirms it is on the commit being published")
   check.(text.include?("rustc -vV"),
          "a build job never confirms the runner really is the target it claims")
-  check.(text.include?("rustup toolchain install stable"),
-         "a build job does not install the stable toolchain it builds with")
+
+  # The compiler a preview is built and linted with is ci.yml's pin (read in
+  # "toolchain" above), installed and made the default by the build job itself.
+  if ci_pin
+    # The whole version, up to a blank or the command's end: `1.99.1` is not
+    # `1.99.10`.
+    pin = /#{Regexp.escape(ci_pin)}(?=[\s;&|)]|\z)/
+    check.(text.match?(/\brustup[ \t]+toolchain[ \t]+install[ \t]+#{pin}/),
+           "a build job does not install ci.yml's toolchain #{ci_pin} (`rustup toolchain install #{ci_pin}`); " \
+           "a preview must be built by the compiler its gate passed on")
+    check.(text.match?(/\brustup[ \t]+default[ \t]+#{pin}/),
+           "a build job does not make ci.yml's toolchain #{ci_pin} its default (`rustup default #{ci_pin}`), " \
+           "so cargo builds with whatever toolchain the runner already selects")
+  end
+
+  rustup_toolchain_commands(text).each do |verb, _toolchains, words, command|
+    what = verb == "default" ? "makes the floating channel %s its default" : "installs the floating channel %s"
+    words.select { |word| word.match?(FLOATING_TOOLCHAIN) }.each do |channel|
+      problems << "a build job #{format(what, channel)} (`#{command}`); " \
+                  "a channel moves under the workflow, so code no commit changed can fail its lints the day it moves"
+    end
+  end
 
   build_step = step_index(build, "cargo build --locked --release")
   if build_step.nil?
