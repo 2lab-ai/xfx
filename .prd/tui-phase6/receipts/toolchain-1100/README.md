@@ -9,7 +9,8 @@ tags: [xfx, ci, toolchain, phase6]
 The branch was cut from main `2e84fe75`. The first commit, `7da49124`, was
 rebased onto main `70dbd4a2`, and review round 1's fixes follow it as
 `26bbf44d`. Review round 2's fixes sit on `154caad5`, which also carries the
-CI-X86-TIMEOUT and SSOT commits. No Rust file changes.
+CI-X86-TIMEOUT and SSOT commits, as `120a9014`; review round 3's sit on that.
+No Rust file changes.
 
 ## Why
 
@@ -127,6 +128,13 @@ script after both review rounds below.
   - A workflow with no command that mentions rustup has nothing to check.
   - Messages name the file, e.g. `sweep.yml installs 1.98.0, not ci.yml's
     toolchain 1.99.1`.
+  - **A job that installs also makes the pin its default** (review round 3).
+    A job whose run text has any `rustup toolchain install` must also have a
+    `rustup default <pin>`. If it does not, the message is
+    ``<file> job `<job>` installs the pin but never makes it the default``.
+    The reason: installing leaves a default the runner already selected in
+    place, so the job's bare cargo runs the runner's compiler. A job with no
+    rustup command has nothing to check.
 - **Preview's build job** must also run an install and a default of the pin.
   It may name no channel in either, and its messages are its own "a build job
   ...". The match is on the whole toolchain word, so `1.99.1` is not
@@ -150,8 +158,8 @@ not run text.
   to preview.yml, so the existing rows are unchanged.
 - A row may carry that file as a third field. The loop's "left unchanged"
   guard compares that file: ci.yml for the `ci-*` rows.
-- Sixteen mutants are added: six in the first round, six in review round 1
-  and four in review round 2.
+- Nineteen mutants are added: six in the first round, six in review round 1,
+  four in review round 2 and three in review round 3.
 - Each one that edits a rustup line finds that line and the release it names
   through `rustup_line`. The release is the first word after the verb that is
   neither an option nor an option's value, wherever the options stand. So a
@@ -176,6 +184,9 @@ not run text.
 | `ci-override-quoted` | ci.yml | `; rustup override set "stable"` appended to the default line | ``ci.yml: unrecognised rustup usage `rustup override set "stable"` `` |
 | `ci-comment-hidden` | ci.yml | `; printf '%s\n' ' # setup'; rustup default stable` appended to the default line | ``ci.yml makes the floating channel stable its default (`rustup default stable`)`` |
 | `ci-split-identifier` | ci.yml | a line `rus\` + newline + `tup default stable` after the default line | ``ci.yml makes the floating channel stable its default (`rustup default stable`)`` |
+| `release-default-dropped` | release.yml | the `rustup default <pin>` line deleted | ``release.yml job `package` installs the pin but never makes it the default`` |
+| `sweep-default-dropped` | sweep.yml | the `rustup default <pin>` line deleted | ``sweep.yml job `sweep` installs the pin but never makes it the default`` |
+| `options-first-stable` | release.yml | the install rewritten options-first (as `install-options-first`), then its toolchain to `stable` | ``release.yml installs the floating channel stable (`rustup toolchain install --profile minimal --component rustfmt,clippy stable`)`` |
 
 **Spellings that must pass.** A new section in the test builds two copies,
 using the same `mutate()`, and requires the check to exit 0 on each. They are
@@ -263,11 +274,56 @@ test-preview-contract: caught ci-split-identifier          ci.yml makes the floa
 test-preview-contract: ok (51 mutants caught; the unbroken copy and 2 other spelling(s) of the pin pass)
 ```
 
+## Review round 3 (external, gpt-6-astra, aligned): REQUEST_CHANGES
+
+Round 3 reviewed `120a9014`. It confirmed that every round-2 item is closed,
+and it traced all five real workflows as passing. It raised one MUST and one
+SHOULD. The line numbers below are in that commit.
+
+| item | the gap | the fix |
+|---|---|---|
+| MUST (`check-preview-contract.sh:732-763,792-799`) | Deleting `release.yml:50` (`rustup default 1.99.1`) and keeping the install at `:49` passed the contract. Installing leaves an already selected default in place, so later bare cargo runs the runner's compiler. Only preview's build job had to run a default. | A per-job rule now covers every job in every workflow, ci.yml included. A job with any `rustup toolchain install` must also run `rustup default <pin>`, or it is ``<file> job `<job>` installs the pin but never makes it the default``. New mutants: `release-default-dropped` and `sweep-default-dropped`. |
+| SHOULD (`test-preview-contract.sh:328-350`) | The options-first positive case never ran a mutation helper on options-first input. | `options-first-stable` rewrites release.yml's install options-first (the `options_first` helper the positive case now shares), then swaps its toolchain to `stable` through `rustup_line` and `swap`. |
+
+**Preview's presence check is kept, not folded in.** The new rule does not
+require an install to exist, but preview's build job does: it must run both
+commands. So both stay. On preview, a dropped default now gives two distinct
+messages: ``preview.yml job `build` installs the pin but never makes it the
+default`` and `a build job does not make ci.yml's toolchain 1.99.1 its default`.
+
+**RED before GREEN.** The round-3 test-preview-contract.sh was run against
+`120a9014`'s check-preview-contract.sh, in the same scratch layout as before.
+The result is:
+
+```
+test-preview-contract: release-default-dropped was not caught: the check exited 0
+test-preview-contract: sweep-default-dropped was not caught: the check exited 0
+test-preview-contract: caught options-first-stable         release.yml installs the floating channel stable (`rustup toolchain install --profile minimal --component rustfmt,clippy stable`)
+test-preview-contract: 2 mutant(s) not caught, 52 caught
+```
+
+So both dropped-default mutants survive the round-2 script.
+`options-first-stable` is caught there too: it is the SHOULD's test-coverage
+item, not a check fix. The round-2 script already read the options-first
+spelling, and the mutant now proves the helpers do as well. The same test
+against this round's script:
+
+```
+test-preview-contract: caught release-default-dropped      release.yml job `package` installs the pin but never makes it the default
+test-preview-contract: caught sweep-default-dropped        sweep.yml job `sweep` installs the pin but never makes it the default
+test-preview-contract: caught options-first-stable         release.yml installs the floating channel stable (`rustup toolchain install --profile minimal --component rustfmt,clippy stable`)
+test-preview-contract: ok (54 mutants caught; the unbroken copy and 2 other spelling(s) of the pin pass)
+```
+
 ## Cases run by hand (no mutant holds them)
 
-These cases probe the edges of the shapes, the line joining and ci.yml. They
-were rebuilt after review round 2 and run once, against the script in its
-final form, on scratch copies built the way `tree_for` builds them.
+These cases probe the edges of the shapes, the line joining, the per-job
+default and ci.yml. They were rebuilt after review round 2, then run again
+after review round 3 against the script in its final form, on scratch copies
+built the way `tree_for` builds them. Round 3 changed no rc. Some rows where
+a default is lost or unreadable now also carry the per-job message (``<file>
+job `<job>` installs the pin but never makes it the default``); the result
+column names the message each row is there for.
 "Appended" means added after the named file's `rustup default` on the same
 line (preview's when no file is named).
 
@@ -305,11 +361,14 @@ line (preview's when no file is named).
 | release.yml's default as `~/.cargo/bin/rustup default 1.99.1` | rc 1, unrecognised: the first word must be `rustup` |
 | release.yml's install with `--force` | rc 1, unrecognised: an option outside the list |
 | sweep.yml's default as `rustup default 1.99.1 >/dev/null` | rc 1, unrecognised: a redirection is not a bare word |
+| ci.yml's `rustup default` line removed | rc 1, ``ci.yml job `gate` installs the pin but never makes it the default`` |
+| preview.yml's `rustup default` line removed | rc 1, ``preview.yml job `build` installs the pin but never makes it the default`` and `a build job does not make ci.yml's toolchain 1.99.1 its default` |
+| sweep-full.yml's `rustup default` line removed | rc 1, ``sweep-full.yml job `full` installs the pin but never makes it the default`` |
 | unmodified copy | rc 0 |
 
 ## Gates
 
-These were run after review round 2, on `154caad5` plus this round's edits,
+These were run after review round 3, on `120a9014` plus this round's edits,
 in the branch's worktree, on the scripts in their final form. The two scripts
 and all five workflows had the same hashes before and after the run. The
 dispatcher runs the path and secret scans on the combined head.
@@ -318,8 +377,8 @@ dispatcher runs the path and secret scans on the combined head.
 $ ./scripts/check-preview-contract.sh
 check-preview-contract: ok (.github/workflows/preview.yml)
 
-$ ./scripts/test-preview-contract.sh     # 2e84fe75: 35 mutants; 7da49124: 41; 26bbf44d: 47 + 2 spellings
-test-preview-contract: ok (51 mutants caught; the unbroken copy and 2 other spelling(s) of the pin pass)
+$ ./scripts/test-preview-contract.sh     # 2e84fe75: 35 mutants; 7da49124: 41; 26bbf44d: 47 + 2 spellings; 120a9014: 51 + 2
+test-preview-contract: ok (54 mutants caught; the unbroken copy and 2 other spelling(s) of the pin pass)
 
 $ ./scripts/test-gate-env.sh             # it reads every workflow
 test-gate-env: ok (95 cases)

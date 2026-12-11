@@ -730,11 +730,11 @@ unless ci_script.nil?
 end
 
 # Every workflow, ci.yml included, in any job: each command that mentions
-# rustup has a shape, and an install or a default names ci.yml's toolchain,
-# not a channel. A workflow with no such command has nothing to check. Without
-# a pin the shape and channel checks still run; the missing pin is a problem
-# of its own above. Preview's build job is held further below: it must also
-# run both commands.
+# rustup has a shape, an install or a default names ci.yml's toolchain, not a
+# channel, and a job that installs also makes the pin its default. A workflow
+# with no such command has nothing to check. Without a pin the shape and
+# channel checks still run; the missing pin is a problem of its own above.
+# Preview's build job is held further below: it must run both commands.
 Dir.glob(File.join(workflows_dir, "*.{yml,yaml}")).sort.each do |path|
   label = File.basename(path)
   begin
@@ -759,6 +759,21 @@ Dir.glob(File.join(workflows_dir, "*.{yml,yaml}")).sort.each do |path|
       problems << "#{label} #{format(action, toolchain)}, not ci.yml's toolchain #{ci_pin} (`#{command}`); " \
                   "every workflow builds with the compiler the CI gate passed on"
     end
+  end
+
+  # A job that installs a toolchain also makes the pin its default. Installing
+  # leaves a default the runner already selected in place, so without the
+  # default the job's bare cargo runs the runner's compiler, not the one it
+  # installed. A job with no rustup command has nothing to check.
+  jobs = parsed.is_a?(Hash) && parsed["jobs"].is_a?(Hash) ? parsed["jobs"] : {}
+  jobs.each do |job_name, job|
+    job_commands = rustup_commands(toolchain_text({ "jobs" => { job_name => job } }))
+    next unless job_commands.any? { |_, shape, _| shape == :install }
+    next if job_commands.any? { |_, shape, toolchain| shape == :default && (ci_pin.nil? || toolchain == ci_pin) }
+
+    problems << "#{label} job `#{job_name}` installs the pin but never makes it the default " \
+                "(no `rustup default #{ci_pin || "<pin>"}` in the job); installing leaves the runner's default in place, " \
+                "so the job's bare cargo runs the runner's compiler"
   end
 end
 

@@ -120,6 +120,14 @@ continued = lambda do |line|
   line.sub(/\A( *)rustup /) { "#{Regexp.last_match(1)}rustup \\\n#{Regexp.last_match(1)}  " }
 end
 
+# The workflow's install rewritten with its options first and the toolchain
+# last: a spelling the check must pass, and one the mutants must still read.
+options_first = lambda do
+  line, release = rustup_line.("toolchain install")
+  options = line.split.drop(3) - [release]
+  once.(line, "#{line[/\A */]}rustup toolchain install #{options.join(" ")} #{release}\n")
+end
+
 case name
 when "paths-dropped" then once.(paths_line, "")
 when "paths-everything" then once.(paths_line, "    paths: [\"**\"]\n")
@@ -214,12 +222,20 @@ when "ci-split-identifier"
   line, = rustup_line.("default")
   indent = line[/\A */]
   once.(line, "#{line}#{indent}rus\\\n#{indent}tup default stable\n")
+# The third review's: a job that installs the pin and never makes it the
+# default, so its bare cargo runs whatever the runner selected.
+when "release-default-dropped", "sweep-default-dropped"
+  line, = rustup_line.("default")
+  once.(line, "")
+# The options-first spelling, then the toolchain moved to a channel: the
+# helpers above must read the pin wherever the options put it.
+when "options-first-stable"
+  options_first.()
+  line, release = rustup_line.("toolchain install")
+  once.(line, swap.(line, release, "stable"))
 # Not mutants: the pin spelt another way the shell runs the same, which the
 # check must pass -- options before the toolchain, and a continued default.
-when "install-options-first"
-  line, release = rustup_line.("toolchain install")
-  options = line.split.drop(3) - [release]
-  once.(line, "#{line[/\A */]}rustup toolchain install #{options.join(" ")} #{release}\n")
+when "install-options-first" then options_first.()
 when "default-continued"
   line, = rustup_line.("default")
   once.(line, continued.(line))
@@ -298,7 +314,10 @@ for row in \
 	"ci-quoted-default|ci.yml: unrecognised rustup usage \`rustup \"default\" \"stable\"\`|ci.yml" \
 	"ci-override-quoted|ci.yml: unrecognised rustup usage \`rustup override set \"stable\"\`|ci.yml" \
 	"ci-comment-hidden|ci.yml makes the floating channel stable its default (\`rustup default stable\`)|ci.yml" \
-	"ci-split-identifier|ci.yml makes the floating channel stable its default (\`rustup default stable\`)|ci.yml"; do
+	"ci-split-identifier|ci.yml makes the floating channel stable its default (\`rustup default stable\`)|ci.yml" \
+	"release-default-dropped|release.yml job \`package\` installs the pin but never makes it the default|release.yml" \
+	"sweep-default-dropped|sweep.yml job \`sweep\` installs the pin but never makes it the default|sweep.yml" \
+	"options-first-stable|release.yml installs the floating channel stable (\`rustup toolchain install --profile minimal --component rustfmt,clippy stable\`)|release.yml"; do
 	name="${row%%|*}"
 	problem="${row#*|}"
 	target=preview.yml
