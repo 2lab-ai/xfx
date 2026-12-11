@@ -47,6 +47,7 @@ trap 'stopped=$?; rm -rf "$work"; [ "$finished" = 1 ] || exit "$((stopped == 0 ?
 
 failures=0
 caught=0
+passed=0
 
 # A scratch tree holding what the contract check reads from one: every
 # workflow, the epoch file and the README.
@@ -150,8 +151,30 @@ when "toolchain-stable", "release-stable"
   once.("rustup toolchain install #{pinned.("toolchain install")} ", "rustup toolchain install stable ")
 when "toolchain-other-version", "sweep-other-version"
   once.("rustup toolchain install #{pinned.("toolchain install")} ", "rustup toolchain install 1.98.0 ")
-when "default-stable", "sweep-full-default-stable"
+when "default-stable", "sweep-full-default-stable", "ci-default-stable"
   once.("rustup default #{pinned.("default")}\n", "rustup default stable\n")
+# A backslash at a line's end continues the command: the shell runs these as
+# `rustup toolchain install stable ...` and `rustup default stable`.
+when "release-continued-stable"
+  once.("          rustup toolchain install #{pinned.("toolchain install")} ",
+        "          rustup \\\n            toolchain install stable ")
+when "sweep-continued-default-stable"
+  once.("          rustup default #{pinned.("default")}\n", "          rustup \\\n            default stable\n")
+# ci.yml's own pin: a second install on its install line, after `;`, and a
+# ci.yml with no mapping in it at all.
+when "ci-second-install"
+  line = text[/^ *rustup toolchain install #{Regexp.escape(pinned.("toolchain install"))} [^\n]*\n/]
+  once.(line, line.chomp + "; rustup toolchain install stable\n")
+when "ci-empty" then text = "# ci.yml, emptied to one comment\n"
+when "ci-null" then text = "null\n"
+# Not mutants: the pin spelt another way the shell runs the same, which the
+# check must pass -- options before the toolchain, and a continued default.
+when "install-options-first"
+  pin = pinned.("toolchain install")
+  once.("rustup toolchain install #{pin} --profile minimal", "rustup toolchain install --profile minimal #{pin}")
+when "default-continued"
+  pin = pinned.("default")
+  once.("          rustup default #{pin}\n", "          rustup \\\n            default #{pin}\n")
 else abort "mutation #{name}: unknown"
 end
 
@@ -217,7 +240,13 @@ for row in \
 	"default-stable|a build job does not make ci.yml's toolchain" \
 	"release-stable|release.yml installs the floating channel stable|release.yml" \
 	"sweep-other-version|sweep.yml installs 1.98.0, not ci.yml's toolchain|sweep.yml" \
-	"sweep-full-default-stable|sweep-full.yml makes the floating channel stable its default|sweep-full.yml"; do
+	"sweep-full-default-stable|sweep-full.yml makes the floating channel stable its default|sweep-full.yml" \
+	"release-continued-stable|release.yml installs the floating channel stable|release.yml" \
+	"sweep-continued-default-stable|sweep.yml makes the floating channel stable its default|sweep.yml" \
+	"ci-default-stable|ci.yml makes the floating channel stable its default|ci.yml" \
+	"ci-second-install|ci.yml's \`rustup toolchain install\` commands name 2 toolchains|ci.yml" \
+	"ci-empty|ci.yml is not a mapping of jobs|ci.yml" \
+	"ci-null|ci.yml is not a mapping of jobs (it loads as nil)|ci.yml"; do
 	name="${row%%|*}"
 	problem="${row#*|}"
 	target=preview.yml
@@ -235,6 +264,38 @@ for row in \
 		continue
 	fi
 	expect "$name" "$root" "$problem"
+done
+
+# --- the pin spelt another way -----------------------------------------------
+#
+# Not mutants: each copy writes ci.yml's pin as the shell runs it just the
+# same -- options before the toolchain, or `rustup default` continued over a
+# line -- and must pass. A check that refused them would turn away a
+# publication built with the right compiler. A row is `case|files it edits`.
+
+for row in \
+	"install-options-first|ci.yml preview.yml release.yml" \
+	"default-continued|preview.yml sweep.yml"; do
+	name="${row%%|*}"
+	root="$(tree_for "$name")"
+	unchanged=""
+	for file in ${row#*|}; do
+		mutate "$root" "$name" "$file"
+		if cmp -s ".github/workflows/$file" "$root/.github/workflows/$file"; then
+			unchanged="$unchanged $file"
+		fi
+	done
+	if [ -n "$unchanged" ]; then
+		printf 'test-preview-contract: spelling %s left%s unchanged\n' "$name" "$unchanged" >&2
+		failures=$((failures + 1))
+	elif "$check" "$root/.github/workflows/preview.yml" "$root" >"$work/$name.log" 2>&1; then
+		printf 'test-preview-contract: passed %-28s %s\n' "$name" "${row#*|}"
+		passed=$((passed + 1))
+	else
+		printf 'test-preview-contract: %s fails the check, but writes the same pin\n' "$name" >&2
+		sed 's/^/  /' "$work/$name.log" >&2
+		failures=$((failures + 1))
+	fi
 done
 
 # --- the other workflows -----------------------------------------------------
@@ -360,5 +421,5 @@ if [ "$failures" -ne 0 ]; then
 	exit 1
 fi
 
-printf 'test-preview-contract: ok (%d mutants caught; the unbroken copy passes)\n' "$caught"
+printf 'test-preview-contract: ok (%d mutants caught; the unbroken copy and %d other spelling(s) of the pin pass)\n' "$caught" "$passed"
 finished=1
