@@ -1,16 +1,16 @@
-# TUI Phase 6 — Loop Driver (`fx v0.0.19`)
+# TUI Phase 6 — Loop Driver (`fx v0.0.20`)
 
-Status: **ready** (Phase 1 Delta Research complete 2026-12-09; Wave 0 & Wave 1 open for per-unit dispatch)
-SSOT: `.prd/tui-phase6/ssot.md`
-Base: `origin/main` (`2e84fe75`)
-Oracle pin: `fx v0.0.19` (`8f46e26e1`, executable sha256 `b2befaab444682b59ca755de9ca53d810cae4476ea67f7776b2439c974bf396e`)
+Status: **ready** — re-baselined to `fx v0.0.20` 2026-12-11; Round 0 open
+SSOT: `.prd/tui-phase6/ssot.md` (units, trains, epics, gates)
+Base: `origin/main` `2e84fe75` (the facts below were measured here); workers branch from current `main`
+Oracle pin: `fx v0.0.20` (`1da8221ca`, executable sha256 `76a259490ded4102280618a0b710cfc16224197c29ca22c68afc24f070a8201c`)
 
 ---
 
-## Build & Gate Facts (Verified at `2e84fe75`, 2026-12-09)
+## Gates (verified at `2e84fe75`)
 
-- Local toolchain: `rustc 1.99.1`, `cargo 1.99.1` (`Cargo.toml` `rust-version = "1.96"`).
-- Repo gates (run on every unit PR before merge):
+- Toolchain: `rustc 1.99.1`, `cargo 1.99.1` (`Cargo.toml` `rust-version = "1.96"`); CI pins `1.99.1` in `ci.yml` only until TOOLCHAIN-PIN merges.
+- **Unit gate** (the worker, on the unit's head, before its review freezes) and **train gate** (the dispatcher, once per train, on the assembled head):
   - `cargo fmt --check`
   - `cargo clippy --all-targets -- -D warnings`
   - `cargo test --locked` (under `suite-lock.sh`)
@@ -19,59 +19,72 @@ Oracle pin: `fx v0.0.19` (`8f46e26e1`, executable sha256 `b2befaab444682b59ca755
   - `./scripts/check-no-stubs.sh`
   - `./scripts/check-xfx-identity.sh`
   - `python3 ./scripts/check-env-reads.py`
-  - `./scripts/fxcap/test-sweep.sh` & `./scripts/fxcap/test-capture.sh` (when harness files change)
-- Parity sweep (after `REPIN-V0.0.19` lands, run under `suite-lock.sh`, `--jobs 2`):
-  - `./scripts/fxcap/sweep.sh --fx <v0.0.19-bin> --pin-sha b2befaab444682b59ca755de9ca53d810cae4476ea67f7776b2439c974bf396e --jobs 2 --out <off-repo-dir>`
+  - `./scripts/fxcap/test-sweep.sh` and `./scripts/fxcap/test-capture.sh` (when harness files change)
+- Parity sweep (after REPIN-V0.0.20 merges; under `suite-lock.sh`, `--jobs 2`): the changed surfaces + `ci-core.txt` per train; the full sweep at each epic preview.
+  - `./scripts/fxcap/sweep.sh --fx <v0.0.20-bin> --pin-sha 76a259490ded4102280618a0b710cfc16224197c29ca22c68afc24f070a8201c --jobs 2 --out <off-repo-dir>`
+
+## Loop (rules: `ssot.md` §Delivery)
+
+1. Dispatch the next units from the queue below: at most 2 workers at a time.
+2. Each unit: one worker, one worktree, one external review (`S` adds a security review, no round cap). The review closes at a frozen head, or the unit misses the train.
+3. The epic's train assembler takes up to 4 closed units of one epic, adds their `mod` lines at the join, and runs the train gate. A train leaves at 4 units, or before a step whose unit depends on one of its units or owns one of its files; two owners of one file never share a step or a train.
+4. Once the units it wires have merged, the assembler writes `SH-<epic>`; after the epic's last train, one preview for the epic (`.github/preview-epoch` bump in its own small merge).
 
 ---
 
-## Round 0 — Wave 0 Open Units (Toolchain & Oracle Repin)
+## Round 0 — Lane 0: TOOLCHAIN-PIN → preview → REPIN-V0.0.20
 
-Dispatch first so CI and local sweeps track `fx v0.0.19` cleanly:
-
-| WU | Status | Tag | Branch | Owned Files | Goal |
+| Step | WU | Status | Tag | Branch | Goal |
 |---|---|---|---|---|---|
-| `TOOLCHAIN-1100` | open | | `p6/toolchain-1100` | `.github/workflows/{ci,preview,release,sweep,sweep-full}.yml` | Pin identical Rust toolchain across all 5 workflows (eliminate `ci.yml` `1.99.1` vs `stable` drift). |
-| `REPIN-V0.0.19` | open | `S` | `p6/repin-v0.0.19` | `scripts/fxcap/{ci-fetch.sh,parity-ledger.toml,ledger.py,inventory.py,capture.sh,ci-core.txt,test_*.py}`, `scripts/fxcap/inventory/inventory.cap`, `.github/workflows/sweep*.yml`, 29 migrated scenarios, `UPSTREAM.md` | Repin oracle to `fx v0.0.19`, fix `inventory.py` for `menu_frame` slash popup (`commands` + `↓ N more`), update `capture.sh` `reports` for `.jsonl` + `themefile` + `pbpaste`, update ledger normalizations, migrate 29 broken v0.0.16 scenarios. |
+| 0a | `TOOLCHAIN-PIN` | open | | `p6/toolchain-1100` | The toolchain step of all 5 workflows pinned to ci.yml's `1.99.1`; the preview contract ties every workflow's rustup lines to ci.yml's pin (`check-preview-contract.sh:604` flips from `stable`). |
+| 0b | preview | after 0a merges | | — | A preview release built on the pinned toolchain, proving `preview.yml` and the contract. |
+| 0c | `REPIN-V0.0.20` | open | `S` | `p6/repin-v0.0.20` | Oracle to fx v0.0.20; the three `inventory.py` changes; `capture.sh` reports; ledger normalizations; the 29 broken scenarios; `settings-scrollback` replaced + the `✗ usage: /settings` negative check; owner `[[cause]]` rows for the scenarios `delta-v0.0.20.md` §2 lists. Branches from `main` after 0a. |
+| later | `TOOLCHAIN-BUMP` | queued | | `p6/toolchain-bump` | Pin to 1.100+ (1.100.1 measured clean at `2e84fe75`); first free slot after 0c merges, its own train. |
+
+Round 0 holds one worker at a time, so a Round 1 worker may start beside it; no feature train merges before 0c does, so the sweep tracks v0.0.20 before the first feature merge (`07:27`).
+
+## Round 1 — the first two workers: M2-1 and T3-1
+
+| WU | Status | Tag | Branch | Owned files | Goal | Train |
+|---|---|---|---|---|---|---|
+| `M2-1` | open | | `p6/m2-1-fuzzy-match` | `src/tui/fuzzy_match.rs`, `src/tui/model_search.rs` | R1–R12 ordered-subsequence matcher (`Ranking`, `Filter`, `/mdl` -> `/model`). | M-1 (leaves alone: M2-2..M2-4 wait on it) |
+| `T3-1` | open | `S` | `p6/t3-1-sanitize-mask` | `src/tui/sanitize.rs`, `src/tui/{bridge,statusline,drawn_wider,notice}.rs` | Canonical `terminal_safe`, multi-line/table/URL secret masking incl. a URL joined without a space (S5), `!` -> `⚠`. | S-1 (leaves alone: M2-5, T3-* wait on it) |
+
+## Round 2 — C5-1 and C5-2 (one S train)
+
+| WU | Status | Tag | Branch | Owned files | Goal | Train |
+|---|---|---|---|---|---|---|
+| `C5-1` | queued | `S` | `p6/c5-1-perm-deny-webfetch` | `src/permission/rules.rs`, `src/tools/mod.rs` | Tool-name deny at admission; `web_fetch` wildcard `deny`/`ask`. | S-2 |
+| `C5-2` | queued | `S` | `p6/c5-2-url-secret-cloexec` | `src/url_authority.rs`, `src/secret.rs`, `src/gateway/mod.rs`, `src/process.rs` | URL authority guard, invalid gateway URL warning, zero-on-drop secrets + quoted-key wipe (S4), `CLOEXEC` test. | S-2 |
+
+After S-2: the `S` foundations preview.
 
 ---
 
-## Round 1 — Wave 1 Open Units (Independent Foundations — Zero Overlap, Parallel-Safe)
+## Queue — Round 3 on (two workers per step, top to bottom; trains per epic)
 
-May be dispatched in parallel immediately (disjoint files, zero user decisions blocking):
+| Epic | Dispatch steps (`·` = next step) | Trains (≤4, one epic each) | Preview |
+|---|---|---|---|
+| Menus `M` | A4-2, M2-6 · M2-2, M2-3 · M2-4, M2-5 · SH-M | M-2 A4-2 + M2-6 · M-3 M2-2 + M2-3 + M2-4 + M2-5 · M-4 SH-M | after M-4 |
+| Theme `TC` | TC-1, TC-6 · TC-2, T3-4 · TC-3, C5-3 · TC-8, C5-5 · SH-TC | TC-A TC-1 + TC-6 · TC-B TC-2 + T3-4 · TC-C TC-3 + C5-3 · TC-D TC-8 + C5-5 · TC-E SH-TC | after TC-E |
+| Transcript `T3` | T3-3, T3-5 · T3-2, T3-6 · T3-7, T3-8 · T3-9, T3-10 · SH-T3 | T-A T3-3 + T3-5 + T3-2 + T3-6 · T-B T3-7 + T3-8 + T3-9 + T3-10 · T-C SH-T3 | after T-C |
+| CLI `C` + Runtime `RT` (one queue: they share `src/{cli,app,output}.rs`) | C5-7, A4-4 · C5-8, A4-5 · A4-1, A4-8 · A4-3, A4-9 · A4-10, A4-11 · A4-6, SH-RT | C-A C5-7 · C-B C5-8 · R-A A4-4 · R-B A4-5 + A4-1 + A4-8 · R-C A4-3 + A4-9 · R-D A4-10 + A4-11 · R-E A4-6 + SH-RT | `C` after C-B; `RT` after R-E |
+| Gated | as each gate clears: A4-7 (`D-A4-1`), C5-6 (`D1`, `D6`), C5-9 (`D6`, `D9`), C5-10 (`D7`), C5-11 (`D4`, `D5`), CTL-1 (`D-CTL`) | per gate | per gate |
 
-| WU | Status | Tag | Branch | Owned Files | Goal |
-|---|---|---|---|---|---|
-| `TC-1` | open | `S` | `p6/tc-1-theme-core` | `src/theme/*`, `src/markdown/{theme,code_highlight}.rs` | 40+10 theme slots, 4 shipped themes (8 JSONs), native+VS Code parser, schema, FIFO/symlink/1 MiB safety, single-pass `theme_retint`. |
-| `TC-6` | open | `S` | `p6/tc-6-copy-targets` | `src/copy_targets.rs`, `src/clipboard.rs`, `src/tui/worker.rs` | `/copy` target extractor (3 replies, shell `$ ` lexer, `[a-z0-9_]` 48-char labels), 5s copy write deadline, `pbpaste`/`xclip -o` `read_text`. |
-| `M2-1` | open | | `p6/m2-1-fuzzy-match` | `src/tui/fuzzy_match.rs`, `src/tui/model_search.rs` | Unified R1–R12 ordered-subsequence fuzzy matcher (`Ranking` & `Filter`, `/mdl` -> `/model`). |
-| `T3-1` | open | `S` | `p6/t3-1-sanitize-mask` | `src/tui/sanitize.rs`, `src/tui/{bridge,statusline,drawn_wider,notice}.rs` | Canonical `terminal_safe` (`U+061C`, Unicode Tags `U+E0000..=U+E007F`), multi-line/table/URL secret masking, warning glyph `!` -> `⚠`. |
-| `T3-3` | open | | `p6/t3-3-compaction-progress` | `src/tui/compaction.rs`, `src/compactor/progress.rs` | Compaction streaming `%`, own 0-based clock (manual & auto), `Context compacted (Xs)` notice. |
-| `T3-4` | open | | `p6/t3-4-tables-lists` | `src/tui/blocks.rs`, `src/markdown/block_render.rs`, `src/tui/prose.rs` | 3-tier `table_layout` word-breaking & theme `rule_open`; 3-col right-aligned ordered lists. |
-| `T3-5` | open | | `p6/t3-5-md-questions` | `src/tools/question.rs`, `src/tui/question.rs`, `src/markdown/document.rs` | Markdown questions & live-resized resolutions, non-bold selected option, blank custom answer guard. |
-| `A4-2` | open | | `p6/a4-2-session-index` | `src/session/index.rs`, `src/session/store.rs` | Checksummed `index.jsonl` with stamp self-heal & cancellable scan for fast `/resume` picker. |
-| `C5-1` | open | `S` | `p6/c5-1-perm-deny-webfetch` | `src/permission/rules.rs`, `src/tools/mod.rs` | Global tool-name deny enforced at admission; `web_fetch` wildcard `deny`/`ask` (`"*"`, `"web_fetch"`, `domain:*`). |
-| `C5-2` | open | `S` | `p6/c5-2-url-secret-cloexec` | `src/url_authority.rs`, `src/secret.rs`, `src/gateway/mod.rs`, `src/process.rs` | URL space/control/IPv6/port guard, invalid gateway URL warning, zero-on-drop secrets, `CLOEXEC` test. |
+Each step needs its units' dependencies merged (`ssot.md` Depends columns) and no file shared with an unmerged unit (`ssot.md` §Ownership rules); the trains listed for a step leave when it ends. Checked by script 2026-12-11: no step or train pairs two owners of a file, every dependency merges first, every train stays in one epic.
 
 ---
 
-## Queued Later Waves (Summary — Full Specs in `ssot.md`)
+## Open decision gates (not blocking Lane 0, `S`, Menus, Theme, Transcript, CLI or Runtime)
 
-- **Wave 2 (11 units):** `TC-2`, `TC-3`, `M2-2`, `M2-3`, `M2-4`, `T3-2`, `T3-6`, `T3-7`, `T3-8`, `T3-9`, `A4-4`.
-- **Wave 3 (11 units):** `M2-5`, `TC-8`, `T3-10`, `C5-3`, `C5-4`, `C5-5`, `TC-5`, `C5-7`, `C5-8`, `SH-1a`, `SH-1b`.
-- **Wave 4 (6 units):** `A4-3`, `A4-5`, `A4-6`, `A4-8`, `A4-9`, `A4-10`.
-- **Wave 5 (6 decision-gated units, `D`):** `A4-1` (`D2`), `A4-7` (`D-A4-1`), `C5-6` (`D1`/`D6`), `C5-9` (`D6`/`D9`), `C5-10` (`D7`), `C5-11` (`D4`/`D5`).
+Ask the user in one batch before the gated lane (`ssot.md` §Decision Gates; `07:57`):
+- `D1` (`xfx setup` -> `xfx provider` vs keep `xfx setup`)
+- `D-A4-1` (`/trust` per-entry SHA-256 binding vs `enableAllProjectMcpServers`; status quo holds)
+- `D6` (usage exit `2`, `doctor` exit `1`)
+- `D7` (`xfx ask --json` one final object + `--stream-events`)
+- `D8` (`~/.xfx` check-never-repair vs `go-w` repair; status quo holds, blocks nothing)
+- `D9` (`xfx doctor` 8-area model)
+- `D4`/`D5` (cloud/OAuth/Vercel deferred, Google included though public in v0.0.20; `toolbox` + local extensions)
+- `D-CTL` (external control channel `--control-dir`; absent until answered)
 
----
-
-## Open Decision Gates (Not Blocking Waves 0–4)
-
-Ask the user in one concise batch before dispatching Wave 5 (`ssot.md` §Decision Gates):
-- `D1` (`xfx setup llmux` -> `xfx provider` vs keep `xfx setup`)
-- `D2` (strict `XFX_HOME` / `XFX_THEME` / `~/.xfx` isolation; keep reserved theme value `"fx"`)
-- `D-A4-1` (`/trust` per-entry SHA-256 digest binding vs `enableAllProjectMcpServers`)
-- `D6` (CLI usage exit code `2` & `doctor` exit code `1`)
-- `D7` (`xfx ask --json` single final object + `--stream-events` NDJSON)
-- `D8` (`~/.xfx` check-never-repair `0o077` vs read-only `go-w` tighten)
-- `D9` (`xfx doctor` 8-area local/network/servers split)
-- `D4`/`D5` (keep cloud/OAuth/Vercel Sandbox/Slack/self-updater deferred; scope `toolbox` + local runtime extensions)
+Settled, no longer a gate: former `D2` — the `XFX_*` / `~/.xfx` identity follows from `.prd/01-spec.md:58-59` (`ssot.md` §Settled invariants).
