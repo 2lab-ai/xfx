@@ -26,8 +26,8 @@ Oracle pin: `fx v0.0.20` (`1da8221ca`, executable sha256 `76a259490ded4102280618
 ## Loop (rules: `ssot.md` §Delivery)
 
 1. Dispatch the next units from the queue below: at most 2 workers at a time.
-2. Each unit: one worker, one worktree, one external review (`S` adds a security review, no round cap). The review closes at a frozen head, or the unit misses the train.
-3. The epic's train assembler takes up to 4 closed units of one epic, adds their `mod` lines at the join, and runs the train gate. A train leaves at 4 units, or before a step whose unit depends on one of its units or owns one of its files; two owners of one file never share a step or a train.
+2. Each unit: one worker, one worktree, one external review — one review event that closes when both engines return MUST none on the same head in the same round (`07:54`); `S` adds a security review with no round cap. The review closes at a frozen head, or the unit misses the train.
+3. The epic's train assembler takes up to 4 closed units of one epic, adds their `mod` lines and `docs/parity.md` rows at the join, and runs the train gate. A train leaves at 4 units, or before a step whose unit depends on one of its units or owns one of its files; two owners of one file never share a step or a train.
 4. Once the units it wires have merged, the assembler writes `SH-<epic>`; after the epic's last train, one preview for the epic (`.github/preview-epoch` bump in its own small merge).
 
 ---
