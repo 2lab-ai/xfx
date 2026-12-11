@@ -24,8 +24,8 @@ jobs:
     name: gate (${{ matrix.part && format('{0}, {1}', matrix.target, matrix.part) || matrix.target }})
     runs-on: ${{ matrix.runner }}
     # Stops a hung job; does not bound a slow runner. The x86_64 macOS gate took
-    # 41.5-53.1 min whole (PRs #78-#83, 2026-11-08), so it is two jobs (`part`):
-    # 25-30 min each on 11-11, 54 and 60+ on 12-11 with check-env-reads.py at
+    # 41.5-53.1 min whole (PRs #78-#83, 2026-11-08), so it is two jobs (`part`);
+    # the checks part took 25-30 min on 11-11, 54 and 60+ on 12-11, its env check
     # 1489 s (11-23) then 2450 s on the same code. The runner slowed, hence 90.
     timeout-minutes: 90
     env:
