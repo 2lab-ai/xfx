@@ -127,17 +127,17 @@ when "environment-renamed" then once.(environment_line, "    environment: produc
 when "environment-on-preflight"
   once.("    name: preflight\n", "    name: preflight\n" + environment_line)
 when "key-without-environment"
-  once.("    timeout-minutes: 45\n",
-        "    timeout-minutes: 45\n    env:\n      TAP_PUSH_KEY: ${{ secrets.TAP_PUSH_KEY }}\n")
+  once.("    timeout-minutes: 75\n",
+        "    timeout-minutes: 75\n    env:\n      TAP_PUSH_KEY: ${{ secrets.TAP_PUSH_KEY }}\n")
 when "build-whole-context"
-  once.("    timeout-minutes: 45\n", "    timeout-minutes: 45\n    env:\n      ALL: ${{ toJSON(secrets) }}\n")
+  once.("    timeout-minutes: 75\n", "    timeout-minutes: 75\n    env:\n      ALL: ${{ toJSON(secrets) }}\n")
 when "build-bracket-key"
-  once.("    timeout-minutes: 45\n", "    timeout-minutes: 45\n    env:\n      KEY: ${{ secrets['TAP_PUSH_KEY'] }}\n")
+  once.("    timeout-minutes: 75\n", "    timeout-minutes: 75\n    env:\n      KEY: ${{ secrets['TAP_PUSH_KEY'] }}\n")
 # A `}}` inside a string literal is not the end of the expression to GitHub;
 # a scanner that stops there never reaches the read that follows it.
 when "build-brace-literal"
-  once.("    timeout-minutes: 45\n",
-        "    timeout-minutes: 45\n    env:\n      ALL: ${{ contains('}}', 'x') || toJSON(secrets) }}\n")
+  once.("    timeout-minutes: 75\n",
+        "    timeout-minutes: 75\n    env:\n      ALL: ${{ contains('}}', 'x') || toJSON(secrets) }}\n")
 when "publish-action-whole-context"
   once.("      - name: Collect every asset\n",
         "      - name: Report\n        uses: actions/github-script@v7\n        with:\n" \

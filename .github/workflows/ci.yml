@@ -23,11 +23,11 @@ jobs:
   gate:
     name: gate (${{ matrix.part && format('{0}, {1}', matrix.target, matrix.part) || matrix.target }})
     runs-on: ${{ matrix.runner }}
-    # The timeout is here to stop a hung job, not to bound a slow runner. The
-    # x86_64 macOS row's whole gate, in one job, measured 41.5 to 53.1 minutes
-    # over PRs #78 to #83 (2026-11-08), so that row is two jobs now (`part`,
-    # below); each runs about half of it.
-    timeout-minutes: 60
+    # Stops a hung job; does not bound a slow runner. The x86_64 macOS gate took
+    # 41.5-53.1 min whole (PRs #78-#83, 2026-11-08), so it is two jobs (`part`):
+    # 25-30 min each on 11-11, 54 and 60+ on 12-11 with check-env-reads.py at
+    # 1489 s (11-23) then 2450 s on the same code. The runner slowed, hence 90.
+    timeout-minutes: 90
     env:
       # The commit this run is a receipt for. On `pull_request` the default
       # checkout is GitHub's synthetic merge commit, which exists in no branch,

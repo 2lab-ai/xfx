@@ -231,7 +231,9 @@ jobs:
     # published: a push it turned away ends here, skipped and green.
     if: needs.preflight.outputs.publish == 'true'
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    # x86_64 macOS built in 24 min on 2026-11-11 (run 43019311819); at the
+    # 1.2-1.8x slowdown ci.yml's same runner has shown since, 29-43 min.
+    timeout-minutes: 75
     strategy:
       # A failing target must not cancel the others: knowing that three of four
       # platforms are fine is the difference between a bad commit and a bad
