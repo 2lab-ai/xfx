@@ -22,10 +22,10 @@ jobs:
   package:
     name: package (${{ matrix.target }})
     runs-on: ${{ matrix.runner }}
-    # The x86_64 macOS runner needs about 32-33 minutes for the full gate
-    # (measured 2026-11-04, PR #29), so 45 leaves headroom. The timeout is here
-    # to stop a hung job, not to bound a slow runner.
-    timeout-minutes: 45
+    # Stops a hung job; does not bound a slow runner. x86_64 macOS ran the full
+    # gate in 32-33 min (2026-11-04, PR #29); at the 1.2-1.8x slowdown that
+    # runner has shown since (ci.yml's gate), that is 38-59 min, hence 75.
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       # The same four native runners CI uses. An archive is only published for
@@ -46,8 +46,8 @@ jobs:
 
       - name: Install the pinned toolchain
         run: |
-          rustup toolchain install stable --profile minimal --component rustfmt,clippy
-          rustup default stable
+          rustup toolchain install 1.99.1 --profile minimal --component rustfmt,clippy
+          rustup default 1.99.1
           rustc --version
 
       - name: Confirm the runner really is this target

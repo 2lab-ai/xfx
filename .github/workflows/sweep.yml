@@ -130,8 +130,8 @@ jobs:
 
       - name: Install the toolchain
         run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
+          rustup toolchain install 1.99.1 --profile minimal
+          rustup default 1.99.1
           rustc --version
 
       # Both builds share one target directory, so the base's dependencies are

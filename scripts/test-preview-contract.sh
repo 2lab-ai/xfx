@@ -47,6 +47,7 @@ trap 'stopped=$?; rm -rf "$work"; [ "$finished" = 1 ] || exit "$((stopped == 0 ?
 
 failures=0
 caught=0
+passed=0
 
 # A scratch tree holding what the contract check reads from one: every
 # workflow, the epoch file and the README.
@@ -62,8 +63,10 @@ tree_for() {
 # One edit to the workflow text, refused unless it lands exactly once: a
 # mutation that matched nothing would leave the real workflow, which passes,
 # and report that as a check that failed to catch it.
+#
+#   mutate <root> <case> [workflow file, preview.yml when left out]
 mutate() {
-	ruby - "$1/.github/workflows/preview.yml" "$2" <<'RUBY'
+	ruby - "$1/.github/workflows/${3:-preview.yml}" "$2" <<'RUBY'
 path, name = ARGV
 text = File.read(path)
 
@@ -84,6 +87,45 @@ unconditional = lambda do |job|
   at = text.index(job_condition, start)
   abort "mutation #{name}: #{job} has no condition to remove" if at.nil? || at > finish
   text = text[0...at] + text[(at + job_condition.length)..]
+end
+
+# The line a workflow's `rustup <verb>` command is on, and the exact release
+# it names there -- its first word after the verb that is neither an option
+# nor an option's value, wherever the options stand -- so a mutant moves with
+# the pin and with the command's spelling.
+rustup_line = lambda do |verb|
+  line = text[/^ *rustup #{verb} [^\n]*\n/] or abort "mutation #{name}: no `rustup #{verb}` line"
+  value_next = false
+  release = line.split.drop(1 + verb.split.length).find do |word|
+    if value_next
+      value_next = false
+    elsif word.start_with?("-")
+      value_next = %w[--profile -c --component -t --target].include?(word)
+      false
+    else
+      true
+    end
+  end
+  abort "mutation #{name}: `rustup #{verb}` names no exact release" unless release.to_s.match?(/\A[0-9]+(?:\.[0-9]+)+\z/)
+  [line, release]
+end
+
+# `line` with the release it names swapped for `to`.
+swap = lambda do |line, release, to|
+  line.sub(/(?<= )#{Regexp.escape(release)}(?=[ \n])/) { to }
+end
+
+# `line` continued after its `rustup` word onto a further-indented line.
+continued = lambda do |line|
+  line.sub(/\A( *)rustup /) { "#{Regexp.last_match(1)}rustup \\\n#{Regexp.last_match(1)}  " }
+end
+
+# The workflow's install rewritten with its options first and the toolchain
+# last: a spelling the check must pass, and one the mutants must still read.
+options_first = lambda do
+  line, release = rustup_line.("toolchain install")
+  options = line.split.drop(3) - [release]
+  once.(line, "#{line[/\A */]}rustup toolchain install #{options.join(" ")} #{release}\n")
 end
 
 case name
@@ -119,21 +161,84 @@ when "environment-renamed" then once.(environment_line, "    environment: produc
 when "environment-on-preflight"
   once.("    name: preflight\n", "    name: preflight\n" + environment_line)
 when "key-without-environment"
-  once.("    timeout-minutes: 45\n",
-        "    timeout-minutes: 45\n    env:\n      TAP_PUSH_KEY: ${{ secrets.TAP_PUSH_KEY }}\n")
+  once.("    timeout-minutes: 75\n",
+        "    timeout-minutes: 75\n    env:\n      TAP_PUSH_KEY: ${{ secrets.TAP_PUSH_KEY }}\n")
 when "build-whole-context"
-  once.("    timeout-minutes: 45\n", "    timeout-minutes: 45\n    env:\n      ALL: ${{ toJSON(secrets) }}\n")
+  once.("    timeout-minutes: 75\n", "    timeout-minutes: 75\n    env:\n      ALL: ${{ toJSON(secrets) }}\n")
 when "build-bracket-key"
-  once.("    timeout-minutes: 45\n", "    timeout-minutes: 45\n    env:\n      KEY: ${{ secrets['TAP_PUSH_KEY'] }}\n")
+  once.("    timeout-minutes: 75\n", "    timeout-minutes: 75\n    env:\n      KEY: ${{ secrets['TAP_PUSH_KEY'] }}\n")
 # A `}}` inside a string literal is not the end of the expression to GitHub;
 # a scanner that stops there never reaches the read that follows it.
 when "build-brace-literal"
-  once.("    timeout-minutes: 45\n",
-        "    timeout-minutes: 45\n    env:\n      ALL: ${{ contains('}}', 'x') || toJSON(secrets) }}\n")
+  once.("    timeout-minutes: 75\n",
+        "    timeout-minutes: 75\n    env:\n      ALL: ${{ contains('}}', 'x') || toJSON(secrets) }}\n")
 when "publish-action-whole-context"
   once.("      - name: Collect every asset\n",
         "      - name: Report\n        uses: actions/github-script@v7\n        with:\n" \
         "          script: ${{ toJSON(secrets) }}\n\n      - name: Collect every asset\n")
+# The build's toolchain moved off ci.yml's pin: to a channel, to another exact
+# release, or in its default alone. The pin is read from the workflow, as the
+# check reads it from ci.yml, so moving the pin leaves these mutants standing.
+# The same three edits break release.yml, sweep.yml and sweep-full.yml, which
+# are held to ci.yml's pin as well.
+when "toolchain-stable", "release-stable"
+  line, release = rustup_line.("toolchain install")
+  once.(line, swap.(line, release, "stable"))
+when "toolchain-other-version", "sweep-other-version"
+  line, release = rustup_line.("toolchain install")
+  once.(line, swap.(line, release, "1.98.0"))
+when "default-stable", "sweep-full-default-stable", "ci-default-stable"
+  line, release = rustup_line.("default")
+  once.(line, swap.(line, release, "stable"))
+# A backslash at a line's end continues the command: the shell runs these as
+# `rustup toolchain install stable ...` and `rustup default stable`.
+when "release-continued-stable"
+  line, release = rustup_line.("toolchain install")
+  once.(line, swap.(continued.(line), release, "stable"))
+when "sweep-continued-default-stable"
+  line, release = rustup_line.("default")
+  once.(line, swap.(continued.(line), release, "stable"))
+# ci.yml's own pin: a second install on its install line, after `;`, and a
+# ci.yml with no mapping in it at all.
+when "ci-second-install"
+  line, = rustup_line.("toolchain install")
+  once.(line, line.chomp + "; rustup toolchain install stable\n")
+when "ci-empty" then text = "# ci.yml, emptied to one comment\n"
+when "ci-null" then text = "null\n"
+# The second review's four: what the shell runs as rustup, written so that a
+# reader of words would miss it -- quoted words, `override`, a ` # ` inside a
+# quoted argument ahead of the command, and the word itself split by a
+# backslash-newline. Each must be refused or read, never read past.
+when "ci-quoted-default"
+  line, = rustup_line.("default")
+  once.(line, line.chomp + "; rustup \"default\" \"stable\"\n")
+when "ci-override-quoted"
+  line, = rustup_line.("default")
+  once.(line, line.chomp + "; rustup override set \"stable\"\n")
+when "ci-comment-hidden"
+  line, = rustup_line.("default")
+  once.(line, line.chomp + "; printf '%s\\n' ' # setup'; rustup default stable\n")
+when "ci-split-identifier"
+  line, = rustup_line.("default")
+  indent = line[/\A */]
+  once.(line, "#{line}#{indent}rus\\\n#{indent}tup default stable\n")
+# The third review's: a job that installs the pin and never makes it the
+# default, so its bare cargo runs whatever the runner selected.
+when "release-default-dropped", "sweep-default-dropped"
+  line, = rustup_line.("default")
+  once.(line, "")
+# The options-first spelling, then the toolchain moved to a channel: the
+# helpers above must read the pin wherever the options put it.
+when "options-first-stable"
+  options_first.()
+  line, release = rustup_line.("toolchain install")
+  once.(line, swap.(line, release, "stable"))
+# Not mutants: the pin spelt another way the shell runs the same, which the
+# check must pass -- options before the toolchain, and a continued default.
+when "install-options-first" then options_first.()
+when "default-continued"
+  line, = rustup_line.("default")
+  once.(line, continued.(line))
 else abort "mutation #{name}: unknown"
 end
 
@@ -168,6 +273,9 @@ if ! "$check" "$control/.github/workflows/preview.yml" "$control" >"$work/contro
 fi
 
 # --- the workflow ------------------------------------------------------------
+#
+# A row is `case|problem`, or `case|problem|workflow file` for a case that
+# breaks another workflow than preview.yml.
 
 for row in \
 	"paths-dropped|the push trigger's paths are nil" \
@@ -190,16 +298,75 @@ for row in \
 	"build-whole-context|the jobs reading secrets are [\"build\", \"publish\"]" \
 	"build-bracket-key|the jobs reading secrets are [\"build\", \"publish\"]" \
 	"build-brace-literal|the jobs reading secrets are [\"build\", \"publish\"]" \
-	"publish-action-whole-context|hands a secret to the action actions/github-script@v7"; do
+	"publish-action-whole-context|hands a secret to the action actions/github-script@v7" \
+	"toolchain-stable|a build job installs the floating channel stable" \
+	"toolchain-other-version|a build job does not install ci.yml's toolchain" \
+	"default-stable|a build job does not make ci.yml's toolchain" \
+	"release-stable|release.yml installs the floating channel stable|release.yml" \
+	"sweep-other-version|sweep.yml installs 1.98.0, not ci.yml's toolchain|sweep.yml" \
+	"sweep-full-default-stable|sweep-full.yml makes the floating channel stable its default|sweep-full.yml" \
+	"release-continued-stable|release.yml installs the floating channel stable|release.yml" \
+	"sweep-continued-default-stable|sweep.yml makes the floating channel stable its default|sweep.yml" \
+	"ci-default-stable|ci.yml makes the floating channel stable its default|ci.yml" \
+	"ci-second-install|ci.yml's \`rustup toolchain install\` commands name 2 toolchains|ci.yml" \
+	"ci-empty|ci.yml is not a mapping of jobs|ci.yml" \
+	"ci-null|ci.yml is not a mapping of jobs (it loads as nil)|ci.yml" \
+	"ci-quoted-default|ci.yml: unrecognised rustup usage \`rustup \"default\" \"stable\"\`|ci.yml" \
+	"ci-override-quoted|ci.yml: unrecognised rustup usage \`rustup override set \"stable\"\`|ci.yml" \
+	"ci-comment-hidden|ci.yml makes the floating channel stable its default (\`rustup default stable\`)|ci.yml" \
+	"ci-split-identifier|ci.yml makes the floating channel stable its default (\`rustup default stable\`)|ci.yml" \
+	"release-default-dropped|release.yml job \`package\` installs the pin but never makes it the default|release.yml" \
+	"sweep-default-dropped|sweep.yml job \`sweep\` installs the pin but never makes it the default|sweep.yml" \
+	"options-first-stable|release.yml installs the floating channel stable (\`rustup toolchain install --profile minimal --component rustfmt,clippy stable\`)|release.yml"; do
 	name="${row%%|*}"
+	problem="${row#*|}"
+	target=preview.yml
+	case "$problem" in
+	*'|'*)
+		target="${problem##*|}"
+		problem="${problem%|*}"
+		;;
+	esac
 	root="$(tree_for "$name")"
-	mutate "$root" "$name"
-	if cmp -s .github/workflows/preview.yml "$root/.github/workflows/preview.yml"; then
-		printf 'test-preview-contract: mutation %s left the workflow unchanged\n' "$name" >&2
+	mutate "$root" "$name" "$target"
+	if cmp -s ".github/workflows/$target" "$root/.github/workflows/$target"; then
+		printf 'test-preview-contract: mutation %s left %s unchanged\n' "$name" "$target" >&2
 		failures=$((failures + 1))
 		continue
 	fi
-	expect "$name" "$root" "${row#*|}"
+	expect "$name" "$root" "$problem"
+done
+
+# --- the pin spelt another way -----------------------------------------------
+#
+# Not mutants: each copy writes ci.yml's pin as the shell runs it just the
+# same -- options before the toolchain, or `rustup default` continued over a
+# line -- and must pass. A check that refused them would turn away a
+# publication built with the right compiler. A row is `case|files it edits`.
+
+for row in \
+	"install-options-first|ci.yml preview.yml release.yml" \
+	"default-continued|preview.yml sweep.yml"; do
+	name="${row%%|*}"
+	root="$(tree_for "$name")"
+	unchanged=""
+	for file in ${row#*|}; do
+		mutate "$root" "$name" "$file"
+		if cmp -s ".github/workflows/$file" "$root/.github/workflows/$file"; then
+			unchanged="$unchanged $file"
+		fi
+	done
+	if [ -n "$unchanged" ]; then
+		printf 'test-preview-contract: spelling %s left%s unchanged\n' "$name" "$unchanged" >&2
+		failures=$((failures + 1))
+	elif "$check" "$root/.github/workflows/preview.yml" "$root" >"$work/$name.log" 2>&1; then
+		printf 'test-preview-contract: passed %-28s %s\n' "$name" "${row#*|}"
+		passed=$((passed + 1))
+	else
+		printf 'test-preview-contract: %s fails the check, but writes the same pin\n' "$name" >&2
+		sed 's/^/  /' "$work/$name.log" >&2
+		failures=$((failures + 1))
+	fi
 done
 
 # --- the other workflows -----------------------------------------------------
@@ -325,5 +492,5 @@ if [ "$failures" -ne 0 ]; then
 	exit 1
 fi
 
-printf 'test-preview-contract: ok (%d mutants caught; the unbroken copy passes)\n' "$caught"
+printf 'test-preview-contract: ok (%d mutants caught; the unbroken copy and %d other spelling(s) of the pin pass)\n' "$caught" "$passed"
 finished=1
