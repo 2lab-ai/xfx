@@ -6,9 +6,10 @@ tags: [xfx, ci, toolchain, phase6]
 
 # TOOLCHAIN-1100: every workflow builds with ci.yml's Rust 1.99.1
 
-Branch `p6/toolchain-1100`. It was cut from main `2e84fe75`. The first commit,
-`7da49124`, was rebased onto main `70dbd4a2`, and the review round's fixes
-follow it. No Rust file changes.
+The branch was cut from main `2e84fe75`. The first commit, `7da49124`, was
+rebased onto main `70dbd4a2`, and review round 1's fixes follow it as
+`26bbf44d`. Review round 2's fixes sit on `154caad5`, which also carries the
+CI-X86-TIMEOUT and SSOT commits. No Rust file changes.
 
 ## Why
 
@@ -70,62 +71,92 @@ mutant reads it from the workflow it breaks.
 new "toolchain" section that sits before "native build". It reads `ci.yml`
 from the tree under check (`$tree/.github/workflows`, the same directory the
 other-workflow checks read), never from this repository. This describes the
-script after the review round below.
+script after both review rounds below.
 
-- **How run text is read.** Each step's `run` is read as the shell reads it.
-  First, a backslash before a line's end (and an optional CR) joins the line
-  to the next. Then comment lines are dropped, and so is a `#` comment after
-  a command.
-- **One parser.** It reads every `rustup toolchain install` and
-  `rustup default`, ending each at `;`, `&`, `|` or the line's end. A
-  command's toolchains are its words that are neither an option nor the value
-  of `--profile`, `-c`/`--component` or `-t`/`--target`. The pin, preview's
-  build job and every workflow are all read through it.
+- **What it holds, and what it does not (the threat model).**
+  - It catches honest drift: a workflow edited back to a channel, to another
+    release, or to a rustup command written another way.
+  - It is not an evasion boundary. Whoever can edit a workflow can edit this
+    check too.
+  - It is not a shell parser.
+  - These are out of its reach: a command assembled from variables or run
+    through `eval`, a toolchain action under `uses:`, `cargo +<toolchain>`,
+    `RUSTUP_TOOLCHAIN`, and `rust-toolchain.toml`.
+  - Within its reach it fails closed. A command it cannot read is refused,
+    not read past. The same paragraph is a comment at the head of the section.
+- **How run text is read.**
+  - A line whose first non-blank character is `#` is a comment and is dropped
+    whole. A backslash at its end continues nothing, as in the shell.
+  - Any other line that ends in a backslash (and an optional CR) runs on into
+    the next, with both removed, as the shell removes them: `rus\` over `tup`
+    is `rustup`.
+  - A `#` later in a line is kept, because it may sit inside quotes.
+- **Commands and shapes.**
+  - Each run text is cut into commands at `;`, `&&`, `||`, `|`, `&` and line
+    ends.
+  - Every command that contains the substring `rustup` anywhere must have one
+    of these shapes, in bare words: letters, digits and `._,:/+=@-` only, so no
+    quote, `$`, backtick, backslash or redirection.
+    - `rustup toolchain install <toolchain>`, with `--profile`,
+      `-c`/`--component` or `-t`/`--target` and a value before or after it,
+      and exactly one toolchain;
+    - `rustup default <toolchain>`;
+    - `rustup component add <component>...`, with no option.
+  - Anything else is ``<file>: unrecognised rustup usage `<command>` ``. That
+    covers quoted words, `override`, `run`, `update`, `install`,
+    `rustup-init`, a path to rustup, an unknown option, a redirection, and a
+    comment on the same line.
+  - `rustup show`, `rustup --version` and `rustup target add` are not shapes,
+    because no workflow runs them (the list is below).
 - **ci.yml's pin.** Each of these is a named problem, so `ci_pin` is never
   nil without one recorded:
   - a missing file;
   - YAML that does not parse;
   - a document that is not a mapping (an empty, comment-only or `null` file
     loads as nil);
-  - no `rustup toolchain install` command;
+  - no install command;
   - install commands that name more or fewer than one distinct toolchain
     between them;
   - a toolchain that is not an exact `N.N.N`.
 - **Every workflow, ci.yml included.** This covers each `*.yml` or `*.yaml`,
   in every job.
-  - Every `rustup toolchain install` and `rustup default` must name exactly
-    the pin.
+  - Every install and default must name exactly the pin.
   - None may name a floating channel: `stable`, `beta` or `nightly`, alone or
     with a host suffix. A dated `nightly-2026-11-01` is not a channel, but it
     is not the pin either.
-  - A workflow with no rustup command has nothing to check.
+  - A workflow with no command that mentions rustup has nothing to check.
   - Messages name the file, e.g. `sweep.yml installs 1.98.0, not ci.yml's
     toolchain 1.99.1`.
-- **The backstop.** It looks at every other `rustup` word, one that does not
-  begin `rustup toolchain install` or `rustup default`. If its own command
-  names a channel or a version-like word, the check fails. A version-like
-  word starts with `N.N`. Its message is ``<file> runs `<command>`, a rustup
-  command that names a toolchain but is not ...``.
-  - It covers `rustup run stable`, `rustup override set beta`,
-    `rustup install 1.98.0`, `rustup update stable`,
-    `rustup toolchain add stable` and `rustup-init --default-toolchain nightly`.
-  - It leaves alone a `rustup` that names neither, such as
-    `rustup component add clippy` or `rustup show`.
-  - It does not see anything that does not spell `rustup`; see "Not in this
-    unit".
-- **Preview's build job** must also contain an install command and a default
-  command whose toolchains include the pin. It may name no channel in either,
-  and its messages are its own "a build job ...". The match is on the whole
-  word, so `1.99.1` is not `1.99.10`, wherever the options put it.
+- **Preview's build job** must also run an install and a default of the pin.
+  It may name no channel in either, and its messages are its own "a build job
+  ...". The match is on the whole toolchain word, so `1.99.1` is not
+  `1.99.10`, wherever the options put it.
+
+**The shapes in use** (`git grep -n -i rustup -- .github/workflows` at
+`154caad5`; every hit in run text is one of the first two shapes):
+
+| shape | used at |
+|---|---|
+| `rustup toolchain install <pin> --profile minimal --component rustfmt,clippy` | `ci.yml:128`, `preview.yml:281`, `release.yml:49` |
+| `rustup toolchain install <pin> --profile minimal` | `sweep.yml:133`, `sweep-full.yml:70` |
+| `rustup default <pin>` | `ci.yml:129`, `preview.yml:282`, `release.yml:50`, `sweep.yml:134`, `sweep-full.yml:71` |
+| `rustup component add <component>...` | none today. It is in the brief's list and kept; delete it if it stays unused. |
+
+The grep's one other hit, `sweep.yml:140`, is a YAML comment beside a step,
+not run text.
 
 **`scripts/test-preview-contract.sh`.**
 - `mutate()` takes an optional third argument, the workflow file. It defaults
   to preview.yml, so the existing rows are unchanged.
 - A row may carry that file as a third field. The loop's "left unchanged"
   guard compares that file: ci.yml for the `ci-*` rows.
-- Twelve mutants are added, six in each round. Each one that edits a rustup
-  line reads the current pin from the file it breaks, so a later pin bump
-  leaves them standing.
+- Sixteen mutants are added: six in the first round, six in review round 1
+  and four in review round 2.
+- Each one that edits a rustup line finds that line and the release it names
+  through `rustup_line`. The release is the first word after the verb that is
+  neither an option nor an option's value, wherever the options stand. So a
+  later pin bump, or a workflow that moves to the options-first spelling,
+  leaves the mutants standing (review round 2's SHOULD).
 
 | mutant | file | edit | expected message |
 |---|---|---|---|
@@ -141,12 +172,16 @@ script after the review round below.
 | `ci-second-install` | ci.yml | `; rustup toolchain install stable` appended to the install line | ``ci.yml's `rustup toolchain install` commands name 2 toolchains`` |
 | `ci-empty` | ci.yml | the whole file replaced by one comment line | `ci.yml is not a mapping of jobs` |
 | `ci-null` | ci.yml | the whole file replaced by `null` | `ci.yml is not a mapping of jobs (it loads as nil)` |
+| `ci-quoted-default` | ci.yml | `; rustup "default" "stable"` appended to the default line | ``ci.yml: unrecognised rustup usage `rustup "default" "stable"` `` |
+| `ci-override-quoted` | ci.yml | `; rustup override set "stable"` appended to the default line | ``ci.yml: unrecognised rustup usage `rustup override set "stable"` `` |
+| `ci-comment-hidden` | ci.yml | `; printf '%s\n' ' # setup'; rustup default stable` appended to the default line | ``ci.yml makes the floating channel stable its default (`rustup default stable`)`` |
+| `ci-split-identifier` | ci.yml | a line `rus\` + newline + `tup default stable` after the default line | ``ci.yml makes the floating channel stable its default (`rustup default stable`)`` |
 
 **Spellings that must pass.** A new section in the test builds two copies,
 using the same `mutate()`, and requires the check to exit 0 on each. They are
 not mutants, and the final line counts them apart:
 - `install-options-first` edits ci.yml, preview.yml and release.yml to
-  `rustup toolchain install --profile minimal <pin> ...`.
+  `rustup toolchain install <options> <pin>`, with the toolchain last.
 - `default-continued` edits preview.yml and sweep.yml to `rustup \` +
   newline + `default <pin>`.
 
@@ -180,16 +215,61 @@ test-preview-contract: 8 mutant(s) not caught, 41 caught
 
 So each of the six new mutants survives the round-1 script, and both
 spellings fail it. `default-continued` fails because the round-1 build-job
-regex wanted `rustup default 1.99.1` on one line. The same test passes the
-final script: 47 caught and 2 spellings passed (Gates).
+regex wanted `rustup default 1.99.1` on one line. The same test passed the
+round-1 script: 47 caught and 2 spellings passed.
+
+## Review round 2 (external, gpt-6-astra, aligned): REQUEST_CHANGES
+
+Round 2 reviewed `26bbf44d`. It confirmed three things:
+- every round-1 item is closed;
+- the six round-1 mutants and both spellings target what they claim;
+- the real ci.yml is not failed falsely.
+
+The line numbers below are in the head the review read.
+
+| item | the gap | the fix |
+|---|---|---|
+| MUST 1 (`:602`, `:670-677`), quoting | `rustup "default" "stable"` and `rustup override set "stable"` escaped both the parser and the backstop. | The parser and the backstop are both replaced by the shape allowlist above. Any command that mentions rustup and is not an allowed shape, in bare words, is "unrecognised rustup usage". New mutants: `ci-quoted-default` and `ci-override-quoted`. |
+| MUST 2a (`:609-610`), trailing comment | `printf '%s\n' ' # setup'; rustup default stable`: the trailing-comment regex cut from ` # setup'` on and removed the executable default. | Only whole lines whose first non-blank character is `#` are dropped. A later `#` is kept, so a command beside it is read (or refused). New mutant: `ci-comment-hidden`. |
+| MUST 2b (`:609-610`), continuation | `rus\` + newline + `tup default stable`: the shell removes the backslash-newline and runs `rustup`, but the round-1 join put a space there. | A backslash-newline (with an optional CR) is removed, not replaced, on any line that is not a comment line. New mutant: `ci-split-identifier`. |
+| SHOULD (`test-preview-contract.sh:92-95`) | `pinned.()` read only `rustup <verb> <release>`, so a workflow that moved to the options-first spelling would abort the mutants. | `rustup_line` finds the release wherever the options stand, and every rustup mutant edits through it. |
+
+**The decision, from the dispatcher:** close the class fail-closed, and do
+not build a shell parser. The threat model above is the reason. Edits that
+the shell runs the same but that the shapes do not read are refused, not
+followed. Two hand cases below show the cost: a trailing comment, and a
+redirect on a `rustup default` line.
+
+**RED before GREEN.** The round-2 test-preview-contract.sh was run against
+`26bbf44d`'s check-preview-contract.sh, in the same scratch layout as round
+1. The result is:
+
+```
+test-preview-contract: ci-quoted-default was not caught: the check exited 0
+test-preview-contract: ci-override-quoted was not caught: the check exited 0
+test-preview-contract: ci-comment-hidden was not caught: the check exited 0
+test-preview-contract: ci-split-identifier was not caught: the check exited 0
+test-preview-contract: 4 mutant(s) not caught, 47 caught
+```
+
+So each of the four survives the round-1 script, while its 47 mutants and
+both spellings still pass. The same test against this round's script:
+
+```
+test-preview-contract: caught ci-quoted-default            ci.yml: unrecognised rustup usage `rustup "default" "stable"`
+test-preview-contract: caught ci-override-quoted           ci.yml: unrecognised rustup usage `rustup override set "stable"`
+test-preview-contract: caught ci-comment-hidden            ci.yml makes the floating channel stable its default (`rustup default stable`)
+test-preview-contract: caught ci-split-identifier          ci.yml makes the floating channel stable its default (`rustup default stable`)
+test-preview-contract: ok (51 mutants caught; the unbroken copy and 2 other spelling(s) of the pin pass)
+```
 
 ## Cases run by hand (no mutant holds them)
 
-These cases probe the edges of the parser, the backstop and ci.yml. They were
-rebuilt after the review round and run once, against the script in its final
-form, on scratch copies built the way `tree_for` builds them. "Appended"
-means added after preview's (or the named file's) `rustup default` on the
-same line.
+These cases probe the edges of the shapes, the line joining and ci.yml. They
+were rebuilt after review round 2 and run once, against the script in its
+final form, on scratch copies built the way `tree_for` builds them.
+"Appended" means added after the named file's `rustup default` on the same
+line (preview's when no file is named).
 
 | case | result |
 |---|---|
@@ -202,80 +282,75 @@ same line.
 | ci.yml whose `jobs` is a list | rc 1, the same |
 | ci.yml deleted | rc 1, `there is no ci.yml beside the preview workflow` |
 | ci.yml not YAML | rc 1, `ci.yml is not YAML this check can read ... so the toolchain it pins is unknown` |
+| ci.yml's install as `--profile minimal --component rustfmt,clippy 1.99.1` (toolchain last) | rc 0 |
 | ci.yml at `1.99.10` (install and default), the rest at `1.99.1` | rc 1: preview, release, sweep and sweep-full each get `installs 1.99.1, not ci.yml's toolchain 1.99.10` and `makes 1.99.1 its default, ...`, plus the build job's two messages |
 | preview's install at `1.99.10`, ci.yml at `1.99.1` | rc 1, `preview.yml installs 1.99.10, not ci.yml's toolchain 1.99.1` and `a build job does not install ci.yml's toolchain 1.99.1` |
 | `&& rustup toolchain install beta` appended | rc 1, `preview.yml installs the floating channel beta` and `a build job installs the floating channel beta` |
 | `&& rustup default stable-x86_64-unknown-linux-gnu` appended | rc 1, `makes the floating channel stable-x86_64-unknown-linux-gnu its default`, in both forms |
 | `; rustup toolchain install nightly-2026-11-01` appended | rc 1, `preview.yml installs nightly-2026-11-01, not ci.yml's toolchain 1.99.1`: it is dated, not a channel, but it is not the pin |
-| `rustup default 1.99.1 # not stable` (a trailing comment) | rc 0 |
+| `rustup default 1.99.1 # not stable` (a trailing comment) | rc 1, ``preview.yml: unrecognised rustup usage `rustup default 1.99.1 # not stable` ``, and the build job's "does not make ci.yml's toolchain 1.99.1 its default". It passed in round 1; it is the price of failing closed. |
 | a `rustup default stable` step in preview's publish job, not its build job | rc 1, `preview.yml makes the floating channel stable its default` |
 | release.yml's install as `--profile minimal 1.99.10 ...` (options first) | rc 1, `release.yml installs 1.99.10, not ci.yml's toolchain 1.99.1` |
 | a new `extra.yaml` with `rustup toolchain install 1.98.0` and `rustup default beta` | rc 1, `extra.yaml installs 1.98.0, ...` and `extra.yaml makes the floating channel beta its default` |
 | a new `plain.yml` with no rustup command | rc 0 |
-| `&& rustup run stable cargo --version` appended in release.yml | rc 1, ``release.yml runs `rustup run stable cargo --version`, a rustup command that names a toolchain but is not ...`` |
-| a `rustup override set beta` line added to sweep.yml | rc 1, ``sweep.yml runs `rustup override set beta`, ...`` |
-| a `rustup install 1.98.0` line added to sweep-full.yml | rc 1, ``sweep-full.yml runs `rustup install 1.98.0`, ...`` |
-| `&& rustup component add clippy` appended in release.yml | rc 0: it names no toolchain |
-| a new `crlf.yml` whose double-quoted run is `rustup \`, CR, LF, `default stable` | rc 1, `crlf.yml makes the floating channel stable its default` |
+| `&& rustup run stable cargo --version` appended in release.yml | rc 1, ``release.yml: unrecognised rustup usage `rustup run stable cargo --version` `` |
+| a `rustup override set beta` line added to sweep.yml | rc 1, ``sweep.yml: unrecognised rustup usage `rustup override set beta` `` |
+| a `rustup install 1.98.0` line added to sweep-full.yml | rc 1, ``sweep-full.yml: unrecognised rustup usage `rustup install 1.98.0` `` |
+| `&& rustup component add clippy` appended in release.yml | rc 0: the component shape |
+| `&& rustup component add clippy --toolchain stable` appended in release.yml | rc 1, unrecognised: the component shape takes no option |
+| a `rustup show` line added to sweep.yml | rc 1, unrecognised: not a shape, as no workflow runs it |
+| a new `crlf.yml` whose double-quoted run is `rustup \`, CR, LF, `default stable` | rc 1, ``crlf.yml makes the floating channel stable its default (`rustup default stable`)`` |
+| sweep.yml: a comment line `# setup \`, then `rustup default stable` | rc 1, `sweep.yml makes the floating channel stable its default`: the comment's backslash continues nothing |
+| a new `echo.yml` whose run is `echo "rustup"` | rc 1, ``echo.yml: unrecognised rustup usage `echo "rustup"` `` |
+| release.yml's default as `~/.cargo/bin/rustup default 1.99.1` | rc 1, unrecognised: the first word must be `rustup` |
+| release.yml's install with `--force` | rc 1, unrecognised: an option outside the list |
+| sweep.yml's default as `rustup default 1.99.1 >/dev/null` | rc 1, unrecognised: a redirection is not a bare word |
 | unmodified copy | rc 0 |
 
 ## Gates
 
-These were run after the review round, on the branch rebased onto `70dbd4a2`,
-in its worktree, on these files in their final form. The two file checks are
-the exception. They list tracked files only, so they ran in a scratch clone
-of the branch with this round's three changed files staged, this README among
-them.
+These were run after review round 2, on `154caad5` plus this round's edits,
+in the branch's worktree, on the scripts in their final form. The two scripts
+and all five workflows had the same hashes before and after the run. The
+dispatcher runs the path and secret scans on the combined head.
 
 ```
 $ ./scripts/check-preview-contract.sh
 check-preview-contract: ok (.github/workflows/preview.yml)
 
-$ ./scripts/test-preview-contract.sh     # base 2e84fe75: 35 mutants; 7da49124: 41
-test-preview-contract: caught toolchain-stable             a build job installs the floating channel stable
-test-preview-contract: caught toolchain-other-version      a build job does not install ci.yml's toolchain
-test-preview-contract: caught default-stable               a build job does not make ci.yml's toolchain
-test-preview-contract: caught release-stable               release.yml installs the floating channel stable
-test-preview-contract: caught sweep-other-version          sweep.yml installs 1.98.0, not ci.yml's toolchain
-test-preview-contract: caught sweep-full-default-stable    sweep-full.yml makes the floating channel stable its default
-test-preview-contract: caught release-continued-stable     release.yml installs the floating channel stable
-test-preview-contract: caught sweep-continued-default-stable sweep.yml makes the floating channel stable its default
-test-preview-contract: caught ci-default-stable            ci.yml makes the floating channel stable its default
-test-preview-contract: caught ci-second-install            ci.yml's `rustup toolchain install` commands name 2 toolchains
-test-preview-contract: caught ci-empty                     ci.yml is not a mapping of jobs
-test-preview-contract: caught ci-null                      ci.yml is not a mapping of jobs (it loads as nil)
-test-preview-contract: passed install-options-first        ci.yml preview.yml release.yml
-test-preview-contract: passed default-continued            preview.yml sweep.yml
-test-preview-contract: ok (47 mutants caught; the unbroken copy and 2 other spelling(s) of the pin pass)
+$ ./scripts/test-preview-contract.sh     # 2e84fe75: 35 mutants; 7da49124: 41; 26bbf44d: 47 + 2 spellings
+test-preview-contract: ok (51 mutants caught; the unbroken copy and 2 other spelling(s) of the pin pass)
 
-$ actionlint .github/workflows/*.yml     # actionlint 1.7.12
+$ ./scripts/test-gate-env.sh             # it reads every workflow
+test-gate-env: ok (95 cases)
+
+$ actionlint .github/workflows/*.yml     # actionlint 1.7.12, five workflows
 (no output, rc 0)
-
-$ ./scripts/test-early-stop.sh
-test-early-stop: ok (15 cases)
 
 $ bash -n scripts/check-preview-contract.sh; bash -n scripts/test-preview-contract.sh
 (no output, rc 0 each)
 
-$ ./scripts/check-no-local-paths.sh
-check-no-local-paths: ok (26132 tracked file(s) scanned; 8 marked fixture line(s), 84 placeholder line(s); 0 symlink(s))
-
-$ ./scripts/check-no-secrets.sh
-check-no-secrets: ok (26132 tracked file(s) scanned)
-
-$ ./scripts/test-gate-env.sh             # it reads every workflow
-test-gate-env: ok (95 cases)
+$ ./scripts/test-early-stop.sh
+test-early-stop: ok (15 cases)
 ```
+
+Each mutant's own line is in the RED/GREEN blocks of the review sections
+above. The round-1 run of this section also covered the path and secret
+scans: `check-no-local-paths: ok (26132 tracked file(s) scanned; ...)` and
+`check-no-secrets: ok (26132 tracked file(s) scanned)`.
 
 ## Not in this unit
 
 - The move to 1.100+. See above.
 - The toolchain steps still only print `rustc --version`. They do not assert
   the selected version. That was item 4 (optional) of PR #101's follow-up.
-- The contract reads `rustup` commands in run text only. A toolchain chosen
-  any other way is not checked, for example an action's `uses:`
-  (`dtolnay/rust-toolchain@stable`), `cargo +stable`, `RUSTUP_TOOLCHAIN`, or a
-  `rust-toolchain.toml` in the tree. No workflow does any of the first three
-  today: a grep of `.github/workflows/*.yml` finds only a comment at
-  sweep.yml:139. `git ls-files` lists no `rust-toolchain` or
-  `rust-toolchain.toml` file.
+- What the threat model names as out of reach. That is a command assembled
+  from variables or run through `eval`, a toolchain action under `uses:`
+  (`dtolnay/rust-toolchain@stable`), `cargo +stable`, `RUSTUP_TOOLCHAIN`, and
+  a `rust-toolchain.toml` in the tree.
+  - No workflow does any of these today. A case-insensitive grep for `rustup`
+    in `.github/workflows` finds only the ten pinned lines and a YAML comment
+    (sweep.yml:140).
+  - A grep for `rust-toolchain`, `cargo +` and `toolchain:` finds only that
+    comment's neighbour at sweep.yml:139.
+  - `git ls-files` lists no `rust-toolchain` or `rust-toolchain.toml` file.

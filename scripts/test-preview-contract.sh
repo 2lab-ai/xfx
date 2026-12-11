@@ -89,9 +89,35 @@ unconditional = lambda do |job|
   text = text[0...at] + text[(at + job_condition.length)..]
 end
 
-# The exact release the build's `rustup <verb>` line names today.
-pinned = lambda do |verb|
-  text[/^ *rustup #{verb} ([0-9]+(?:\.[0-9]+)+)[ \n]/, 1] or abort "mutation #{name}: no `rustup #{verb}` of an exact release"
+# The line a workflow's `rustup <verb>` command is on, and the exact release
+# it names there -- its first word after the verb that is neither an option
+# nor an option's value, wherever the options stand -- so a mutant moves with
+# the pin and with the command's spelling.
+rustup_line = lambda do |verb|
+  line = text[/^ *rustup #{verb} [^\n]*\n/] or abort "mutation #{name}: no `rustup #{verb}` line"
+  value_next = false
+  release = line.split.drop(1 + verb.split.length).find do |word|
+    if value_next
+      value_next = false
+    elsif word.start_with?("-")
+      value_next = %w[--profile -c --component -t --target].include?(word)
+      false
+    else
+      true
+    end
+  end
+  abort "mutation #{name}: `rustup #{verb}` names no exact release" unless release.to_s.match?(/\A[0-9]+(?:\.[0-9]+)+\z/)
+  [line, release]
+end
+
+# `line` with the release it names swapped for `to`.
+swap = lambda do |line, release, to|
+  line.sub(/(?<= )#{Regexp.escape(release)}(?=[ \n])/) { to }
+end
+
+# `line` continued after its `rustup` word onto a further-indented line.
+continued = lambda do |line|
+  line.sub(/\A( *)rustup /) { "#{Regexp.last_match(1)}rustup \\\n#{Regexp.last_match(1)}  " }
 end
 
 case name
@@ -148,33 +174,55 @@ when "publish-action-whole-context"
 # The same three edits break release.yml, sweep.yml and sweep-full.yml, which
 # are held to ci.yml's pin as well.
 when "toolchain-stable", "release-stable"
-  once.("rustup toolchain install #{pinned.("toolchain install")} ", "rustup toolchain install stable ")
+  line, release = rustup_line.("toolchain install")
+  once.(line, swap.(line, release, "stable"))
 when "toolchain-other-version", "sweep-other-version"
-  once.("rustup toolchain install #{pinned.("toolchain install")} ", "rustup toolchain install 1.98.0 ")
+  line, release = rustup_line.("toolchain install")
+  once.(line, swap.(line, release, "1.98.0"))
 when "default-stable", "sweep-full-default-stable", "ci-default-stable"
-  once.("rustup default #{pinned.("default")}\n", "rustup default stable\n")
+  line, release = rustup_line.("default")
+  once.(line, swap.(line, release, "stable"))
 # A backslash at a line's end continues the command: the shell runs these as
 # `rustup toolchain install stable ...` and `rustup default stable`.
 when "release-continued-stable"
-  once.("          rustup toolchain install #{pinned.("toolchain install")} ",
-        "          rustup \\\n            toolchain install stable ")
+  line, release = rustup_line.("toolchain install")
+  once.(line, swap.(continued.(line), release, "stable"))
 when "sweep-continued-default-stable"
-  once.("          rustup default #{pinned.("default")}\n", "          rustup \\\n            default stable\n")
+  line, release = rustup_line.("default")
+  once.(line, swap.(continued.(line), release, "stable"))
 # ci.yml's own pin: a second install on its install line, after `;`, and a
 # ci.yml with no mapping in it at all.
 when "ci-second-install"
-  line = text[/^ *rustup toolchain install #{Regexp.escape(pinned.("toolchain install"))} [^\n]*\n/]
+  line, = rustup_line.("toolchain install")
   once.(line, line.chomp + "; rustup toolchain install stable\n")
 when "ci-empty" then text = "# ci.yml, emptied to one comment\n"
 when "ci-null" then text = "null\n"
+# The second review's four: what the shell runs as rustup, written so that a
+# reader of words would miss it -- quoted words, `override`, a ` # ` inside a
+# quoted argument ahead of the command, and the word itself split by a
+# backslash-newline. Each must be refused or read, never read past.
+when "ci-quoted-default"
+  line, = rustup_line.("default")
+  once.(line, line.chomp + "; rustup \"default\" \"stable\"\n")
+when "ci-override-quoted"
+  line, = rustup_line.("default")
+  once.(line, line.chomp + "; rustup override set \"stable\"\n")
+when "ci-comment-hidden"
+  line, = rustup_line.("default")
+  once.(line, line.chomp + "; printf '%s\\n' ' # setup'; rustup default stable\n")
+when "ci-split-identifier"
+  line, = rustup_line.("default")
+  indent = line[/\A */]
+  once.(line, "#{line}#{indent}rus\\\n#{indent}tup default stable\n")
 # Not mutants: the pin spelt another way the shell runs the same, which the
 # check must pass -- options before the toolchain, and a continued default.
 when "install-options-first"
-  pin = pinned.("toolchain install")
-  once.("rustup toolchain install #{pin} --profile minimal", "rustup toolchain install --profile minimal #{pin}")
+  line, release = rustup_line.("toolchain install")
+  options = line.split.drop(3) - [release]
+  once.(line, "#{line[/\A */]}rustup toolchain install #{options.join(" ")} #{release}\n")
 when "default-continued"
-  pin = pinned.("default")
-  once.("          rustup default #{pin}\n", "          rustup \\\n            default #{pin}\n")
+  line, = rustup_line.("default")
+  once.(line, continued.(line))
 else abort "mutation #{name}: unknown"
 end
 
@@ -246,7 +294,11 @@ for row in \
 	"ci-default-stable|ci.yml makes the floating channel stable its default|ci.yml" \
 	"ci-second-install|ci.yml's \`rustup toolchain install\` commands name 2 toolchains|ci.yml" \
 	"ci-empty|ci.yml is not a mapping of jobs|ci.yml" \
-	"ci-null|ci.yml is not a mapping of jobs (it loads as nil)|ci.yml"; do
+	"ci-null|ci.yml is not a mapping of jobs (it loads as nil)|ci.yml" \
+	"ci-quoted-default|ci.yml: unrecognised rustup usage \`rustup \"default\" \"stable\"\`|ci.yml" \
+	"ci-override-quoted|ci.yml: unrecognised rustup usage \`rustup override set \"stable\"\`|ci.yml" \
+	"ci-comment-hidden|ci.yml makes the floating channel stable its default (\`rustup default stable\`)|ci.yml" \
+	"ci-split-identifier|ci.yml makes the floating channel stable its default (\`rustup default stable\`)|ci.yml"; do
 	name="${row%%|*}"
 	problem="${row#*|}"
 	target=preview.yml
