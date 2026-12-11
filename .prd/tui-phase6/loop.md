@@ -41,43 +41,60 @@ Oracle pin: `fx v0.0.20` (`1da8221ca`, executable sha256 `76a259490ded4102280618
 | 0c | `REPIN-V0.0.20` | open | `S` | `p6/repin-v0.0.20` | Oracle to fx v0.0.20; the three `inventory.py` changes; `capture.sh` reports; ledger normalizations; the 29 broken scenarios; `settings-scrollback` replaced + the `✗ usage: /settings` negative check; owner `[[cause]]` rows for the scenarios `delta-v0.0.20.md` §2 lists. Branches from `main` after 0a. |
 | later | `TOOLCHAIN-BUMP` | queued | | `p6/toolchain-bump` | Pin to 1.100+ (1.100.1 measured clean at `2e84fe75`); first free slot after 0c merges, its own train. |
 
-Round 0 holds one worker at a time, so a Round 1 worker may start beside it; no feature train merges before 0c does, so the sweep tracks v0.0.20 before the first feature merge (`07:27`).
+Round 0 holds one worker at a time, so a Round 1 worker may start beside it; no feature train merges before 0c does, so the sweep tracks v0.0.20 before the first feature merge (`07:28`).
 
 ## Round 1 — the first two workers: M2-1 and T3-1
 
 | WU | Status | Tag | Branch | Owned files | Goal | Train |
 |---|---|---|---|---|---|---|
-| `M2-1` | open | | `p6/m2-1-fuzzy-match` | `src/tui/fuzzy_match.rs`, `src/tui/model_search.rs` | R1–R12 ordered-subsequence matcher (`Ranking`, `Filter`, `/mdl` -> `/model`). | M-1 (leaves alone: M2-2..M2-4 wait on it) |
-| `T3-1` | open | `S` | `p6/t3-1-sanitize-mask` | `src/tui/sanitize.rs`, `src/tui/{bridge,statusline,drawn_wider,notice}.rs` | Canonical `terminal_safe`, multi-line/table/URL secret masking incl. a URL joined without a space (S5), `!` -> `⚠`. | S-1 (leaves alone: M2-5, T3-* wait on it) |
+| `M2-1` | open | | `p6/m2-1-fuzzy-match` | `src/tui/fuzzy_match.rs`, `src/tui/model_search.rs` | R1–R12 ordered-subsequence matcher (`Ranking`, `Filter`, `/mdl` -> `/model`). | `M1` (leaves alone: M2-2..M2-4 wait on it) |
+| `T3-1` | open | `S` | `p6/t3-1-sanitize-mask` | `src/tui/sanitize.rs`, `src/tui/{bridge,statusline,drawn_wider,notice}.rs` | Canonical `terminal_safe`, multi-line/table/URL secret masking incl. a URL joined without a space (S5), `!` -> `⚠`. | `S` (leaves alone: M2-5, T3-* wait on it) |
 
 ## Round 2 — C5-1 and C5-2 (one S train)
 
 | WU | Status | Tag | Branch | Owned files | Goal | Train |
 |---|---|---|---|---|---|---|
-| `C5-1` | queued | `S` | `p6/c5-1-perm-deny-webfetch` | `src/permission/rules.rs`, `src/tools/mod.rs` | Tool-name deny at admission; `web_fetch` wildcard `deny`/`ask`. | S-2 |
-| `C5-2` | queued | `S` | `p6/c5-2-url-secret-cloexec` | `src/url_authority.rs`, `src/secret.rs`, `src/gateway/mod.rs`, `src/process.rs` | URL authority guard, invalid gateway URL warning, zero-on-drop secrets + quoted-key wipe (S4), `CLOEXEC` test. | S-2 |
+| `C5-1` | queued | `S` | `p6/c5-1-perm-deny-webfetch` | `src/permission/rules.rs`, `src/tools/mod.rs` | Tool-name deny at admission; `web_fetch` wildcard `deny`/`ask`. | `S` (C5-1 + C5-2) |
+| `C5-2` | queued | `S` | `p6/c5-2-url-secret-cloexec` | `src/url_authority.rs`, `src/secret.rs`, `src/gateway/mod.rs`, `src/process.rs` | URL authority guard, invalid gateway URL warning, zero-on-drop secrets + quoted-key wipe (S4), `CLOEXEC` test. | `S` (C5-1 + C5-2) |
 
-After S-2: the `S` foundations preview.
+After that train: the `S` foundations preview.
 
 ---
 
-## Queue — Round 3 on (two workers per step, top to bottom; trains per epic)
+## Queue — every step (≤2 workers; the trains listed leave when the step ends)
 
-| Epic | Dispatch steps (`·` = next step) | Trains (≤4, one epic each) | Preview |
+| Step | Workers | Trains leaving (epic: units) | Preview after |
 |---|---|---|---|
-| Menus `M` | A4-2, M2-6 · M2-2, M2-3 · M2-4, M2-5 · SH-M | M-2 A4-2 + M2-6 · M-3 M2-2 + M2-3 + M2-4 + M2-5 · M-4 SH-M | after M-4 |
-| Theme `TC` | TC-1, TC-6 · TC-2, T3-4 · TC-3, C5-3 · TC-8, C5-5 · SH-TC | TC-A TC-1 + TC-6 · TC-B TC-2 + T3-4 · TC-C TC-3 + C5-3 · TC-D TC-8 + C5-5 · TC-E SH-TC | after TC-E |
-| Transcript `T3` | T3-3, T3-5 · T3-2, T3-6 · T3-7, T3-8 · T3-9, T3-10 · SH-T3 | T-A T3-3 + T3-5 + T3-2 + T3-6 · T-B T3-7 + T3-8 + T3-9 + T3-10 · T-C SH-T3 | after T-C |
-| CLI `C` + Runtime `RT` (one queue: they share `src/{cli,app,output}.rs`) | C5-7, A4-4 · C5-8, A4-5 · A4-1, A4-8 · A4-3, A4-9 · A4-10, A4-11 · A4-6, SH-RT | C-A C5-7 · C-B C5-8 · R-A A4-4 · R-B A4-5 + A4-1 + A4-8 · R-C A4-3 + A4-9 · R-D A4-10 + A4-11 · R-E A4-6 + SH-RT | `C` after C-B; `RT` after R-E |
-| Gated | as each gate clears: A4-7 (`D-A4-1`), C5-6 (`D1`, `D6`), C5-9 (`D6`, `D9`), C5-10 (`D7`), C5-11 (`D4`, `D5`), CTL-1 (`D-CTL`) | per gate | per gate |
+| 1 | M2-1, T3-1 | `M1`: M2-1 · `S`: T3-1 | |
+| 2 | C5-1, C5-2 | `S`: C5-1 + C5-2 | `S` |
+| 3 | A4-2, M2-6 | `M1`: A4-2 + M2-6 | |
+| 4 | M2-2, M2-3 | `M1`: M2-2 | |
+| 5 | SH-M1, M2-4 | `M1`: SH-M1 | `M1` |
+| 6 | M2-5, TC-1 | `M2`: M2-3 + M2-4 + M2-5 · `TC1`: TC-1 | |
+| 7 | SH-M2, TC-2 | `M2`: SH-M2 | `M2` |
+| 8 | T3-4, TC-6 | `TC1`: TC-2 + T3-4 | |
+| 9 | TC-3, C5-3 | `TC1`: TC-3 + C5-3 · `TC2`: TC-6 | |
+| 10 | SH-TC1, TC-8 | `TC1`: SH-TC1 | `TC1` |
+| 11 | C5-5, T3-3 | `TC2`: TC-8 + C5-5 | |
+| 12 | SH-TC2, T3-5 | `TC2`: SH-TC2 | `TC2` |
+| 13 | T3-2, T3-6 | `T3A`: T3-3 + T3-5 + T3-2 + T3-6 | |
+| 14 | SH-T3A, T3-8 | `T3A`: SH-T3A | `T3A` |
+| 15 | T3-7, T3-9 | — | |
+| 16 | T3-10, C5-7 | `T3B`: T3-7 + T3-8 + T3-9 + T3-10 · `C`: C5-7 | |
+| 17 | SH-T3B, A4-4 | `T3B`: SH-T3B · `RT1`: A4-4 | `T3B` |
+| 18 | C5-8, A4-5 | `C`: C5-8 | `C` |
+| 19 | A4-1, A4-8 | `RT1`: A4-5 + A4-1 · `RT2`: A4-8 | |
+| 20 | A4-3, A4-9 | `RT1`: A4-3 · `RT2`: A4-9 | |
+| 21 | A4-10, A4-11 | `RT1`: A4-11 · `RT2`: A4-10 | |
+| 22 | A4-6, SH-RT2 | `RT1`: A4-6 · `RT2`: SH-RT2 | `RT2` |
+| 23 | SH-RT1 | `RT1`: SH-RT1 | `RT1` |
+| gated | as each gate clears: A4-7 (`D-A4-1`), C5-6 (`D1`, `D6`), C5-9 (`D6`, `D9`), C5-10 (`D7`), C5-11 (`D4`, `D5`), CTL-1 (`D-CTL`) | per gate | per gate |
 
-Each step needs its units' dependencies merged (`ssot.md` Depends columns) and no file shared with an unmerged unit (`ssot.md` §Ownership rules); the trains listed for a step leave when it ends. Checked by script 2026-12-11: no step or train pairs two owners of a file, every dependency merges first, every train stays in one epic.
+TOOLCHAIN-BUMP takes the first free worker slot after REPIN-V0.0.20 merges (it touches only workflow toolchain lines). Each step needs its units' dependencies merged (`ssot.md` Depends columns) and no file shared with an unmerged unit (`ssot.md` §Ownership rules). Checked by script 2026-12-11: no step or train pairs two owners of a file, every dependency merges first, every train stays in one epic of ≤7 units, one shell slice open at a time.
 
----
+## Open decision gates (blocking only the gated lane)
 
-## Open decision gates (not blocking Lane 0, `S`, Menus, Theme, Transcript, CLI or Runtime)
-
-Ask the user in one batch before the gated lane (`ssot.md` §Decision Gates; `07:57`):
+Ask the user in one batch before the gated lane (`ssot.md` §Decision Gates; `07:58`):
 - `D1` (`xfx setup` -> `xfx provider` vs keep `xfx setup`)
 - `D-A4-1` (`/trust` per-entry SHA-256 binding vs `enableAllProjectMcpServers`; status quo holds)
 - `D6` (usage exit `2`, `doctor` exit `1`)
