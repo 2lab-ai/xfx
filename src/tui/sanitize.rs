@@ -354,7 +354,18 @@ fn show_url(url: &str, depth: usize, values: &mut SecretValues) -> String {
         return bad.into();
     }
     let body = &url[start..];
-    let end = body.find(['/', '?', '#']).unwrap_or(body.len());
+    let mut end = body.find(['/', '?', '#']).unwrap_or(body.len());
+    // An embedded URL with no path may end at the following outer field.
+    // Never split a possible authority before the last user-info delimiter.
+    if depth != 0 {
+        let authority = &body[..end];
+        let host_start = authority.rfind('@').map_or(0, |at| at + 1);
+        if let Some(n) = authority[host_start..].find('&') {
+            if authority.contains('@') || !body.contains('@') {
+                end = host_start + n;
+            }
+        }
+    }
     let (authority, rest) = body.split_at(end);
     let mut out = url[..start].to_string();
     let host = if let Some((user, host)) = authority.rsplit_once('@') {
@@ -391,7 +402,15 @@ fn show_url(url: &str, depth: usize, values: &mut SecretValues) -> String {
         let field = &head[at..];
         let n = field.find(['/', '?', '#', '&', ';']).unwrap_or(field.len());
         let segment = &field[..n];
-        if let Some((key, value)) = segment.split_once('=').filter(|(k, _)| credential_key(k)) {
+        // A nested field can start after an earlier '=' in the segment.
+        let mut start = 0;
+        let sensitive = segment.match_indices('=').find_map(|(i, _)| {
+            let secret = credential_key(&segment[start..i]);
+            start = i + 1;
+            secret.then_some(i)
+        });
+        if let Some(i) = sensitive {
+            let (key, value) = (&segment[..i], &segment[i + 1..]);
             out.push_str(key);
             out.push_str("=[redacted]");
             values.add(value);
@@ -418,14 +437,18 @@ fn show_url(url: &str, depth: usize, values: &mut SecretValues) -> String {
     out
 }
 
+/// Do not consider an apostrophe a hard delimiter. It may belong to
+/// userinfo and a later chunk may supply the '@' that closes that field.
+fn url_extent(text: &str) -> usize {
+    text.find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '\x60' | '|' | '"'))
+        .unwrap_or(text.len())
+}
+
 fn url_end(text: &str) -> usize {
-    let end = text
-        .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '`' | '|' | '"' | '\''))
-        .unwrap_or(text.len());
-    let raw = &text[..end];
+    let raw = &text[..url_extent(text)];
     // Preserve Markdown delimiters and sentence punctuation, including
     // balanced parentheses in the target.
-    let mut end = raw.trim_end_matches(['.', ',', '!', ';']).len();
+    let mut end = raw.trim_end_matches(['.', ',', '!', ';', '\'']).len();
     for (left, right) in [('(', ')'), ('[', ']'), ('{', '}')] {
         let extra = raw
             .matches(right)
@@ -477,14 +500,35 @@ fn variable(value: &str) -> bool {
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-/// First byte, and the closing delimiter when a value is quoted. The
-/// delimiter itself stays in the output, including a JSON-escaped quote.
-fn assignment(text: &str, start: usize, key_end: usize) -> Option<(usize, &str)> {
+const COUNT_NAMES: &[&str] = &[
+    "tokens",
+    "token_count",
+    "input_tokens",
+    "output_tokens",
+    "max_tokens",
+    "total_tokens",
+];
+
+enum Assignment<'a> {
+    Counter(usize),
+    Value {
+        start: usize,
+        quote: &'a str,
+        json: bool,
+    },
+}
+
+/// Both the display and the stream boundary scan must make the same
+/// decision about separators, including immediately adjacent JSON fields.
+fn assignment(text: &str, start: usize, key_end: usize) -> Option<Assignment<'_>> {
     let name = &text[start..key_end];
     if !secret_key(name) {
         return None;
     }
     let rest = &text[key_end..];
+    let json = rest
+        .strip_prefix('"')
+        .is_some_and(|r| r.trim_start().starts_with(':'));
     let rest = rest
         .strip_prefix('"')
         .or_else(|| rest.strip_prefix('\''))
@@ -510,20 +554,17 @@ fn assignment(text: &str, start: usize, key_end: usize) -> Option<(usize, &str)>
     };
     // Numeric usage fields are counters. No other spelling or value
     // earns this exception, including a credential-shaped suffix.
-    let count = raw.trim_start_matches(|c: char| c.is_ascii_digit() || c == ',');
-    if count.len() < raw.len()
-        && (count.is_empty() || count.starts_with([' ', '\t', '\r', '\n', ';', '}']))
-        && matches!(
-            name.to_ascii_lowercase().as_str(),
-            "tokens"
-                | "token_count"
-                | "input_tokens"
-                | "output_tokens"
-                | "max_tokens"
-                | "total_tokens"
-        )
+    if raw.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        && COUNT_NAMES.iter().any(|n| name.eq_ignore_ascii_case(n))
     {
-        return None;
+        let digits = raw
+            .bytes()
+            .take_while(|&b| b.is_ascii_digit() || (!json && b == b','))
+            .count();
+        let suffix = &raw[digits..];
+        if suffix.is_empty() || suffix.starts_with([' ', '\t', '\r', '\n', ';', '}', ']', ',']) {
+            return Some(Assignment::Counter(text.len() - suffix.len()));
+        }
     }
     let quote = ["\\\"", "\"", "'"]
         .into_iter()
@@ -539,15 +580,24 @@ fn assignment(text: &str, start: usize, key_end: usize) -> Option<(usize, &str)>
     } else {
         quote
     };
-    Some((at, outer))
+    Some(Assignment::Value {
+        start: at,
+        quote: outer,
+        json,
+    })
 }
 
-fn value_end(text: &str, start: usize, quote: &str) -> usize {
+fn value_end(text: &str, start: usize, quote: &str, json: bool) -> usize {
     let mut at = start;
     while at < text.len() {
         let rest = &text[at..];
         if quote.is_empty() {
-            if rest.starts_with(char::is_whitespace)
+            if !json && (rest.starts_with("\\ ") || rest.starts_with("\\\t")) {
+                at += 2;
+                continue;
+            }
+            if (json && rest.starts_with([',', '}', ']']))
+                || rest.starts_with(char::is_whitespace)
                 || line_break(rest).is_some()
                 || rest.starts_with(['"', '\'', '`', '|'])
                 || rest.starts_with("\\\"")
@@ -574,18 +624,26 @@ fn attached_end(text: &str, mut at: usize, mut add: impl FnMut(usize, usize)) ->
             .find(|q| rest.starts_with(q))
         {
             let start = at + q.len();
-            let stop = value_end(text, start, q);
+            let stop = value_end(text, start, q, false);
             if start != stop {
                 add(start, stop);
             }
             at = stop + if stop == text.len() { 0 } else { q.len() };
         } else {
-            let n = rest.bytes().take_while(|&b| secret_byte(b)).count();
-            if n == 0 {
+            let start = at;
+            while let Some(c) = text[at..].chars().next() {
+                if text[at..].starts_with("\\ ") || text[at..].starts_with("\\\t") {
+                    at += 2;
+                } else if c.is_whitespace() || (c.is_ascii() && !secret_byte(c as u8)) {
+                    break;
+                } else {
+                    at += c.len_utf8();
+                }
+            }
+            if start == at {
                 break;
             }
-            add(at, at + n);
-            at += n;
+            add(start, at);
         }
     }
     at
@@ -598,7 +656,12 @@ fn has_attachment(rest: &str, quote: &str) -> bool {
         return false;
     }
     rest.starts_with(['\'', '"'])
-        || (!quote.is_empty() && rest.as_bytes().first().is_some_and(|&b| secret_byte(b)))
+        || (!quote.is_empty()
+            && (rest.starts_with("\\ ")
+                || rest.starts_with("\\\t")
+                || rest.chars().next().is_some_and(|c| {
+                    !c.is_whitespace() && (!c.is_ascii() || secret_byte(c as u8))
+                })))
 }
 
 /// A new assignment may start in the first run after the break, e.g.
@@ -622,7 +685,11 @@ fn settled(text: &str, mut at: usize, quoted: bool) -> Option<usize> {
             let rest = rest.strip_prefix("\\t").unwrap_or(rest);
             let len = rest.bytes().take_while(|&b| secret_byte(b)).count();
             if len == 0 {
-                return None;
+                // An empty next line ends wrapping. A trailing escape may
+                // still become a continuation in the next provider event.
+                return (!rest.is_empty()
+                    && (!rest.starts_with('\\') || line_break(rest).is_some()))
+                .then_some(at);
             }
             if new_secret(rest) {
                 // The scanner needs the line break as a word boundary.
@@ -696,14 +763,21 @@ fn mask_values<'r>(text: &'r str, values: &mut SecretValues) -> Cow<'r, str> {
         let boundary = at == copied || key_start(text, at);
         if boundary && key_byte(bytes[at]) {
             let end = at + rest.bytes().take_while(|&b| key_byte(b)).count();
-            if let Some((start, quote)) = assignment(text, at, end) {
-                let stop = value_end(text, start, quote);
+            if let Some(found) = assignment(text, at, end) {
+                let (start, quote, json) = match found {
+                    Assignment::Counter(to) => {
+                        at = to;
+                        continue;
+                    }
+                    Assignment::Value { start, quote, json } => (start, quote, json),
+                };
+                let stop = value_end(text, start, quote, json);
                 let closed = text[stop..].starts_with(quote);
                 let after = if closed { stop + quote.len() } else { stop };
                 let value = &text[start..stop];
-                let attached = has_attachment(&text[after..], quote);
+                let attached = !json && has_attachment(&text[after..], quote);
                 let pure = closed && quote != "'" && !attached && variable(value);
-                if !pure && (!value.is_empty() || line_break(&text[stop..]).is_some()) {
+                if !pure && (attached || !value.is_empty() || line_break(&text[stop..]).is_some()) {
                     out.push_str(&text[copied..start]);
                     out.push_str(REDACTED);
                     values.add(value);
@@ -803,9 +877,10 @@ fn ready(text: &str) -> usize {
         }
         if rest.starts_with(['h', 'H']) {
             if scheme(rest).is_some() {
-                let Some(stop) = rest.find(char::is_whitespace) else {
+                if url_extent(rest) == rest.len() {
                     return at;
-                };
+                }
+                let stop = url_end(rest);
                 let url = &rest[..stop];
                 if url.contains('=') && line_break(&rest[stop..]).is_some() {
                     let Some(end) = settled(text, at + stop, false) else {
@@ -834,8 +909,20 @@ fn ready(text: &str) -> usize {
             {
                 return at;
             }
-            if rest.starts_with("-----BEGIN ") {
-                return at;
+            if let Some(block) = rest.strip_prefix("-----BEGIN ") {
+                let Some((label, body)) = block.split_once("-----") else {
+                    return at;
+                };
+                if label.ends_with("PRIVATE KEY") {
+                    let footer = format!("-----END {label}-----");
+                    let Some(close) = body.find(&footer) else {
+                        return at;
+                    };
+                    at = text.len() - body.len() + close + footer.len();
+                } else {
+                    at = text.len() - body.len();
+                }
+                continue;
             }
             if let Some(prefix) = ISSUERS.iter().find(|p| rest.starts_with(**p)) {
                 let stop = at
@@ -855,11 +942,21 @@ fn ready(text: &str) -> usize {
                 let name = &rest[..n];
                 let after = rest[n..].trim_start_matches(['"', '\'', ' ', '\t']);
                 let sensitive = secret_key(name);
-                if let Some((start, quote)) = assignment(text, at, at + n) {
-                    let stop = value_end(text, start, quote);
+                if let Some(found) = assignment(text, at, at + n) {
+                    let (start, quote, json) = match found {
+                        Assignment::Counter(to) => {
+                            if to == text.len() {
+                                return at;
+                            }
+                            at = to;
+                            continue;
+                        }
+                        Assignment::Value { start, quote, json } => (start, quote, json),
+                    };
+                    let stop = value_end(text, start, quote, json);
                     let closed = text[stop..].starts_with(quote);
                     let after = stop + if closed { quote.len() } else { 0 };
-                    let tail = if has_attachment(&text[after..], quote) {
+                    let tail = if !json && has_attachment(&text[after..], quote) {
                         attached_end(text, after, |_, _| {})
                     } else {
                         after
@@ -875,6 +972,22 @@ fn ready(text: &str) -> usize {
                     None
                 };
                 if n == rest.len() && !sensitive {
+                    if COUNT_NAMES
+                        .iter()
+                        .copied()
+                        .chain([
+                            "proxy-authorization",
+                            "authorization",
+                            "database_url",
+                            "passwd",
+                        ])
+                        .any(|p| {
+                            p.get(..n)
+                                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(name))
+                        })
+                    {
+                        keep = Some(at);
+                    }
                     // Names such as MY_API_KEY can start long before the
                     // sensitive part. Retain only the undecided suffix.
                     for p in
@@ -1156,5 +1269,90 @@ mod tests {
         seen.push_str(&stream.push("Next paragraph.\n"));
         assert_eq!(seen, "API_KEY='[redacted]' here\nNext paragraph.\n");
         assert_eq!(stream.finish(), "");
+    }
+
+    #[test]
+    fn a_change_of_chunk_never_changes_key_or_url_boundaries() {
+        for (raw, hidden, keep) in [
+            (
+                r#"{"url":"https://a.test","token": "CANARY99","ok":true}"#,
+                "CANARY99",
+                r#""ok":true"#,
+            ),
+            (
+                "Proxy-Authorization: Basic CANARY99 done",
+                "CANARY99",
+                "done",
+            ),
+            ("TOKEN=''CANARY99 ok", "CANARY99", "ok"),
+            ("TOKEN='a'한글CANARY99 done", "CANARY99", "done"),
+            (r#"TOKEN="part"\ CANARY99 ok"#, "CANARY99", "ok"),
+            ("https://u:can'ary@b.test/path done", "'ary", "done"),
+            (
+                "https://a.test/?next=https://b.test/?n=1=sig=CANARY99&ok=1",
+                "CANARY99",
+                "ok=1",
+            ),
+            ("https://a.test/?a=1=%74oken=CANARY99", "CANARY99", "a=1="),
+            (
+                "https://example.test/?next=https://b.test&ok=1",
+                REDACTED,
+                "&ok=1",
+            ),
+            ("input_tokens: 123 out", REDACTED, "123"),
+            (
+                r#"{"input_tokens":123,"output_tokens":25}"#,
+                REDACTED,
+                r#"123,"output_tokens":25}"#,
+            ),
+            (r#"{"password":123,"ok":true}"#, "123", r#","ok":true}"#),
+        ] {
+            let expected = reply(raw);
+            assert!(
+                !expected.contains(hidden) && expected.contains(keep),
+                "{raw} -> {expected}"
+            );
+            for split in (0..=raw.len()).filter(|i| raw.is_char_boundary(*i)) {
+                let mut stream = ReplyStream::default();
+                let displayed =
+                    stream.push(&raw[..split]) + &stream.push(&raw[split..]) + &stream.finish();
+                assert_eq!(displayed, expected, "cut {split} in {raw}");
+            }
+            let mut stream = ReplyStream::default();
+            let mut seen = String::new();
+            for c in raw.chars() {
+                seen.push_str(&stream.push(&c.to_string()));
+            }
+            seen.push_str(&stream.finish());
+            assert_eq!(seen, expected, "character stream of {raw}");
+        }
+    }
+
+    #[test]
+    fn completed_credentials_and_counters_release_later_paragraphs_before_the_limit() {
+        let key = "PRIVATE KEY";
+        let pem = format!("-----BEGIN {key}-----\nCANARY99\n-----END {key}-----\n");
+        let public = "-----BEGIN PUBLIC KEY-----\nPUBLIC\n-----END PUBLIC KEY-----\n";
+        for prefix in [
+            "API_KEY=CANARY99\n\n",
+            "tokens: 123 in · 45 out\n",
+            &pem,
+            public,
+        ] {
+            let mut stream = ReplyStream::default();
+            let mut visible = stream.push(prefix);
+            visible.push_str(&stream.push("Normal paragraph.\n\n"));
+            assert!(visible.contains("Normal paragraph."), "{prefix}: {visible}");
+            assert!(!visible.contains("CANARY99"));
+            if prefix == public {
+                assert!(visible.contains("PUBLIC KEY"));
+            }
+            for _ in 0..90 {
+                visible.push_str(&stream.push(&("ordinary ".repeat(90) + "\n")));
+            }
+            visible.push_str(&stream.push("SAFE-DONE\n"));
+            visible.push_str(&stream.finish());
+            assert!(visible.ends_with("SAFE-DONE\n"));
+        }
     }
 }

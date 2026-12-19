@@ -32829,7 +32829,7 @@ mod tests {
         assert!(
             painted.iter().any(|row| row
                 == &format!(
-                    "{label}! {label}permissions:{body} mode set to full access",
+                    "{label}⚠ {label}permissions:{body} mode set to full access",
                     label = PALETTE.notice_label(),
                     body = PALETTE.notice()
                 )),
@@ -51161,7 +51161,7 @@ mod tests {
                 "  held while it was dark".to_string(),
                 String::new(),
                 format!(
-                    "{LABEL_LIGHT}! {ENDED}{LABEL_LIGHT}tool:{ENDED}\
+                    "{LABEL_LIGHT}⚠ {ENDED}{LABEL_LIGHT}tool:{ENDED}\
                      {NOTICE_LIGHT} read_file ok{ENDED}"
                 ),
                 String::new(),

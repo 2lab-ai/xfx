@@ -1836,6 +1836,17 @@ impl UiEventSink {
         self.send_prepared(event.made_inert())
     }
 
+    fn send_reply(&self, ready: &str) -> io::Result<()> {
+        // Slice the visible text only after the stream redactor has joined
+        // fragments. Re-scanning slices would lose cross-cut context.
+        if !ready.is_empty() {
+            for piece in slices(ready) {
+                self.send_prepared(UiEvent::Delta(piece.to_owned()))?;
+            }
+        }
+        Ok(())
+    }
+
     fn send_prepared(&self, event: UiEvent) -> io::Result<()> {
         match park_on(send_prepared(&self.events, &self.cancel, event)) {
             Ok(()) => Ok(()),
@@ -1876,13 +1887,7 @@ impl EventSink for UiEventSink {
             Event::AssistantDelta { text } => self.reply.push(text),
             _ => self.reply.finish(),
         };
-        // Size the *visible* text, after any expansion into ASCII escapes.
-        // Re-scanning each slice would lose the redactor's cross-cut context.
-        if !ready.is_empty() {
-            for piece in slices(&ready) {
-                self.send_prepared(UiEvent::Delta(piece.to_owned()))?;
-            }
-        }
+        self.send_reply(&ready)?;
         if let Some(event) = translate(event) {
             self.send(event)?;
         }
@@ -1949,6 +1954,12 @@ impl EventSink for UiEventSink {
     /// arrives after the text of the request it settles and before the next
     /// one's. Its failure dropped, as the hook's contract says.
     fn output_tokens(&mut self, progress: crate::agent::tokens::Progress) {
+        // Settled replaces the running estimate. Deliver any held tail
+        // before that replacement and before the next steering card.
+        if matches!(progress, crate::agent::tokens::Progress::Settled(_)) {
+            let ready = self.reply.finish();
+            let _ = self.send_reply(&ready);
+        }
         let _ = self.send(UiEvent::Output(progress));
     }
 }
@@ -3573,5 +3584,73 @@ mod tests {
             };
             assert_eq!(got, r"API_KEY='[redacted]' detail\u{e0000}");
         }
+    }
+
+    #[test]
+    fn the_last_display_bytes_arrive_before_settlement_and_a_steer() {
+        use crate::agent::tokens::Progress;
+        for (delta, expected) in [
+            ("hello world", "hello world"),
+            ("TOKEN=FICTIONAL", "TOKEN=[redacted]"),
+        ] {
+            let (tx, mut rx) = tokio::sync::mpsc::channel(UI_EVENTS);
+            let mut sink = UiEventSink::new(tx, CancellationToken::new());
+            sink.emit(&Event::AssistantDelta { text: delta.into() })
+                .unwrap();
+            sink.output_tokens(Progress::Settled(40));
+            sink.steered(&[crate::agent::Steer {
+                id: 17,
+                text: "next".into(),
+            }]);
+            sink.emit(&Event::Final {
+                output: delta.into(),
+            })
+            .unwrap();
+            let mut shown = String::new();
+            while let Ok(event) = rx.try_recv() {
+                match event {
+                    UiEvent::Delta(text) => shown.push_str(&text),
+                    UiEvent::Output(Progress::Settled(40)) => {
+                        assert_eq!(shown, expected);
+                        assert_eq!(rx.try_recv().unwrap(), UiEvent::Steered { ids: vec![17] });
+                        assert!(rx.try_recv().is_err(), "late delta after a steer");
+                        shown.clear();
+                        break;
+                    }
+                    _ => panic!("expected a delta or settlement"),
+                }
+            }
+            assert!(shown.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_provisional_count_does_not_end_a_partial_credential() {
+        use crate::agent::tokens::Progress;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(UI_EVENTS);
+        let mut sink = UiEventSink::new(tx, CancellationToken::new());
+        sink.emit(&Event::AssistantDelta {
+            text: "TOKEN=UN".into(),
+        })
+        .unwrap();
+        sink.output_tokens(Progress::Unshown(7));
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            UiEvent::Output(Progress::Unshown(7))
+        );
+        assert!(rx.try_recv().is_err());
+        sink.emit(&Event::AssistantDelta {
+            text: "FINISHED".into(),
+        })
+        .unwrap();
+        sink.output_tokens(Progress::Settled(40));
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            UiEvent::Delta("TOKEN=[redacted]".into())
+        );
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            UiEvent::Output(Progress::Settled(40))
+        );
     }
 }

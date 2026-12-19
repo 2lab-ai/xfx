@@ -5329,7 +5329,7 @@ mod tests {
         assert!(
             records[1]
                 .body
-                .starts_with("provider: gateway \u{b7} model: vendor/ model \u{b7} "),
+                .starts_with("provider: gateway \u{b7} model: vendor/\\x1bmodel \u{b7} "),
             "{:?}",
             records[1].body
         );
