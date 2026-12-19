@@ -1,4 +1,5 @@
-# D3: the /provider picker (alias /setup). Both binaries start on the Gateway
+# Keep the old snap IDs so CI checks the same pairs across the migration.
+# D3: the /provider picker and the retired /setup alias. Both binaries start on the Gateway
 # with the harness's fake key, the profile naming fake/model-a, and no process
 # model override, so a commit writes the profile rather than under a shadow.
 # fx's sign-in columns (method, key source, team) are gated for xfx (#88): its
@@ -29,6 +30,7 @@ snap setup-typed
 key Enter
 wait 1.2
 snap setup-open
+fx: expectrow setup-open ✗ command: /setup was removed; use /provider
 key Escape
 wait 0.5
 key C-u

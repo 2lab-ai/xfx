@@ -1,8 +1,8 @@
 # xfx — The fx parity program
 
-Status: **in-progress** — adopted 2026-11-03 after a three-engine review (grok-4.7, gpt-6-astra, fable), unanimous at round 5 (APPROVE-WITH-CHANGES; the changes are folded in below). It replaces the one-off phase plan (Phase 4 at `c1db9191`, then a Phase 5) with a release-tracking program.
+Status: in-progress
 
-## The goal, read again
+Adopted 2026-11-03 after a three-engine review (grok-4.7, gpt-6-astra, fable), unanimous at round 5 (APPROVE-WITH-CHANGES; the changes are folded in below). It replaces the one-off phase plan (Phase 4 at `c1db9191`, then a Phase 5) with a release-tracking program.
 
 > 최신 fx랑 비교해서 ui쪽으로 모든 기능 구현하고 기본적으로 최신 fx ui를 그대로 구현해줘
 
@@ -27,7 +27,7 @@ Status: **in-progress** — adopted 2026-11-03 after a three-engine review (grok
 - **Watcher** (after the sweep): a new release is fetched by checksum, pinned by sha256, and diffed release to release — the sweep old-vs-new plus the surface inventory diff, so new commands, keys and screens are found, not only changed ones.
 - **CI:** Phase 4's ship uses the local sweep plus the existing CI. Before the first 0.0.16 feature PR, the sweep runs in CI on one fixed capture runner (macOS arm64) against the 0.0.16 release binary: per PR the gates plus the changed surfaces and a core set; the full sweep in the merge queue and at each epic preview. CI green never replaces the local re-run.
 
-## Phase 4 close-out (P2)
+## Phase 4 close-out (P2) — historical requirements for `c1db9191`
 
 **Preconditions** — decided by the safety and dependencies of the code that ships, not by unit names:
 1. R1 round 2's security half: every registered tool judged against the permission table at admission (fail-closed), M1's MCP admission merged with read-ask and hidden-tool rules.
@@ -45,11 +45,11 @@ The sweep at the final SHA is **run and reported, not passed**: Phase 4's open K
 
 **KEEP/REPLACE:** after the merge, no more `c1db9191` visual rounds on surfaces 0.0.16 replaced (`/mcp` menu, `/status` and `/permissions` as panels, `/usage`, `/cost`); reachable REPLACE code still gets safety and behaviour checks.
 
-## The 0.0.16 delta
+## The 0.0.16 delta — Phase 5 order and continuing review rules
 
-Units are dispatched and reviewed alone (one unit = one worker = one worktree = one review); reviewed units merge to `main` in trains of ≤4 per epic with one dispatcher gate per train, and a unit with an open MUST misses the train (adopted 2026-12-11; Phase 5 already shipped trains 2–16); a preview per epic, at epic done, never mid-epic (a merge to `main` publishes only when it bumps `.github/preview-epoch` to the epic's name: a path filter, plus a preflight gate that re-reads the push's diff for the runs GitHub starts regardless — over 1,000 commits, or a diff that timed out. The bump goes in a small merge, because GitHub does not run a path-filtered workflow whose file falls past the first 3,000 of a diff); no long-lived integration branch. A unit that changes a default-visible surface merges dark or waits until its epic's slice is coherent. Shared hot files have one owner epic at a time. Every unit's done includes its scenarios, its smoke rows, its docs and the public-suitability scan.
+Units are dispatched and reviewed alone (one unit = one worker = one worktree = one review); reviewed units merge to `main` in trains of ≤4 per epic with one dispatcher gate per train, and a unit with an open MUST misses the train (adopted 2026-12-11; Phase 5 merged trains 2–16); a preview per epic, at epic done, never mid-epic (a merge to `main` publishes only when it bumps `.github/preview-epoch` to the epic's name: a path filter, plus a preflight gate that re-reads the push's diff for the runs GitHub starts regardless — over 1,000 commits, or a diff that timed out. The bump goes in a small merge, because GitHub does not run a path-filtered workflow whose file falls past the first 3,000 of a diff); no long-lived integration branch. A unit that changes a default-visible surface merges dark or waits until its epic's slice is coherent. Shared hot files have one owner epic at a time. Every unit's done includes its scenarios, its smoke rows, its docs and the public-suitability scan.
 
-Order — the surfaces a preview user sees as stale go first: **panels, `/effort`, `/fork`** → **MCP v2** (the host menu without sign-in) → **Usage** (first decision point: the local ledger) → **Transcript** → **Lifecycle** → **`@` picker** → **Catalog and questions** → **Sign-in and the updater** (defaults off; only as far as the user's decisions open them). Each epic: at most seven units, a dependency order, preconditions, done evidence and open decisions (detail: `tui-phase5/ssot.md`).
+Order — the surfaces a preview user sees as stale go first: **panels, `/effort`, `/fork`** → **MCP v2** (the host menu without sign-in) → **Usage** (first decision point: the local ledger) → **Transcript** → **Lifecycle** → **`@` picker** → **Catalog and questions** → **Sign-in and the updater** (defaults off; only as far as the user's decisions open them). Each epic: at most seven units, a dependency order, preconditions, done evidence and open decisions (evidence in `tui-phase5/receipts/`).
 
 **Review rounds:** a safety finding has no cap and blocks the merge. A parity finding still open after two rounds on the same diff is fixed, re-split into a new unit, or left unresolved (which blocks that claim's merge) — never turned into an approved divergence by fatigue. Round counts are a throughput metric. **Termination** (adopted 2026-11-04 at round 5 of the P2 security review): reviewers read a frozen tree at the reviewed head, and the brief states the bar and the decided items. A unit closes when both engines return MUST none on the same head in the same round. A MUST needs a precondition the model can create, on a path to the same sink; a precondition only the user can create is a SHOULD unless failing closed is a one-line change. An inferred item is fixed only after a failing test reproduces it, and one that does not reproduce returns to its reviewer. If a unit keeps drawing new plausible items after a self-contained brief, the next step is to put a ship-with-recorded-residual question to the user (a security decision), not another follow-up.
 
@@ -57,7 +57,7 @@ Order — the surfaces a preview user sees as stale go first: **panels, `/effort
 
 Asked only at the point they block, in one batch per point (at most seven, the recommended option first, multiple choice). Nothing blocks Phase 4's close-out or the sweep. The first point is the Usage epic (retiring xfx's local usage ledger loses the llmux usage view). Credentials and phoning home (Codex/Grok/MCP sign-in, the self-updater), network and other agents' disks (skill roots, network skill install, MCP `server/discover`), and making an inert channel live (the OSC 8 allowlist, a saved `@` index) are asked when their epic is dispatched. Reversible implementation choices are decided by the worker.
 
-## Done
+## Done criteria
 
 1. Phase 4 is on `main` and in a preview release, run on the real profile.
 2. The sweep against the delta's pinned release passes its gate (above) with the coverage reported, and the ship reports its lag behind the newest release.
@@ -67,3 +67,16 @@ Asked only at the point they block, in one batch per point (at most seven, the r
 ## Constraints (unchanged)
 
 Preview channel only (no `v*` tag, no stable). Fake credentials and loopback in fixtures; no real credentials in fixtures or public reports. Never restart the user's llmux daemon or touch the user's default tmux server. Captures never reach the browser, clipboard or speakers; fx always runs with `FX_AUTO_UPGRADE=0`. Kill by PID only. Research captures that name local paths stay off pushed branches until sanitized.
+
+## Evidence at `a6703d38` · 2026-12-19
+
+| Scope | Observed | Still requires evidence |
+|---|---|---|
+| Phase 4 | #29 merged at `93f516b5`. The [driver](tui-phase4/loop.md) records 678/917 pairs and 1091/1091 smoke checks at `39546271`. | Reconcile the [earlier evidence](tui-phase4/loop.done.md), final revision, preview, profile run and KEEP gaps individually. Preserve open security and user decisions. |
+| Phase 5 | #102 merged train 16 at `1926c3f1`. Its [partial sweep](tui-phase5/receipts/train-16/sweep-head.md) ran 223 scenarios on `2b78aab6` against v0.0.16. 971/1514 pairs matched directly or after normalization, 501 were unresolved, 12 approved and 30 cascaded. | Reconcile against the integrated head, including [later train checks](tui-phase5/receipts/train-16/README.md). No full pass or post-merge preview is inferred from this subset. |
+| Distribution | Stable `v0.2.0` (#96) and preview `afeaea7cd3e7` (#98) predate #102. #103 and #104 addressed test failures. #105 merged the five-workflow Rust pin. | The first [#106](https://github.com/2lab-ai/xfx/pull/106) run failed on Intel macOS. A rerun was requested. Verify CI, the merge, publication and tap installation independently. |
+| Phase 6 | The [Phase 6 specification](tui-phase6/ssot.md) targets fx v0.0.20, one release behind [v0.0.21](https://github.com/vercel-labs/fx/releases/tag/v0.0.21) on 2026-12-19. The checked-in fetcher and active sweep still use v0.0.16. | Complete the v0.0.20 repin before any feature train merges. Compare v0.0.21 in the next delta. Keep unsupported or unobserved surfaces open. |
+
+[RULES] Capture both binaries at identical dimensions. Attach the original, implementation,
+side-by-side sheet and gap checklist for a UI round. Separate observed UX from source-only
+research. Preserve the xfx identity and independent implementation.

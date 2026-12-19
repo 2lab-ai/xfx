@@ -1,3 +1,7 @@
+# fx v0.0.20 removed /alias. Exercise the refusal and its missing menu row.
+# With arguments, the unknown command is a prompt. Give each such prompt
+# a deterministic answer instead of allowing a Gateway retry to cover /help.
+gateway p5-lifecycle-one-turn.json
 wait 4
 type /alias
 wait 0.5
@@ -5,16 +9,21 @@ snap popup-alias
 key Enter
 wait 1
 snap bare
+fx: expectrow bare ✗ command: Unknown command. Try /help.
 type /alias build
 wait 0.5
 key Enter
 wait 1
+fx: until shown ANSWER-ONE.
 snap name
+fx: expect name ANSWER-ONE.
 type /alias build zig build
 wait 0.5
 key Enter
 wait 1
+fx: until shown ANSWER-TWO.
 snap name-command
+fx: expect name-command ANSWER-TWO.
 type /al
 wait 0.5
 snap popup-al
@@ -29,6 +38,7 @@ wait 1
 type alias
 wait 0.5
 snap help-query-alias
+fx: expect help-query-alias Commands 0
 key C-u
 wait 0.5
 type command

@@ -1,31 +1,60 @@
-# Phase 5 panels: the slash popup typed `/` with v0.0.16's registry, paged
-# through all of it, then filters on the changed rows.
+# v0.0.20 shows five rows at a time. Walk the registry without skipping
+# the sixth row, then filter and keep the refusal for the retired /alias.
 fx: env FX_AUTO_UPGRADE=0
 wait 2
 type /
 wait 1
 snap slash
-key Down Down Down Down Down Down
+key Down Down Down Down
+wait 0.5
+snap down4
+key Down Down
 wait 0.5
 snap down6
-key Down Down Down Down Down Down
+key Down Down
+wait 0.5
+snap down8
+key Down Down Down Down
 wait 0.5
 snap down12
-key Down Down Down Down Down Down
+key Down Down Down Down
+wait 0.5
+snap down16
+key Down Down
 wait 0.5
 snap down18
-key Down Down Down Down Down Down
+key Down Down
+wait 0.5
+snap down20
+key Down Down Down Down
 wait 0.5
 snap down24
-key Down Down Down Down Down Down
+key Down Down Down Down
+wait 0.5
+snap down28
+key Down Down
 wait 0.5
 snap down30
-key Down Down Down Down Down Down
+key Down Down
+wait 0.5
+snap down32
+key Down Down Down Down
 wait 0.5
 snap down36
 key Down Down
 wait 0.5
 snap down38
+key Down Down
+wait 0.5
+snap down40
+key Down Down Down
+wait 0.5
+snap down43
+fx: expect down43 /quit
+fx: expect down43 /trust
+key Down
+wait 0.5
+snap down44
 key Escape
 wait 0.3
 key C-u
@@ -55,6 +84,7 @@ type /alias
 key Enter
 wait 1
 snap alias-run
+fx: expectrow alias-run ✗ command: Unknown command. Try /help.
 type /cost
 key Enter
 wait 1

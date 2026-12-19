@@ -1,37 +1,65 @@
 # xfx — Spec
 
-An unofficial Rust port of the `fx` terminal coding agent (`vercel-labs/fx`, Apache-2.0), pinned to
-`580a0c5da9386317251968c09c1cee69e763487a`. One binary: a bounded agent turn that streams from a
-provider, reads and changes a workspace under a permission authority, and records every turn to a
-resumable log.
+Status: in-progress
 
-Status: **shipped** — `0.1.0`, released 2026-08-24. The `v0.1.0` tag is pushed and is the first
-stable cut; `CHANGELOG.md` dates its `[0.1.0]` section to that day and opens an `[Unreleased]`
-section above it. Two Homebrew formulae, one executable: `2lab-ai/tap/xfx` (stable, from `v*` tags)
-and `2lab-ai/tap/xfx-preview` (rolling, from each merge to `main` that bumps `.github/preview-epoch`). Both install `bin/xfx`, so only one
-can be held at a time, and `xfx status --json` distinguishes them by `build_channel` (`release` vs
-`preview`) rather than by version, which a preview shares with the next release (`0.2.0` since
-2026-11-10); `xfx --version` says both, `xfx 0.2.0 (preview 2026-11-10-0019-<sha12>)`. `README.md` §Install states the
-stable formula conditionally — "once a stable release is published" — because publication is what
-the tag's workflow does, not what the tag alone proves.
+## Product contract at `a6703d38` · 2026-12-19
 
-Three words that are not synonyms, and this document keeps them apart:
+xfx is an independent Rust terminal coding agent. A developer can inspect a proposed change,
+approve or refuse it, and resume a session while retaining terminal scrollback.
+The current problem is drift between the controls a user sees in a released fx and those they
+can actually use in xfx. Reproduce observable UX, including failure, cancellation and recovery.
+Keep xfx's identity and attribution. Copy neither upstream source nor branding.
 
-- **Version** — the semver in `Cargo.toml`, `0.2.0` (`0.1.0` until 2026-11-10). It is the same on
-  every channel and by itself says nothing about which build you hold; the version line adds the
-  channel and the build's id (`docs/parity.md`, `version text`). It also never encodes closeness to upstream `fx`.
-- **Release identifier** — the git tag a stable build is cut from, `v0.1.0`, and the name of the
-  release whose archives Homebrew resolves.
-- **Preview identifier** — the prerelease tag `preview-<date>-<time>-<run>-<attempt>-<sha12>`, which
-  is a *provenance* claim: it names the commit and the run that produced the binary. `CHANGELOG.md`
-  states it directly — a preview's "version is the timestamp of the run that produced it rather than
-  a release number: a preview is a provenance claim, not a version."
+### What exists
 
-So "what version is this" and "what build is this" are different questions, and only the second has a
-useful answer: `build_channel` plus the 12-character `build_revision`.
+- [BUNDLE] `Cargo.toml` specifies `0.2.0`. The stable tag `v0.2.0` points to `35cb4c7a` (#96).
+  The preview tag for #98 points to `afeaea7cd3e7`. Both releases predate #102 and #105.
+  Use `build_channel` and `build_revision` from `xfx status --json` to identify a build
+  when the same package version appears on multiple channels.
+- [BUNDLE] A bare terminal opens the TUI by default, including slash and file pickers,
+  prompt history, approvals and the full transcript. `XFX_TUI=0` selects the line shell.
+  `xfx ask --json` streams JSONL. Gateway and loopback llmux are separate provider choices.
+  See [the advertised surfaces](../docs/parity.md) and [entry points](02-architecture.md).
+- [RULES] Keep `xfx`, `~/.xfx`, `.xfx.json` and `XFX_*` distinct. Never let project settings
+  choose where a prompt is sent. Preserve one-use approvals, fail-closed execution, session
+  compatibility and truthful help. An OS sandbox, direct subscription sign-in, self-updates,
+  live credentials in tests and a new stable release are outside this change.
+- [TARGET] Close the [Phase 6 units](tui-phase6/ssot.md) against fx v0.0.20. The sweep still
+  fetches v0.0.16 at this revision. Keep prior gaps visible and decide gated features separately.
+  The target stays fixed until the [program's pin rules](07-fx-parity-program.md) permit a change.
 
-This document records the currently implemented contract, **not a future target.** The row-by-row
-account of what exists is [`docs/parity.md`](../docs/parity.md); it is not duplicated here.
+### Build identity
+
+The Homebrew formulae `2lab-ai/tap/xfx` and `2lab-ai/tap/xfx-preview` both install
+`bin/xfx`. Select one at a time. A stable release uses a `v*` tag. A preview uses
+`preview-<date>-<time>-<run>-<attempt>-<sha12>` after an epoch change on `main`.
+Record the release asset and installed revision separately from the tag. The semantic
+version measures neither the upstream pin nor the degree of UX parity.
+
+### Acceptance scenarios
+
+1. Launch `xfx` on a PTY, type `/`, select a command, dismiss its menu, resize and quit.
+   Check selection, restored draft, retained scrollback, cursor and original termios.
+   Repeat with `XFX_TUI=0` for the line shell. Pipe a bare invocation and verify the refusal
+   points to `xfx ask`. Subcommands never enter raw mode.
+2. Run a turn against a loopback fake. Deny a proposed edit and verify unchanged bytes.
+   Allow a new edit once, resume and check one recorded result with no reused authority.
+   Check `ask --json` for exactly one terminal event. Check `--no-save` creates no session.
+3. After the repin, compare the same keys at the same size on both binaries. Type `/mdl`
+   and expect `/model`, inspect the overflow count, cancel and check the draft. Test
+   `/settings startup-scrollback on` for `✗ usage: /settings` and unchanged settings.
+   Include sanitized paired captures and a comparison sheet. Preserve unresolved differences.
+4. Run the full pinned sweep for each epic preview. Report coverage, pass rate, exclusions,
+   failures and release lag separately. Verify the tap build's revision and startup on the
+   approved profile with a backup and compatibility check. A merged change alone proves
+   neither publication nor installation.
+
+## Historical baseline · xfx v0.1.0 (2026-08-24)
+
+The remainder records the first stable cut, its original fx reference `580a0c5d` and subsequent
+migration notes. Statements about a line-only shell, six commands, flat settings, deferred
+features, distribution and the old pin apply within that history. Use the contract above for
+the current default and [UPSTREAM.md](../UPSTREAM.md) for the active comparison.
 
 ## Problem
 
@@ -48,7 +76,7 @@ each is a reason this port exists rather than a wrapper:
 3. **The upstream binary owns the names.** A port that installs as `fx`, reads `~/.fx`, and honours
    `.fx.json` cannot be installed next to the thing it is a port of without being able to corrupt it.
 
-## Goals (implemented)
+## Goals implemented in v0.1.0
 
 1. **A behavioral port of the load-bearing loop.** `xfx ask` runs one bounded, multi-step turn:
    ordered assistant text, tool calls executed locally, then exactly one terminal event. `--json`
@@ -77,7 +105,7 @@ each is a reason this port exists rather than a wrapper:
    are traits or injected values. The whole suite, and `scripts/smoke.sh` on a release binary, run
    against fakes on loopback.
 
-## The honesty contract — advertisement is a promise
+## The continuing honesty contract — advertisement is a promise
 
 This is the product's distinguishing property. It is rule 1 of `CONTRIBUTING.md` — introduced there
 as "a rule that is unusual, and it is the first one below" — and the one rule `README.md`
@@ -145,7 +173,7 @@ rule is part of *this* contract rather than a detail of that one:
    prompt is sent to, before or after the migration. That is the property the whole rule exists to
    preserve.
 
-## Non-goals (v0.1.0)
+## Non-goals at v0.1.0
 
 - **Parity.** Not a goal, not a roadmap item, and never a version number.
 - **A full-screen TUI.** The shell is line-oriented by decision (`UPSTREAM.md` deviation #6). The
@@ -163,7 +191,7 @@ rule is part of *this* contract rather than a detail of that one:
 - **A stable library API.** The crate is public so tests can drive it; it is not published.
 - **Windows.** Linux and macOS, x86_64 and aarch64.
 
-## Acceptance (the gate, verified per commit)
+## v0.1.0 acceptance gate
 
 `cargo fmt --check`; `cargo clippy --locked --all-targets -- -D warnings`; `cargo test --locked
 --all-targets`; `cargo build --locked --release`; then `scripts/check-no-stubs.sh`,

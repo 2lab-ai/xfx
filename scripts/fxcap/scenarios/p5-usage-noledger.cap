@@ -25,8 +25,7 @@ keep
 type /quit
 key Enter
 wait 2
-fx: relaunch --resume-last
-xfx: relaunch --resume last
+relaunch --resume last
 wait 4
 snap resumed
 type third question

@@ -24,7 +24,8 @@ wait 4
 # menu.zig:443@481104fd), and `remote` (127.0.0.1:9) keeps retrying, so
 # here it is the full 10 s. The snap is the text once it is up, not a
 # second count 2 s past the 10 (FLAKE-HINT4).
-until shown proj is waiting for approval
+fx: until shown proj waiting for approval · /mcp
+xfx: until shown proj is waiting for approval
 snap show-fixture
 type /mcp show remote
 key Enter
