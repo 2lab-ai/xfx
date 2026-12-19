@@ -27,6 +27,8 @@
 
 pub mod checkpoint;
 pub mod event;
+#[cfg(unix)]
+mod index;
 pub mod prompt_history;
 pub mod store;
 
