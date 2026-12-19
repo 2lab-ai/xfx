@@ -31,9 +31,8 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 
 use crate::gateway::protocol::{Completion, CompletionRequest, RequestOptions};
 use crate::gateway::{
-    build_loopback_client, is_retryable_status, parse_retry_after, read_bounded, transport_failure,
-    CancelToken, DeltaSink, Endpoint, EndpointError, EndpointPolicy, Provider, ProviderError,
-    CANCEL_POLL, MAX_ERROR_BODY_BYTES,
+    build_loopback_client, status_error, transport_failure, CancelToken, DeltaSink, Endpoint,
+    EndpointError, EndpointPolicy, Provider, ProviderError, CANCEL_POLL,
 };
 use futures_util::StreamExt;
 use sse::AnthropicReader;
@@ -173,17 +172,8 @@ impl Provider for LlmuxProvider {
             .await
             .map_err(|err| transport_failure(SUBJECT, &err))?;
 
-        let status = response.status();
-        if !status.is_success() {
-            // Read the header before the body: consuming the response moves it.
-            let retry_after = parse_retry_after(response.headers());
-            return Err(ProviderError::Status {
-                subject: SUBJECT,
-                status: status.as_u16(),
-                body: read_bounded(response, MAX_ERROR_BODY_BYTES).await,
-                retryable: is_retryable_status(status.as_u16()),
-                retry_after,
-            });
+        if !response.status().is_success() {
+            return Err(status_error(response, SUBJECT, &self.cancel, "").await);
         }
 
         let mut reader = AnthropicReader::with_cancel(self.cancel.clone());
