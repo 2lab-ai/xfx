@@ -33,6 +33,12 @@ version = "0.0.16"
 sha256 = "8e6cda2efddb1d116ccc291e678809b3dd0be342fdb84bbdf3c683d179a3c6a2"
 note = "the `fx` entry of the v0.0.16 release asset fx-macos-aarch64.tar.gz, whose sha256 is 2158a8d42e77457a774400d225d9802bb6c0e60a0bb0674a1116bc31252490d6 (.prd/tui-phase4/ssot.md:115: the released binary and its .sha256, no zig 0.17 build)"
 
+[[pin]]
+name = "v0.0.20"
+version = "0.0.20"
+sha256 = "76a259490ded4102280618a0b710cfc16224197c29ca22c68afc24f070a8201c"
+note = "vercel-labs/fx v0.0.20 (1da8221cafc4df7893d5afd78ede6b93f1413837), the fx entry of fx-macos-aarch64.tar.gz, whose sha256 is b0a2a869349ddbbefd6d1002e2a80f14ee89ab9e9d4c310a400fbd6a23260b65"
+
 # --- normalizations ---------------------------------------------------------
 
 [[normalization]]
@@ -76,14 +82,14 @@ fx = '(?<=fxcap\.)[A-Za-z0-9]{1,6}'
 xfx = '(?<=fxcap\.)[A-Za-z0-9]{1,6}'
 mask = "X"
 why = "capture.sh ran each binary in its own `mktemp -d .../fxcap.XXXXXX`, so a path on screen (/status's workspace, a picker's root) carried a different random suffix on each side. capture.sh writes the whole run directory as `<scratch>` (or `<work>`) since LOCAL-PATHS, wherever a frame wraps or colours it, and refuses a capture that keeps any of its name; since WORKSPACE-INDEX-AT-PLAN a sweep unit's two runs share one name of six digits (FXCAP_RUN). This rule reads the captures taken before either (`--rescore`). Masked to the same length, so nothing after it moves."
-source = ["scripts/fxcap/capture.sh:446-478", "scripts/fxcap/capture.sh:845"]
+source = ["scripts/fxcap/capture.sh:484-514", "scripts/fxcap/capture.sh:884"]
 
 [[normalization]]
 id = "capture-tmpdir"
 fx = '(<scratch(?::real)?_*>/|fxcap\.XXXXXX/)fxtmp(?=/)'
 replace = '\1xfxtmp'
 why = "capture.sh gives each binary a TMPDIR inside its run named for the binary, fx `$run/fxtmp`, xfx `$run/xfxtmp`, so where `/trace` says it wrote names the driver's directory, not the product's. On fx's side, after run-directory, and only right after the run directory: as capture.sh writes it now, `<scratch___>` filled to its width (`<scratch:real___>` resolved), as units wrote it by hand before LOCAL-PATHS, `<scratch>`, or as a capture from before LOCAL-PATHS holds it, masked to `fxcap.XXXXXX`. The run directory, `$TMPDIR/fxcap.XXXXXX`, is 13 columns or more, never narrower than `<scratch>`, so its short form `<s__>` is not read (resolved, it is narrower than `<scratch:real>` only where the TMPDIR resolves to `/`, and `<S__>` is not read either); nor is an `fxtmp` under another placeholder (`<work___>/fxtmp` is a name in the workspace), an escaped literal (`<!scratch__>`) or other text. And only the name itself with a directory under it, `fxtmp/`: `/` is the one follower the tracked captures hold (w2's and w3's `/trace` reports and pasted images), and any other character can be part of a name, so `fxtmp-old`, `fxtmp,backup`, `fxtmp backup`, `fxtmp\u00e9` or the bare `fxtmp` before a quote is compared: the rule fails toward comparing. capture.sh's `dir` refuses a name that is or extends a binary's TMPDIR, so no scenario makes such a sibling beside them. This is not roots.py's EDGE: an over-wide rewrite there fails toward privacy (a sibling written as a placeholder), an over-wide normalization here toward false parity (a sibling read as the TMPDIR), so the ledger reads only the demonstrated form."
-source = ["scripts/fxcap/capture.sh:333-335", "scripts/fxcap/capture.sh:386-392", "scripts/fxcap/capture.sh:1144", "scripts/fxcap/capture.sh:1151"]
+source = ["scripts/fxcap/capture.sh:368-370", "scripts/fxcap/capture.sh:421-425", "scripts/fxcap/capture.sh:1211", "scripts/fxcap/capture.sh:1226"]
 
 # Each run's own clock and its own ids. The two binaries run one after the
 # other, so what a clock or a random id reads is the run's, not the product's;
@@ -91,53 +97,69 @@ source = ["scripts/fxcap/capture.sh:333-335", "scripts/fxcap/capture.sh:386-392"
 # is still compared.
 
 [[normalization]]
-id = "turn-wall-time"
-fx = '^(  )(?:\d+h )?(?:\d+m )?\d+s(?= \(↑\d)'
-xfx = '^(  )(?:\d+h )?(?:\d+m )?\d+s(?= \(↑\d)'
-replace = '\1<wall>'
-why = "The seconds of a turn's summary row (`  2s (↑6 ↓40)`) are the wall time of that run's turn against the fake gateway: they differ by a second between two runs of one binary. The token counts beside them are compared."
-source = [".prd/tui-phase4/receipts/f3/README.md:101", ".prd/tui-phase4/receipts/m1/README.md:51"]
-
-[[normalization]]
-id = "activity-pulse"
-fx = '^[• ](?= (?:Generating|Running|Thinking|Compacting) \(\d)'
-xfx = '^[• ](?= (?:Generating|Running|Thinking|Compacting) \(\d)'
-replace = "~"
-attrs = "none"
-why = "The activity row's marker blinks (`•`, then a blank between pulses); a snap catches whichever phase its moment falls on. The marker cell only: the word, its clock and its counts are compared."
-source = [".prd/tui-phase4/receipts/d1/README.md:259", ".prd/tui-phase4/receipts/d2c/README.md:146", ".prd/tui-phase4/receipts/f4/README.md:8"]
-
-[[normalization]]
-id = "activity-clock"
-fx = '^(~ (?:Generating|Running|Thinking|Compacting) \()\d+s(\))'
-xfx = '^(~ (?:Generating|Running|Thinking|Compacting) \()\d+s(\))'
-replace = '\1<s>\2'
-why = "The activity row's seconds count from when that run's turn started, so a snap taken at the same point of the script reads `3s` on one run and `4s` on the next. After activity-pulse (whose `~` it matches); the counts after it are compared."
-source = [".prd/tui-phase4/receipts/d2c/README.md:91"]
-
-[[normalization]]
-id = "trace-file-name"
-fx = '(?<=-trace-)\d{4}-\d{2}-\d{2}-\d{6}-[0-9a-f]{12}(?=\.md\b)'
-xfx = '(?<=-trace-)\d{4}-\d{2}-\d{2}-\d{6}-[0-9a-f]{12}(?=\.md\b)'
-mask = "X"
-why = "`/trace` names its report for the moment it was written and twelve random hex digits (`xfx-trace-YYYY-MM-DD-HHMMSS-<12 hex>.md`); masked to the same length."
-source = ["docs/parity.md:107"]
-
-[[normalization]]
-id = "network-ms"
-fx = '^(\* network: .* · )\d+ms$'
-xfx = '^(\* network: .* · )\d+ms$'
-replace = '\1<ms>'
-why = "A network record's last field is how long that run's request took against the fake gateway."
-source = [".prd/tui-phase4/receipts/f5/README.md:38"]
-
-[[normalization]]
 id = "transcript-timestamp"
 fx = '\b\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}(?= [A-Za-z0-9+-]{1,10}(?: · |$))'
 xfx = '\b\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}(?= [A-Za-z0-9+-]{1,10}(?: · |$))'
 mask = "X"
-why = "The full transcript (Ctrl-O) heads every entry with the moment it was recorded (`  <ts> <zone> · Tool`): the run's clock, masked to the same length. The zone after it -- `UTC`, `KST`, `+0530`, the local zone since v0.0.16's c9bc4876 -- is the product's and is compared."
+why = "The older full transcript heads each entry with the moment it was recorded. Compare the zone that follows it."
 source = [".prd/tui-phase4/receipts/f5/README.md:38", ".prd/tui-phase4/receipts/f5/README.md:49", "docs/parity.md:238"]
+
+[[normalization]]
+id = "transcript-clock"
+fx = '^(  (?:(?:Turn|Error) · |  )?(?:(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (?:[1-9]|[12]\d|3[01]) )?)(?:(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d)(?=$| · (?:session: provider: |session resumed: |Gateway error · retrying \(try \d+\)$|[\w./:-]+(?: via [^·\n]+)? · (?:\d+\.\d s|\d+m \d+s|\d+h \d+m) · (?:in \d|out \d|recovered on try \d|no gen ID returned|gen_)))|^(  (?:Turn|Error) · (?:(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (?:[1-9]|[12]\d|3[01]) )?)(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?= · )'
+xfx = '^(  (?:(?:Turn|Error) · |  )?(?:(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (?:[1-9]|[12]\d|3[01]) )?)(?:(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d)(?=$| · (?:session: provider: |session resumed: |Gateway error · retrying \(try \d+\)$|[\w./:-]+(?: via [^·\n]+)? · (?:\d+\.\d s|\d+m \d+s|\d+h \d+m) · (?:in \d|out \d|recovered on try \d|no gen ID returned|gen_)))|^(  (?:Turn|Error) · (?:(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (?:[1-9]|[12]\d|3[01]) )?)(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?= · )'
+replace = '\1\2XXXXXXXX'
+why = "fx v0.0.20 prints Ctrl+O clocks on their own lines, in Turn and Error headers, or before a session, retry or model-call record (full_transcript_screen.zig:6398-6401,6432-6435,6524,6538@1da8221ca). A clock followed by arbitrary text, such as a meeting location, stays literal."
+source = [".prd/tui-phase6/research/transcript-tables-and-questions.md:61-64", ".prd/tui-phase6/research/transcript-tables-and-questions.md:108"]
+
+[[normalization]]
+id = "transcript-date"
+fx = '^(  (?:(?:Turn|Error) · |  )?)(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (?:[1-9]|[12]\d|3[01])(?= X{8}(?: · |$))'
+xfx = '^(  (?:(?:Turn|Error) · |  )?)(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (?:[1-9]|[12]\d|3[01])(?= X{8}(?: · |$))'
+replace = '\1<date>'
+why = "Normalize the local month and day only beside an identified transcript clock. Keep the date marker so the presence of a day change is compared."
+source = [".prd/tui-phase6/research/transcript-tables-and-questions.md:108"]
+
+[[normalization]]
+id = "turn-wall-time"
+fx = '^(  (?:Turn · (?:<date> )?X{8} · )?(?:\d+ files? changed(?: \+\d+)?(?: -\d+)? · (?:ran \d+ commands? · )?|Ran \d+ commands? · |Explored \d+ files? · )?)(?:\d+h )?(?:\d+m )?\d+s(?= \(↑\d)'
+xfx = '^(  (?:Turn · (?:<date> )?X{8} · )?(?:\d+ files? changed(?: \+\d+)?(?: -\d+)? · (?:ran \d+ commands? · )?|Ran \d+ commands? · |Explored \d+ files? · )?)(?:\d+h )?(?:\d+m )?\d+s(?= \(↑\d)'
+replace = '\1<wall>'
+why = "The seconds of a turn's summary row (`  2s (↑6 ↓40)`) are the wall time of that run's turn against the fake gateway: they differ by a second between two runs of one binary. The token counts beside them are compared. The v0.0.20 recap stays intact (tool_group_projection.zig:7710-7733@1da8221ca), as does the Turn prefix of a Ctrl+O total."
+source = [".prd/tui-phase4/receipts/f3/README.md:101", ".prd/tui-phase4/receipts/m1/README.md:51", ".prd/tui-phase6/research/transcript-tables-and-questions.md:32"]
+
+[[normalization]]
+id = "activity-pulse"
+fx = '^[• ](?= (?:Generating|Running|Thinking|Compacting(?: (?:100|[1-9]?\d)%)?) \(\d+s\))'
+xfx = '^[• ](?= (?:Generating|Running|Thinking|Compacting(?: (?:100|[1-9]?\d)%)?) \(\d+s\))'
+replace = "~"
+attrs = "none"
+why = "The activity row's marker blinks (`•`, then a blank between pulses); a snap catches whichever phase its moment falls on. The marker cell only: the word, its clock and its counts are compared. The compaction percentage is part of the label and stays visible."
+source = [".prd/tui-phase4/receipts/d1/README.md:259", ".prd/tui-phase4/receipts/d2c/README.md:146", ".prd/tui-phase4/receipts/f4/README.md:8", ".prd/tui-phase6/research/transcript-tables-and-questions.md:98"]
+
+[[normalization]]
+id = "activity-clock"
+fx = '^(~ (?:Generating|Running|Thinking|Compacting(?: (?:100|[1-9]?\d)%)?) \()\d+s(\))'
+xfx = '^(~ (?:Generating|Running|Thinking|Compacting(?: (?:100|[1-9]?\d)%)?) \()\d+s(\))'
+replace = '\1<s>\2'
+why = "The activity row's seconds count from when that run's turn started, so a snap taken at the same point of the script reads `3s` on one run and `4s` on the next. After activity-pulse (whose `~` it matches); the counts after it are compared. Only the seconds change, including after a compaction percentage."
+source = [".prd/tui-phase4/receipts/d2c/README.md:91", ".prd/tui-phase6/research/transcript-tables-and-questions.md:98"]
+
+[[normalization]]
+id = "trace-file-name"
+fx = '(?<=\bxfx-trace-)\d{4}-\d{2}-\d{2}-\d{6}-[0-9a-f]{12}(?=\.(?:md|jsonl)[.]?(?:$|\s))'
+xfx = '(?<=\bxfx-trace-)\d{4}-\d{2}-\d{2}-\d{6}-[0-9a-f]{12}(?=\.(?:md|jsonl)[.]?(?:$|\s))'
+mask = "X"
+why = "`/trace` names its report for the moment it was written and twelve random hex digits (`xfx-trace-YYYY-MM-DD-HHMMSS-<12 hex>.md`); masked to the same length. After product-name, the v0.0.20 .jsonl path has the same stem. The extension still differs from .md and partial writes stay untouched."
+source = ["docs/parity.md:107", ".prd/tui-phase6/research/transcript-tables-and-questions.md:69"]
+
+[[normalization]]
+id = "network-ms"
+fx = '^(\* network: .* · )\d+ms$|^(  (?:<date> )?X{8} · [\w./:-]+(?: via [^·\n]+)? · )(?:\d+\.\d s|\d+m \d+s|\d+h \d+m)(?= · (?:in \d|out \d|recovered on try \d|no gen ID returned|gen_))'
+xfx = '^(\* network: .* · )\d+ms$|^(  (?:<date> )?X{8} · [\w./:-]+(?: via [^·\n]+)? · )(?:\d+\.\d s|\d+m \d+s|\d+h \d+m)(?= · (?:in \d|out \d|recovered on try \d|no gen ID returned|gen_))'
+replace = '\1\2<ms>'
+why = "A network record's last field is how long that run's request took against the fake gateway. Ctrl+O shows a settled model call after its clock (full_transcript_metadata.zig:41-48,104-121@1da8221ca). Only its duration varies. Keep model, route, tokens, attempt, generation ID and outcome."
+source = [".prd/tui-phase4/receipts/f5/README.md:38", ".prd/tui-phase6/research/transcript-tables-and-questions.md:61-64"]
 
 [[normalization]]
 id = "tmux-dead-pane"
@@ -145,7 +167,7 @@ fx = '^(Pane is dead \(status \d+, ).*(\))$'
 xfx = '^(Pane is dead \(status \d+, ).*(\))$'
 replace = '\1<tmux clock>\2'
 why = "tmux's own line under a pane whose program has exited (capture.sh `keep`) ends with tmux's clock; the exit status before it is compared."
-source = [".prd/tui-phase4/receipts/d1/README.md:151", ".prd/tui-phase4/receipts/p1/README.md:32", "scripts/fxcap/capture.sh:1324"]
+source = [".prd/tui-phase4/receipts/d1/README.md:151", ".prd/tui-phase4/receipts/p1/README.md:32", "scripts/fxcap/capture.sh:1423"]
 
 [[normalization]]
 id = "session-id"
@@ -539,6 +561,88 @@ source = ["src/tui/frame.rs:2765", "docs/parity.md:237"]
 # approve nothing; the first that covers a row is that row's. Read off the
 # c1db919 sweep of 2026-11-03 (xfx 1a94cdff): the README of
 # .prd/tui-phase4/receipts/sweep/ has the table.
+
+# Phase 6 evidence precedes historical causes, including K-recover's
+# whole-snap rule. Owners here identify work. None grants a divergence.
+
+[[cause]]
+id = "p6-google-provider"
+kind = "decision"
+owner = "user decision D4"
+scenarios = ["provider", "provider-carry*", "provider-ctrlo", "provider-resume*", "provider-switch", "p5-page-keys-anchor", "p5-panels-sweep-a", "p5-lifecycle-login*"]
+snaps = ["*"]
+fx_row = '^ +google(?: · current)?$'
+why = "The picker inserts Google between Vercel and Codex (src/core/auth/provider_catalog.zig:17-45@1da8221ca). D4 covers sign-in. The extra row remains a difference even in the capture that subsequently selects the fake Codex account."
+
+[[cause]]
+id = "p6-retry-wait"
+kind = "unit"
+owner = "T3-9"
+scenarios = ["interrupt-recovered", "interrupt-retry", "p5-lifecycle-retry"]
+snaps = ["*"]
+fx_row = '^⚠ Gateway error · retrying in \d+s \(try \d+\)$|^▪ Cancelled$|^  (?:<date> )?X{8} · (?:Gateway error · retrying \(try \d+\)|model-a · <ms> · in [\d,]+ · out [\d,]+ · recovered on try \d+ · no gen ID returned)$'
+xfx_row = '^✓ recovered · attempt \d+$|^⚠ Provider unavailable · HTTP 50[02]\b|^✗ system: the Gateway returned HTTP 50[02]: '
+why = "fx retries the request with its try count and Esc ends the wait with Cancelled (delta-v0.0.20.md:52-53). The recovered attempt appears in Ctrl+O (full_transcript_metadata.zig:118@1da8221ca). xfx still shows an inline notice or exhausts its budget."
+
+[[cause]]
+id = "p6-missing-directory"
+kind = "unit"
+owner = "M2-6"
+scenarios = ["p6-at-missing", "filepicker", "filepicker-narrow", "p5-input-at", "p5-input-at-dir", "p5-input-at-folders", "p5-mcp-config", "p5-mcp-verbs"]
+snaps = ["*"]
+fx_row = '^  (?:src/store/slots\.ts|no matching files)$'
+xfx_row = '^  Directory unavailable\. tab to retry; esc to dismiss\.$'
+why = "A missing folder falls back to the workspace index (delta-v0.0.20.md:54). The p6-at-missing workspace has src/store/slots.ts but no root store folder. A second query has no match anywhere."
+
+[[cause]]
+id = "p6-ultrafast-notice"
+kind = "unit"
+owner = "M2-3"
+scenarios = ["fast-astra", "fast-opus", "fast-unconfirmed", "fast-unsup", "p5-panels-sweep-a"]
+snaps = ["*"]
+fx_row = '^\* ultrafast: (?:requested:? (?:on|off)|This model does not come with an Ultrafast mode\.)$|^✗ usage: /ultrafast \[on\|off\|status\]$|^  (?:MARKER-ULTRA-UNCONFIRMED|Ultrafast was requested, but Gateway did not confirm it was served; this response may have used a standard or|lower tier\.)$'
+xfx_row = '^! ultrafast: Ultra mode is unavailable for this model and may increase cost\.$|^\* ultrafast: requested:? (?:on|off)$|^  (?:MARKER-ULTRA-UNCONFIRMED|Ultrafast was requested, but Gateway did not confirm it was served; this response may have used a standard or|lower tier\.)$'
+why = "The unconfirmed-tier notice follows the answer in fx and precedes it in xfx. Alignment can move the answer marker alone. The unsupported-model replies also differ (delta-v0.0.20.md:95)."
+
+[[cause]]
+id = "p6-mcp-connecting"
+kind = "unit"
+owner = "A4-4"
+scenarios = ["h1-mcphttp*", "p5-input-mcp", "p5-mcp-*", "p5-page-keys-mcp"]
+snaps = ["*"]
+fx_row = '^[• ] Connecting [1-9]\d* MCP servers? \(\d+s\)$'
+why = "fx displays the number of servers still connecting and the elapsed time (src/core/wait/wait.zig:60-64, src/core/output/activity_status.zig:160@1da8221ca). No startup or status row is suppressed."
+
+[[cause]]
+id = "p6-retired-slash"
+kind = "unit"
+owner = "C5-5"
+scenarios = ["alias", "p5-panels-slash", "p5-panels-sweep-a", "provider", "p5-effort-fork-slash-rank"]
+snaps = ["*"]
+fx_row = '^✗ command: /setup was removed; use /provider$|^✗ command: Unknown command\. Try /help\.$|^┃ /alias build(?: zig build)?$|^  ANSWER-(?:ONE|TWO)\.$'
+xfx_row = '^\* aliases: Aliases are not yet configurable\.$|^  /alias +show alias availability'
+why = "The alias is absent from the fx menu, a bare /alias is unknown, and /setup points to /provider. Alias forms with arguments are prompts on the pinned fx."
+
+[[cause]]
+id = "p6-settings-retired"
+kind = "unit"
+owner = "M2-2"
+scenarios = ["settings", "settings-scrollback", "settings-toggle"]
+snaps = ["ss-query", "toggle", "off", "usage", "row", "row-off"]
+fx_row = '^✗ usage: /settings$|^ *No settings found[.]$|^Settings 0  '
+xfx_row = '^✗ usage: /settings \[startup-scrollback \[on\|off\]\]$|^\* settings: startup_scrollback: (?:on|off) \(applies on next launch\)$|^  Startup scrollback +off  on$'
+why = "fx refuses the retired setting with bare usage. The xfx menu still supports it. C5-3 owns retirement of the stored key."
+
+[[cause]]
+id = "p6-persistent-scope"
+kind = "unit"
+owner = "C5-5"
+scenarios = ["allowlist", "allowlist2", "allowlist3", "p5-slash-arg-skills", "settings-toggle", "statusline-turn"]
+snaps = ["*"]
+fx_row = '^\* (?:collapse tool calls|statusline): saved to global settings \(scope=global\)$|^\* allowlist: (?:.*\(scope=(?:workspace|global)\)|(?:workspace|global) persistent allow rules:)|^  global rules are shadowed by workspace settings$'
+xfx_row = '^\* (?:collapse tool calls|statusline): saved to user settings \(scope=user\)$|^\* allowlist: .*\(scope=(?:user|local)\)|^✗ usage: /allowlist \[view '
+why = "fx accepts workspace and global scopes in place of local and user. Keep each reply and all side effects for comparison."
+
 
 # (b) units in flight, the specific rows first.
 

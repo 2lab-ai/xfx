@@ -494,7 +494,7 @@ class Workflows(unittest.TestCase):
         # onto the PATH and the one that installs tmux, before the sweep.
         names = [st.get("name") for st in load_workflow(WORKFLOWS[0])["jobs"]["sweep"]["steps"]]
         here = names.index("The capture harness's own tests")
-        self.assertLess(names.index("Fetch fx v0.0.16 and bun, each checked by sha256"), here)
+        self.assertLess(names.index("Fetch fx v0.0.20 and bun, each checked by sha256"), here)
         self.assertLess(names.index("Install tmux"), here)
         self.assertLess(here, names.index("Sweep the changed scenarios and the core set"))
         self.assertEqual(step(load_workflow(WORKFLOWS[0]), "sweep", "The capture harness's own tests")["run"].strip(), "./scripts/fxcap/test-capture.sh")
@@ -733,12 +733,12 @@ class CiFetch(unittest.TestCase):
 
     def test_a_tarball_off_its_pin_is_refused_before_it_is_read(self):
         r, dest = self.fetch(fx_tar_sha="0" * 64)
-        self.refused(r, dest, "the fx v0.0.16 tarball has sha256")
+        self.refused(r, dest, "the fx v0.0.20 tarball has sha256")
         self.assertEqual(os.listdir(os.path.join(dest, "fx")), [], "tar never ran")
 
     def test_an_executable_off_its_pin_is_refused(self):
         r, dest = self.fetch(fx_sha="0" * 64)
-        self.refused(r, dest, "the fx v0.0.16 executable has sha256")
+        self.refused(r, dest, "the fx v0.0.20 executable has sha256")
 
     def test_a_symlinked_member_is_refused(self):
         fx = self.tarball("fx", "", symlink=True, out="fx-link.tar.gz")
@@ -760,11 +760,27 @@ class CiFetch(unittest.TestCase):
         self.refused(r, dest, "the bun 1.3.14 archive has sha256")
 
     def test_the_scripts_fx_pin_is_the_ledgers(self):
-        text = test_sweep.slurp(CI_FETCH)
         led = test_sweep.ledgermod.load(test_sweep.LEDGER, test_sweep.REPO)
-        pin = next(p for p in led["pins"] if p["name"] == "v0.0.16")
-        self.assertIn("\nFX_SHA256=%s\n" % pin["sha256"], text)
-        self.assertIn(pin["note"].split("whose sha256 is ")[1][:64], text)
+        pin = next(p for p in led["pins"] if p["name"] == "v0.0.20")
+        self.assertEqual(pin["sha256"], "76a259490ded4102280618a0b710cfc16224197c29ca22c68afc24f070a8201c")
+        self.assertEqual(pin["version"], "0.0.20")
+        tar_sha = "b0a2a869349ddbbefd6d1002e2a80f14ee89ab9e9d4c310a400fbd6a23260b65"
+        self.assertIn(tar_sha, pin["note"])
+        self.assertIn("1da8221cafc4df7893d5afd78ede6b93f1413837", pin["note"])
+        # Check the arguments the entry point actually passes to the fetcher.
+        args = subprocess.check_output(
+            ["bash", "-c", 'source "$1"; fetch_tools() { printf "%s\\n" "$@"; }; main dest', "test", CI_FETCH],
+            text=True,
+        ).splitlines()
+        self.assertEqual(args[1:4], [
+            "https://github.com/vercel-labs/fx/releases/download/v0.0.20/fx-macos-aarch64.tar.gz",
+            tar_sha, pin["sha256"],
+        ])
+        for path in WORKFLOWS:
+            commands = [s["run"] for job in load_workflow(path)["jobs"].values()
+                        for s in job["steps"] if "ci-sweep.sh" in s.get("run", "")]
+            self.assertEqual(len(commands), 1)
+            self.assertEqual(re.findall(r"--pin\s+(\S+)", commands[0]), [pin["name"]])
 
 
 class TokenCounts(unittest.TestCase):

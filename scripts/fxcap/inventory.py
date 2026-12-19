@@ -13,14 +13,18 @@ leaves:
              commands and flags only), so these footers are the key list its
              help shows
 
-The read fails rather than shrinking the inventory: every snap's `Commands N`
-must agree, and `/help` and the popup must each have listed exactly N names,
-the same N names.
+The read fails rather than shrinking the inventory: every `/help` snap's
+`Commands N` must agree, and `/help` and the popup must each have listed
+exactly N names, the same N names. Since fx v0.0.19 the popup is a menu
+frame (`src/ui/footer/menu_frame.zig:1-8,176,351@1da8221ca`): a bare
+`commands` header with no count, five rows, and a `↓ N more` row for the rows
+below them -- no command row, skipped, as an `↑ N more` would be; so N is
+`/help`'s alone and the popup's name set must equal it.
 
 Coverage is mechanical, from the `.cap` lines alone:
 
   a command  is covered by a unit when a `type` line of it starts with the
-             command's name (`/model`, `/model gro`): an alias (`/setup`) or a
+             command's name (`/model`, `/model gro`): an alias (`/exit`) or a
              partial name (`/mo`) is not the command, and is listed as an
              unmapped token instead
   a key hint is covered when, after the line that opens its menu (`type /help`
@@ -34,6 +38,8 @@ import os
 import re
 
 HEADER = re.compile(r"^Commands (\d+)\b")
+POPUP_HEADER = re.compile(r"^commands$")
+MORE = re.compile(r"^\s*[↑↓] \d+ more$")
 DIVIDER = re.compile(r"^─+$")
 HELP_ROW = re.compile(r"^  (/\S+)\s{2,}(\S.*?)\s*$")
 SLASH_ROW = re.compile(r"^  (/\S+)\s{2,}(\S.*?)\s{2,}(\S+)\s*$")
@@ -54,16 +60,18 @@ class InventoryError(Exception):
     pass
 
 
-def _lists(text):
-    """(count, rows, footer) of one menu snap, or None when no menu is up."""
+def _lists(text, header=HEADER):
+    """(count, rows, footer) of one menu snap, or None when no menu is up.
+    The count is the header's `Commands N`, None under the popup's bare
+    `commands`; a `↑`/`↓ N more` row is left out of the rows."""
     lines = text.split("\n")
     for i, line in enumerate(lines):
-        m = HEADER.match(line)
+        m = header.match(line)
         if not m:
             continue
         rows, j = [], i + 1
         while j < len(lines) and not DIVIDER.match(lines[j]):
-            if lines[j].strip():
+            if lines[j].strip() and not MORE.match(lines[j]):
                 rows.append(lines[j])
             j += 1
         footer = ""
@@ -71,7 +79,7 @@ def _lists(text):
             if lines[k].strip():
                 footer = lines[k].strip()
                 break
-        return int(m.group(1)), rows, footer
+        return (int(m.group(1)) if m.groups() else None), rows, footer
     return None
 
 
@@ -102,13 +110,14 @@ def read(snapdir, size):
         return texts
 
     counts, help_rows, slash_rows, footers = set(), {}, {}, {"help": "", "slash": ""}
-    for kind, pattern, into in (("help", HELP_ROW, help_rows), ("slash", SLASH_ROW, slash_rows)):
+    for kind, header, pattern, into in (("help", HEADER, HELP_ROW, help_rows), ("slash", POPUP_HEADER, SLASH_ROW, slash_rows)):
         for text in snaps(kind):
-            got = _lists(text)
+            got = _lists(text, header)
             if got is None:
                 raise InventoryError("a %s snap shows no menu" % kind)
             count, rows, footer = got
-            counts.add(count)
+            if count is not None:
+                counts.add(count)
             footers[kind] = footers[kind] or footer
             for row in rows:
                 m = pattern.match(row)
@@ -116,7 +125,7 @@ def read(snapdir, size):
                     raise InventoryError("a %s row is not a command row: %r" % (kind, row))
                 into.setdefault(m.group(1), m.groups()[1:])
     if len(counts) != 1:
-        raise InventoryError("the menus disagree on their count: %s" % sorted(counts))
+        raise InventoryError("the /help snaps disagree on their count: %s" % sorted(counts))
     count = counts.pop()
     if len(help_rows) != count or len(slash_rows) != count or set(help_rows) != set(slash_rows):
         raise InventoryError(
