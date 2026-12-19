@@ -23,7 +23,8 @@ wait 8
 # menu.zig:443@481104fd), and `remote` never comes up, so
 # here it is the full 10 s. The snap is the text once it is up, not a
 # second count 2 s past the 10 (FLAKE-HINT4).
-until shown proj is waiting for approval
+fx: until shown proj waiting for approval · /mcp
+xfx: until shown proj is waiting for approval
 snap startup-settled
 type /mcp
 key Enter

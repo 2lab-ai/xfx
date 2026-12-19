@@ -6,7 +6,7 @@
 
 name: Sweep (full)
 
-# Every scenario on fx v0.0.16 and on xfx, at each epic's preview: the same
+# Every scenario on fx v0.0.20 and on xfx, at each epic's preview: the same
 # path filter preview.yml publishes on, so the scoreboard that goes with a
 # preview is measured on the commit it publishes. Also by hand.
 #
@@ -30,7 +30,7 @@ env:
 
 jobs:
   full:
-    name: full sweep (fx v0.0.16, macOS arm64)
+    name: full sweep (fx v0.0.20, macOS arm64)
     runs-on: macos-15
     timeout-minutes: 180
     steps:
@@ -52,7 +52,7 @@ jobs:
           fi
           echo "sweeping $actual"
 
-      - name: Fetch fx v0.0.16 and bun, each checked by sha256
+      - name: Fetch fx v0.0.20 and bun, each checked by sha256
         run: |
           set -euo pipefail
           ./scripts/fxcap/ci-fetch.sh "$RUNNER_TEMP/tools"
@@ -81,7 +81,7 @@ jobs:
         run: |
           set -euo pipefail
           ./scripts/fxcap/ci-sweep.sh --full \
-            --fx "$RUNNER_TEMP/tools/bin/fx" --pin v0.0.16 \
+            --fx "$RUNNER_TEMP/tools/bin/fx" --pin v0.0.20 \
             --xfx "$PWD/target/debug/xfx" \
             --jobs 3 --tmp "$RUNNER_TEMP" --out "$RUNNER_TEMP/sweep"
 

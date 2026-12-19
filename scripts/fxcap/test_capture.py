@@ -184,7 +184,7 @@ class Refusals(unittest.TestCase):
         return r
 
     def test_each_verbs_arguments(self):
-        f = {"c.json": "{}\n"}
+        f = {"c.json": "{}\n", "link.json": ("link", "c.json")}
         for cap, needle in (
             ("resize 0x80\nsnap a\n", "resize takes <rows>x<cols>, not 0x80"),
             ("resize 24\nsnap a\n", "resize takes <rows>x<cols>, not 24"),
@@ -224,6 +224,22 @@ class Refusals(unittest.TestCase):
             ("expect\nsnap a\n", "expect takes an argument"),
             ("expect a\nsnap a\n", "expect takes <label> <text>, not a"),
             ("homefile ../x c.json\nsnap a\n", "homefile takes a relative path inside HOME, not ../x"),
+            ("themefile ../x c.json\nsnap a\n", "themefile takes a plain file name, not ../x"),
+            ("themefile a/b c.json\nsnap a\n", "themefile takes a plain file name, not a/b"),
+            ("themefile .. c.json\nsnap a\n", "themefile takes a plain file name, not .."),
+            ("themefile x.json link.json\nsnap a\n", "themefile takes <name> <file in"),
+            ("cliptext link.json\nsnap a\n", "cliptext takes a file in"),
+            ("settingsmark x\nsnap a\n", "settingsmark takes no argument"),
+            ("settingsunchanged x\nsnap a\n", "settingsunchanged takes no argument"),
+            ("themefile x.json ../c.json\nsnap a\n", "themefile takes <name> <file in"),
+            ("themefile x.json missing.json\nsnap a\n", "themefile takes <name> <file in"),
+            ("themefile x.json\nsnap a\n", "themefile takes <name> <file in"),
+            ("themefile\nsnap a\n", "themefile takes an argument"),
+            ("cliptext missing.txt\nsnap a\n", "cliptext takes a file in"),
+            ("cliptext ../c.json\nsnap a\n", "cliptext takes a file in"),
+            ("cliptext\nsnap a\n", "cliptext takes an argument"),
+            ("expectrow\nsnap a\n", "expectrow takes an argument"),
+            ("expectrow a\nsnap a\n", "expectrow takes <label> <text>, not a"),
         ):
             with self.subTest(cap=cap.split("\n")[0]):
                 self.refused(cap, needle, f)
@@ -1617,6 +1633,29 @@ class Confinement(unittest.TestCase):
         self.assertEqual(r.code, 0, r.stdout + r.stderr)
         self.assertRegex(r.file("h", ".files"), r'\{"p":\d+\}')
 
+    def test_a_theme_never_replaces_a_link_or_writes_through_a_linked_folder(self):
+        for link in (".fx", ".fx/themes", ".fx/themes/sentinel"):
+            outside = self.sentinel("keep\n")
+            target = outside if link.endswith("sentinel") else os.path.dirname(outside)
+            with self.subTest(link=link):
+                r = capture("dir home seeded\nthemefile sentinel theme.json\nwait 0.5\nsnap a\n",
+                            {"seeded/" + link: ("link", target), "theme.json": "{}\n"})
+                self.assertEqual(slurp(outside), "keep\n")
+                self.assertEqual(os.listdir(os.path.dirname(outside)), ["sentinel"])
+                self.assertEqual(r.code, 2, r.stdout + r.stderr)
+                self.assertIn("themefile: refusing", r.stderr)
+                self.assertNotIn("guards:", r.stdout)
+
+    def test_a_cliptext_write_does_not_follow_a_file_the_binary_left(self):
+        victim = self.sentinel("keep\n")
+        r = capture("wait 0.5\ntype ln -s '%s' ../cliptext.tmp; printf 'made-%%s\\n' it\n"
+                    "key Enter\nuntil shown made-it\ncliptext text.txt\n"
+                    "type pbpaste; printf 'read-%%s\\n' it\nkey Enter\nuntil shown read-it\nsnap a\n" % victim,
+                    {"text.txt": "fixture\n"})
+        self.assertEqual(slurp(victim), "keep\n")
+        self.assertEqual(r.code, 0, r.stdout + r.stderr)
+        self.assertIn("fixture", r.file("a").splitlines())
+
     def test_a_home_file_a_verb_replaces_is_never_a_link_or_a_directory(self):
         # `rehomefile` renames its file into place (FLAKE-MCPMODE): a HOME path
         # that is a link to a file outside is refused, never written through,
@@ -1743,10 +1782,10 @@ class Verbs(unittest.TestCase):
 
     def test_clock(self):
         # Each product's variable names the one file, its own name only: fx's
-        # FX_E2E_USAGE_CLOCK_FILE, xfx's XFX_E2E_USAGE_CLOCK_FILE.
+        # FX_TEST_USAGE_CLOCK_FILE, xfx's XFX_E2E_USAGE_CLOCK_FILE.
         ask = (
-            "type printf 'clock:%s:%s:%s\\n' \"$FX_E2E_USAGE_CLOCK_FILE\" \"$XFX_E2E_USAGE_CLOCK_FILE\""
-            " \"$(cat \"${FX_E2E_USAGE_CLOCK_FILE:-$XFX_E2E_USAGE_CLOCK_FILE}\" 2>/dev/null)\"\nkey Enter\nwait 0.5\n"
+            "type printf 'clock:%s:%s:%s\\n' \"$FX_TEST_USAGE_CLOCK_FILE\" \"$XFX_E2E_USAGE_CLOCK_FILE\""
+            " \"$(cat \"${FX_TEST_USAGE_CLOCK_FILE:-$XFX_E2E_USAGE_CLOCK_FILE}\" 2>/dev/null)\"\nkey Enter\nwait 0.5\n"
         )
         cap = "clock 1791819000000\nwait 1\n" + ask + "clock 1791905400000\n" + ask + "type stat -f 'mode:%Lp' ~/.fxcap-usage-clock\nkey Enter\nwait 0.5\nsnap a\n"
         for which, shape in (("fx", "clock:{f}::{t}"), ("xfx", "clock::{f}:{t}")):
@@ -1784,7 +1823,7 @@ class Verbs(unittest.TestCase):
         # however late the shell or the gateway runs (FLAKE-HINT4 r2: row 19,
         # where the first ask came 9 s after the gateway started, past the
         # old fixed 5 s, and got the second catalog).
-        get = "type curl -s \"$FX_E2E_GATEWAY_MODELS_URL\"; echo\nkey Enter\nuntil shown %s\n"
+        get = "type curl -s \"$FX_TEST_GATEWAY_MODELS_URL\"; echo\nkey Enter\nuntil shown %s\n"
         one, two = '{"data":[{"id":"fake/one"}]}', '{"data":[{"id":"fake/two"}]}'
         r = capture(
             "models one.json\nmodelsdelay 200\nwait 0.5\n" + get % one + "models2 two.json\n" + get % two + "snap a\ngwlog\n",
@@ -1806,7 +1845,7 @@ class Verbs(unittest.TestCase):
         # after the gateway started it comes, and the asks after it get the
         # catalog. Each answer is waited for on the screen, so no step races
         # another however late the shell or the gateway runs.
-        get = "type curl -s -o /dev/null -w '%s-%%{http_code}\\n' \"$FX_E2E_GATEWAY_MODELS_URL\"\nkey Enter\nuntil shown %s-%s\n"
+        get = "type curl -s -o /dev/null -w '%s-%%{http_code}\\n' \"$FX_TEST_GATEWAY_MODELS_URL\"\nkey Enter\nuntil shown %s-%s\n"
         r = capture(
             "models one.json\nmodelsdown\nmodelsdelay 0\n" + get % ("a1", "a1", "503") + "wait 1\n" + get % ("a2", "a2", "503")
             + "modelsup\n" + get % ("a3", "a3", "200") + "snap a\ngwlog\n",
@@ -1825,16 +1864,16 @@ class Verbs(unittest.TestCase):
         # deadline gets the first half and gives up, one without waits it out.
         # Each marker is split by quotes as typed, so only the output shows it.
         one = '{"data":[{"id":"fake/one"}]}'
-        size = ("type n=$(curl -s \"$FX_E2E_GATEWAY_MODELS_URL\" | wc -c | tr -d ' '); "
-                "f=$(curl -s \"$FX_E2E_GATEWAY_MODELS_URL\" | head -c 1); echo \"si\"\"ze:$n first:[$f]\"\n"
+        size = ("type n=$(curl -s \"$FX_TEST_GATEWAY_MODELS_URL\" | wc -c | tr -d ' '); "
+                "f=$(curl -s \"$FX_TEST_GATEWAY_MODELS_URL\" | head -c 1); echo \"si\"\"ze:$n first:[$f]\"\n"
                 "key Enter\nuntil shown size:\n")
         r = capture("models one.json\nmodelspad 2000 tail\n" + size + "snap a\ngwlog\n", {"one.json": one})
         self.assertEqual(r.code, 0, r.stdout + r.stderr)
         self.assertIn("size:2000 first:[{]", r.screen("a"))
         self.assertIn("-> padded to 2000 bytes, tail", r.file("gateway", ".log"))
 
-        stalled = ("type curl -s -m 0.5 \"$FX_E2E_GATEWAY_MODELS_URL\" | wc -c | tr -d ' '; "
-                   "curl -s \"$FX_E2E_GATEWAY_MODELS_URL\" | wc -c | tr -d ' '; echo do\"\"ne\n"
+        stalled = ("type curl -s -m 0.5 \"$FX_TEST_GATEWAY_MODELS_URL\" | wc -c | tr -d ' '; "
+                   "curl -s \"$FX_TEST_GATEWAY_MODELS_URL\" | wc -c | tr -d ' '; echo do\"\"ne\n"
                    "key Enter\nuntil shown done\n")
         r = capture("models one.json\nmodelspad 2000 head\nmodelsstall 1500\n" + stalled + "snap a\ngwlog\n", {"one.json": one})
         self.assertEqual(r.code, 0, r.stdout + r.stderr)
@@ -1868,14 +1907,14 @@ class Verbs(unittest.TestCase):
         # FLAKE-MCPMODE's class: a file the run changes while something reads
         # it -- the binary's clock and settings (`reseed`, `rehomefile`), the
         # fake gateway's usage answers, second catalog and releases,
-        # mcphttp's mode, the fake osascript's image --
+        # mcphttp's mode, the fake osascript's image, the fake pbpaste's text --
         # is renamed into place, so a reader finds it old or new and never
         # half written. A descriptor opened on each before the verbs tells the
         # two apart: after a rename it still reads the old file; a file
         # rewritten in place shows it the new bytes.
         names = ("$HOME/.fxcap-usage-clock", "$HOME/../usage.json", "$HOME/../models2.json",
                  "$HOME/../gw-release", "$HOME/../mcphttp.mode", "$HOME/../clipimage",
-                 "$HOME/.fx/settings.json", "$HOME/.fxcap-rehome")
+                 "$HOME/.fx/settings.json", "$HOME/.fxcap-rehome", "$HOME/../cliptext")
         opened = " ".join('%d<"%s"' % (3 + i, n) for i, n in enumerate(names))
         paths = " ".join('"%s"' % n for n in names)
         # Each step waits for the shell's answer on the screen (`until`), not
@@ -1884,22 +1923,22 @@ class Verbs(unittest.TestCase):
         # the shell runs. The typed `printf 'x-%s'` never shows `x-all` itself.
         r = capture(
             "clock 1\nusage u1.json\nmcphttp ready\nwait 1\nmodels2 m1.json\nrelease\nclipimage i1.png\n"
-            "reseed s1.json\nrehomefile .fxcap-rehome h1.json\n"
+            "reseed s1.json\nrehomefile .fxcap-rehome h1.json\ncliptext t1.txt\n"
             "type exec " + opened + "; printf 'opened-%s\\n' all\nkey Enter\nuntil shown opened-all\n"
             "clock 2\nusage u2.json\nmodels2 m2.json\nrelease\nmcphttp fail\nclipimage i2.png\n"
-            "reseed s2.json\nrehomefile .fxcap-rehome h2.json\n"
-            "type for fd in 3 4 5 6 7 8 9 10; do printf 'fd%s=%s|' $fd \"$(tr '\\n' / <&$fd)\"; done; printf 'held-%s\\n' all\n"
+            "reseed s2.json\nrehomefile .fxcap-rehome h2.json\ncliptext t2.txt\n"
+            "type for fd in 3 4 5 6 7 8 9 10 11; do printf 'fd%s=%s|' $fd \"$(tr '\\n' / <&$fd)\"; done; printf 'held-%s\\n' all\n"
             "key Enter\nuntil shown held-all\n"
             "type for f in " + paths + "; do printf 'now=%s|' \"$(tr '\\n' / < \"$f\")\"; done; printf 'now-%s\\n' all\n"
             "key Enter\nuntil shown now-all\nsnap a\n",
             {"u1.json": '{"u":1}\n', "u2.json": '{"u":2}\n', "m1.json": '{"m":1}\n', "m2.json": '{"m":2}\n',
              "i1.png": "i1\n", "i2.png": "i2\n", "s1.json": '{"s":1}\n', "s2.json": '{"s":2}\n',
-             "h1.json": '{"h":1}\n', "h2.json": '{"h":2}\n'},
+             "h1.json": '{"h":1}\n', "h2.json": '{"h":2}\n', "t1.txt": "t1\n", "t2.txt": "t2\n"},
         )
         self.assertEqual(r.code, 0, r.stdout + r.stderr)
         a = r.screen("a")
-        olds = ("1/", '{"u":1}/', '{"m":1}/', "release/", "ready/", "i1/", '{"s":1}/', '{"h":1}/')
-        news = ("2/", '{"u":2}/', '{"m":2}/', "release/release/", "fail/", "i2/", '{"s":2}/', '{"h":2}/')
+        olds = ("1/", '{"u":1}/', '{"m":1}/', "release/", "ready/", "i1/", '{"s":1}/', '{"h":1}/', "t1/")
+        news = ("2/", '{"u":2}/', '{"m":2}/', "release/release/", "fail/", "i2/", '{"s":2}/', '{"h":2}/', "t2/")
         for fd, (name, old, new) in enumerate(zip(names, olds, news), 3):
             with self.subTest(file=name):
                 self.assertIn("now=%s|" % new, a, "the verb changed it")
@@ -1909,7 +1948,7 @@ class Verbs(unittest.TestCase):
         # The stub's curl prints each event as it arrives: two before the hold, the rest after.
         r = capture(
             "gateway g.json\nwait 0.5\n"
-            "type curl -sN -d '{}' \"$FX_GATEWAY_CHAT_URL\" | grep --line-buffered -o 'delta\":\"[a-z]*\\|DONE'; echo ' rc:'$?\n"
+            "type curl -sN -d '{}' \"$FX_TEST_GATEWAY_CHAT_URL\" | grep --line-buffered -o 'delta\":\"[a-z]*\\|DONE'; echo ' rc:'$?\n"
             "key Enter\nheld\nwait 0.5\nsnap held\nrelease\nwait 1\nsnap after\ngwlog\n",
             {"g.json": json.dumps([{"chunks": ["aa", "bb", "cc", "dd"], "delayMs": 20, "holdAt": 2}])},
         )
@@ -1928,7 +1967,7 @@ class Verbs(unittest.TestCase):
     def test_held_fails_the_run_when_no_hold_comes(self):
         # holdAt past the turn's events: the gateway says so, and `held` fails on it.
         r = capture(
-            "gateway g.json\nwait 0.5\ntype curl -sN -d '{}' \"$FX_GATEWAY_CHAT_URL\" > /dev/null\nkey Enter\nheld\nsnap a\n",
+            "gateway g.json\nwait 0.5\ntype curl -sN -d '{}' \"$FX_TEST_GATEWAY_CHAT_URL\" > /dev/null\nkey Enter\nheld\nsnap a\n",
             {"g.json": json.dumps([{"chunks": ["aa"], "holdAt": 2}])},
         )
         self.assertEqual(r.code, 1, r.stdout + r.stderr)
@@ -2061,6 +2100,191 @@ class Verbs(unittest.TestCase):
         self.assertEqual(r.code, 0, r.stdout + r.stderr)
         self.assertIn("1 socket(s)", r.stdout)
         self.assertRegex(r.file("s", ".sockets"), r"TCP 127\.0\.0\.1:\d+->127\.0\.0\.1:\d+ \(ESTABLISHED\)")
+
+
+class RepinVerbs(unittest.TestCase):
+    """What the fx v0.0.20 pin needs of the harness (REPIN-V0.0.20): its
+    chimes' names, its `/trace` report's extension, its clipboard text read,
+    a user theme in each product's own profile, and a whole-row `expect`."""
+
+    CUES = ("success", "error", "bloom", "press", "click", "release", "toggle")
+
+    def test_the_reference_endpoints_and_all_its_children_stay_on_loopback(self):
+        # fx v0.0.20 reads FX_TEST_* where v0.0.16 read FX_E2E_*.
+        # Exercise the child's *actual* environment. The guard is independent
+        # of the variable names: 127.0.0.2 is also a local address, but the
+        # profile only grants localhost (127.0.0.1 or ::1), so the connect
+        # must fail with EPERM, not just be refused for lack of a listener.
+        routes = {
+            "GATEWAY_MODELS_URL": "/coding-agent/v1/models",
+            "GATEWAY_CHAT_URL": "/v4/ai/language-model",
+            "OPENAI_CODEX_MODELS_URL": "/codex/models",
+            "OPENAI_CODEX_RESPONSES_URL": "/codex/responses",
+            "CHATGPT_ORIGIN": "", "GROK_ORIGIN": "", "UPGRADE_BASE_URL": "",
+            "GOOGLE_AUTH_URL": "/auth", "GOOGLE_TOKEN_URL": "/token",
+            "CHATGPT_TOKEN_URL": "/token", "GROK_TOKEN_URL": "/token",
+            "CHATGPT_ISSUER_URL": "", "GROK_ISSUER_URL": "", "OAUTH_ISSUER_URL": "",
+            "XAI_GROK_MODELS_URL": "/grok/models", "XAI_GROK_RESPONSES_URL": "/grok/responses",
+            "XAI_GROK_MODALITIES_URL": "/grok/modalities", "GEMINI_BASE_URL": "/gemini",
+        }
+        r = capture(
+            "env FX_AUTO_UPGRADE=1 FX_NO_OPEN_BROWSER=0 FX_DISABLE_KEYCHAIN=0\n"
+            "env FX_TEST_OPENAI_CODEX_RESPONSES_URL=http://127.0.0.2:9/ignored FX_TEST_UPGRADE_BASE_URL=http://127.0.0.2:9\n"
+            "wait 0.5\ntype env | grep -E '^FX_(TEST_|AUTO_UPGRADE=|DISABLE_KEYCHAIN=|NO_OPEN_BROWSER=|GATEWAY_BASE_URL=)'; "
+            "curl -s -o /dev/null -w 'local=%{http_code}\\n' \"$FX_GATEWAY_BASE_URL/coding-agent/v1/models\"; "
+            "/usr/bin/python3 -c 'import socket,errno;socket.setdefaulttimeout(.3);print(\"denied=\"+errno.errorcode[socket.socket().connect_ex((\"127.0.0.2\",9))])'; "
+            "printf 'probe-%s\\n' done\nkey Enter\nuntil shown probe-done\nsnap a\n", size="60x200")
+        self.assertEqual(r.code, 0, r.stdout + r.stderr)
+        rows = r.file("a").splitlines()
+        for row in ("FX_AUTO_UPGRADE=0", "FX_NO_OPEN_BROWSER=1", "FX_DISABLE_KEYCHAIN=1",
+                    "FX_TEST_SKIP_ONBOARDING=1", "local=200", "denied=EPERM"):
+            self.assertIn(row, rows)
+        origin = next(x.split("=", 1)[1] for x in rows if x.startswith("FX_GATEWAY_BASE_URL="))
+        self.assertRegex(origin, r"^http://127\.0\.0\.1:\d+$")
+        for key, path in routes.items():
+            self.assertIn("FX_TEST_" + key + "=" + origin + path, rows)
+
+    def test_every_cue_is_a_directory_under_both_names_before_launch(self):
+        # fx v0.0.20 writes every cue as `fx-<cue>.caf` (sound.zig:30-33
+        # @1da8221ca), where v0.0.16 wrote six `.m4a` and `fx-click.caf`: a
+        # name the run did not make a directory is one fx can write and play.
+        r = capture("wait 0.5\ntype n=0; for e in m4a caf; do for c in %s; do [ -d \"$TMPDIR/fx-$c.$e\" ] && n=$((n+1)); done; done; "
+                    "printf 'dirs=%%s\\n' $n\nkey Enter\nuntil shown dirs=14\nsnap a\n" % " ".join(self.CUES))
+        self.assertEqual(r.code, 0, r.stdout + r.stderr)
+        self.assertIn("dirs=14", r.file("a").split("\n"))
+        self.assertIn("fx-{success,error,bloom,press,click,release,toggle}.{m4a,caf} still directories", r.stdout)
+
+    def test_a_caf_cue_the_binary_writes_breaches_the_guard(self):
+        for cue in ("toggle", "success"):
+            with self.subTest(cue=cue):
+                r = capture("wait 0.5\ntype rm -rf \"$TMPDIR/fx-%s.caf\"; printf x > \"$TMPDIR/fx-%s.caf\"; printf 'wrote-%%s\\n' it\n"
+                            "key Enter\nuntil shown wrote-it\nsnap a\n" % (cue, cue))
+                self.assertEqual(r.code, 3, r.stdout + r.stderr)
+                self.assertIn("SOUND GUARD BREACHED: fx wrote fx-%s.caf" % cue, r.stderr)
+                self.assertNotIn("guards:", r.stdout)
+
+    def test_reports_reads_md_and_jsonl_and_not_a_partial(self):
+        # fx v0.0.20 writes `fx-trace-<time>-<hex>.jsonl`, by way of a
+        # `.jsonl.partial` it renames once whole (trace_report.zig:3936-3947
+        # @1da8221ca): the report keeps its extension, the partial is no report.
+        r = capture("wait 0.5\ntype printf 'a\\n' > \"$TMPDIR/fx-trace-1.md\"; sleep 1.1; printf '{\"b\":1}\\n' > \"$TMPDIR/fx-trace-2.jsonl\"; "
+                    "printf c > \"$TMPDIR/fx-trace-3.jsonl.partial\"; printf 'end-%s\\n' it\nkey Enter\nuntil shown end-it\nreports r\n")
+        self.assertEqual(r.code, 0, r.stdout + r.stderr)
+        self.assertEqual(r.file("r-1", ".md"), "a\n")
+        self.assertEqual(r.file("r-2", ".jsonl"), '{"b":1}\n')
+        self.assertEqual(sorted(os.path.basename(p) for p in glob.glob(os.path.join(r.out, "fx-t-30x200-r-*"))),
+                         ["fx-t-30x200-r-1.md", "fx-t-30x200-r-2.jsonl"])
+        self.assertRegex(r.stdout, r"fx-t-30x200-r-2\.jsonl \(written mode \d+\)")
+
+    def test_a_link_in_place_of_the_report_directory_never_publishes_a_sentinel(self):
+        # xfx has no chime guard to catch the replaced TMPDIR on exit.
+        # The reader itself must refuse before publishing any outside bytes.
+        outside = scratch()
+        write(os.path.join(outside, "xfx-trace-outside.jsonl"), "sentinel-only\n")
+        r = capture(
+            "wait 0.5\ntype mv \"$TMPDIR\" \"$TMPDIR.old\" && ln -s '%s' \"$TMPDIR\" && printf 'linked-%%s\\n' it\n"
+            "key Enter\nuntil shown linked-it\nreports r\nsnap after\n" % outside, which="xfx")
+        self.assertEqual(r.code, 1, r.stdout + r.stderr)
+        self.assertIn("reports: expected the run's TMPDIR", r.stderr)
+        self.assertFalse(glob.glob(os.path.join(r.out, "xfx-t-30x200-r-*")))
+        self.assertFalse(os.path.exists(os.path.join(r.out, "xfx-t-30x200-after.txt")))
+
+    def test_one_link_refuses_the_entire_report_batch_before_publication(self):
+        r = capture(
+            "wait 0.5\ntype printf ok > \"$TMPDIR/fx-trace-1.md\"; sleep 0.1; "
+            "ln -s \"$TMPDIR/fx-trace-1.md\" \"$TMPDIR/fx-trace-2.jsonl\"; printf 'linked-%s\\n' it\n"
+            "key Enter\nuntil shown linked-it\nreports r\n")
+        self.assertEqual(r.code, 1, r.stdout + r.stderr)
+        self.assertIn("reports: expected a regular file", r.stderr)
+        self.assertFalse(glob.glob(os.path.join(r.out, "fx-t-30x200-r-*")))
+
+    def test_a_report_link_is_never_published(self):
+        r = capture(
+            "wait 0.5\ntype echo private > \"$HOME/private\"; ln -s \"$HOME/private\" \"$TMPDIR/fx-trace-symlink.jsonl\"; "
+            "printf 'linked-%s\\n' it\nkey Enter\nuntil shown linked-it\nreports r\n")
+        self.assertEqual(r.code, 1, r.stdout + r.stderr)
+        self.assertIn("reports: expected a regular file", r.stderr)
+        self.assertFalse(glob.glob(os.path.join(r.out, "fx-t-30x200-r-*")))
+
+    def test_pbpaste_says_only_what_cliptext_set_and_never_reads_the_clipboard(self):
+        # fx v0.0.20 reads the clipboard's text with `pbpaste` when Ctrl-V
+        # finds no image (native.zig:398@1da8221ca). PATH would fall through
+        # to /usr/bin/pbpaste without the run's own, so every run has one,
+        # and it says only what `cliptext` set: it names no system tool.
+        r = capture(
+            "wait 0.5\n"
+            "type printf 'which=%s\\n' \"$(command -v pbpaste)\"; printf 'usr=%s\\n' \"$(grep -c /usr/bin \"$(command -v pbpaste)\")\"; "
+            "printf 'none=[%s] rc=%s\\n' \"$(pbpaste)\" $?; printf 'one-%s\\n' done\n"
+            "key Enter\nuntil shown one-done\n"
+            "cliptext t.txt\n"
+            "type printf 'set=[%s] rc=%s\\n' \"$(pbpaste)\" $?; printf 'two-%s\\n' done\nkey Enter\nuntil shown two-done\n"
+            "clipfail on\n"
+            "type pbpaste >/dev/null; printf 'failed rc=%s\\n' $?; printf 'three-%s\\n' done\nkey Enter\nuntil shown three-done\n"
+            "clipfail off\ncliptext off\n"
+            "type printf 'off=[%s] rc=%s\\n' \"$(pbpaste)\" $?; printf 'four-%s\\n' done\nkey Enter\nuntil shown four-done\nsnap a\n",
+            {"t.txt": "clip-text\n"},
+        )
+        self.assertEqual(r.code, 0, r.stdout + r.stderr)
+        rows = r.file("a").split("\n")
+        self.assertTrue(any(re.fullmatch(r"which=<scratch_*>/shim/pbpaste", x) for x in rows), rows)
+        for want in ("usr=0", "none=[] rc=0", "set=[clip-text] rc=0", "failed rc=1", "off=[] rc=0"):
+            self.assertIn(want, rows)
+
+    def test_expectrow_wants_the_row_whole(self):
+        # ci-core's negative check: `/settings startup-scrollback maybe`
+        # answers fx v0.0.20's bare usage line. `expect` finds its text inside
+        # a longer row, so v0.0.16's `✗ usage: /settings [startup-scrollback
+        # [on|off]]` would pass it; `expectrow` wants the row whole.
+        longer = capture("wait 0.5\ntype printf 'U%s\\n' ': /s [x]'\nkey Enter\nuntil shown U: /s [x]\nsnap a\n"
+                         "expect a U: /s\nexpectrow a U: /s\nsnap after\n")
+        self.assertEqual(longer.code, 1, longer.stdout + longer.stderr)
+        self.assertIn("expect a 'U: /s': the snap holds it\n", longer.stdout)
+        self.assertIn("expectrow a 'U: /s': the snap does not hold it as a row; its rows that are not blank:", longer.stderr)
+        self.assertFalse(os.path.exists(os.path.join(longer.out, "fx-t-30x200-after.txt")), "the run went on")
+        whole = capture("wait 0.5\ntype printf 'U%s\\n' ': /s'\nkey Enter\nuntil shown U: /s\nsnap a\nexpectrow a U: /s\n")
+        self.assertEqual(whole.code, 0, whole.stdout + whole.stderr)
+        self.assertIn("expectrow a 'U: /s': the snap holds it as a row", whole.stdout)
+        missing = capture("wait 0.5\nexpectrow nothing X\n")
+        self.assertEqual(missing.code, 1, missing.stdout + missing.stderr)
+        self.assertIn("expectrow nothing: no snap nothing was written before it", missing.stderr)
+
+    def test_the_settings_check_requires_an_unchanged_file_in_the_active_profile(self):
+        for which in ("fx", "xfx"):
+            with self.subTest(which=which):
+                r = capture("seed one.json\nwait 0.5\nsettingsmark\nsettingsunchanged\n"
+                            "reseed two.json\nsettingsunchanged\nsnap after\n",
+                            {"one.json": '{"collapse_tool_calls":true}', "two.json": '{"collapse_tool_calls":false}'},
+                            which=which)
+                self.assertEqual(r.code, 1, r.stdout + r.stderr)
+                self.assertIn("settingsunchanged: settings.json unchanged", r.stdout)
+                self.assertIn("settingsunchanged: settings.json changed", r.stderr)
+                self.assertNotIn("collapse_tool_calls", r.stderr)
+                self.assertFalse(os.path.exists(os.path.join(r.out, which + "-t-30x200-after.txt")))
+        r = capture("wait 0.5\nsettingsunchanged\nsnap after\n")
+        self.assertEqual(r.code, 1, r.stdout + r.stderr)
+        self.assertIn("settingsunchanged: no settingsmark", r.stderr)
+        r = capture("wait 0.5\nsettingsmark\nsnap after\n")
+        self.assertEqual(r.code, 1, r.stdout + r.stderr)
+        self.assertIn("settingsmark: no regular settings.json", r.stderr)
+
+    def test_themefile_goes_to_each_products_own_theme_folder(self):
+        for which, prof in (("fx", ".fx"), ("xfx", ".xfx")):
+            with self.subTest(which=which):
+                r = capture(
+                    "themefile mine.json t.json\nwait 0.5\n"
+                    "type stat -f '%%N mode=%%Lp' ~/%s ~/%s/themes ~/%s/themes/mine.json | sed 's|.*/||'; "
+                    "printf 'theme=%%s\\n' \"$(cat ~/%s/themes/mine.json)\"; printf 'end-%%s\\n' it\n"
+                    "key Enter\nuntil shown end-it\nsnap a\n" % (prof, prof, prof, prof),
+                    {"t.json": '{"name":"mine","port":"@PORT@"}\n'},
+                    which=which,
+                )
+                self.assertEqual(r.code, 0, r.stdout + r.stderr)
+                rows = r.file("a").split("\n")
+                # Owner-only, as homefile's: the folders 0700, the file 0600.
+                for want in (prof + " mode=700", "themes mode=700", "mine.json mode=600"):
+                    self.assertIn(want, rows)
+                # Its placeholders are written in, as every file under HOME's are.
+                self.assertTrue(any(re.fullmatch(r'theme=\{"name":"mine","port":"\d+"\}', x) for x in rows), rows)
 
 
 class LaunchWait(unittest.TestCase):

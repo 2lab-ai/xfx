@@ -1,35 +1,53 @@
-# /settings' Startup scrollback: the row and `/settings startup-scrollback`,
-# saved for the next launch and said so, and the usage line for an argument
-# it does not take. What the next launch does with it is not capturable
-# here: `relaunch` respawns the pane, and tmux clears it for that, so fx and
-# xfx both start on row 1 of an empty screen either way (tests/tui.rs
-# `with_startup_scrollback_off_the_launch_starts_under_the_shells_output`
-# drives it on a pty instead).
-# fx's harness launches it with FX_SOUND=0; xfx is given the same start.
+# Historical startup scrollback forms. v0.0.20 refuses each, even "off".
+# Separate launches keep an earlier refusal from satisfying a later check.
 xfx: env XFX_SOUND=off
+seed provider-settings.json
+fx: settingsmark
+keep
 wait 2
 type /settings
 key Enter
-wait 1
+wait 0.8
 type startup
-wait 0.5
+fx: until shown No settings found.
+wait 0.4
 snap row
+fx: expect row No settings found.
 key Right
 wait 0.8
 snap row-off
+fx: expect row-off No settings found.
+fx: settingsunchanged
 home row-off
 key Escape
-wait 0.5
+wait 0.4
 type /settings startup-scrollback
 key Enter
 wait 0.8
 snap toggle
+fx: expectrow toggle ✗ usage: /settings
+fx: settingsunchanged
+home toggle
+type /quit
+key Enter
+wait 2
+relaunch
+wait 2
 type /settings STARTUP-SCROLLBACK off
 key Enter
 wait 0.8
 snap off
+fx: expectrow off ✗ usage: /settings
+fx: settingsunchanged
 home off
+type /quit
+key Enter
+wait 2
+relaunch
+wait 2
 type /settings startup-scrollback maybe
 key Enter
-wait 0.8
+until shown ✗ usage: /settings
 snap usage
+fx: expectrow usage ✗ usage: /settings
+fx: settingsunchanged

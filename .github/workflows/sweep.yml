@@ -5,7 +5,7 @@
 
 name: Sweep
 
-# The fx parity sweep against the fx v0.0.16 release, per change: the scenarios
+# The fx parity sweep against the fx v0.0.20 release, per change: the scenarios
 # the change touches plus the core set (scripts/fxcap/ci-core.txt), on fx and on
 # two xfx builds -- the merge base's and the head's -- and a failure for every
 # snap pair the base kept identical to fx that the head does not.
@@ -34,7 +34,7 @@ env:
 
 jobs:
   sweep:
-    name: sweep (fx v0.0.16, macOS arm64)
+    name: sweep (fx v0.0.20, macOS arm64)
     # One fixed capture runner: every pair is compared on the same machine
     # type, and `macos-15` is aarch64 (ci.yml's matrix asserts it).
     runs-on: macos-15
@@ -108,7 +108,7 @@ jobs:
       - name: The sweep's own tests
         run: ./scripts/fxcap/test-sweep.sh
 
-      - name: Fetch fx v0.0.16 and bun, each checked by sha256
+      - name: Fetch fx v0.0.20 and bun, each checked by sha256
         run: |
           set -euo pipefail
           ./scripts/fxcap/ci-fetch.sh "$RUNNER_TEMP/tools"
@@ -162,7 +162,7 @@ jobs:
         run: |
           set -euo pipefail
           ./scripts/fxcap/ci-sweep.sh --base "$BASE" \
-            --fx "$RUNNER_TEMP/tools/bin/fx" --pin v0.0.16 \
+            --fx "$RUNNER_TEMP/tools/bin/fx" --pin v0.0.20 \
             --xfx "$RUNNER_TEMP/xfx/head" --base-xfx "$RUNNER_TEMP/xfx/base" \
             --jobs 2 --tmp "$RUNNER_TEMP" --out "$RUNNER_TEMP/sweep"
 

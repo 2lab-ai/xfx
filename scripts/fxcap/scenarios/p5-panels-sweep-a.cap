@@ -53,6 +53,7 @@ wait 0.3
 key Enter
 wait 1.5
 snap alias
+fx: expectrow alias ✗ command: Unknown command. Try /help.
 type /shell reload
 wait 0.3
 key Enter

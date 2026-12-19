@@ -5,7 +5,6 @@
 # gateway, which answers 404, so nothing is downloaded or installed even if a
 # help flag were not honoured.
 env FX_AUTO_UPGRADE=0
-env FX_E2E_UPGRADE_BASE_URL=http://127.0.0.1:@PORT@
 wait 3
 keep
 type /quit

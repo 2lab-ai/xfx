@@ -1,9 +1,5 @@
-# /settings, bare (`.prd/tui-phase4` D4d): the popup with the name typed, the
-# menu, Down, Escape, and the argument form. The research scenario
-# (`appearance-security-ext/scenarios/settings.cap`) keystroke for keystroke,
-# less `startup-scrollback`'s own answers on xfx, which has no such setting:
-# there `/settings startup-scrollback` is the usage line like any argument.
-# fx's harness launches it with FX_SOUND=0; xfx is given the same start.
+# The /settings menu, navigation and v0.0.20 refusals for both a retired
+# argument and an unknown one. Keep xfx's actual replies in the comparison.
 xfx: env XFX_SOUND=off
 wait 2
 type /settings
@@ -25,6 +21,7 @@ type /settings startup-scrollback
 key Enter
 wait 1
 snap ss-query
+fx: expectrow ss-query ✗ usage: /settings
 type /settings bogus
 key Enter
 wait 1
