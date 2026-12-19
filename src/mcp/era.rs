@@ -446,8 +446,13 @@ impl Detector {
     /// else the current version, tried once, if listed (a server that rejects
     /// a version it lists gets one retry).
     fn next_candidate(&self, listed: Listed) -> Option<u8> {
-        for i in 0..self.config.preferred.len() {
-            if listed.has(i) && self.tried[i] == 0 {
+        for (i, &attempts) in self
+            .tried
+            .iter()
+            .take(self.config.preferred.len())
+            .enumerate()
+        {
+            if listed.has(i) && attempts == 0 {
                 return u8::try_from(i).ok();
             }
         }

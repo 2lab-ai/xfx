@@ -4217,9 +4217,7 @@ fn an_assertion_that_fails_while_sigurg_is_ignored_still_puts_its_disposition_ba
         assert_eq!(sigurg_disposition().0, libc::SIG_IGN, "SIGURG not ignored");
         std::panic::resume_unwind(Box::new(SimulatedTestUnwind))
     }));
-    let Err(payload) = failed else {
-        panic!("the assertion did not fail");
-    };
+    let payload = failed.expect_err("the assertion did not fail");
     if !payload.is::<SimulatedTestUnwind>() {
         std::panic::resume_unwind(payload);
     }
