@@ -877,10 +877,83 @@ fn an_override_that_embeds_credentials_or_uses_another_scheme_is_rejected() {
 }
 
 #[test]
-fn an_endpoint_rejection_names_the_url_and_the_rule() {
+fn an_override_is_validated_before_the_http_library_can_normalize_it() {
+    for raw in [
+        "http://127.0.0.1:1x/path",
+        "http://127.0.0.1:+10/path",
+        "https://example.test:/path",
+        "https://example.test:65536/path",
+        "https://example.test:8_0",
+        "https://example.test:٨",
+        "https://[]:80/",
+        "https://[::::]/",
+        "https://[::1]x:80/",
+        "https://[::1]:1:2",
+        "https://[::1]:80]/",
+        "https://[::1]:/",
+        "https://[::1]:+80/",
+        "https://::1/",
+        "https://[127.0.0.1]/",
+        "https://[::1",
+        "https://\\unknown/",
+        "https://:80/",
+        "https://example.test/private path",
+        " https://example.test",
+        "https://example.test\r",
+    ] {
+        assert!(Endpoint::resolve(Some(raw)).is_err(), "accepted {raw:?}");
+    }
+    for byte in (0..=0x20).chain([0x7f]) {
+        let raw = format!("https://example.test/r{}est", char::from(byte));
+        assert!(Endpoint::resolve(Some(&raw)).is_err(), "accepted {raw:?}");
+    }
+    for raw in [
+        "https://example.test:443/a%20b",
+        "https://[2001:db8::1]:65535/?v=@",
+        "http://[::1]:80/v1",
+        "http://127.0.0.1:80/v1",
+    ] {
+        assert_eq!(Endpoint::resolve(Some(raw)).expect("valid URL").url(), raw);
+    }
+}
+
+#[test]
+fn a_refused_override_yields_one_redacted_error_without_a_request() {
+    let gateway = FakeGateway::start(vec![Reply::Sse(content_only(&["unexpected"]))]);
+    let sandbox = Sandbox::new();
+    let port = gateway.port();
+    for raw in [
+        format!("http://test:{TEST_KEY}@127.0.0.1:{port}/private"),
+        format!("http://127.0.0.1:{port}/private\n{TEST_KEY}"),
+        format!("http://[::1]x:{port}/private?key={TEST_KEY}"),
+        format!("http://127.0.0.1:{port}x/private#{TEST_KEY}"),
+        format!("http://127.0.0.1:{port}/private path"),
+    ] {
+        let run = sandbox.run(
+            &["ask", "--json", "--no-save", "fixture"],
+            &[("AI_GATEWAY_API_KEY", TEST_KEY), ("XFX_GATEWAY_URL", &raw)],
+        );
+        assert_eq!(run.code, Some(1));
+        assert_eq!(run.kinds(), ["error"]);
+        assert_eq!(run.stderr, "");
+        run.assert_no_secret();
+        let message = run.error_message();
+        assert!(message.contains("XFX_GATEWAY_URL"));
+        assert!(message.contains("ignored"));
+        assert!(!message.contains("private"));
+        assert!(!message.chars().any(char::is_control));
+        let err = Endpoint::resolve(Some(&raw)).expect_err("rejected");
+        assert!(!format!("{err:?}").contains(TEST_KEY));
+        assert_eq!(gateway.request_count(), 0);
+    }
+}
+
+#[test]
+fn an_endpoint_rejection_names_the_setting_and_rule_without_echoing_the_value() {
     let err = Endpoint::resolve(Some("http://example.com/v3")).expect_err("rejected");
     let message = err.to_string();
-    assert!(message.contains("http://example.com/v3"), "got {message}");
+    assert!(message.contains("XFX_GATEWAY_URL"), "got {message}");
+    assert!(!message.contains("example.com"), "got {message}");
     assert!(message.contains("loopback"), "got {message}");
 }
 
@@ -1806,7 +1879,8 @@ fn a_non_loopback_http_override_fails_before_a_credential_is_sent() {
     assert_eq!(run.kinds(), ["error"], "stdout={:?}", run.stdout);
     let message = run.error_message();
     assert!(message.contains("loopback"), "got {message}");
-    assert!(message.contains("203.0.113.7"), "got {message}");
+    assert!(message.contains("XFX_GATEWAY_URL"), "got {message}");
+    assert!(!message.contains("203.0.113.7"), "got {message}");
 }
 
 #[test]
@@ -1825,6 +1899,179 @@ fn ask_without_a_credential_reports_the_missing_auth_help_and_sends_nothing() {
         xfx::output::MISSING_AUTH_HELP,
         "the missing-credential message must be the one status and doctor use"
     );
+}
+
+#[test]
+fn a_credential_quoted_in_http_or_stream_errors_never_reaches_either_output() {
+    let detail = format!("refused \"{TEST_KEY}\" and {TEST_KEY}");
+    let event = json!({"type":"error","error":{"message":detail}});
+    for reply in [
+        Reply::Status(401, event.to_string()),
+        Reply::Sse(sse_body(&[event.clone(), finish("error")])),
+        Reply::Sse(sse_body(std::slice::from_ref(&event))),
+        Reply::Sse(sse_body(&[json!({
+            "type":"finish", "finishReason":{"unified":"error"}, "error":detail
+        })])),
+    ] {
+        let gateway = FakeGateway::start(vec![reply]);
+        let run = Sandbox::new().run(
+            &["ask", "--json", "--no-save", "fixture"],
+            &[
+                ("VERCEL_OIDC_TOKEN", TEST_KEY),
+                ("XFX_GATEWAY_URL", &gateway.chat_url()),
+            ],
+        );
+        assert_eq!(run.code, Some(1));
+        run.assert_no_secret();
+        assert_eq!(run.kinds(), ["error"]);
+        let message = run.error_message();
+        assert!(message.contains("refused"), "{message}");
+        assert!(message.contains("[redacted]"), "{message}");
+        assert_eq!(gateway.request_count(), 1);
+    }
+}
+
+/// The fake accepts both providers' POST paths. Their failure handling must
+/// agree even though only the Gateway sends an Authorization header.
+fn provider_at(server: &FakeGateway, llmux: bool, cancel: CancelToken) -> Box<dyn Provider> {
+    if llmux {
+        let url = format!("http://127.0.0.1:{}", server.port());
+        let endpoint = xfx::llmux::endpoint(&url, "llmux_url").expect("loopback");
+        return Box::new(xfx::llmux::LlmuxProvider::new(endpoint, cancel).unwrap());
+    }
+    let env = xfx::config::Environment::new(
+        None,
+        [("AI_GATEWAY_API_KEY".to_string(), TEST_KEY.to_string())].into(),
+    );
+    let credential = xfx::config::RuntimeConfig::load_with(&env, &Sandbox::new().workspace)
+        .unwrap()
+        .credential
+        .unwrap();
+    let endpoint = Endpoint::resolve(Some(&server.chat_url())).expect("loopback");
+    Box::new(xfx::gateway::GatewayProvider::new(endpoint, credential, cancel).unwrap())
+}
+
+#[tokio::test]
+async fn neither_endpoint_debug_nor_failed_tool_call_diagnostics_echo_the_key() {
+    let gateway = FakeGateway::start(vec![Reply::Sse(sse_body(&[json!({
+        "type": "tool-call", "toolCallId": TEST_KEY
+    })]))]);
+    let provider = provider_at(&gateway, false, CancelToken::new());
+    let failure = provider
+        .stream(
+            &content_only_request("fixture"),
+            &mut RecordingDeltas::default(),
+        )
+        .await
+        .expect_err("missing tool name");
+    assert!(matches!(
+        failure,
+        ProviderError::Protocol(SseError::InvalidToolCall { .. })
+    ));
+    assert!(!format!("{failure:?}").contains(TEST_KEY));
+    let url = format!("{}?key={TEST_KEY}", gateway.chat_url());
+    let endpoint = Endpoint::resolve(Some(&url)).unwrap();
+    assert!(!format!("{endpoint:?}").contains(TEST_KEY));
+}
+
+#[tokio::test]
+async fn a_cut_error_body_does_not_expose_a_credential_prefix() {
+    let cut = format!("{}{TEST_KEY}", "x".repeat(4096 - 20));
+    let gateway = FakeGateway::start(vec![Reply::Status(401, cut)]);
+    let provider = provider_at(&gateway, false, CancelToken::new());
+    let failure = provider
+        .stream(
+            &content_only_request("fixture"),
+            &mut RecordingDeltas::default(),
+        )
+        .await
+        .expect_err("HTTP 401");
+    assert!(!format!("{failure:?}").contains(&TEST_KEY[..20]));
+    let ProviderError::Status { body, .. } = failure else {
+        panic!("not an HTTP status")
+    };
+    assert!(body.len() <= 4096);
+}
+
+#[tokio::test]
+async fn the_live_credential_is_absent_even_in_debug_and_after_json_decoding() {
+    let escaped = TEST_KEY.replacen('x', r"\u0078", 1);
+    for reply in [
+        Reply::Status(403, format!(r#"{{"error":"refused {escaped}"}}"#)),
+        Reply::Sse(format!(
+            "data: {{\"type\":\"error\",\"error\":\"refused {escaped}\"}}\n\n"
+        )),
+        Reply::Sse(format!(
+            "data: {{\"type\":\"finish\",\"finishReason\":{{\"unified\":\"{TEST_KEY}\"}}}}\n\n"
+        )),
+    ] {
+        let gateway = FakeGateway::start(vec![reply]);
+        let provider = provider_at(&gateway, false, CancelToken::new());
+        let failure = provider
+            .stream(
+                &content_only_request("fixture"),
+                &mut RecordingDeltas::default(),
+            )
+            .await
+            .expect_err("provider failure");
+        for rendered in [failure.to_string(), format!("{failure:?}")] {
+            assert!(!rendered.contains("test-gateway-key"));
+            assert!(rendered.contains("[redacted]"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn cancelling_an_unfinished_error_body_stops_both_providers_without_retry() {
+    for llmux in [false, true] {
+        let written = std::sync::Arc::new(tokio::sync::Notify::new());
+        let gateway = FakeGateway::start(vec![Reply::StalledStatus {
+            status: 503,
+            body: "unavailable".into(),
+            written: written.clone(),
+        }]);
+        let request = turn("fixture");
+        let signal = request.cancel.clone();
+        let provider = provider_at(&gateway, llmux, signal.clone());
+        let mut sink = RecordingSink::new();
+        let interrupt = async {
+            written.notified().await;
+            signal.cancel();
+        };
+        let (_, outcome) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(interrupt, run_turn(request, provider.as_ref(), &mut sink))
+        })
+        .await
+        .expect("must not wait for the next body byte");
+        assert!(matches!(outcome, Err(TurnError::Cancelled)), "{outcome:?}");
+        assert_eq!(gateway.request_count(), 1);
+        assert_eq!(kinds(&sink), ["error"]);
+    }
+}
+
+#[tokio::test]
+async fn both_providers_stop_at_the_error_body_limit_before_another_read() {
+    for llmux in [false, true] {
+        let body = "a".repeat(4096);
+        let gateway = FakeGateway::start(vec![Reply::StalledStatus {
+            status: 403,
+            body: body.clone(),
+            written: std::sync::Arc::new(tokio::sync::Notify::new()),
+        }]);
+        let provider = provider_at(&gateway, llmux, CancelToken::new());
+        let mut deltas = RecordingDeltas::default();
+        let failure = tokio::time::timeout(
+            Duration::from_secs(3),
+            provider.stream(&content_only_request("fixture"), &mut deltas),
+        )
+        .await
+        .expect("the bound was reached")
+        .expect_err("HTTP 403");
+        assert!(
+            matches!(failure, ProviderError::Status { status:403, body: ref quoted, .. } if quoted == &body)
+        );
+        assert_eq!(gateway.request_count(), 1);
+    }
 }
 
 #[test]

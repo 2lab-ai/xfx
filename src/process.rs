@@ -575,6 +575,57 @@ mod tests {
         assert!(child.wait().expect("a status").success());
     }
 
+    /// Neither end of a live Gateway connection should reach a child.
+    /// Give it one deliberate copy as stdin to prove the probe sees a
+    /// matching socket. The server keeps the request open across exec.
+    #[tokio::test]
+    async fn a_child_inherits_no_open_gateway_connection() {
+        use std::os::fd::OwnedFd;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let endpoint = crate::gateway::Endpoint::resolve(Some(&origin)).unwrap();
+        let client = crate::gateway::build_client(&endpoint).unwrap();
+        let serve = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            socket.writable().await.unwrap();
+            let headers = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n";
+            assert_eq!(socket.try_write(headers).unwrap(), headers.len());
+            socket.into_std().unwrap()
+        };
+        let (response, server) = tokio::join!(client.get(&origin).send(), serve);
+        let _open = response.expect("a response with a body still to come");
+        let mut probe = command("python3");
+        probe
+            .stdin(OwnedFd::from(server.try_clone().unwrap()))
+            .args([
+                "-I",
+                "-c",
+                r#"
+import os, socket
+connection = socket.socket(fileno=0)
+ends = {connection.getsockname(), connection.getpeername()}
+matches = []
+for fd in map(int, os.listdir('/dev/fd')):
+    try:
+        candidate = socket.socket(fileno=fd)
+        try:
+            if candidate.getsockname() in ends:
+                matches.append(fd)
+        finally:
+            candidate.detach()
+    except OSError:
+        pass
+print(sorted(matches))
+"#,
+            ]);
+        let output = spawn(probe.stdout(Stdio::piped()).stderr(Stdio::piped()))
+            .unwrap()
+            .wait_with_output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, b"[0]\n", "another socket crossed exec");
+    }
+
     #[test]
     fn a_pipe_is_made_close_on_exec_and_never_beside_a_start() {
         // `Wakeup`'s pipe, and every pipe xfx makes: made while a start

@@ -29,6 +29,7 @@ use serde_json::{Map, Value};
 use super::{CancelToken, DeltaSink};
 use crate::gateway::protocol::{Billing, Completion, FinishReason, ServiceTier, ToolCall, Usage};
 use crate::provider::Wire;
+use crate::secret::{error_detail, Json, Secret};
 
 /// The largest single SSE event xfx will buffer, in bytes.
 pub const MAX_EVENT_BYTES: usize = 32 * 1024 * 1024;
@@ -142,7 +143,8 @@ struct StreamedInput {
 #[derive(Debug)]
 pub struct SseReader {
     /// The bytes of the current, not-yet-terminated line.
-    line: Vec<u8>,
+    line: Secret<Vec<u8>>,
+    credential: Option<crate::config::Credential>,
     text: String,
     tool_calls: Vec<ToolCall>,
     streamed: Vec<StreamedInput>,
@@ -183,7 +185,8 @@ impl SseReader {
     /// A reader that stops at the next frame boundary once `cancel` is set.
     pub fn with_cancel(cancel: CancelToken) -> Self {
         Self {
-            line: Vec::new(),
+            line: Secret::default(),
+            credential: None,
             text: String::new(),
             tool_calls: Vec::new(),
             streamed: Vec::new(),
@@ -199,6 +202,22 @@ impl SseReader {
             accumulated: 0,
             cancel,
         }
+    }
+
+    pub(super) fn authenticated(
+        cancel: CancelToken,
+        credential: crate::config::Credential,
+    ) -> Self {
+        Self {
+            credential: Some(credential),
+            ..Self::with_cancel(cancel)
+        }
+    }
+
+    fn token(&self) -> &str {
+        self.credential
+            .as_ref()
+            .map_or("", crate::config::Credential::secret)
     }
 
     /// Charges `bytes` against the completion ceiling.
@@ -239,7 +258,7 @@ impl SseReader {
             let (head, tail) = rest.split_at(position);
             self.buffer(head)?;
             let line = std::mem::take(&mut self.line);
-            self.consume_line(&line, deltas)?;
+            self.consume_line(&line.0, deltas)?;
             if self.complete {
                 return Ok(());
             }
@@ -254,10 +273,10 @@ impl SseReader {
     /// Ends the stream and produces the completion it proved.
     pub fn finish(mut self) -> Result<Completion, SseError> {
         // A final line without a trailing newline is still an event.
-        if !self.complete && !self.line.is_empty() {
+        if !self.complete && !self.line.0.is_empty() {
             let line = std::mem::take(&mut self.line);
             let mut discard = DiscardDeltas;
-            self.consume_line(&line, &mut discard)?;
+            self.consume_line(&line.0, &mut discard)?;
         }
 
         match self.finish_reason {
@@ -305,17 +324,24 @@ impl SseReader {
     }
 
     fn buffer(&mut self, bytes: &[u8]) -> Result<(), SseError> {
-        if self.line.len() + bytes.len() > MAX_EVENT_BYTES {
+        if self.line.0.len() + bytes.len() > MAX_EVENT_BYTES {
             return Err(SseError::EventTooLarge {
                 limit: MAX_EVENT_BYTES,
             });
         }
-        self.line.extend_from_slice(bytes);
+        self.line.append(bytes);
         Ok(())
     }
 
     fn consume_line(&mut self, line: &[u8], deltas: &mut dyn DeltaSink) -> Result<(), SseError> {
-        let line = String::from_utf8_lossy(line);
+        let repaired;
+        let line = match String::from_utf8_lossy(line) {
+            std::borrow::Cow::Borrowed(text) => text,
+            std::borrow::Cow::Owned(text) => {
+                repaired = Secret(text);
+                &repaired.0
+            }
+        };
         let line = line.trim_end_matches('\r');
         if line.is_empty() || line.starts_with(':') {
             return Ok(());
@@ -334,7 +360,10 @@ impl SseReader {
 
         // A nonterminal event that cannot be parsed is skipped, not fatal
         // (`src/gateway/client.zig:2837-2841`).
-        let Ok(Value::Object(event)) = serde_json::from_str::<Value>(payload) else {
+        let Ok(parsed) = serde_json::from_str(payload).map(Json) else {
+            return Ok(());
+        };
+        let Some(event) = parsed.0.as_object() else {
             return Ok(());
         };
         let Some(Value::String(event_type)) = event.get("type") else {
@@ -342,31 +371,31 @@ impl SseReader {
         };
         // Any event may carry the generation id, and every one that does must
         // agree with the first.
-        self.capture_generation(&event);
+        self.capture_generation(event);
 
         match event_type.as_str() {
             "response-metadata" => {
-                self.on_response_metadata(&event);
+                self.on_response_metadata(event);
                 Ok(())
             }
-            "text-delta" => self.on_text_delta(&event, deltas),
+            "text-delta" => self.on_text_delta(event, deltas),
             "tool-input-start" => {
-                self.on_tool_input_start(&event);
+                self.on_tool_input_start(event);
                 Ok(())
             }
-            "tool-input-delta" => self.on_tool_input_delta(&event, deltas),
+            "tool-input-delta" => self.on_tool_input_delta(event, deltas),
             "reasoning-delta" => {
-                on_reasoning_delta(&event, deltas);
+                on_reasoning_delta(event, deltas);
                 Ok(())
             }
-            "tool-call" => self.on_tool_call(&event),
+            "tool-call" => self.on_tool_call(event),
             "error" => {
-                if let Some(detail) = failure_detail(&event) {
+                if let Some(detail) = failure_detail(event, self.token()) {
                     self.provider_detail = Some(detail);
                 }
                 Ok(())
             }
-            "finish" => self.on_finish(&event),
+            "finish" => self.on_finish(event),
             // `tool-input-end`, `text-start`, the rest of `reasoning-*`,
             // `start-step` and every future event carry nothing xfx acts on
             // yet.
@@ -435,9 +464,11 @@ impl SseReader {
                 detail: "the tool call has no `toolCallId`".to_string(),
             });
         };
-        let call_id = call_id.to_string();
+        let display_id = || error_detail(call_id, self.token());
         if self.tool_calls.iter().any(|call| call.id == call_id) {
-            return Err(SseError::DuplicateToolCallId { call_id });
+            return Err(SseError::DuplicateToolCallId {
+                call_id: display_id(),
+            });
         }
 
         let streamed = self.streamed.iter().find(|record| record.id == call_id);
@@ -447,7 +478,7 @@ impl SseReader {
                 Some(name) if !name.is_empty() => name.to_string(),
                 _ => {
                     return Err(SseError::InvalidToolCall {
-                        detail: format!("tool call `{call_id}` names no tool"),
+                        detail: format!("tool call `{}` names no tool", display_id()),
                     })
                 }
             },
@@ -460,14 +491,17 @@ impl SseReader {
             None => match streamed.map(|record| record.arguments.as_str()) {
                 Some(arguments) if !arguments.trim().is_empty() => serde_json::from_str(arguments)
                     .map_err(|err| SseError::InvalidToolCall {
-                        detail: format!("tool call `{call_id}` streamed unusable input: {err}"),
+                        detail: format!(
+                            "tool call `{}` streamed unusable input: {err}",
+                            display_id()
+                        ),
                     })?,
                 _ => Value::Object(Map::new()),
             },
         };
 
         self.tool_calls.push(ToolCall {
-            id: call_id,
+            id: call_id.to_string(),
             name,
             input,
         });
@@ -489,7 +523,7 @@ impl SseReader {
         };
         let Some(finish_reason) = FinishReason::parse_unified(unified) else {
             return Err(SseError::UnknownFinishReason {
-                raw: unified.clone(),
+                raw: error_detail(unified, self.token()),
             });
         };
 
@@ -500,7 +534,7 @@ impl SseReader {
             Stamp::Unseen | Stamp::Unreadable => None,
         };
         if finish_reason == FinishReason::ProviderError {
-            if let Some(detail) = failure_detail(event) {
+            if let Some(detail) = failure_detail(event, self.token()) {
                 self.provider_detail = Some(detail);
             }
         }
@@ -789,17 +823,16 @@ fn normalize_input(value: &Value) -> Value {
 
 /// The provider's own description of a failure, if it gave one
 /// (`src/gateway/client.zig:2902-2903`).
-fn failure_detail(event: &Map<String, Value>) -> Option<String> {
+fn failure_detail(event: &Map<String, Value>, token: &str) -> Option<String> {
     let error = event.get("error")?;
-    match error {
-        Value::String(text) if !text.is_empty() => Some(text.clone()),
-        Value::Object(object) => match object.get("message") {
-            Some(Value::String(message)) if !message.is_empty() => Some(message.clone()),
-            _ => Some(error.to_string()),
-        },
-        Value::Null => None,
-        other => Some(other.to_string()),
+    if error.is_null() {
+        return None;
     }
+    let text = error.as_str().or_else(|| error.get("message")?.as_str());
+    if let Some(text) = text.filter(|text| !text.is_empty()) {
+        return Some(error_detail(text, token));
+    }
+    Some(error_detail(&Secret(error.to_string()).0, token))
 }
 
 /// Token totals, when the provider reported readable ones

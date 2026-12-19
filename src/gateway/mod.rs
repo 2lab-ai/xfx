@@ -31,6 +31,8 @@ use futures_util::StreamExt;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 
 use crate::config::Credential;
+use crate::secret::Secret;
+use crate::url_authority::ParsedUrl;
 use protocol::{Completion, CompletionRequest, ProtocolError};
 use sse::{SseError, SseReader};
 
@@ -257,9 +259,15 @@ impl CancelToken {
 }
 
 /// A model endpoint that is allowed to receive a bearer credential.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Endpoint {
     url: String,
+}
+
+impl fmt::Debug for Endpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Endpoint").finish_non_exhaustive()
+    }
 }
 
 impl Endpoint {
@@ -270,7 +278,8 @@ impl Endpoint {
     /// (`vercel-labs/fx@580a0c5d src/builtins/gateway.zig:759-765`,
     /// `src/gateway/client.zig:1787-1803`).
     ///
-    /// Where upstream silently falls back to the default, xfx fails. A silent
+    /// Upstream warns and falls back (vercel-labs/fx@1da8221ca
+    /// src/core/shared/gateway_base_url.zig:76-91). xfx warns and refuses. A
     /// fallback sends a request the operator did not ask for, to an endpoint
     /// they did not name, which is the more surprising of the two outcomes.
     pub fn resolve(override_url: Option<&str>) -> Result<Self, EndpointError> {
@@ -304,24 +313,23 @@ impl Endpoint {
         subject: &'static str,
         policy: EndpointPolicy,
     ) -> Result<Self, EndpointError> {
-        let candidate = url.trim();
-        let Some(parsed) = ParsedUrl::parse(candidate) else {
+        let Some(parsed) = ParsedUrl::parse(url) else {
             return Err(EndpointError::Malformed {
                 subject,
-                url: candidate.to_string(),
+                url: "[redacted]".into(),
             });
         };
         if parsed.scheme != "http" && parsed.scheme != "https" {
             return Err(EndpointError::UnsupportedScheme {
                 subject,
-                url: candidate.to_string(),
-                scheme: parsed.scheme,
+                url: "[redacted]".into(),
+                scheme: "[redacted]".into(),
             });
         }
         if parsed.has_userinfo {
             return Err(EndpointError::EmbeddedCredentials {
                 subject,
-                url: candidate.to_string(),
+                url: "[redacted]".into(),
             });
         }
         match policy {
@@ -329,7 +337,7 @@ impl Endpoint {
                 if parsed.scheme == "http" && !parsed.is_loopback_with_port() {
                     return Err(EndpointError::NonLoopbackHttp {
                         subject,
-                        url: candidate.to_string(),
+                        url: "[redacted]".into(),
                     });
                 }
             }
@@ -337,20 +345,20 @@ impl Endpoint {
                 if !parsed.is_loopback_literal_with_port() {
                     return Err(EndpointError::NotLoopback {
                         subject,
-                        url: candidate.to_string(),
+                        url: "[redacted]".into(),
                     });
                 }
                 if !parsed.path.is_empty() && parsed.path != "/" {
                     return Err(EndpointError::UnexpectedPath {
                         subject,
-                        url: candidate.to_string(),
-                        path: parsed.path,
+                        url: "[redacted]".into(),
+                        path: "[redacted]".into(),
                     });
                 }
             }
         }
         Ok(Self {
-            url: candidate.to_string(),
+            url: url.to_string(),
         })
     }
 
@@ -359,9 +367,14 @@ impl Endpoint {
     /// A blank value is ignored rather than treated as an override, matching how
     /// every other xfx environment knob behaves.
     pub fn from_process() -> Result<Self, EndpointError> {
-        let raw = process_env!("gateway::Endpoint::from_process", var(GATEWAY_URL_ENV)).ok();
-        let candidate = raw.as_deref().map(str::trim).filter(|s| !s.is_empty());
-        Self::resolve(candidate)
+        match process_env!("gateway::Endpoint::from_process", var(GATEWAY_URL_ENV)) {
+            Ok(raw) if !raw.trim().is_empty() => Self::resolve(Some(&raw)),
+            Ok(_) | Err(std::env::VarError::NotPresent) => Self::resolve(None),
+            Err(std::env::VarError::NotUnicode(_)) => Err(EndpointError::Malformed {
+                subject: GATEWAY_URL_ENV,
+                url: "[redacted]".into(),
+            }),
+        }
     }
 
     pub fn url(&self) -> &str {
@@ -407,7 +420,9 @@ pub enum EndpointPolicy {
 /// Why an endpoint was refused.
 ///
 /// Every variant carries the `subject`: the name of the knob that supplied the
-/// URL, so the message points at what the operator wrote.
+/// URL, so the message points at what the operator wrote. The public URL,
+/// scheme and path fields are retained for compatibility but always carry
+/// a redaction. Even a Debug of a refusal must never echo an override.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EndpointError {
     Malformed {
@@ -442,143 +457,42 @@ pub enum EndpointError {
 
 impl fmt::Display for EndpointError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Malformed { subject, url } => {
-                write!(f, "{subject} is not a URL: `{url}`")
+        let (subject, reason) = match self {
+            Self::Malformed { subject, .. } => (subject, "is not a valid URL"),
+            Self::UnsupportedScheme { subject, .. } => {
+                (subject, "must use https, or http on loopback")
             }
-            Self::UnsupportedScheme {
+            Self::EmbeddedCredentials { subject, .. } => {
+                (subject, "must not embed credentials in the URL")
+            }
+            Self::NonLoopbackHttp { subject, .. } => (
                 subject,
-                url,
-                scheme,
-            } => write!(
-                f,
-                "{subject} must use https, or http on loopback; `{url}` uses `{scheme}`"
+                "may use http only for a loopback address with an explicit port, \
+                because the request travels in cleartext",
             ),
-            Self::EmbeddedCredentials { subject, url } => write!(
-                f,
-                "{subject} must not embed credentials in the URL: `{url}`"
+            Self::NotLoopback { subject, .. } => (
+                subject,
+                "must name a service on this machine by address (127.0.0.1 or [::1]) \
+                with an explicit port. A remote host or the name localhost is not supported",
             ),
-            Self::NonLoopbackHttp { subject, url } => write!(
-                f,
-                "{subject} may use http only for a loopback address with an \
-                 explicit port, because the request travels in cleartext; \
-                 `{url}` is not one"
+            Self::UnexpectedPath { subject, .. } => (
+                subject,
+                "must be a base address with no path, because xfx appends the API path itself",
             ),
-            Self::NotLoopback { subject, url } => write!(
+        };
+        if *subject == GATEWAY_URL_ENV {
+            write!(
                 f,
-                "{subject} must name a service on this machine by address -- \
-                 `127.0.0.1` or `[::1]`, with an explicit port, such as \
-                 `http://127.0.0.1:3456` -- because the request travels with nothing \
-                 to authenticate it and is safe only while it does not leave the \
-                 machine. `{url}` is not one: a remote host is not supported, and the \
-                 name `localhost` is not accepted here because it resolves wherever \
-                 the resolver says it does"
-            ),
-            Self::UnexpectedPath { subject, url, path } => write!(
-                f,
-                "{subject} must be a base address with no path, because xfx appends \
-                 the API path itself; `{url}` carries `{path}`"
-            ),
+                "{subject}=[redacted] is ignored because it {reason}. \
+                       Fix or unset the override before sending a request."
+            )
+        } else {
+            write!(f, "{subject} {reason}")
         }
     }
 }
 
 impl std::error::Error for EndpointError {}
-
-/// Just enough URL structure to answer the safety question.
-///
-/// A dependency would parse more of RFC 3986 than this decision needs, and the
-/// decision is small enough to read in one screen, which matters more for a rule
-/// that guards a credential.
-struct ParsedUrl {
-    scheme: String,
-    has_userinfo: bool,
-    host: String,
-    has_port: bool,
-    /// Everything after the authority, including a query or fragment.
-    ///
-    /// Read only by [`EndpointPolicy::LoopbackService`], which needs a base
-    /// address: a provider appends its own path, so anything here would be
-    /// doubled onto the request.
-    path: String,
-}
-
-impl ParsedUrl {
-    fn parse(url: &str) -> Option<Self> {
-        let (scheme, rest) = url.split_once("://")?;
-        if scheme.is_empty()
-            || !scheme
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-        {
-            return None;
-        }
-        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-        let authority = &rest[..authority_end];
-        let path = rest[authority_end..].to_string();
-        if authority.is_empty() {
-            return None;
-        }
-        // Split on the last `@`: userinfo may itself contain one.
-        let (has_userinfo, host_port) = match authority.rsplit_once('@') {
-            Some((_, host_port)) => (true, host_port),
-            None => (false, authority),
-        };
-
-        let (host, has_port) = if let Some(rest) = host_port.strip_prefix('[') {
-            // An IPv6 literal keeps its brackets, matching how upstream compares
-            // against `[::1]` (`src/gateway/client.zig:1802`).
-            let end = rest.find(']')?;
-            let remainder = &rest[end + 1..];
-            (
-                format!("[{}]", &rest[..end]),
-                remainder.starts_with(':') && remainder.len() > 1,
-            )
-        } else {
-            match host_port.split_once(':') {
-                Some((host, port)) => (host.to_string(), !port.is_empty()),
-                None => (host_port.to_string(), false),
-            }
-        };
-        if host.is_empty() || host == "[]" {
-            return None;
-        }
-
-        Some(Self {
-            scheme: scheme.to_ascii_lowercase(),
-            has_userinfo,
-            host,
-            has_port,
-            path,
-        })
-    }
-
-    /// The upstream loopback test, plus upstream's requirement that the port be
-    /// explicit (`src/gateway/client.zig:1789-1803`).
-    ///
-    /// Accepts the *name* `localhost` because upstream does. That is fine for
-    /// the bearer rule, where loopback is a concession that lets a local test
-    /// server receive a token; it is not fine for a rule that is proving
-    /// locality, which is why [`Self::is_loopback_literal_with_port`] exists.
-    fn is_loopback_with_port(&self) -> bool {
-        self.has_port && (self.is_loopback_literal() || self.host.eq_ignore_ascii_case("localhost"))
-    }
-
-    /// The same test with the *name* excluded.
-    ///
-    /// `localhost` is whatever the resolver says it is, and `/etc/hosts` is a
-    /// file anything with write access can change. A rule whose entire purpose
-    /// is "this keyless request does not leave the machine" cannot take a name
-    /// something else controls as evidence of that; the address literal is the
-    /// evidence.
-    fn is_loopback_literal_with_port(&self) -> bool {
-        self.has_port && self.is_loopback_literal()
-    }
-
-    fn is_loopback_literal(&self) -> bool {
-        self.host == "127.0.0.1" || self.host == "[::1]"
-    }
-}
 
 /// A failed transport attempt.
 #[derive(Debug)]
@@ -814,14 +728,11 @@ impl GatewayProvider {
     /// traffic to the product it is a port of.
     fn headers(&self, model: &str) -> Result<HeaderMap, ProviderError> {
         let mut headers = HeaderMap::new();
-        let mut authorization =
-            HeaderValue::from_str(&format!("Bearer {}", self.credential.secret())).map_err(
-                |_| ProviderError::InvalidHeader {
-                    name: "authorization",
-                },
-            )?;
-        // Keeps the credential out of reqwest's own diagnostics.
-        authorization.set_sensitive(true);
+        let authorization = crate::secret::bearer(self.credential.secret()).map_err(|_| {
+            ProviderError::InvalidHeader {
+                name: "authorization",
+            }
+        })?;
         headers.insert(reqwest::header::AUTHORIZATION, authorization);
         headers.insert(
             reqwest::header::CONTENT_TYPE,
@@ -888,22 +799,19 @@ impl Provider for GatewayProvider {
             .body(body)
             .send()
             .await
-            .map_err(|err| transport_failure(GATEWAY_SUBJECT, &err))?;
+            .map_err(|err| transport_failure(GATEWAY_SUBJECT, &err.without_url()))?;
 
-        let status = response.status();
-        if !status.is_success() {
-            // Read the header before the body: consuming the response moves it.
-            let retry_after = parse_retry_after(response.headers());
-            return Err(ProviderError::Status {
-                subject: GATEWAY_SUBJECT,
-                status: status.as_u16(),
-                body: read_bounded(response, MAX_ERROR_BODY_BYTES).await,
-                retryable: is_retryable_status(status.as_u16()),
-                retry_after,
-            });
+        if !response.status().is_success() {
+            return Err(status_error(
+                response,
+                GATEWAY_SUBJECT,
+                &self.cancel,
+                self.credential.secret(),
+            )
+            .await);
         }
 
-        let mut reader = SseReader::with_cancel(self.cancel.clone());
+        let mut reader = SseReader::authenticated(self.cancel.clone(), self.credential.clone());
         let mut stream = response.bytes_stream();
         loop {
             // Waiting for the *next* chunk is where a cancelled turn actually
@@ -930,7 +838,7 @@ impl Provider for GatewayProvider {
             }
             let chunk = chunk.map_err(|err| ProviderError::Transport {
                 subject: GATEWAY_SUBJECT,
-                detail: err.to_string(),
+                detail: err.without_url().to_string(),
             })?;
             reader.push(&chunk, deltas)?;
             if reader.is_complete() {
@@ -1010,6 +918,35 @@ pub(crate) fn is_retryable_status(status: u16) -> bool {
     matches!(status, 429 | 500 | 502 | 503 | 504)
 }
 
+/// Only turns have a cancellation token. Poll the same read future through
+/// every timeout so a slow 4xx/5xx cannot lose its prefix or pin the turn.
+pub(crate) async fn status_error(
+    response: reqwest::Response,
+    subject: &'static str,
+    cancel: &CancelToken,
+    token: &str,
+) -> ProviderError {
+    let status = response.status().as_u16();
+    let retry_after = parse_retry_after(response.headers());
+    let read = read_bounded(response, MAX_ERROR_BODY_BYTES, token);
+    tokio::pin!(read);
+    while !cancel.is_cancelled() {
+        if let Ok(body) = tokio::time::timeout(CANCEL_POLL, &mut read).await {
+            if cancel.is_cancelled() {
+                break;
+            }
+            return ProviderError::Status {
+                subject,
+                status,
+                body,
+                retryable: is_retryable_status(status),
+                retry_after,
+            };
+        }
+    }
+    ProviderError::Cancelled
+}
+
 /// Reads at most `limit` bytes of a failed response body.
 ///
 /// A failing endpoint is exactly the one whose body length cannot be trusted,
@@ -1017,18 +954,38 @@ pub(crate) fn is_retryable_status(status: u16) -> bool {
 /// keeps what came before the cap or a failed read, and spells bytes that are
 /// not UTF-8 as U+FFFD -- an answer read that way could be cut to fit, or be
 /// the start of one; [`read_capped`] reads answers.
-pub(crate) async fn read_bounded(response: reqwest::Response, limit: usize) -> String {
-    let mut collected: Vec<u8> = Vec::new();
+pub(crate) async fn read_bounded(response: reqwest::Response, limit: usize, token: &str) -> String {
+    let length = response.content_length();
+    let mut collected = Secret(Vec::with_capacity(limit));
     let mut stream = response.bytes_stream();
-    while let Some(Ok(chunk)) = stream.next().await {
-        let remaining = limit.saturating_sub(collected.len());
-        if remaining == 0 {
+    let mut interrupted = false;
+    while collected.0.len() < limit {
+        let Some(chunk) = stream.next().await else {
             break;
-        }
-        let take = remaining.min(chunk.len());
-        collected.extend_from_slice(&chunk[..take]);
+        };
+        let Ok(chunk) = chunk else {
+            interrupted = true;
+            break;
+        };
+        let take = (limit - collected.0.len()).min(chunk.len());
+        collected.0.extend_from_slice(&chunk[..take]);
     }
-    String::from_utf8_lossy(&collected).trim().to_string()
+    let cut = interrupted || (collected.0.len() == limit && length != Some(limit as u64));
+    let text = Secret(String::from_utf8_lossy(&collected.0).into_owned());
+    let mut body = crate::secret::error_detail(text.0.trim(), token);
+    // The cap can split a quoted token. Suppress its partial suffix too,
+    // without ever waiting for the rest of an oversized reply.
+    if cut && !token.is_empty() {
+        let start = body.len().saturating_sub(token.len() - 1);
+        if let Some(at) =
+            (start..body.len()).find(|&at| token.as_bytes().starts_with(&body.as_bytes()[at..]))
+        {
+            let partial = Secret(body);
+            body = format!("{}[redacted]", &partial.0[..at]);
+        }
+    }
+    body.truncate(body.floor_char_boundary(limit.min(body.len())));
+    body
 }
 
 /// Why [`read_capped`] has no body to give.
@@ -1059,14 +1016,14 @@ pub(crate) async fn read_capped(
     {
         return Err(CappedRead::TooLarge);
     }
-    let mut body = Vec::new();
+    let mut body = Secret(Vec::new());
     while let Some(chunk) = response.chunk().await.map_err(CappedRead::Read)? {
-        if chunk.len() > limit - body.len() {
+        if chunk.len() > limit - body.0.len() {
             return Err(CappedRead::TooLarge);
         }
-        body.extend_from_slice(&chunk);
+        body.append(&chunk);
     }
-    Ok(body)
+    Ok(std::mem::take(&mut body.0))
 }
 
 /// What a failure says about an answer past `limit` bytes: in MiB where it
@@ -1253,10 +1210,26 @@ mod tests {
         assert_eq!(endpoint.url(), "https://gateway.example.com/v3/a@b");
     }
 
+    #[cfg(unix)]
     #[test]
-    fn surrounding_whitespace_in_an_override_is_ignored() {
-        let endpoint = Endpoint::resolve(Some("  https://gateway.example.com/v3  ")).unwrap();
-        assert_eq!(endpoint.url(), "https://gateway.example.com/v3");
+    fn an_unreadable_override_never_selects_the_default() {
+        use std::os::unix::ffi::OsStrExt;
+        let invalid = std::ffi::OsStr::from_bytes(b"http://127.0.0.1:1/\xff");
+        let result = crate::test_env::FakeProcess::new()
+            .var(GATEWAY_URL_ENV, invalid)
+            .run(Endpoint::from_process);
+        assert!(matches!(result, Err(EndpointError::Malformed { .. })));
+    }
+
+    #[test]
+    fn a_blank_environment_override_is_unset_but_a_padded_url_is_refused() {
+        let resolve = |raw: &str| {
+            crate::test_env::FakeProcess::new()
+                .var(GATEWAY_URL_ENV, raw)
+                .run(Endpoint::from_process)
+        };
+        assert_eq!(resolve(" \t\r\n").unwrap().url(), DEFAULT_CHAT_URL);
+        assert!(resolve("  https://gateway.example.com/v3  ").is_err());
     }
 
     fn retry_after_header(value: &str) -> Option<Duration> {
