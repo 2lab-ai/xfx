@@ -1,165 +1,85 @@
 //! `/model`'s search: how well a model's id matches what the composer holds,
 //! and the order the matches are listed in.
 //!
-//! fx v0.0.16's `matchModelQuery` and its three ranks (`vercel-labs/fx@481104fd
-//! src/core/app/model_cache_runtime.zig:349-447`, from f9ddaff8 *Make model
-//! search fuzzy across provider and model names*), shared by the menu
-//! ([`super::model_menu`], and `/settings`' Model row through it) and the
-//! `/model <query>` column ([`super::model_column`]). `/model <word>` sent as a
-//! command resolves by the router's own score, which fx did not change
+//! fx v0.0.20's `modelIdMatch` over the shared matcher
+//! (`src/core/app/model_cache_runtime.zig:400-407@1da8221ca`;
+//! [`super::fuzzy_match`]), and the ranking the menu and the `/model <query>`
+//! column list by (`ModelMenuMatches`, `CatalogIdMatches`, `:409-462`;
+//! `modelCompletions`, `:1150-1169`). The menu ([`super::model_menu`], and
+//! `/settings`' Model row through it) and the column
+//! ([`super::model_column`]) both list through [`ranked`]. `/model <word>`
+//! sent as a command resolves by the router's own score
 //! ([`crate::provider::model::fuzzy_model_score`]).
 //!
-//! The query is read against the **whole** `provider/model` id and nothing
-//! else a row carries, byte by byte as fx reads it: ASCII letters and digits
-//! match ignoring case, and every other byte -- punctuation, and each byte of
-//! a character outside ASCII -- is punctuation.
+//! The query is read against two name fields: the **whole** `provider/model`
+//! id, so one query can name both the provider and the model, and the
+//! model's own name after the last `/`, so typing that name exactly lists it
+//! first (`gpt-4o` finds `openai/gpt-4o` before `openai/gpt-4o-mini`).
+//!
+//! fx v0.0.16 read only the whole id, in three ranks with no `exact` or
+//! `prefix` (`matchModelQuery`, `model_cache_runtime.zig:349-447@481104fd`).
+//! The two agree on what matches and in what order, but for three things
+//! v0.0.20 changed: the as-typed rows are ordered among themselves (`exact`,
+//! then `prefix`, then `substring`, the lower field first), a character
+//! outside ASCII is one word character where v0.0.16 read each of its bytes
+//! as punctuation, and a query over 64 characters matches only an id that
+//! holds it as typed.
 
-/// How well an id matches a query, worst to best (`ModelMatch`, `:349-367`).
-/// Better matches list first; a query that names a model as written keeps the
-/// rows it found before fuzzy matching.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum Match {
-    None,
-    /// Each word's letters and digits appear in order in the id, the first of
-    /// them at the start of an id word: `cs45` finds
-    /// `anthropic/claude-sonnet-4.5`.
-    Fuzzy,
-    /// Each word appears in the id once punctuation is ignored:
-    /// `anthropic sonnet` and `sonnet45` find `anthropic/claude-sonnet-4.5`.
-    Words,
-    /// The whole query appears in the id as typed, ignoring case.
-    Substring,
+use super::fuzzy_match::{self, Field, Match, Ranking};
+
+/// How well `id` matches `query` (`modelIdMatch`, `:404-407`): the whole id,
+/// then the name after its last `/`, both name fields.
+pub(crate) fn of(id: &str, query: &str) -> Option<Match> {
+    match id.rfind('/') {
+        Some(slash) => fuzzy_match::of(query, &[Field::name(id), Field::name(&id[slash + 1..])]),
+        None => fuzzy_match::of(query, &[Field::name(id)]),
+    }
 }
 
-/// What fx trims the query by and splits it into words at (`:375`, `:379`).
-const BLANKS: [char; 4] = [' ', '\t', '\r', '\n'];
-
-/// How well `id` matches `query` (`matchModelQuery`, `:371-389`). The blanks
-/// round the query are not part of it, and an empty one matches everything.
-/// Every word must match; a word with no letter or digit is passed over, so a
-/// query of only those matches nothing unless the id holds it as typed. The
-/// match is the worst of its words'.
-pub(crate) fn of(id: &str, query: &str) -> Match {
-    let text = query.trim_matches(BLANKS);
-    let id = id.as_bytes();
-    if contains_ignoring_case(id, text.as_bytes()) {
-        return Match::Substring;
-    }
-    let mut result = Match::None;
-    for word in text.split(BLANKS).map(str::as_bytes) {
-        if !word.iter().any(u8::is_ascii_alphanumeric) {
-            continue;
-        }
-        if alphanumeric_run(id, word) {
-            if result == Match::None {
-                result = Match::Words;
-            }
-        } else if word_start_subsequence(id, word) {
-            result = Match::Fuzzy;
-        } else {
-            return Match::None;
-        }
-    }
-    result
-}
-
-/// The `items` whose id matches `query`, better matches first and equal ones
-/// in the order given (`modelMenuItemAt`, `:298-315`; `modelCompletions`,
-/// `:895-913`).
+/// The `items` whose id matches `query`, ranked by fuzzy_match's R10 --
+/// better tiers first, then the lower field, equal ones in the order given
+/// (`modelMenuItemAt` over `modelMenuRanking`, `:374-452`;
+/// `modelCompletions`, `:1150-1169`). Each id is matched once.
 pub(crate) fn ranked<'a, T>(
     items: impl IntoIterator<Item = &'a T>,
     id: impl Fn(&T) -> &str,
     query: &str,
 ) -> Vec<&'a T> {
-    let mut found: Vec<(Match, &'a T)> = items
-        .into_iter()
-        .map(|item| (of(id(item), query), item))
-        .filter(|(rank, _)| *rank != Match::None)
-        .collect();
-    // Stable: a rank keeps the order it was given.
-    found.sort_by(|(left, _), (right, _)| right.cmp(left));
-    found.into_iter().map(|(_, item)| item).collect()
-}
-
-/// `text_utils.containsIgnoreCase` (`src/core/shared/text_utils.zig:5-15`).
-fn contains_ignoring_case(haystack: &[u8], needle: &[u8]) -> bool {
-    needle.is_empty()
-        || haystack
-            .windows(needle.len())
-            .any(|window| window.eq_ignore_ascii_case(needle))
-}
-
-/// Whether `word`'s letters and digits appear consecutively among `id`'s,
-/// ignoring case and every other byte (`containsAlphanumericRun`, `:398-413`).
-fn alphanumeric_run(id: &[u8], word: &[u8]) -> bool {
-    (0..id.len())
-        .filter(|&start| id[start].is_ascii_alphanumeric())
-        .any(|start| {
-            let mut position = start;
-            word.iter()
-                .filter(|byte| byte.is_ascii_alphanumeric())
-                .all(|byte| {
-                    while position < id.len() && !id[position].is_ascii_alphanumeric() {
-                        position += 1;
-                    }
-                    let hit = position < id.len() && id[position].eq_ignore_ascii_case(byte);
-                    position += 1;
-                    hit
-                })
-        })
-}
-
-/// Whether `word`'s letters and digits appear in order in `id`, the first of
-/// them at the start of an id word (`containsWordStartSubsequence`,
-/// `:415-436`): anchoring the first keeps a short word from matching letters
-/// scattered across unrelated models.
-fn word_start_subsequence(id: &[u8], word: &[u8]) -> bool {
-    let mut letters = word.iter().filter(|byte| byte.is_ascii_alphanumeric());
-    let Some(first) = letters.next() else {
-        return true;
-    };
-    let Some(start) =
-        (0..id.len()).find(|&index| word_start(id, index) && id[index].eq_ignore_ascii_case(first))
-    else {
-        return false;
-    };
-    let mut position = start + 1;
-    letters.all(|byte| {
-        while position < id.len() && !id[position].eq_ignore_ascii_case(byte) {
-            position += 1;
-        }
-        let hit = position < id.len();
-        position += 1;
-        hit
-    })
-}
-
-/// Whether an id word starts at `index` (`isIdWordStart`, `:438-447`): after
-/// punctuation, and where letters turn into digits or back, so `gpt-4o` has
-/// the words `gpt`, `4` and `o`. A change of case is not a word start.
-fn word_start(id: &[u8], index: usize) -> bool {
-    let byte = id[index];
-    if !byte.is_ascii_alphanumeric() {
-        return false;
-    }
-    let Some(previous) = index.checked_sub(1).map(|before| id[before]) else {
-        return true;
-    };
-    !previous.is_ascii_alphanumeric() || previous.is_ascii_digit() != byte.is_ascii_digit()
+    let items: Vec<&'a T> = items.into_iter().collect();
+    let matches: Vec<Option<Match>> = items.iter().map(|item| of(id(item), query)).collect();
+    Ranking::new(|position: usize| matches[position], items.len())
+        .iter()
+        .map(|position| items[position])
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::fuzzy_match::Tier;
+
+    fn tier(id: &str, query: &str) -> Option<Tier> {
+        of(id, query).map(|found| found.tier)
+    }
+
+    fn found(tier: Tier, field: usize) -> Option<Match> {
+        Some(Match { tier, field })
+    }
 
     #[test]
-    fn queries_match_the_full_id_verbatim_by_words_and_fuzzily() {
-        // fx's table, rank for rank (`model queries match the full id
-        // verbatim, by words, and fuzzily`, `:2060-2084@481104fd`).
+    fn queries_match_the_full_id_as_typed_by_words_and_fuzzily() {
+        // fx v0.0.16's table (`model queries match the full id verbatim, by
+        // words, and fuzzily`, `model_cache_runtime.zig:2060-2084@481104fd`),
+        // which v0.0.20 keeps, its as-typed rank split into three
+        // (`fuzzy_match.zig:17-28@1da8221ca`).
         const ID: &str = "anthropic/claude-sonnet-4.5";
-        for query in ["", " \t", " Claude-Sonnet ", "ANTHROPIC/claude"] {
-            assert_eq!(of(ID, query), Match::Substring, "{query:?}");
+        for query in ["", " \t"] {
+            assert_eq!(of(ID, query), found(Tier::Exact, 0), "{query:?}");
         }
+        // The model's own name starts with it; the whole id starts with it.
+        assert_eq!(of(ID, " Claude-Sonnet "), found(Tier::Prefix, 1));
+        assert_eq!(of(ID, "ANTHROPIC/claude"), found(Tier::Prefix, 0));
+        assert_eq!(of(ID, "sonnet-4"), found(Tier::Substring, 0));
         for query in [
             "claude sonnet 4.5",
             "anthropic sonnet",
@@ -167,48 +87,50 @@ mod tests {
             "sonnet 4-5",
             "anthropic / sonnet",
         ] {
-            assert_eq!(of(ID, query), Match::Words, "{query:?}");
+            assert_eq!(of(ID, query), found(Tier::Words, 0), "{query:?}");
         }
-        assert_eq!(of(ID, "cs45"), Match::Fuzzy);
-        assert_eq!(of(ID, "anthropic sonet"), Match::Fuzzy);
-        assert_eq!(of("acme/gpt4omni", "omi"), Match::Fuzzy);
-        assert_eq!(of("acme/gpt4omni", "mi"), Match::None);
+        assert_eq!(tier(ID, "cs45"), Some(Tier::Fuzzy));
+        assert_eq!(tier(ID, "anthropic sonet"), Some(Tier::Fuzzy));
+        assert_eq!(tier("acme/gpt4omni", "omi"), Some(Tier::Fuzzy));
+        assert_eq!(tier("acme/gpt4omni", "mi"), None);
         for query in ["opus", "sonnet opus", "nthrpc", "- /"] {
-            assert_eq!(of(ID, query), Match::None, "{query:?}");
+            assert_eq!(of(ID, query), None, "{query:?}");
         }
-        assert_eq!(of("", "a"), Match::None);
+        assert_eq!(of("", "a"), None);
     }
 
     #[test]
     fn a_word_starts_after_punctuation_and_at_a_letter_digit_turn_only() {
-        assert_eq!(of("acme/DeepSeekCoder", "dsc"), Match::Fuzzy);
-        assert_eq!(of("acme/DeepSeekCoder", "sc"), Match::None);
-        assert_eq!(of("openai/gpt-4o", "g4o"), Match::Fuzzy);
-        assert_eq!(of("openai/gpt-4o", "o4"), Match::Fuzzy, "openai's o");
-        assert_eq!(of("x/a1b2", "b"), Match::Substring);
-        assert_eq!(of("x/a1b2", "x12"), Match::Fuzzy);
-        assert_eq!(of("x/ab12", "b1"), Match::Substring);
-        assert_eq!(of("x/ab12", "bx"), Match::None, "b is not a word start");
+        assert_eq!(tier("acme/DeepSeekCoder", "dsc"), Some(Tier::Fuzzy));
+        assert_eq!(tier("acme/DeepSeekCoder", "sc"), None);
+        assert_eq!(tier("openai/gpt-4o", "g4o"), Some(Tier::Fuzzy));
+        assert_eq!(tier("openai/gpt-4o", "o4"), Some(Tier::Fuzzy), "openai's o");
+        assert_eq!(tier("x/a1b2", "b"), Some(Tier::Substring));
+        assert_eq!(tier("x/a1b2", "x12"), Some(Tier::Fuzzy));
+        assert_eq!(tier("x/ab12", "b1"), Some(Tier::Substring));
+        assert_eq!(tier("x/ab12", "bx"), None, "b is not a word start");
         // Only the first letter is anchored; the rest follow it in order.
-        assert_eq!(of("q/ab-ac-ad", "aad"), Match::Fuzzy);
-        assert_eq!(of("q/ab-ac", "aca"), Match::None);
+        assert_eq!(tier("q/ab-ac-ad", "aad"), Some(Tier::Fuzzy));
+        assert_eq!(tier("q/ab-ac", "aca"), None);
     }
 
     #[test]
     fn the_worst_word_decides_and_a_word_of_punctuation_only_is_passed_over() {
         let id = "anthropic/claude-sonnet-4.5";
-        assert_eq!(of(id, "sonet anthropic"), Match::Fuzzy);
-        assert_eq!(of(id, "anthropic sonet"), Match::Fuzzy);
-        assert_eq!(of(id, "claude - sonnet"), Match::Words);
-        assert_eq!(of(id, "-"), Match::Substring, "as typed");
-        assert_eq!(of(id, ". /"), Match::None, "no word left, not as typed");
-        assert_eq!(of(id, "\u{e9}"), Match::None);
-        assert_eq!(of("acme/caf\u{e9}-1", "caf\u{e9}"), Match::Substring);
-        assert_eq!(
-            of("acme/caf\u{e9}-1", "caf1"),
-            Match::Words,
-            "é is punctuation"
-        );
+        assert_eq!(tier(id, "sonet anthropic"), Some(Tier::Fuzzy));
+        assert_eq!(tier(id, "anthropic sonet"), Some(Tier::Fuzzy));
+        assert_eq!(tier(id, "claude - sonnet"), Some(Tier::Words));
+        assert_eq!(tier(id, "-"), Some(Tier::Substring), "as typed");
+        assert_eq!(tier(id, ". /"), None, "no word left, not as typed");
+        assert_eq!(tier(id, "\u{e9}"), None);
+        assert_eq!(of("acme/caf\u{e9}-1", "caf\u{e9}"), found(Tier::Prefix, 1));
+        // fx v0.0.16 read `é`'s bytes as punctuation, so `caf1` ran as
+        // words. v0.0.20 reads `é` as one word character (R8,
+        // `fuzzy_match.zig:161-164@1da8221ca`), as it reads `e`: `caf1` no
+        // longer runs, and has its letters in order from a word start.
+        assert_eq!(tier("acme/caf\u{e9}-1", "caf1"), Some(Tier::Fuzzy));
+        assert_eq!(tier("acme/cafe-1", "caf1"), Some(Tier::Fuzzy));
+        assert_eq!(tier("acme/caf-1", "caf1"), Some(Tier::Words));
     }
 
     #[test]
@@ -239,5 +161,79 @@ mod tests {
         );
         assert_eq!(list("   ").len(), ids.len());
         assert!(list("mi").is_empty());
+    }
+
+    #[test]
+    fn the_menu_ranks_fuzzy_matches_below_verbatim_ones() {
+        // `model menu ranks fuzzy matches below verbatim ones and keeps the
+        // selection`, `model_cache_runtime.zig:2687-2711@1da8221ca`, and
+        // `model completions rank fuzzy matches below verbatim ones`,
+        // `:2772-2803`: the one ranking both read.
+        let ids = [
+            "openai/gpt-4.5-preview",
+            "openai/gpt-5",
+            "anthropic/claude-opus-4.8",
+            "acme/gpt5-lite",
+        ];
+        let list = |query: &str| ranked(ids.iter(), |id: &&str| *id, query);
+        assert_eq!(
+            list("gpt5"),
+            [
+                &"acme/gpt5-lite",
+                &"openai/gpt-5",
+                &"openai/gpt-4.5-preview"
+            ]
+        );
+        // Under the OpenAI tab: the menu leaves the other rows out first.
+        let openai = ranked(
+            ids.iter().filter(|id| id.starts_with("openai/")),
+            |id: &&str| *id,
+            "gpt5",
+        );
+        assert_eq!(openai, [&"openai/gpt-5", &"openai/gpt-4.5-preview"]);
+        assert_eq!(list("anthropic opus"), [&"anthropic/claude-opus-4.8"]);
+        assert_eq!(list(""), ids.iter().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_models_own_name_ranks_it_above_longer_ids_that_contain_it() {
+        // `model_cache_runtime.zig:2746-2770@1da8221ca`. fx v0.0.16 listed
+        // the three `gpt-4o` rows as one rank, in catalog order.
+        let ids = [
+            "openai/gpt-4o-mini",
+            "azure/gpt-4o-mini-tts",
+            "openai/gpt-4o",
+            "standalone",
+        ];
+        let list = |query: &str| ranked(ids.iter(), |id: &&str| *id, query);
+        assert_eq!(
+            list("GPT-4o"),
+            [
+                &"openai/gpt-4o",
+                &"openai/gpt-4o-mini",
+                &"azure/gpt-4o-mini-tts"
+            ]
+        );
+        assert_eq!(list("stand").first(), Some(&&"standalone"));
+        assert_eq!(of("standalone", "stand"), found(Tier::Prefix, 0));
+        assert_eq!(of("openai/gpt-4o", "gpt-4o"), found(Tier::Exact, 1));
+        assert_eq!(of("openai/gpt-4o", "ai/gpt"), found(Tier::Substring, 0));
+    }
+
+    #[test]
+    fn a_query_over_64_characters_finds_only_an_id_that_holds_it() {
+        // fuzzy_match's R12 (`max_fuzzy_chars`,
+        // `fuzzy_match.zig:37-40@1da8221ca`), which fx v0.0.16 did not
+        // have: a pasted paragraph finds a model only where its id holds the
+        // paragraph as typed, however many of its words the id has.
+        const ID: &str = "anthropic/claude-sonnet-4.5";
+        let over = "claude sonnet ".repeat(5);
+        assert_eq!(over.trim().len(), 69);
+        assert_eq!(of(ID, &over), None);
+        let fits = format!("{}sonnet", "claude sonnet ".repeat(4));
+        assert_eq!(fits.len(), 62);
+        assert_eq!(tier(ID, &fits), Some(Tier::Words));
+        let id = format!("acme/{}", "m".repeat(70));
+        assert_eq!(of(&id, &"m".repeat(70)), found(Tier::Exact, 1));
     }
 }
