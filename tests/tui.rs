@@ -1456,7 +1456,7 @@ fn with_no_usable_home_the_session_runs_unsaved_and_writes_nothing() {
         on_screen(
             &session,
             size,
-            &["! history: durable prompt history unavailable"],
+            &["⚠ history: durable prompt history unavailable"],
             &[],
         );
         session.type_bytes(b"hello\r");
@@ -1472,7 +1472,7 @@ fn with_no_usable_home_the_session_runs_unsaved_and_writes_nothing() {
         on_screen(
             &session,
             size,
-            &["! session: /fork needs a saved session"],
+            &["⚠ session: /fork needs a saved session"],
             &[],
         );
         session.type_bytes(b"/status\r");
@@ -3623,7 +3623,7 @@ fn a_paste_whose_end_marker_shares_a_read_with_enter_is_kept_and_submits_nothing
         &session,
         (40, 120),
         &[
-            "! input: Input that arrived right after the paste was ignored.",
+            "⚠ input: Input that arrived right after the paste was ignored.",
             "\u{2503} priornew",
         ],
         &["Paste was not applied"],
@@ -4447,7 +4447,7 @@ fn hostile_paste_types_nothing(pause: std::time::Duration, before: &[usize]) {
             (40, 120),
             &[
                 "\u{2503} xz",
-                "! input: Input that arrived right after the paste was ignored.",
+                "⚠ input: Input that arrived right after the paste was ignored.",
             ],
             &["K0000"],
         );
@@ -4544,7 +4544,7 @@ fn an_enter_one_read_behind_a_paste_s_end_marker_is_behind_it_too() {
     on_screen(
         &session,
         (40, 120),
-        &["! input: Input that arrived right after the paste was ignored."],
+        &["⚠ input: Input that arrived right after the paste was ignored."],
         &[],
     );
     assert_eq!(
@@ -5880,8 +5880,8 @@ fn an_escape_sequence_in_an_answer_reaches_the_terminal_disarmed() {
     // touch, an OSC retitles the window.
     //
     // Two doors, and this proves the pair rather than either: the `ESC` is
-    // turned into a space at the channel every `UiEvent` crosses
-    // (`tui::bridge::inert`), and a row is stripped of everything but a colour
+    // spelled out before Markdown at the channel every `UiEvent` crosses
+    // (`tui::sanitize::reply`), and a row is stripped of everything but a colour
     // before it is placed (`tui::frame::row_text`). So the bytes arrive -- they
     // are quoted here as ordinary text, which is exactly the evidence that they
     // were delivered and not merely lost -- and the terminal executes none of
@@ -5901,9 +5901,9 @@ fn an_escape_sequence_in_an_answer_reaches_the_terminal_disarmed() {
     session.type_bytes(&[0x04]);
     assert_eq!(session.wait_exit().code(), Some(0));
     let text = session.settled_text();
-    // The answer is there, with its escape bytes disarmed into spaces.
+    // The answer is there, with its escape bytes shown as text.
     assert!(
-        text.contains("[2J [?1049h [31m-AFTER"),
+        text.contains(r"\x1b[2J\x1b[?1049h\x1b[31m-AFTER"),
         "the answer did not arrive at all, so nothing above is evidence: {text:?}"
     );
     // And not one of the three sequences was ever written as a sequence.
@@ -8354,7 +8354,7 @@ fn a_request_the_turn_retried_leaves_upstreams_recovery_record_on_the_full_trans
     // The whole path, from the turn's retry to the Ctrl-O screen: upstream
     // records each retry it shows (`recordRouteRecoveryNotice`,
     // `vercel-labs/fx@c1db9191 src/core/app/app_worker_runtime.zig:92-133`)
-    // as a warning, `! recovery:`, the label as it read when the retry was
+    // as a warning, `⚠ recovery:`, the label as it read when the retry was
     // decided, then the facts -- and again as the next attempt starts, and a
     // `✓ recovery:` once one gets through. xfx's first backoff is 250 ms,
     // under a second, so there is no `in Ns` and no `retry delay:`
@@ -8387,7 +8387,7 @@ fn a_request_the_turn_retried_leaves_upstreams_recovery_record_on_the_full_trans
         without_colour(last_hidden_frame(&text).expect("the wait returns on a complete frame"));
     assert!(
         frame.contains(
-            "! recovery: \u{26a0} Provider unavailable \u{b7} HTTP 500 \u{b7} server_error: \
+            "⚠ recovery: \u{26a0} Provider unavailable \u{b7} HTTP 500 \u{b7} server_error: \
              upstream exploded \u{b7} retrying request"
         ),
         "{frame:?}"
@@ -16082,7 +16082,7 @@ fn a_paste_with_enter_behind_its_marker_on_page_ten_of_twenty_is_kept_and_answer
         &session,
         (40, 120),
         &[
-            "! input: Input that arrived right after the paste was ignored.",
+            "⚠ input: Input that arrived right after the paste was ignored.",
             "3) keepnew",
             "Pick 10?",
             "Question 10 of 20",

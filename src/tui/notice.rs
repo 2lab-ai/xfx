@@ -39,7 +39,7 @@ pub(crate) enum Tone {
 }
 
 impl Tone {
-    /// The status glyph that leads the notice (`types.zig:49-58`).
+    /// The status glyph that leads the notice (`src/core/shared/types.zig:70-78@1da8221ca`).
     ///
     /// Upstream's choice, and its reason is upstream's: tool activity owns `●`,
     /// so a notice uses a git-style status mark that can never be read as one,
@@ -51,7 +51,7 @@ impl Tone {
             Tone::Neutral => "*",
             Tone::Information => "i",
             Tone::Success => "\u{2713}",
-            Tone::Warning => "!",
+            Tone::Warning => "⚠",
             Tone::Error => "\u{2717}",
             Tone::Cancelled => "\u{2298}",
         }
@@ -164,12 +164,12 @@ mod tests {
 
     #[test]
     fn every_tone_leads_with_upstreams_glyph() {
-        // `types.zig:49-58`, literal.
+        // `src/core/shared/types.zig:70-78@1da8221ca`.
         for (tone, glyph) in [
             (Tone::Neutral, "*"),
             (Tone::Information, "i"),
             (Tone::Success, "\u{2713}"),
-            (Tone::Warning, "!"),
+            (Tone::Warning, "⚠"),
             (Tone::Error, "\u{2717}"),
             (Tone::Cancelled, "\u{2298}"),
         ] {
