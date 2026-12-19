@@ -1,16 +1,16 @@
 # xfx — Provider architecture
 
-Status: **half shipped, half a target, and the line between them is MVS steps 2 and 3 below.**
+Status: in-progress
 
-**Shipped**, and therefore current-tense in `docs/parity.md` rather than a promise here: provider
-*identity* (`ProviderId::{Gateway, Llmux}` with a per-provider bundle selected per turn), the
-profile-only `provider` + `models{}` persistence and its migration from `backend`/`llmux_url`,
-`xfx setup <provider>` and the `/setup` slash command on both front ends, the keyless-loopback
-credential resolved from configuration alone, and the fetched **model catalog** with `/model`
-browsing it and selecting from it — including the refusal of an id the loaded catalog does not
-publish, on both front ends. That is MVS steps 1 and 2, and option **D** of §Policy risks.
+**Implemented at `a6703d38` (2026-12-19)** — [BUNDLE] `src/provider/mod.rs` separates
+Gateway and llmux, selecting a provider bundle per turn. Profile-only `provider` and
+`models{}` settings support legacy profiles. Use `xfx setup <provider>` on the CLI or
+`/provider` (alias `/setup`) in a session. The llmux credential is keyless on loopback.
+The TUI `/model` picker browses a fetched catalog. A typed `/model <query>` can select
+an id as typed when the catalog has no match. See `src/provider/model.rs` and the
+`/model` row in [the ledger](../docs/parity.md).
 
-**Still a target**, and absent from the binary rather than stubbed: Codex and Grok as providers of
+**Deferred pending a decision.** The binary does not provide Codex and Grok as providers of
 their own. There is no ChatGPT or xAI subscription credential, no OAuth of any kind, no Responses
 wire, and no `login`/`logout` — `docs/parity.md` records `login`, `logout`,
 `Codex / ChatGPT subscription`, `fx login credential` and `stored API key credential` as deferred,
@@ -18,6 +18,16 @@ and they stay deferred until the registration question in §Policy risks is answ
 user-facing route to a `gpt-` or `grok-` model is a llmux daemon that serves it**: those ids arrive
 in llmux's own catalog and are selected like any other, which is one backend's catalog naming them
 rather than a provider inside xfx.
+
+**Phase 6 target.** C5-5 retires the slash alias with guidance to use `/provider`. D1 covers
+the CLI separately. D4/D5 govern cloud access and custom providers. Until decided, exercise
+switching and refusal with the existing two providers and fakes. Verify the chosen provider,
+model and profile after a switch and after a failed catalog load. Preserve the prior selection
+on failure.
+
+**Historical provider design (v0.1.0 → v0.2.0).** The MVS below records its original
+`/setup` terminology and candidate providers. Use [the Phase 6 gates](tui-phase6/ssot.md)
+for pending decisions and [the ledger](../docs/parity.md) for current commands.
 
 **How to read the rest of this document.** Every section is marked below with which side of that
 line it is on. The **target** sections are kept in full rather than trimmed to what shipped: they

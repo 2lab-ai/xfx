@@ -1,6 +1,22 @@
 # xfx — Upstream delta
 
-xfx is pinned to `vercel-labs/fx@580a0c5d` (`UPSTREAM.md`). Upstream has since moved to `ef1d0d0`
+Status: in-progress
+
+## Comparison chain · 2026-12-19
+
+[BUNDLE] The original evidence is `580a0c5d`. Phase 4 used `c1db9191`. At `a6703d38`
+[UPSTREAM.md](../UPSTREAM.md), `scripts/fxcap/ci-fetch.sh` and the sweep ledger still use
+v0.0.16 (`481104fd`) for the active comparison. [TARGET] Phase 6 compares against v0.0.20
+(`1da8221ca`) once REPIN-V0.0.20 lands. The [safety re-baseline](tui-phase6/ssot.md)
+supersedes v0.0.19. See [release observations](tui-phase6/research/delta-v0.0.20.md)
+for the probe results and surfaces that need fresh captures. Track later releases separately.
+
+## Historical comparison · fx 0.0.5, measured 2026-08-24
+
+All status and priority claims below refer to that comparison. In particular B2 predates
+the return of `/provider`, and the model catalog and workspace skills now have implementations.
+
+At the time, xfx was pinned to `vercel-labs/fx@580a0c5d` (`UPSTREAM.md`). Upstream has since moved to `ef1d0d0`
 (release 0.0.5), which `UPSTREAM.md` §"Upstream has moved since the pin" records as a fact about the
 evidence base rather than as a backlog. This document is the read of that gap: what changed, what it
 means for this port, and what to port first. It does **not** move the pin — `docs/parity.md` still
