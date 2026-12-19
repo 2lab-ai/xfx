@@ -1,9 +1,8 @@
 //! Configured permission rules: upstream's table, its pattern language, and
 //! the verdict one table gives one target.
 //!
-//! A port, not a design. Every function here is a function of
-//! `vercel-labs/fx@c1db9191 src/core/permissions/permissions.zig`, byte for
-//! byte where upstream works on bytes, and cited at its definition. The table
+//! Based on `vercel-labs/fx@c1db9191 src/core/permissions/permissions.zig`
+//! with the web fetch restrictions from `1da8221c` (v0.0.20). The table
 //! is the one a person writes into `~/.xfx/settings.json` under `permission`
 //! (`config_runtime.zig:2015-2060`): a category -- `bash`, `edit`, `read`, a
 //! tool's own name, or a glob over those -- and either one action for the whole
@@ -26,8 +25,8 @@
 //! - **The last matching rule wins** (`evaluateRulesetForTool`, `:1558-1575`),
 //!   in the order the file lists them. That order is load-bearing, which is
 //!   why the crate's JSON objects keep document order.
-//! - **A `web_fetch` rule is an exact canonical domain** (`:1577-1592`) and a
-//!   malformed one matches nothing.
+//! - **Only an exact canonical domain can authorize a fetch.** Denies and
+//!   asks can cover multiple hosts (`:1790-1857@1da8221c`).
 //!
 //! What a rule is matched *against* -- the canonical, workspace-relative path,
 //! every directory a write would create, the command's text without its
@@ -47,7 +46,7 @@ pub const READ: &str = "read";
 pub const GLOB: &str = "glob";
 /// `grep_files`' category.
 pub const GREP: &str = "grep";
-/// `web_fetch`'s category, whose patterns are canonical domains only
+/// `web_fetch`'s category, whose targets are canonical domains
 /// (`web_fetch_permission`, `:99`).
 pub const WEB_FETCH: &str = "web_fetch";
 /// `web_search`'s category (`web_search_permission`, `:98`).
@@ -258,7 +257,8 @@ impl RuleSet {
     /// ever be called with -- the test upstream hides a tool from the model by
     /// (`rulesDenyAllTargetsForTool`, `permissions.zig:1138-1141`): judged
     /// under its category ([`permission_name_for_tool`]) and its own name, and
-    /// never for `web_fetch`, whose rules are domains and never global.
+    /// never for `web_fetch`, which checks restrictions per host
+    /// (`permissions.zig:1311-1313@1da8221c`).
     pub fn denies_every_target_of_tool(&self, tool: &str) -> bool {
         if tool == WEB_FETCH {
             return false;
@@ -598,36 +598,53 @@ pub fn is_global_target_pattern(pattern: &str) -> bool {
 // web_fetch domains
 // ---------------------------------------------------------------------------
 
-/// `evaluateWebFetchRuleset` (`permissions.zig:1577-1592`): exact canonical
-/// domains on both sides, last match wins, and anything malformed matches
-/// nothing.
+/// `vercel-labs/fx@1da8221c src/core/permissions/permissions.zig:1790-1821`.
+/// Even a wildcard allow under an exact category must never grant access.
 fn decide_web_fetch(rules: &[ConfiguredRule], candidate: &[u8]) -> Option<RuleAction> {
-    let Ok(candidate) = std::str::from_utf8(candidate) else {
-        return None;
-    };
+    let candidate = std::str::from_utf8(candidate).ok()?;
     if !is_canonical_web_fetch_domain_pattern(candidate) {
         return None;
     }
-    let mut matched = None;
-    for rule in rules {
-        if rule.permission != WEB_FETCH
-            || !is_canonical_web_fetch_domain_pattern(&rule.pattern)
-            || rule.pattern != candidate
-        {
-            continue;
+    let host = candidate.strip_prefix("domain:")?;
+    for rule in rules.iter().rev() {
+        let applies = match rule.action {
+            // Equality to the validated candidate also proves the rule is canonical.
+            RuleAction::Allow => rule.permission == WEB_FETCH && rule.pattern == candidate,
+            RuleAction::Deny | RuleAction::Ask => {
+                rule_matches_permission(&rule.permission, WEB_FETCH, None)
+                    && web_fetch_host_glob(&rule.pattern).is_some_and(|glob| {
+                        wildcard_match(glob.to_ascii_lowercase().as_bytes(), host.as_bytes())
+                    })
+            }
+        };
+        if applies {
+            return Some(rule.action);
         }
-        matched = Some(rule.action);
     }
-    matched
+    None
 }
 
-/// How many `web_fetch` rules a listing must call malformed
-/// (`webFetchRuleWarningCount`, `permissions.zig:1594-1602`).
+/// The bare `*` and `domain:*` both restrict every host. Only the host
+/// part of a domain pattern is normalized, with the length measured in
+/// bytes after dropping one root dot (`permissions.zig:1823-1839@1da8221c`).
+fn web_fetch_host_glob(pattern: &str) -> Option<&str> {
+    if pattern == "*" {
+        return Some(pattern);
+    }
+    let host = strip_one_root_dot(pattern.strip_prefix("domain:")?);
+    (host.len() <= 253).then_some(host)
+}
+
+/// Only literal `web_fetch` entries are diagnosed. A short domain glob
+/// that matches no real host still counts as a valid restriction
+/// (`webFetchRuleWarningCount`, `permissions.zig:1841-1857@1da8221c`).
 pub fn web_fetch_rule_warning_count(rules: &[ConfiguredRule]) -> usize {
     rules
         .iter()
-        .filter(|rule| {
-            rule.permission == WEB_FETCH && !is_canonical_web_fetch_domain_pattern(&rule.pattern)
+        .filter(|rule| rule.permission == WEB_FETCH)
+        .filter(|rule| match rule.action {
+            RuleAction::Allow => !is_canonical_web_fetch_domain_pattern(&rule.pattern),
+            RuleAction::Ask | RuleAction::Deny => web_fetch_host_glob(&rule.pattern).is_none(),
         })
         .count()
 }
@@ -1069,20 +1086,99 @@ mod tests {
     }
 
     #[test]
-    fn a_web_fetch_rule_is_an_exact_canonical_domain_and_nothing_else() {
-        // `permissions.zig:2562-2621`.
+    fn web_fetch_restrictions_match_permission_and_host_globs_in_order() {
+        let host = "domain:docs.example.com";
+        for action in [Deny, Ask] {
+            for (permission, pattern) in [
+                ("*", "*"),
+                (WEB_FETCH, "*"),
+                (WEB_FETCH, "domain:*"),
+                ("web_*", "domain:*.EXAMPLE.com."),
+                ("*", "domain:Do?s.Example.Com"),
+            ] {
+                let rules = set(&[(permission, pattern, action)]);
+                assert_eq!(
+                    rules.decide(WEB_FETCH, None, host),
+                    Some(action),
+                    "{permission} {pattern}"
+                );
+                assert_eq!(web_fetch_rule_warning_count(rules.rules()), 0);
+                for bad in [
+                    "https://example.com/",
+                    "domain:Example.COM",
+                    "domain:example.com.",
+                ] {
+                    assert_eq!(rules.decide(WEB_FETCH, None, bad), None);
+                }
+            }
+        }
         let rules = set(&[
-            ("web_fetch", "domain:example.com", Allow),
-            ("web_fetch", "domain:*.example.com", Allow),
-            ("*", "*", Ask),
+            ("*", "*", Deny),
+            (WEB_FETCH, host, Allow),
+            ("web_*", "domain:docs.*", Ask),
+        ]);
+        assert_eq!(rules.decide(WEB_FETCH, None, host), Some(Ask));
+        assert_eq!(
+            rules.decide(WEB_FETCH, None, "domain:other.example.com"),
+            Some(Deny)
+        );
+        assert_eq!(
+            set(&[(WEB_FETCH, "domain:*.example.com..", Deny)]).decide(WEB_FETCH, None, host),
+            None
+        );
+    }
+
+    #[test]
+    fn web_fetch_warnings_follow_the_action_and_normalized_host_length() {
+        for action in [Ask, Deny] {
+            for (pattern, warnings, expected) in [
+                ("*".into(), 0, Some(action)),
+                ("domain:not a host".into(), 0, None),
+                ("https://example.com/*".into(), 1, None),
+                ("**".into(), 1, None),
+                (format!("domain:{}.", "*".repeat(253)), 0, Some(action)),
+                (format!("domain:{}", "*".repeat(254)), 1, None),
+            ] {
+                let rules = set(&[(WEB_FETCH, &pattern, action)]);
+                assert_eq!(
+                    web_fetch_rule_warning_count(rules.rules()),
+                    warnings,
+                    "{pattern}"
+                );
+                assert_eq!(
+                    rules.decide(WEB_FETCH, None, "domain:example.com"),
+                    expected,
+                    "{pattern}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn web_fetch_allows_only_an_exact_canonical_domain_under_its_own_name() {
+        let rules = set(&[
+            ("*", "*", Deny),
+            (WEB_FETCH, "domain:example.com", Allow),
+            (WEB_FETCH, "domain:*.example.com", Allow),
+            (WEB_FETCH, "domain:A.example.com.", Allow),
+            ("*", "domain:a.example.com", Allow),
+            ("*", "*", Allow),
+            (WEB_FETCH, "*", Allow),
         ]);
         assert_eq!(
             rules.decide(WEB_FETCH, None, "domain:example.com"),
             Some(Allow)
         );
-        assert_eq!(rules.decide(WEB_FETCH, None, "domain:a.example.com"), None);
+        assert_eq!(
+            rules.decide(WEB_FETCH, None, "domain:a.example.com"),
+            Some(Deny)
+        );
         assert_eq!(rules.decide(WEB_FETCH, None, "https://example.com/"), None);
-        assert_eq!(web_fetch_rule_warning_count(rules.rules()), 1);
+        assert_eq!(web_fetch_rule_warning_count(rules.rules()), 3);
+    }
+
+    #[test]
+    fn a_web_fetch_domain_is_canonicalized_before_it_is_saved() {
         assert_eq!(
             canonical_web_fetch_domain_pattern("Example.COM").as_deref(),
             Some("domain:example.com")

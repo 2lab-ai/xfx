@@ -264,10 +264,7 @@ impl Registry {
         self.specs
             .iter()
             .filter(|spec| mcp || !mcp::META_TOOLS.contains(&spec.name()))
-            .filter(|spec| {
-                mode == crate::permission::PermissionMode::Yolo
-                    || !rules.denies_every_target_of_tool(upstream_name(spec.name()))
-            })
+            .filter(|spec| !denied_by_name(spec.name(), mode, rules))
             .collect()
     }
 
@@ -310,21 +307,10 @@ impl Registry {
     /// result. `Err` is reserved for the one case the turn cannot represent --
     /// a tool that was never offered.
     ///
-    /// Permission admission is *not* here. It is inside the executors that need
-    /// it, because a decision has to be made about a prepared plan -- an exact
-    /// target with its exact preimage, an exact argv with its exact cwd -- and
-    /// only the executor can produce one. A gate at this level would have to
-    /// decide from the raw arguments, which is the mistake this design exists to
-    /// avoid: it would judge a path the model wrote rather than the file that
-    /// path currently resolves to.
-    ///
-    /// What is asserted here instead is that every [`PermissionKind`] that
-    /// requires an authority belongs to a spec whose executor mints one; see
-    /// `every_mutating_spec_goes_through_a_permission_decision`.
-    ///
-    /// The one exception is a tool with nothing to prepare -- no file, no
-    /// command: [`JUDGED_BY_NAME`]. Its plan is its name and its arguments,
-    /// which this level has, so it is judged here ([`run_judged_by_name`]).
+    /// Check the live table for a global denial before dispatch. Passing
+    /// this check grants nothing. Each executor still judges its prepared
+    /// plan (resolved paths, preimages, argv and cwd), or for a tool with
+    /// no plan, [`run_judged_by_name`] judges the call here.
     pub fn execute(
         &self,
         call: &ToolCall,
@@ -335,7 +321,20 @@ impl Registry {
                 name: call.name.clone(),
             });
         };
-        let mut result = if JUDGED_BY_NAME.contains(&spec.name()) {
+        // Release the session before dispatch: an executor takes it again.
+        let denied = {
+            let session = context.permissions();
+            denied_by_name(spec.name(), session.mode(), &session.rules())
+        };
+        let mut result = if denied {
+            ToolResult::refused(
+                spec.name(),
+                &format!(
+                    "a configured permission rule denies `{}` for every target",
+                    spec.name()
+                ),
+            )
+        } else if JUDGED_BY_NAME.contains(&spec.name()) {
             run_judged_by_name(spec, call, context)
         } else {
             spec.run(&call.input, context)
@@ -472,6 +471,18 @@ fn targets_of(tool: &'static str, input: &Value, context: &ToolContext) -> Vec<S
         targets.push(tool.to_string());
     }
     targets
+}
+
+/// Match the same tool name at projection and admission. A shell run's
+/// later `bash` check alone cannot see a deny on `shell`
+/// (`vercel-labs/fx@1da8221c src/core/tooling/tool_admission.zig:1820-1826`).
+fn denied_by_name(
+    name: &'static str,
+    mode: crate::permission::PermissionMode,
+    rules: &crate::permission::RuleSet,
+) -> bool {
+    mode != crate::permission::PermissionMode::Yolo
+        && rules.denies_every_target_of_tool(upstream_name(name))
 }
 
 /// The name upstream's projection judges a spec by.
