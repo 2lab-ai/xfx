@@ -19,7 +19,8 @@ key Enter
 # `Loading tools…` until the one at 31 s. `server-1` waits for the failure
 # row, which both reach, rather than snapping 3 s on (LAUNCH-SETTLE); the
 # difference itself is p5-mcp-fail-held's snap, a ledger cause of MCP-HOLD.
-until shown Its tools couldn't load
+fx: until shown its tools couldn't load
+xfx: until shown Its tools couldn't load
 # The try that answered may still be on its status row (fx says
 # `connecting` until it ends); the next is 16 s away.
 wait 3

@@ -1,3 +1,4 @@
+# Keep the old snap IDs so CI checks the same pairs across the migration.
 # W8 `/allowlist` (research `appearance-security-ext.md` §`/allowlist`): the
 # bare and `view` listings on an empty profile, an add to each table, every
 # view, a remove, a refused reset, a refused word, and the profile after.
@@ -14,19 +15,21 @@ type /allowlist add command "git *"
 key Enter
 wait 1
 snap add-cmd
-type /allowlist user add url https://example.com/*
+type /allowlist global add url https://example.com/*
 key Enter
 wait 1
 snap user-add-url
+fx: expect user-add-url (scope=global)
 type /allowlist view effective
 key Enter
 wait 1
 snap view-effective
-type /allowlist view local
+type /allowlist view workspace
 key Enter
 wait 1
 snap view-local
-type /allowlist view user
+fx: expect view-local workspace persistent allow rules:
+type /allowlist view global
 key Enter
 wait 1
 snap view-user
@@ -35,7 +38,7 @@ type /allowlist remove command "git *"
 key Enter
 wait 1
 snap remove-cmd
-type /allowlist local reset
+type /allowlist workspace reset
 key Enter
 wait 1
 snap local-reset

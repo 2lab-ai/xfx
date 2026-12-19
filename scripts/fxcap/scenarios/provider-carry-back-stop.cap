@@ -19,7 +19,6 @@
 fx: seed provider-carry-back-fx.json
 xfx: seed provider-carry-back-xfx.json
 fx: homefile .fx/chatgpt-auth.json provider-carry-chatgpt-auth.json
-fx: env FX_E2E_OPENAI_CODEX_MODELS_URL=http://127.0.0.1:@PORT@/codex/models FX_E2E_OPENAI_CODEX_RESPONSES_URL=http://127.0.0.1:@PORT@/codex/responses
 xfx: env XFX_SOUND=off
 nomodel
 modelsdelay 10000

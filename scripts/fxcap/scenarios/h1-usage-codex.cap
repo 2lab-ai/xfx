@@ -4,7 +4,7 @@
 # (fx's own test bodies, at its own e2e time), each carrying the account
 # header -- named in the gateway log, never its value.
 fx: homefile .fx/chatgpt-auth.json provider-carry-chatgpt-auth.json
-fx: env FX_PROVIDER=codex FX_MODEL=gpt-5.6-sol FX_E2E_CHATGPT_ORIGIN=http://127.0.0.1:@PORT@ FX_E2E_OPENAI_CODEX_MODELS_URL=http://127.0.0.1:@PORT@/codex/models FX_E2E_OPENAI_CODEX_RESPONSES_URL=http://127.0.0.1:@PORT@/codex/responses
+fx: env FX_PROVIDER=codex FX_MODEL=gpt-5.6-sol
 clock 1791819000000
 usage h1-usage-codex.json
 wait 5
