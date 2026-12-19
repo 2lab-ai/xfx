@@ -2149,7 +2149,7 @@ class RepinVerbs(unittest.TestCase):
         # @1da8221ca), where v0.0.16 wrote six `.m4a` and `fx-click.caf`: a
         # name the run did not make a directory is one fx can write and play.
         r = capture("wait 0.5\ntype n=0; for e in m4a caf; do for c in %s; do [ -d \"$TMPDIR/fx-$c.$e\" ] && n=$((n+1)); done; done; "
-                    "printf 'dirs=%%s\\n' $n\nkey Enter\nuntil shown dirs=\nsnap a\n" % " ".join(self.CUES))
+                    "printf 'dirs=%%s\\n' $n\nkey Enter\nuntil shown dirs=14\nsnap a\n" % " ".join(self.CUES))
         self.assertEqual(r.code, 0, r.stdout + r.stderr)
         self.assertIn("dirs=14", r.file("a").split("\n"))
         self.assertIn("fx-{success,error,bloom,press,click,release,toggle}.{m4a,caf} still directories", r.stdout)
@@ -2175,6 +2175,28 @@ class RepinVerbs(unittest.TestCase):
         self.assertEqual(sorted(os.path.basename(p) for p in glob.glob(os.path.join(r.out, "fx-t-30x200-r-*"))),
                          ["fx-t-30x200-r-1.md", "fx-t-30x200-r-2.jsonl"])
         self.assertRegex(r.stdout, r"fx-t-30x200-r-2\.jsonl \(written mode \d+\)")
+
+    def test_a_link_in_place_of_the_report_directory_never_publishes_a_sentinel(self):
+        # xfx has no chime guard to catch the replaced TMPDIR on exit.
+        # The reader itself must refuse before publishing any outside bytes.
+        outside = scratch()
+        write(os.path.join(outside, "xfx-trace-outside.jsonl"), "sentinel-only\n")
+        r = capture(
+            "wait 0.5\ntype mv \"$TMPDIR\" \"$TMPDIR.old\" && ln -s '%s' \"$TMPDIR\" && printf 'linked-%%s\\n' it\n"
+            "key Enter\nuntil shown linked-it\nreports r\nsnap after\n" % outside, which="xfx")
+        self.assertEqual(r.code, 1, r.stdout + r.stderr)
+        self.assertIn("reports: expected the run's TMPDIR", r.stderr)
+        self.assertFalse(glob.glob(os.path.join(r.out, "xfx-t-30x200-r-*")))
+        self.assertFalse(os.path.exists(os.path.join(r.out, "xfx-t-30x200-after.txt")))
+
+    def test_one_link_refuses_the_entire_report_batch_before_publication(self):
+        r = capture(
+            "wait 0.5\ntype printf ok > \"$TMPDIR/fx-trace-1.md\"; sleep 0.1; "
+            "ln -s \"$TMPDIR/fx-trace-1.md\" \"$TMPDIR/fx-trace-2.jsonl\"; printf 'linked-%s\\n' it\n"
+            "key Enter\nuntil shown linked-it\nreports r\n")
+        self.assertEqual(r.code, 1, r.stdout + r.stderr)
+        self.assertIn("reports: expected a regular file", r.stderr)
+        self.assertFalse(glob.glob(os.path.join(r.out, "fx-t-30x200-r-*")))
 
     def test_a_report_link_is_never_published(self):
         r = capture(

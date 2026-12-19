@@ -97,20 +97,28 @@ source = ["scripts/fxcap/capture.sh:368-370", "scripts/fxcap/capture.sh:421-425"
 # is still compared.
 
 [[normalization]]
-id = "transcript-date"
-fx = '^(  (?:(?:Turn|Error) · |  )?)(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (?:[1-9]|[12]\d|3[01])(?= (?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?: · |$))'
-xfx = '^(  (?:(?:Turn|Error) · |  )?)(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (?:[1-9]|[12]\d|3[01])(?= (?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?: · |$))'
-replace = '\1<date>'
-why = "Ctrl+O marks prompts and a change of day with a local month and day before the clock (full_transcript_screen.zig:6398-6401,6432-6435,6538@1da8221ca). Keep a date marker, including when one day number is wider than the other. A missing date still differs."
-source = [".prd/tui-phase6/research/transcript-tables-and-questions.md:108"]
+id = "transcript-timestamp"
+fx = '\b\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}(?= [A-Za-z0-9+-]{1,10}(?: · |$))'
+xfx = '\b\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}(?= [A-Za-z0-9+-]{1,10}(?: · |$))'
+mask = "X"
+why = "The older full transcript heads each entry with the moment it was recorded. Compare the zone that follows it."
+source = [".prd/tui-phase4/receipts/f5/README.md:38", ".prd/tui-phase4/receipts/f5/README.md:49", "docs/parity.md:238"]
 
 [[normalization]]
-id = "transcript-timestamp"
-fx = '\b\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}(?= [A-Za-z0-9+-]{1,10}(?: · |$))|(?:(?<=^  )|(?<=^  Turn · )|(?<=^  Error · )|(?<=^    )|(?<=<date> ))(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?= · |$)'
-xfx = '\b\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}(?= [A-Za-z0-9+-]{1,10}(?: · |$))|(?:(?<=^  )|(?<=^  Turn · )|(?<=^  Error · )|(?<=^    )|(?<=<date> ))(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?= · |$)'
-mask = "X"
-why = "The full transcript (Ctrl-O) heads every entry with the moment it was recorded (`  <ts> <zone> · Tool`): the run's clock, masked to the same length. The zone after it -- `UTC`, `KST`, `+0530`, the local zone since v0.0.16's c9bc4876 -- is the product's and is compared. In v0.0.20 only the HH:MM:SS clock at a metadata, tool, Error or Turn indent changes. Date presence and the older millisecond and zone format remain distinct."
-source = [".prd/tui-phase4/receipts/f5/README.md:38", ".prd/tui-phase4/receipts/f5/README.md:49", "docs/parity.md:238", ".prd/tui-phase6/research/transcript-tables-and-questions.md:108"]
+id = "transcript-clock"
+fx = '^(  (?:(?:Turn|Error) · |  )?(?:(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (?:[1-9]|[12]\d|3[01]) )?)(?:(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d)(?=$| · (?:session: provider: |session resumed: |Gateway error · retrying \(try \d+\)$|[\w./:-]+(?: via [^·\n]+)? · (?:\d+\.\d s|\d+m \d+s|\d+h \d+m) · (?:in \d|out \d|recovered on try \d|no gen ID returned|gen_)))|^(  (?:Turn|Error) · (?:(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (?:[1-9]|[12]\d|3[01]) )?)(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?= · )'
+xfx = '^(  (?:(?:Turn|Error) · |  )?(?:(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (?:[1-9]|[12]\d|3[01]) )?)(?:(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d)(?=$| · (?:session: provider: |session resumed: |Gateway error · retrying \(try \d+\)$|[\w./:-]+(?: via [^·\n]+)? · (?:\d+\.\d s|\d+m \d+s|\d+h \d+m) · (?:in \d|out \d|recovered on try \d|no gen ID returned|gen_)))|^(  (?:Turn|Error) · (?:(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (?:[1-9]|[12]\d|3[01]) )?)(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?= · )'
+replace = '\1\2XXXXXXXX'
+why = "fx v0.0.20 prints Ctrl+O clocks on their own lines, in Turn and Error headers, or before a session, retry or model-call record (full_transcript_screen.zig:6398-6401,6432-6435,6524,6538@1da8221ca). A clock followed by arbitrary text, such as a meeting location, stays literal."
+source = [".prd/tui-phase6/research/transcript-tables-and-questions.md:61-64", ".prd/tui-phase6/research/transcript-tables-and-questions.md:108"]
+
+[[normalization]]
+id = "transcript-date"
+fx = '^(  (?:(?:Turn|Error) · |  )?)(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (?:[1-9]|[12]\d|3[01])(?= X{8}(?: · |$))'
+xfx = '^(  (?:(?:Turn|Error) · |  )?)(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (?:[1-9]|[12]\d|3[01])(?= X{8}(?: · |$))'
+replace = '\1<date>'
+why = "Normalize the local month and day only beside an identified transcript clock. Keep the date marker so the presence of a day change is compared."
+source = [".prd/tui-phase6/research/transcript-tables-and-questions.md:108"]
 
 [[normalization]]
 id = "turn-wall-time"

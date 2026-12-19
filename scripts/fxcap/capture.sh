@@ -1601,33 +1601,58 @@ PY
         fi
         ;;
       reports)
-        local tmp=$run/${which}tmp n=0 report ext mode
-        # Oldest first: the names start with the moment each was written, and
-        # two in one second are told apart by their order on disk. Each keeps
-        # its own extension: `.md` (fx v0.0.16, xfx) or `.jsonl` (fx v0.0.20).
-        while IFS= read -r report; do
-          # A link, directory or split name is not a completed trace.
-          [[ $report == "$tmp/"* && ${report#"$tmp/"} != */* && -f $report && ! -L $report ]] ||
-            { echo "reports: expected a regular file in the run's TMPDIR" >&2; exit 1; }
-          n=$((n + 1))
-          ext=${report##*.}
-          # Read bytes and mode from the same descriptor. A link swapped
-          # in between listing and opening cannot supply a different file.
-          mode=$(python3 -I - "$report" "$stage/$which-$scenario-$size-$rest-$n.$ext" <<'PY'
+        local reports number ext mode
+        # A command can replace TMPDIR or leave a link among real reports.
+        # Keep the directory open through enumeration and reads. Publish only
+        # after the entire batch has been checked and staged. No source name
+        # is parsed as a line of shell input.
+        reports=$(python3 -I - "$run/${which}tmp" "$stage" "$which-$scenario-$size-$rest" <<'PY'
 import os, shutil, stat, sys
-with os.fdopen(os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as report:
-    mode = os.fstat(report.fileno()).st_mode
-    if not stat.S_ISREG(mode):
+
+directory, stage, prefix = sys.argv[1:]
+if "/" in prefix:
+    sys.exit("reports: expected a plain label")
+try:
+    root = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+except OSError:
+    sys.exit("reports: expected the run's TMPDIR, not a link or missing directory")
+
+def check(info):
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         sys.exit("reports: expected a regular file in the run's TMPDIR")
-    with open(sys.argv[2], "xb") as dest:
-        shutil.copyfileobj(report, dest)
-    print(format(stat.S_IMODE(mode), "o"))
+
+try:
+    found = []
+    for name in os.listdir(root):
+        if "-trace-" in name and name.endswith((".md", ".jsonl")):
+            info = os.stat(name, dir_fd=root, follow_symlinks=False)
+            check(info)
+            found.append((info.st_mtime_ns, name, info))
+    for number, (_, name, expected) in enumerate(sorted(found), 1):
+        ext = name.rsplit(".", 1)[1]
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=root)
+        with os.fdopen(fd, "rb") as report:
+            info = os.fstat(report.fileno())
+            check(info)
+            if not os.path.samestat(expected, info):
+                sys.exit("reports: the report changed before it could be read")
+            with open(os.path.join(stage, f"{prefix}-{number}.{ext}"), "xb") as dest:
+                shutil.copyfileobj(report, dest)
+        print(number, ext, format(stat.S_IMODE(info.st_mode), "o"))
+except OSError:
+    sys.exit("reports: could not safely read and stage the run's reports")
+finally:
+    os.close(root)
 PY
-)
-          publish "$out/$which-$scenario-$size-$rest-$n.$ext"
-          echo "$out/$which-$scenario-$size-$rest-$n.$ext (written mode $mode)"
-        done < <(ls -dtr "$tmp"/*-trace-*.md "$tmp"/*-trace-*.jsonl 2>/dev/null)
-        (( n > 0 )) || echo "reports $rest: none was written"
+) || exit 1
+        if [[ -z $reports ]]; then
+          echo "reports $rest: none was written"
+        else
+          while read -r number ext mode; do
+            publish "$out/$which-$scenario-$size-$rest-$number.$ext"
+            echo "$out/$which-$scenario-$size-$rest-$number.$ext (written mode $mode)"
+          done <<< "$reports"
+        fi
         ;;
       clipfail)
         case $rest in
