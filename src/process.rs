@@ -592,7 +592,12 @@ mod tests {
             assert_eq!(socket.try_write(headers).unwrap(), headers.len());
             socket.into_std().unwrap()
         };
-        let (response, server) = tokio::join!(client.get(&origin).send(), serve);
+        // If the client fails before connecting, accept will never complete.
+        let (response, server) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(client.get(&origin).send(), serve)
+        })
+        .await
+        .expect("the loopback connection did not open within ten seconds");
         let _open = response.expect("a response with a body still to come");
         let mut probe = command("python3");
         probe
