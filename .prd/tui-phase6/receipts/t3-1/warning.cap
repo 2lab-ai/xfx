@@ -1,0 +1,10 @@
+# Change only the blank temporary profile, then restore before the fixture exits.
+wait 2
+type /permissions full-access
+key Enter
+wait 1
+snap warning
+type /permissions ask
+key Enter
+wait 1
+snap restored

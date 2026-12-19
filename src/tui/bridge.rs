@@ -38,8 +38,8 @@
 //! thread instead, which keeps every property the awaited producer has.
 //!
 //! **Nothing foreign reaches the terminal still able to command it.** Every
-//! event that crosses to the UI goes through [`send_ui`] or [`send_terminal`],
-//! and both make it [`inert`] first: a model's answer, a tool's report, and an
+//! event goes through [`UiEvent::made_inert`] or the streaming equivalent
+//! [`sanitize::ReplyStream`] first. A model's answer, a tool's report and an
 //! approval's excerpt are *text*, and `frame::place` writes a row's bytes
 //! through -- it strips `CR` and `LF` and nothing else, so an `ESC [ 2 J` in a
 //! transcript row is a screen the model cleared. The strip is here, at the
@@ -64,6 +64,7 @@ use std::task::{Context, Poll, Wake, Waker};
 use tokio::sync::mpsc::Sender;
 use tokio_util::sync::CancellationToken;
 
+use super::sanitize;
 use crate::gateway::CancelToken;
 use crate::output::{Event, EventSink};
 use crate::permission::{ApprovalAnswer, ApprovalDiff, ApprovalRequest, ApprovalSubject};
@@ -114,7 +115,7 @@ pub(crate) const TURN_CANCELLED: &str = "the turn was cancelled";
 ///
 /// Every `String` in here is text the UI will eventually place on a row, and
 /// none of it is xfx's own: it is a model's, a tool's, or a panic's. The two
-/// sends are what make it [`inert`], so a variant added later inherits the
+/// normal sends and streaming encoder prepare it, so a variant inherits the
 /// policy by being sent rather than by its author remembering it -- add its
 /// text fields to [`UiEvent::made_inert`] and that is all.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -512,9 +513,8 @@ impl UiEvent {
         matches!(self, Self::TurnEnded { .. } | Self::Fatal(_))
     }
 
-    /// The same event with every control character the terminal would obey
-    /// turned into a space -- or, in a call's argument, spelled as its row
-    /// spells it.
+    /// Spell foreign controls, with separate policies for labels, Markdown,
+    /// reviewable instructions and call details.
     ///
     /// Exhaustive on purpose: a variant added later does not compile until its
     /// text has been given an answer here. `pub(crate)` for the shell's tests,
@@ -524,8 +524,8 @@ impl UiEvent {
             // No text at all: what it carries is the fact that it arrived,
             // and a count.
             Self::TurnStarted { submission } => Self::TurnStarted { submission },
-            Self::Delta(text) => Self::Delta(inert_owned(text)),
-            Self::Operational(text) => Self::Operational(inert_owned(text)),
+            Self::Delta(text) => Self::Delta(sanitize::reply(&text)),
+            Self::Operational(text) => Self::Operational(display(text)),
             // `call_id` and `tool` are the registry's and the provider's, and
             // the provider's half is exactly why they are not exempt.
             // The target is the model's own argument -- a path, a pattern, a
@@ -540,7 +540,7 @@ impl UiEvent {
                 shown,
             } => Self::ToolStart {
                 call_id: inert_owned(call_id),
-                tool: inert_owned(tool),
+                tool: sanitize::terminal_safe(&tool),
                 shown: spelled_shown(shown),
             },
             Self::ToolResult {
@@ -552,13 +552,15 @@ impl UiEvent {
                 changes,
             } => Self::ToolResult {
                 call_id: inert_owned(call_id),
-                tool: inert_owned(tool),
+                tool: sanitize::terminal_safe(&tool),
                 ok,
                 // The tool's reason, which the call's row quotes after its
                 // argument and which can quote the argument back: spelled as
                 // that row spells it (`super::toolgroup::flattened`, fx's
                 // `encodeTerminalSafeInline`), not blanked.
-                detail: super::toolgroup::flattened(&detail),
+                detail: sanitize::terminal_safe(&super::toolgroup::flattened(&sanitize::mask(
+                    &detail,
+                ))),
                 outcome,
                 changes,
             },
@@ -569,7 +571,7 @@ impl UiEvent {
             Self::Notice(notice) => Self::Notice(super::notice::Notice {
                 tone: notice.tone,
                 topic: inert_owned(notice.topic),
-                body: inert_owned(notice.body),
+                body: display(notice.body),
             }),
             // The body quotes a path, which is a file's name and therefore
             // anybody's; it arrives spelled out already
@@ -578,7 +580,7 @@ impl UiEvent {
             Self::Undone(notice) => Self::Undone(super::notice::Notice {
                 tone: notice.tone,
                 topic: inert_owned(notice.topic),
-                body: inert_owned(notice.body),
+                body: display(notice.body),
             }),
             // **The most foreign text on this channel.** It is typed at a
             // terminal by a person, so it is the one string here that a user
@@ -593,14 +595,14 @@ impl UiEvent {
             // tool's, and are about to be laid out into rows.
             Self::ToolDetail { call_id, detail } => Self::ToolDetail {
                 call_id: inert_owned(call_id),
-                detail: detail.made_inert(),
+                detail: display_detail(detail),
             },
             // The model id is a settings file's or a catalog's, as foreign as
             // the notice's own body.
             Self::FullDetail(notice) => Self::FullDetail(super::notice::Notice {
                 tone: notice.tone,
                 topic: inert_owned(notice.topic),
-                body: inert_owned(notice.body),
+                body: display(notice.body),
             }),
             // The provider is an enum this crate wrote; the model id is a
             // string that came out of a settings file or a daemon's catalog,
@@ -611,7 +613,7 @@ impl UiEvent {
                 missing_credential,
             } => Self::ProviderSelected {
                 provider,
-                model: inert_owned(model),
+                model: sanitize::terminal_safe(&model),
                 missing_credential,
             },
             // The model id came off a settings file, a daemon's catalog or the
@@ -627,7 +629,7 @@ impl UiEvent {
             } => Self::ModelAnswered {
                 next_turn,
                 announced,
-                model: inert_owned(model),
+                model: sanitize::terminal_safe(&model),
                 // A level's name is limited to a word upstream would parse
                 // when it is read, but it comes off a settings file or a
                 // catalog all the same, and the rule here is about the
@@ -643,11 +645,11 @@ impl UiEvent {
                 },
                 outcome: match outcome {
                     ModelAnswer::Applied { unverified } => ModelAnswer::Applied {
-                        unverified: unverified.map(inert_owned),
+                        unverified: unverified.map(display),
                     },
                     ModelAnswer::Unchanged => ModelAnswer::Unchanged,
                     ModelAnswer::Refused { reason } => ModelAnswer::Refused {
-                        reason: inert_owned(reason),
+                        reason: display(reason),
                     },
                 },
             },
@@ -676,7 +678,7 @@ impl UiEvent {
                 entries: entries
                     .into_iter()
                     .map(|entry| crate::provider::model::CatalogEntry {
-                        id: inert_owned(entry.id),
+                        id: sanitize::terminal_safe(&entry.id),
                         aliases: entry.aliases.into_iter().map(inert_owned).collect(),
                         name: entry.name.map(inert_owned),
                         efforts: entry.efforts.into_iter().map(inert_owned).collect(),
@@ -726,7 +728,7 @@ impl UiEvent {
             // the producers that happened to build them correctly.
             //
             // What survives both passes is the **line structure**: `inert`
-            // exempts `\n` and `\r` deliberately, and a diff's breaks are the
+            // keeps a line break as LF, and a diff's breaks are the
             // change's own lines, which the review screen turns into rows. A
             // seam that flattened them here would take the shape out of the one
             // surface built to show it.
@@ -771,8 +773,7 @@ impl UiEvent {
                     // control its `\u{…}`. The channel's promise holds, and
                     // more strictly than `inert`'s: every character `inert`
                     // would blank is spelled, every token is printable ASCII,
-                    // and the carriage return `inert` keeps is spelled too --
-                    // only the line break crosses as itself. What changes is
+                    // and only the line break crosses as itself. What changes is
                     // what the reviewer reads: a command with an escape
                     // sequence in it shows the sequence, where a space would
                     // show a command that is not the one being asked about.
@@ -825,7 +826,7 @@ impl UiEvent {
                 delay,
             } => Self::Retrying {
                 cause,
-                diagnostic: inert_owned(diagnostic),
+                diagnostic: display(diagnostic),
                 delay,
             },
             // A count. There is nothing here a terminal can be made to obey.
@@ -833,7 +834,7 @@ impl UiEvent {
             // Numbers the band gave out.
             Self::Steered { ids } => Self::Steered { ids },
             Self::TurnEnded { failure } => Self::TurnEnded {
-                failure: failure.map(inert_owned),
+                failure: failure.map(display),
             },
             // Every title and every path a session store holds: a title is a
             // prompt somebody typed, or a `/rename` of one, and a path is a
@@ -897,13 +898,13 @@ impl UiEvent {
                 notice: super::notice::Notice {
                     tone: notice.tone,
                     topic: inert_owned(notice.topic),
-                    body: inert_owned(notice.body),
+                    body: display(notice.body),
                 },
                 access,
             },
             // No text: phases and outcomes this crate names.
             Self::Compaction(update) => Self::Compaction(update),
-            Self::Fatal(text) => Self::Fatal(inert_owned(text)),
+            Self::Fatal(text) => Self::Fatal(display(text)),
         }
     }
 }
@@ -940,7 +941,7 @@ pub(crate) fn inert_hydration(
                 details: turn
                     .details
                     .into_iter()
-                    .map(|(id, detail)| (inert_owned(id), detail.made_inert()))
+                    .map(|(id, detail)| (inert_owned(id), display_detail(detail)))
                     .collect(),
             })
             .collect(),
@@ -986,7 +987,7 @@ fn inert_session(
 fn inert_step(step: super::hydration::HydratedStep) -> super::hydration::HydratedStep {
     use super::hydration::HydratedStep;
     match step {
-        HydratedStep::Text(text) => HydratedStep::Text(inert_owned(text)),
+        HydratedStep::Text(text) => HydratedStep::Text(sanitize::reply(&text)),
         HydratedStep::ToolStart { id, shown } => HydratedStep::ToolStart {
             id: inert_owned(id),
             shown: spelled_shown(shown),
@@ -1020,6 +1021,41 @@ fn inert_step(step: super::hydration::HydratedStep) -> super::hydration::Hydrate
     }
 }
 
+/// Keep native argument and command tab stops. Mask complete values before
+/// the full transcript spells, wraps or clips the resulting display copy.
+fn display_detail(mut detail: super::full_transcript::Detail) -> super::full_transcript::Detail {
+    use super::full_transcript::Detail;
+    let clean = |text: &mut String| *text = sanitize::reply(text);
+    match &mut detail {
+        Detail::Arguments(args) => {
+            for arg in args {
+                if sanitize::secret_key(&arg.name) && !arg.value.is_empty() {
+                    arg.value = sanitize::REDACTED.into();
+                } else {
+                    clean(&mut arg.value);
+                }
+                clean(&mut arg.name);
+            }
+        }
+        Detail::Command { output, status } => {
+            clean(output);
+            if let Some(status) = status {
+                clean(status);
+            }
+        }
+        Detail::Result(text) => clean(text),
+        Detail::Change(diff) => {
+            clean(&mut diff.before);
+            clean(&mut diff.after);
+        }
+    }
+    detail.made_inert()
+}
+
+fn display(text: String) -> String {
+    sanitize::reply(&text)
+}
+
 /// A call's argument as its own row spells it (`super::toolgroup::spelled`:
 /// fx's `encodeTerminalSafe`, a command's line breaks one space first): what
 /// that row and Ctrl-O's heading show, with nothing in it a terminal obeys or
@@ -1029,9 +1065,12 @@ fn spelled_shown(shown: Shown) -> Shown {
     let presentation = shown.presentation;
     Shown {
         presentation,
-        target: shown
-            .target
-            .map(|target| super::toolgroup::spelled(&target, presentation)),
+        target: shown.target.map(|target| {
+            sanitize::terminal_safe(&super::toolgroup::spelled(
+                &sanitize::mask(&target),
+                presentation,
+            ))
+        }),
     }
 }
 
@@ -1539,7 +1578,14 @@ pub(crate) async fn send_ui(
     cancel: &CancellationToken,
     event: UiEvent,
 ) -> Result<(), Stopped> {
-    let event = event.made_inert();
+    send_prepared(events, cancel, event.made_inert()).await
+}
+
+async fn send_prepared(
+    events: &Sender<UiEvent>,
+    cancel: &CancellationToken,
+    event: UiEvent,
+) -> Result<(), Stopped> {
     tokio::select! {
         biased;
         () = cancel.cancelled() => Err(Stopped::Cancelled),
@@ -1621,34 +1667,29 @@ pub(crate) fn park_on<F: Future>(future: F) -> F::Output {
     }
 }
 
-/// `text` with every control character the terminal would obey turned into a
-/// space.
-///
-/// `CR` and `LF` survive because they are the transcript's own vocabulary --
-/// they are how a line ends, `transcript::push` splits on them, and
-/// `frame::row_text` removes them from a row before it is placed. Everything
-/// else in the class goes: `ESC`, which can clear the screen, retitle the
-/// window, or move the cursor out of the band; `BEL`; `TAB`, whose width the
-/// clip and the wrap do not agree on; and the C1 range, where a single scalar
-/// is a `CSI` on a terminal that decodes it.
-///
-/// A space rather than a deletion, and rather than a `^[` escape, because it is
-/// what `output::safe_one_line` already does everywhere else xfx quotes
-/// something it did not write, and because it preserves the column count the
-/// wrap measured.
+/// Editable text and metadata keep the existing one-cell replacement for
+/// terminal controls. Normalize CRLF, spell a bare CR and invisible marks.
+/// Model replies instead pass through [`sanitize::reply`] before Markdown.
 pub(crate) fn inert(text: &str) -> Cow<'_, str> {
-    if !text.chars().any(obeyed) {
-        return Cow::Borrowed(text);
+    let flattened: Cow<'_, str> = if text.chars().any(obeyed) {
+        Cow::Owned(
+            text.chars()
+                .map(|c| if obeyed(c) { ' ' } else { c })
+                .collect(),
+        )
+    } else {
+        Cow::Borrowed(text)
+    };
+    // Keep the historical whitespace projection for callers that edit
+    // text, but never pass through invisible direction and tag characters.
+    match sanitize::spelled(&flattened, true) {
+        Cow::Borrowed(_) => flattened,
+        Cow::Owned(s) => Cow::Owned(s),
     }
-    Cow::Owned(
-        text.chars()
-            .map(|character| if obeyed(character) { ' ' } else { character })
-            .collect(),
-    )
 }
 
 /// [`inert`], keeping the allocation the caller already made when there is
-/// nothing to change -- which is every delta of a normal answer.
+/// nothing to change.
 fn inert_owned(text: String) -> String {
     match inert(&text) {
         Cow::Borrowed(_) => text,
@@ -1725,6 +1766,7 @@ pub(crate) struct UiEventSink {
     /// The retry the next attempt is answering, for the records of that
     /// attempt and of the recovery ([`super::retry::Retried`]).
     retried: Option<super::retry::Retried>,
+    reply: sanitize::ReplyStream,
 }
 
 impl UiEventSink {
@@ -1733,6 +1775,7 @@ impl UiEventSink {
             events,
             cancel,
             retried: None,
+            reply: sanitize::ReplyStream::default(),
         }
     }
 }
@@ -1750,9 +1793,8 @@ impl UiEventSink {
 /// same string the worker's `TurnEnded { failure }` carries.
 fn translate(event: &Event) -> Option<UiEvent> {
     match event {
-        // An empty delta is a permit and a frame spent on nothing.
-        Event::AssistantDelta { text } if text.is_empty() => None,
-        Event::AssistantDelta { text } => Some(UiEvent::Delta(text.clone())),
+        // Handled by ReplyStream before this translation.
+        Event::AssistantDelta { .. } => None,
         Event::ToolStart {
             call_id,
             tool,
@@ -1791,7 +1833,11 @@ fn translate(event: &Event) -> Option<UiEvent> {
 impl UiEventSink {
     /// Hands one event over, waiting for a permit.
     fn send(&mut self, event: UiEvent) -> io::Result<()> {
-        match park_on(send_ui(&self.events, &self.cancel, event)) {
+        self.send_prepared(event.made_inert())
+    }
+
+    fn send_prepared(&self, event: UiEvent) -> io::Result<()> {
+        match park_on(send_prepared(&self.events, &self.cancel, event)) {
             Ok(()) => Ok(()),
             // The two the turn machine already knows how to report: it takes
             // the sink's error as the turn's own (`machine.rs:1752-1766`), so the
@@ -1811,23 +1857,36 @@ impl UiEventSink {
 
 impl EventSink for UiEventSink {
     fn emit(&mut self, event: &Event) -> io::Result<()> {
-        let Some(event) = translate(event) else {
-            return Ok(());
-        };
-        match event {
-            // The one event whose text is a provider's to size, and therefore
-            // the one that gets a size here ([`DELTA_SLICE`]). Each piece waits
-            // for its own permit, so a provider that answers in a single frame
-            // feels the same backpressure as one that streams -- and the UI's
-            // queue stays inside a number rather than inside a hope.
-            UiEvent::Delta(text) if text.len() > DELTA_SLICE => {
-                for piece in slices(&text) {
-                    self.send(UiEvent::Delta(piece.to_string()))?;
-                }
-                Ok(())
+        // A withheld partial credential needs no permit, but cancellation
+        // and a disconnected channel must still stop the producer promptly.
+        if matches!(event, Event::AssistantDelta { text } if !text.is_empty()) {
+            if self.cancel.is_cancelled() {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, TURN_CANCELLED));
             }
-            event => self.send(event),
+            if self.events.is_closed() {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "the terminal session is gone",
+                ));
+            }
         }
+        // A final, error or tool event ends a run of deltas. The worker
+        // sends the actual terminal event only once, after the journal.
+        let ready = match event {
+            Event::AssistantDelta { text } => self.reply.push(text),
+            _ => self.reply.finish(),
+        };
+        // Size the *visible* text, after any expansion into ASCII escapes.
+        // Re-scanning each slice would lose the redactor's cross-cut context.
+        if !ready.is_empty() {
+            for piece in slices(&ready) {
+                self.send_prepared(UiEvent::Delta(piece.to_owned()))?;
+            }
+        }
+        if let Some(event) = translate(event) {
+            self.send(event)?;
+        }
+        Ok(())
     }
 
     /// The row that counts down to the next attempt, told as the event it is
@@ -1860,7 +1919,7 @@ impl EventSink for UiEventSink {
     }
 
     /// The record of the attempt the retry above was waiting for, as it
-    /// starts: upstream's second `! recovery:` for the same retry.
+    /// starts: upstream's second `⚠ recovery:` for the same retry.
     fn retry_started(&mut self, attempt: u32, limit: u32) {
         if let Some(retried) = &self.retried {
             let record = retried.record(attempt, limit);
@@ -2485,7 +2544,7 @@ mod tests {
 
     #[test]
     fn controls_the_terminal_would_obey_never_reach_the_ui() {
-        // The policy, at the one seam every byte of foreign text crosses.
+        // Metadata retains the single-space projection for ASCII controls.
         // Line breaks survive because they are the transcript's own vocabulary
         // and `frame::row_text` strips them from a row; everything else --
         // `ESC`, `TAB`, the C1 range -- becomes a space.
@@ -2493,7 +2552,7 @@ mod tests {
         assert_eq!(inert("\x1b[2Jgone"), " [2Jgone");
         assert_eq!(inert("a\tb"), "a b");
         assert_eq!(inert("a\u{9b}[2Jb"), "a [2Jb", "C1 CSI survived");
-        assert_eq!(inert("one\r\ntwo\n"), "one\r\ntwo\n");
+        assert_eq!(inert("one\r\ntwo\n"), "one\ntwo\n");
     }
 
     #[tokio::test]
@@ -2554,12 +2613,15 @@ mod tests {
             send_ui(&tx, &cancel, event).await.expect("room");
         }
 
-        assert_eq!(next(&mut rx).await, Some(UiEvent::Delta(" [2Jd".into())));
+        assert_eq!(
+            next(&mut rx).await,
+            Some(UiEvent::Delta("\\x1b[2Jd".into()))
+        );
         assert_eq!(
             next(&mut rx).await,
             Some(UiEvent::ToolStart {
                 call_id: " [2Jc".into(),
-                tool: " [2Jt".into(),
+                tool: "\\x1b[2Jt".into(),
                 // The argument spelled as its row spells it, the `ESC`
                 // named rather than blanked.
                 shown: Shown {
@@ -2572,7 +2634,7 @@ mod tests {
             next(&mut rx).await,
             Some(UiEvent::ToolResult {
                 call_id: " [2Jc".into(),
-                tool: " [2Jt".into(),
+                tool: "\\x1b[2Jt".into(),
                 ok: false,
                 // Spelled as the call's row spells a reason.
                 detail: "\\x1b[2Jd".into(),
@@ -2584,7 +2646,7 @@ mod tests {
             next(&mut rx).await,
             Some(UiEvent::Notice(super::super::notice::Notice::warning(
                 " [2Jtopic",
-                " ]0;retitled ",
+                "\\x1b]0;retitled\\x07",
             )))
         );
         assert_eq!(
@@ -2632,13 +2694,13 @@ mod tests {
         assert_eq!(
             next(&mut rx).await,
             Some(UiEvent::TurnEnded {
-                failure: Some(" [2Jbroke".into())
+                failure: Some("\\x1b[2Jbroke".into())
             })
         );
         send_terminal(&tx, UiEvent::Fatal("\x1b[2Jpanicked".into())).await;
         assert_eq!(
             next(&mut rx).await,
-            Some(UiEvent::Fatal(" [2Jpanicked".into()))
+            Some(UiEvent::Fatal("\\x1b[2Jpanicked".into()))
         );
     }
 
@@ -2671,7 +2733,7 @@ mod tests {
             "a clear-screen reached the terminal"
         );
         assert!(
-            out.windows(8).any(|window| window == b" [2Jgone"),
+            out.windows(11).any(|window| window == b"\\x1b[2Jgone"),
             "the text itself did not land: {}",
             String::from_utf8_lossy(&out)
         );
@@ -2817,7 +2879,7 @@ mod tests {
         let UiEvent::Approval(file) = asked(ApprovalSubject::Path("a.txt".into())) else {
             panic!("an approval stayed an approval");
         };
-        assert_eq!(file.request.always_scope, "allow `a [2Jb\r`");
+        assert_eq!(file.request.always_scope, "allow `a [2Jb\\x0d`");
     }
 
     #[test]
@@ -3196,5 +3258,320 @@ mod tests {
         );
         let long = reason("\u{202e}".repeat(100));
         assert_eq!(long, format!("{}...", r"\u{202e}".repeat(31)));
+    }
+
+    fn streamed(chunks: &[&str]) -> String {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(UI_EVENTS);
+        let mut sink = UiEventSink::new(tx, CancellationToken::new());
+        let mut seen = String::new();
+        for event in chunks
+            .iter()
+            .map(|text| Event::AssistantDelta {
+                text: (*text).into(),
+            })
+            .chain([Event::Final {
+                output: chunks.concat(),
+            }])
+        {
+            sink.emit(&event).expect("live channel");
+            while let Ok(event) = rx.try_recv() {
+                let UiEvent::Delta(text) = event else {
+                    panic!("unexpected event")
+                };
+                assert!(text.len() <= DELTA_SLICE);
+                seen.push_str(&text);
+            }
+        }
+        seen
+    }
+
+    #[test]
+    fn t3_1_controls_are_spelled_before_markdown_in_live_and_replayed_answers() {
+        use super::super::hydration::HydratedStep;
+        let raw = "**한글**\t👩‍💻\r\n\u{061c}a\u{202e}b\u{e007f}c\u{e0100}\x1b]2;title\x07\u{9b}2J\r";
+        let safe = "**한글**\t👩‍💻\n\\u{061c}a\\u{202e}b\\u{e007f}c\\u{e0100}\\x1b]2;title\\x07\\u{009b}2J\\x0d";
+        assert_eq!(streamed(&[raw]), safe);
+        assert_eq!(
+            streamed(&["**한글**\t👩‍💻\r", &raw[raw.find('\n').unwrap()..]]),
+            safe
+        );
+        let HydratedStep::Text(replayed) = inert_step(HydratedStep::Text(raw.into())) else {
+            panic!("wrong replay step");
+        };
+        assert_eq!(replayed, safe);
+    }
+
+    #[test]
+    fn t3_1_secret_protection_is_independent_of_provider_boundaries() {
+        for (raw, safe) in [
+            (
+                "OK API_KEY='part A;part B' end",
+                "OK API_KEY='[redacted]' end",
+            ),
+            (
+                "OK API_KEY=FICTIONAL\n  TAIL3333 end",
+                "OK API_KEY=[redacted]\n  [redacted] end",
+            ),
+            (
+                r#"OK API_KEY=\"fictional stuff\" end"#,
+                r#"OK API_KEY=\"[redacted]\" end"#,
+            ),
+            ("OK Bearer SOME_FAKE_VALUE end", "OK [redacted] end"),
+            (
+                "OK https://a.test,https://u:FICTIONAL@b.test/p end",
+                "OK [redacted URL] end",
+            ),
+            (
+                "OK [docs](https://e.test/?token=FICTIONAL&ok=1) end",
+                "OK [docs](https://e.test/?token=[redacted]&ok=1) end",
+            ),
+            (
+                "OK https://a.test/r/https://u:FICTIONAL@b.test/p end",
+                "OK https://a.test/r/https://[redacted]@b.test/p end",
+            ),
+        ] {
+            for split in 0..=raw.len() {
+                assert_eq!(
+                    streamed(&[&raw[..split], &raw[split..]]),
+                    safe,
+                    "at {split}"
+                );
+            }
+            let bytes: Vec<_> = (0..raw.len()).map(|i| &raw[i..=i]).collect();
+            assert_eq!(streamed(&bytes), safe);
+        }
+    }
+
+    #[test]
+    fn t3_1_no_fragment_crosses_the_internal_size_cut() {
+        let lead = "a".repeat(DELTA_SLICE - 10);
+        let raw = format!("{lead} TOKEN=not_for_show end");
+        assert_eq!(streamed(&[&raw]), format!("{lead} TOKEN=[redacted] end"));
+        let controls = "\x1b".repeat(DELTA_SLICE);
+        assert_eq!(streamed(&[&controls]), "\\x1b".repeat(DELTA_SLICE));
+    }
+
+    #[test]
+    fn t3_1_a_tool_row_detail_and_a_failure_quote_no_credential_or_hidden_tags() {
+        let text = "TOKEN=FICTIONAL before\u{e0000}after";
+        let UiEvent::TurnEnded {
+            failure: Some(failure),
+        } = (UiEvent::TurnEnded {
+            failure: Some(text.into()),
+        })
+        .made_inert()
+        else {
+            panic!("failed turn")
+        };
+        assert_eq!(failure, r"TOKEN=[redacted] before\u{e0000}after");
+        let UiEvent::ToolDetail {
+            detail: super::super::full_transcript::Detail::Result(result),
+            ..
+        } = (UiEvent::ToolDetail {
+            call_id: "call".into(),
+            detail: super::super::full_transcript::Detail::Result(text.into()),
+        })
+        .made_inert()
+        else {
+            panic!("tool output")
+        };
+        assert_eq!(result, failure);
+        let UiEvent::ToolStart { tool, shown, .. } = (UiEvent::ToolStart {
+            call_id: "call".into(),
+            tool: "tool\u{e0001}".into(),
+            shown: crate::tools::terminal::TERMINAL
+                .shown(&serde_json::json!({"action": "exec", "command": text})),
+        })
+        .made_inert() else {
+            panic!("tool header")
+        };
+        assert_eq!(tool, r"tool\u{e0001}");
+        assert_eq!(shown.target.as_deref(), Some(failure.as_str()));
+    }
+
+    #[test]
+    fn t3_1_harmless_prose_code_and_links_stream_unchanged() {
+        let raw = "한글 **e\u{301}** 👩‍💻\n[docs](https://e.test:443/p?q=rust&ok=1)\nTOKEN=$FROM_ENV\n| a | b |\n|---|---|\n";
+        for (split, _) in raw.char_indices() {
+            assert_eq!(streamed(&[&raw[..split], &raw[split..]]), raw);
+        }
+    }
+
+    #[test]
+    fn t3_1_mask_holds_across_every_boundary_even_for_escape_sequences_and_grouped_keys() {
+        for line in [
+            "TOKEN=FIRST\nCFG.API_KEY='LEAK_SECOND' end",
+            "TOKEN=FIRST\nAuthorization:Bearer LEAK_SECOND_LONG end",
+            "TOKEN=FIRST\n  API_KEY='LEAK_SECOND' end",
+            r#"TOKEN=FIRST\n  API_KEY=\"LEAK_SECOND\" end"#,
+            r#"{"q":"TOKEN=\"LEAK_SECRET\"","ok":"shown"}"#,
+            "TOKEN=FIRST\n   https://u:LEAK_CREDENTIAL@e.test end",
+            "TOKEN=FIRST\r\n  TAILONLY end",
+            "TOKEN='part one'\"LEAK_SECOND\" end",
+            "Authorization: Bearer LEAK_CREDENTIAL.abcdef end",
+            "MY_API_KEY=LEAK_SECOND end",
+            "TOKEN='LEAK_ONE\\nTOKEN='LEAK_SECOND' end",
+            "TOKEN=FIRST\\nKEY=7;TOKEN='LEAK_SECOND' end",
+            "TOKEN=FIRST\n  LEAK_TAIL end",
+            "my **TOKEN=LEAK_VALUE** now",
+        ] {
+            for split in 0..=line.len() {
+                let visible = streamed(&[&line[..split], &line[split..]]);
+                for marker in ["LEAK_", "TAILONLY", "FIRST", "SECOND"] {
+                    assert!(!visible.contains(marker), "{split} {line:?} -> {visible:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn t3_1_a_buffered_delta_still_observes_a_disconnected_or_cancelled_ui() {
+        for cancelled in [true, false] {
+            let (tx, rx) = tokio::sync::mpsc::channel(UI_EVENTS);
+            let cancel = CancellationToken::new();
+            let mut sink = UiEventSink::new(tx, cancel.clone());
+            if cancelled {
+                cancel.cancel();
+            } else {
+                drop(rx);
+            }
+            let error = sink
+                .emit(&Event::AssistantDelta {
+                    text: "TOKEN=not_yet_closed".into(),
+                })
+                .unwrap_err();
+            assert_eq!(
+                error.kind(),
+                if cancelled {
+                    io::ErrorKind::Interrupted
+                } else {
+                    io::ErrorKind::BrokenPipe
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn t3_1_network_records_keep_the_count_but_hide_embedded_credentials() {
+        let given = "network\n  tokens: 1,200 in · 40 out\n  password=FICTIONAL end";
+        let UiEvent::FullDetail(notice) =
+            UiEvent::FullDetail(super::super::notice::Notice::warning("network", given))
+                .made_inert()
+        else {
+            panic!("expected network row")
+        };
+        assert_eq!(
+            notice.body,
+            "network\n  tokens: 1,200 in · 40 out\n  password=[redacted] end"
+        );
+    }
+
+    #[test]
+    fn t3_1_wrapped_table_pieces_use_the_same_budget_across_provider_events() {
+        let source = "TOKEN='ALPHAmidTOKENendOMEGA' done\n";
+        let cells = "  name  ALPHA  x\n  next  midTOKENend  y\n  last  OMEGA  z\n";
+        let expected = "TOKEN='[redacted]' done\n  name  [redacted]  x\n  next  [redacted]  y\n  last  [redacted]  z\n";
+        for (cut, _) in cells.char_indices() {
+            assert_eq!(
+                streamed(&[source, &cells[..cut], &cells[cut..]]),
+                expected,
+                "split {cut}"
+            );
+        }
+    }
+
+    #[test]
+    fn t3_1_tail_resembling_a_key_is_still_part_of_the_value() {
+        for tail in [
+            "SECRET_SUFFIX",
+            "MY_TOKEN_TAIL",
+            "BearerSuffix",
+            "API_KEY_NOT_A_KEY",
+        ] {
+            let input = format!("TOKEN=FIRST\n{tail} done");
+            assert_eq!(streamed(&[&input]), "TOKEN=[redacted]\n[redacted] done");
+        }
+    }
+
+    #[test]
+    fn t3_1_short_bearer_and_url_credentials_stay_hidden_across_events() {
+        for raw in [
+            "Authorization: Bearer HIDDEN end",
+            "Authorization: Bearer   HIDDEN end",
+            "Authorization: BEARER HIDDEN end",
+            "Authorization: Basic HIDDEN end",
+            "normal\\r\\n\\tTOKEN='HIDDEN' end",
+            "TOKEN=FIRST\\r\\n\\tTOKEN='HIDDEN' end",
+            "Authorization: bearer HIDDEN end",
+            "Authorization: Bearer\tHIDDEN end",
+            "https://e.test/?access_token=HIDDEN\nPARTTWO ok",
+            "https://site.test/?a=b&next=https://user:plaintext&token=HIDDEN@e.test OK",
+        ] {
+            for (at, _) in raw.char_indices() {
+                let seen = streamed(&[&raw[..at], &raw[at..]]);
+                assert!(
+                    !seen.contains("HIDDEN") && !seen.contains("PARTTWO"),
+                    "{at} {raw:?} -> {seen:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn t3_1_a_tool_argument_name_can_mark_its_value_as_sensitive() {
+        use super::super::full_transcript::{Argument, Detail};
+        let arg = |name: &str, value: &str| Argument {
+            name: name.into(),
+            value: value.into(),
+            text: true,
+        };
+        let detail = Detail::Arguments(vec![
+            arg("api_key", "display-only-canary"),
+            arg("name", "ordinary"),
+        ]);
+        let event = UiEvent::ToolDetail {
+            call_id: "call".into(),
+            detail,
+        }
+        .made_inert();
+        let UiEvent::ToolDetail {
+            detail: Detail::Arguments(args),
+            ..
+        } = event
+        else {
+            panic!("tool arguments")
+        };
+        assert_eq!(
+            args,
+            [arg("api_key", "[redacted]"), arg("name", "ordinary")]
+        );
+    }
+    #[test]
+    fn t3_1_posted_notices_and_provider_diagnostics_do_not_bypass_redaction() {
+        let source = "API_KEY='inspect-me' detail\u{e0000}";
+        for event in [
+            UiEvent::Operational(source.into()),
+            UiEvent::Fatal(source.into()),
+            UiEvent::ModelAnswered {
+                model: "test".into(),
+                settings: crate::provider::effort::TurnSettings::default(),
+                outcome: ModelAnswer::Refused {
+                    reason: source.into(),
+                },
+                next_turn: false,
+                announced: true,
+            },
+        ] {
+            let got = match event.made_inert() {
+                UiEvent::Operational(body)
+                | UiEvent::Fatal(body)
+                | UiEvent::ModelAnswered {
+                    outcome: ModelAnswer::Refused { reason: body },
+                    ..
+                } => body,
+                _ => panic!("wrong event"),
+            };
+            assert_eq!(got, r"API_KEY='[redacted]' detail\u{e0000}");
+        }
     }
 }

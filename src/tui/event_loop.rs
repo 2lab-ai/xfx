@@ -6810,8 +6810,8 @@ mod tests {
             on_screen(band, line, " 42 "),
             on_screen(band, line, "\"hi"),
             on_screen(band, line, "# note"),
-            on_screen(band, "! tool:", "tool:"),
-            on_screen(band, "! tool:", "read_file ok"),
+            on_screen(band, "⚠ tool:", "tool:"),
+            on_screen(band, "⚠ tool:", "read_file ok"),
             on_screen(band, "\u{2503} keep the header", "\u{2503}"),
         ]
     }

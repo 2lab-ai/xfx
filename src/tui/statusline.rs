@@ -46,6 +46,7 @@ use crate::mcp::McpRuntime;
 
 use super::input::Action;
 use super::picker::{cells, ellipsized, pad_to};
+use super::sanitize::terminal_safe;
 use super::theme::Palette;
 
 /// The picker's title row.
@@ -306,7 +307,11 @@ pub(crate) fn key_help(cols: u16) -> &'static str {
 /// otherwise be the one escape the painter lets through.
 pub(crate) fn session_label(title: &str) -> String {
     let inert: String = title.chars().filter(|c| !c.is_control()).collect();
-    super::frame::clip(inert.trim(), MOST_TITLE_CELLS).to_string()
+    super::frame::clip(
+        &terminal_safe(&super::sanitize::mask(inert.trim())),
+        MOST_TITLE_CELLS,
+    )
+    .to_string()
 }
 
 /// The workspace segment for a left side with `room` cells left: the path,
@@ -365,34 +370,6 @@ fn head(text: &str, room: usize) -> String {
     }
     let keep = u16::try_from(room - 1).unwrap_or(u16::MAX);
     format!("{}\u{2026}", super::frame::clip(text, keep))
-}
-
-/// `raw` with nothing in it a terminal would act on: every control character
-/// and every invisible formatting code point spelled out instead
-/// (`encodeTerminalSafe`, `text_utils.zig:560-626`).
-///
-/// Spelled out rather than dropped, as upstream does for the two values this
-/// is used on -- a directory's path and a branch name -- because those are
-/// names the user has to be able to recognise, and a name with a character
-/// silently missing is a different name.
-fn terminal_safe(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for character in raw.chars() {
-        let point = u32::from(character);
-        if point < 0x20 || point == 0x7f {
-            out.push_str(&format!("\\x{point:02x}"));
-        } else if (0x80..=0x9f).contains(&point)
-            || (0x200b..=0x200f).contains(&point)
-            || (0x2028..=0x202e).contains(&point)
-            || (0x2060..=0x206f).contains(&point)
-            || point == 0xfeff
-        {
-            out.push_str(&format!("\\u{{{point:04x}}}"));
-        } else {
-            out.push(character);
-        }
-    }
-    out
 }
 
 /// The workspace as the footer names it: its path, and the Git branch its
@@ -714,7 +691,7 @@ pub(crate) fn mcp_status_line(views: &[ServerView], notes: usize) -> String {
     let text = match needing.as_slice() {
         [(view, why)] => format!(
             "{} {why} \u{b7} /mcp",
-            crate::mcp::terminal_safe(&view.name)
+            crate::mcp::terminal_safe(&terminal_safe(&view.name))
         ),
         [] if notes > 0 => format!(
             "MCP config has {notes} problem{} \u{b7} /mcp list",
@@ -981,6 +958,10 @@ mod tests {
         assert_eq!(terminal_safe("rtl\u{202e}x"), "rtl\\u{202e}x");
         assert_eq!(terminal_safe("bom\u{feff}"), "bom\\u{feff}");
         assert_eq!(terminal_safe("日本"), "日本");
+        assert_eq!(
+            terminal_safe("\u{061c}\u{e0000}\u{e007f}\u{e0100}"),
+            r"\u{061c}\u{e0000}\u{e007f}\u{e0100}"
+        );
     }
 
     #[test]
