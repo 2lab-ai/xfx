@@ -73,8 +73,7 @@ keep
 type /quit
 key Enter
 wait 2
-fx: relaunch --resume-last
-xfx: relaunch --resume last
+relaunch --resume last
 wait 5
 snap resumed
 type once more

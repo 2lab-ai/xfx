@@ -1,0 +1,27 @@
+# Filter to a live row, save a change, then submit the retired argument.
+# A usage line with v0.0.16's argument suffix is a real difference. Keep
+# both screens, require the pinned fx's whole row, and check both profiles.
+xfx: env XFX_SOUND=off
+wait 2
+type /settings
+key Enter
+wait 1
+type collapse
+until shown Collapse tool calls
+snap row
+expect row Collapse tool calls
+key Right
+until shown collapse tool calls: saved
+snap changed
+expect changed collapse tool calls: saved
+settingsmark
+home changed
+key Escape
+wait 0.5
+type /settings startup-scrollback maybe
+key Enter
+until shown ✗ usage: /settings
+snap usage
+fx: expectrow usage ✗ usage: /settings
+settingsunchanged
+home after-refusal
