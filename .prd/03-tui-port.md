@@ -1,6 +1,24 @@
 # xfx — TUI port
 
-Status: **Phases 1 and 2 of the MVS ladder below are in the binary. Phase 3 is in the preview channel
+Status: in-progress
+
+## Current surface · 2026-12-19
+
+[BUNDLE] In xfx v0.2.0 and at `a6703d38` the TUI is the default with a terminal on both ends.
+`XFX_TUI=0` opts out. The predicate in `src/tui/mod.rs::should_run` takes precedence over
+the original opt-in comments. See [runtime boundaries](02-architecture.md) and
+[implemented surfaces](../docs/parity.md). [TARGET] The Phase 6 acceptance criteria cover
+menus and input, theme and copy, transcript and recovery, sessions, MCP and agents. Pair each
+changed screen with fx v0.0.20 once the harness switches pins. Check cancellation, resizing,
+restoration and untrusted text as well as the happy path.
+
+## Historical design and MVS ladder · Phases 1–3, before v0.2.0
+
+The rest of this document preserves the evidence at the cited revisions. Its opt-in,
+preview-only and deferred labels date from that period. [Phase 6](tui-phase6/ssot.md)
+records the active target and the boundaries of direct observation.
+
+**Phases 1 and 2 of the MVS ladder below are in the binary. Phase 3 is in the preview channel
 only, in no stable release: items 18, 19, 20, 20b and 22 are implemented, item 17's CSI-u key matrix is
 promoted, and items 21 and 23 meet the Phase 3 carrier's acceptance (P3-COMMIT, P3-THEME) while staying
 *in part against upstream* (named in each item). Item 21's self-check is a per-vector output preflight

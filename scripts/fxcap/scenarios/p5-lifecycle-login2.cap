@@ -3,9 +3,6 @@
 # then Codex (ChatGPT browser sign-in: a loopback listener and a link, no
 # request until the callback). Every issuer is the fake gateway; the browser
 # never opens (FX_NO_OPEN_BROWSER=1 from capture.sh).
-env FX_E2E_OAUTH_ISSUER_URL=http://127.0.0.1:@PORT@
-env FX_E2E_CHATGPT_ISSUER_URL=http://127.0.0.1:@PORT@
-env FX_E2E_GROK_ISSUER_URL=http://127.0.0.1:@PORT@
 wait 4
 type /login
 key Enter

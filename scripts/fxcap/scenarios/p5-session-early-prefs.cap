@@ -28,8 +28,7 @@ key Enter
 wait 2
 reseed p5-session-early-prefs-seed.json
 home reseeded
-fx: relaunch --resume-last
-xfx: relaunch --resume last
+relaunch --resume last
 wait 5
 snap resumed
 type after the resume

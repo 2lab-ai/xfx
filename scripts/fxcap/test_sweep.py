@@ -284,6 +284,54 @@ class Normalize(unittest.TestCase):
         ):
             self.assertEqual(len(compare(fx, xfx, self.led)), 1, (fx, xfx))
 
+    def test_v20_only_run_clocks_and_trace_randomness_move(self):
+        for fx, xfx in (
+            ("fx-trace-2026-12-19-123456-012345abcdef.jsonl", "xfx-trace-2026-12-20-020301-abcdef123456.jsonl"),
+            ("  fx-trace-2026-12-19-123456-012345abcdef.jsonl. Review and redact it before sharing.",
+             "  xfx-trace-2026-12-20-020301-abcdef123456.jsonl. Review and redact it before sharing."),
+            ("  13:04:49 · model-a · 0.0 s · in 1,200 · out 40 · no gen ID returned",
+             "  16:12:04 · model-a · 2.1 s · in 1,200 · out 40 · no gen ID returned"),
+            ("  Dec 9 13:04:47 · session: provider: gateway", "  Jan 12 03:05:56 · session: provider: gateway"),
+            ("  Error · 13:04:47 · Gateway error", "  Error · 03:05:56 · Gateway error"),
+            ("  Turn · 13:04:47 · 1m 2s (↑6 ↓80)", "  Turn · 03:05:56 · 8s (↑6 ↓80)"),
+            ("  1 file changed +4 -2 · ran 2 commands · 0s (↑6 ↓80)", "  1 file changed +4 -2 · ran 2 commands · 4s (↑6 ↓80)"),
+            ("  Dec 9 13:04:47", "  Jan 12 03:05:56"),
+            ("    13:04:47", "    03:05:56"),
+            ("  Ran 1 command · 5s (↑2 ↓80)", "  Ran 1 command · 3s (↑2 ↓80)"),
+            ("  Explored 1 file · 0s (↑10 ↓80)", "  Explored 1 file · 2s (↑10 ↓80)"),
+            ("  Dec 9 13:04:47 · model-a via host · 2m 44s · recovered on try 2 · no gen ID returned",
+             "  Jan 12 03:05:56 · model-a via host · 1h 3m · recovered on try 2 · no gen ID returned"),
+            ("• Compacting 23% (53s)", "  Compacting 23% (5s)"),
+        ):
+            with self.subTest(fx=fx):
+                self.assertEqual(compare(fx, xfx, self.led), [])
+        for fx, xfx in (
+            ("fx-trace-2026-12-19-123456-012345abcdef.jsonl", "xfx-trace-2026-12-20-020301-abcdef123456.md"),
+            ("fx-trace-2026-12-19-123456-012345abcdef.jsonl.partial", "xfx-trace-2026-12-20-020301-abcdef123456.jsonl.partial"),
+            ("  13:04:49 · model-a · 0.0 s · in 1 · out 2 · id", "  13:04:49 · model-a · 0.0 s · in 1 · out 3 · id"),
+            ("  13:04:49 · model-a · 0.0 s · in 1 · out 2 · id", "  13:04:49 · model-b · 0.0 s · in 1 · out 2 · id"),
+            ("  13:04:49 · model-a · 0.0 s · in 1 · out 2 · id", "  13:04:49 · model-a · 0.0 s · in 1 · out 2 · other"),
+            ("  13:04:49 · model-a · 0.0 s · in 1 · out 2 · id", "  Dec 9 13:04:49 · model-a · 0.0 s · in 1 · out 2 · id"),
+            ("  13:04:49 · retrying in 1 s", "  13:04:49 · retrying in 2 s"),
+            ("  13:04:49 · room 3", "  18:25:40 · room 3"),
+            ("  Jan 3 13:04:49 · room 3", "  Mar 9 13:04:49 · room 3"),
+            ("    13:04:49 · room 3", "    18:25:40 · room 3"),
+            ("  13:04:49 · room · 5.0 s · notice", "  18:25:40 · room · 5.0 s · notice"),
+            ("  13:04:49 · room: 3", "  18:25:40 · room: 3"),
+            ("  meet at 13:04:47 · room 3", "  meet at 16:12:04 · room 3"),
+            ("  example · 2s (↑6 ↓80)", "  example · 8s (↑6 ↓80)"),
+            ("  Ran 2 commands · 0s (↑6 ↓80)", "  Ran 3 commands · 4s (↑6 ↓80)"),
+            ("  Ran 2 commands · 0s (↑6 ↓80)", "  Ran 2 commands · 4s (↑6 ↓81)"),
+            ("  01:02:03 · a · 0.0 s · recovered on try 2 · id", "  01:02:04 · a · 0.1 s · recovered on try 3 · id"),
+            ("  01:02:03 · a via X · 0.0 s · in 1 · id", "  01:02:04 · a via Y · 0.1 s · in 1 · id"),
+            ("  33:04:47 · session: provider: gateway", "  16:12:04 · session: provider: gateway"),
+            ("  Dec 32 13:04:47", "  Jan 12 03:05:56"),
+            ("  13:04:47 · a · 1.0 s · a line", "  13:04:47 · a · 2.0 s · a line"),
+            ("• Compacting 23% (5s)", "• Compacting 24% (5s)"),
+        ):
+            with self.subTest(fx=fx):
+                self.assertNotEqual(compare(fx, xfx, self.led), [])
+
     def test_the_aligned_count_reads_a_shift_as_one_row(self):
         a = cells.parse("a\nb\nc\nd")
         b = cells.parse("a\nX\nb\nc\nd")
@@ -536,6 +584,10 @@ class Ledger(unittest.TestCase):
         led = ledgermod.load(ledger_file(LEDGER_TOML, cause % ("defect", ok)), REPO)
         self.assertEqual([c["id"] for c in led["causes"]], ["c"])
         self.assertNotIn("c", [d["id"] for d in ledgermod.active(led, "a")])
+        current = ok.replace("c1db9191", "1da8221ca")
+        ledgermod.load(ledger_file(LEDGER_TOML, cause % ("defect", current)), REPO)
+        with self.assertRaises(ledgermod.LedgerError):
+            ledgermod.load(ledger_file(LEDGER_TOML, cause % ("defect", ok.replace("c1db9191", "1da8221cb"))), REPO)
         for kind, extra in (
             ("defect", ""),
             ("defect", 'xfx = "scripts/fxcap/cells.py:1"\nfx = "src/ui/x.zig:3"'),
@@ -570,10 +622,41 @@ class Ledger(unittest.TestCase):
             with self.assertRaises(ledgermod.LedgerError, msg=bad):
                 ledgermod.load(ledger_file(LEDGER_TOML, cause % bad), REPO)
 
+    def test_the_v20_changes_have_owners_but_do_not_pass_the_comparison(self):
+        led = ledgermod.load(LEDGER, REPO)
+        causes = ledgermod.live_causes(led)
+        approved = ledgermod.active(led, "v0.0.20")
+        for name, label, text, owner in (
+            ("provider", "open", "            google", "user decision D4"),
+            ("p5-panels-sweep-a", "provider", "            google", "user decision D4"),
+            ("p5-lifecycle-retry", "r04-after-esc", "▪ Cancelled", "T3-9"),
+            ("interrupt-retry", "f0.55", "⚠ Gateway error · retrying in 1s (try 2)", "T3-9"),
+            ("interrupt-recovered", "rec-transcript", "  XXXXXXXX · model-a · <ms> · in 1,200 · out 40 · recovered on try 2 · no gen ID returned", "T3-9"),
+            ("p6-at-missing", "match", "  src/store/slots.ts", "M2-6"),
+            ("p6-at-missing", "miss", "  no matching files", "M2-6"),
+            ("fast-unconfirmed", "turn", "  MARKER-ULTRA-UNCONFIRMED", "M2-3"),
+            ("fast-astra", "uf-on", "* ultrafast: requested on", "M2-3"),
+            ("p5-mcp-menu-new", "startup", "• Connecting 1 MCP server (4s)", "A4-4"),
+            ("p5-mcp-verbs", "list", "  Connecting 2 MCP servers (8s)", "A4-4"),
+            ("alias", "bare", "✗ command: Unknown command. Try /help.", "C5-5"),
+            ("settings-toggle", "usage", "✗ usage: /settings", "M2-2"),
+        ):
+            with self.subTest(name=name, label=label, text=text):
+                hits = ledgermod.covering(causes, name, label, 5, "fx", text)
+                self.assertTrue(hits)
+                self.assertEqual(hits[0]["owner"], owner)
+                self.assertFalse(hits[0]["whole_snap"])
+                self.assertFalse(ledgermod.covering([hits[0]], "startup", "start", 5, "fx", text))
+                self.assertFalse(ledgermod.covering([hits[0]], name, label, 5, "fx", "unrelated answer"))
+                self.assertEqual(ledgermod.classify(False, [(4, text, "")], name, label, approved)[0], "unresolved-defect")
+
     def test_the_repos_ledger_loads_and_every_source_it_cites_exists(self):
         led = ledgermod.load(LEDGER, REPO)
         names = [p["name"] for p in led["pins"]]
         self.assertIn("c1db919", names)
+        self.assertIn("v0.0.16", names)
+        self.assertIn("v0.0.20", names)
+        self.assertEqual(ledgermod.active(led, "v0.0.20"), [])
         for d in led["divergences"]:
             self.assertTrue(d["source"], d["id"])
             self.assertTrue(set(d["pins"]) <= set(names), d["id"])
@@ -943,7 +1026,7 @@ SLASH = """<banner>
 
 ┃ /
 ────
-Commands 3 · type to filter                1–3
+commands
 
   /help    show available slash commands     General
   /quit    exit the interactive shell        General
@@ -1354,6 +1437,20 @@ class Inventory(unittest.TestCase):
         self.assertEqual([c["id"] for c in inv["commands"]], ["/help", "/quit", "/model"])
         self.assertEqual(inv["commands"][2], {"id": "/model", "kind": "command", "description": "choose a model", "category": "Model"})
         self.assertEqual([k["id"] for k in inv["keys"]][:3], ["help: ↑↓ navigate", "help: enter open", "help: esc close"])
+
+    def test_only_help_counts_and_both_menus_must_show_the_same_names(self):
+        first = SLASH.replace("  /model   choose a model                    Model", "  ↓ 1 more")
+        last = SLASH.replace("  /help    show available slash commands     General", "  ↑ 1 more")
+        inv = inventory.read(self.write(help_00=HELP, slash_00=first, slash_01=last), "40x120")
+        self.assertEqual(inv["count"], 3)
+        self.assertEqual([c["id"] for c in inv["commands"]], ["/help", "/quit", "/model"])
+        for bad in (dict(help_01=HELP.replace("Commands 3", "Commands 4")),
+                    dict(slash_00=SLASH.replace("/model", "/other")),
+                    dict(slash_00=first.replace("↓ 1 more", "↓ one more")),
+                    dict(slash_00=SLASH.replace("commands\n", "commands 3\n")),
+                    dict(help_00=HELP.replace("Commands 3", "commands"))):
+            with self.subTest(bad=bad), self.assertRaises(inventory.InventoryError):
+                inventory.read(self.write(**dict({"help_00": HELP, "slash_00": SLASH}, **bad)), "40x120")
 
     def test_a_short_read_fails(self):
         short = SLASH.replace("  /model   choose a model                    Model\n", "")
