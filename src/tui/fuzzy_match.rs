@@ -75,7 +75,7 @@ impl Tier {
 
 /// R12: the most characters a query can have and still match by words or by
 /// letters in order (`max_fuzzy_chars`, `:37-40`). A longer query matches only
-/// as typed, so a pasted paragraph costs each item its fields and no more.
+/// as typed. Trimming and the literal comparison still inspect the input.
 const MAX_FUZZY_CHARS: usize = 64;
 
 /// What a field is (`Field.Kind`, `:46-52`).
@@ -171,7 +171,7 @@ fn trim(query: &[u8]) -> &[u8] {
 
 /// Whether `text` has more than [`MAX_FUZZY_CHARS`] characters (R8, R12;
 /// `overFuzzyLimit`, `:81-92`). It stops counting one character past the
-/// limit, so any paste costs the same.
+/// limit. This bounds the count, not the literal search.
 fn over_fuzzy_limit(text: &[u8]) -> bool {
     if text.len() <= MAX_FUZZY_CHARS {
         return false;
@@ -190,8 +190,8 @@ fn over_fuzzy_limit(text: &[u8]) -> bool {
 
 /// R3: the best tier any field gives the whole query, the lowest index on
 /// ties (`wholeQueryMatch`, `:94-110`). A field shorter than the query cannot
-/// hold it, and the query is read only once a field is long enough, so a
-/// long query costs no more than the fields it fits in.
+/// hold it. Compute the query mask only if a field is long enough.
+/// Repeated substrings can still require a comparison at many positions.
 fn whole_query_match(
     text: &[u8],
     fields: &[Field<'_>],
