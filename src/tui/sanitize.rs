@@ -990,12 +990,10 @@ fn ready(text: &str) -> usize {
                     }
                     // Names such as MY_API_KEY can start long before the
                     // sensitive part. Retain only the undecided suffix.
-                    for p in
-                        KEY_PARTS
-                            .iter()
-                            .copied()
-                            .chain(["passwd", "database_url", "authorization"])
-                    {
+                    // An exact header or usage key can start only at the
+                    // beginning of a word. Looking for it at the tail held
+                    // the 'd' of an ordinary word until a later event.
+                    for p in KEY_PARTS {
                         for len in (1..=p.len().min(n)).rev() {
                             if name[n - len..].eq_ignore_ascii_case(&p[..len]) {
                                 keep = Some(keep.unwrap_or(text.len()).min(at + n - len));
@@ -1353,6 +1351,20 @@ mod tests {
             visible.push_str(&stream.push("SAFE-DONE\n"));
             visible.push_str(&stream.finish());
             assert!(visible.ends_with("SAFE-DONE\n"));
+        }
+    }
+
+    #[test]
+    fn an_ordinary_word_ending_in_a_header_initial_is_visible_without_another_event() {
+        for line in [
+            "hello world",
+            "MARKER-ENDED",
+            "MARKER-DRAG-ENDED",
+            "download",
+        ] {
+            let mut stream = ReplyStream::default();
+            assert_eq!(stream.push(line), line);
+            assert_eq!(stream.finish(), "");
         }
     }
 }
