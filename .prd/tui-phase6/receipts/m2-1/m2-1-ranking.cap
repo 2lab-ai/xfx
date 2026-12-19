@@ -1,0 +1,65 @@
+# fx v0.0.20 modelIdMatch, modelMenuRanking and CatalogIdMatches.
+# Both the menu and inline column rank the exact basename ahead of prefixes.
+fx: env FX_AUTO_UPGRADE=0
+models m2-1-ranking.json
+wait 3
+type /mdl
+wait 0.6
+snap slash
+key C-u
+type /model
+key Enter
+wait 1
+snap catalog
+type gpt-4o
+wait 0.6
+snap menu-exact
+key C-u
+type gpt5
+wait 0.6
+snap menu-words
+key C-u
+type omi
+wait 0.6
+snap menu-digit
+key C-u
+type miq
+wait 0.6
+snap menu-miss
+key C-u
+type cs45
+wait 0.6
+snap menu-fuzzy
+key C-u
+type gpt-4o-mini
+wait 0.6
+snap menu-specific
+key C-u
+type anthropic sonnet anthropic sonnet anthropic sonnet anthropic son
+wait 0.6
+snap menu-limit
+key C-u
+type anthropic sonnet anthropic sonnet anthropic sonnet anthropic sonnet
+wait 0.6
+snap menu-over
+key C-u
+type anthropic sonnet
+wait 0.6
+snap menu-split
+key C-u
+type gpt-4o
+wait 0.5
+key Enter
+wait 1
+snap picked
+type /model gpt-4o
+wait 0.6
+snap inline-exact
+key C-u
+type /model gpt5
+wait 0.6
+snap inline-words
+key C-u
+type /model cs45
+wait 0.6
+snap inline-fuzzy
