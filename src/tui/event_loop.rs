@@ -6073,7 +6073,7 @@ mod tests {
         // And the notice's label -- glyph and topic, upstream's 252 on dark --
         // in the light theme's 238 (`theme.zig:129-131`), one run of it.
         assert!(
-            written.contains("\u{1b}[38;5;238m! tool:"),
+            written.contains("\u{1b}[38;5;238m⚠ tool:"),
             "the notice's label kept the palette the session started in: {written:?}"
         );
         assert!(
@@ -6810,8 +6810,8 @@ mod tests {
             on_screen(band, line, " 42 "),
             on_screen(band, line, "\"hi"),
             on_screen(band, line, "# note"),
-            on_screen(band, "! tool:", "tool:"),
-            on_screen(band, "! tool:", "read_file ok"),
+            on_screen(band, "⚠ tool:", "tool:"),
+            on_screen(band, "⚠ tool:", "read_file ok"),
             on_screen(band, "\u{2503} keep the header", "\u{2503}"),
         ]
     }

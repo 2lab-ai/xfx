@@ -30,8 +30,8 @@
 //! The manifest is a rebuildable projection of the log, and the listing is a
 //! projection of the manifests. Nothing in a projection is authoritative: the
 //! log is. That is why [`SessionStore::detail`] replays and cross-checks, while
-//! [`SessionStore::list`] reads manifests only and reports how many entries it
-//! had to skip rather than failing the whole listing.
+//! [`SessionStore::list`] can reuse stamped summaries. It falls back to the
+//! published manifest and reports skipped entries rather than failing a listing.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -1770,7 +1770,8 @@ fn hex(bytes: &[u8]) -> String {
 // ---------------------------------------------------------------------------
 
 /// What a listing shows about one session, without replaying its log.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SessionSummary {
     pub id: String,
     pub created_at_ms: i64,
@@ -2188,21 +2189,36 @@ impl SessionStore {
             digest,
             &session.log_generation,
         );
-        let mut body = serde_json::to_string(&manifest).map_err(|err| SessionError::Corrupt {
-            id: session.id.as_str().to_string(),
+        self.write_manifest(&disk.dir, &manifest)?;
+        session.published_bytes = session.written_bytes;
+        session.manifest = Some(manifest);
+        Ok(())
+    }
+
+    fn write_manifest(&self, dir: &Path, manifest: &SessionManifest) -> Result<(), SessionError> {
+        let mut body = serde_json::to_string(manifest).map_err(|err| SessionError::Corrupt {
+            id: manifest.id.clone(),
             detail: format!("cannot encode the manifest: {err}"),
         })?;
         body.push('\n');
         if body.len() as u64 > MAX_MANIFEST_BYTES {
             return Err(SessionError::Corrupt {
-                id: session.id.as_str().to_string(),
+                id: manifest.id.clone(),
                 detail: format!("the manifest exceeds its {MAX_MANIFEST_BYTES}-byte limit"),
             });
         }
 
-        replace_private_file(&disk.dir, MANIFEST_FILE, body.as_bytes())?;
-        session.published_bytes = session.written_bytes;
-        session.manifest = Some(manifest);
+        replace_private_file(dir, MANIFEST_FILE, body.as_bytes())?;
+        // Failed or staged publications must not lend a row to a future ID.
+        #[cfg(unix)]
+        if dir.parent() == Some(self.sessions_dir.as_path()) {
+            super::index::publish(
+                &self.profile_dir,
+                dir,
+                SessionSummary::from_manifest(manifest),
+                body.as_bytes(),
+            );
+        }
         Ok(())
     }
 
@@ -2228,6 +2244,35 @@ impl SessionStore {
     /// caller is told with `truncated` rather than left to infer it from a round
     /// number of rows.
     pub fn list(&self, filter: &ListFilter) -> Result<SessionList, SessionError> {
+        self.list_with(filter, true, || false)
+            .map(|result| result.expect("the caller never cancels"))
+    }
+
+    /// The picker may stop a scan when it closes. A cancelled scan returns
+    /// no partial page, even when some summaries were already read.
+    pub fn list_cancellable(
+        &self,
+        filter: &ListFilter,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> Result<Option<SessionList>, SessionError> {
+        // A notification may be consumed exactly once by the index reader
+        // or by replay. Preserve it until the outer scan returns no page.
+        let mut stopped = false;
+        self.list_with(filter, true, || {
+            stopped = stopped || cancelled();
+            stopped
+        })
+    }
+
+    fn list_with(
+        &self,
+        filter: &ListFilter,
+        use_index: bool,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> Result<Option<SessionList>, SessionError> {
+        if cancelled() {
+            return Ok(None);
+        }
         // Before `read_dir`, and on both directories. Checking after the open
         // would mean following the link first and objecting afterwards, and
         // checking only `sessions` would leave a swapped `~/.xfx` unexamined --
@@ -2240,19 +2285,22 @@ impl SessionStore {
         let entries = match fs::read_dir(&self.sessions_dir) {
             Ok(entries) => entries,
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                return Ok(SessionList {
+                return Ok(Some(SessionList {
                     scope: filter.scope.label(),
                     sessions: Vec::new(),
                     has_more: false,
                     truncated: false,
                     skipped_invalid: 0,
-                })
+                }))
             }
             Err(err) => return Err(io_error(&self.sessions_dir, err)),
         };
 
         let mut names: Vec<String> = Vec::new();
         for entry in entries {
+            if cancelled() {
+                return Ok(None);
+            }
             let entry = entry.map_err(|err| io_error(&self.sessions_dir, err))?;
             names.push(entry.file_name().to_string_lossy().into_owned());
         }
@@ -2265,17 +2313,43 @@ impl SessionStore {
             names.drain(..names.len() - self.scan_cap);
         }
 
+        #[cfg(unix)]
+        let mut index = if use_index && !names.is_empty() {
+            super::index::Catalog::load(&self.profile_dir, &mut cancelled)
+        } else {
+            super::index::Catalog::default()
+        };
+        #[cfg(not(unix))]
+        let _ = use_index;
+
         for name in names {
+            if cancelled() {
+                return Ok(None);
+            }
             let Ok(id) = SessionId::parse(&name) else {
                 skipped += 1;
                 continue;
             };
-            match self.summary_of(&id) {
+            #[cfg(unix)]
+            let stale = match index.take(&id, &self.session_dir(&id)) {
+                super::index::Lookup::Hit(summary) => {
+                    summaries.push(summary);
+                    continue;
+                }
+                super::index::Lookup::Stale => true,
+                super::index::Lookup::Missing => false,
+            };
+            #[cfg(not(unix))]
+            let stale = false;
+            match self.summary_of(&id, stale, &mut cancelled) {
                 Ok(summary) => summaries.push(summary),
                 Err(_) => skipped += 1,
             }
         }
 
+        if cancelled() {
+            return Ok(None);
+        }
         if let ListScope::CurrentWorkspace(root) = &filter.scope {
             let key = workspace_key(root);
             summaries.retain(|summary| summary.workspace_root == key);
@@ -2291,13 +2365,16 @@ impl SessionStore {
 
         let has_more = summaries.len() > filter.limit;
         summaries.truncate(filter.limit);
-        Ok(SessionList {
+        if cancelled() {
+            return Ok(None);
+        }
+        Ok(Some(SessionList {
             scope: filter.scope.label(),
             sessions: summaries,
             has_more,
             truncated,
             skipped_invalid: skipped,
-        })
+        }))
     }
 
     /// One session, replayed and cross-checked against its manifest.
@@ -2315,8 +2392,8 @@ impl SessionStore {
         let manifest = self.read_manifest(&id)?;
         let replay = self.replay(&id, &manifest)?;
         Ok(SessionDetail {
-            summary: SessionSummary::from_manifest(&manifest),
-            manifest,
+            summary: SessionSummary::from_manifest(&replay.manifest),
+            manifest: replay.manifest,
             state: replay.state,
         })
     }
@@ -2376,6 +2453,8 @@ impl SessionStore {
 
         let manifest = self.read_manifest(&id)?;
         let replay = self.replay(&id, &manifest)?;
+        let upgrade = manifest.incomplete();
+        let manifest = replay.manifest;
 
         // The images its prompts carried, found beside the log now and read
         // by each request of the continued conversation -- and before
@@ -2404,6 +2483,14 @@ impl SessionStore {
             file.sync_data().map_err(|err| io_error(&log_path, err))?;
         }
 
+        // Only a verified, locked writable open upgrades absent summary
+        // counts (fx@1da8221ca src/core/session_manager/session.zig:1459).
+        // A rebind will already publish a complete manifest.
+        let requested = workspace_key(workspace);
+        let rebound = state.workspace_root != requested;
+        if upgrade && !rebound {
+            self.write_manifest(&dir, &manifest)?;
+        }
         let mut hasher = Sha256::new();
         hasher.update(&replay.bytes);
 
@@ -2421,8 +2508,6 @@ impl SessionStore {
             poisoned: None,
         };
 
-        let requested = workspace_key(workspace);
-        let rebound = session.state.workspace_root != requested;
         if rebound {
             let previous = session.state.workspace_root.clone();
             self.append(
@@ -2476,9 +2561,15 @@ impl SessionStore {
     fn resolve(&self, selector: &Selector, workspace: &Path) -> Result<SessionId, SessionError> {
         match selector {
             Selector::Last => {
-                let listed = self.list(&ListFilter::new(ListScope::CurrentWorkspace(
-                    workspace.to_path_buf(),
-                )))?;
+                // A checksum detects damage, not authorship. Never let even
+                // a forged, self-consistent cache row select another session.
+                let listed = self
+                    .list_with(
+                        &ListFilter::new(ListScope::CurrentWorkspace(workspace.to_path_buf())),
+                        false,
+                        || false,
+                    )?
+                    .expect("the selector never cancels");
                 let Some(summary) = listed.sessions.first() else {
                     return Err(SessionError::NoSession {
                         detail: format!(
@@ -2502,28 +2593,32 @@ impl SessionStore {
         }
     }
 
-    /// A listing entry, from the manifest alone.
-    ///
-    /// The log is stat'ed but not read: a listing is a projection, and paying
-    /// for a full replay per row would make `xfx sessions` cost the whole store.
-    fn summary_of(&self, id: &SessionId) -> Result<SessionSummary, SessionError> {
-        let manifest = self.read_manifest(id)?;
+    /// Without an index, a complete manifest and log length still suffice.
+    /// If a previously indexed pair changed or a legacy count is absent,
+    /// verify the published bytes before using it.
+    fn summary_of(
+        &self,
+        id: &SessionId,
+        stale: bool,
+        cancelled: &mut impl FnMut() -> bool,
+    ) -> Result<SessionSummary, SessionError> {
+        let projection = self.read_manifest(id)?;
+        if stale || projection.incomplete() {
+            let replay = self.replay_with(id, &projection, cancelled)?;
+            return Ok(SessionSummary::from_manifest(&replay.manifest));
+        }
         let log = self.session_dir(id).join(EVENTS_FILE);
-        let metadata = fs::metadata(&log).map_err(|err| io_error(&log, err))?;
-        if metadata.len() < manifest.event_log_bytes {
+        let metadata = fs::symlink_metadata(&log).map_err(|err| io_error(&log, err))?;
+        if !metadata.is_file() || metadata.len() < projection.manifest.event_log_bytes {
             return Err(SessionError::Corrupt {
                 id: id.as_str().to_string(),
-                detail: format!(
-                    "the manifest publishes {} bytes but the log holds {}",
-                    manifest.event_log_bytes,
-                    metadata.len()
-                ),
+                detail: "the log is not a regular file holding the published bytes".to_string(),
             });
         }
-        Ok(SessionSummary::from_manifest(&manifest))
+        Ok(SessionSummary::from_manifest(&projection.manifest))
     }
 
-    fn read_manifest(&self, id: &SessionId) -> Result<SessionManifest, SessionError> {
+    fn read_manifest(&self, id: &SessionId) -> Result<Projection, SessionError> {
         let dir = self.session_dir(id);
         let corrupt = |detail: String| SessionError::Corrupt {
             id: id.as_str().to_string(),
@@ -2545,34 +2640,46 @@ impl SessionStore {
         }
 
         let path = dir.join(MANIFEST_FILE);
-        let metadata = match fs::metadata(&path) {
-            Ok(metadata) => metadata,
+        let file = match open_regular(&path) {
+            Ok(file) => file,
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 return Err(corrupt("the session has no published manifest".to_string()))
             }
             Err(err) => return Err(io_error(&path, err)),
         };
-        if !metadata.is_file() || metadata.len() > MAX_MANIFEST_BYTES {
+        let mut body = Vec::new();
+        file.take(MAX_MANIFEST_BYTES + 1)
+            .read_to_end(&mut body)
+            .map_err(|err| io_error(&path, err))?;
+        if body.len() as u64 > MAX_MANIFEST_BYTES {
             return Err(corrupt(
                 "the manifest is not a bounded regular file".to_string(),
             ));
         }
-        let body = fs::read_to_string(&path).map_err(|err| io_error(&path, err))?;
-        let manifest: SessionManifest =
-            serde_json::from_str(&body).map_err(|err| corrupt(format!("{err}")))?;
-        manifest.validate(id).map_err(corrupt)?;
-        Ok(manifest)
+        let projection = Projection::decode(&body).map_err(|err| corrupt(err.to_string()))?;
+        projection.manifest.validate(id).map_err(corrupt)?;
+        Ok(projection)
+    }
+
+    fn replay(&self, id: &SessionId, projection: &Projection) -> Result<Replay, SessionError> {
+        self.replay_with(id, projection, &mut || false)
     }
 
     /// Reads exactly the published bytes and rebuilds the state from them.
-    fn replay(&self, id: &SessionId, manifest: &SessionManifest) -> Result<Replay, SessionError> {
+    fn replay_with(
+        &self,
+        id: &SessionId,
+        projection: &Projection,
+        cancelled: &mut impl FnMut() -> bool,
+    ) -> Result<Replay, SessionError> {
+        let mut manifest = projection.manifest.clone();
         let path = self.session_dir(id).join(EVENTS_FILE);
         let corrupt = |detail: String| SessionError::Corrupt {
             id: id.as_str().to_string(),
             detail,
         };
 
-        let mut file = File::open(&path).map_err(|err| io_error(&path, err))?;
+        let mut file = open_regular(&path).map_err(|err| io_error(&path, err))?;
         let length = file.metadata().map_err(|err| io_error(&path, err))?.len();
         if length < manifest.event_log_bytes {
             return Err(corrupt(format!(
@@ -2582,9 +2689,15 @@ impl SessionStore {
         }
 
         let mut bytes = vec![0u8; manifest.event_log_bytes as usize];
-        file.read_exact(&mut bytes)
-            .map_err(|err| io_error(&path, err))?;
-        let digest = hex(&Sha256::digest(&bytes));
+        let mut hash = Sha256::new();
+        for part in bytes.chunks_mut(64 * 1024) {
+            if cancelled() {
+                return Err(io_error(&path, io::ErrorKind::Interrupted.into()));
+            }
+            file.read_exact(part).map_err(|err| io_error(&path, err))?;
+            hash.update(&*part);
+        }
+        let digest = hex(&hash.finalize());
         if digest != manifest.event_log_sha256 {
             return Err(corrupt(format!(
                 "the published bytes hash to {digest}, not the {} the manifest names",
@@ -2604,6 +2717,9 @@ impl SessionStore {
         let mut event_ids: BTreeSet<String> = BTreeSet::new();
         let mut expected_seq = 1u64;
         for line in text.lines() {
+            if cancelled() {
+                return Err(io_error(&path, io::ErrorKind::Interrupted.into()));
+            }
             let envelope = EventEnvelope::decode(line).map_err(|err| corrupt(err.to_string()))?;
             if envelope.seq != expected_seq {
                 return Err(corrupt(format!(
@@ -2634,9 +2750,22 @@ impl SessionStore {
                 expected_seq - 1
             )));
         }
+        if projection.missing[0] {
+            manifest.history_turns = state.turns.len() as u64;
+        }
+        if projection.missing[1] {
+            manifest.permission_grants = state.grants.len() as u64;
+        }
+        if projection.missing[2] {
+            manifest.total_input_tokens = state.total_input_tokens;
+        }
+        if projection.missing[3] {
+            manifest.total_output_tokens = state.total_output_tokens;
+        }
         manifest.agrees_with(&state).map_err(corrupt)?;
 
         Ok(Replay {
+            manifest,
             state,
             event_ids,
             bytes,
@@ -2644,7 +2773,80 @@ impl SessionStore {
     }
 }
 
+/// Retain which counts were absent until replay has checked the digest,
+/// event order and all fields the writer actually published.
+struct Projection {
+    manifest: SessionManifest,
+    missing: [bool; 4],
+}
+
+impl Projection {
+    fn incomplete(&self) -> bool {
+        self.missing.contains(&true)
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, serde_json::Error> {
+        let original = match serde_json::from_slice(bytes) {
+            Ok(manifest) => {
+                return Ok(Self {
+                    manifest,
+                    missing: [false; 4],
+                })
+            }
+            Err(err) => err,
+        };
+        let value: serde_json::Value = serde_json::from_slice(bytes)?;
+        let Some(fields) = value.as_object() else {
+            return Err(original);
+        };
+        let keys = [
+            "history_turns",
+            "permission_grants",
+            "total_input_tokens",
+            "total_output_tokens",
+        ];
+        let missing = keys.map(|k| !fields.contains_key(k));
+        if !missing.contains(&true) {
+            return Err(original);
+        }
+        // Supply only absent keys, then run the original strict decoder on
+        // the original fields. Round-tripping a Value would collapse duplicate
+        // keys and could turn a corrupt manifest into an accepted one.
+        let mut body = bytes.trim_ascii_end().to_vec();
+        body.pop(); // closing brace of the object parsed above
+        for (key, absent) in keys.iter().zip(missing) {
+            if absent {
+                write!(&mut body, ",\"{key}\":0").expect("write to Vec");
+            }
+        }
+        body.push(b'}');
+        Ok(Self {
+            manifest: serde_json::from_slice(&body)?,
+            missing,
+        })
+    }
+}
+
+fn open_regular(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "not a regular session file",
+        ));
+    }
+    Ok(file)
+}
+
 struct Replay {
+    manifest: SessionManifest,
     state: DurableState,
     event_ids: BTreeSet<String>,
     bytes: Vec<u8>,

@@ -1429,7 +1429,7 @@ mod tests {
         assert_eq!(
             calls[0].rows,
             [
-                "! network: provider: gateway \u{b7} model: openai/gpt-5.6-luna \u{b7} 12ms",
+                "⚠ network: provider: gateway \u{b7} model: openai/gpt-5.6-luna \u{b7} 12ms",
                 "  failed: server_error"
             ]
         );

@@ -95,6 +95,13 @@ pub enum Reply {
     /// answering and has not finished, which is the only state a user can
     /// actually interrupt.
     SseThenHang(Vec<String>),
+    /// A non-success status with one byte outstanding. Tests interrupt only
+    /// once the peer has put the headers and the available body on the wire.
+    StalledStatus {
+        status: u16,
+        body: String,
+        written: Arc<tokio::sync::Notify>,
+    },
     /// A non-2xx response with a plain body.
     Status(u16, String),
     /// A redirect to `location`, which a client that follows redirects will
@@ -454,6 +461,21 @@ pub fn write_reply(writer: &mut TcpStream, reply: Option<Reply>, shutdown: &Arc<
         }
         Some(Reply::Redirect { status, location }) => {
             write_status(writer, status, &[("location".to_string(), location)], "")
+        }
+        Some(Reply::StalledStatus {
+            status,
+            body,
+            written,
+        }) => {
+            write!(
+                writer,
+                "HTTP/1.1 {status} Error\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len() + 1
+            )
+            .expect("prefix");
+            writer.flush().expect("flush prefix");
+            written.notify_one();
+            hang_until_hangup(writer, shutdown);
         }
         Some(Reply::Status(status, body)) => write_status(writer, status, &[], &body),
         Some(Reply::StatusWithHeaders {

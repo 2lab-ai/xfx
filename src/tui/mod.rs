@@ -845,6 +845,7 @@ mod render_request;
 mod retry;
 mod router;
 mod rule_confirm;
+mod sanitize;
 mod session_picker;
 mod settings;
 mod shell;

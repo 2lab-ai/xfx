@@ -18877,7 +18877,7 @@ mod tests {
         let written = case.written();
         assert!(
             written.contains(
-                "! mcp: proj changed in .mcp.json since xfx showed it; nothing was approved."
+                "⚠ mcp: proj changed in .mcp.json since xfx showed it; nothing was approved."
             ),
             "{written}"
         );
@@ -19070,7 +19070,7 @@ mod tests {
         let written = case.written();
         assert!(
             written.contains(
-                "! mcp: xfx couldn't show all of what tall runs on this screen, so nothing was approved."
+                "⚠ mcp: xfx couldn't show all of what tall runs on this screen, so nothing was approved."
             ),
             "{written}"
         );
@@ -29395,7 +29395,7 @@ mod tests {
         let screen = full_screen(&shell);
         let at = screen
             .iter()
-            .position(|row| row.starts_with("! recovery: "))
+            .position(|row| row.starts_with("⚠ recovery: "))
             .unwrap_or_else(|| panic!("no recovery record: {screen:#?}"));
         assert!(
             screen[at - 1].ends_with(" UTC \u{b7} Notice"),
@@ -29405,7 +29405,7 @@ mod tests {
         assert_eq!(
             screen[at..at + 3],
             [
-                "! recovery: \u{26a0} Provider unavailable \u{b7} HTTP 500 \u{b7} server_error: \
+                "⚠ recovery: \u{26a0} Provider unavailable \u{b7} HTTP 500 \u{b7} server_error: \
                  upstream exploded \u{b7} retrying request in 1s",
                 "  kind: auto_retry \u{b7} cause: provider_unavailable \u{b7} attempt: 1/3 \u{b7} \
                  retry delay: 1s \u{b7} diagnostic: HTTP 500 \u{b7} server_error:",
@@ -31744,7 +31744,7 @@ mod tests {
             [
                 "* config: 1 configuration issue (ctrl+o to view)",
                 "",
-                "! permissions: every tool is refused: a permission table did not read (user config diagnostic: invalid_value",
+                "⚠ permissions: every tool is refused: a permission table did not read (user config diagnostic: invalid_value",
                 "  key=permission `sure` is not a permission action; use allow, ask or deny); fix it, then /allowlist reads it again",
                 "",
             ]
@@ -31783,7 +31783,7 @@ mod tests {
         let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(
             said.contains(
-                "! permissions: full access consults no table, so it is not applied; every other mode refuses every tool: a permission table did not read"
+                "⚠ permissions: full access consults no table, so it is not applied; every other mode refuses every tool: a permission table did not read"
             ),
             "{said}"
         );
@@ -31957,7 +31957,7 @@ mod tests {
         assert_eq!(
             shell.document(),
             vec![
-                "! permissions: saved-session permission rule not found".to_string(),
+                "⚠ permissions: saved-session permission rule not found".to_string(),
                 String::new(),
             ],
             "the revoked rule came back"
@@ -32006,7 +32006,7 @@ mod tests {
         assert_eq!(
             shell.document(),
             vec![
-                "! permissions: saved-session permission rule not found".to_string(),
+                "⚠ permissions: saved-session permission rule not found".to_string(),
                 String::new(),
             ]
         );
@@ -32014,7 +32014,7 @@ mod tests {
 
     /// The refusal a `remember` or `revoke` gets while the session is
     /// changing under it, as the document says it.
-    const CHANGING: &str = "! permissions: wait for the session to finish changing before managing saved-session rules";
+    const CHANGING: &str = "⚠ permissions: wait for the session to finish changing before managing saved-session rules";
 
     #[test]
     fn a_rule_typed_while_a_new_session_waits_for_the_last_to_unwind_is_refused() {
@@ -32176,7 +32176,7 @@ mod tests {
         shell.route_bytes(b"1");
         assert_eq!(
             shell.document().iter().rev().nth(1).map(String::as_str),
-            Some("! permissions: saved-session permission rule changed before confirmation")
+            Some("⚠ permissions: saved-session permission rule changed before confirmation")
         );
         assert_eq!(session_rules::load(&rules).expect("the store"), state);
         assert!(!session_rules::path_in(&other).exists());
@@ -32720,7 +32720,7 @@ mod tests {
                 String::new(),
                 prepared.to_string(),
                 String::new(),
-                "! permissions: saved-session permission rule not found".to_string(),
+                "⚠ permissions: saved-session permission rule not found".to_string(),
                 String::new(),
                 "✗ usage: /permissions remember <allow|deny> <tool-name> <arguments-json>"
                     .to_string(),
@@ -32765,7 +32765,7 @@ mod tests {
             (
                 "full-access",
                 PermissionMode::Yolo,
-                "! permissions: mode set to full access",
+                "⚠ permissions: mode set to full access",
                 "full access · ",
             ),
             (
@@ -32777,13 +32777,13 @@ mod tests {
             (
                 "yolo",
                 PermissionMode::Yolo,
-                "! permissions: mode set to full access",
+                "⚠ permissions: mode set to full access",
                 "full access · ",
             ),
             (
                 "Full Access",
                 PermissionMode::Yolo,
-                "! permissions: mode set to full access",
+                "⚠ permissions: mode set to full access",
                 "full access · ",
             ),
             (
@@ -32829,7 +32829,7 @@ mod tests {
         assert!(
             painted.iter().any(|row| row
                 == &format!(
-                    "{label}! {label}permissions:{body} mode set to full access",
+                    "{label}⚠ {label}permissions:{body} mode set to full access",
                     label = PALETTE.notice_label(),
                     body = PALETTE.notice()
                 )),
@@ -36169,7 +36169,7 @@ mod tests {
         assert_eq!(shell.take_title(), None, "the warning retitled the window");
         assert_eq!(
             visible_text(&shell.document()[0]),
-            "! session: renamed for this process but not saved \
+            "⚠ session: renamed for this process but not saved \
              (cannot record the `session_renamed` session event)"
         );
         // A first turn afterwards does not retitle it: the user's title
@@ -39778,7 +39778,7 @@ mod tests {
             vec![
                 "  a whole paragraph",
                 "",
-                "! tool: read_file ok",
+                "⚠ tool: read_file ok",
                 "",
                 "  half a sentence",
                 ""
@@ -39819,7 +39819,7 @@ mod tests {
         let rows = shell.paced(start, 400);
         let notice = rows
             .iter()
-            .position(|row| row == "! tool: read_file ok")
+            .position(|row| row == "⚠ tool: read_file ok")
             .expect("the notice");
         // The notice ends the answer's block where the stream had reached, so
         // what is above it is the first half and the blank row that block
@@ -49831,11 +49831,11 @@ mod tests {
                 let _ = shell.document();
                 streamed_to_the_repeat(&mut shell, Instant::now(), opening, last);
                 let rows = shell.document();
-                let notice = format!("! input: {sentence}");
+                let notice = format!("⚠ input: {sentence}");
                 let at = rows
                     .iter()
                     .position(|row| {
-                        row.starts_with("! input: ") && notice.starts_with(row.as_str())
+                        row.starts_with("⚠ input: ") && notice.starts_with(row.as_str())
                     })
                     .unwrap_or_else(|| panic!("{cols}: {sentence:?} not in {rows:?}"));
                 let mut taken = vec![rows[at].clone()];
@@ -49889,7 +49889,7 @@ mod tests {
             let said: Vec<String> = shell
                 .document()
                 .into_iter()
-                .filter(|row| row.starts_with("! input: "))
+                .filter(|row| row.starts_with("⚠ input: "))
                 .collect();
             assert!(said.len() <= 1, "one turn said {said:?}");
             notices.extend(said.into_iter().map(|row| (at, row)));
@@ -49919,13 +49919,13 @@ mod tests {
             notices.len() >= 4,
             "too few said to mean anything: {notices:?}"
         );
-        let warning = format!("! input: {PASTE_SUFFIX}");
+        let warning = format!("⚠ input: {PASTE_SUFFIX}");
         assert_eq!(notices[0].1, warning, "fx's warning is said first");
         for (_, row) in &notices[1..] {
             assert!(
                 QUARANTINE_SENTENCES
                     .iter()
-                    .any(|sentence| *row == format!("! input: {sentence}")),
+                    .any(|sentence| *row == format!("⚠ input: {sentence}")),
                 "a repeat that is not one of xfx's sentences: {row:?}"
             );
         }
@@ -49941,7 +49941,7 @@ mod tests {
         assert!(shell.decoder.quarantined(), "an open sequence was released");
         assert_eq!(
             notices.last().map(|(_, row)| row.as_str()),
-            Some(format!("! input: {PASTE_UNTIL_KEY}").as_str())
+            Some(format!("⚠ input: {PASTE_UNTIL_KEY}").as_str())
         );
     }
 
@@ -51161,7 +51161,7 @@ mod tests {
                 "  held while it was dark".to_string(),
                 String::new(),
                 format!(
-                    "{LABEL_LIGHT}! {ENDED}{LABEL_LIGHT}tool:{ENDED}\
+                    "{LABEL_LIGHT}⚠ {ENDED}{LABEL_LIGHT}tool:{ENDED}\
                      {NOTICE_LIGHT} read_file ok{ENDED}"
                 ),
                 String::new(),
@@ -55778,7 +55778,7 @@ mod tests {
         let document = shell.document();
         assert!(
             document.iter().any(
-                |row| row.starts_with("! history: failed to save input history (")
+                |row| row.starts_with("⚠ history: failed to save input history (")
                     && row.ends_with("); submission continued")
             ),
             "{document:?}"

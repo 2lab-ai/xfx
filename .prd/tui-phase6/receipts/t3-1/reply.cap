@@ -1,0 +1,21 @@
+# A synthetic reply. Pause mid-assignment, then read the full response.
+gateway reply.json
+wait 2
+type show example
+key Enter
+held
+wait 1
+snap held
+xfx: absent FICTION
+release
+until shown SAFE-DONE
+wait 2
+snap reply
+xfx: absent FICTION
+xfx: absent EXAMPLE
+key C-o
+wait 1
+snap full
+xfx: absent FICTION
+xfx: absent EXAMPLE
+wire full
