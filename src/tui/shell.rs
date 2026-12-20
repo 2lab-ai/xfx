@@ -53943,6 +53943,7 @@ mod tests {
         // `fx-credits-ok-40x120-after`: three fields, one per row, the later
         // two under the first's gutter.
         shell.credit_asks.deliver(crate::credits::Answer::Credits {
+            token_pass: crate::credits::TokenPass::Unknown,
             balance: Some("42.17".to_string()),
             used: Some("7.83".to_string()),
             plan: Some("pro".to_string()),
@@ -53954,6 +53955,7 @@ mod tests {
         );
         // `credits-empty`: neutral, and says there was nothing.
         shell.credit_asks.deliver(crate::credits::Answer::Credits {
+            token_pass: crate::credits::TokenPass::Unknown,
             balance: None,
             used: None,
             plan: None,
@@ -54009,6 +54011,7 @@ mod tests {
             "the Ctrl-C did not interrupt the turn"
         );
         shell.credit_asks.deliver(crate::credits::Answer::Credits {
+            token_pass: crate::credits::TokenPass::Unknown,
             balance: Some("42.17".to_string()),
             used: None,
             plan: None,
