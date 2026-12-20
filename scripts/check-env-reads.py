@@ -45,6 +45,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -350,60 +351,94 @@ def clippy(crate, extra, env_extra=None):
     return run.returncode, finished, run.stderr.decode(), messages, tests, compiled
 
 
-HASHED = re.compile(r"^(?P<lib>lib)?(?P<stem>[A-Za-z0-9_]+-[0-9a-f]{16})(?P<ext>\.(?:rlib|rmeta|so|dylib|a))?$")
-
-
+HASHED = re.compile(r"[A-Za-z0-9_]+-[0-9a-f]{16}")
 LIBRARY_EXTENSIONS = (".rlib", ".rmeta", ".so", ".dylib", ".a")
 
 
-def dep_info(filename):
-    """rustc's dep-info for one of an artifact's files, as (the `.d` file,
-    the target lines it must hold), or None.
-
-    rustc writes `<crate>-<hash>.d` beside `lib<crate>-<hash>.rlib` or
-    `.rmeta` and beside an executable `<crate>-<hash>` (whose name may begin
-    with `lib`: only a library's file name has the prefix to strip). Cargo
-    uplifts an executable (`target/debug/xfx`, a build script's
-    `build-script-build`) by a hard link or, on macOS, a copy of such a
-    file, so an uplifted one is traced back to its original: the one
-    candidate with its device and inode, else the one with its bytes; two
-    candidates either way is no answer."""
-    directory, base = os.path.split(filename)
-    hashed = HASHED.match(base)
-    if hashed and (hashed.group("ext") or not hashed.group("lib")):
-        stem = hashed.group("stem")
-        targets = {os.path.join(directory, stem)} | {
-            os.path.join(directory, "lib" + stem + extension) for extension in LIBRARY_EXTENSIONS
-        }
-        return os.path.join(directory, stem + ".d"), targets
-    if hashed:
-        return os.path.join(directory, base + ".d"), {os.path.join(directory, base)}
+def regular(path):
+    """Do not let an artifact or a .d borrow another file through a link."""
     try:
-        mine = os.stat(filename)
+        info = os.lstat(path)
     except OSError:
         return None
+    return info if stat.S_ISREG(info.st_mode) else None
+
+
+def dep_info(filename, package=None):
+    """Find the exact rustc output and the .d beside it.
+
+    The legacy layout uses hashed names in deps/ or beside build-script-build.
+    Cargo 1.100 puts outputs in build/<package>/<hash>/out/. That directory
+    also holds unhashed executables (including build_script_build). Cargo
+    may uplift the application via hard link or copy. Match the file before
+    looking for a .d so missing evidence cannot resolve an ambiguity.
+    """
+    mine = regular(filename)
+    if mine is None:
+        return None
+    directory, base = os.path.split(filename)
+    parent, leaf = os.path.split(directory)
+    package_dir, fingerprint = os.path.split(parent)
+    build, owner = os.path.split(package_dir)
+    under_build = leaf == "out" and os.path.basename(build) == "build"
+    if under_build:
+        if (not re.fullmatch(r"[0-9a-f]{16}", fingerprint)
+                or (package is not None and owner != package)
+                or any(os.path.islink(path) for path in (build, package_dir, parent, directory))):
+            return None
+    stem, ext = os.path.splitext(base)
+    if ext in LIBRARY_EXTENSIONS and stem.startswith("lib"):
+        stem = stem[3:]
+    elif ext:
+        return None
+    if HASHED.fullmatch(stem):
+        if under_build and not stem.endswith("-" + fingerprint):
+            return None
+        return os.path.join(directory, stem + ".d"), {filename}
+    if under_build:
+        return filename + ".d", {filename}
+
     crate = base.replace("-", "_")
     candidates = []
     for place in (directory, os.path.join(directory, "deps")):
+        if os.path.islink(place):
+            return None
         try:
             names = os.listdir(place)
-        except OSError:
+        except FileNotFoundError:
             continue
+        except OSError:
+            return None
         for name in names:
-            found = HASHED.match(name)
-            if name.startswith(crate + "-") and found and not found.group("ext") and not found.group("lib"):
+            if HASHED.fullmatch(name) and name.startswith(crate + "-"):
                 candidates.append(os.path.join(place, name))
-    stats = {}
-    for candidate in candidates:
-        try:
-            stats[candidate] = os.stat(candidate)
-        except OSError:
-            # A dangling link: it can match neither the inode nor the bytes.
+
+    # A package's binary need not share its name. A similarly named
+    # executable in another package never supplies this crate's evidence.
+    units = os.path.join(directory, "build", package or base)
+    try:
+        hashes = os.listdir(units)
+    except FileNotFoundError:
+        hashes = []
+    except OSError:
+        return None
+    for key in hashes:
+        if not re.fullmatch(r"[0-9a-f]{16}", key):
             continue
-    same_file = [c for c, s in stats.items() if (s.st_dev, s.st_ino) == (mine.st_dev, mine.st_ino)]
+        unit = os.path.join(units, key)
+        out = os.path.join(unit, "out")
+        if any(os.path.islink(path) for path in (os.path.dirname(units), units, unit, out)):
+            return None
+        candidates.append(os.path.join(out, crate))
+        candidates.append(os.path.join(out, crate + "-" + key))
+    stats = [(c, info) for c in candidates if (info := regular(c)) is not None]
+    same_file = [c for c, info in stats if os.path.samestat(info, mine)]
     if not same_file:
-        same_file = [c for c, s in stats.items() if s.st_size == mine.st_size and same_bytes(c, filename)]
-    return dep_info(same_file[0]) if len(same_file) == 1 else None
+        same_file = [c for c, info in stats if info.st_size == mine.st_size and same_bytes(c, filename)]
+    if len(same_file) != 1:
+        return None
+    original = same_file[0]
+    return original + ".d", {original}
 
 
 def same_bytes(one, other):
@@ -430,46 +465,62 @@ def split_paths(text):
 
 
 def read_dep_info(info, targets, root):
-    """(the names read at compile time, the source files) from a `.d`, or
-    None unless it holds one of `targets` as a rule with sources: an empty,
-    a truncated or a foreign file is not evidence."""
+    """Require rustc's own .d rule and the output rule to name the same inputs."""
+    if regular(info) is None:
+        return None
     try:
         with open(info, "rb") as lines:
-            text = lines.read().decode("utf-8", errors="replace")
-    except OSError:
+            text = lines.read().decode("utf-8")
+    except (OSError, UnicodeError):
         return None
-    names, sources, valid = set(), set(), False
+    if not text.endswith("\n"):
+        return None
+    names, rules, dependencies = set(), {}, set()
     for line in text.splitlines():
         if line.startswith("# env-dep:"):
             names.add(line[len("# env-dep:") :].split("=", 1)[0].strip())
             continue
+        if not line:
+            continue
         rule = RULE.match(line)
         if not rule:
-            continue
+            return None
         target = rule.group(1).replace("\\ ", " ")
         paths = split_paths(rule.group(2) or "")
-        if target in targets and paths:
-            valid = True
-            sources |= {os.path.normpath(os.path.join(root, path)) for path in paths}
-    return (names, sources) if valid else None
+        if not paths:
+            dependencies.add(os.path.normpath(os.path.join(root, target)))
+        elif target == info or target in targets:
+            if target in rules:
+                return None
+            rules[target] = {os.path.normpath(os.path.join(root, path)) for path in paths}
+    # A file cut just after its output rule has lost all the dependency
+    # targets and any # env-dep lines that followed them.
+    sources = rules.get(info)
+    if not sources or dependencies != sources or any(rules.get(target) != sources for target in targets):
+        return None
+    return names, sources
 
 
-def compile_time_names(filenames, root):
-    """The names rustc's dep-info for an artifact says were read at compile
-    time (`# env-dep:NAME=value`), the names and never the values, and the
-    source files it was compiled from. None when no file of the artifact has
-    dep-info that is its own: missing evidence is not an empty set of
-    reads."""
-    names, sources, found = set(), set(), False
+def compile_time_names(filenames, root, source):
+    """Check all reported outputs. A valid sibling cannot excuse a missing one."""
+    try:
+        import tomllib
+        with open(os.path.join(root, "Cargo.toml"), "rb") as manifest:
+            package = tomllib.load(manifest)["package"]["name"]
+    except (ImportError, OSError, ValueError, KeyError, TypeError):
+        return None
+    if not isinstance(package, str) or not re.fullmatch(r"[\w-]+", package):
+        return None
+    source = os.path.realpath(source)
+    names, sources = set(), set()
     for filename in filenames:
-        located = dep_info(filename)
+        located = dep_info(filename, package)
         read = read_dep_info(*located, root) if located else None
-        if read is None:
-            continue
-        found = True
+        if read is None or not any(os.path.realpath(path) == source for path in read[1]):
+            return None
         names |= read[0]
         sources |= read[1]
-    return (names, sources) if found else None
+    return (names, sources) if sources else None
 
 
 # Where `compiled` keeps the source files every compilation read.
@@ -496,12 +547,17 @@ def record_compiled(compiled, record, root):
     and its source files under SOURCES; an artifact with no dep-info of its
     own is recorded as such."""
     source = relative(record["target"]["src_path"], root)
-    read = compile_time_names(record["filenames"], root)
+    outputs = record["filenames"]
+    executable = record.get("executable")
+    read = None
+    if executable is None or executable in outputs:
+        read = compile_time_names(outputs, root, record["target"]["src_path"])
     if read is None:
         compiled[source].add(NO_DEP_INFO)
-    else:
-        compiled[source] |= read[0]
-        compiled[SOURCES] |= {(source, path) for path in read[1]}
+        return False
+    compiled[source] |= read[0]
+    compiled[SOURCES] |= {(source, path) for path in read[1]}
+    return True
 
 
 def expansions(span):
@@ -633,12 +689,7 @@ def compiled_problems(compiled):
         if source == SOURCES:
             continue
         if NO_DEP_INFO in names:
-            # Rust 1.100 emits rmeta-only artifacts for the package entry
-            # points in clippy's all-targets JSON. These roots have no direct
-            # env! calls in this crate, and clippy still reports macro reads
-            # separately. Keep missing dep-info fatal for every other crate.
-            if source not in {"build.rs", "src/main.rs"}:
-                problems.append((source, 0, "built with no dep-info to say what it read at compile time"))
+            problems.append((source, 0, "built with no dep-info to say what it read at compile time"))
         for name in sorted(names - set(COMPILE_TIME_NAMES) - {NO_DEP_INFO}):
             if name in COMPILE_TIME_SCOPED:
                 crates = COMPILE_TIME_SCOPED[name][1]
@@ -765,7 +816,8 @@ def artifact_problems(root, cargo_flags=("--locked",), env_extra=None):
             if os.path.realpath(record.get("manifest_path", "")) != manifest:
                 continue
             source = relative(record["target"]["src_path"], root)
-            record_compiled(compiled, record, root)
+            if not record_compiled(compiled, record, root):
+                continue  # Never run a test probe on an unverified executable.
             if not record["profile"]["test"] or not record.get("executable"):
                 continue
             kind = record["target"]["kind"]
@@ -1399,6 +1451,113 @@ def lock_version(name):
     return found.group(1)
 
 
+def check_dep_layouts(scratch):
+    """Exercise the same record-to-source check for both Cargo layouts."""
+    from pathlib import Path
+
+    root = Path(scratch) / "layout"
+    root.mkdir()
+    (root / "Cargo.toml").write_text('[package]\nname = "layout-pkg"\nversion = "1.0.0"\n')
+    failures = []
+    cases = 0
+
+    def check(label, source, artifact, expected, executable=None):
+        nonlocal cases
+        cases += 1
+        compiled = collections.defaultdict(set)
+        record = {
+            "target": {"src_path": str(root / source)},
+            "filenames": [str(artifact)],
+            "executable": str(executable) if executable else None,
+            "manifest_path": str(root / "Cargo.toml"),
+        }
+        record_compiled(compiled, record, str(root))
+        actual = compiled[source]
+        if actual != expected or bool(compiled_problems(compiled)) != (NO_DEP_INFO in expected):
+            failures.append(label)
+
+    def rules(info, artifact, source):
+        return f"{info}: {source}\n\n{artifact}: {source}\n\n{source}:\n\n# env-dep:CARGO_PKG_VERSION=1\n"
+
+    missing = {NO_DEP_INFO}
+    version = {"CARGO_PKG_VERSION"}
+    for layout in ("old", "new"):
+        profile = root / layout / "debug"
+        out = profile / "build" / "layout-pkg" / "0123456789abcdef" / "out"
+        if layout == "old":
+            out = profile / "build" / "layout-pkg-0123456789abcdef"
+        out.mkdir(parents=True)
+        build = out / ("build_script_build-0123456789abcdef" if layout == "old" else "build_script_build")
+        build.write_bytes(b"build")
+        script = build
+        if layout == "old":
+            script = out / "build-script-build"
+            os.link(build, script)
+        directory = profile / "deps" if layout == "old" else out.parent.parent / "123456789abcdef0" / "out"
+        directory.mkdir(parents=True)
+        binary = directory / ("lib_extra-123456789abcdef0" if layout == "old" else "lib_extra")
+        binary.write_bytes(b"program")
+        linked = profile / "lib-extra"
+        os.link(binary, linked)
+        for source, shown, actual in (("build.rs", script, build), ("src/main.rs", linked, binary)):
+            label = layout + " " + source
+            info = actual.with_suffix(".d")
+            good = rules(info, actual, source)
+            for kind, text in (
+                ("missing", None), ("empty", ""), ("truncated", good[:20]),
+                ("another source", rules(info, actual, "alien.rs")),
+                ("another output", rules(info, str(actual) + ".other", source)),
+                ("only the dep-info rule", good.splitlines()[0] + "\n"),
+                ("inconsistent sources", good.replace(": " + source, ": extra.rs", 1)),
+                ("missing newline", good.rstrip()),
+                ("missing dependency targets", good.split(source + ":")[0]),
+                ("garbage in dep-info", good + "broken evidence\n"),
+                ("duplicate", good + good),
+            ):
+                if text is not None:
+                    info.write_text(text)
+                check(label + " " + kind, source, shown, missing)
+            info.write_text(good)
+            check(label + " correct", source, shown, version)
+            info.unlink()
+            alternate = info.with_suffix(".other")
+            alternate.write_text(good)
+            info.symlink_to(alternate)
+            check(label + " symlink", source, shown, missing)
+            info.unlink()
+            info.write_text(good)
+        check(layout + " companion executable", "src/main.rs", linked, missing, script)
+        check(layout + " matching executable", "src/main.rs", linked, version, linked)
+        linked.unlink()
+        shutil.copyfile(binary, linked)
+        check(layout + " copied binary", "src/main.rs", linked, version)
+        linked.write_bytes(b"changed")
+        check(layout + " changed copy", "src/main.rs", linked, missing)
+        shutil.copyfile(binary, linked)
+        twin = directory / "lib_extra-fedcba9876543210"
+        if layout == "new":
+            twin = directory.parent.parent / "fedcba9876543210" / "out" / binary.name
+            twin.parent.mkdir(parents=True)
+        shutil.copyfile(binary, twin)
+        check(layout + " two originals", "src/main.rs", linked, missing)
+        if layout == "new":
+            hashed = directory / "lib_extra-123456789abcdef0"
+            hashed.write_bytes(b"harness")
+            info = hashed.with_suffix(".d")
+            info.write_text(rules(info, hashed, "src/main.rs"))
+            check("direct hashed harness", "src/main.rs", hashed, version)
+            info.write_text(rules(info, directory / ("lib" + hashed.name + ".rmeta"), "src/main.rs"))
+            check("harness cannot borrow metadata", "src/main.rs", hashed, missing)
+            foreign = profile / "build" / "other" / "0123456789abcdef" / "out" / "lib_extra"
+            foreign.parent.mkdir(parents=True)
+            binary.rename(foreign)
+            twin.unlink()
+            info = foreign.with_suffix(".d")
+            info.write_text(rules(info, foreign, "src/main.rs"))
+            check("different package", "src/main.rs", linked, missing)
+    return cases, failures
+
+
 def self_test():
     # The fixtures' package is reached through a symlink, as a package under
     # macOS's temporary directory is (`/var` -> `/private/var`): cargo
@@ -1574,6 +1733,11 @@ def self_test():
         wrong = [what for what in expected if resolved[what] != expected[what]]
         failures += bool(wrong)
         print(f"{'resolved' if not wrong else 'NOT RESOLVED for ' + str(wrong):9} dep-info by artifact kind")
+        layouts, bad_layouts = check_dep_layouts(scratch)
+        failures += len(bad_layouts)
+        print(f"dep-info layouts: {layouts} cases, {len(bad_layouts)} not as expected")
+        for label in bad_layouts:
+            print(f"  wrong verdict: {label}")
         # The configuration: a .clippy.toml beside clippy.toml, and a
         # clippy.toml that lost a reader and a start.
         config = os.path.join(scratch, "config")
@@ -1647,6 +1811,8 @@ def self_test():
             ("src/main.rs", "that holds cases", len(TEST_BUILDS)),
             ("tests/plain.rs", "compiled with CARGO_PKG_AUTHORS", 1),
             ("tests/plain.rs", "after the dep-info is gone: built with no dep-info", 1),
+            ("src/main.rs", "after the dep-info is gone: built with no dep-info", 1),
+            ("build.rs", "after the dep-info is gone: built with no dep-info", 1),
             ("tests/plain.rs", "with every dep-info empty: built with no dep-info", 1),
             ("tests/plain.rs", "with every dep-info truncated: built with no dep-info", 1),
             ("tests/plain.rs", "with every dep-info cut after its first rule: built with no dep-info", 1),
@@ -1664,7 +1830,7 @@ def self_test():
         failures += bool(missing)
         print(f"{'refused' if not missing else 'NOT REFUSED for ' + str(missing):9} clippy configuration"
               + "".join(f"\n            {why}" for why in found))
-        print(f"check-env-reads --self-test: {len(FIXTURES) + 5} fixtures, {failures} not as expected")
+        print(f"check-env-reads --self-test: {len(FIXTURES) + 5 + layouts} fixtures, {failures} not as expected")
         return 1 if failures else 0
     finally:
         os.unlink(scratch)
