@@ -1,0 +1,148 @@
+{
+  "github_run": 50475774815,
+  "artifact_id": 17308800320,
+  "zip_sha256": "77c783dd06a88726884d8c38d8edb44249b545173b7d732dac115f9eb99e8480",
+  "target_build": "debug",
+  "source_commit": "774bf1c6ddcafe6cff3b3ca455a0be8cd7963691",
+  "fx_reference": "v0.0.16",
+  "fx_sha256": "8e6cda2efddb1d116ccc291e678809b3dd0be342fdb84bbdf3c683d179a3c6a2",
+  "xfx_debug_sha256": "29b2f8300b83379ebdb56b779ee11b1266beee2c4a2eb5c920a0c27857240003",
+  "started_at": "2026-12-19T10:24:16+00:00",
+  "wall_seconds": 5633.0,
+  "size": "40x120",
+  "jobs": 3,
+  "leaked_tmux_servers": 0,
+  "scenario_status": {
+    "ran": 444,
+    "failed": 0,
+    "timeout": 0
+  },
+  "scenarios_without_snapshots": 14,
+  "pairs": {
+    "total": 2468,
+    "ran": 2468,
+    "identical": 71,
+    "normalized-identical": 1652,
+    "approved-divergence": 0,
+    "approved-divergence-cascade": 0,
+    "replaced-in-next-pin": 0,
+    "unresolved-defect": 745,
+    "failed": 0,
+    "timeout": 0
+  },
+  "matched_pairs": 1723,
+  "pass_percentage": 69.81,
+  "coverage": {
+    "commands": 38,
+    "keys": 7,
+    "surfaces": 45,
+    "covered": 45,
+    "uncovered": []
+  },
+  "unmapped_command_tokens": 30,
+  "configured_divergences": 1,
+  "unused_divergences": [
+    "mcp-approval-wrap-led"
+  ],
+  "top_causes_overlapping": [
+    {
+      "cause": "approval-grant-scope",
+      "kind": [
+        "decision"
+      ],
+      "snaps": 156,
+      "sole": 122
+    },
+    {
+      "cause": "menu-count",
+      "kind": [
+        "decision",
+        "unit"
+      ],
+      "snaps": 64,
+      "sole": 16
+    },
+    {
+      "cause": "sound-max",
+      "kind": [
+        "defect"
+      ],
+      "snaps": 61,
+      "sole": 60
+    },
+    {
+      "cause": "tool-schema",
+      "kind": [
+        "defect"
+      ],
+      "snaps": 53,
+      "sole": 4
+    },
+    {
+      "cause": "menu-shift",
+      "kind": [
+        "decision",
+        "unit"
+      ],
+      "snaps": 47,
+      "sole": 0
+    },
+    {
+      "cause": "session-record",
+      "kind": [
+        "defect"
+      ],
+      "snaps": 36,
+      "sole": 1
+    },
+    {
+      "cause": "C7-help-entries",
+      "kind": [
+        "unit"
+      ],
+      "snaps": 34,
+      "sole": 3
+    },
+    {
+      "cause": "stats-bytes",
+      "kind": [
+        "defect"
+      ],
+      "snaps": 34,
+      "sole": 17
+    },
+    {
+      "cause": "transcript-page-offset",
+      "kind": [
+        "defect"
+      ],
+      "snaps": 28,
+      "sole": 15
+    },
+    {
+      "cause": "provider-label",
+      "kind": [
+        "defect"
+      ],
+      "snaps": 20,
+      "sole": 0
+    },
+    {
+      "cause": "full-transcript-shift",
+      "kind": [
+        "defect"
+      ],
+      "snaps": 17,
+      "sole": 1
+    },
+    {
+      "cause": "grant-scope-push",
+      "kind": [
+        "decision"
+      ],
+      "snaps": 14,
+      "sole": 8
+    }
+  ],
+  "snapshots_with_unattributed_rows": 311
+}

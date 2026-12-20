@@ -2,13 +2,16 @@
 
 Status: in-progress
 
-**Implemented at `a6703d38` (2026-12-19)** — [BUNDLE] `src/provider/mod.rs` separates
+**Implemented at `ddc0b7c3` (2026-12-21)** — [BUNDLE] `src/provider/mod.rs` separates
 Gateway and llmux, selecting a provider bundle per turn. Profile-only `provider` and
 `models{}` settings support legacy profiles. Use `xfx setup <provider>` on the CLI or
 `/provider` (alias `/setup`) in a session. The llmux credential is keyless on loopback.
 The TUI `/model` picker browses a fetched catalog. A typed `/model <query>` can select
 an id as typed when the catalog has no match. See `src/provider/model.rs` and the
 `/model` row in [the ledger](../docs/parity.md).
+[Admission and endpoint checks](tui-phase6/receipts/s-permissions/README.md)
+cover denied calls, approval scope, invalid overrides, bounded error reads and
+credential lifetimes. A provider error must remain cancellable while its body stalls.
 
 **Deferred pending a decision.** The binary does not provide Codex and Grok as providers of
 their own. There is no ChatGPT or xAI subscription credential, no OAuth of any kind, no Responses

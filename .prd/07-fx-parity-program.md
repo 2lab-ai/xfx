@@ -15,7 +15,7 @@ Adopted 2026-11-03 after a three-engine review (grok-4.7, gpt-6-astra, fable), u
 - A delta opens on one fx **release tag + commit + executable sha256**; that pin is its ship bar. A newer release does not move it — it is the next delta. One pin in flight. No silent re-pin; an explicit re-baseline only for a safety problem or a delta made functionally obsolete, with what was dropped written down.
 - Every ship reports its result against its pin **and** its lag behind the newest release. The lag is a label, not a failure.
 - `c1db9191` (sha256 `7b76319a…`) is Phase 4's pin and, after it ships, the regression floor for code still current in 0.0.16 (KEEP). `0.0.16` (`481104fd`, executable sha256 `8e6cda2e…`) is the next delta's oracle.
-- Phase 6 re-baselined once, to `v0.0.20` (`1da8221c…`, executable sha256 `76a25949…`), under the safety exception: upstream `9aa42114b` gives the `fx mcp call` variables only to a command the bridge registered, proven live in `tui-phase6/research/delta-v0.0.20.md`. What was dropped: `tui-phase6/ssot.md` §Re-baseline record. The pin freezes when its `[[pin]]` row merges.
+- Phase 6 re-baselined once, to `v0.0.20` (`1da8221c…`, executable sha256 `76a25949…`), under the safety exception: upstream `9aa42114b` gives the `fx mcp call` variables only to a command the bridge registered, proven live in `tui-phase6/research/delta-v0.0.20.md`. What was dropped: `tui-phase6/ssot.md` §Re-baseline record. The `[[pin]]` row merged in #108 at `81c81f37`. This pins Phase 6.
 - **Tripwire:** if the backlog (units left on the pin plus new surfaces the watcher found) grows over two consecutive pins, the next delta is held and the program re-judged — reversible levers first (delete, merge, split, parallelize). The user is asked only if the goal sentence itself would have to change, or for a security or irreversible choice.
 
 ## Measurement (epic 0)
@@ -68,14 +68,14 @@ Asked only at the point they block, in one batch per point (at most seven, the r
 
 Preview channel only (no `v*` tag, no stable). Fake credentials and loopback in fixtures; no real credentials in fixtures or public reports. Never restart the user's llmux daemon or touch the user's default tmux server. Captures never reach the browser, clipboard or speakers; fx always runs with `FX_AUTO_UPGRADE=0`. Kill by PID only. Research captures that name local paths stay off pushed branches until sanitized.
 
-## Evidence at `a6703d38` · 2026-12-19
+## Evidence at `ddc0b7c3` · 2026-12-21
 
 | Scope | Observed | Still requires evidence |
 |---|---|---|
-| Phase 4 | #29 merged at `93f516b5`. The [driver](tui-phase4/loop.md) records 678/917 pairs and 1091/1091 smoke checks at `39546271`. | Reconcile the [earlier evidence](tui-phase4/loop.done.md), final revision, preview, profile run and KEEP gaps individually. Preserve open security and user decisions. |
-| Phase 5 | #102 merged train 16 at `1926c3f1`. Its [partial sweep](tui-phase5/receipts/train-16/sweep-head.md) ran 223 scenarios on `2b78aab6` against v0.0.16. 971/1514 pairs matched directly or after normalization, 501 were unresolved, 12 approved and 30 cascaded. | Reconcile against the integrated head, including [later train checks](tui-phase5/receipts/train-16/README.md). No full pass or post-merge preview is inferred from this subset. |
-| Distribution | Stable `v0.2.0` (#96) and preview `afeaea7cd3e7` (#98) predate #102. #103 and #104 addressed test failures. #105 merged the five-workflow Rust pin. | The first [#106](https://github.com/2lab-ai/xfx/pull/106) run failed on Intel macOS. A rerun was requested. Verify CI, the merge, publication and tap installation independently. |
-| Phase 6 | The [Phase 6 specification](tui-phase6/ssot.md) targets fx v0.0.20, one release behind [v0.0.21](https://github.com/vercel-labs/fx/releases/tag/v0.0.21) on 2026-12-19. The checked-in fetcher and active sweep still use v0.0.16. | Complete the v0.0.20 repin before any feature train merges. Compare v0.0.21 in the next delta. Keep unsupported or unobserved surfaces open. |
+| Phase 4 | #29 merged at `93f516b5`. The [preview](https://github.com/2lab-ai/xfx/releases/tag/preview-2026-11-03-233634-41740485465-1-93f516b537ad) has that revision. The [earlier checks](tui-phase4/loop.done.md) concern their recorded revisions. | Reconcile the remaining after-P2 work against current behavior. Retain KEEP defects and security decisions. |
+| Phase 5 | #102 merged train 16. The [full integration sweep](tui-phase6/receipts/p5-integration/sweep.md) at `774bf1c6` on fx v0.0.16 ran 444/444 scenarios. 1,723/2,468 pairs matched, 745 remained unresolved. | Classify outstanding differences under the new pin. Preserve unassigned and overlapping causes. |
+| Distribution | Stable `v0.2.0` remains at #96. [#106](tui-phase6/receipts/p5-integration/README.md) published the Phase 5 preview. | Verify each Phase 6 epoch independently with its artifacts and full sweep. |
+| Phase 6 | [#108](tui-phase6/receipts/repin-v0.0.20/README.md) fixed the comparison at fx v0.0.20. Its 112/446 scenarios recorded 162/634 pairs matched and 472 unresolved. #109 and #112 merged the security foundations. #110 selected Rust 1.100.1. #113 added the session index. #114 is partial. #111 integrated the shared matcher. | Restore strict dep-info checks for both crate entry points. Verify the S preview. Retain the seven uncovered commands and the other 334 unmeasured scenarios from the initial subset. [v0.0.21](https://github.com/vercel-labs/fx/releases/tag/v0.0.21) belongs to the next delta. |
 
 [RULES] Capture both binaries at identical dimensions. Attach the original, implementation,
 side-by-side sheet and gap checklist for a UI round. Separate observed UX from source-only

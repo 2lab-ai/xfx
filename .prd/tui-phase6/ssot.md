@@ -2,26 +2,24 @@
 
 Status: in-progress
 
-[R1](loop.md) tracks outstanding work against `a6703d38`. [R0](loop.done.md) covers the merged toolchain change only. The target changed from `fx v0.0.19` to `fx v0.0.20` on 2026-12-11 (§Re-baseline record).
+[Open work](loop.md) and [completed rounds](loop.done.md) separate implementation,
+delivery and observation. The target changed from fx v0.0.19 to fx v0.0.20 on 2026-12-11.
 Research: 2026-12-11 (opened 2026-12-09)
 Research base: `2e84fe75` (after Phase 5 train 16, no full parity claim). Workers branch from current `main`.
-Active comparison at `a6703d38`: `vercel-labs/fx` **v0.0.16** (`481104fdbc247aab4e987e875402dc735e82642e`, released 2026-10-29) — `fx-macos-aarch64.tar.gz` sha256 `2158a8d42e77457a774400d225d9802bb6c0e60a0bb0674a1116bc31252490d6`, executable sha256 `8e6cda2efddb1d116ccc291e678809b3dd0be342fdb84bbdf3c683d179a3c6a2`.
-Phase 6 target pending REPIN-V0.0.20: `vercel-labs/fx` **v0.0.20** (tag commit `1da8221cafc4df7893d5afd78ede6b93f1413837`) — `https://github.com/vercel-labs/fx/releases/download/v0.0.20/fx-macos-aarch64.tar.gz`, tarball sha256 `b0a2a869349ddbbefd6d1002e2a80f14ee89ab9e9d4c310a400fbd6a23260b65`, executable sha256 `76a259490ded4102280618a0b710cfc16224197c29ca22c68afc24f070a8201c`.
+Phase 5 reference through #106: `vercel-labs/fx` **v0.0.16** (`481104fdbc247aab4e987e875402dc735e82642e`, released 2026-10-29) — `fx-macos-aarch64.tar.gz` sha256 `2158a8d42e77457a774400d225d9802bb6c0e60a0bb0674a1116bc31252490d6`, executable sha256 `8e6cda2efddb1d116ccc291e678809b3dd0be342fdb84bbdf3c683d179a3c6a2`.
+Active Phase 6 comparison from #108: `vercel-labs/fx` **v0.0.20** (tag commit `1da8221cafc4df7893d5afd78ede6b93f1413837`) — `https://github.com/vercel-labs/fx/releases/download/v0.0.20/fx-macos-aarch64.tar.gz`, tarball sha256 `b0a2a869349ddbbefd6d1002e2a80f14ee89ab9e9d4c310a400fbd6a23260b65`, executable sha256 `76a259490ded4102280618a0b710cfc16224197c29ca22c68afc24f070a8201c`.
 History: `fx v0.0.19` (`8f46e26e1`, executable sha256 `b2befaab…`) was this delta's pin from 2026-12-09 to 2026-12-11; the re-baseline record below drops it.
 
-### Release baseline · 2026-12-19
+### Release baseline · 2026-12-21
 
-- The v0.0.20 archive and executable match the target hashes above. The reference reports
-  `0.0.20`. Verify both hashes on the CI download, then repeat inventory and sweep checks.
-- [PR #106](https://github.com/2lab-ai/xfx/pull/106) changes `.github/preview-epoch`
-  from `release-0.2.0` to `p5-integration` at `96b28ff5` on `a6703d38`. An Intel macOS
-  check failed on the first run. A rerun was requested. PREVIEW-P5 remains open.
-- Upstream released [v0.0.21](https://github.com/vercel-labs/fx/releases/tag/v0.0.21).
-  The target is one release behind. Preserve v0.0.20 for Phase 6 and compare v0.0.21
-  in the next delta under the program's pin rule.
-- All 54 units retain their acceptance criteria. The [program evidence](../07-fx-parity-program.md)
-  identifies the measured revisions for Phases 4 and 5. Track remaining KEEP surfaces
-  and outstanding decisions across the transition. Treat unexercised paths as unverified.
+- [#106](receipts/p5-integration/README.md) published `774bf1c6ddca` on
+  Rust 1.99.1. The [Phase 5 sweep](receipts/p5-integration/sweep.md) still had 745 unresolved pairs.
+- [#108](receipts/repin-v0.0.20/README.md) pins the archive and executable above.
+  Keep v0.0.20 throughout Phase 6. Upstream [v0.0.21](https://github.com/vercel-labs/fx/releases/tag/v0.0.21)
+  is the next delta. [#110](receipts/toolchain-bump/README.md) selected Rust 1.100.1.
+- The [program](../07-fx-parity-program.md) retains 54 units. Verification work and
+  corrective actions have separate identifiers. A merged change earns no release or
+  parity credit without the matching observation.
 
 ## Verbatim User Goal
 
@@ -87,7 +85,7 @@ The program rule (`.prd/07-fx-parity-program.md:50`, trains adopted 2026-12-11) 
 
 ### PREVIEW-P5 — separate evidence for Lane 0
 
-This delivery check is outside the 54 implementation units. Keep it open through installation.
+This delivery check is outside the 54 implementation units. The [public release record](receipts/p5-integration/README.md) covers publication and CI. Keep host-specific evidence separate.
 
 | Check | Prerequisite | Acceptance |
 |---|---|---|
@@ -95,7 +93,7 @@ This delivery check is outside the 54 implementation units. Keep it open through
 
 The candidate SHA identifies the tested branch. The publication record must identify the
 merged revision that changed the epoch. The installed preview must report that revision.
-Keep Rust 1.99.1 until publication is proven and REPIN-V0.0.20 has merged.
+Both prerequisites for the move from Rust 1.99.1 were met before #110.
 
 ## S foundations (epic `S`; trains: T3-1 · C5-1 + C5-2 as one S train)
 
@@ -112,7 +110,7 @@ Keep Rust 1.99.1 until publication is proven and REPIN-V0.0.20 has merged.
 | **M2-1** | | — | `src/tui/fuzzy_match.rs` (new), `src/tui/model_search.rs` | Full R1–R12 ordered-subsequence fuzzy matcher (`exact > prefix > substring > words > fuzzy`, `.name` vs `.text`, 64-char cap, digit<->non-digit word starts, ASCII fold / UTF-8 exact bytes, `Ranking` & `Filter`), matching `/mdl` -> `/model` and full upstream test corpus. |
 | **A4-2** (hoisted: M2-2's `/resume` picker) | | — | `src/session/index.rs` (new), `src/session/store.rs` (`list` + index sync) | Checksummed append-only `index.jsonl` with per-session stat/log stamp; re-read session log only on stamp mismatch; cancellable listing; sub-500 ms on 5,000+ synthetic sessions. v0.0.20 (I7): an older snapshot's missing counts are written back on its first open. |
 | **M2-2** | | M2-1, A4-2 | `src/tui/{menu_frame,picker,skills_menu,mcp_menu,help_menu,settings,session_picker,fork_menu}.rs` | `menu_frame.rs` (`commands`/`skills` + `< tab >` + `↓ N more`); live `&str` queries (no cached `query`); `fuzzy_match` across all 7 menus; remove `startup_scrollback` from `settings.rs`; zero-width guards; fork confirmation. |
-| **M2-6** (new) | | — | `src/tui/{file_picker,file_index}.rs` | `@` picker (v0.0.20 I8, I9, B14, B15): a missing folder searches the index; a failed index search says `Files unavailable. tab to retry; esc to dismiss.` (`DIRECTORY_UNAVAILABLE` at `src/tui/file_picker.rs:106` retires); bare `@` lists recent files first, then `AGENTS.md`, `CLAUDE.md`; the 100,000 cap counts files only; the non-ASCII skip and ~2 ms/key at 100k accented/CJK paths (`delta-v0.0.20.md:165`). |
+| **M2-6** (new) | | — | `src/tui/{file_picker,file_index}.rs` | `@` picker (v0.0.20 I8, I9, B14, B15): a missing folder searches the index; a failed index search says `Files unavailable. tab to retry; esc to dismiss.`, including after fallback. A failed direct listing retains `Directory unavailable` (v0.0.20 `file_completion_state.zig:151–155`). Keep a workspace `~` literal on Enter and Tab; bare `@` lists recent files first, then `AGENTS.md`, `CLAUDE.md`; the 100,000 cap counts files only; the non-ASCII skip and ~2 ms/key at 100k accented/CJK paths (`delta-v0.0.20.md:165`). |
 | **SH-M1** | `S` | all of `M1` | `src/tui/{shell,event_loop,mod}.rs` (M1 slice) | From SH-1a: unified `Esc`/`Ctrl+C`/`Ctrl+D` draft+image restore across the M1 menus (`menu_frame` popups, `/resume`, `@`), two-line exit resume `Resume this session with:\nxfx --resume <id>`. |
 
 ## Menus epic `M2` — model, effort, usage, input (M2-3 + M2-4 on one train)
@@ -121,7 +119,7 @@ Keep Rust 1.99.1 until publication is proven and REPIN-V0.0.20 has merged.
 |---|---|---|---|---|
 | **M2-3** | | M2-1 | `src/provider/{model,effort}.rs`, `src/credits.rs`, `src/tui/{model_menu,model_column}.rs` | `has_major_version_at_least`, `has_word_ignore_case`, `fast_variant_of` folding, `token_pass` grouping/headings, `Fast` vs `Fast mode` vs `Ultrafast mode`, `FactColumns`, fixed catalog height, active-model pre-selection in `/model `, omit `· ⚡︎` when Fast off, `/credits` `total_used` + `token_pass`. v0.0.20: router rows (`vercel/auto`); typed `/model <id> <level>` keeps its space with no catalog; resume keeps Fast/Ultrafast; the Ultrafast notice sits below the reply it is about. |
 | **M2-4** | | M2-1 | `src/tui/{effort_menu,usage_menu}.rs` | `/effort` & `/effort ` shared `fuzzy_match::Filter` (`no matching levels`); `/usage` live composer search (`Usage N`, `ctrl+r refresh`, query-clear selection restore). v0.0.20: `/usage` says when a team plan has no usage reports. |
-| **M2-5** | `S` | T3-1 | `src/tui/{input,editor,freeform,paste,approval_amendment,approval,approval_view,approval_screen}.rs`, `src/mcp/command.rs` | `Ctrl+Backspace` word delete, cross-line `Cmd+Backspace`/`Ctrl+U` in all 3 editors, `Ctrl+T` + `Option<Chord>` decoder, lexer `\`+`\n` elision, `PasteOwner` + 1000ms stall expiry + multi-block `\x1b[201~\x1b[200~` join + secret zeroing. v0.0.20: word motion/delete stop at macOS edges (`don't`); history recall does not open the `$` list. |
+| **M2-5** | `S` | T3-1 | `src/tui/{input,editor,freeform,question,paste,approval_amendment,approval,approval_view,approval_screen}.rs`, `src/mcp/command.rs` | `Ctrl+Backspace` word delete, cross-line `Cmd+Backspace`/`Ctrl+U` in all 3 editors, `Ctrl+T` + `Option<Chord>` decoder, lexer `\`+`\n` elision, `PasteOwner` + 1000ms stall expiry + multi-block `\x1b[201~\x1b[200~` join + secret zeroing. v0.0.20: word motion/delete stop at macOS edges (`don't`); history recall does not open the `$` list. |
 | **SH-M2** | `S` | all of `M2` | `src/tui/{shell,event_loop,mod}.rs` (M2 slice) | From SH-1a: `Ctrl+T` effort cycle, `Ctrl+R` usage refresh, unified `Esc`/`Ctrl+C`/`Ctrl+D` draft+image restore across all menus. v0.0.20: Ctrl+O over every composer menu, `/usage` and `/mcp` included, gives the menu back; one Esc closes it. |
 
 ## Theme epic `TC1` — theme engine and setting (T3-4, C5-3 hoisted: TC-3 and `/theme` need them)
@@ -219,6 +217,16 @@ the tested revision.
 | C5-2 | Gateway override → `src/gateway/mod.rs::Endpoint::resolve`, provider errors, child launch. | Validate authority before use. An invalid override yields one redacted warning and no request to it. Assert quoted synthetic values are wiped and a child inherits no restricted descriptor. |
 
 ## Ownership rules
+
+- M2-5 also owns the question editor key mapping in `question.rs`. Serialize with T3-5.
+  Reuse the existing Unicode punctuation/symbol classifier via crate-level visibility in
+  `src/markdown/{mod,unicode_classes}.rs`. Do not duplicate its tables.
+- M2-6 uses `history.rs` and `shell.rs` for submitted mentions, committed file changes and
+  completion source. In `worker.rs` and `bridge.rs` the undo response carries remaining
+  journal paths only. An undo must preserve resumed hints, including with repeated writes.
+  Exclude folder creation and unchanged writes. Serialize these changes with SH-M1.
+  Picker cancellation,
+  draft restoration and resume instructions remain in SH-M1.
 
 - **Workflows (Lane 0):** TOOLCHAIN-PIN owns the toolchain step of all five workflows and the two contract scripts; REPIN-V0.0.20 owns every other line of `sweep.yml`/`sweep-full.yml` and branches from `main` after TOOLCHAIN-PIN merges; TOOLCHAIN-BUMP touches only the toolchain lines once REPIN-V0.0.20 has merged and PREVIEW-P5 has proved Rust 1.99.1 publication. Never two in flight.
 - `clipboard_protocol.rs` (OSC 5522): TC-8 only. Clipboard text read + 5 s write deadline: TC-6 (`src/clipboard.rs`). Warning glyph + canonical `terminal_safe`: T3-1.

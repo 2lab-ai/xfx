@@ -2,38 +2,20 @@
 
 Status: in-progress
 
-## R1 — integration baseline `a6703d38` · 2026-12-19
+## R2 — integration baseline `ddc0b7c3` · 2026-12-21
 
-1. Resolve the Intel macOS check for #106. [R0](loop.done.md) closed only the TOOLCHAIN-PIN
-   implementation and drift checks. PREVIEW-P5 owns Rust 1.99.1 candidate checks, publication
-   and installation. The preview tag for #98 predates Phase 5 train 16.
-2. Start with REPIN and the M2-1 matcher. Use at most two workers, one per unit,
-   with a single workflow owner. No feature train merges before REPIN-V0.0.20.
-3. Follow the [unit contracts, first traces and ownership](ssot.md). Branch names
-   below are planning references. Assign one isolated worktree per unit.
-   Each ID maps to its full owned files, scope, gates and negative tests in the SSOT.
-   🟡 means in progress, 🔴 unverified or queued, 🚪 decision required. S adds security review.
-
-### PREVIEW-P5 · 2026-12-19 · pending
-
-- [BUNDLE] Candidate `96b28ff5` on `a6703d38` changes only `.github/preview-epoch`.
-  Preflight checks on Rust 1.99.1 passed formatting and Clippy (default and fault injection).
-  The locked all-targets suite passed 6,083 tests and ignored 8. With fault injection,
-  the TUI passed 217 and the library passed 5,153 with 7 ignored. Preview contract checks
-  rejected 54 mutants. Path, secret, identity, stub and environment checks passed.
-- [LIVE] On the first #106 run, five checks succeeded including the sweep. On Intel macOS,
-  [run 48797112053, job 150025078955](https://github.com/2lab-ai/xfx/actions/runs/48797112053/job/150025078955)
-  failed at `The @ search still fits inside a frame`. A rerun was requested. Its outcome
-  is unverified. Review the job output and `scripts/check-at-search-cost.sh` before
-  assigning cause. Keep the performance check in force.
-- Require passing CI on the candidate built with 1.99.1. After merge, record
-  the merge SHA and publishing run, verify artifacts and checksums, then install through
-  the preview tap. Compare `xfx --version` and `xfx status --json` with that merge and
-  smoke-test startup. Keep the publication and installation checks pending until observed.
+1. Restore strict build evidence and check the integrated tree before the S preview.
+   Record its merge, release artifacts and full sweep separately.
+2. Finish M2-6. Compare a bare `@` after submitted prompts and successful edits with the
+   pinned binary. Check denied and anchored folders, a missing relative parent, stale scopes,
+   100,000 files plus directories and the accented/CJK cost. Keep the visible menu work open.
+3. M2-2 and M2-3 can use the merged matcher. Keep the live M2-5 worktree isolated.
+   Finish SH-M1 before opening SH-M2. See [ownership and acceptance](ssot.md).
+   🟡 in progress, 🔴 queued or unverified, 🚪 decision required. S needs security review.
 
 ## Gates
 
-- [BUNDLE] `Cargo.toml` uses MSRV 1.96 and all five workflow defaults are 1.99.1.
+- [BUNDLE] `Cargo.toml` uses MSRV 1.96 and all five workflow defaults are 1.100.1.
   Run `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`,
   `cargo test --locked`, and the applicable fault-injection and release smoke checks.
   Serialize suites and sweeps. Keep evidence off-repo
@@ -43,7 +25,7 @@ Status: in-progress
   `python3 ./scripts/check-env-reads.py`. Check preview changes with
   `./scripts/check-preview-contract.sh` and `./scripts/test-preview-contract.sh`.
   Harness changes require `./scripts/fxcap/test-sweep.sh` and `./scripts/fxcap/test-capture.sh`.
-- After REPIN, use the following command for the full sweep at each epic preview. Run the
+- Use the following command for the full sweep at each epic preview. Run the
   changed surfaces plus `ci-core.txt` per train. Preserve paired captures, comparison sheet
   and checklist. Report unresolved and unmeasured surfaces separately. Set `FX_BIN` to the
   verified v0.0.20 executable and `SWEEP_OUT` to a fresh directory outside the repository.
@@ -61,30 +43,25 @@ Status: in-progress
 
 ## Open evidence gaps outside the unit count
 
-| ID | Status | Scope | Next evidence |
-|---|---|---|---|
-| PREVIEW-P5 | 🟡 | Open [#106](https://github.com/2lab-ai/xfx/pull/106) on `ci/preview-p5-integration` at `96b28ff5` proposes `p5-integration` over `a6703d38`. | Pass the 1.99.1 candidate checks and Intel job above. Prove publication from the actual merge SHA and run, then verify tap installation and smoke. |
-| P4-CARRY | 🔴 | [Phase 4](../tui-phase4/loop.md) still lists receipt, shipping, security findings and KEEP defects. | Reconcile each against the final integration and newer evidence. Retain unverified gaps and superseded surface classifications. |
-| P5-CARRY | 🔴 | [Train 16](../tui-phase5/receipts/train-16/sweep-head.md) measured a subset at `2b78aab6`. | Reconcile outstanding rows against integrated captures, retain owners, separate coverage from pass rate and record pin lag. |
-| ISSUE-RECONCILE | 🔴 | [Open issues](https://github.com/2lab-ai/xfx/issues) on 2026-12-19 numbered #5, #6, #12, #13, #14, #15, #16, #25, #26 and #27. | Match each issue to its acceptance criteria, implementing change, tests and remaining gaps. Track overlap with earlier phases and the 54 units without double-counting or inferring closure. |
+| ID | Status | Source | Scope | Next evidence |
+|---|---|---|---|---|
+| DEP-INFO | 🟡 | regression:TOOLCHAIN-BUMP | #110 accepts absent evidence at two crate roots. | #115 restores both checks. Require the missing-file probes, both Cargo layouts and hosted CI. |
+| PREVIEW-S | 🔴 | #109, #112 | Security foundations on Rust 1.100.1. | Confirm DEP-INFO first. Verify the epoch at the merge, assets, tap, smoke and full v0.0.20 comparison. |
+| P5-DIFFS | 🔴 | [#106 full run](receipts/p5-integration/sweep.md) | Retain 745 unresolved pairs including 311 with at least one unclassified row. | Recheck equivalent scenarios against v0.0.20, classify changed surfaces separately and keep owners for the rest. |
+| COVERAGE-P6 | 🔴 | [#108 inventory](receipts/repin-v0.0.20/README.md) | Seven missing command scenarios and 334 scenarios outside the first subset. | Cover /launch, /close, /agents, /theme, /sandbox, /hook and /trust with isolated positive or refusal fixtures and measure the full set. |
+| P4-CARRY | 🟡 | #29 at `93f516b5` and its preview | [Phase 4](../tui-phase4/loop.md) still lists receipt, shipping, security findings and KEEP defects. | Reconcile each against the final integration and newer evidence. Retain unverified gaps and superseded surface classifications. |
+| ISSUE-RECONCILE | 🟡 | Issue inventory | [Open issues](https://github.com/2lab-ai/xfx/issues) on 2026-12-19 numbered #5, #6, #12, #13, #14, #15, #16, #25, #26 and #27. | Match each issue to its acceptance criteria, implementing change, tests and remaining gaps. Track overlap with earlier phases and the 54 units without double-counting or inferring closure. |
 
 ## Open units
 
 | ID | Status | Tag | Depends or gate | Branch | Check |
 |---|---|---|---|---|---|
-| REPIN-V0.0.20 | 🟡 | S | after TOOLCHAIN-PIN merges | `p6/repin-v0.0.20` | Verify hashes, migrate 29 scenarios, reconcile inventory, reports and owner rows. |
-| TOOLCHAIN-BUMP | 🔴 | — | after REPIN-V0.0.20 merges and PREVIEW-P5 proves Rust 1.99.1 publication | `p6/toolchain-bump` | Select the same 1.100+ compiler in all five workflows. |
-| T3-1 | 🔴 | S | — | `p6/t3-1-sanitize-mask` | Escape controls and mask split secrets, including adjacent URLs. |
-| C5-1 | 🔴 | S | — | `p6/c5-1-perm-deny-webfetch` | Denied and unapproved calls cause no effect. |
-| C5-2 | 🔴 | S | — | `p6/c5-2-url-secret-cloexec` | Reject invalid authorities, wipe secrets and close inherited descriptors. |
-| M2-1 | 🟡 | — | — | `p6/m2-1-fuzzy-match` | Verify R1–R12 ranking and filtering including /mdl → /model. |
-| A4-2 | 🔴 | — | — | `p6/a4-2-session-index` | Check stamps, cancellation, backfill and 5,000-session latency. |
 | M2-2 | 🔴 | — | M2-1, A4-2 | `p6/m2-2-menu-frame` | Share frame and matcher across seven menus with live queries. |
-| M2-6 | 🔴 | — | — | `p6/m2-6-file-picker` | Recover missing folders, order recent files and measure 100k paths. |
+| M2-6 | 🟡 | — | partial #114 | `p6/m2-6-index-completion` | Recover missing folders, order recent files and measure 100k paths. |
 | SH-M1 | 🔴 | S | other units of `M1` | `p6/sh-m1` | Restore draft and images on dismissal and print resume instructions. |
 | M2-3 | 🔴 | — | M2-1 | `p6/m2-3-model-menu` | Fold model variants, retain speed and effort, align credits and facts. |
 | M2-4 | 🔴 | — | M2-1 | `p6/m2-4-usage-effort` | Filter effort and usage live, recover selection and report empty plans. |
-| M2-5 | 🔴 | S | T3-1 | `p6/m2-5-input` | Test word and line deletion, chords, paste timeout and secret cleanup. |
+| M2-5 | 🟡 | S | T3-1 | `p6/m2-5-input` | Test word and line deletion, chords, paste timeout and secret cleanup. |
 | SH-M2 | 🔴 | S | other units of `M2` | `p6/sh-m2` | Wire effort, usage refresh and Ctrl+O return to every menu. |
 | TC-1 | 🔴 | S | — | `p6/tc-1-theme` | Parse bounded themes safely, validate schema and retint. |
 | TC-2 | 🔴 | S | TC-1 | `p6/tc-2-terminal-env` | Verify color opt-out, dumb terminal refusal and child environment. |
@@ -130,12 +107,10 @@ Status: in-progress
 
 | Step | Workers | Trains leaving (epic: units) | Preview after |
 |---|---|---|---|
-| 1 | M2-1, T3-1 | `M1`: M2-1 · `S`: T3-1 | |
-| 2 | C5-1, C5-2 | `S`: C5-1 + C5-2 | `S` |
-| 3 | A4-2, M2-6 | `M1`: A4-2 + M2-6 | |
+| 3 | M2-6, M2-5 | `M1`: M2-6 | |
 | 4 | M2-2, M2-3 | `M1`: M2-2 | |
 | 5 | SH-M1, M2-4 | `M1`: SH-M1 | `M1` |
-| 6 | M2-5, TC-1 | `M2`: M2-3 + M2-4 + M2-5 · `TC1`: TC-1 | |
+| 6 | TC-1 | `M2`: M2-3 + M2-4 + M2-5 · `TC1`: TC-1 | |
 | 7 | SH-M2, TC-2 | `M2`: SH-M2 | `M2` |
 | 8 | T3-4, TC-6 | `TC1`: TC-2 + T3-4 | |
 | 9 | TC-3, C5-3 | `TC1`: TC-3 + C5-3 · `TC2`: TC-6 | |
@@ -155,7 +130,7 @@ Status: in-progress
 | 23 | SH-RT1 | `RT1`: SH-RT1 | `RT1` |
 | gated | as each gate clears: A4-7 (`D-A4-1`), C5-6 (`D1`, `D6`), C5-9 (`D6`, `D9`), C5-10 (`D7`), C5-11 (`D4`, `D5`), CTL-1 (`D-CTL`) | per gate | per gate |
 
-Start TOOLCHAIN-BUMP in the first free slot only after REPIN-V0.0.20 merges and PREVIEW-P5 proves Rust 1.99.1 publication. It touches only workflow toolchain lines. Each step needs its units' dependencies merged (`ssot.md` Depends columns) and no file shared with an unmerged unit (`ssot.md` §Ownership rules). Keep each train in one epic of at most seven units. Open one shell slice at a time.
+Each step needs its units' dependencies merged (`ssot.md` Depends columns) and no file shared with an unmerged unit (`ssot.md` §Ownership rules). Keep each train in one epic of at most seven units. Open one shell slice at a time.
 
 ## Open decision gates (blocking only the gated lane)
 

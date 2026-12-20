@@ -2,7 +2,7 @@
 
 Status: in-progress
 
-## Product contract at `a6703d38` · 2026-12-19
+## Product contract at `ddc0b7c3` · 2026-12-21
 
 xfx is an independent Rust terminal coding agent. A developer can inspect a proposed change,
 approve or refuse it, and resume a session while retaining terminal scrollback.
@@ -13,7 +13,8 @@ Keep xfx's identity and attribution. Copy neither upstream source nor branding.
 ### What exists
 
 - [BUNDLE] `Cargo.toml` specifies `0.2.0`. The stable tag `v0.2.0` points to `35cb4c7a` (#96).
-  The preview tag for #98 points to `afeaea7cd3e7`. Both releases predate #102 and #105.
+  The [public Phase 5 preview](tui-phase6/receipts/p5-integration/README.md) came from
+  #106 at `774bf1c6ddca`. Its package version is also 0.2.0. Phase 6 code followed that build.
   Use `build_channel` and `build_revision` from `xfx status --json` to identify a build
   when the same package version appears on multiple channels.
 - [BUNDLE] A bare terminal opens the TUI by default, including slash and file pickers,
@@ -24,8 +25,8 @@ Keep xfx's identity and attribution. Copy neither upstream source nor branding.
   choose where a prompt is sent. Preserve one-use approvals, fail-closed execution, session
   compatibility and truthful help. An OS sandbox, direct subscription sign-in, self-updates,
   live credentials in tests and a new stable release are outside this change.
-- [TARGET] Close the [Phase 6 units](tui-phase6/ssot.md) against fx v0.0.20. The sweep still
-  fetches v0.0.16 at this revision. Keep prior gaps visible and decide gated features separately.
+- [TARGET] Close the [Phase 6 units](tui-phase6/ssot.md) against fx v0.0.20. The [sweep](tui-phase6/receipts/repin-v0.0.20/README.md)
+  uses that pin from #108 onward. Keep prior gaps visible and decide gated features separately.
   The target stays fixed until the [program's pin rules](07-fx-parity-program.md) permit a change.
 
 ### Build identity
@@ -45,7 +46,7 @@ version measures neither the upstream pin nor the degree of UX parity.
 2. Run a turn against a loopback fake. Deny a proposed edit and verify unchanged bytes.
    Allow a new edit once, resume and check one recorded result with no reused authority.
    Check `ask --json` for exactly one terminal event. Check `--no-save` creates no session.
-3. After the repin, compare the same keys at the same size on both binaries. Type `/mdl`
+3. Compare the same keys at the same size on both binaries. Type `/mdl`
    and expect `/model`, inspect the overflow count, cancel and check the draft. Test
    `/settings startup-scrollback on` for `✗ usage: /settings` and unchanged settings.
    Include sanitized paired captures and a comparison sheet. Preserve unresolved differences.

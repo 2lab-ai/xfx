@@ -2,10 +2,10 @@
 
 Status: in-progress
 
-## Runtime at `a6703d38` · 2026-12-19
+## Runtime at `ddc0b7c3` · 2026-12-21
 
 [BUNDLE] One Rust 2021 crate, MSRV 1.96. Each of the five workflows installs and selects
-Rust 1.99.1. `src/main.rs` parses the CLI and branches **before** starting Tokio.
+Rust 1.100.1. `src/main.rs` parses the CLI and branches **before** starting Tokio.
 
 ```text
 Interactive + tty stdin/stdout + XFX_TUI != 0
@@ -32,6 +32,10 @@ Other invocation
   llmux share this boundary. Tool admission and one-use authorities stay in `src/tools/` and
   `src/permission/`. An invisible tool still needs admission checks. The session log records
   outcomes independently of UI rendering. Treat all incoming text as untrusted.
+- The session list uses a private stamped index as a cache. An open still checks the log.
+  Only a locked writable resume can backfill a legacy summary. See the [index checks](tui-phase6/receipts/a4-2/README.md).
+- The build gate must verify each compiled target's environment reads against its own
+  Cargo dependency information, including the build script and binary entry point.
 - [TARGET] Keep matching pure, sanitization ahead of Markdown, and terminal escape emission
   under the existing output checks. Add menu wiring only after its dependencies merge.
   [Phase 6](tui-phase6/ssot.md) assigns module and integration ownership. Test failure paths
