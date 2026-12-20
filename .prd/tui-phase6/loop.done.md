@@ -79,3 +79,21 @@ and [Sweep](https://github.com/2lab-ai/xfx/actions/runs/50635963892). The PTY te
 after checking the editor while the model could still be working.
 #114 at `a468a93f` contains a partial file-index change only. Its recorded
 test count is insufficient evidence for the complete M2-6 behavior.
+
+## R2 — closed 2026-12-21
+
+Three M1 units, the dep-info regression and the S preview delivery closed after #115 and #117.
+
+### Closed rows
+
+| ID | Status | Scope | Verification Evidence | Last Measured |
+|---|---|---|---|---|
+| DEP-INFO | ✅ | Strict Cargo dep-info evidence for every entry point | #115 `d1c3fb8c9`, 144 fixtures on 1.99.1/1.100.1, 52 probes and hosted CI | 2026-12-21 |
+| PREVIEW-S | ✅ | Preview-only S integration delivery | #117 merged `dcea59ca6`, published tag and tap, five assets, CLI 47/47, TUI 1,167/1,167, profile replay 29/29 | 2026-12-21 |
+| M2-2 | ✅ | Shared menu frame and live catalog queries | #120 branch `96316f793`, 5,195 library tests, 115 focused tests and Clippy | 2026-12-21 |
+| M2-5 | ✅ | Input editing and delayed paste quarantine | `2e0a26e6`, 6,154 default, 5,206 fault library, 217 fault TUI, 137 focused, smoke 47/47 and 1,167/1,167 | 2026-12-21 |
+| M2-6 | ✅ | File index fallback, recent ordering and files-only cap | `3b4a8e4d`, 121 focused, 33/33 picker pairs and receipt screens | 2026-12-21 |
+
+### Round section
+
+R2 closed the strict build regression before the S preview. M2-6 and M2-5 remained isolated until their receipts and independent reviews were complete. M2-2 uses `menu_frame.rs` and updates all non-MCP catalog surfaces from the live composer query. MCP migration and SH-M2 remain open.
