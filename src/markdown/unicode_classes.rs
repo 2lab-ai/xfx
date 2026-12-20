@@ -37,7 +37,7 @@ impl PackedRange {
 }
 
 /// CommonMark punctuation: any code point in general category P* or S*.
-pub(super) fn is_punctuation_or_symbol(cp: u32) -> bool {
+pub(crate) fn is_punctuation_or_symbol(cp: u32) -> bool {
     if cp < 0x80 {
         return cp > 0x20 && cp < 0x7f && !(cp as u8).is_ascii_alphanumeric();
     }

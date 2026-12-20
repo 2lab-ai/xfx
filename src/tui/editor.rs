@@ -531,25 +531,25 @@ impl Editor {
             // Upstream's `delete_word_right` is a deletion through
             // `deletionState`, not the kill ring (`app_input_runtime.zig:475-485`),
             // so what it takes is not what `C-y` yanks.
-            Action::DeleteWordRight => self.delete(
-                self.cursor,
-                self.word_right_delete_end(),
-                DeltaKind::Ordinary,
-            ),
+            Action::DeleteWordRight => {
+                self.delete(self.cursor, self.word_move_right(), DeltaKind::Ordinary)
+            }
             // Alt-Backspace: a deletion by word characters, not `C-w`'s kill
             // (`delete_word_left` through `deletionState`,
             // `app_input_runtime.zig:454-465`).
-            Action::DeleteWordBackward => self.delete(
-                self.word_left_delete_start(),
-                self.cursor,
-                DeltaKind::Ordinary,
-            ),
+            Action::DeleteWordBackward => {
+                self.delete(self.word_move_left(), self.cursor, DeltaKind::Ordinary)
+            }
             // `C-k` is the kill everywhere a menu is not up, and a menu is the
             // session's to know about (`super::shell`).
             Action::KillToEnd | Action::ControlK => {
                 self.delete(self.cursor, self.line_end(), DeltaKind::Kill)
             }
-            Action::KillToStart => self.delete(self.line_start(), self.cursor, DeltaKind::Kill),
+            Action::KillToStart => self.delete(
+                kill_start(&self.text, self.cursor),
+                self.cursor,
+                DeltaKind::Kill,
+            ),
             // `C-j` likewise: a newline, here.
             Action::InsertNewline | Action::ControlJ => self.insert("\n"),
 
@@ -1230,7 +1230,7 @@ impl Editor {
                 return span.start;
             }
             let previous = before(&self.text, at);
-            if is_word(&self.text[previous..at]) {
+            if is_word_at(&self.text, previous) {
                 break;
             }
             at = previous;
@@ -1240,41 +1240,7 @@ impl Editor {
                 return span.start;
             }
             let previous = before(&self.text, at);
-            if !is_word(&self.text[previous..at]) {
-                break;
-            }
-            at = previous;
-        }
-        at
-    }
-
-    /// Where Alt-Backspace starts deleting (`wordLeftRange`,
-    /// `composer_deletion.zig:103-136`): a block the caret is at the end of is
-    /// taken whole; otherwise back over what is not a word character, then
-    /// over the word characters before it -- and a block met on the way is
-    /// taken whole and ends the walk.
-    fn word_left_delete_start(&self) -> usize {
-        if let Some(start) = self.entities.step_over(self.cursor, Direction::Backward) {
-            return start;
-        }
-        let ends_block = |at: usize| self.entities.spans().iter().find(|span| span.end == at);
-        let mut at = self.cursor;
-        while at > 0 {
-            if let Some(span) = ends_block(at) {
-                return span.start;
-            }
-            let previous = before(&self.text, at);
-            if is_word(&self.text[previous..at]) {
-                break;
-            }
-            at = previous;
-        }
-        while at > 0 {
-            if let Some(span) = ends_block(at) {
-                return span.start;
-            }
-            let previous = before(&self.text, at);
-            if !is_word(&self.text[previous..at]) {
+            if !is_word_at(&self.text, previous) {
                 break;
             }
             at = previous;
@@ -1295,14 +1261,14 @@ impl Editor {
                 return span.end;
             }
             let next = after(&self.text, at);
-            if is_word(&self.text[at..next]) {
+            if is_word_at(&self.text, at) {
                 break;
             }
             at = next;
         }
         while at < end && starting(at).is_none() {
             let next = after(&self.text, at);
-            if !is_word(&self.text[at..next]) {
+            if !is_word_at(&self.text, at) {
                 break;
             }
             at = next;
@@ -1313,7 +1279,7 @@ impl Editor {
     /// The start of the word to the left: the whitespace before the caret is
     /// stepped over, and then the run of non-whitespace before that
     /// (`whitespace_word_left`, `composer_kill_ring.zig:14-18`) -- what `C-w`
-    /// and Alt-Backspace take.
+    /// takes.
     fn word_left(&self) -> usize {
         let mut at = self.cursor;
         while at > 0 && is_space(&self.text[before(&self.text, at)..at]) {
@@ -1321,32 +1287,6 @@ impl Editor {
         }
         while at > 0 && !is_space(&self.text[before(&self.text, at)..at]) {
             at = before(&self.text, at);
-        }
-        at
-    }
-
-    /// Where a forward word delete stops (`wordRightRange`,
-    /// `composer_deletion.zig:138-164`): over the word characters the caret is
-    /// in front of, then over what separates them from the next word -- and
-    /// the far side of a block that starts at the caret, which is deleted
-    /// whole. The run of separators stops at a block rather than taking it.
-    ///
-    /// Upstream's word characters (`isWordCharacter`,
-    /// `text_boundaries.zig:71-77`): ASCII letters and digits, `_`, and
-    /// everything from `U+00C0` up. Not the whitespace words the moves use --
-    /// this key's own rule.
-    fn word_right_delete_end(&self) -> usize {
-        if let Some(end) = self.entities.step_over(self.cursor, Direction::Forward) {
-            return end;
-        }
-        let end = self.text.len();
-        let starts_block = |at: usize| self.entities.spans().iter().any(|span| span.start == at);
-        let mut at = self.cursor;
-        while at < end && !starts_block(at) && is_word(&self.text[at..after(&self.text, at)]) {
-            at = after(&self.text, at);
-        }
-        while at < end && !starts_block(at) && !is_word(&self.text[at..after(&self.text, at)]) {
-            at = after(&self.text, at);
         }
         at
     }
@@ -1424,14 +1364,37 @@ fn is_space(cluster: &str) -> bool {
     cluster.chars().all(char::is_whitespace)
 }
 
-/// Whether a grapheme cluster is a word character for the forward word delete
-/// (`isWordCharacter`, `text_boundaries.zig:71-77`), judged by its first
-/// scalar as upstream judges a rune.
-fn is_word(cluster: &str) -> bool {
-    cluster
-        .chars()
-        .next()
-        .is_some_and(|scalar| scalar == '_' || scalar.is_ascii_alphanumeric() || scalar >= '\u{c0}')
+/// At the start of a logical line, kill its preceding newline. A soft wrap
+/// is not a boundary. Shared by composer, amendment and question editors.
+pub(super) fn kill_start(text: &str, cursor: usize) -> usize {
+    let start = text[..cursor].rfind('\n').map_or(0, |at| at + 1);
+    if cursor == start {
+        start.saturating_sub(1)
+    } else {
+        start
+    }
+}
+
+/// macOS word edges, as in fx v0.0.20 text_boundaries.zig. Test only the
+/// grapheme's base, including on both sides of a potential apostrophe.
+pub(super) fn is_word_at(text: &str, at: usize) -> bool {
+    fn base(c: char) -> bool {
+        if c.is_ascii() {
+            return c == '_' || c.is_ascii_alphanumeric();
+        }
+        !c.is_control()
+            && !c.is_whitespace()
+            && !matches!(c, '\u{200b}' | '\u{feff}')
+            && !crate::markdown::unicode_classes::is_punctuation_or_symbol(u32::from(c))
+    }
+    let Some(c) = text[at..].chars().next() else {
+        return false;
+    };
+    if matches!(c, '\'' | '’') {
+        return text[before(text, at)..at].chars().next().is_some_and(base)
+            && text[after(text, at)..].chars().next().is_some_and(base);
+    }
+    base(c)
 }
 
 /// Upstream's paragraph boundaries, byte for byte (`text_boundaries.zig:79-147
@@ -1743,6 +1706,54 @@ mod tests {
     }
 
     #[test]
+    fn m25_kill_from_line_start_joins_one_break_and_can_be_undone() {
+        let mut draft = editor("한글\n\nnext");
+        draft.apply(Action::Home, 80);
+        let join = draft.apply(Action::KillToStart, 80).expect("line break");
+        assert_eq!(join.kind(), DeltaKind::Kill);
+        assert_eq!(join.removed(), "\n");
+        assert_eq!(draft.before_caret(), "한글\n");
+        draft.revert(&join);
+        assert_eq!(draft.text(), "한글\n\nnext");
+        draft.replay(&join);
+        draft.apply(Action::KillToStart, 80);
+        assert_eq!(draft.text(), "한글next");
+        assert_eq!(draft.before_caret(), "한글");
+    }
+
+    #[test]
+    fn m25_word_moves_and_deletes_share_macos_edges() {
+        for word in [
+            "don't",
+            "don’t",
+            "e\u{301}'s",
+            "半角_Ａ",
+            "µª²½①ー々\u{e000}",
+        ] {
+            for edge in [
+                "—", "🚀", "・", "\u{200b}", "\u{feff}", "™", "…", "\u{3000}", "🇺🇸", "❤️", "''",
+            ] {
+                let prefix = format!("abc{edge}");
+                let mut field = editor(&format!("{prefix}{word}"));
+                field.apply(Action::WordLeft, 80);
+                assert_eq!(field.before_caret(), prefix, "{word:?} {edge:?}");
+                field.apply(Action::WordRight, 80);
+                assert!(field.caret_at_end());
+                field.apply(Action::DeleteWordBackward, 80);
+                assert_eq!(field.text(), prefix);
+                field.apply(Action::Home, 80);
+                field.apply(Action::DeleteWordRight, 80);
+                assert_eq!(field.text(), edge);
+            }
+        }
+        for prefix in ["say '", "❤️'", "#️⃣'", "!\u{301}'", "⚠️'"] {
+            let mut field = editor(&format!("{prefix}hi'"));
+            field.apply(Action::WordLeft, 80);
+            assert_eq!(field.before_caret(), prefix);
+        }
+    }
+
+    #[test]
     fn a_word_move_goes_by_word_characters_and_over_a_block_whole() {
         // `horizontal_navigation.zig`'s own case (:190-216): `h\u{e9}llo.a_b`
         // is two words to a move, and a block is one stop.
@@ -1766,25 +1777,24 @@ mod tests {
     }
 
     #[test]
-    fn a_forward_word_delete_takes_the_word_and_what_separates_it_from_the_next() {
-        // `wordRightRange` (`composer_deletion.zig:138-164`): word characters
-        // are letters, digits, `_` and everything from U+00C0 up.
+    fn a_forward_word_delete_stops_at_the_same_edge_as_a_word_move() {
+        // fx v0.0.20 wordRightRange uses nextWordEnd, just like Alt+Right.
         let mut words = editor("foo_bar, baz");
         words.apply(Action::Home, 80);
         let delta = words.apply(Action::DeleteWordRight, 80).expect("an edit");
-        assert_eq!(words.text(), "baz");
+        assert_eq!(words.text(), ", baz");
         assert_eq!(delta.kind(), DeltaKind::Ordinary, "a deletion, not a kill");
-        // In front of punctuation, the punctuation and the gap go.
+        // In front of punctuation, the gap and the next word go.
         let mut dots = editor("a ... b");
         dots.apply(Action::Home, 80);
         dots.apply(Action::Right, 80);
         dots.apply(Action::DeleteWordRight, 80);
-        assert_eq!(dots.text(), "ab");
+        assert_eq!(dots.text(), "a");
         // Non-ASCII letters are word characters.
         let mut accented = editor("caf\u{e9} x");
         accented.apply(Action::Home, 80);
         accented.apply(Action::DeleteWordRight, 80);
-        assert_eq!(accented.text(), "x");
+        assert_eq!(accented.text(), " x");
         // At the end there is nothing to do, and nothing is recorded.
         let mut end = editor("x");
         assert!(end.apply(Action::DeleteWordRight, 80).is_none());
@@ -1936,7 +1946,7 @@ mod tests {
     }
 
     #[test]
-    fn a_forward_word_delete_takes_a_block_whole_and_stops_in_front_of_one() {
+    fn a_forward_word_delete_takes_a_block_whole_from_its_edge_or_the_gap_before_it() {
         let (mut editor, span) = with_block("ab ", "x\ny", " cd");
         // From the block's left edge: the whole block.
         editor.apply(Action::Home, 80);
@@ -1947,17 +1957,14 @@ mod tests {
         editor.apply(Action::DeleteWordRight, 80);
         assert_eq!(editor.text(), "ab  cd");
         assert!(editor.entities().is_empty());
-        // From in front of the gap before a block: the gap, not the block.
-        let (mut editor, span) = with_block("ab ", "x\ny", " cd");
+        // nextWordEnd skips the gap and steps over the whole block.
+        let (mut editor, _) = with_block("ab ", "x\ny", " cd");
         editor.apply(Action::Home, 80);
         editor.apply(Action::Right, 80);
         editor.apply(Action::Right, 80);
         editor.apply(Action::DeleteWordRight, 80);
-        assert_eq!(editor.entities().len(), 1);
-        assert_eq!(
-            editor.text().len(),
-            "ab ".len() + span.len() + " cd".len() - 1
-        );
+        assert!(editor.entities().is_empty());
+        assert_eq!(editor.text(), "ab cd");
     }
 
     #[test]

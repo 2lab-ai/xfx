@@ -166,8 +166,9 @@
 //!
 //! # A paste ends with its delivery
 //!
-//! **Input that arrives behind a paste's end marker in the same delivery is
-//! taken for the clipboard's, not the user's**, and it is not read as keys. A
+//! **Input behind a paste's end marker in the same delivery belongs to the
+//! clipboard.** An adjacent start marker joins another block. No suffix
+//! is read as keys. A
 //! *delivery* is everything the terminal had written by the time the loop
 //! found nothing more to read -- one read or many, since a read takes at most
 //! `super::event_loop::BURST_BYTES`, and across the 32-read cap of one turn --
@@ -217,18 +218,17 @@
 //! paste made soon after the first is kept and its newlines are content. Its
 //! bytes are a paste's -- inside it only the end marker is read, so another
 //! start marker is content, not a frame within a frame -- and its end marker
-//! settles it and starts a quarantine of its own. A paste with no end marker
-//! holds the input as content until one comes, as an unterminated paste does
-//! in fx (`paste_framing.zig:502-511@481104fd`) and at the base: a terminal
-//! writes one after every paste, and that closes whatever a clipboard opened.
+//! settles it and starts a quarantine of its own. Without an end marker,
+//! an explicit owner check can discard a composer or sign-in paste after
+//! 1000 ms of inactivity. A prompt that can answer a decision never expires.
 //!
-//! **Behind an end marker the markers are followed too.** There, in the
-//! delivery that carried the marker, a second paste's start marker is counted
-//! like every byte -- fx's rule, below -- and the paste it begins is dropped,
-//! as fx drops it; but it is dropped **to its own end marker**, past the
-//! settle and through the quarantine, and no quiet ends the quarantine while
-//! it is open, so a gap inside the second paste does not make its rest keys
-//! (fx reads that rest as keys). Nor does any quiet end it while a marker is
+//! **An immediately adjacent start marker continues the same paste.** This
+//! includes markers split over reads and interrupted by an empty check
+//! (fx v0.0.20 paste_framing.zig). A partial marker times out after 1000 ms,
+//! retaining the complete text and counting the suffix. Any intervening
+//! byte disqualifies a second block. We follow a rejected block through
+//! quarantine to its own end marker, so a gap never turns its tail into keys.
+//! Nor does any quiet end the quarantine while a marker is
 //! read past its first byte, or the rest of the marker would be typed and the
 //! paste after it read as keys: `ESC [` and the bytes after it hold it until
 //! the sequence is finished or broken, however many bytes that takes -- a
@@ -452,16 +452,12 @@ pub(crate) enum Action {
     Backspace,
     Delete,
     DeleteWordLeft,
-    /// Alt-Backspace: the word to the left by **word characters** -- letters,
-    /// digits, `_` and everything from `U+00C0` up -- and what separates it
-    /// from the caret (`delete_word_left`, `wordLeftRange`,
-    /// `composer_deletion.zig:103-136`). A deletion, not a kill. Not
-    /// [`Action::DeleteWordLeft`], which is `C-w`'s whitespace word and goes
-    /// to the kill slot (`delete_whitespace_word_left`, `shortcuts.zig:23`).
+    /// Ctrl/Alt+Backspace deletes to the preceding word start. Motion and
+    /// deletion share macOS word edges, including apostrophes inside words.
+    /// C-w ([`Action::DeleteWordLeft`]) still kills a whitespace token.
     DeleteWordBackward,
-    /// The word to the right of the caret and the gap after it: Alt-d, and
-    /// Delete with Alt or Ctrl (`escape_parser.zig` at `c1db919`, :175-180,
-    /// :251, :549). A deletion, not a kill (`composer_deletion.zig:138-164`).
+    /// Alt-d or Ctrl/Alt+Delete deletes through the next word's end.
+    /// Separators after that word stay in the draft.
     DeleteWordRight,
     KillToEnd,
     KillToStart,
@@ -621,6 +617,143 @@ pub(crate) enum Input {
     Report(super::theme::Mode),
 }
 
+/// A terminal key before its built-in binding is applied. A printable key is
+/// always graphic ASCII and is lowercased. Function keys are F1 through F12.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Key {
+    Char(u8),
+    Enter,
+    Tab,
+    Backspace,
+    Space,
+    Left,
+    Right,
+    Up,
+    Down,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    Delete,
+    Function(u8),
+}
+
+/// The physical chord, including modifiers lost by the fallback editor action.
+/// Reserved keys are still reported. The shortcut loader and dispatcher are
+/// responsible for refusing to rebind them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct Chord {
+    pub(crate) key: Key,
+    pub(crate) ctrl: bool,
+    pub(crate) alt: bool,
+    pub(crate) shift: bool,
+    pub(crate) super_key: bool,
+}
+
+impl Chord {
+    fn new(key: Key, mask: u8, meta: bool) -> Option<Self> {
+        // Caps/Num Lock are state. Hyper/Meta and a double ESC are ambiguous.
+        if meta || mask & 0x30 != 0 {
+            return None;
+        }
+        if matches!(
+            key,
+            Key::Char(_) | Key::Enter | Key::Tab | Key::Backspace | Key::Space
+        ) && mask & (CTRL | ALT | SUPER) == 0
+        {
+            return None;
+        }
+        Some(Self {
+            key,
+            ctrl: mask & CTRL != 0,
+            alt: mask & ALT != 0,
+            shift: mask & SHIFT != 0,
+            super_key: mask & SUPER != 0,
+        })
+    }
+
+    fn control(byte: u8) -> Option<Self> {
+        match byte {
+            // Backspace, Tab, LF and CR may each have come from a different key.
+            8 | 9 | 10 | 13 => None,
+            1..=26 => Self::new(Key::Char(b'a' - 1 + byte), CTRL, false),
+            _ => None,
+        }
+    }
+
+    fn kitty(code: u32, mask: u8, meta: bool) -> Option<Self> {
+        let key = match u8::try_from(code).ok()? {
+            13 => Key::Enter,
+            9 => Key::Tab,
+            127 => Key::Backspace,
+            b' ' => Key::Space,
+            byte if byte.is_ascii_graphic() => Key::Char(byte.to_ascii_lowercase()),
+            _ => return None,
+        };
+        Self::new(key, mask, meta)
+    }
+
+    fn navigation(letter: u8, mask: u8, meta: bool) -> Option<Self> {
+        let key = match letter {
+            b'A' => Key::Up,
+            b'B' => Key::Down,
+            b'C' => Key::Right,
+            b'D' => Key::Left,
+            b'H' => Key::Home,
+            b'F' => Key::End,
+            _ => return None,
+        };
+        Self::new(key, mask, meta)
+    }
+
+    fn tilde(code: u16, mask: u16, meta: bool) -> Option<Self> {
+        let key = match code {
+            1 | 7 => Key::Home,
+            3 => Key::Delete,
+            4 | 8 => Key::End,
+            5 => Key::PageUp,
+            6 => Key::PageDown,
+            11..=15 => Key::Function(u8::try_from(code - 10).ok()?),
+            17..=21 => Key::Function(u8::try_from(code - 11).ok()?),
+            23..=24 => Key::Function(u8::try_from(code - 12).ok()?),
+            _ => return None,
+        };
+        Self::new(key, mask.to_le_bytes()[0], meta)
+    }
+}
+
+/// Shell features are separate from editing actions: a modal must never
+/// interpret a profile shortcut or effort cycle as an approval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FeatureAction {
+    CycleEffort,
+}
+
+/// Metadata for the **last** event appended by this byte only. Earlier events
+/// can be a replayed Escape or a rejected sequence. No extra input events are
+/// emitted for shortcuts, so the original one-event-per-key bound still holds.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct KeyReport {
+    pub(crate) chord: Option<Chord>,
+    pub(crate) action: Option<FeatureAction>,
+}
+
+impl KeyReport {
+    fn from_chord(chord: Option<Chord>) -> Self {
+        let action = match chord {
+            Some(Chord {
+                key: Key::Char(b't'),
+                ctrl: true,
+                alt: false,
+                shift: false,
+                super_key: false,
+            }) => Some(FeatureAction::CycleEffort),
+            _ => None,
+        };
+        Self { chord, action }
+    }
+}
+
 /// The longest a sequence may be before the decoder stops trying to understand
 /// it (`escape_parser.zig:37,234-278`).
 ///
@@ -765,20 +898,21 @@ struct Quarantine {
 // Task 9's editor is the first caller.
 #[allow(dead_code)]
 pub(crate) struct Decoder {
+    chord: Option<Chord>,
     stage: Stage,
     /// The parameter and intermediate bytes of the `CSI` being read, without
     /// its final byte.
     params: Vec<u8>,
     pasting: bool,
+    last_paste_byte: Option<Instant>,
     /// How many bytes of [`PASTE_END`] have matched so far. The bytes
     /// themselves are known, so the count is the whole of the held prefix.
     matched: usize,
     /// How many bytes have arrived behind a paste's end marker in the delivery
     /// that carried it: `Some(0)` the moment the marker completes, and `None`
     /// again once that delivery is over ([`Self::end_delivery`]). While it is
-    /// `Some`, a byte is counted here and nothing else is done with it
-    /// (`end_candidate`'s `unsafe_suffix_bytes`, `paste_framing.zig:102-107
-    /// @481104fd`).
+    /// `Some`, an adjacent start marker can reopen the same frame. Other
+    /// bytes count as unsafe suffix and are never decoded as keys.
     behind: Option<usize>,
     /// What follows a paste once it is settled, until the input has been quiet
     /// for [`Self::PASTE_QUIET`]: a byte is counted here and nothing else is
@@ -839,12 +973,15 @@ impl Decoder {
     /// the end of is on the screen while it lasts, and a megabyte of it is a
     /// row or two rather than a row a turn.
     pub(crate) const PASTE_REPEAT: Duration = Duration::from_secs(1);
+    const PASTE_STALL: Duration = Duration::from_millis(1000);
 
     pub(crate) fn new() -> Self {
         Self {
+            chord: None,
             stage: Stage::Ground,
             params: Vec::new(),
             pasting: false,
+            last_paste_byte: None,
             matched: 0,
             behind: None,
             quarantine: None,
@@ -952,10 +1089,19 @@ impl Decoder {
     /// ([`Self::follow`]). A lone ESC held as a marker's first byte is dropped
     /// by the quiet, as the Escape key it was.
     pub(crate) fn end_delivery(&mut self, now: Instant) -> Delivery {
+        // A partial adjacent start marker may straddle reads and empty checks.
+        // If it stalls, keep the complete text and count its prefix as dropped.
+        if self.following > 0 && self.behind == Some(self.following) && !self.dropping_paste {
+            if !self.stalled(now) {
+                return Delivery::Quiet;
+            }
+            self.following = 0;
+        }
         // What a quarantine dropped before a paste's start marker ended it,
         // said here with the paste that followed or on its own.
         let owed = std::mem::take(&mut self.owed);
         if let Some(behind) = self.behind.take() {
+            self.last_paste_byte = None;
             let dropped = behind.saturating_add(owed);
             self.quarantine = Some(Quarantine {
                 unsaid: 0,
@@ -1001,19 +1147,52 @@ impl Decoder {
         self.owed_warning(now)
     }
 
+    fn stalled(&self, now: Instant) -> bool {
+        self.last_paste_byte
+            .is_some_and(|last| now.saturating_duration_since(last) >= Self::PASTE_STALL)
+    }
+
+    /// At a drained input check only, discard a stalled composer or sign-in
+    /// frame together with its bytes. Decision prompts retain the frame until
+    /// an end marker, so a delayed clipboard newline cannot approve anything.
+    pub(crate) fn expire_paste(
+        &mut self,
+        now: Instant,
+        capture: &mut super::paste::Capture,
+    ) -> bool {
+        if !self.pasting || !capture.expires() || !self.stalled(now) {
+            return false;
+        }
+        capture.reset();
+        self.pasting = false;
+        self.last_paste_byte = None;
+        self.matched = 0;
+        true
+    }
+
     /// Feeds one byte, in arrival order, appending whatever it completed.
-    pub(crate) fn feed(&mut self, byte: u8, now: Instant, out: &mut Vec<Input>) {
-        // Behind a paste's end marker, in the delivery that carried it: the
-        // byte is counted, and that is all. Not decoded, so not a key -- an
-        // Enter here is the clipboard's, whoever pressed it -- and not a
-        // marker either: a second end marker or a new paste's start is input
-        // behind this one's like any other (`paste_framing.zig:102-107,
-        // 527-546`, `app_input_runtime.zig:9399-9418@481104fd`).
+    /// The key report accompanies only the last event produced by this call.
+    pub(crate) fn feed(&mut self, byte: u8, now: Instant, out: &mut Vec<Input>) -> KeyReport {
+        self.chord = None;
+        self.feed_byte(byte, now, out);
+        if self.pasting() {
+            self.last_paste_byte = Some(now);
+        }
+        KeyReport::from_chord(self.chord.take())
+    }
+
+    fn feed_byte(&mut self, byte: u8, now: Instant, out: &mut Vec<Input>) {
+        // Only an exact start marker immediately after the end marker is
+        // a continuation. A mismatching suffix is still followed through
+        // quarantine, but none of its bytes can become keys.
         if let Some(behind) = self.behind.as_mut() {
             *behind = behind.saturating_add(1);
-            // Counted, and followed: a second paste begun here is being
-            // dropped until its own end marker, whenever that comes.
-            self.follow(byte);
+            let adjacent = *behind == PASTE_START.len();
+            if self.follow(byte) && adjacent {
+                self.behind = None;
+                self.dropping_paste = false;
+                self.pasting = true;
+            }
             return;
         }
         // And after the paste is settled, until the input has gone quiet: the
@@ -1059,7 +1238,7 @@ impl Decoder {
         // First, and before any stage is consulted: inside a paste there is
         // nothing to decode but the end marker.
         if self.pasting {
-            self.pasted(byte, out);
+            self.pasted(byte, |content| out.push(Input::PasteByte(content)));
             return;
         }
         // A bare ESC that has gone quiet is the Escape key, whatever arrives
@@ -1073,6 +1252,10 @@ impl Decoder {
             Stage::Csi { meta } => self.in_csi(byte, now, meta, out),
             Stage::Ss3 { meta } if carriable(byte) => {
                 self.stage = Stage::Ground;
+                self.chord = match byte {
+                    b'P'..=b'S' => Chord::new(Key::Function(1 + byte - b'P'), 0, meta),
+                    _ => Chord::navigation(byte, 0, meta),
+                };
                 out.push(Input::Action(ss3(byte, meta)));
             }
             // A byte no sequence can carry: the sequence is abandoned and the
@@ -1147,8 +1330,25 @@ impl Decoder {
         self.dropping_paste
     }
 
+    /// Route a frame's payload straight to its owner. In particular, secret
+    /// bytes never enter the ordinary event vector. A false result means the
+    /// caller must pass this byte to feed for framing or key decoding.
+    pub(crate) fn capture_byte(
+        &mut self,
+        byte: u8,
+        now: Instant,
+        capture: &mut super::paste::Capture,
+    ) -> bool {
+        if !self.pasting {
+            return false;
+        }
+        self.pasted(byte, |content| capture.byte(content));
+        self.last_paste_byte = Some(now);
+        true
+    }
+
     /// One byte between the paste markers.
-    fn pasted(&mut self, byte: u8, out: &mut Vec<Input>) {
+    fn pasted(&mut self, byte: u8, mut put: impl FnMut(u8)) {
         if byte == PASTE_END[self.matched] {
             self.matched += 1;
             if self.matched == PASTE_END.len() {
@@ -1166,13 +1366,13 @@ impl Decoder {
         // own -- pasted text carrying `ESC [ 2` immediately before the real end
         // marker is the case that needs this.
         for held in PASTE_END.iter().take(self.matched) {
-            out.push(Input::PasteByte(*held));
+            put(*held);
         }
         if byte == PASTE_END[0] {
             self.matched = 1;
         } else {
             self.matched = 0;
-            out.push(Input::PasteByte(byte));
+            put(byte);
         }
     }
 
@@ -1187,7 +1387,10 @@ impl Decoder {
             }
             // The closed control table. Everything it does not name is
             // `Ignore`, which is what keeps a control out of the text.
-            0x00..=0x1f | 0x7f => out.push(Input::Action(control(byte))),
+            0x00..=0x1f | 0x7f => {
+                self.chord = Chord::control(byte);
+                out.push(Input::Action(control(byte)));
+            }
             0x20..=0x7e => out.push(Input::Text(byte as char)),
             // A leading byte promises its continuations. Anything else up here
             // -- a stray continuation, an overlong lead, a byte no scalar
@@ -1212,6 +1415,14 @@ impl Decoder {
     /// alike behind the prefix but the two that begin a sequence, which keep
     /// it (`:502-514`), and the ESC, which sets it (`:552-555`).
     fn after_escape(&mut self, byte: u8, now: Instant, meta: bool, out: &mut Vec<Input>) {
+        if !matches!(byte, b'[' | b'O' | b']') && (b' '..=b'~').contains(&byte) {
+            let mask = if byte.is_ascii_uppercase() {
+                ALT | SHIFT
+            } else {
+                ALT
+            };
+            self.chord = Chord::kitty(u32::from(byte), mask, meta);
+        }
         match byte {
             b'[' => {
                 self.params.clear();
@@ -1358,7 +1569,7 @@ impl Decoder {
                         return;
                     }
                 }
-                let input = csi(&self.params, byte, meta);
+                let input = csi(&self.params, byte, meta, &mut self.chord);
                 if input == Input::Action(Action::PasteStart) {
                     self.pasting = true;
                     self.matched = 0;
@@ -1613,7 +1824,7 @@ fn control(byte: u8) -> Action {
 /// report where `kittyUnicodeKeyAction` does ([`kitty_key`]); the tilde keys,
 /// the paste markers and Shift-Tab read none (`:569`, `:620-636`, `:694-719`,
 /// `:723-725`).
-fn csi(params: &[u8], final_byte: u8, meta: bool) -> Input {
+fn csi(params: &[u8], final_byte: u8, meta: bool, chord: &mut Option<Chord>) -> Input {
     match final_byte {
         // The paste markers in their one spelling, then every tilde key --
         // Home `1` and rxvt's `7`, Delete `3`, End `4` and rxvt's `8`, the
@@ -1623,17 +1834,18 @@ fn csi(params: &[u8], final_byte: u8, meta: bool) -> Input {
         b'~' => match params {
             b"200" => Input::Action(Action::PasteStart),
             b"201" => Input::Action(Action::PasteEnd),
-            _ => tilde_report(params, meta),
+            _ => tilde_report(params, meta, chord),
         },
         // The cursor keys, bare or with one modifier.
         b'A' | b'B' | b'C' | b'D' | b'H' | b'F' => {
             let Some(mask) = modifier(params) else {
                 return Input::Action(Action::Ignore);
             };
+            *chord = Chord::navigation(final_byte, mask, meta);
             Input::Action(cursor(final_byte, prefixed(mask, meta)))
         }
         // Kitty's spelling of a key report.
-        b'u' => report(params, meta),
+        b'u' => report(params, meta, chord),
         // Shift-Tab, bare or with a modifier (`escape_parser.zig:569`,
         // `:723-725`): upstream reads any modifier as the same key, and a
         // modifier field of `1` -- none at all -- is not a spelling it has.
@@ -1722,7 +1934,7 @@ fn cursor(letter: u8, mask: u8) -> Action {
 /// report means: a field upstream would fold into a number from a spelling no
 /// terminal emits -- a leading zero, a modifier of `0`, a third `;` field --
 /// is [`Action::Ignore`] here, for the reason [`csi`] gives.
-fn report(params: &[u8], meta: bool) -> Input {
+fn report(params: &[u8], meta: bool, chord: &mut Option<Chord>) -> Input {
     let ignore = Input::Action(Action::Ignore);
     let mut fields = params.split(|byte| *byte == b';');
     let (Some(code), modifier, None) = (fields.next(), fields.next(), fields.next()) else {
@@ -1742,7 +1954,10 @@ fn report(params: &[u8], meta: bool) -> Input {
         return ignore;
     };
     match event {
-        None | Some(b"1" | b"2") => kitty_key(code, mask, meta),
+        None | Some(b"1" | b"2") => {
+            *chord = Chord::kitty(code, mask, meta);
+            kitty_key(code, mask, meta)
+        }
         Some(_) => ignore,
     }
 }
@@ -1769,7 +1984,7 @@ fn report(params: &[u8], meta: bool) -> Input {
 /// The paste markers are not read here: [`csi`] matches them as bytes first, so
 /// `CSI 0200 ~` is the number 200, which is no key, as it is upstream
 /// (`digit_count == 3`, `:625-626`).
-fn tilde_report(params: &[u8], meta: bool) -> Input {
+fn tilde_report(params: &[u8], meta: bool, chord: &mut Option<Chord>) -> Input {
     let ignore = Input::Action(Action::Ignore);
     let mut fields = params.split(|byte| *byte == b';');
     let (Some(key), modifier, code, None) =
@@ -1789,8 +2004,10 @@ fn tilde_report(params: &[u8], meta: bool) -> Input {
     let modifiers = modifier.saturating_sub(1);
     if code.is_some() {
         let [low, _] = modifiers.to_le_bytes();
+        *chord = Chord::kitty(u32::from(keycode), low, meta);
         return kitty_key(u32::from(keycode), low, meta);
     }
+    *chord = Chord::tilde(key, modifiers, meta);
     tilde_key(key, modifiers)
 }
 
@@ -2156,7 +2373,7 @@ fn kitty_key(code: u32, modifiers: u8, meta: bool) -> Input {
     if code == 127 && mods & SUPER != 0 {
         return Input::Action(Action::KillToStart);
     }
-    if code == 127 && mods & ALT != 0 {
+    if code == 127 && mods & (ALT | CTRL) != 0 {
         return Input::Action(Action::DeleteWordBackward);
     }
     match code {
@@ -2282,9 +2499,200 @@ mod tests {
     /// a character instead fails loudly rather than comparing unequal to some
     /// action by accident.
     fn csi(params: &[u8], final_byte: u8) -> Action {
-        match super::csi(params, final_byte, false) {
+        match super::csi(params, final_byte, false, &mut None) {
             Input::Action(action) => action,
             other => panic!("{params:?} {final_byte:?} decoded to {other:?}, not an action"),
+        }
+    }
+
+    #[test]
+    fn m25_backspace_protocols_prioritize_super_then_delete_one_word() {
+        for wire in [
+            b"\x1b[127;5u".as_slice(),
+            b"\x1b[127;5:2u",
+            b"\x1b[27;5;127~",
+            b"\x1b[127;7u",
+        ] {
+            assert_eq!(
+                decode(wire),
+                [Input::Action(Action::DeleteWordBackward)],
+                "{wire:?}"
+            );
+        }
+        for wire in [
+            b"\x1b[127;9u".as_slice(),
+            b"\x1b[127;13u",
+            b"\x1b[27;9;127~",
+            b"\x15",
+        ] {
+            assert_eq!(decode(wire), [Input::Action(Action::KillToStart)]);
+        }
+        assert_eq!(decode(b"\x17"), [Input::Action(Action::DeleteWordLeft)]);
+        assert_eq!(decode(b"\x1b[127;5:3u"), [Input::Action(Action::Ignore)]);
+    }
+
+    fn m25_keys(wire: &[u8]) -> Vec<KeyReport> {
+        let now = Instant::now();
+        let mut decoder = Decoder::new();
+        let mut events = Vec::new();
+        wire.iter()
+            .filter_map(|&byte| {
+                let before = events.len();
+                let key = decoder.feed(byte, now, &mut events);
+                if key != KeyReport::default() {
+                    assert!(events.len() > before);
+                    assert!(matches!(events.last(), Some(Input::Action(_))));
+                    Some(key)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn m25_chords_keep_modifiers_and_ctrl_t_has_a_dedicated_action() {
+        for spelling in [
+            b"\x14".as_slice(),
+            b"\x1b[116;5u",
+            b"\x1b[27;5;84~",
+            b"\x1b[116;69:2u",
+        ] {
+            assert_eq!(
+                m25_keys(spelling),
+                [KeyReport {
+                    action: Some(FeatureAction::CycleEffort),
+                    chord: Some(Chord {
+                        key: Key::Char(b't'),
+                        ctrl: true,
+                        alt: false,
+                        shift: false,
+                        super_key: false
+                    }),
+                }]
+            );
+        }
+        for (wire, key, ctrl, alt, shift, super_key) in [
+            (
+                b"\x1b[70;10u".as_slice(),
+                Key::Char(b'f'),
+                false,
+                false,
+                true,
+                true,
+            ),
+            (b"\x1b[27;9;47~", Key::Char(b'/'), false, false, false, true),
+            (b"\x1bQ", Key::Char(b'q'), false, true, true, false),
+            (b"\x1b ", Key::Space, false, true, false, false),
+            (b"\x1b[1;6D", Key::Left, true, false, true, false),
+            (b"\x1b[3;5~", Key::Delete, true, false, false, false),
+            (b"\x1b[127;5u", Key::Backspace, true, false, false, false),
+            (b"\x1bOP", Key::Function(1), false, false, false, false),
+            (b"\x1b[24;3~", Key::Function(12), false, true, false, false),
+            (b"\x1b[F", Key::End, false, false, false, false),
+            (b"\x03", Key::Char(b'c'), true, false, false, false),
+        ] {
+            assert_eq!(
+                m25_keys(wire),
+                [KeyReport {
+                    action: None,
+                    chord: Some(Chord {
+                        key,
+                        ctrl,
+                        alt,
+                        shift,
+                        super_key
+                    })
+                }],
+                "{wire:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn m25_no_chord_for_paste_typing_releases_prefixes_or_terminal_reports() {
+        for wire in [
+            b"tT! \t\r\n\x08\x7f\x1c\x1d\x1e\x1f".as_slice(),
+            b"\x1b[116;5:3u",
+            b"\x1b[116;5:4u",
+            b"\x1b[116;2u",
+            b"\x1b[116;21u",
+            b"\x1b[116;37u",
+            b"\x1b\x1b[116;5u",
+            b"\x1b\x1b[1;5D",
+            b"\x1b\x1bz",
+            b"\x1b[200~\x14\x1b[116;5u\x1b[201~\x14",
+            b"\x1b]52;c;test\x07\x1b[?997;1n",
+            b"\x1b[116;5;1u",
+            b"\x1b[116;2560u",
+            b"\x1b[9999999;5u",
+        ] {
+            assert!(m25_keys(wire).is_empty(), "{wire:?}");
+        }
+        assert_eq!(m25_keys(b"\x03x\x1b[200~\x03\x1b[201~").len(), 1);
+    }
+
+    #[test]
+    fn m25_stalled_marker_finishes_complete_content_and_discards_its_suffix() {
+        let now = Instant::now();
+        let mut decoder = Decoder::new();
+        let mut out = Vec::new();
+        fed(&mut decoder, b"\x1b[200~new\x1b[201~\x1b[2", now, &mut out);
+        assert_eq!(deliver_at(&mut decoder, &mut out, now), Delivery::Quiet);
+        assert_eq!(
+            deliver_at(&mut decoder, &mut out, now + Duration::from_millis(999)),
+            Delivery::Quiet
+        );
+        let end = now + Duration::from_secs(1);
+        assert_eq!(
+            deliver_at(&mut decoder, &mut out, end),
+            Delivery::Pasted { dropped: 3 }
+        );
+        assert_eq!(out, kept_new());
+        fed(&mut decoder, b"00~\r", end, &mut out);
+        assert_eq!(out, kept_new());
+        deliver_at(&mut decoder, &mut out, end);
+        deliver_at(&mut decoder, &mut out, end + Decoder::PASTE_QUIET);
+        decoder.feed(b'x', end + Decoder::PASTE_QUIET, &mut out);
+        assert_eq!(out.last(), Some(&Input::Text('x')));
+    }
+
+    #[test]
+    fn m25_adjacent_frames_are_one_delivery_even_when_the_start_is_split() {
+        for cut in 1..=PASTE_START.len() {
+            let now = Instant::now();
+            let mut decoder = Decoder::new();
+            let mut out = Vec::new();
+            fed(&mut decoder, b"\x1b[200~a\x1b[201~", now, &mut out);
+            fed(&mut decoder, &PASTE_START[..cut], now, &mut out);
+            assert_eq!(
+                deliver_at(&mut decoder, &mut out, now),
+                Delivery::Quiet,
+                "cut {cut}"
+            );
+            let later = now + Duration::from_millis(999);
+            fed(&mut decoder, &PASTE_START[cut..], later, &mut out);
+            fed(
+                &mut decoder,
+                b"\r\x03\x1b[201~\x1b[200~b\x1b[201~\r",
+                later,
+                &mut out,
+            );
+            assert_eq!(
+                deliver_at(&mut decoder, &mut out, later),
+                Delivery::Pasted { dropped: 1 }
+            );
+            assert_eq!(
+                out,
+                [
+                    Input::Action(Action::PasteStart),
+                    Input::PasteByte(b'a'),
+                    Input::PasteByte(b'\r'),
+                    Input::PasteByte(3),
+                    Input::PasteByte(b'b'),
+                    Input::Action(Action::PasteEnd)
+                ]
+            );
         }
     }
 
@@ -5604,13 +6012,8 @@ mod tests {
 
     #[test]
     fn a_second_paste_begun_behind_the_first_s_end_marker_stays_dropped_across_a_gap() {
-        // The same hole one step earlier: a second paste whose start marker
-        // arrives in the delivery that ended the first is counted there, fx's
-        // rule (`paste_framing.zig:102-107,527-546@481104fd`), and so it was
-        // never followed -- a gap of `PASTE_QUIET` in its middle ended the
-        // quarantine and the rest of it was read as keys. Its frame is
-        // followed through the count: the second paste is dropped, as fx drops
-        // it, to its own end marker, and only then can the input go quiet.
+        // The intervening y disqualifies this frame as a continuation.
+        // A gap inside the rejected frame must never turn its tail into keys.
         let t0 = Instant::now();
         let ms = Duration::from_millis(1);
         let quiet = Decoder::PASTE_QUIET;
@@ -5618,13 +6021,13 @@ mod tests {
         let mut out = Vec::new();
         fed(
             &mut decoder,
-            b"\x1b[200~new\x1b[201~\x1b[200~ab",
+            b"\x1b[200~new\x1b[201~y\x1b[200~ab",
             t0,
             &mut out,
         );
         assert_eq!(
             deliver_at(&mut decoder, &mut out, t0),
-            Delivery::Pasted { dropped: 8 }
+            Delivery::Pasted { dropped: 9 }
         );
         for at in [t0 + quiet, t0 + quiet * 2, t0 + quiet * 3] {
             deliver_at(&mut decoder, &mut out, at);
@@ -5671,7 +6074,7 @@ mod tests {
         let mut out = Vec::new();
         fed(
             &mut decoder,
-            b"\x1b[200~new\x1b[201~\x1b[200~ab",
+            b"\x1b[200~new\x1b[201~y\x1b[200~ab",
             t0,
             &mut out,
         );
@@ -5690,10 +6093,8 @@ mod tests {
     }
 
     #[test]
-    fn a_start_marker_split_across_the_settle_is_followed_into_the_quarantine() {
-        // `ESC [ 2 0` behind the end marker, the delivery's end, a quiet, then
-        // `0 ~`: the marker is whole in the quarantine, where it begins a
-        // paste, and nothing of it or after it is typed.
+    fn an_adjacent_start_marker_split_across_drains_continues_the_same_paste() {
+        // A marker with no other suffix keeps the original delivery open.
         let t0 = Instant::now();
         let ms = Duration::from_millis(1);
         let quiet = Decoder::PASTE_QUIET;
@@ -5707,10 +6108,10 @@ mod tests {
         fed(&mut decoder, b"0~ab\r\x1b[201~", t0 + quiet * 4, &mut out);
         deliver_at(&mut decoder, &mut out, t0 + quiet * 4 + ms);
         assert!(!any_key(&out), "the split marker let keys through: {out:?}");
-        let mut second = vec![Input::Action(Action::PasteStart)];
-        second.extend(paste_bytes(b"ab\r"));
-        second.push(Input::Action(Action::PasteEnd));
-        assert_eq!(out, kept_new_then(&second));
+        let mut expected = vec![Input::Action(Action::PasteStart)];
+        expected.extend(paste_bytes(b"newab\r"));
+        expected.push(Input::Action(Action::PasteEnd));
+        assert_eq!(out, expected);
     }
 
     #[test]
@@ -6009,12 +6410,12 @@ mod tests {
         let mut decoder = Decoder::new();
         let now = Instant::now();
         let mut out = Vec::new();
-        for byte in b"\x1b[200~new\x1b[201~\x1b[" {
+        for byte in b"\x1b[200~new\x1b[201~y\x1b[" {
             decoder.feed(*byte, now, &mut out);
         }
         assert_eq!(
             deliver(&mut decoder, &mut out),
-            Delivery::Pasted { dropped: 2 }
+            Delivery::Pasted { dropped: 3 }
         );
         assert_eq!(
             out,
@@ -6040,11 +6441,9 @@ mod tests {
     }
 
     #[test]
-    fn a_second_paste_in_the_delivery_that_ended_the_first_is_not_taken() {
-        // Its start marker arrives behind the first one's end marker, so it is
-        // counted like any byte there: no second `PasteStart`, none of its
-        // bytes, and its own end marker no second `PasteEnd`.
-        let behind = b"\x1b[200~two\x1b[201~\r";
+    fn a_nonadjacent_second_paste_in_the_same_delivery_is_not_taken() {
+        // The y before the next start marker rejects the entire suffix.
+        let behind = b"y\x1b[200~two\x1b[201~\r";
         let mut bytes = b"\x1b[200~new\x1b[201~".to_vec();
         bytes.extend(behind);
         let (out, delivery) = delivered(&[&bytes]);

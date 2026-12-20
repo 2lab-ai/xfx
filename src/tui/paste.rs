@@ -72,6 +72,8 @@
 
 use std::sync::Arc;
 
+use zeroize::{Zeroize, Zeroizing};
+
 use super::transcript;
 
 /// The most codepoints a paste may put in the composer before it is shown as a
@@ -107,22 +109,134 @@ pub(crate) fn fits(draft: usize, retained: usize, more: usize) -> bool {
     draft.saturating_add(retained).saturating_add(more) <= MAX_PASTE_BYTES
 }
 
+/// The surface that owned the keyboard when the opening marker arrived.
+/// An inactive capture has no owner. A decision prompt owns and drops every
+/// byte, including digits, Enter and bytes that resemble shortcuts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PasteOwner {
+    Composer,
+    DecisionPrompt,
+    QuestionFreeform,
+    ApprovalAmendment,
+    // Auth fields are connected by the shell when the picker is available.
+    #[allow(dead_code)]
+    AuthCode,
+    #[allow(dead_code)]
+    AuthPicker,
+}
+
+impl PasteOwner {
+    fn secret(self) -> bool {
+        matches!(self, Self::AuthCode | Self::AuthPicker)
+    }
+
+    fn filter(self, byte: u8) -> Option<u8> {
+        match self {
+            Self::DecisionPrompt => None,
+            Self::QuestionFreeform if byte == b'\t' => Some(b' '),
+            Self::AuthCode | Self::AuthPicker => (byte >= 32 && byte != 127).then_some(byte),
+            _ => accepted(byte).then_some(byte),
+        }
+    }
+}
+
+/// One bounded capture, reused by the composer and both decision editors.
+/// A secret has all its space reserved before the first byte. No growth
+/// ever frees a partly filled secret buffer, and Drop wipes even on unwind.
+#[derive(Default)]
+pub(crate) struct Capture {
+    owner: Option<PasteOwner>,
+    buffer: Zeroizing<Vec<u8>>,
+    limit: usize,
+    overflow: bool,
+}
+
+impl std::fmt::Debug for Capture {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.debug_struct("Capture")
+            .field("owner", &self.owner)
+            .field("overflow", &self.overflow)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Capture {
+    pub(crate) fn begin(&mut self, owner: PasteOwner, limit: usize) {
+        self.reset();
+        self.owner = Some(owner);
+        self.limit = limit.min(MAX_PASTE_BYTES);
+        if owner.secret() {
+            self.buffer.reserve_exact(self.limit);
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.owner = None;
+        self.overflow = false;
+        self.limit = 0;
+        self.buffer.zeroize();
+    }
+
+    pub(crate) fn byte(&mut self, byte: u8) {
+        let Some(byte) = self.owner.and_then(|owner| owner.filter(byte)) else {
+            return;
+        };
+        if self.buffer.len() >= self.limit {
+            self.overflow = true;
+        } else {
+            self.buffer.push(byte);
+        }
+    }
+
+    pub(crate) fn expires(&self) -> bool {
+        self.owner
+            .is_some_and(|owner| owner == PasteOwner::Composer || owner.secret())
+    }
+
+    /// No stale end marker can transfer bytes to a new editor. An abandoned
+    /// frame is empty and an oversized one is refused in full.
+    pub(super) fn take_text(&mut self, owner: PasteOwner) -> Result<Zeroizing<Vec<u8>>, Refusal> {
+        if owner.secret() || self.owner != Some(owner) {
+            self.reset();
+            return Ok(Zeroizing::default());
+        }
+        let bytes = std::mem::take(&mut self.buffer);
+        let overflow = self.overflow;
+        self.reset();
+        if overflow {
+            Err(Refusal::Oversized)
+        } else {
+            Ok(bytes)
+        }
+    }
+
+    /// Synchronous access only. Validation, cancellation, overflow, replacement
+    /// and panic all release the same wiping guard without a lossy text copy.
+    #[allow(dead_code)]
+    pub(crate) fn finish_secret<T>(
+        &mut self,
+        expected: PasteOwner,
+        read: impl FnOnce(&str) -> T,
+    ) -> Option<T> {
+        let allowed = expected.secret() && self.owner == Some(expected) && !self.overflow;
+        let bytes = std::mem::take(&mut self.buffer);
+        self.reset();
+        if !allowed || bytes.is_empty() {
+            return None;
+        }
+        std::str::from_utf8(&bytes).ok().map(read)
+    }
+
+    #[cfg(test)]
+    pub(super) fn captured(&self) -> (usize, bool) {
+        (self.buffer.len(), self.overflow)
+    }
+}
+
 /// The paste being framed, and the numbers this session has spent.
 #[derive(Debug, Default)]
 pub(crate) struct Paste {
-    /// The bytes of the paste that is arriving, filtered as they arrive.
-    ///
-    /// Bytes rather than a `String`: a paste is whatever the terminal sends,
-    /// and [`accepted`] passes every byte above `0x7f` without knowing whether
-    /// the sequence they form is a scalar. It becomes text once, at
-    /// [`Paste::finish`], where an incomplete scalar can be replaced rather
-    /// than dropping the rest of the paste with it.
-    buffer: Vec<u8>,
-    /// Why the paste that is arriving has already been refused, if it has.
-    ///
-    /// Set the moment a byte does not fit and cleared by the next
-    /// [`Paste::begin`], because a paste can be abandoned mid-frame.
-    refused: Option<Refusal>,
+    pub(crate) capture: Capture,
     /// The id the last collapsed block took.
     ///
     /// **The session's one allocator.** A paste spends the next number here and
@@ -204,31 +318,12 @@ impl Paste {
     /// the end marker with everything else the panel does not bind -- and the
     /// next `begin` is the one moment at which the buffer is certainly stale.
     pub(crate) fn begin(&mut self) {
-        self.buffer.clear();
-        self.refused = None;
+        self.capture.begin(PasteOwner::Composer, MAX_PASTE_BYTES);
     }
 
     /// One byte from between the markers.
     pub(crate) fn byte(&mut self, byte: u8) {
-        if !accepted(byte) {
-            return;
-        }
-        // **A bound on this buffer, and nothing else.** A terminal can hand
-        // this function bytes for as long as it likes, so the buffer needs a
-        // ceiling of its own -- but whether the paste is *admitted* is not a
-        // question that can be answered here. It depends on what the paste
-        // becomes when it is decoded, which is not known until it is whole
-        // ([`Self::finish`]): a byte that is not UTF-8 trebles on its way to
-        // being text.
-        //
-        // What that costs is transient: the draft, its blocks and this buffer
-        // can each be at the cap at once while a paste is arriving, so peak
-        // memory during one is a small multiple of it rather than the cap.
-        if self.buffer.len() >= MAX_PASTE_BYTES {
-            self.refused = Some(Refusal::Oversized);
-            return;
-        }
-        self.buffer.push(byte);
+        self.capture.byte(byte);
     }
 
     /// The paste is over: what the composer should be given.
@@ -253,13 +348,13 @@ impl Paste {
         retained: usize,
         paths: impl FnOnce(&str) -> bool,
     ) -> Pasted {
-        let bytes = std::mem::take(&mut self.buffer);
+        let bytes = match self.capture.take_text(PasteOwner::Composer) {
+            Ok(bytes) => bytes,
+            Err(refusal) => return Pasted::Refused(refusal),
+        };
         // Lossy rather than strict: a paste in an encoding this session does
         // not read must not be lost whole to one bad byte.
         let text = transcript::normalize(&String::from_utf8_lossy(&bytes));
-        if let Some(refusal) = self.refused {
-            return Pasted::Refused(refusal);
-        }
         if paths(&text) {
             return Pasted::Paths(text);
         }
@@ -274,7 +369,6 @@ impl Paste {
             if fits(draft, retained, text.len()) {
                 return Pasted::Inline(text);
             }
-            self.refused = Some(Refusal::Oversized);
             return Pasted::Refused(Refusal::Oversized);
         }
 
@@ -283,7 +377,6 @@ impl Paste {
         // and a recall that expands the wrong paste -- or a number that
         // saturates, which is the same collision spelled differently.
         let Some(id) = self.next.checked_add(1) else {
-            self.refused = Some(Refusal::Unnumbered);
             return Pasted::Refused(Refusal::Unnumbered);
         };
         // Counted in **lines of text**, so a block ending in a newline is not
@@ -294,7 +387,6 @@ impl Paste {
         // the prompt is the draft plus what its blocks hold -- this paste's own
         // text included, and its name is in the draft half of that sum.
         if !fits(draft.saturating_add(summary.len()), retained, text.len()) {
-            self.refused = Some(Refusal::Oversized);
             return Pasted::Refused(Refusal::Oversized);
         }
         // The number is spent only now, so a refused paste does not make the
@@ -333,6 +425,123 @@ pub(crate) fn summary(id: u32, lines: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn m25_secret_payload_bypasses_the_keyboard_event_queue() {
+        use super::super::input::{Action, Decoder, Delivery, Input, KeyReport};
+        use std::time::Instant;
+        let now = Instant::now();
+        let mut decoder = Decoder::new();
+        let mut capture = Capture::default();
+        let mut events = Vec::new();
+        for &byte in b"\x1b[200~" {
+            decoder.feed(byte, now, &mut events);
+        }
+        capture.begin(PasteOwner::AuthPicker, 32);
+        for &byte in b"ab\x14\x1b[201~\x1b[200~cd\r\x1b[201~1\r" {
+            if !decoder.capture_byte(byte, now, &mut capture) {
+                assert_eq!(decoder.feed(byte, now, &mut events), KeyReport::default());
+            }
+        }
+        assert_eq!(events, [Input::Action(Action::PasteStart)]);
+        assert_eq!(decoder.end_delivery(now), Delivery::Pasted { dropped: 2 });
+        assert_eq!(
+            capture.finish_secret(PasteOwner::AuthPicker, |text| text == "abcd"),
+            Some(true)
+        );
+        assert!(capture.buffer.is_empty());
+    }
+
+    #[test]
+    fn m25_secret_capture_filters_controls_never_grows_and_wipes_every_exit() {
+        for owner in [PasteOwner::AuthCode, PasteOwner::AuthPicker] {
+            let mut capture = Capture::default();
+            capture.begin(owner, 4);
+            let allocation = capture.buffer.as_ptr();
+            for byte in b"\t\rs\n\x03a\x7ff\x1be" {
+                capture.byte(*byte);
+            }
+            assert_eq!(allocation, capture.buffer.as_ptr());
+            assert!(!format!("{capture:?}").contains("safe"));
+            assert_eq!(
+                capture.finish_secret(owner, |value| value == "safe"),
+                Some(true)
+            );
+            assert_eq!(capture.owner, None);
+            assert!(capture.buffer.is_empty());
+            for bytes in [b"abcde".as_slice(), b"\xff", b"\t\r\n"] {
+                capture.begin(owner, 4);
+                for byte in bytes {
+                    capture.byte(*byte);
+                }
+                assert_eq!(capture.finish_secret(owner, |_| true), None);
+                assert_eq!(capture.owner, None);
+                assert!(capture.buffer.is_empty());
+            }
+            capture.begin(owner, 4);
+            capture.byte(b'x');
+            capture.begin(PasteOwner::Composer, 8);
+            assert!(capture.buffer.is_empty());
+            capture.byte(b'y');
+            assert_eq!(capture.finish_secret(owner, |_| true), None);
+            assert!(capture.buffer.is_empty());
+        }
+    }
+
+    #[test]
+    fn m25_stall_is_one_second_since_last_byte_and_never_releases_decision_keys() {
+        use super::super::input::{Action, Decoder, Input};
+        use std::time::{Duration, Instant};
+        for owner in [
+            PasteOwner::Composer,
+            PasteOwner::AuthPicker,
+            PasteOwner::AuthCode,
+            PasteOwner::DecisionPrompt,
+            PasteOwner::QuestionFreeform,
+            PasteOwner::ApprovalAmendment,
+        ] {
+            let mut decoder = Decoder::new();
+            let mut capture = Capture::default();
+            let mut events = Vec::new();
+            let now = Instant::now();
+            let ms = Duration::from_millis(1);
+            for byte in b"\x1b[200~" {
+                decoder.feed(*byte, now, &mut events);
+            }
+            assert_eq!(events, [Input::Action(Action::PasteStart)]);
+            capture.begin(owner, 32);
+            let last = now + ms * 750;
+            for byte in b"text\x1b[2" {
+                decoder.feed(*byte, last, &mut events);
+            }
+            for event in events.drain(..) {
+                if let Input::PasteByte(byte) = event {
+                    capture.byte(byte);
+                }
+            }
+            assert!(!decoder.expire_paste(last + ms * 999, &mut capture));
+            let stalled = last + ms * 1000;
+            let expires = matches!(
+                owner,
+                PasteOwner::Composer | PasteOwner::AuthCode | PasteOwner::AuthPicker
+            );
+            assert_eq!(decoder.expire_paste(stalled, &mut capture), expires);
+            assert_eq!(decoder.pasting(), !expires);
+            if expires {
+                assert_eq!(capture.owner, None);
+                assert!(capture.buffer.is_empty());
+                decoder.feed(b'x', stalled, &mut events);
+                assert_eq!(events, [Input::Text('x')]);
+            } else {
+                for byte in b"1\r" {
+                    decoder.feed(*byte, stalled, &mut events);
+                }
+                assert!(events
+                    .iter()
+                    .all(|event| matches!(event, Input::PasteByte(_))));
+            }
+        }
+    }
 
     #[test]
     fn a_paste_naming_an_image_is_handed_over_whole_and_spends_no_number() {
