@@ -182,7 +182,8 @@ pub(crate) struct HelpMenu {
     /// scrolls only when the mark reaches an edge (`list_window.zig:50-62`).
     window_start: usize,
     /// The composer's text.
-    query: String,
+    navigation: super::menu_frame::Navigation,
+    hits: Vec<Option<super::fuzzy_match::Match>>,
 }
 
 impl HelpMenu {
@@ -201,7 +202,8 @@ impl HelpMenu {
             category: None,
             selected: 0,
             window_start: 0,
-            query: query.to_string(),
+            navigation: super::menu_frame::Navigation::new(query),
+            hits: registry.iter().map(|spec| found(spec, query)).collect(),
         }
     }
 
@@ -212,10 +214,16 @@ impl HelpMenu {
     /// edit at `app_input_runtime.zig:2935-2938`); a keystroke that left the
     /// text alone -- a caret move -- leaves both where they were.
     pub(crate) fn set_query(&mut self, query: &str) {
-        if self.query != query {
-            self.query = query.to_string();
+        let navigation = super::menu_frame::Navigation::new(query);
+        if self.navigation != navigation {
             self.reset();
         }
+        self.navigation = navigation;
+        self.hits = self
+            .registry
+            .iter()
+            .map(|spec| found(spec, query))
+            .collect();
     }
 
     /// Where the mark and the window are, for [`Self::keep`].
@@ -284,25 +292,24 @@ impl HelpMenu {
     /// What the catalog lists: the active tab's commands -- every tab's, in
     /// category order, on `All` -- that the search finds.
     fn items(&self) -> Vec<&'static SlashSpec> {
-        let words: Vec<String> = self
-            .query
-            .split([' ', '\t', '\r', '\n'])
-            .filter(|word| !word.is_empty())
-            .map(str::to_ascii_lowercase)
-            .collect();
         let categories = match self.category {
             Some(index) => &SLASH_CATEGORIES[index..=index],
             None => SLASH_CATEGORIES,
         };
-        let registry = self.registry;
-        categories
+        let items: Vec<_> = categories
             .iter()
             .flat_map(|category| {
-                registry
+                self.registry
                     .iter()
-                    .filter(move |spec| spec.category == *category)
+                    .enumerate()
+                    .filter(move |(_, spec)| spec.category == *category)
             })
-            .filter(|spec| found(spec, &words))
+            .collect();
+        let filter = super::fuzzy_match::Filter::new(|i: usize| self.hits[items[i].0], items.len());
+        items
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (_, spec))| filter.keeps(i).then_some(*spec))
             .collect()
     }
 
@@ -511,14 +518,12 @@ fn description_column(items: &[&SlashSpec], cols: u16) -> usize {
     (indent + widest + COLUMN_GAP).min(width)
 }
 
-/// Whether every word of the search is somewhere in `spec`.
-fn found(spec: &SlashSpec, words: &[String]) -> bool {
-    words.iter().all(|word| {
-        [spec.name, spec.summary, spec.category]
-            .into_iter()
-            .chain(spec.aliases.iter().copied())
-            .any(|text| text.to_ascii_lowercase().contains(word.as_str()))
-    })
+fn found(spec: &SlashSpec, query: &str) -> Option<super::fuzzy_match::Match> {
+    use super::fuzzy_match::{of, Field};
+    let mut fields = vec![Field::name(spec.name)];
+    fields.extend(spec.aliases.iter().map(|s| Field::name(*s)));
+    fields.extend([Field::text(spec.summary), Field::text(spec.category)]);
+    of(query, &fields)
 }
 
 /// The rows a screen `terminal_rows` tall gives the catalog when its composer
@@ -1068,5 +1073,10 @@ mod tests {
         ] {
             assert_eq!(HelpAction::of(typing), None, "{typing:?}");
         }
+    }
+
+    #[test]
+    fn p6_help_finds_model_by_name_letters() {
+        assert_eq!(names(&HelpMenu::open("mdl")), ["/model"]);
     }
 }

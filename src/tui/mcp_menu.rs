@@ -167,14 +167,6 @@ pub(crate) struct Tool {
     pub(crate) description: String,
 }
 
-impl Tool {
-    /// By its name or by what it says it does, ignoring case (`toolMatches`,
-    /// `menu.zig:101-105`).
-    fn matches(&self, filter: &str) -> bool {
-        matches(&self.name, filter) || matches(&self.description, filter)
-    }
-}
-
 /// What a tool list for a server would find now: fx's `runtime.tools`
 /// (`runtime.zig:604-614`, `:886-895`), which ends at once for a server held
 /// back, waits through a start, and ends with a failed start's reason.
@@ -396,13 +388,32 @@ fn found(view: &ServerView, enabled: bool, server: Option<&crate::mcp::runtime::
     }
 }
 
-/// Case-insensitive, like fx's other pickers; an empty filter keeps
-/// everything (`matches`, `menu.zig:85-88`).
-fn matches(text: &str, filter: &str) -> bool {
-    filter.is_empty()
-        || text
-            .to_ascii_lowercase()
-            .contains(&filter.to_ascii_lowercase())
+/// Filter names by ordered letters. Descriptions are prose: literal words
+/// only. If anything matches as typed, drop all weaker hits.
+fn tool_rows(tools: &[Tool], query: &str) -> Vec<usize> {
+    use super::fuzzy_match::{self, Field, Filter};
+    let filter = Filter::new(
+        |i: usize| {
+            let tool = &tools[i];
+            fuzzy_match::of(
+                query,
+                &[Field::name(&tool.name), Field::text(&tool.description)],
+            )
+        },
+        tools.len(),
+    );
+    (0..tools.len()).filter(|&i| filter.keeps(i)).collect()
+}
+
+fn server_rows(rows: &[Row], query: &str) -> Vec<usize> {
+    use super::fuzzy_match::{self, Field, Filter};
+    let filter = Filter::new(
+        |i: usize| fuzzy_match::of(query, &[Field::name(&rows[i].name)]),
+        rows.len(),
+    );
+    let mut matched: Vec<_> = (0..rows.len()).filter(|&i| filter.keeps(i)).collect();
+    matched.sort_by_cached_key(|&i| (!rows[i].attention, rows[i].name.to_ascii_lowercase()));
+    matched
 }
 
 /// What a server's screen holds below its title (`Layout`, `menu.zig:129-161`).
@@ -488,8 +499,11 @@ pub(crate) struct McpMenu {
     question_drawn: Cell<Asked>,
     /// The list's filter, kept while a server's screen filters its tools.
     list_filter: String,
-    /// What the composer holds: the list's filter, or the open server's tools'.
-    filter: String,
+    /// Only the background list has a saved draft. Foreground results
+    /// are rebuilt from the composer when input or a catalog changes.
+    navigation: super::menu_frame::Navigation,
+    server_hits: Vec<usize>,
+    tool_hits: Vec<usize>,
     /// Every server, in configuration order, as last read.
     rows: Vec<Row>,
     notes: usize,
@@ -513,7 +527,9 @@ impl McpMenu {
             question: None,
             question_drawn: Cell::new(Asked::NotDrawn),
             list_filter: String::new(),
-            filter: String::new(),
+            navigation: super::menu_frame::Navigation::new(""),
+            server_hits: server_rows(&rows, ""),
+            tool_hits: Vec::new(),
             rows,
             notes,
             read_at: Some(now),
@@ -553,11 +569,15 @@ impl McpMenu {
     /// selects the first tool it keeps, so Enter can't run a choice by
     /// surprise (`filterChanged`, `menu.zig:303-312`).
     pub(crate) fn set_filter(&mut self, filter: &str) {
-        if filter == self.filter {
-            return;
+        let nav = super::menu_frame::Navigation::new(filter);
+        let changed = self.navigation != nav;
+        self.navigation = nav;
+        if self.screen == Screen::List {
+            self.server_hits = server_rows(&self.rows, filter);
+        } else if let Tools::Ready(tools) = &self.tools {
+            self.tool_hits = tool_rows(tools, filter);
         }
-        self.filter = filter.to_string();
-        if self.screen != Screen::Server {
+        if !changed || self.screen != Screen::Server {
             return;
         }
         let Some(layout) = self.layout() else {
@@ -586,7 +606,13 @@ impl McpMenu {
     /// loads the open server's tools when they can be had
     /// (`refreshHostMenu`, `app_mcp_runtime.zig:719-757`). Whether anything
     /// it shows may have changed.
-    pub(crate) fn refresh(&mut self, runtime: &McpRuntime, now: Instant, force: bool) -> bool {
+    pub(crate) fn refresh(
+        &mut self,
+        runtime: &McpRuntime,
+        now: Instant,
+        force: bool,
+        query: &str,
+    ) -> bool {
         let due = force
             || self
                 .read_at
@@ -596,17 +622,33 @@ impl McpMenu {
         }
         let (rows, notes) = rows_of(runtime);
         self.read_at = Some(now);
-        self.take(rows, notes)
+        self.take_filtered(rows, notes, query)
     }
 
     /// [`Self::refresh`] with the rows read: whether anything changed.
-    pub(crate) fn take(&mut self, rows: Vec<Row>, notes: usize) -> bool {
+    #[cfg(test)]
+    fn take(&mut self, rows: Vec<Row>, notes: usize) -> bool {
+        self.take_filtered(rows, notes, "")
+    }
+
+    fn take_filtered(&mut self, rows: Vec<Row>, notes: usize, query: &str) -> bool {
         let changed = rows != self.rows || notes != self.notes;
+        let was = self.screen;
         self.rows = rows;
         self.notes = notes;
         let tools = self.tools.clone();
+        self.server_hits = server_rows(
+            &self.rows,
+            if was == Screen::List {
+                query
+            } else {
+                &self.list_filter
+            },
+        );
         self.settle();
-        self.load_tools();
+        if self.screen != Screen::List {
+            self.load_tools(query);
+        }
         changed || tools != self.tools
     }
 
@@ -622,33 +664,17 @@ impl McpMenu {
     /// where the second group starts, when it shows (`viewOf`,
     /// `menu.zig:273-296`).
     fn listed(&self) -> (Vec<&Row>, Option<usize>) {
-        let filter = self.list_view_filter();
-        let mut out: Vec<&Row> = Vec::new();
-        let mut attention_start = 0;
-        for attention in [false, true] {
-            if attention {
-                attention_start = out.len();
-            }
-            let start = out.len();
-            out.extend(
-                self.rows
-                    .iter()
-                    .filter(|row| row.attention == attention && matches(&row.name, filter)),
-            );
-            out[start..].sort_by_key(|row| row.name.to_ascii_lowercase());
-        }
-        let attention = (attention_start < out.len()).then_some(attention_start);
-        (out, attention)
+        let rows: Vec<_> = self.server_hits.iter().map(|&i| &self.rows[i]).collect();
+        let attention = rows.iter().take_while(|row| row.attention).count();
+        (rows, (attention > 0).then_some(attention))
     }
 
-    /// The filter the list is drawn with: the composer's on the list, the
-    /// kept one elsewhere.
-    fn list_view_filter(&self) -> &str {
-        if self.screen == Screen::List {
-            &self.filter
-        } else {
-            &self.list_filter
-        }
+    #[cfg(test)]
+    pub(super) fn selected_server_for_test(&self) -> String {
+        let (rows, _) = self.listed();
+        rows[self.selected_index(&rows).expect("a selected row")]
+            .name
+            .clone()
     }
 
     /// Where the selection is in `rows`; the first row when it isn't there
@@ -688,26 +714,15 @@ impl McpMenu {
         }
     }
 
-    /// How many tools the filter keeps (`toolCount`, `menu.zig:107-116`).
     fn tool_count(&self) -> usize {
-        match &self.tools {
-            Tools::Ready(tools) => tools
-                .iter()
-                .filter(|tool| tool.matches(&self.filter))
-                .count(),
-            _ => 0,
-        }
+        self.tool_hits.len()
     }
 
-    /// The `n`th tool the filter keeps (`nthTool`, `menu.zig:118-127`).
     fn nth_tool(&self, n: usize) -> Option<&Tool> {
-        match &self.tools {
-            Tools::Ready(tools) => tools
-                .iter()
-                .filter(|tool| tool.matches(&self.filter))
-                .nth(n),
-            _ => None,
-        }
+        let Tools::Ready(tools) = &self.tools else {
+            return None;
+        };
+        tools.get(*self.tool_hits.get(n)?)
     }
 
     /// The open server's layout (`serverLayout`, `menu.zig:178-191`).
@@ -757,6 +772,7 @@ impl McpMenu {
     /// Its tools aren't needed any more (`stopMenuTools`,
     /// `app_mcp_runtime.zig:819-832`).
     fn stop_tools(&mut self) {
+        self.tool_hits.clear();
         self.tools = Tools::Loading;
         self.loaded_as = None;
     }
@@ -765,7 +781,7 @@ impl McpMenu {
     /// a server that became usable since they couldn't load -- by being
     /// approved -- and only then: one moving between retrying and failed is
     /// left alone (`refreshHostMenu`, `app_mcp_runtime.zig:747-756`).
-    fn load_tools(&mut self) {
+    fn load_tools(&mut self, query: &str) {
         let Some(row) = self.open_row().cloned() else {
             return;
         };
@@ -789,6 +805,11 @@ impl McpMenu {
             Found::NeedsLogin => Tools::NeedsLogin,
             Found::Waiting => Tools::Loading,
         };
+        if let Tools::Ready(tools) = &self.tools {
+            self.tool_hits = tool_rows(tools, query);
+        } else {
+            self.tool_hits.clear();
+        }
         if let Some(layout) = self.layout() {
             self.cursor = self.cursor.min(layout.selectable().saturating_sub(1));
             self.keep_visible(layout);
@@ -824,7 +845,7 @@ impl McpMenu {
                         self.top = 0;
                         self.stop_tools();
                         self.loaded_as = self.open_row().map(Row::loaded_as);
-                        self.load_tools();
+                        self.load_tools("");
                         return Effect::None;
                     }
                 };
@@ -1040,14 +1061,8 @@ impl McpMenu {
     /// The list (`listRow`, presentation `:186-229`).
     fn list_rows(&self, width: usize, count: usize, palette: Palette) -> Vec<String> {
         let (rows, attention) = self.listed();
-        let meta = if self.rows.is_empty() {
-            "none yet".to_string()
-        } else if !self.filter.is_empty() {
-            format!("{} of {}", rows.len(), self.rows.len())
-        } else {
-            self.rows.len().to_string()
-        };
-        let mut out = vec![title("MCP servers", &meta, width, palette)];
+        let cols = width as u16;
+        let mut out = vec![super::menu_frame::title("MCP servers", None, cols, palette)];
         let note = (self.notes > 0).then(|| {
             text_row(
                 &format!(
@@ -1066,64 +1081,40 @@ impl McpMenu {
             .saturating_sub(1)
             .saturating_sub(usize::from(note.is_some()));
         if self.rows.is_empty() {
-            out.push(text_row(
-                "Add one with /mcp add NAME URL",
-                width,
-                "",
-                2,
-                palette,
-            ));
-            out.push(text_row(
-                "or /mcp add NAME -- COMMAND",
-                width,
-                "",
-                11,
-                palette,
-            ));
+            for label in [
+                "no MCP servers.",
+                "add one with /mcp add NAME URL or /mcp add NAME -- COMMAND.",
+            ] {
+                out.push(super::menu_frame::message(label, cols, palette));
+            }
         } else if rows.is_empty() {
-            out.push(text_row(
-                &format!("No server matches \"{}\"", self.filter),
-                width,
-                palette.dim(),
-                2,
+            out.push(super::menu_frame::message(
+                "no matching servers.",
+                cols,
                 palette,
             ));
         } else {
             let selected = self.selected_index(&rows).unwrap_or(0);
-            let heading = heading_lines(attention);
-            let line_of = |i: usize| match attention {
-                Some(first) if i >= first => i + heading,
-                _ => i,
-            };
-            // The window keeps the selection in view.
-            let selected_line = line_of(selected);
-            let start = if selected_line < body {
-                0
-            } else {
-                selected_line + 1 - body
-            };
-            let total = list_lines(rows.len(), attention);
-            for line in (start..total).take(body) {
-                match attention {
-                    Some(first) if line >= first && line < first + heading => {
-                        if line + 1 < first + heading {
-                            out.push(String::new());
-                        } else {
-                            out.push(title(
-                                "Needs attention",
-                                &(rows.len() - first).to_string(),
-                                width,
-                                palette,
-                            ));
-                        }
-                    }
-                    Some(first) => {
-                        let i = if line > first { line - heading } else { line };
-                        out.push(list_row(rows[i], i == selected, width, palette));
-                    }
-                    None => out.push(list_row(rows[line], line == selected, width, palette)),
-                }
+            let mut lines = Vec::with_capacity(rows.len() + 2);
+            if attention.is_some() {
+                lines.push(list_heading("Needs attention", width, palette));
             }
+            let mut mark = 0;
+            for (i, row) in rows.iter().enumerate() {
+                if attention == Some(i) {
+                    lines.push(String::new());
+                }
+                if selected == i {
+                    mark = lines.len();
+                }
+                lines.push(list_row(row, i == selected, width, palette));
+            }
+            out.extend(
+                lines
+                    .into_iter()
+                    .skip((mark + 1).saturating_sub(body))
+                    .take(body),
+            );
         }
         // The note on the panel's last row, below whatever the list left.
         if let Some(note) = note {
@@ -1138,7 +1129,12 @@ impl McpMenu {
         let (Some(row), Some(layout)) = (self.open_row(), self.layout()) else {
             return Vec::new();
         };
-        let mut out = vec![title(&command::typed(&row.name), "", width, palette)];
+        let mut out = vec![super::menu_frame::title(
+            &command::typed(&row.name),
+            None,
+            width as u16,
+            palette,
+        )];
         // A filter typed since the last key can leave fewer items than the
         // selection's place; draw it on the last one left.
         let cursor = self.cursor.min(layout.selectable().saturating_sub(1));
@@ -1168,7 +1164,7 @@ impl McpMenu {
         );
         if below > 0 {
             out.push(text_row(
-                &format!("{below} more below"),
+                &format!("↓ {below} more"),
                 width,
                 palette.dim(),
                 2,
@@ -1281,25 +1277,15 @@ impl McpMenu {
         }
         if after == 1 {
             let heading = match self.tools_for(row) {
-                Tools::Loading => "Loading tools\u{2026}".to_string(),
-                // Signing in is gated: xfx's sentence for it, where fx says
-                // its tools show once you log in.
+                Tools::Loading => "loading tools…".to_string(),
                 Tools::NeedsLogin => command::AUTH_UNAVAILABLE.to_string(),
-                Tools::NeedsApproval => "Its tools show here once you approve it.".to_string(),
-                Tools::Failed(reason) => format!("Its tools couldn't load: {reason}"),
-                Tools::Ready(tools) => {
-                    if tools.is_empty() {
-                        "It has no tools.".to_string()
-                    } else if self.filter.is_empty() {
-                        format!("Tools {}", tools.len())
-                    } else if layout.tools == 0 {
-                        "No tools match.".to_string()
-                    } else {
-                        format!("Tools {} of {}", layout.tools, tools.len())
-                    }
-                }
+                Tools::NeedsApproval => "its tools show here once you approve it.".to_string(),
+                Tools::Failed(reason) => format!("its tools couldn't load: {reason}"),
+                Tools::Ready(tools) if tools.is_empty() => "it has no tools.".to_string(),
+                Tools::Ready(_) if layout.tools == 0 => "no matching tools.".to_string(),
+                Tools::Ready(_) => return list_heading("Tools", width, palette),
             };
-            return text_row(&heading, width, palette.dim(), 2, palette);
+            return super::menu_frame::message(&heading, width as u16, palette);
         }
         let index = after - 2;
         let Some(tool) = self.nth_tool(index) else {
@@ -1328,10 +1314,11 @@ impl McpMenu {
         let Some(row) = self.open_row() else {
             return Vec::new();
         };
-        let mut out = vec![title(
-            &command::typed(&row.name),
-            row.status_fact(),
-            width,
+        let title = format!("{} · {}", command::typed(&row.name), row.status_fact());
+        let mut out = vec![super::menu_frame::title(
+            &title,
+            None,
+            width as u16,
             palette,
         )];
         let (lines, shortened) = confirm_lines(row, width);
@@ -1418,19 +1405,9 @@ impl McpMenu {
     }
 }
 
-/// The list's lines below its title: a line per server, and before the
-/// servers that need attention their heading, set apart by a blank line when
-/// servers that work come first (`listLines`, presentation `:142-152`).
+/// Leading heading and one gap separating two nonempty groups.
 fn list_lines(rows: usize, attention: Option<usize>) -> usize {
-    rows + heading_lines(attention)
-}
-
-fn heading_lines(attention: Option<usize>) -> usize {
-    match attention {
-        None => 0,
-        Some(0) => 1,
-        Some(_) => 2,
-    }
+    rows + attention.map_or(0, |count| if count < rows { 2 } else { 1 })
 }
 
 /// `runs` or `connects to`, as the approval's question says it.
@@ -1623,22 +1600,14 @@ fn cut_at(text: &str, limit: usize) -> (&str, &str) {
     }
 }
 
-/// `title` (presentation `:172-184`): the name bright in half the width, the
-/// meta dim in what is left.
-fn title(name: &str, meta: &str, width: usize, palette: Palette) -> String {
-    let mut out = String::from("  ");
-    out.push_str(palette.subtitle());
-    out.push_str(&ellipsized(&command::safe_within(name, 4096), width / 2));
-    out.push_str(palette.reset());
-    out.push_str("  ");
-    out.push_str(palette.dim());
-    let used = cells(&out);
-    out.push_str(&ellipsized(
-        &command::safe_within(meta, 4096),
-        width.saturating_sub(used),
-    ));
-    out.push_str(palette.reset());
-    out
+fn list_heading(label: &str, width: usize, palette: Palette) -> String {
+    let indent = if width > 2 { "  " } else { "" };
+    format!(
+        "{indent}{}{}{}",
+        palette.subtitle(),
+        ellipsized(label, width.saturating_sub(indent.len() + 1)),
+        palette.reset()
+    )
 }
 
 /// A server's row in the list (`serverListRow`, presentation `:231-260`):
@@ -1646,8 +1615,8 @@ fn title(name: &str, meta: &str, width: usize, palette: Palette) -> String {
 /// enough.
 fn list_row(row: &Row, selected: bool, width: usize, palette: Palette) -> String {
     let show_source = width >= 64;
-    let name_width = (width / 4).clamp(12, 22);
-    let status_col = 2 + name_width + 2;
+    let name_width = (width / 4).clamp(12, 22).min(width.saturating_sub(2));
+    let status_col = (2 + name_width + 2).min(width);
     let source_col = status_col + 22 + 2;
     let mut out = String::new();
     // Like fx's other pickers: dim rows, the selected one bright.
@@ -1656,7 +1625,7 @@ fn list_row(row: &Row, selected: bool, width: usize, palette: Palette) -> String
     } else {
         palette.dim()
     });
-    out.push_str(if selected { "\u{203a} " } else { "  " });
+    out.push_str(&" ".repeat(width.min(2)));
     out.push_str(&ellipsized(&command::typed(&row.name), name_width));
     out.push_str(palette.reset());
     pad_to(&mut out, status_col);
