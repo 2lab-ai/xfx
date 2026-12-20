@@ -409,9 +409,9 @@ fn a_project_server_the_model_rewrites_after_approval_waits_to_be_approved_again
     session.wait_until("proj waiting again", |text| {
         unescaped(text).contains("proj                    waiting for approval    project")
     });
-    // proj is the attention group's only row; ↓ past web to it.
+    // v0.0.20 lists attention rows before working rows, so move back to proj.
     let shown = session.text().len();
-    press(&session, DOWN);
+    press(&session, b"[A");
     press(&session, ENTER);
     press(&session, ENTER);
     session.wait_until("the approval of the rewritten entry", |text| {

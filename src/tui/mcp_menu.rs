@@ -1283,7 +1283,9 @@ impl McpMenu {
                 Tools::Failed(reason) => format!("its tools couldn't load: {reason}"),
                 Tools::Ready(tools) if tools.is_empty() => "it has no tools.".to_string(),
                 Tools::Ready(_) if layout.tools == 0 => "no matching tools.".to_string(),
-                Tools::Ready(_) => return list_heading("Tools", width, palette),
+                Tools::Ready(_) => {
+                    return list_heading(&format!("Tools {}", layout.tools), width, palette)
+                }
             };
             return super::menu_frame::message(&heading, width as u16, palette);
         }
