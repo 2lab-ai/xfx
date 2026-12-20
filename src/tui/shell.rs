@@ -3980,6 +3980,7 @@ impl Shell {
     /// [`Self::hydrate`], headed by what opened the session: a resume's
     /// notice, or a fork's two lines ([`Self::forked`]).
     fn hydrate_as(&mut self, replay: Hydration, wipe: bool, opened: Reopened) {
+        self.files.reset_edits();
         // What a held save's announcement says first: upstream's was written
         // when the command ran, so it is above the replay -- and, under a
         // wipe, erased with the rest, as upstream's terminal reset erases it.
@@ -4077,6 +4078,7 @@ impl Shell {
         for turn in replay.turns {
             stamp = self.replay_turn(turn, stamp);
         }
+        self.files.finished_replay();
         self.full.stamp_with(None);
         // Under the replay, as upstream's resume writes it once the history is
         // on the screen (`restoreSessionCredential` after the replay,
@@ -4179,6 +4181,7 @@ impl Shell {
                     self.write_answer(&text);
                 }
                 HydratedStep::ToolStart { id, shown } => {
+                    self.files.edit_started(&id, &shown);
                     self.full.stamp_call(Some(committed));
                     self.run_mark(Mark::ToolStart { id, shown });
                     self.full.stamp_call(None);
@@ -4188,13 +4191,17 @@ impl Shell {
                     ok,
                     outcome,
                     changes,
-                } => self.run_mark(Mark::ToolResult {
-                    id,
-                    ok,
-                    detail: String::new(),
-                    outcome,
-                    changes,
-                }),
+                } => {
+                    self.files
+                        .edit_finished(&id, ok && outcome == CallOutcome::Finished);
+                    self.run_mark(Mark::ToolResult {
+                        id,
+                        ok,
+                        detail: String::new(),
+                        outcome,
+                        changes,
+                    });
+                }
                 // An answered batch: the record the panel left when it was
                 // answered ([`Self::answer`]), composed at this width, as
                 // upstream's replay composes it (`main.zig:2335-2346`).
@@ -4221,6 +4228,7 @@ impl Shell {
             }
         }
         self.full.stamp_with(Some(concluded));
+        self.files.end_edits();
         self.run_mark(Mark::TurnOver);
         match turn.ending {
             // In is the prompt's estimate, as a live turn's is; out is what
@@ -4675,6 +4683,9 @@ impl Shell {
                 if !self.cancelling {
                     self.activity.set(Work::Tool { name: tool });
                 }
+                // Recent edits follow runtime order. A paced row may land
+                // after an undo has already replaced the journal snapshot.
+                self.files.edit_started(&call_id, &shown);
                 self.mark_tool(Mark::ToolStart { id: call_id, shown });
             }
             UiEvent::ToolResult {
@@ -4691,6 +4702,8 @@ impl Shell {
                 if !self.cancelling {
                     self.activity.set(Work::Thinking);
                 }
+                self.files
+                    .edit_finished(&call_id, ok && outcome == CallOutcome::Finished);
                 self.mark_tool(Mark::ToolResult {
                     id: call_id,
                     ok,
@@ -4717,7 +4730,14 @@ impl Shell {
             UiEvent::Notice(notice) => self.announce(notice),
             // Written like any notice; what makes it different is only that
             // a reset never drops it ([`Self::drained`]).
-            UiEvent::Undone(notice) => self.announce(notice),
+            UiEvent::Undone { notice, remaining } => {
+                if self.draining.is_none() {
+                    if let Some(paths) = remaining {
+                        self.files.replace_active_edits(paths);
+                    }
+                }
+                self.announce(notice);
+            }
             // The full transcript's alone, and taken above
             // ([`Self::full_transcript_sees`]): nothing of it is written into
             // the document.
@@ -4944,6 +4964,7 @@ impl Shell {
                 self.ask_question(request);
             }
             UiEvent::TurnEnded { failure } => {
+                self.files.end_edits();
                 // What the terminal is told the turn came to, read before the
                 // cancel is taken below: a turn the user stopped is idle, as
                 // upstream reports an interrupted one; one that failed is an
@@ -7232,7 +7253,7 @@ impl Shell {
             self.editor.text(),
             files.query(),
             found,
-            files.indexed(),
+            files.searches_index(),
             action,
         );
         let removed = chosen.range.end - chosen.range.start;
@@ -7274,10 +7295,7 @@ impl Shell {
             return;
         }
         prepare_index(&mut self.files, files);
-        let Some(lookup) = files.lookup().map(str::to_string) else {
-            return;
-        };
-        if files.settle(self.files.lookup(&lookup)) {
+        if files.refresh_from(&mut self.files) {
             self.render.request(Reason::Modal);
         }
     }
@@ -9630,6 +9648,7 @@ impl Shell {
             match self.file_picker.as_ref() {
                 None => {
                     self.files.begin_episode();
+                    self.files.remember_recent(self.history.recent_prompts());
                     files.request_refresh();
                 }
                 Some(open) if open.refresh_requested() || open.indexed() != files.indexed() => {
@@ -9639,9 +9658,7 @@ impl Shell {
             }
             if self.file_picker_eligible() {
                 prepare_index(&mut self.files, &mut files);
-                if let Some(lookup) = files.lookup().map(str::to_string) {
-                    files.settle(self.files.lookup(&lookup));
-                }
+                files.refresh_from(&mut self.files);
             } else {
                 // fx's list takes the new query but prepares nothing while it
                 // is not eligible -- neither the index's refresh nor the
@@ -16653,6 +16670,7 @@ impl Shell {
     /// with the conversation it measured; its denominator, the model's window,
     /// is still true and stays.
     fn reset_session(&mut self) {
+        self.files.reset_edits();
         // Everything submitted so far belongs to the conversation being
         // dropped; a prompt typed after this is past the count and runs in the
         // new one.
@@ -16841,7 +16859,7 @@ impl Shell {
                 true
             }
             UiEvent::Fresh { .. }
-            | UiEvent::Undone(_)
+            | UiEvent::Undone { .. }
             | UiEvent::Sessions(_)
             | UiEvent::Resumed(_)
             | UiEvent::ResumeFailed { .. }
@@ -38956,7 +38974,10 @@ mod tests {
             "Could not undo /w/a.txt",
             "Nothing to undo.",
         ] {
-            shell.apply(UiEvent::Undone(notice::Notice::neutral("undo", body)));
+            shell.apply(UiEvent::Undone {
+                notice: notice::Notice::neutral("undo", body),
+                remaining: None,
+            });
         }
         assert_eq!(
             shell.document(),
@@ -38987,10 +39008,10 @@ mod tests {
             "tool",
             "the old turn's",
         )));
-        shell.apply(UiEvent::Undone(notice::Notice::neutral(
-            "undo",
-            "Restored /w/a.txt",
-        )));
+        shell.apply(UiEvent::Undone {
+            notice: notice::Notice::neutral("undo", "Restored /w/a.txt"),
+            remaining: Some(vec!["old.rs".to_owned()]),
+        });
         shell.shell.flush_paced();
         assert_eq!(
             shell.document(),
@@ -40987,6 +41008,174 @@ mod tests {
     }
 
     #[test]
+    fn missing_parent_completions_keep_workspace_tildes_literal() {
+        for (leaf, key, expected) in [
+            ("slots.ts", b"\r".as_slice(), "@./~/store/slots.ts "),
+            ("records", b"\t".as_slice(), "@./~/store/records/"),
+        ] {
+            let (root, mut shell) = in_ws2(40, 120);
+            let base = root.path().join("~/store");
+            std::fs::create_dir_all(base.join("records")).unwrap();
+            std::fs::write(base.join("slots.ts"), "file").unwrap();
+            // The parent is absent at the workspace root. The index
+            // returns a literal '~' folder via a non-anchored query.
+            shell.route_bytes(format!("@store/{leaf}").as_bytes());
+            walked(&mut shell);
+            assert_eq!(listed_paths(&shell)[0], format!("~/store/{leaf}"));
+            shell.route_bytes(key);
+            assert_eq!(shell.editor.text(), expected);
+            assert!(shell.sent.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn anchored_missing_parent_remains_a_directory_error() {
+        let (_root, mut shell) = in_ws2(40, 120);
+        shell.route_bytes(b"@./store/slots");
+        listed(&mut shell);
+        assert!(
+            listed_rows(&shell)[0].contains("Directory unavailable. tab to retry; esc to dismiss.")
+        );
+    }
+
+    #[test]
+    fn undo_replaces_active_picker_hints_without_losing_resumed_edits() {
+        let (root, mut shell) = in_ws2(40, 120);
+        std::fs::write(root.path().join("AGENTS.md"), "test").unwrap();
+        shell.apply(tool_start(
+            "old",
+            "write_file",
+            serde_json::json!({"path":"src/lib.rs","content":"x"}),
+        ));
+        shell.apply(tool_result("old", "write_file", true, "previously edited"));
+        shell.files_for_test().finished_replay();
+        for (id, path) in [
+            ("a", "src/main.rs"),
+            ("b", "README.md"),
+            ("again", "src/main.rs"),
+        ] {
+            shell.apply(tool_start(
+                id,
+                "write_file",
+                serde_json::json!({"path":path,"content":"x"}),
+            ));
+            shell.apply(tool_result(id, "write_file", true, "edited"));
+        }
+        shell.apply(UiEvent::Undone {
+            notice: notice::Notice::neutral("undo", "Restored src/main.rs"),
+            remaining: Some(vec!["src/main.rs".into(), "README.md".into()]),
+        });
+        shell.apply(UiEvent::Undone {
+            notice: notice::Notice::neutral("undo", "Nothing to undo."),
+            remaining: None,
+        });
+        shell.route_bytes(b"@");
+        walked(&mut shell);
+        assert_eq!(
+            &listed_paths(&shell)[..4],
+            ["README.md", "src/main.rs", "src/lib.rs", "AGENTS.md"]
+        );
+    }
+
+    #[test]
+    fn creating_a_folder_and_noop_writes_do_not_promote_a_path() {
+        let (root, mut shell) = in_ws2(40, 120);
+        std::fs::create_dir_all(root.path().join("z-new")).unwrap();
+        std::fs::write(root.path().join("AGENTS.md"), "test").unwrap();
+        shell.apply(tool_start(
+            "f",
+            "create_folder",
+            serde_json::json!({"path":"z-new"}),
+        ));
+        shell.apply(tool_result("f", "create_folder", true, "created"));
+        shell.apply(tool_start(
+            "w",
+            "write_file",
+            serde_json::json!({"path":"README.md","content":"x"}),
+        ));
+        shell.apply(tool_ended(
+            "w",
+            "write_file",
+            true,
+            "unchanged",
+            CallOutcome::Unchanged,
+        ));
+        shell.route_bytes(b"@");
+        walked(&mut shell);
+        assert_eq!(listed_paths(&shell)[0], "AGENTS.md");
+    }
+
+    #[test]
+    fn an_undo_cannot_be_overtaken_by_a_paced_tool_row() {
+        let (root, mut shell) = in_ws2(40, 120);
+        std::fs::write(root.path().join("AGENTS.md"), "test").unwrap();
+        shell.apply(UiEvent::Delta("word ".repeat(400)));
+        shell.apply(tool_start(
+            "edit",
+            "write_file",
+            serde_json::json!({"path":"src/main.rs","content":"x"}),
+        ));
+        shell.apply(tool_result("edit", "write_file", true, "made"));
+        assert!(shell.pacer.pending() > 0);
+        assert!(!shell.marks.is_empty());
+        shell.apply(UiEvent::Undone {
+            notice: notice::Notice::neutral("undo", "Restored src/main.rs"),
+            remaining: Some(vec![]),
+        });
+        shell.shell.flush_paced();
+        shell.route_bytes(b"@");
+        walked(&mut shell);
+        assert_eq!(listed_paths(&shell)[0], "AGENTS.md");
+    }
+
+    #[test]
+    fn an_at_episode_interleaves_mentions_and_successful_edits_before_instructions() {
+        let (root, mut shell) = in_ws2(40, 120);
+        for name in ["AGENTS.md", "CLAUDE.md", "quoted file.md", ".aaa"] {
+            std::fs::write(root.path().join(name), "").unwrap();
+        }
+        shell
+            .history
+            .record(HistoryEntry::new("earlier @README.md".into(), vec![]));
+        shell.history.record(HistoryEntry::new(
+            r#"check @"quoted file.md" @./src/lib.rs. @untracked and @README.md"#.into(),
+            vec![],
+        ));
+        for (id, path, ok) in [
+            ("one", "src/main.rs", true),
+            ("two", "docs/guide.md", false),
+        ] {
+            shell.apply(tool_start(
+                id,
+                "write_file",
+                serde_json::json!({"path":path,"content":"x"}),
+            ));
+            shell.apply(tool_result(id, "write_file", ok, "test write result"));
+        }
+        shell.route_bytes(b"@");
+        walked(&mut shell);
+        let list = listed_paths(&shell);
+        assert_eq!(
+            &list[..6],
+            [
+                "quoted file.md",
+                "src/main.rs",
+                "src/lib.rs",
+                "README.md",
+                "AGENTS.md",
+                "CLAUDE.md"
+            ]
+        );
+        assert_eq!(list.iter().filter(|p| p.as_str() == "README.md").count(), 1);
+        assert!(!list.iter().any(|p| p == "untracked"));
+        shell.route_bytes(b"\x1b");
+        shell.reset_session();
+        shell.route_bytes(b"\x15@");
+        walked(&mut shell);
+        assert!(!listed_paths(&shell)[..4].iter().any(|p| p == "src/main.rs"));
+    }
+
+    #[test]
     fn an_at_opens_the_file_list_under_the_composer_and_leaves_the_hint_row() {
         let (_workspace, mut shell) = in_ws2(40, 120);
         shell.route_bytes(b"@");
@@ -41686,7 +41875,9 @@ mod tests {
         let answer =
             super::super::file_index::tests::driven_listing(folder.files_for_test(), "nope");
         folder.route_bytes(b"\x1b[200~@nope/\x1b[201~");
-        answer.send(Err(())).expect("the listing");
+        answer
+            .send(Err(std::io::ErrorKind::PermissionDenied))
+            .expect("the listing");
         listed(&mut folder);
         assert_eq!(
             folder.file_picker.as_ref().map(FilePicker::shown),
@@ -42958,7 +43149,9 @@ mod tests {
         let answer =
             super::super::file_index::tests::driven_listing(shell.files_for_test(), "nope");
         shell.route_bytes(b"@nope/");
-        answer.send(Err(())).expect("the listing");
+        answer
+            .send(Err(std::io::ErrorKind::PermissionDenied))
+            .expect("the listing");
         listed(&mut shell);
         assert_eq!(
             shell.file_picker.as_ref().map(FilePicker::shown),

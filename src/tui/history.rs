@@ -112,6 +112,11 @@ impl History {
         }
     }
 
+    /// Submitted lines only, most recent first. Never include a live draft.
+    pub(crate) fn recent_prompts(&self) -> impl Iterator<Item = &str> {
+        self.entries.iter().map(HistoryEntry::text)
+    }
+
     /// Remembers a submitted line, and ends whatever walk produced it.
     ///
     /// The walk ending is not tidiness: the line has been consumed, so the

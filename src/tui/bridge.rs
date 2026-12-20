@@ -458,7 +458,13 @@ pub(crate) enum UiEvent {
     /// typed before a `/new` that the runtime got to after it is still an undo
     /// that happened, and one nobody was told of is a file that changed
     /// invisibly.
-    Undone(super::notice::Notice),
+    Undone {
+        notice: super::notice::Notice,
+        /// Paths still in the live journal, oldest first. No preimages.
+        /// None means no record was consumed. These paths are lookup hints,
+        /// never display text, and can only reorder already indexed rows.
+        remaining: Option<Vec<String>>,
+    },
     /// A `/workspace` change reached the runtime: what it says, and -- when it
     /// happened -- the saved directories now in force, for the picker and the
     /// `@` index the band keeps. **Terminal**, like every answer to a piece of
@@ -577,11 +583,17 @@ impl UiEvent {
             // anybody's; it arrives spelled out already
             // (`crate::tools::undo::display_path`), and the rule here is about
             // the channel rather than about whoever built the value.
-            Self::Undone(notice) => Self::Undone(super::notice::Notice {
-                tone: notice.tone,
-                topic: inert_owned(notice.topic),
-                body: display(notice.body),
-            }),
+            Self::Undone { notice, remaining } => Self::Undone {
+                notice: super::notice::Notice {
+                    tone: notice.tone,
+                    topic: inert_owned(notice.topic),
+                    body: display(notice.body),
+                },
+                remaining: remaining.map(|mut paths| {
+                    paths.retain(|path| super::file_index::is_terminal_safe(path));
+                    paths
+                }),
+            },
             // **The most foreign text on this channel.** It is typed at a
             // terminal by a person, so it is the one string here that a user
             // can put an `ESC` into on purpose -- and it is about to be painted

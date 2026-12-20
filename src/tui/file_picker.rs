@@ -74,7 +74,7 @@
 
 use std::ops::Range;
 
-use super::file_index::{is_terminal_safe, Found, Kind, Lookup};
+use super::file_index::{is_terminal_safe, Answer, Files, Found, Kind, Lookup};
 use super::picker::{cells, edge_start};
 use super::theme::Palette;
 
@@ -289,6 +289,47 @@ pub(crate) fn contains_position(text: &[u8], cursor: usize) -> bool {
         offset = token.end.max(offset + 1);
     }
     false
+}
+
+/// Complete mentions in prompt reading order. Reject malformed or
+/// unpaintable paths before using them as index lookup hints.
+pub(super) fn mentions(prompt: &str) -> impl Iterator<Item = String> + '_ {
+    let mut at = 0;
+    std::iter::from_fn(move || {
+        while at < prompt.len() {
+            let Some(token) = parse_at(prompt.as_bytes(), at) else {
+                at += 1;
+                continue;
+            };
+            at = token.end.max(at + 1);
+            if token.status != Status::Complete {
+                continue;
+            }
+            let payload = &prompt[token.path_start..token.path_end];
+            if payload.len() > 4096 {
+                continue;
+            }
+            if token.quoted {
+                let query = Query {
+                    raw: payload.to_owned(),
+                    at: token.start,
+                    replace_end: token.end,
+                    quoted: true,
+                };
+                if let Some(path) = query.lookup() {
+                    return Some(path);
+                }
+            } else {
+                let name = payload.trim_end_matches([
+                    ',', '.', ';', ':', '!', '?', ')', ']', '}', '\'', '"', '\x60',
+                ]);
+                if !name.is_empty() && is_terminal_safe(name) {
+                    return Some(name.to_owned());
+                }
+            }
+        }
+        None
+    })
 }
 
 /// The `@` word the caret is in, and what has been typed of it.
@@ -510,6 +551,9 @@ pub(crate) struct FilePicker {
     query: Query,
     /// The decoded query, or `None` for a quoted path that does not decode.
     lookup: Option<String>,
+    /// Only the current lookup may supply this fact. An explicit path is
+    /// still explicit when deciding whether a new query needs a listing.
+    folder_missing: bool,
     rows: Vec<Found>,
     shown: Shown,
     selected: usize,
@@ -557,6 +601,7 @@ impl FilePicker {
                 Shown::Unavailable
             },
             lookup,
+            folder_missing: false,
             rows: Vec::new(),
             selected: 0,
             window_start: 0,
@@ -573,6 +618,7 @@ impl FilePicker {
     /// `picker_state.zig:249-252`), its rows not trusted until a frame shows
     /// them again, and the index's refresh asked for, as on a new episode.
     pub(crate) fn invalidate(&mut self) {
+        self.folder_missing = false;
         self.selected = 0;
         self.window_start = 0;
         self.trusted = false;
@@ -638,6 +684,23 @@ impl FilePicker {
         self.lookup
             .as_deref()
             .is_none_or(|lookup| !super::file_index::is_explicit(lookup))
+    }
+
+    /// The source that supplied this selection, including index fallback.
+    pub(super) fn searches_index(&self) -> bool {
+        self.folder_missing || self.indexed()
+    }
+
+    pub(super) fn refresh_from(&mut self, source: &mut Files) -> bool {
+        let Some(query) = self.lookup() else {
+            return false;
+        };
+        let answer = source.answer(query);
+        let missing = matches!(answer, Answer::MissingParent(_));
+        let changed = self.folder_missing != missing;
+        self.folder_missing = missing;
+        let (Answer::Direct(rows) | Answer::MissingParent(rows)) = answer;
+        self.settle(rows) || changed
     }
 
     /// What the list shows.
@@ -781,7 +844,7 @@ impl FilePicker {
         if self.rows.is_empty() {
             let label = match self.shown {
                 Shown::Loading => INDEXING,
-                Shown::Unavailable if self.indexed() => FILES_UNAVAILABLE,
+                Shown::Unavailable if self.searches_index() => FILES_UNAVAILABLE,
                 Shown::Unavailable => DIRECTORY_UNAVAILABLE,
                 Shown::Rows | Shown::Empty => NO_MATCHES,
             };
