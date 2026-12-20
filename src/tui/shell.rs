@@ -49530,6 +49530,68 @@ mod tests {
     }
 
     #[test]
+    fn m25_late_continuation_never_answers_a_decision_even_after_focus_moves() {
+        let marker = b"\x1b[200~";
+        for opens_during_paste in [false, true] {
+            for cut in 1..marker.len() {
+                let mut shell = shell(24, 80);
+                let started = if opens_during_paste {
+                    turn_running(&mut shell, b"edit the notes\r")
+                } else {
+                    asking(&mut shell)
+                };
+                // Drain the explicit setup prompt before checking for stray turns.
+                assert!(
+                    matches!(shell.picks_up(), TurnWork::Submit(prompt) if prompt == "edit the notes")
+                );
+                assert!(shell.sent.try_recv().is_err());
+                shell.route_read(b"\x1b[200~kept\x1b[201~");
+                shell.route_read(&marker[..cut]);
+                let now = Instant::now();
+                shell.end_delivery_at(now);
+                if opens_during_paste {
+                    shell.apply(UiEvent::Approval(question(asked())));
+                    shell.settle_band(started);
+                    delivered(&mut shell);
+                }
+                let timed_out = now + Duration::from_millis(1000);
+                shell.end_delivery_at(timed_out);
+                let late = timed_out + Duration::from_millis(50);
+                shell.end_delivery_at(late);
+                delivered(&mut shell);
+                shell.route_read(&marker[cut..]);
+                shell.route_read(b"1\r");
+                shell.end_delivery_at(late);
+                assert_eq!(
+                    shell.controlled(),
+                    None,
+                    "cut={cut}, opens={opens_during_paste}"
+                );
+                assert!(shell.panel.is_some());
+                assert!(shell.sent.try_recv().is_err());
+                shell.end_delivery_at(late + Duration::from_secs(5));
+                shell.route_read(b"2\r\x1b[201~\r");
+                let closed = late + Duration::from_secs(6);
+                shell.end_delivery_at(closed);
+                assert_eq!(shell.controlled(), None);
+                assert!(shell.panel.is_some());
+                assert!(shell.sent.try_recv().is_err());
+                assert!(shell.editor.text().is_empty());
+                shell.end_delivery_at(closed + Duration::from_millis(50));
+                delivered(&mut shell);
+                shell.route_bytes(b"3");
+                assert!(matches!(
+                    shell.controlled(),
+                    Some(TurnControl::Answer {
+                        answer: ApprovalAnswer::Deny,
+                        ..
+                    })
+                ));
+            }
+        }
+    }
+
+    #[test]
     fn a_choice_after_a_readiness_gap_behind_a_paste_answers_nothing() {
         // The keys that act with no Enter are the reason the gap is closed for
         // every key rather than for the newline alone: at an approval a `1`
