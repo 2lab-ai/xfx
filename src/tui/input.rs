@@ -225,8 +225,10 @@
 //! **An immediately adjacent start marker continues the same paste.** This
 //! includes markers split over reads and interrupted by an empty check
 //! (fx v0.0.20 paste_framing.zig). A partial marker times out after 1000 ms,
-//! retaining the complete text and counting the suffix. Any intervening
-//! byte disqualifies a second block. We follow a rejected block through
+//! retaining the complete text and counting the suffix. Its prefix then
+//! stays under quarantine until a mismatch or a completed frame's end,
+//! including when a lone ESC was the only byte after the marker. Any
+//! intervening byte disqualifies a second block. We follow a rejected block through
 //! quarantine to its own end marker, so a gap never turns its tail into keys.
 //! Nor does any quiet end the quarantine while a marker is
 //! read past its first byte, or the rest of the marker would be typed and the
@@ -880,6 +882,10 @@ pub(crate) enum Hold {
 /// ([`Decoder::PASTE_QUIET`]).
 #[derive(Debug, Clone, Copy)]
 struct Quarantine {
+    /// A timed-out continuation candidate remains a possible clipboard
+    /// frame, including when the only byte seen so far is ESC. The first
+    /// block is settled, so its continuation can only be discarded.
+    discard_prefix: bool,
     /// Bytes counted since it last said so.
     unsaid: usize,
     /// When the paste's warning, or the last repeat of it, was owed.
@@ -1009,7 +1015,7 @@ impl Decoder {
     fn hold(&self) -> Hold {
         if self.dropping_paste {
             Hold::Paste
-        } else if self.following > 1 {
+        } else if self.following > 1 || self.quarantine.is_some_and(|q| q.discard_prefix) {
             Hold::Marker
         } else {
             Hold::Quiet
@@ -1091,11 +1097,10 @@ impl Decoder {
     pub(crate) fn end_delivery(&mut self, now: Instant) -> Delivery {
         // A partial adjacent start marker may straddle reads and empty checks.
         // If it stalls, keep the complete text and count its prefix as dropped.
-        if self.following > 0 && self.behind == Some(self.following) && !self.dropping_paste {
-            if !self.stalled(now) {
-                return Delivery::Quiet;
-            }
-            self.following = 0;
+        let discard_prefix =
+            self.following > 0 && self.behind == Some(self.following) && !self.dropping_paste;
+        if discard_prefix && !self.stalled(now) {
+            return Delivery::Quiet;
         }
         // What a quarantine dropped before a paste's start marker ended it,
         // said here with the paste that followed or on its own.
@@ -1104,6 +1109,7 @@ impl Decoder {
             self.last_paste_byte = None;
             let dropped = behind.saturating_add(owed);
             self.quarantine = Some(Quarantine {
+                discard_prefix,
                 unsaid: 0,
                 said_at: (dropped > 0).then_some(now),
                 said_hold: None,
@@ -1121,7 +1127,8 @@ impl Decoder {
         // its first byte. A lone ESC held as one is the Escape key once the
         // input has been quiet, as the stage machine resolves a lone ESC after
         // `ESC_TIMEOUT`: dropped, so the quiet can end the quarantine.
-        let whole = !self.dropping_paste && self.following <= 1;
+        // The lone-ESC exception is only for a new key after settlement.
+        let whole = self.hold() == Hold::Quiet;
         let Some(quarantine) = self.quarantine.as_mut() else {
             return Delivery::Quiet;
         };
@@ -1206,6 +1213,16 @@ impl Decoder {
                 return;
             };
             quarantine.quiet_since = None;
+            if quarantine.discard_prefix {
+                // follow() starts dropping the whole frame on a complete
+                // marker. A mismatch ends this hold, and its breaking byte
+                // is dropped too. A new ESC is the next possible marker.
+                quarantine.discard_prefix = self.following == held + 1;
+                if self.following != 1 {
+                    quarantine.unsaid = quarantine.unsaid.saturating_add(1);
+                }
+                return;
+            }
             if dropping {
                 // A paste being dropped: all of it is dropped input.
                 quarantine.unsaid = quarantine.unsaid.saturating_add(1);
@@ -2654,7 +2671,57 @@ mod tests {
         deliver_at(&mut decoder, &mut out, end);
         deliver_at(&mut decoder, &mut out, end + Decoder::PASTE_QUIET);
         decoder.feed(b'x', end + Decoder::PASTE_QUIET, &mut out);
-        assert_eq!(out.last(), Some(&Input::Text('x')));
+        assert_eq!(out, kept_new(), "late frame still owns the x");
+        let closed = end + Duration::from_secs(2);
+        fed(&mut decoder, b"\x1b[201~", closed, &mut out);
+        deliver_at(&mut decoder, &mut out, closed);
+        deliver_at(&mut decoder, &mut out, closed + Decoder::PASTE_QUIET);
+        decoder.feed(b'x', closed + Decoder::PASTE_QUIET, &mut out);
+        assert_eq!(out, kept_new_then(&[Input::Text('x')]));
+    }
+
+    #[test]
+    fn m25_late_continuation_discards_through_its_end_and_a_mismatch_unlocks() {
+        for cut in 1..PASTE_START.len() {
+            for completes in [true, false] {
+                let now = Instant::now();
+                let mut decoder = Decoder::new();
+                let mut out = Vec::new();
+                fed(&mut decoder, b"\x1b[200~new\x1b[201~", now, &mut out);
+                fed(&mut decoder, &PASTE_START[..cut], now, &mut out);
+                let end = now + Duration::from_secs(1);
+                assert_eq!(
+                    deliver_at(&mut decoder, &mut out, end),
+                    Delivery::Pasted { dropped: cut }
+                );
+                let late = end + Decoder::PASTE_QUIET;
+                deliver_at(&mut decoder, &mut out, late);
+                if completes {
+                    for &byte in &PASTE_START[cut..] {
+                        decoder.feed(byte, late, &mut out);
+                        deliver_at(&mut decoder, &mut out, late + Decoder::PASTE_QUIET);
+                    }
+                    fed(&mut decoder, b"1\r\x14", late, &mut out);
+                    deliver_at(&mut decoder, &mut out, late + Duration::from_secs(8));
+                    assert!(decoder.quarantined());
+                    fed(
+                        &mut decoder,
+                        b"2\r\x1b[201~\r",
+                        late + Duration::from_secs(9),
+                        &mut out,
+                    );
+                } else {
+                    fed(&mut decoder, b"x1\r", late, &mut out);
+                }
+                assert_eq!(out, kept_new(), "cut {cut}, completes {completes}");
+                let drained = late + Duration::from_secs(10);
+                deliver_at(&mut decoder, &mut out, drained);
+                deliver_at(&mut decoder, &mut out, drained + Decoder::PASTE_QUIET);
+                assert!(!decoder.quarantined());
+                decoder.feed(b'x', drained + Decoder::PASTE_QUIET, &mut out);
+                assert_eq!(out, kept_new_then(&[Input::Text('x')]));
+            }
+        }
     }
 
     #[test]
