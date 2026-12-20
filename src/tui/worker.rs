@@ -5586,12 +5586,28 @@ async fn run_undo(
     } else {
         state.undo(through)
     };
+    // A deferred undo can take an older change from the middle of the
+    // journal. Re-read its bounded path list instead of guessing which row
+    // to remove. Even a refused restoration consumes a record. Release the
+    // journal lock before sending, and never copy file contents to the UI.
+    let remaining = if matches!(undone, crate::tools::undo::Undone::Nothing) {
+        None
+    } else {
+        state.conversation.as_ref().map(|conversation| {
+            conversation
+                .tools
+                .changes()
+                .iter()
+                .filter_map(|change| change.path.to_str().map(str::to_owned))
+                .collect()
+        })
+    };
     bridge::send_terminal(
         events,
-        UiEvent::Undone(super::notice::Notice::neutral(
-            crate::tools::undo::TOPIC,
-            undone.sentence(),
-        )),
+        UiEvent::Undone {
+            notice: super::notice::Notice::neutral(crate::tools::undo::TOPIC, undone.sentence()),
+            remaining,
+        },
     )
     .await;
 }
@@ -13731,7 +13747,7 @@ mod tests {
     /// The body of the next event, which has to be `/undo`'s answer, neutral.
     fn undo_said(events: &mut Receiver<UiEvent>) -> String {
         match events.try_recv() {
-            Ok(UiEvent::Undone(notice)) => {
+            Ok(UiEvent::Undone { notice, .. }) => {
                 assert_eq!(notice.topic, "undo");
                 assert_eq!(notice.tone, super::super::notice::Tone::Neutral);
                 notice.body
@@ -13760,6 +13776,44 @@ mod tests {
         assert!(!path.exists(), "the created file is still there");
         on_a_runtime(run_undo(&state, &events_tx, Mark::LATEST, false));
         assert_eq!(undo_said(&mut events_rx), "Nothing to undo.");
+    }
+
+    #[test]
+    fn a_deferred_undo_sends_the_remaining_paths_in_journal_order() {
+        let (_home, _workspace, state) = recording();
+        let (events_tx, mut events_rx) = mpsc::channel(bridge::UI_EVENTS);
+        let write = |name: &str| {
+            let made = ran(
+                &state,
+                "write_file",
+                serde_json::json!({"path": name, "content": "test"}),
+            );
+            assert!(made.ok, "{}", made.output);
+        };
+        write("a.txt");
+        write("b.txt");
+        let mark = Mark::now();
+        write("c.txt");
+        on_a_runtime(run_undo(&state, &events_tx, mark, false));
+        let Ok(UiEvent::Undone {
+            remaining: Some(paths),
+            ..
+        }) = events_rx.try_recv()
+        else {
+            panic!("expected the remaining edits");
+        };
+        assert_eq!(
+            paths,
+            ["a.txt", "c.txt"].map(|name| in_workspace(&state, name).to_str().unwrap().to_owned())
+        );
+        on_a_runtime(run_undo(&state, &events_tx, Mark::LATEST, true));
+        assert!(matches!(
+            events_rx.try_recv(),
+            Ok(UiEvent::Undone {
+                remaining: None,
+                ..
+            })
+        ));
     }
 
     #[test]

@@ -17,7 +17,7 @@
 //!   tracked file that no longer exists is dropped, and so is any path that
 //!   could not be painted as it stands ([`is_terminal_safe`]).
 //! * **How much** (`file_index.zig:25-26@481104fd`): at most [`MOST_INDEXED`]
-//!   entries, none longer than [`MOST_PATH_BYTES`], files and directories merged
+//!   files plus their directory rows, none longer than [`MOST_PATH_BYTES`], files and directories merged
 //!   in byte order. A query shows at most [`MOST_RESULTS`] of them
 //!   (`file_completion_state.zig:7@481104fd`).
 //! * **How a query ranks them** (`choosePlacement` and `scoreBetter`,
@@ -28,7 +28,7 @@
 //!   *is* the path, the name or the name before a dot; the placement ends in
 //!   the name; its score; where it starts. Then the shorter path, then byte
 //!   order. The bold letters are that placement. An empty query is the
-//!   index's own order.
+//!   recent paths, then AGENTS.md and CLAUDE.md, then the index's own order.
 //!
 //! **The walk never runs on the thread that paints** ([`Files`]): a
 //! `git ls-files` on a large tree or a slow disk would freeze the band. The
@@ -59,7 +59,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::workspace::path::is_ignored_directory;
 
-/// The most entries an index holds (`max_indexed_files`, `file_index.zig:25@481104fd`).
+/// The most files an index holds, excluding directories (`max_indexed_files`, `file_index.zig:25@481104fd`).
 pub(crate) const MOST_INDEXED: usize = 100_000;
 
 /// The longest path an index holds (`max_path_len`, `file_index.zig:26@481104fd`).
@@ -121,7 +121,14 @@ impl Candidate {
     /// The only way to make one, so its facts are always its own path's.
     pub(crate) fn new(path: String, kind: Kind) -> Self {
         let lower: Box<[u8]> = path.bytes().map(|byte| byte.to_ascii_lowercase()).collect();
-        let mask = letters(&lower) | if path.is_ascii() { 0 } else { NON_ASCII };
+        let mut mask = letters(&lower);
+        if !path.is_ascii() {
+            mask |= NON_ASCII;
+            // These two non-ASCII scalars can supply an ASCII search letter.
+            if path.contains(['\u{017f}', '\u{212a}']) {
+                mask |= FOLDS_TO_ASCII;
+            }
+        }
         let name = basename_start(&path);
         // Read only for an ASCII path; any other is never ruled out.
         let (name_mask, folder_mask) = if path.is_ascii() {
@@ -149,6 +156,14 @@ pub(crate) struct Found {
     pub(crate) path: String,
     pub(crate) kind: Kind,
     pub(crate) spans: Vec<Range<usize>>,
+}
+
+/// Keep the answer's source together with its rows. A missing parent can
+/// turn a slash query into an index search. In particular, a returned
+/// workspace path starting with ~ must never become a home-relative path.
+pub(super) enum Answer {
+    Direct(Lookup),
+    MissingParent(Lookup),
 }
 
 /// What one lookup came to.
@@ -351,12 +366,13 @@ pub(crate) fn discover(
 
 /// Files and directories in one byte order, a file first where the two are
 /// the same path (`nextSortedDiscoveredCandidate`, `file_index.zig:996-1011`),
-/// and no more than [`MOST_INDEXED`] of them.
+/// counting files alone toward the cap (file_index.zig:31-51@1da8221ca).
 fn merged(files: Vec<String>, directories: Vec<String>) -> Vec<Candidate> {
-    let mut out = Vec::with_capacity((files.len() + directories.len()).min(MOST_INDEXED));
+    let mut out = Vec::with_capacity(files.len().min(MOST_INDEXED) + directories.len());
+    let mut file_count = 0;
     let mut files = files.into_iter().peekable();
     let mut directories = directories.into_iter().peekable();
-    while out.len() < MOST_INDEXED {
+    loop {
         let take_file = match (files.peek(), directories.peek()) {
             (None, None) => break,
             (Some(_), None) => true,
@@ -364,6 +380,10 @@ fn merged(files: Vec<String>, directories: Vec<String>) -> Vec<Candidate> {
             (Some(file), Some(directory)) => file.as_bytes() <= directory.as_bytes(),
         };
         let (path, kind) = if take_file {
+            if file_count == MOST_INDEXED {
+                break;
+            }
+            file_count += 1;
             (files.next(), Kind::File)
         } else {
             (directories.next(), Kind::Directory)
@@ -490,7 +510,7 @@ fn has_git_metadata(root: &Path) -> bool {
 /// ignored -- the user typed the path (`completeCancellable`,
 /// `path_completion.zig:44-120`). A symlink is what it points at, and one that
 /// points nowhere is left out.
-fn list_directory(directory: &Path, stop: &AtomicBool) -> Result<Vec<(String, Kind)>, ()> {
+fn list_directory(directory: &Path, stop: &AtomicBool) -> FolderRead {
     list_directory_until(directory, || stop.load(Atomic::Relaxed))
 }
 
@@ -501,18 +521,17 @@ fn list_directory(directory: &Path, stop: &AtomicBool) -> Result<Vec<(String, Ki
 /// Cooperative, as fx's is: a filesystem call already in flight -- the
 /// `read_dir`, an advance, an entry's `metadata` -- runs to its end, and the
 /// listing stops at the next question.
-fn list_directory_until(
-    directory: &Path,
-    mut stopped: impl FnMut() -> bool,
-) -> Result<Vec<(String, Kind)>, ()> {
+fn list_directory_until(directory: &Path, mut stopped: impl FnMut() -> bool) -> FolderRead {
     if stopped() {
-        return Err(());
+        return Err(std::io::ErrorKind::Interrupted);
     }
-    let entries = std::fs::read_dir(directory).map_err(|_| ())?;
+    // Only an error opening the requested parent can trigger fallback.
+    let entries = std::fs::read_dir(directory).map_err(|e| e.kind())?;
     list_entries(
         entries.map(|entry| entry.map(|entry| (entry.file_name(), entry.path()))),
         stopped,
     )
+    .map_err(|_| std::io::ErrorKind::Other)
 }
 
 /// The entries `entries` yields -- each a name and the path that reaches it,
@@ -627,6 +646,7 @@ const NAME_BONUS: i32 = 4;
 /// [`Candidate::mask`]'s bit for a path with a byte past ASCII
 /// (`non_ascii_mask`, `file_index.zig:1175`).
 const NON_ASCII: u32 = 1 << 31;
+const FOLDS_TO_ASCII: u32 = 1 << 30;
 
 /// Bit `n` for each letter `'a' + n` in `bytes`, either case (`alphaMask`,
 /// `file_index.zig:1164-1173`).
@@ -1141,32 +1161,33 @@ fn is_subsequence<T: Unit>(text: &[T], query: &[T]) -> bool {
 }
 
 /// A query, case-folded once (`prepareQuery`, `file_index.zig:1208-1215`):
-/// its scalars; its bytes, when every one is ASCII; and their [`letters`].
+/// its scalars, the ASCII subsequence of the folded query, and its letter mask.
 struct Folded {
     chars: Vec<char>,
-    ascii: Option<Vec<u8>>,
+    ascii: Vec<u8>,
     mask: u32,
 }
 
 impl Folded {
     fn new(query: &str) -> Self {
         let chars: Vec<char> = query.chars().map(fold).collect();
-        let ascii: Option<Vec<u8>> = chars
+        let ascii: Vec<u8> = chars
             .iter()
-            .map(|c| c.is_ascii().then_some(*c as u8))
+            .filter(|c| c.is_ascii())
+            .map(|&c| c as u8)
             .collect();
-        let mask = ascii.as_deref().map_or(0, letters);
+        let mask = letters(&ascii);
         Self { chars, ascii, mask }
     }
 }
 
-/// One scalar's case fold: its lower case when that is one scalar, itself
-/// otherwise. Not upstream's `unicode_simple_fold`: that maps `ς` to `σ`,
-/// which lower-casing leaves apart, so `σigma` finds `ςigma` in fx and not
-/// here (`file_index.zig:2909-2944@481104fd`). Unit CASE-FOLD-SIMPLE, queued.
+/// Keep the one-scalar offsets used by the alignment and bold spans.
 fn fold(scalar: char) -> char {
-    if scalar.is_ascii() {
-        return scalar.to_ascii_lowercase();
+    match scalar {
+        c if c.is_ascii() => return c.to_ascii_lowercase(),
+        '\u{17f}' => return 's',
+        '\u{3c2}' => return '\u{3c3}',
+        _ => {}
     }
     let mut lower = scalar.to_lowercase();
     match (lower.next(), lower.next()) {
@@ -1175,11 +1196,16 @@ fn fold(scalar: char) -> char {
     }
 }
 
-/// Upstream's O(1) reject (`file_index.zig:1371-1373`): an ASCII path can
-/// hold the query only if the query is ASCII too and every letter of it is
-/// among the path's. A path with any other byte is always scored.
+/// Reject impossible matches before decoding a path. On non-ASCII paths
+/// the ASCII part of a mixed query must still occur in order unless an
+/// exceptional fold can supply an ASCII letter (fx v0.0.20, I9).
 fn admits(entry: &Candidate, query: &Folded) -> bool {
-    entry.mask & NON_ASCII != 0 || (query.ascii.is_some() && entry.mask & query.mask == query.mask)
+    if entry.mask & NON_ASCII == 0 {
+        return query.ascii.len() == query.chars.len() && entry.mask & query.mask == query.mask;
+    }
+    entry.mask & FOLDS_TO_ASCII != 0
+        || query.ascii.is_empty()
+        || (entry.mask & query.mask == query.mask && is_subsequence(&entry.lower, &query.ascii))
 }
 
 /// The query is the path, the name, or the name before a dot (`exactFit`,
@@ -1245,7 +1271,7 @@ fn score_entry(
     if entry.mask & NON_ASCII != 0 {
         return score(&entry.path, query, needed, s);
     }
-    let (lower, ascii) = (&entry.lower[..], query.ascii.as_deref()?);
+    let (lower, ascii) = (&entry.lower[..], query.ascii.as_slice());
     if lower.is_empty() || lower.len() > MOST_PATH_BYTES {
         return None;
     }
@@ -1392,38 +1418,84 @@ fn rank_top(entries: &[Candidate], query: &Folded, s: &mut Scratch) -> Vec<(Scor
 /// The [`MOST_RESULTS`] best of `entries` for `query`, best first
 /// (`searchAtRevision`, `file_index.zig:585-645@481104fd`).
 ///
-/// An empty query is the first entries in the index's own order and matches
-/// nothing in particular, so no row has a bold run.
+/// The root instructions are promoted only if present in the current index.
+#[cfg(test)]
 pub(crate) fn search(entries: &[Candidate], query: &str) -> Vec<Found> {
+    search_recent(entries, query, &[], &[])
+}
+
+/// Each root is in byte order. A newly appended root can start a new
+/// sorted run. Directly constructed test inventories need not be sorted.
+fn find_path(entries: &[Candidate], starts: &[usize], path: &str) -> Option<usize> {
+    if starts.is_empty() {
+        return entries.iter().position(|candidate| candidate.path == path);
+    }
+    starts.iter().copied().enumerate().find_map(|(i, lo)| {
+        let hi = starts.get(i + 1).copied().unwrap_or(entries.len());
+        let offset = entries[lo..hi].partition_point(|row| row.path.as_str() < path);
+        (offset < hi - lo && entries[lo + offset].path == path).then_some(lo + offset)
+    })
+}
+
+fn search_recent(
+    entries: &[Candidate],
+    query: &str,
+    recent: &[String],
+    starts: &[usize],
+) -> Vec<Found> {
+    let mut preferred = Vec::new();
+    for path in recent.iter().map(String::as_str).take(16) {
+        if preferred.len() == 8 {
+            break;
+        }
+        if let Some(i) = find_path(entries, starts, path) {
+            if !preferred.contains(&i) {
+                preferred.push(i);
+            }
+        }
+    }
     if query.is_empty() {
-        let mut rows = Vec::with_capacity(MOST_RESULTS);
-        for wanted in ["AGENTS.md", "CLAUDE.md"] {
-            if let Some(candidate) = entries.iter().find(|candidate| candidate.path == wanted) {
-                rows.push(Found {
-                    path: candidate.path.clone(),
-                    kind: candidate.kind,
-                    spans: Vec::new(),
-                });
+        for name in ["AGENTS.md", "CLAUDE.md"] {
+            if let Some(i) =
+                find_path(entries, starts, name).filter(|&i| entries[i].kind == Kind::File)
+            {
+                if !preferred.contains(&i) {
+                    preferred.push(i);
+                }
             }
         }
-        for candidate in entries {
-            if rows.len() == MOST_RESULTS {
-                break;
-            }
-            if rows.iter().any(|row| row.path == candidate.path) {
-                continue;
-            }
-            rows.push(Found {
-                path: candidate.path.clone(),
-                kind: candidate.kind,
+        return preferred
+            .iter()
+            .copied()
+            .chain((0..entries.len()).filter(|i| !preferred.contains(i)))
+            .take(MOST_RESULTS)
+            .map(|i| Found {
+                path: entries[i].path.clone(),
+                kind: entries[i].kind,
                 spans: Vec::new(),
-            });
-        }
-        return rows;
+            })
+            .collect();
     }
     let folded = Folded::new(query);
     let mut scratch = Scratch::default();
-    rank_top(entries, &folded, &mut scratch)
+    let mut ranked = rank_top(entries, &folded, &mut scratch);
+    if !preferred.is_empty() {
+        let mut names: Vec<_> = preferred
+            .into_iter()
+            .filter_map(|i| {
+                let scored = score_entry(&entries[i], &folded, EVERY, None, &mut scratch)?;
+                (!scored.exact && scored.name).then_some((scored, i))
+            })
+            .collect();
+        names.sort_by(|(a, i), (b, j)| {
+            better((a, &entries[*i].path), (b, &entries[*j].path), false).then(i.cmp(j))
+        });
+        let at = ranked.partition_point(|(score, _)| score.exact);
+        ranked.retain(|(_, i)| !names.iter().any(|(_, index)| i == index));
+        ranked.splice(at..at, names);
+        ranked.truncate(MOST_RESULTS);
+    }
+    ranked
         .into_iter()
         .map(|(_, index)| {
             let candidate = &entries[index];
@@ -1526,6 +1598,7 @@ struct Walk {
     /// self.scope_epoch`, `file_index.zig:386@481104fd`).
     epoch: u64,
     published: Vec<Candidate>,
+    run_starts: Vec<usize>,
 }
 
 /// Every entry under the workspace and then under each added directory, in
@@ -1554,9 +1627,10 @@ pub(crate) fn discover_roots(
         .iter()
         .map(|candidate| root.join(&candidate.path))
         .collect();
-    for added in extra {
-        if entries.len() >= MOST_INDEXED || stop.load(Atomic::Relaxed) {
-            break;
+    let mut file_count = entries.iter().filter(|e| e.kind == Kind::File).count();
+    'roots: for added in extra {
+        if stop.load(Atomic::Relaxed) {
+            return Err(());
         }
         let Ok(found) = discover(added, git, stop) else {
             if stop.load(Atomic::Relaxed) {
@@ -1565,15 +1639,18 @@ pub(crate) fn discover_roots(
             continue;
         };
         for candidate in found {
-            if entries.len() >= MOST_INDEXED {
-                break;
-            }
             let absolute = added.join(&candidate.path);
             let Some(path) = absolute.to_str().map(str::to_string) else {
                 continue;
             };
             if !admissible(&path) || !seen.insert(absolute) {
                 continue;
+            }
+            if candidate.kind == Kind::File {
+                if file_count == MOST_INDEXED {
+                    break 'roots;
+                }
+                file_count += 1;
             }
             // Its facts are its absolute path's, not the relative one's.
             entries.push(Candidate::new(path, candidate.kind));
@@ -1615,12 +1692,13 @@ fn load(
 
 /// The last directory listed, and what it held -- or `Err` when it could not
 /// be read.
-type Listed = (PathBuf, Result<Vec<(String, Kind)>, ()>);
+type FolderRead = Result<Vec<(String, Kind)>, std::io::ErrorKind>;
+type Listed = (PathBuf, FolderRead);
 
 /// A directory listing in flight, for the directory it was asked about.
 struct Listing {
     directory: PathBuf,
-    rx: Receiver<Result<Vec<(String, Kind)>, ()>>,
+    rx: Receiver<FolderRead>,
     stop: Arc<AtomicBool>,
 }
 
@@ -1629,7 +1707,7 @@ struct Listing {
 ///
 /// Nothing here blocks. [`Self::poll`] adopts what a worker has finished and
 /// says whether anything changed, which is how the session knows a frame is
-/// owed; [`Self::lookup`] answers from what is in hand and starts whatever is
+/// owed; [`Self::answer`] answers from what is in hand and starts whatever is
 /// missing.
 pub(crate) struct Files {
     root: PathBuf,
@@ -1644,6 +1722,7 @@ pub(crate) struct Files {
     /// `:677@481104fd`). A walk in flight searches its own published prefix
     /// only while this is `None` (`searchableGeneration`, `:647-654`).
     index: Option<Arc<Vec<Candidate>>>,
+    run_starts: Vec<usize>,
     /// The epoch of the scope [`Self::index`] was walked for (the adopted
     /// generation's `scope_epoch`, `readableRevision`, `:572-583`).
     index_epoch: u64,
@@ -1672,6 +1751,17 @@ pub(crate) struct Files {
     /// The last directory listed and what it held, or `Err` when it could not
     /// be read.
     listed: Option<Listed>,
+    /// One refresh on the first index lookup after a missing parent.
+    fallback_started: bool,
+    /// Only a successfully completed edit belongs to the session's recent
+    /// files. This data orders existing rows and never grants file access.
+    edited: Vec<String>,
+    /// A resume replays old changes for ranking but creates a fresh undo
+    /// journal. An undo in the live conversation must not discard these.
+    resumed_edits: Vec<String>,
+    pending_edits: std::collections::HashMap<String, String>,
+    /// Frozen when the picker opens, so a turn cannot move its selection.
+    recent: Vec<String>,
     listing: Option<Listing>,
     /// How many walks and listings this source has started, for a case to
     /// count the directory work a session asked for.
@@ -1688,7 +1778,7 @@ pub(crate) struct Files {
 impl Files {
     /// A source for the workspace at `root`, with `home` for `~`. Nothing is
     /// read until the launch's walk ([`Self::start_index`]), the first
-    /// [`Self::refresh_index`] or a [`Self::lookup`] of a browsed path.
+    /// [`Self::refresh_index`] or a [`Self::answer`] of a browsed path.
     pub(crate) fn new(root: PathBuf, home: Option<PathBuf>) -> Self {
         Self {
             root,
@@ -1696,6 +1786,7 @@ impl Files {
             home,
             git: trusted_git(),
             index: None,
+            run_starts: Vec::new(),
             index_epoch: 0,
             epoch: 0,
             failed: false,
@@ -1703,6 +1794,11 @@ impl Files {
             pending_refresh: false,
             episode_seen: false,
             listed: None,
+            fallback_started: false,
+            edited: Vec::new(),
+            resumed_edits: Vec::new(),
+            pending_edits: std::collections::HashMap::new(),
+            recent: Vec::new(),
             listing: None,
             #[cfg(test)]
             started: 0,
@@ -1720,7 +1816,7 @@ impl Files {
     /// `:357`, `:333-341`). Otherwise the scope as it stands, with its epoch
     /// now (`:361`), which the walk keeps whatever changes after it
     /// (`startLoad`, `:386`): a change of the access before it is whole
-    /// finds it of the old epoch ([`Self::lookup`]).
+    /// finds it of the old epoch ([`Self::answer`]).
     pub(crate) fn start_index(&mut self) {
         if self.index.is_some() || self.walk.is_some() || self.failed {
             return;
@@ -1735,6 +1831,7 @@ impl Files {
     /// browsed path is read fresh. Whether the index is walked again is the
     /// list's refresh request's ([`Self::refresh_index`]).
     pub(crate) fn begin_episode(&mut self) {
+        self.fallback_started = false;
         self.listed = None;
     }
 
@@ -1801,7 +1898,7 @@ impl Files {
     /// the new one is queued behind it (`refreshOwnedRoots`,
     /// `file_index.zig:488-497`); the index there is stays searchable with
     /// its old epoch, and so an indexed lookup says it is unavailable until
-    /// a walk of this scope is whole ([`Self::lookup`]; `readableRevision`,
+    /// a walk of this scope is whole ([`Self::answer`]; `readableRevision`,
     /// `:572-583`; `prepareFilePicker`, `input_completion_runtime.zig:
     /// 887-888`).
     pub(crate) fn change_scope(&mut self, extra: Vec<PathBuf>) {
@@ -1832,6 +1929,7 @@ impl Files {
                 stop,
                 epoch: self.epoch,
                 published: Vec::new(),
+                run_starts: Vec::new(),
             });
         } else if self.index.is_none() {
             self.failed = true;
@@ -1859,7 +1957,7 @@ impl Files {
                     changed = true;
                 }
                 Err(TryRecvError::Disconnected) => {
-                    self.listed = Some((listing.directory.clone(), Err(())));
+                    self.listed = Some((listing.directory.clone(), Err(std::io::ErrorKind::Other)));
                     self.listing = None;
                     changed = true;
                 }
@@ -1880,7 +1978,16 @@ impl Files {
         while let Some(walk) = &mut self.walk {
             match walk.rx.try_recv() {
                 Ok(Published::More(run)) => {
-                    walk.published.extend(run);
+                    for candidate in run {
+                        if walk
+                            .published
+                            .last()
+                            .is_none_or(|prior| prior.path > candidate.path)
+                        {
+                            walk.run_starts.push(walk.published.len());
+                        }
+                        walk.published.push(candidate);
+                    }
                     // A refresh is private until it is whole, so only a first
                     // index growing changes what a lookup answers.
                     changed |= self.index.is_none();
@@ -1890,6 +1997,7 @@ impl Files {
                     // scope is now (`joinThreadIfDone`, `file_index.zig:
                     // 425@481104fd`).
                     let entries = std::mem::take(&mut walk.published);
+                    self.run_starts = std::mem::take(&mut walk.run_starts);
                     self.index = Some(Arc::new(entries));
                     self.index_epoch = walk.epoch;
                     self.failed = false;
@@ -1955,56 +2063,176 @@ impl Files {
         self.walk.is_some() || self.listing.is_some()
     }
 
+    pub(crate) fn reset_edits(&mut self) {
+        self.edited.clear();
+        self.resumed_edits.clear();
+        self.pending_edits.clear();
+        self.recent.clear();
+    }
+
+    pub(crate) fn finished_replay(&mut self) {
+        self.resumed_edits = std::mem::take(&mut self.edited);
+        self.pending_edits.clear();
+    }
+
+    pub(crate) fn replace_active_edits(&mut self, paths: Vec<String>) {
+        self.edited.clear();
+        for path in paths {
+            if let Some(relative) = self.index_path(&path) {
+                self.remember_edit(relative.to_owned());
+            }
+        }
+    }
+
+    pub(crate) fn edit_started(&mut self, id: &str, shown: &crate::tools::Shown) {
+        use crate::tools::mutate::{EDIT_FILE, WRITE_FILE};
+        self.pending_edits.remove(id);
+        // The Write activity also covers create_folder, which has no
+        // entry in the change journal.
+        if shown.presentation == EDIT_FILE.presentation()
+            || shown.presentation == WRITE_FILE.presentation()
+        {
+            if let Some(path) = shown.target.as_deref().and_then(|p| self.index_path(p)) {
+                self.pending_edits.insert(id.to_owned(), path.to_owned());
+            }
+        }
+    }
+
+    pub(crate) fn edit_finished(&mut self, id: &str, changed: bool) {
+        if let Some(path) = self.pending_edits.remove(id) {
+            if changed {
+                self.remember_edit(path);
+            }
+        }
+    }
+
+    fn remember_edit(&mut self, path: String) {
+        self.edited.retain(|p| p != &path);
+        self.edited.insert(0, path);
+        self.edited
+            .truncate(crate::tools::undo::MAX_TRACKED_CHANGES);
+    }
+
+    pub(crate) fn end_edits(&mut self) {
+        self.pending_edits.clear();
+    }
+
+    fn index_path<'a>(&self, raw: &'a str) -> Option<&'a str> {
+        let mut path = raw.trim_end_matches('/');
+        while let Some(rest) = path.strip_prefix("./") {
+            path = rest;
+        }
+        if path.starts_with('~') {
+            return None;
+        }
+        if Path::new(path).is_absolute() {
+            if let Ok(relative) = Path::new(path).strip_prefix(&self.root) {
+                path = relative.to_str()?;
+            }
+        }
+        admissible(path).then_some(path)
+    }
+
+    /// fx v0.0.20 recent_files.zig: use the newest 100 prompts, each
+    /// in reading order. Alternate new mentions with the latest edits.
+    pub(crate) fn remember_recent<'a>(&mut self, prompts: impl Iterator<Item = &'a str>) {
+        let mut paths: Vec<String> = Vec::new();
+        let mut bytes = 0usize;
+        let mut mentions = prompts.take(100).flat_map(super::file_picker::mentions);
+        let mut edits = self.edited.iter().chain(&self.resumed_edits).peekable();
+        let mut more_mentions = true;
+        while paths.len() < 16 && (more_mentions || edits.peek().is_some()) {
+            more_mentions = false;
+            for word in mentions.by_ref() {
+                let Some(path) = self.index_path(&word) else {
+                    continue;
+                };
+                if paths.iter().any(|p| p == path) {
+                    continue;
+                }
+                if bytes + path.len() <= 4096 {
+                    bytes += path.len();
+                    paths.push(path.to_owned());
+                }
+                more_mentions = true;
+                break;
+            }
+            if paths.len() == 16 {
+                break;
+            }
+            for edit in edits.by_ref() {
+                if paths.contains(edit) {
+                    continue;
+                }
+                if bytes + edit.len() <= 4096 {
+                    bytes += edit.len();
+                    paths.push(edit.clone());
+                }
+                break;
+            }
+        }
+        self.recent = paths;
+    }
+
+    fn lookup_index(&self, query: &str) -> Lookup {
+        // What a reader gets is of the scope it was walked for; of
+        // another, the list is unavailable until a walk of this one is
+        // (`prepareFilePicker`, `input_completion_runtime.zig:887-888@
+        // 481104fd`) -- adopted whole, or the first index published.
+        match (&self.index, &self.walk) {
+            (Some(_), _) if self.index_epoch != self.epoch => Lookup::Unavailable,
+            (Some(index), _) => {
+                Lookup::Rows(search_recent(index, query, &self.recent, &self.run_starts))
+            }
+            (None, Some(walk)) if walk.epoch != self.epoch => Lookup::Unavailable,
+            // The first index while it is published: what it has matched
+            // so far, or -- nothing matched yet -- that it is still loading
+            // (`input_completion_runtime.zig:838-842`).
+            (None, Some(walk)) => {
+                match search_recent(&walk.published, query, &self.recent, &walk.run_starts) {
+                    rows if rows.is_empty() => Lookup::Loading,
+                    rows => Lookup::Rows(rows),
+                }
+            }
+            (None, None) if self.failed => Lookup::Unavailable,
+            (None, None) => Lookup::Loading,
+        }
+    }
+
     /// What `query` -- the decoded text after the `@` -- finds now.
-    pub(crate) fn lookup(&mut self, query: &str) -> Lookup {
+    pub(super) fn answer(&mut self, query: &str) -> Answer {
+        use Answer::{Direct, MissingParent};
         #[cfg(test)]
         {
             self.lookups += 1;
         }
         if query.len() > MOST_PATH_BYTES {
-            return Lookup::Unavailable;
+            return Direct(Lookup::Unavailable);
         }
         let Some(explicit) = explicit(query) else {
-            // What a reader gets is of the scope it was walked for; of
-            // another, the list is unavailable until a walk of this one is
-            // (`prepareFilePicker`, `input_completion_runtime.zig:887-888@
-            // 481104fd`) -- adopted whole, or the first index published.
-            return match (&self.index, &self.walk) {
-                (Some(_), _) if self.index_epoch != self.epoch => Lookup::Unavailable,
-                (Some(index), _) => Lookup::Rows(search(index, query)),
-                (None, Some(walk)) if walk.epoch != self.epoch => Lookup::Unavailable,
-                // The first index while it is published: what it has matched
-                // so far, or -- nothing matched yet -- that it is still loading
-                // (`input_completion_runtime.zig:838-842`).
-                (None, Some(walk)) => match search(&walk.published, query) {
-                    rows if rows.is_empty() => Lookup::Loading,
-                    rows => Lookup::Rows(rows),
-                },
-                (None, None) if self.failed => Lookup::Unavailable,
-                (None, None) => Lookup::Loading,
-            };
+            return Direct(self.lookup_index(query));
         };
         let Some(directory) = resolve(&self.root, self.home.as_deref(), explicit.parent) else {
-            return Lookup::Unavailable;
+            return Direct(Lookup::Unavailable);
         };
         match &self.listed {
             Some((listed, Ok(entries))) if *listed == directory => {
-                return Lookup::Rows(rank_listing(entries, &explicit));
+                return Direct(Lookup::Rows(rank_listing(entries, &explicit)));
             }
-            Some((listed, Err(()))) if *listed == directory => {
-                if !query.starts_with('/')
-                    && !query.starts_with("~/")
-                    && !query.starts_with("./")
-                    && !query.starts_with("../")
-                {
-                    if let Some(index) = &self.index {
-                        let rows = search(index, query);
-                        if !rows.is_empty() {
-                            return Lookup::Rows(rows);
-                        }
-                    }
+            Some((listed, Err(kind))) if *listed == directory => {
+                use std::io::ErrorKind::{InvalidFilename, NotADirectory, NotFound};
+                let anchored = query.starts_with(['/', '~'])
+                    || matches!(query, "." | "..")
+                    || query.starts_with("./")
+                    || query.starts_with("../");
+                if anchored || !matches!(kind, NotFound | NotADirectory | InvalidFilename) {
+                    return Direct(Lookup::Unavailable);
                 }
-                return Lookup::Unavailable;
+                if !self.fallback_started {
+                    self.fallback_started = true;
+                    self.refresh_index_for_list();
+                }
+                return MissingParent(self.lookup_index(query));
             }
             _ => {}
         }
@@ -2013,7 +2241,7 @@ impl Files {
             .as_ref()
             .is_some_and(|listing| listing.directory == directory)
         {
-            return Lookup::Loading;
+            return Direct(Lookup::Loading);
         }
         // Stopped and let go of together ([`Self::abandon_listing`]): its
         // answer, `Err` once stopped, is never taken.
@@ -2028,18 +2256,26 @@ impl Files {
             let _ = tx.send(list_directory(&target, &flag));
         });
         if spawned.is_err() {
-            return Lookup::Unavailable;
+            return Direct(Lookup::Unavailable);
         }
         #[cfg(test)]
         {
             self.started += 1;
         }
+        self.fallback_started = false;
         self.listing = Some(Listing {
             directory,
             rx,
             stop,
         });
-        Lookup::Loading
+        Direct(Lookup::Loading)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lookup(&mut self, query: &str) -> Lookup {
+        match self.answer(query) {
+            Answer::Direct(result) | Answer::MissingParent(result) => result,
+        }
     }
 
     /// Tells the directory listing in flight to stop -- its thread asks
@@ -2051,7 +2287,7 @@ impl Files {
     /// of that folder lists it again.
     ///
     /// **Every place that sets a listing's stop flag also lets go of its
-    /// receiver** -- here, the superseded listing in [`Self::lookup`], and
+    /// receiver** -- here, the superseded listing in [`Self::answer`], and
     /// [`Drop`] -- so the `Err` a stopped listing answers with is never taken
     /// into `listed`: a cancel is never shown as a folder that could not be
     /// read, as fx's harvest drops an abandoned task's output
@@ -2070,7 +2306,7 @@ impl Files {
     /// walked again by the refresh the same retry asks for, and only for a
     /// query the index answers ([`Self::refresh_index`]).
     pub(crate) fn retry(&mut self) {
-        if matches!(self.listed, Some((_, Err(())))) {
+        if matches!(self.listed, Some((_, Err(_)))) {
             self.listed = None;
         }
     }
@@ -2508,7 +2744,12 @@ pub(crate) mod tests {
         let files: Vec<String> = (0..MOST_INDEXED + 5).map(|n| format!("f{n:06}")).collect();
         let directories = vec!["d".to_string()];
         let merged = merged(files, directories);
-        assert_eq!(merged.len(), MOST_INDEXED);
+        assert_eq!(merged.len(), MOST_INDEXED + 1);
+        assert_eq!(
+            merged.iter().filter(|row| row.kind == Kind::File).count(),
+            MOST_INDEXED
+        );
+        assert_eq!(merged.last().unwrap().path, "f099999");
     }
 
     fn rows(entries: &[Candidate], query: &str) -> Vec<String> {
@@ -3577,7 +3818,7 @@ pub(crate) mod tests {
         assert_eq!(entries[4].mask, letters(b"src/main.zig"));
         assert_eq!(entries[5].mask, letters(b"readme.md"));
         assert_eq!(letters(b"az-AZ"), 1 | 1 << 25);
-        // A byte past ASCII marks the path, and its letters never reject it.
+        // A byte past ASCII marks the path for the mixed-query filter.
         assert_eq!(entries[0].mask & NON_ASCII, 0);
         assert_eq!(entries[6].mask & NON_ASCII, NON_ASCII);
     }
@@ -3586,7 +3827,7 @@ pub(crate) mod tests {
     fn a_path_without_one_of_the_querys_letters_is_never_placed() {
         // `rankTopN`'s reject (`file_index.zig:1371-1373@481104fd`): an
         // ASCII path is placed only if it has every letter the query has,
-        // and an ASCII query; one with another byte, always.
+        // and an ASCII query. A non-ASCII path also checks letter order.
         let entry = |path: &str| Candidate::new(path.to_string(), Kind::File);
         assert!(admits(&entry("src/Main.rs"), &Folded::new("MaIn")));
         assert!(admits(&entry("src/main.rs"), &Folded::new("s/m.r")));
@@ -3594,7 +3835,7 @@ pub(crate) mod tests {
         assert!(!admits(&entry("src/main.rs"), &Folded::new("zm")));
         assert!(!admits(&entry("src/main.rs"), &Folded::new("m\u{e4}")));
         assert!(admits(&entry("docs/\u{212a}elvin"), &Folded::new("klv")));
-        assert!(admits(&entry("docs/\u{c4}rger"), &Folded::new("zz")));
+        assert!(!admits(&entry("docs/\u{c4}rger"), &Folded::new("zz")));
     }
 
     #[test]
@@ -4163,7 +4404,7 @@ pub(crate) mod tests {
         let stop = AtomicBool::new(true);
         assert_eq!(
             list_directory(dir.path(), &stop).map(|entries| entries.len()),
-            Err(()),
+            Err(std::io::ErrorKind::Interrupted),
             "a stopped listing read the folder"
         );
         let mut asked = 0;
@@ -4178,7 +4419,10 @@ pub(crate) mod tests {
             asked += 1;
             asked == 302
         });
-        assert_eq!(listed.map(|entries| entries.len()), Err(()));
+        assert_eq!(
+            listed.map(|entries| entries.len()),
+            Err(std::io::ErrorKind::Other)
+        );
         assert_eq!(asked, 302, "the listing went on past its stop");
     }
 
@@ -4272,6 +4516,7 @@ pub(crate) mod tests {
             stop: Arc::new(AtomicBool::new(false)),
             epoch: files.epoch,
             published: Vec::new(),
+            run_starts: Vec::new(),
         });
         tx
     }
@@ -4290,10 +4535,7 @@ pub(crate) mod tests {
     /// `@tree/`) that this test drives by hand: it is in flight until the
     /// test sends its entries on the returned sender, so a lookup of that
     /// directory says `Loading` for as long as the test likes.
-    pub(crate) fn driven_listing(
-        files: &mut Files,
-        parent: &str,
-    ) -> mpsc::Sender<Result<Vec<(String, Kind)>, ()>> {
+    pub(crate) fn driven_listing(files: &mut Files, parent: &str) -> mpsc::Sender<FolderRead> {
         let directory = resolve(&files.root, files.home.as_deref(), parent).expect("a directory");
         let (tx, rx) = mpsc::channel();
         files.listing = Some(Listing {
@@ -4453,12 +4695,12 @@ pub(crate) mod tests {
         // The same directory, a different name: no second read.
         assert!(matches!(files.lookup("src/m"), Lookup::Rows(found) if found.len() == 1));
         assert!(!files.busy());
-        assert_eq!(files.lookup("nope/"), Lookup::Loading);
+        assert_eq!(files.lookup("./nope/"), Lookup::Loading);
         settled(&mut files, |files| !files.busy());
-        assert_eq!(files.lookup("nope/"), Lookup::Unavailable);
+        assert_eq!(files.lookup("./nope/"), Lookup::Unavailable);
         files.retry();
         assert_eq!(
-            files.lookup("nope/"),
+            files.lookup("./nope/"),
             Lookup::Loading,
             "a retry reads it again"
         );
@@ -4484,5 +4726,176 @@ pub(crate) mod tests {
         }
         let mut homeless = Files::new(PathBuf::from("/"), None);
         assert_eq!(homeless.lookup("~/"), Lookup::Unavailable);
+    }
+
+    #[test]
+    fn a_missing_relative_parent_searches_the_current_index_but_an_anchor_does_not() {
+        let dir = seeded();
+        write(dir.path(), "src/store/slots.ts");
+        write(dir.path(), "src/docs/other.ts");
+        let mut files = Files::new(dir.path().to_path_buf(), None);
+        files.start_index();
+        settled(&mut files, |s| !s.busy());
+        assert_eq!(files.lookup("store/slots"), Lookup::Loading);
+        settled(&mut files, |s| !s.busy());
+        assert_eq!(
+            found_paths(files.lookup("store/slots")),
+            ["src/store/slots.ts"]
+        );
+        // The anchored query has its own fresh listing, even though
+        // ./store and store can compare equal as filesystem paths.
+        files.begin_episode();
+        assert_eq!(files.lookup("./store/slots"), Lookup::Loading);
+        settled(&mut files, |s| !s.busy());
+        assert_eq!(files.lookup("./store/slots"), Lookup::Unavailable);
+        assert_eq!(files.lookup("docs/other"), Lookup::Loading);
+        settled(&mut files, |s| !s.busy());
+        assert!(
+            found_paths(files.lookup("docs/other")).is_empty(),
+            "an existing directory stays authoritative"
+        );
+    }
+
+    #[test]
+    fn an_empty_mention_promotes_only_indexed_root_instructions() {
+        let entries = candidates(&[
+            ".editorconfig",
+            "AGENTS.md",
+            "CLAUDE.md",
+            "hidden/AGENTS.md",
+            "src/",
+        ]);
+        assert_eq!(
+            rows(&entries, ""),
+            [
+                "AGENTS.md",
+                "CLAUDE.md",
+                ".editorconfig",
+                "hidden/AGENTS.md",
+                "src/"
+            ]
+        );
+        assert_eq!(rows(&candidates(&["a", "z"]), ""), ["a", "z"]);
+    }
+
+    #[test]
+    fn ascii_subsequences_can_skip_impossible_unicode_matches() {
+        for (path, query) in [
+            ("résumé/파일-예시.rs", "αzzz"),
+            ("한글/abc", "ba"),
+            ("l'été", "zz"),
+        ] {
+            assert!(
+                !admits(
+                    &Candidate::new(path.into(), Kind::File),
+                    &Folded::new(query)
+                ),
+                "{path} {query}"
+            );
+        }
+        for (path, query) in [
+            ("docs/Kelvin", "klv"),
+            ("자료/ſtore", "store"),
+            ("漢字/FILE.rs", "漢frs"),
+        ] {
+            let e = candidates(&[path]);
+            assert!(!unpruned(&e, query).is_empty());
+            assert_eq!(search(&e, query), unpruned(&e, query));
+        }
+    }
+
+    #[test]
+    fn recent_rows_are_bounded_deduplicated_and_never_restore_out_of_scope_paths() {
+        let mut f = Files::new("/test/root".into(), None);
+        let old = vec!["@a"; 100];
+        f.remember_recent(old.into_iter().chain(["@old"]));
+        assert_eq!(f.recent, ["a"]);
+        f.remember_recent(
+            [r#"@./notes/ @/test/root/notes @dir/new.rs @~/private @/extra/Z.rs"#].into_iter(),
+        );
+        assert_eq!(f.recent, ["notes", "dir/new.rs", "/extra/Z.rs"]);
+        let entries = candidates(&[
+            "AGENTS.md",
+            "CLAUDE.md",
+            "dir/new.rs",
+            "notes/",
+            "/extra/Z.rs",
+        ]);
+        let list = search_recent(&entries, "", &f.recent, &[0, 4]);
+        assert_eq!(
+            list.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(),
+            [
+                "notes",
+                "dir/new.rs",
+                "/extra/Z.rs",
+                "AGENTS.md",
+                "CLAUDE.md"
+            ]
+        );
+        let scoped = search_recent(&entries[..4], "", &f.recent, &[0]);
+        assert!(!scoped.iter().any(|r| r.path.starts_with('/')));
+        let many = (0..32).map(|n| format!("@f{n:02}")).collect::<Vec<_>>();
+        f.remember_recent(many.iter().map(String::as_str));
+        assert_eq!(f.recent.len(), 16);
+        let mut entries = candidates(&["AGENTS.md", "CLAUDE.md"]);
+        entries.extend(
+            f.recent
+                .iter()
+                .map(|name| Candidate::new(name.clone(), Kind::File)),
+        );
+        let list = search_recent(&entries, "", &f.recent, &[0]);
+        assert_eq!(list[7].path, "f07");
+        assert_eq!(list[8].path, "AGENTS.md");
+        assert_eq!(list[9].path, "CLAUDE.md");
+    }
+
+    #[test]
+    fn exact_names_beat_recent_names_and_folder_only_hits_are_not_promoted() {
+        let e = candidates(&["a/kit.rs", "kit", "top/kit/README", "z/toolkit.rs"]);
+        let r = search_recent(
+            &e,
+            "kit",
+            &["z/toolkit.rs".into(), "top/kit/README".into()],
+            &[0],
+        );
+        assert_eq!(
+            r.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(),
+            ["kit", "a/kit.rs", "z/toolkit.rs", "top/kit/README"]
+        );
+    }
+
+    #[test]
+    fn accented_and_cjk_index_cost_and_existing_matches() {
+        let entries: Vec<_> = fx_inventory(MOST_INDEXED)
+            .into_iter()
+            .map(|entry| Candidate::new(format!("démo/資料/{}", entry.path), entry.kind))
+            .collect();
+        let mut times = Vec::new();
+        for q in [
+            "src/core/workspace/file_index.zig",
+            "scwfi",
+            "zz-missing",
+            "api-route",
+            "ärf",
+            "Klv",
+            "資料sch",
+            "abcdxyz",
+        ] {
+            let expected = unpruned(&entries, q);
+            for _ in 0..if cfg!(debug_assertions) { 1 } else { 9 } {
+                let start = Instant::now();
+                let actual = search(&entries, q);
+                times.push(start.elapsed());
+                assert_eq!(actual, expected, "{q}");
+            }
+        }
+        times.sort();
+        eprintln!(
+            "100000 accented/CJK paths, {} searches: median {:?} p95 {:?} max {:?}",
+            times.len(),
+            times[times.len() / 2],
+            times[times.len() * 95 / 100],
+            times.last().unwrap()
+        );
     }
 }

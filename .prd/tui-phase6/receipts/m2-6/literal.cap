@@ -1,0 +1,21 @@
+work literal-ws
+wait 3
+type @store/slots
+until shown ~/store/slots.ts
+wait 0.4
+snap before
+key Enter
+wait 0.5
+snap file
+key C-u
+type @store/rec
+until shown ~/store/records/
+wait 0.4
+key Tab
+wait 0.6
+snap folder
+key Escape
+key C-u
+type @./store/slots
+wait 0.8
+snap anchored

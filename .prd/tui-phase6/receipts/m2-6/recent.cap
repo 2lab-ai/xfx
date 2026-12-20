@@ -1,0 +1,18 @@
+work recent-ws
+gateway recent.json
+wait 3
+type @
+wait 0.7
+snap first
+key Escape
+key C-u
+type compare @src/views.rs and @"quoted file.md" please
+key Enter
+until shown REGRESSION-ACK
+wait 1
+type @
+wait 0.8
+snap recent-list
+key Enter
+wait 0.5
+snap chosen
