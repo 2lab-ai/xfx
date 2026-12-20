@@ -4,12 +4,14 @@
 #
 # usage: scripts/fxcap/capture.sh <fx|xfx> <scenario> <rows>x<cols> [out-dir]
 #
-#   FX_BIN     the reference fx binary (required for `fx`), e.g. a c1db919 build
+#   FX_BIN     the reference fx binary (required for `fx`), e.g. v0.0.20
 #   XFX_BIN    the xfx binary (default: target/debug/xfx in this checkout)
 #   FXCAP_RUN  the run directory's name under TMPDIR, `fxcap.` and six digits
 #              (default: six random ones); the sweep gives a unit's two runs
 #              one (make_run, below)
 #
+# The macOS capture runner requires /usr/bin/sandbox-exec. Both binaries
+# and their children may reach only localhost over IP, including on relaunch.
 # Each run gets its own tmux server on its own socket (never the user's), its
 # own empty HOME, a fake key, and a loopback fake gateway (fakegw.ts) fed the
 # scenario's turns. A scenario is a file in scenarios/, one command per line:
@@ -24,8 +26,16 @@
 #                          made for it 0700) -- a saved sign-in, say
 #                          (`.fx/chatgpt-auth.json`); <path> is relative and
 #                          has no `..`
+#   themefile <name> <file>
+#                          copies scenarios/<file> into the binary's own
+#                          profile's theme folder before launch, owner-only
+#                          as `homefile` is: ~/.fx/themes/<name> for fx,
+#                          ~/.xfx/themes/<name> for xfx -- a user theme, which
+#                          each product reads from its own profile (fx
+#                          src/core/themes/catalog.zig:107@1da8221ca); <name>
+#                          is a plain file name: no `/`, not `.` or `..`
 #
-# `@PORT@` in a seeded file (`seed`, `homefile`, `reseed`, `rehomefile`) and in
+# `@PORT@` in a seeded file (including `themefile`) and in
 # an `env` value is the fake gateway's port, written in once it listens: the
 # same port also answers as a llmux daemon and as a Codex endpoint (fakegw.ts),
 # so a profile can name `"llmux_url":"http://127.0.0.1:@PORT@"` and a provider
@@ -138,6 +148,15 @@
 #                          for, not only a look taken before it. A `snapfull`
 #                          label is <label>.full. A frame of that name an
 #                          earlier run left in the out directory is not read.
+#   settingsmark           remember the digest of the active profile's
+#                          settings.json, which must exist
+#   settingsunchanged      fail if it went away or changed since settingsmark
+#                          (history.jsonl records even refused commands)
+#   expectrow <label> <text>
+#                          `expect`, but one of the snap's rows must be
+#                          <text> whole, its trailing blanks aside: a row that
+#                          only holds <text> (`✗ usage: /settings [...]` for
+#                          `✗ usage: /settings`) fails the run
 #   type <text>            literal keys
 #   paste <text>           a bracketed paste (printf %b escapes)
 #   pastex <bytes>         a bracketed paste of <bytes> `x`s, through a file in
@@ -173,20 +192,31 @@
 #                          <bin>-<scenario>-<size>-<label>.clipfile, or says
 #                          none was
 #   reports <label>        copies every `/trace` report the binary wrote into
-#                          its own TMPDIR to
-#                          <bin>-<scenario>-<size>-<label>-<n>.md, oldest
-#                          first, and prints the mode each was written with
+#                          its own TMPDIR -- `*-trace-*.md` (fx v0.0.16, xfx)
+#                          and `*-trace-*.jsonl` (fx v0.0.20,
+#                          src/core/app/trace_report.zig:3936@1da8221ca; a
+#                          `.jsonl.partial` is one still being written, and
+#                          not read) -- to
+#                          <bin>-<scenario>-<size>-<label>-<n>.<md|jsonl>,
+#                          oldest first, and prints the mode each was written
+#                          with
 #   clipimage <file>|off   makes the fake osascript answer a clipboard-image
 #                          read (`-e` with `POSIX file "<path>"` and
 #                          `class PNGf`) by copying <file> (under scenarios/)
 #                          to <path>, as the real clipboard would write its
 #                          image; `off` (the default) writes nothing and exits
 #                          0. Such a read is never kept for `clipfile`.
+#   cliptext <file>|off    makes the fake pbpaste answer a clipboard text read
+#                          (fx v0.0.20's Ctrl-V when the clipboard holds no
+#                          image, src/core/hosts/native.zig:398@1da8221ca)
+#                          with scenarios/<file>'s bytes, from a copy in the
+#                          run; `off` (the default) answers nothing and exits
+#                          0. The fake never reads the clipboard.
 #   relaunch [<args>...]   starts the binary again in the same pane, with the
 #                          same HOME and environment and these arguments --
 #                          after `keep` and an exit, so a second launch sees
-#                          what the first one saved (`fx: relaunch
-#                          --resume-last`, `xfx: relaunch --resume last`)
+#                          what the first one saved (`relaunch --resume
+#                          last`)
 #   reseed <settings.json> writes scenarios/<settings.json> over the binary's
 #                          own profile now, `@PORT@` written in, owner-only,
 #                          renamed into place as `rehomefile` is --
@@ -245,7 +275,7 @@
 #                          is a link or a directory is refused), and prints
 #                          the mode and size -- a settings file made malformed
 #                          after launch; the same <path> rules as `homefile`
-#   clock <ms>             pins fx's usage clock (FX_E2E_USAGE_CLOCK_FILE,
+#   clock <ms>             pins fx's usage clock (FX_TEST_USAGE_CLOCK_FILE,
 #                          vercel-labs/fx@481104fd src/core/app/usage_host.zig:
 #                          20-22, :205-219) to <ms> since the epoch, through
 #                          HOME/.fxcap-usage-clock (owner-only): with any
@@ -314,7 +344,12 @@
 # rings the terminal bell instead (vercel-labs/fx@c1db9191
 # src/core/notifications/sound.zig:40-62, :176-181), and the bell reaches no
 # real terminal (no client is attached). The run checks afterwards that every
-# one of those names is still a directory, and fails loudly if not.
+# one of those names is still a directory, and fails loudly if not. The names
+# move with the pin: c1db919 and v0.0.16 write six `.m4a` cues and
+# `fx-click.caf`, v0.0.20 all seven as `fx-<cue>.caf`, renamed into place
+# over the name (src/core/notifications/sound.zig:30-33, :47-49, :90-95
+# @1da8221ca), which a directory there refuses; so every cue is made a
+# directory under both names.
 #
 # fx also upgrades itself: ten seconds after launch its auto-upgrade thread
 # fetches the latest release from https://releases.fx.sh and copies it over its
@@ -423,6 +458,9 @@ for_this() {
 # three are set once fx's chime names are made, so a run that never launched fx
 # is not checked for what it could not have done.
 gateway='' sock='' mcphttp='' guard_run='' guard_bin='' guard_sha=''
+# Every sound cue fx has (src/core/notifications/notification_contract.zig:
+# 13-21@1da8221ca), each made a directory under both its names (above).
+chimes='success error bloom press click release toggle'
 # The record of the pane's process (pane_set): its kind -- `pid`, `gone`,
 # `unknown`, or empty, no pane made -- pid, start time and why. It lives in
 # this shell, out of the binary's reach, and cleanup decides from it alone;
@@ -520,16 +558,17 @@ publish() {
 # fx's sound and upgrade guards (above), every one checked and every breach
 # named; the one line that says they held.
 guards() {
-  local chime breached=0
+  local chime ext breached=0
   # The chime names only: fx writes other files here too (`/trace`'s
-  # fx-trace-*.md), and those are not sound.
-  for chime in success error bloom press release toggle; do
-    [[ -d $guard_run/fxtmp/fx-$chime.m4a ]] || { echo "SOUND GUARD BREACHED: fx wrote fx-$chime.m4a" >&2; breached=1; }
+  # fx-trace-*.md and fx-trace-*.jsonl), and those are not sound.
+  for chime in $chimes; do
+    for ext in m4a caf; do
+      [[ -d $guard_run/fxtmp/fx-$chime.$ext ]] || { echo "SOUND GUARD BREACHED: fx wrote fx-$chime.$ext" >&2; breached=1; }
+    done
   done
-  [[ -d $guard_run/fxtmp/fx-click.caf ]] || { echo "SOUND GUARD BREACHED: fx wrote fx-click.caf" >&2; breached=1; }
   [[ $(shasum -a 256 "$guard_bin" | cut -d' ' -f1) == "$guard_sha" ]] || { echo "UPGRADE GUARD BREACHED: $guard_bin changed during the run" >&2; breached=1; }
   (( breached == 0 )) || return 1
-  echo "guards: $guard_bin sha256 ${guard_sha:0:12} unchanged; fx-{success,error,bloom,press,release,toggle}.m4a and fx-click.caf still directories"
+  echo "guards: $guard_bin sha256 ${guard_sha:0:12} unchanged; fx-{${chimes// /,}}.{m4a,caf} still directories"
 }
 
 # Sets the record (kind, pid, start, why), and writes its copy: into a file
@@ -901,6 +940,18 @@ main() {
       cp "$scenarios/$from" "$run/home/$dest"
       chmod 600 "$run/home/$dest"
     fi
+    if [[ $line == themefile\ * ]]; then
+      local name from
+      read -r name from <<< "${line#themefile }"
+      case $name in ''|.|..|*/*) echo "themefile takes a plain file name, not $name" >&2; exit 2 ;; esac
+      [[ -n $from && $from != */* && -f $scenarios/$from && ! -L $scenarios/$from ]] || { echo "themefile takes <name> <file in $scenarios>, not ${line#themefile }" >&2; exit 2; }
+      # A preceding dir home can have copied a link at any of these names.
+      # This is pre-launch: make the file before an application can see it.
+      local profile=$run/home/.$which
+      [[ ! -L $profile && ! -L $profile/themes && ! -L $profile/themes/$name && ! -e $profile/themes/$name ]] ||
+        { echo "themefile: refusing a link or existing destination" >&2; exit 2; }
+      (umask 077 && mkdir -p "$profile/themes" && cat "$scenarios/$from" > "$profile/themes/$name")
+    fi
     [[ $line == models\ * ]] && models=$scenarios/${line#models }
     # The file whose arrival ends the outage (`modelsup` puts it in place).
     [[ $line == modelsdown ]] && modelsdown=$run/models-up
@@ -979,7 +1030,7 @@ main() {
         [[ -n $from && -f $scenarios/$from ]] || { echo "rehomefile takes <path> <file in $scenarios>, not ${line#rehomefile }" >&2; exit 2; } ;;
       jobctl\ *) echo "jobctl takes no argument, not ${line#jobctl }" >&2; exit 2 ;;
       nodraw\ *) echo "nodraw takes no argument, not ${line#nodraw }" >&2; exit 2 ;;
-      held\ *|release\ *|modelsup\ *) echo "${line%% *} takes no argument, not ${line#* }" >&2; exit 2 ;;
+      held\ *|release\ *|modelsup\ *|settingsmark\ *|settingsunchanged\ *) echo "${line%% *} takes no argument, not ${line#* }" >&2; exit 2 ;;
       # The old form, a moment on the gateway's clock: refused, not read anew.
       modelsdown\ *) echo "modelsdown takes no argument (down from the launch until a \`modelsup\` line), not ${line#modelsdown }: the wall-clock form is retired (FLAKE-MODELSDOWN)" >&2; exit 2 ;;
       until\ *)
@@ -988,12 +1039,14 @@ main() {
         [[ ( $cond == shown\ * || $cond == gone\ * ) && $text =~ [^[:space:]] ]] || { echo "until takes shown <text> or gone <text>, not ${line#until }" >&2; exit 2; } ;;
       absent\ *)
         [[ ${line#absent } =~ [^[:space:]] ]] || { echo "absent takes <text>, not ${line#absent }" >&2; exit 2; } ;;
-      expect\ *)
-        local label=${line#expect } text
+      expect\ *|expectrow\ *)
+        local label=${line#* } text
         text=${label#* }
         label=${label%% *}
-        [[ ${line#expect } == *' '* && $text =~ [^[:space:]] ]] || { echo "expect takes <label> <text>, not ${line#expect }" >&2; exit 2; } ;;
-      modelsdelay|modelspad|modelsstall|models2|clock|usage|mcphttp|resize|signal|rehomefile|sockets|until|absent|expect)
+        [[ ${line#* } == *' '* && $text =~ [^[:space:]] ]] || { echo "${line%% *} takes <label> <text>, not ${line#* }" >&2; exit 2; } ;;
+      cliptext\ *)
+        [[ ${line#cliptext } == off || ( ${line#cliptext } != */* && -f $scenarios/${line#cliptext } && ! -L $scenarios/${line#cliptext } ) ]] || { echo "cliptext takes a file in $scenarios or off, not ${line#cliptext }" >&2; exit 2; } ;;
+      modelsdelay|modelspad|modelsstall|models2|clock|usage|mcphttp|resize|signal|rehomefile|themefile|sockets|until|absent|expect|expectrow|cliptext)
         echo "$line takes an argument: see the verbs at the top of capture.sh" >&2; exit 2 ;;
     esac
   done < "$file"
@@ -1086,14 +1139,21 @@ main() {
   fi
 
   # Nothing a binary does under capture may reach the user's desktop: a shim
-  # directory ahead of the system PATH answers `open` (browser sign-in),
-  # `pbcopy`/`pbpaste` (clipboard) and `afplay` (sound) with no-ops, and fx's
-  # own switch keeps it from launching a browser at all.
+  # directory ahead of the system PATH answers `open` (browser sign-in) and
+  # `afplay` (sound) with no-ops, `pbcopy`/`pbpaste` and `osascript`
+  # (clipboard) from files in the run, and fx's own switch keeps it from
+  # launching a browser at all.
   mkdir -p "$run/shim"
   local tool
-  for tool in open pbpaste afplay; do
+  for tool in open afplay; do
     printf '#!/bin/sh\nexit 0\n' > "$run/shim/$tool"
   done
+  # pbpaste, a clipboard text read (fx v0.0.20's Ctrl-V with no image), says
+  # what `cliptext` set and nothing otherwise -- or, while `clipfail on`,
+  # fails. It reads that copy in the run, never the clipboard: PATH would
+  # fall through to /usr/bin/pbpaste without it, so every run has it.
+  printf '#!/bin/sh\nif [ -f "%s/clipboard-fail" ]; then exit 1; fi\nif [ -L "%s/cliptext" ]; then exit 1; fi\nif [ -f "%s/cliptext" ]; then cat "%s/cliptext"; fi\nexit 0\n' \
+    "$run" "$run" "$run" "$run" > "$run/shim/pbpaste"
   # osascript writes nothing either; it keeps the path a file copy hands it as
   # its last argument (`/trace`), for `clipfile`, and exits 0 -- or, while
   # `clipfail on`, exits 1 and keeps nothing. A clipboard-image read (`/paste`,
@@ -1122,30 +1182,45 @@ SHIM
     "$run" "$run" > "$run/shim/pbcopy"
   chmod +x "$run/shim/"*
   # macOS assesses an executable the first time it runs, which costs a second
-  # or more and would land inside a scenario's `wait`: run pbcopy and osascript
-  # once now.
+  # or more and would land inside a scenario's `wait`: run pbcopy, pbpaste and
+  # osascript once now.
   : | "$run/shim/pbcopy"
+  "$run/shim/pbpaste" > /dev/null
   "$run/shim/osascript" warm-up
   rm -f "$run/clipboard" "$run/clipboard-file"
   local base="HOME=$run/home TERM=xterm-256color PATH=$run/shim:/usr/bin:/bin LANG=en_US.UTF-8 AI_GATEWAY_API_KEY=fake-key-not-real FX_NO_OPEN_BROWSER=1"
   local launch fx_model=FX_MODEL=fake/model-a xfx_model=XFX_MODEL=fake/model-a
   [[ -n $nomodel ]] && { fx_model=''; xfx_model=''; }
-  # What env runs last: the binary, or under `jobctl` the wrapper that runs it.
-  # After FX_AUTO_UPGRADE=0 either way, which stays the last word of the
-  # environment.
-  local runner=$bin
-  [[ -n $jobctl ]] && runner="/usr/bin/perl $here/jobctl.pl $run/binpid $bin"
+  # A renamed provider override could silently select the real service.
+  # Constrain the process and its children independently of those names.
+  # The pinned binary and both capture jobs run on macOS. No fallback if
+  # the profile cannot load. The wrapper execs the binary, preserving its PID.
+  local network='(version 1) (allow default) (deny network-outbound (remote ip "*:*")) (allow network-outbound (remote ip "localhost:*"))'
+  local runner="/usr/bin/sandbox-exec -p '$network' $bin"
+  [[ -n $jobctl ]] && runner="/usr/bin/perl $here/jobctl.pl $run/binpid $runner"
   if [[ $which == fx ]]; then
     mkdir -p "$run/fxtmp"
     local cue
-    for cue in success error bloom press release toggle; do mkdir -p "$run/fxtmp/fx-$cue.m4a"; done
-    mkdir -p "$run/fxtmp/fx-click.caf"
+    for cue in $chimes; do mkdir -p "$run/fxtmp/fx-$cue.m4a" "$run/fxtmp/fx-$cue.caf"; done
     guard_run=$run guard_bin=$bin guard_sha=$bin_sha
-    launch="env -i $base FX_DISABLE_KEYCHAIN=1 FX_SKIP_ONBOARDING=1 FX_SOUND=0 TMPDIR=$run/fxtmp \
-FX_GATEWAY_BASE_URL=http://127.0.0.1:$port \
-FX_GATEWAY_CHAT_URL=http://127.0.0.1:$port/v4/ai/language-model \
-FX_E2E_GATEWAY_MODELS_URL=http://127.0.0.1:$port/coding-agent/v1/models \
-$fx_model ${clockfile:+FX_E2E_USAGE_CLOCK_FILE=$clockfile} $extra_env FX_AUTO_UPGRADE=0 $runner"
+    # fx v0.0.20 renamed the FX_E2E_* endpoints to FX_TEST_* (client.zig:277,
+    # openai_codex_models.zig:21, openai_codex.zig:22, usage_host.zig:28,180,
+    # upgrade_helpers.zig:89@1da8221ca). Pin them centrally, after the
+    # scenario's env, even if the scenario only opens a provider menu.
+    local origin=http://127.0.0.1:$port
+    launch="env -i $base FX_SOUND=0 TMPDIR=$run/fxtmp $fx_model $extra_env \
+FX_DISABLE_KEYCHAIN=1 FX_NO_OPEN_BROWSER=1 FX_TEST_SKIP_ONBOARDING=1 \
+FX_GATEWAY_BASE_URL=$origin FX_TEST_GATEWAY_CHAT_URL=$origin/v4/ai/language-model \
+FX_TEST_GATEWAY_MODELS_URL=$origin/coding-agent/v1/models \
+FX_TEST_OPENAI_CODEX_MODELS_URL=$origin/codex/models FX_TEST_OPENAI_CODEX_RESPONSES_URL=$origin/codex/responses \
+FX_TEST_CHATGPT_ORIGIN=$origin FX_TEST_GROK_ORIGIN=$origin \
+FX_TEST_XAI_GROK_MODELS_URL=$origin/grok/models FX_TEST_XAI_GROK_RESPONSES_URL=$origin/grok/responses \
+FX_TEST_XAI_GROK_MODALITIES_URL=$origin/grok/modalities FX_TEST_GEMINI_BASE_URL=$origin/gemini \
+FX_TEST_CHATGPT_ISSUER_URL=$origin FX_TEST_GROK_ISSUER_URL=$origin FX_TEST_OAUTH_ISSUER_URL=$origin \
+FX_TEST_CHATGPT_TOKEN_URL=$origin/token FX_TEST_GROK_TOKEN_URL=$origin/token \
+FX_TEST_GOOGLE_AUTH_URL=$origin/auth FX_TEST_GOOGLE_TOKEN_URL=$origin/token \
+FX_TEST_UPGRADE_BASE_URL=$origin ${clockfile:+FX_TEST_USAGE_CLOCK_FILE=$clockfile} \
+FX_AUTO_UPGRADE=0 $runner"
   else
     mkdir -p "$run/xfxtmp"
     launch="env -i $base TMPDIR=$run/xfxtmp XFX_GATEWAY_URL=http://127.0.0.1:$port/v4/ai/language-model \
@@ -1184,6 +1259,7 @@ $xfx_model ${clockfile:+XFX_E2E_USAGE_CLOCK_FILE=$clockfile} $extra_env $runner"
     await_up "$sock" "$run" "$keep"
   fi
 
+  local settings_path=$run/home/.$which/settings.json settings_digest=''
   while IFS= read -r raw; do
     line=$(for_this "$which" "$raw")
     local verb=${line%% *} rest=${line#* }
@@ -1191,7 +1267,7 @@ $xfx_model ${clockfile:+XFX_E2E_USAGE_CLOCK_FILE=$clockfile} $extra_env $runner"
     # binary again with no arguments, rather than with the word `relaunch`.
     [[ $line == *' '* ]] || rest=''
     case $verb in
-      ''|'#'*|gateway|env|seed|homefile|work|models|credits|titled|modelsdown|modelsdelay|modelspad|modelsstall|jobctl|nomodel|nodraw|githead|sparsepng|pnghdr|dir) ;;
+      ''|'#'*|gateway|env|seed|homefile|themefile|work|models|credits|titled|modelsdown|modelsdelay|modelspad|modelsstall|jobctl|nomodel|nodraw|githead|sparsepng|pnghdr|dir) ;;
       wait) sleep "$rest" ;;
       held)
         holds=$((holds + 1))
@@ -1236,19 +1312,42 @@ $xfx_model ${clockfile:+XFX_E2E_USAGE_CLOCK_FILE=$clockfile} $extra_env $runner"
           exit 1
         fi
         echo "absent '$rest': not on the screen, $(since "$run/launched") s since launch" ;;
-      expect)
-        local label=${rest%% *} text=${rest#* } frame
+      settingsmark|settingsunchanged)
+        if [[ $verb == settingsunchanged && -z $settings_digest ]]; then
+          echo "settingsunchanged: no settingsmark in this run" >&2; exit 1
+        fi
+        [[ -f $settings_path && ! -L $settings_path ]] ||
+          { echo "$verb: no regular settings.json" >&2; exit 1; }
+        local digest
+        digest=$(shasum -a 256 < "$settings_path" | cut -d' ' -f1)
+        if [[ $verb == settingsmark ]]; then
+          settings_digest=$digest
+        else
+          [[ $settings_digest == "$digest" ]] || { echo "settingsunchanged: settings.json changed" >&2; exit 1; }
+          echo "settingsunchanged: settings.json unchanged"
+        fi ;;
+      expect|expectrow)
+        local label=${rest%% *} text=${rest#* } frame held suffix=""
         frame=$out/$which-$scenario-$size-$label.txt
         # This run's snap, by its label, not a file of that name: the out
         # directory keeps what earlier runs wrote.
         grep -qxF -- "$label" "$run/snapped" && [[ -f $frame ]] ||
-          { echo "expect $label: no snap $label was written before it in this run" >&2; exit 1; }
-        if ! grep -qF -- "$text" "$frame"; then
-          echo "expect $label '$text': the snap does not hold it; its rows that are not blank:" >&2
+          { echo "$verb $label: no snap $label was written before it in this run" >&2; exit 1; }
+        # `expectrow`: a whole row, its trailing blanks aside.
+        if [[ $verb == expect ]]; then
+          grep -qF -- "$text" "$frame" && held=1 || held=''
+        else
+          suffix=" as a row"
+          # Read through EOF even if the first line matched. With pipefail,
+          # grep -q could otherwise turn sed's SIGPIPE on a long snap into a miss.
+          sed 's/[[:space:]]*$//' "$frame" | grep -xF -- "$text" >/dev/null && held=1 || held=""
+        fi
+        if [[ -z $held ]]; then
+          echo "$verb $label '$text': the snap does not hold it$suffix; its rows that are not blank:" >&2
           grep -v '^[[:space:]]*$' "$frame" | sed 's/^/  | /' >&2 || true
           exit 1
         fi
-        echo "expect $label '$text': the snap holds it" ;;
+        echo "$verb $label '$text': the snap holds it$suffix" ;;
       type) fill_text "$port" "$run/home" "$mcpport" "$rest"; tmux -f /dev/null -S "$sock" send-keys -t cap -l "$filled" ;;
       paste) fill_text "$port" "$run/home" "$mcpport" "$rest"; tmux -f /dev/null -S "$sock" set-buffer -b capbuf -- "$(printf '%b' "$filled")"; tmux -f /dev/null -S "$sock" paste-buffer -p -b capbuf -t cap ;;
       pastex)
@@ -1474,6 +1573,22 @@ $xfx_model ${clockfile:+XFX_E2E_USAGE_CLOCK_FILE=$clockfile} $extra_env $runner"
           *) cp "$scenarios/$rest" "$run/clipimage.tmp"; mv -f "$run/clipimage.tmp" "$run/clipimage" ;;
         esac
         ;;
+      cliptext)
+        case $rest in
+          off) rm -f "$run/cliptext" ;;
+          *)
+            # Publish from a fresh descriptor. A predictable .tmp name may
+            # already be a link left by a command in the running binary.
+            python3 -I - "$scenarios/$rest" "$run/cliptext" <<'PY'
+import os, shutil, sys, tempfile
+source, dest = sys.argv[1:]
+with open(source, "rb") as src, tempfile.NamedTemporaryFile(dir=os.path.dirname(dest), delete=False) as tmp:
+    shutil.copyfileobj(src, tmp)
+os.replace(tmp.name, dest)
+PY
+            ;;
+        esac
+        ;;
       clipfile)
         local name=$out/$which-$scenario-$size-$rest
         if [[ -f $run/clipboard-file ]]; then
@@ -1486,17 +1601,58 @@ $xfx_model ${clockfile:+XFX_E2E_USAGE_CLOCK_FILE=$clockfile} $extra_env $runner"
         fi
         ;;
       reports)
-        local tmp=$run/${which}tmp n=0 report
-        # Oldest first: the names start with the moment each was written, and
-        # two in one second are told apart by their order on disk.
-        while IFS= read -r report; do
-          n=$((n + 1))
-          cat "$report" > "$stage/$which-$scenario-$size-$rest-$n.md"
-          publish "$out/$which-$scenario-$size-$rest-$n.md"
-          # The copy is the receipt's; the mode is the report's own.
-          echo "$out/$which-$scenario-$size-$rest-$n.md (written mode $(stat -f %Lp "$report" 2>/dev/null || stat -c %a "$report"))"
-        done < <(ls -tr "$tmp"/*-trace-*.md 2>/dev/null)
-        (( n > 0 )) || echo "reports $rest: none was written"
+        local reports number ext mode
+        # A command can replace TMPDIR or leave a link among real reports.
+        # Keep the directory open through enumeration and reads. Publish only
+        # after the entire batch has been checked and staged. No source name
+        # is parsed as a line of shell input.
+        reports=$(python3 -I - "$run/${which}tmp" "$stage" "$which-$scenario-$size-$rest" <<'PY'
+import os, shutil, stat, sys
+
+directory, stage, prefix = sys.argv[1:]
+if "/" in prefix:
+    sys.exit("reports: expected a plain label")
+try:
+    root = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+except OSError:
+    sys.exit("reports: expected the run's TMPDIR, not a link or missing directory")
+
+def check(info):
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        sys.exit("reports: expected a regular file in the run's TMPDIR")
+
+try:
+    found = []
+    for name in os.listdir(root):
+        if "-trace-" in name and name.endswith((".md", ".jsonl")):
+            info = os.stat(name, dir_fd=root, follow_symlinks=False)
+            check(info)
+            found.append((info.st_mtime_ns, name, info))
+    for number, (_, name, expected) in enumerate(sorted(found), 1):
+        ext = name.rsplit(".", 1)[1]
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=root)
+        with os.fdopen(fd, "rb") as report:
+            info = os.fstat(report.fileno())
+            check(info)
+            if not os.path.samestat(expected, info):
+                sys.exit("reports: the report changed before it could be read")
+            with open(os.path.join(stage, f"{prefix}-{number}.{ext}"), "xb") as dest:
+                shutil.copyfileobj(report, dest)
+        print(number, ext, format(stat.S_IMODE(info.st_mode), "o"))
+except OSError:
+    sys.exit("reports: could not safely read and stage the run's reports")
+finally:
+    os.close(root)
+PY
+) || exit 1
+        if [[ -z $reports ]]; then
+          echo "reports $rest: none was written"
+        else
+          while read -r number ext mode; do
+            publish "$out/$which-$scenario-$size-$rest-$number.$ext"
+            echo "$out/$which-$scenario-$size-$rest-$number.$ext (written mode $mode)"
+          done <<< "$reports"
+        fi
         ;;
       clipfail)
         case $rest in

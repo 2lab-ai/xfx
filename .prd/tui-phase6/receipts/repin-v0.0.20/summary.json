@@ -1,0 +1,211 @@
+{
+  "baseline": "a6703d38aad7b719d6ad9ff18c0651d2ad18452f",
+  "partial": true,
+  "scenario_counts": {
+    "ran": 112
+  },
+  "snap_pairs": {
+    "total": 634,
+    "ran": 634,
+    "identical": 14,
+    "normalized-identical": 148,
+    "approved-divergence": 0,
+    "approved-divergence-cascade": 0,
+    "replaced-in-next-pin": 0,
+    "unresolved-defect": 472,
+    "failed": 0,
+    "timeout": 0
+  },
+  "ci_core": {
+    "total": 51,
+    "ran": 51,
+    "identical": 0,
+    "normalized-identical": 38,
+    "approved-divergence": 0,
+    "approved-divergence-cascade": 0,
+    "replaced-in-next-pin": 0,
+    "unresolved-defect": 13,
+    "failed": 0,
+    "timeout": 0
+  },
+  "migrated_29": {
+    "total": 235,
+    "ran": 235,
+    "identical": 14,
+    "normalized-identical": 50,
+    "approved-divergence": 0,
+    "approved-divergence-cascade": 0,
+    "replaced-in-next-pin": 0,
+    "unresolved-defect": 171,
+    "failed": 0,
+    "timeout": 0
+  },
+  "runs": [
+    {
+      "started": "2026-12-19T18:59:41+09:00",
+      "size": "40x120",
+      "jobs": 2,
+      "wall": "45m43s",
+      "scenarios": 112,
+      "leaked_tmux_servers": 0,
+      "ledger_sha256": "a01168fb93c8ce13277f0f2b0c8ac3d73e5736d9df835854d236983b30f7ecb6",
+      "fx_sha256": "76a259490ded4102280618a0b710cfc16224197c29ca22c68afc24f070a8201c",
+      "xfx_sha256": "8650ae7fc8798f5adf9090adc5aea191fd139e3076df551b8c492e10f401eeea",
+      "run": "guarded",
+      "scenario_status": {
+        "ran": 112,
+        "failed": 0,
+        "timeout": 0
+      },
+      "pairs": {
+        "total": 626,
+        "ran": 626,
+        "identical": 14,
+        "normalized-identical": 148,
+        "approved-divergence": 0,
+        "approved-divergence-cascade": 0,
+        "replaced-in-next-pin": 0,
+        "unresolved-defect": 464,
+        "failed": 0,
+        "timeout": 0
+      }
+    },
+    {
+      "started": "2026-12-19T20:20:10+09:00",
+      "size": "40x120",
+      "jobs": 2,
+      "wall": "2m52s",
+      "scenarios": 6,
+      "leaked_tmux_servers": 0,
+      "ledger_sha256": "a01168fb93c8ce13277f0f2b0c8ac3d73e5736d9df835854d236983b30f7ecb6",
+      "fx_sha256": "76a259490ded4102280618a0b710cfc16224197c29ca22c68afc24f070a8201c",
+      "xfx_sha256": "8650ae7fc8798f5adf9090adc5aea191fd139e3076df551b8c492e10f401eeea",
+      "run": "keys",
+      "scenario_status": {
+        "ran": 6,
+        "failed": 0,
+        "timeout": 0
+      },
+      "pairs": {
+        "total": 78,
+        "ran": 78,
+        "identical": 0,
+        "normalized-identical": 13,
+        "approved-divergence": 0,
+        "approved-divergence-cascade": 0,
+        "replaced-in-next-pin": 0,
+        "unresolved-defect": 65,
+        "failed": 0,
+        "timeout": 0
+      }
+    }
+  ],
+  "scenario_inputs": {
+    "before": 444,
+    "after": 446,
+    "before_pairs": 2468,
+    "after_pairs": 2485,
+    "lost_pairs": 0
+  },
+  "inventory": {
+    "source": "fx v0.0.20",
+    "commands": 44,
+    "keys": 7,
+    "commands_mapped": 37,
+    "keys_mapped": 7,
+    "unmapped": [
+      "/agents",
+      "/close",
+      "/hook",
+      "/launch",
+      "/sandbox",
+      "/theme",
+      "/trust"
+    ],
+    "popup_walk": 44
+  },
+  "trace_report_bytes": {
+    "fx": [
+      7804,
+      13876,
+      16042
+    ],
+    "xfx": [
+      1411,
+      2856,
+      2968
+    ]
+  },
+  "loopback_requests_codex_get_models_post_responses": {
+    "provider-carry": [
+      2,
+      2
+    ],
+    "provider-carry-back": [
+      1,
+      3
+    ],
+    "provider-carry-back-stop": [
+      2,
+      4
+    ],
+    "provider-resume": [
+      2,
+      2
+    ],
+    "provider-resume-missing": [
+      1,
+      1
+    ]
+  },
+  "unresolved_pairs_by_new_cause": {
+    "p6-retired-slash": 46,
+    "p6-persistent-scope": 22,
+    "p6-ultrafast-notice": 27,
+    "p6-mcp-connecting": 47,
+    "p6-retry-wait": 19,
+    "p6-google-provider": 19,
+    "p6-missing-directory": 2,
+    "p6-settings-retired": 7
+  },
+  "review_trace_probe": {
+    "fx_bytes": [
+      7768,
+      13843,
+      16008
+    ],
+    "fx_lines": [
+      37,
+      57,
+      63
+    ],
+    "xfx_bytes": [
+      1357,
+      2768,
+      2880
+    ]
+  },
+  "review_revision": "7f53c1e0f095cfadb6648e17525946436935bc0d",
+  "target_execution_sha256": {
+    "allowlist.cap": "c84a53567a0b9a89a7fed0ba06ff1a7132cc133d62dd5e144ed067a2ec07c873",
+    "allowlist2.cap": "97895c622e0e0b0dddd1274545cb44f65cfa4dbda974c2b4588cdef8a0a23cbd",
+    "p5-panels-slash.cap": "9325ab0ccbd70e02ee7cd257257ab9272c1ea478b466f814732d83fa3293451e",
+    "p5-slash-arg-skills.cap": "8b16c6b7f35a4edd09a5b823d5478d2f9f5a84e3fcecec79d2d53f946bc0c5d8",
+    "provider.cap": "0a910ae1599b3f6f3d7d9fa70531872eaba1f90b484e1279768840b406c7d293",
+    "settings-scrollback.cap": "0369ae9079f4d22ccbf2f353b2a9202441d2cc11ad80785db831aa19c00ca4ac"
+  },
+  "full_frame_sha256": {
+    "fx-fast-unconfirmed-40x120-turn.ansi": "7d58dc714f4504f56711e712b56abe4c139188832bcb19cfc7567ea2b41a3f2d",
+    "fx-p5-lifecycle-retry-40x120-r04-after-esc.ansi": "5153c4787af02be91f3ceecc158e5a1a3957e732e027abac3fed4b6a6f7941fd",
+    "fx-p5-mcp-menu-new-40x120-startup.ansi": "fab6afb657075448da4db18b3127d2c9ad093b76d521f7559d41b6710feb810f",
+    "fx-p6-at-missing-40x120-match.ansi": "1d71b92e4fadbbabbc36204e032fce1d8c6ebecbf9d5616bfd6eb348169fccea",
+    "fx-provider-carry-40x120-open.ansi": "abc370635cc3430478a414d392de452b3805323854df129ad26a4800e56b8dce",
+    "fx-settings-toggle-40x120-usage.ansi": "a2db942742827195fdcc90a7d73c2bbfb3260d043b7314232a4e1d7eec1e2efe",
+    "xfx-fast-unconfirmed-40x120-turn.ansi": "cefe5ae0cd8dd5e0d59b9cac7ada10e466b0607d45ea02a7850f86752fe28ee3",
+    "xfx-p5-lifecycle-retry-40x120-r04-after-esc.ansi": "1b8bc389f0c7c7d67f43b073a1b6600159d60ac37fe5575d43084eea2c506956",
+    "xfx-p5-mcp-menu-new-40x120-startup.ansi": "a906299798d41c6e9b8897a018c8627f209084b24d94cf8302e9b9532054927a",
+    "xfx-p6-at-missing-40x120-match.ansi": "d3488c851afdf196ddbc05de3eb6588b8aca69655845ccc040500fe2bec8d0b7",
+    "xfx-provider-carry-40x120-open.ansi": "14de2cc6b61e0925bfa74789d6e339c7ba811e511e6ca3cfed85150684185136",
+    "xfx-settings-toggle-40x120-usage.ansi": "9395e848aeae5b60d6f1800f089ab51f4f59ca66a3f801349e7e267175468f21"
+  }
+}

@@ -3,7 +3,7 @@
 # reads /billing and /settings from its Grok origin, carrying the user header
 # -- named in the gateway log, never its value.
 fx: homefile .fx/grok-auth.json h1-grok-auth.json
-fx: env FX_PROVIDER=grok FX_MODEL=grok-4.20 FX_E2E_GROK_ORIGIN=http://127.0.0.1:@PORT@
+fx: env FX_PROVIDER=grok FX_MODEL=grok-4.20
 clock 1791819000000
 usage h1-usage-grok.json
 wait 5

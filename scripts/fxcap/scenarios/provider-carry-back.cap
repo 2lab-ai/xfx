@@ -10,7 +10,6 @@
 fx: seed provider-carry-back-fx.json
 xfx: seed provider-carry-back-xfx.json
 fx: homefile .fx/chatgpt-auth.json provider-carry-chatgpt-auth.json
-fx: env FX_E2E_OPENAI_CODEX_MODELS_URL=http://127.0.0.1:@PORT@/codex/models FX_E2E_OPENAI_CODEX_RESPONSES_URL=http://127.0.0.1:@PORT@/codex/responses
 nomodel
 gateway provider-carry-back-turns.json
 work provider-carry-ws
@@ -33,6 +32,7 @@ fx: wait 3
 fx: key Enter
 wait 10
 snap switched
+expect switched Switched to Vercel AI Gateway
 type what day was it again?
 key Enter
 wait 15

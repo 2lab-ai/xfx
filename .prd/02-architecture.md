@@ -1,5 +1,49 @@
 # xfx — Architecture
 
+Status: in-progress
+
+## Runtime at `a6703d38` · 2026-12-19
+
+[BUNDLE] One Rust 2021 crate, MSRV 1.96. Each of the five workflows installs and selects
+Rust 1.99.1. `src/main.rs` parses the CLI and branches **before** starting Tokio.
+
+```text
+Interactive + tty stdin/stdout + XFX_TUI != 0
+  → tui::run_blocking → session → event_loop ↔ shell → frame / deliver → terminal
+                              ↕ TurnWork / TurnControl / UiEvent
+                         worker → provider::Bundle → agent → tools / permissions / session
+Other invocation
+  → current-thread Tokio → app::run → interactive / ask / diagnostics / other subcommand
+```
+
+- `src/tui/mod.rs::should_run` checks both terminal ends, the interactive command and the
+  opt-out. `run_blocking` checks configuration before raw mode. `src/app.rs` handles the
+  fallback, including refusal of interactive resume on the line path.
+- `src/tui/event_loop.rs` reconciles signals before reads and commits. Only the UI thread
+  owns the terminal. The normal buffer carries document rows and the live band. Large edit
+  review and Ctrl+O borrow the alternate plane. Restore termios on exit, including failures.
+- `src/tui/bridge.rs` bounds work and UI events. A full work queue refuses input visibly.
+  Event producers wait for capacity. Control is unbounded so cancel and approval can reach
+  the worker under backpressure. `src/tui/worker.rs` runs its own current-thread runtime,
+  uses `TuiPrompter` and delivers `TurnEnded` after journal publication. Shutdown drains
+  pending events. A worker never reads the terminal.
+- `src/provider/mod.rs::Bundle::select` binds a profile-selected provider, credentials and
+  wire for a turn. `gateway::Provider::stream` makes a single transport attempt. Gateway and
+  llmux share this boundary. Tool admission and one-use authorities stay in `src/tools/` and
+  `src/permission/`. An invisible tool still needs admission checks. The session log records
+  outcomes independently of UI rendering. Treat all incoming text as untrusted.
+- [TARGET] Keep matching pure, sanitization ahead of Markdown, and terminal escape emission
+  under the existing output checks. Add menu wiring only after its dependencies merge.
+  [Phase 6](tui-phase6/ssot.md) assigns module and integration ownership. Test failure paths
+  at both ends of each boundary with fakes, PTYs and paired captures.
+
+## Historical architecture · xfx v0.1.0
+
+The remaining diagram, file map, provider excerpt, concurrency and dependency notes describe
+v0.1.0. Their legacy `backend` setting, line-shell-only process model and source line numbers
+are scoped to that version. The runtime above and [provider contract](04-providers.md) govern
+the current binary.
+
 Rust, edition 2021, `rust-version = 1.96`. One binary, one crate, a `tokio` current-thread-friendly
 runtime (`rt`, no multi-thread feature). The dependency direction is one way, and every boundary that
 would otherwise need a credential or a socket is a trait or an injected value — which is why the
@@ -214,8 +258,7 @@ pass on a grammar change.
 This section describes **v0.1.0**. The TUI epic changes the topology, and
 [`03-tui-port.md`](03-tui-port.md) §"Runtime topology (authoritative)" is the single source of truth
 for the target — thread ownership, the bounded channels between the UI thread and the runtime,
-cancellation, and shutdown ordering. What follows is what ships today and what the target must not
-break.
+cancellation, and shutdown ordering. The following describes the v0.1.0 process model.
 
 - Single binary, no daemon, no background threads for work: one **current-thread** tokio runtime built
   in `main` and driving everything through one `block_on(app::run(..))` (`src/main.rs:17-25`), because

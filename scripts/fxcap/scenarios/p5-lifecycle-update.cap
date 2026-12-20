@@ -2,7 +2,6 @@
 # help row that names it. The release host is the fake gateway, which answers
 # /latest.txt and /dev.json with 404, so nothing is downloaded or installed.
 env FX_AUTO_UPGRADE=0
-env FX_E2E_UPGRADE_BASE_URL=http://127.0.0.1:@PORT@
 wait 3
 keep
 type /quit

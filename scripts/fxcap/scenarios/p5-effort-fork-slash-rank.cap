@@ -1,12 +1,6 @@
 fx: env FX_AUTO_UPGRADE=0
-# The slash popup's ranking once `/effort` is a command (EF1g): `/e` now opens
-# on `/effort`, a name prefix, ahead of the `/exit` alias -- in fx v0.0.16 too
-# -- so smoke-tui's scenario 16 pins the alias tier with `/se` instead, where
-# the `/setup` alias leads, `/settings` follows and `/reset` (a substring) is
-# last (`completionCommandMatchRank`, `bestCompletionCommandMatch`,
-# `nthSlashCommandCompletionMatch`,
-# `src/core/slash_commands/command_specs.zig:520-565@481104fd`). `/ex` and
-# `/et` are the alias alone and the substring tier alone.
+# v0.0.20 dropped the /setup alias. The first /se row is /settings.
+# Keep the other queries for the slash ranking comparison.
 wait 3
 type /e
 wait 0.6
@@ -16,6 +10,7 @@ wait 0.3
 type /se
 wait 0.6
 snap se
+fx: expect se /settings
 key C-u
 wait 0.3
 type /ex
@@ -26,3 +21,9 @@ wait 0.3
 type /et
 wait 0.6
 snap et
+key C-u
+type /setup
+key Enter
+wait 0.7
+snap setup
+fx: expectrow setup ✗ command: /setup was removed; use /provider

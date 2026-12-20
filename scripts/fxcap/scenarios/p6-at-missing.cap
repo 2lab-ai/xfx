@@ -1,0 +1,15 @@
+# The workspace has src/store/slots.ts but no top-level store directory.
+# fx v0.0.20 falls back to the index and handles an actual miss separately.
+work p5-input-at-ws
+wait 3
+type @store/slots
+fx: until shown src/store/slots.ts
+wait 0.6
+snap match
+fx: expectrow match   src/store/slots.ts
+key C-u
+type @missing/not-here
+fx: until shown no matching files
+wait 0.6
+snap miss
+fx: expectrow miss   no matching files

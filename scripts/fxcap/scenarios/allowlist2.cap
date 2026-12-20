@@ -1,6 +1,7 @@
+# Keep the old snap IDs so CI checks the same pairs across the migration.
 # W8 `/allowlist`, the other forms: a tool and its category, an unknown tool,
-# a web-fetch domain, a repeated add, a remove of nothing, the local listing,
-# resets by scope, and the user table coming into force once the local one is
+# a web-fetch domain, a repeated add, a remove of nothing, the workspace listing,
+# resets by scope, and the global table coming into force once the workspace one is
 # gone.
 wait 2
 type /allowlist add tool read
@@ -25,25 +26,26 @@ snap adds
 type /allowlist remove command "nope"
 key Enter
 wait 1
-type /allowlist view local
+type /allowlist view workspace
 key Enter
 wait 1
 snap view-local
 home files-mid
-type /allowlist local reset tools
+type /allowlist workspace reset tools
 key Enter
 wait 1
-type /allowlist local reset all
+type /allowlist workspace reset all
 key Enter
 wait 1
-type /allowlist user add url https://example.com/*
+type /allowlist global add url https://example.com/*
 key Enter
 wait 1
 type /allowlist view effective
 key Enter
 wait 1
 snap after-reset
-type /allowlist user reset all
+fx: expect after-reset reset all: removed 2 rules (scope=workspace)
+type /allowlist global reset all
 key Enter
 wait 1
 type /allowlist view

@@ -14,8 +14,7 @@ wait 0.5
 key Enter
 wait 2
 snap quit
-fx: relaunch --resume-last
-xfx: relaunch --resume last
+relaunch --resume last
 wait 5
 snap resumed
 snapfull resumed

@@ -1,3 +1,4 @@
+# Keep the old snap IDs so CI checks the same pairs across the migration.
 # SLASH-ARG-SKILLS: past the blank after /statusline, /sound, /permissions,
 # /workspace and /allowlist, fx's slash popup lists the argument from its
 # tables (argCompletionAnchor, nthSlashCompletion,
@@ -68,9 +69,11 @@ wait 0.6
 snap allowlist-add-tool
 key C-u
 wait 0.3
-type /allowlist local 
+type /allowlist workspace
+key Space
 wait 0.6
 snap allowlist-local
+fx: expect allowlist-local reset
 key C-u
 wait 0.3
 type /mcp 

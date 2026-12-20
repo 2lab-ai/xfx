@@ -9,7 +9,6 @@
 fx: seed provider-carry-fx.json
 xfx: seed provider-carry-xfx.json
 fx: homefile .fx/chatgpt-auth.json provider-carry-chatgpt-auth.json
-fx: env FX_E2E_OPENAI_CODEX_MODELS_URL=http://127.0.0.1:@PORT@/codex/models FX_E2E_OPENAI_CODEX_RESPONSES_URL=http://127.0.0.1:@PORT@/codex/responses
 nomodel
 gateway provider-carry-turns.json
 work provider-carry-ws
@@ -22,11 +21,15 @@ snap turn1
 type /provider
 key Enter
 wait 4
-key Down
+# v0.0.20 inserts google between vercel and codex.
+fx: key Down Down
+xfx: key Down
 wait 1
 key Enter
 wait 10
 snap switched
+fx: expect switched Switched to Codex subscription
+xfx: expect switched Switched to llmux
 type what day was it again?
 key Enter
 wait 15
@@ -39,8 +42,7 @@ home quit
 fx: reseed provider-carry-fx.json
 xfx: reseed provider-carry-xfx.json
 home reseeded
-fx: relaunch --resume-last
-xfx: relaunch --resume last
+relaunch --resume last
 wait 10
 snap resumed
 type and after the resume?

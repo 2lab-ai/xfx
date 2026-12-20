@@ -1,6 +1,25 @@
 # xfx — TUI QA harness
 
-Status: **built, and it is the gate.** `scripts/smoke.sh` still drives the line-oriented release
+Status: in-progress
+
+## Active checks · 2026-12-19
+
+[BUNDLE] At `a6703d38` use `scripts/smoke.sh` for CLI and line-shell behavior and
+`scripts/smoke-tui.sh` for terminal scenarios including fault injection. The paired sweep
+still fetches fx v0.0.16. [TARGET] Verify the v0.0.20 release archive and executable separately,
+reconcile the help inventory and popup names, then run the changed surfaces and core set
+on the same builds and geometry. Run the full set at each epic preview. Keep raw evidence
+off-repo until scrubbed. For visual changes compare original and xfx captures side by side
+with a per-gap checklist and a comparison sheet. Record coordinates for layout claims.
+A registered scenario, a passing test, a matching frame and an installed build each answer
+different questions. Report unmeasured paths explicitly.
+
+## Historical harness specification · Phases 1–3, before v0.2.0
+
+The registration and preview labels below apply to the cited builds. The runner and the
+[program](07-fx-parity-program.md) determine current coverage and gates.
+
+**Phase 1–3 implementation record.** `scripts/smoke.sh` still drives the line-oriented release
 binary through a real pseudoterminal against a fake Gateway on loopback; `scripts/smoke-tui.sh` is
 the second runner this document specified, and every Phase-1 and Phase-2 scenario below is
 registered in it and runs against a release binary on a real terminal -- including the lettered row
