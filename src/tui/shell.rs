@@ -20768,17 +20768,28 @@ mod tests {
     }
 
     #[test]
+    fn m25_adjacent_pastes_join_without_submitting_or_typing_the_suffix() {
+        let mut shell = shell(24, 80);
+        shell.route_read(b"\x1b[200~one\x1b[201~\x1b[20");
+        shell.end_delivery();
+        assert!(shell.editor.text().is_empty());
+        shell.route_read(b"0~two\r/version\r\x1b[201~\r");
+        shell.end_delivery();
+        assert!(shell.sent.try_recv().is_err());
+        assert_eq!(shell.editor.text(), "onetwo\n/version\n");
+        assert_eq!(shell.document(), said(ignored_behind_the_paste()));
+    }
+
+    #[test]
     fn a_second_paste_begun_behind_the_first_s_end_marker_sends_nothing_across_a_gap() {
-        // Its start marker in the delivery that ended the first paste, where
-        // fx counts it (`paste_framing.zig:102-107@481104fd`): the second
-        // paste is dropped to its own end marker, a gap in its middle
-        // included, and nothing of it is typed or sent.
+        // y makes the second start marker nonadjacent. Its entire frame
+        // must stay dropped, even across an empty check.
         let quiet = super::super::input::Decoder::PASTE_QUIET;
         let mut shell = shell(24, 80);
         shell.route_bytes(b"prior");
         let _ = shell.document();
         let t0 = Instant::now();
-        shell.route_read(b"\x1b[200~new\x1b[201~\x1b[200~two ");
+        shell.route_read(b"\x1b[200~new\x1b[201~y\x1b[200~two ");
         for at in [t0, t0 + quiet, t0 + quiet * 2] {
             shell.end_delivery_at(at);
         }
@@ -20859,7 +20870,7 @@ mod tests {
         shell.route_bytes(b"prior");
         let _ = shell.document();
         let t0 = Instant::now();
-        shell.route_read(b"\x1b[200~new\x1b[201~\x1b[200~two ");
+        shell.route_read(b"\x1b[200~new\x1b[201~y\x1b[200~two ");
         shell.end_delivery_at(t0);
         let mut at = t0;
         for _ in 0..150 {
@@ -26231,8 +26242,8 @@ mod tests {
             ("ctrl-h", false, &[0x08], "abX"),
             ("backspace at the start", true, &[0x7f], "Xab "),
             ("delete", true, b"\x1b[3~", "Xb "),
-            ("alt-d", true, b"\x1bd", "X"),
-            ("ctrl-delete", true, b"\x1b[3;5~", "X"),
+            ("alt-d", true, b"\x1bd", "X "),
+            ("ctrl-delete", true, b"\x1b[3;5~", "X "),
             ("ctrl-k", true, &[0x0b], "X"),
             ("kitty ctrl-k", true, b"\x1b[107;5u", "X"),
             ("super-delete", true, b"\x1b[3;9~", "X"),
@@ -26297,32 +26308,23 @@ mod tests {
 
     #[test]
     fn the_word_deletes_and_moves_stop_where_fxs_draft_stops_them() {
-        // From `ab.cd` fx v0.0.16's three word deletes give three answers.
-        // C-w takes the run back to whitespace or the line's start
-        // (`deleteWhitespaceDelimitedWordLeft`, `approval_amendment.zig:117-126
-        // @481104fd`; `previousWhitespaceDelimitedTokenStart`,
-        // `text_boundaries.zig:149-167`), so all of `ab.cd`. Alt-Backspace takes
-        // the word characters before the caret (`deleteWordLeft`,
-        // `approval_amendment.zig:111-115`; `previousWordStart`,
-        // `text_boundaries.zig:34-47`; `isWordCharacter`, `:71-77`: `.` is
-        // none), so `cd`. Alt-d takes the word after the caret and the gap
-        // after it (`deleteWordRight`, `approval_amendment.zig:128-132`;
-        // `nextWordDeleteEnd`, `text_boundaries.zig:60-69`), so `ab.`. The word
-        // moves stop at the same word's edges (`approval_amendment.zig:94-102`;
-        // `nextWordEnd`, `text_boundaries.zig:49-58`), and C-k, unlike Alt-d,
-        // takes the rest of the line. From the end of `ab.cd`, or (`start`)
-        // after C-a.
+        // fx v0.0.20 approval_amendment.zig uses previousWordStart and
+        // nextWordEnd for both motion and word deletion. From ab.cd, C-w
+        // takes the token, Ctrl/Alt+Backspace takes cd, and Alt-d from
+        // the start takes ab only. C-k still takes the rest of the line.
         let mut wrong = Vec::new();
         for (name, start, key, sent) in [
             ("ctrl-w", false, &[0x17][..], "X"),
             ("kitty ctrl-w", false, b"\x1b[119;5u", "X"),
             ("alt-backspace", false, b"\x1b\x7f", "ab.X"),
             ("kitty alt-backspace", false, b"\x1b[127;3u", "ab.X"),
+            ("kitty ctrl-backspace", false, b"\x1b[127;5u", "ab.X"),
+            ("mok ctrl-backspace", false, b"\x1b[27;5;127~", "ab.X"),
             ("alt-b", false, b"\x1bb", "ab.Xcd"),
             ("ctrl-left", false, b"\x1b[1;5D", "ab.Xcd"),
-            ("alt-d", true, b"\x1bd", "Xcd"),
-            ("kitty alt-d", true, b"\x1b[100;3u", "Xcd"),
-            ("ctrl-delete", true, b"\x1b[3;5~", "Xcd"),
+            ("alt-d", true, b"\x1bd", "X.cd"),
+            ("kitty alt-d", true, b"\x1b[100;3u", "X.cd"),
+            ("ctrl-delete", true, b"\x1b[3;5~", "X.cd"),
             ("alt-f", true, b"\x1bf", "abX.cd"),
             ("ctrl-right", true, b"\x1b[1;5C", "abX.cd"),
             ("ctrl-k", true, &[0x0b], "X"),
@@ -44795,8 +44797,8 @@ mod tests {
         shell.route_bytes(b"hello, world");
         shell.route_bytes(&[0x01]);
         shell.route_bytes(b"\x1bd");
-        // The word and the separators after it (`wordRightRange`).
-        assert_eq!(shell.editor.text(), "world");
+        // v0.0.20 wordRightRange stops before the separators.
+        assert_eq!(shell.editor.text(), ", world");
         assert_eq!(shell.cursor().1, PROMPT_CELLS);
         // Ctrl-Delete is the same key.
         shell.route_bytes(b"\x1b[3;5~");
@@ -44806,7 +44808,7 @@ mod tests {
         assert_eq!(shell.editor.text(), "");
         // And one undo per deletion.
         shell.route_bytes(&[0x1f]);
-        assert_eq!(shell.editor.text(), "world");
+        assert_eq!(shell.editor.text(), ", world");
     }
 
     #[test]
@@ -49733,7 +49735,11 @@ mod tests {
         let cols = super::super::layout::MIN_COLS;
         for (opening, last, sentence) in [
             (&b"\x1b[200~new\x1b[201~"[..], &b"y"[..], PASTE_STILL),
-            (b"\x1b[200~new\x1b[201~\x1b[200~two ", b"y", PASTE_UNTIL_END),
+            (
+                b"\x1b[200~new\x1b[201~y\x1b[200~two ",
+                b"y",
+                PASTE_UNTIL_END,
+            ),
             (b"\x1b[200~new\x1b[201~", b"\x1b[", PASTE_UNTIL_KEY),
         ] {
             let mut shell = on_the_plane(cols);
@@ -49764,7 +49770,7 @@ mod tests {
                 PASTE_STILL,
             ),
             (
-                b"\x1b[200~new\x1b[201~\x1b[200~two ",
+                b"\x1b[200~new\x1b[201~y\x1b[200~two ",
                 b"y",
                 b"\x1b[201~",
                 PASTE_UNTIL_END,
@@ -49811,7 +49817,11 @@ mod tests {
     fn the_three_holds() -> [(&'static [u8], &'static [u8], &'static str); 3] {
         [
             (b"\x1b[200~new\x1b[201~", b"y", PASTE_STILL),
-            (b"\x1b[200~new\x1b[201~\x1b[200~two ", b"y", PASTE_UNTIL_END),
+            (
+                b"\x1b[200~new\x1b[201~y\x1b[200~two ",
+                b"y",
+                PASTE_UNTIL_END,
+            ),
             (b"\x1b[200~new\x1b[201~", b"\x1b[", PASTE_UNTIL_KEY),
         ]
     }
@@ -50008,8 +50018,11 @@ mod tests {
         // paste's end marker inside `PASTE_REPEAT`. The quiet holds the
         // quarantine now, and the paste is not open.
         let tick = super::super::event_loop::TICK;
-        let (mut shell, at) =
-            said_on_the_plane(b"\x1b[200~new\x1b[201~\x1b[200~two ", b"y", PASTE_UNTIL_END);
+        let (mut shell, at) = said_on_the_plane(
+            b"\x1b[200~new\x1b[201~y\x1b[200~two ",
+            b"y",
+            PASTE_UNTIL_END,
+        );
         let at = at + tick;
         shell.route_read(b"\x1b[201~");
         shell.end_delivery_at(at);
@@ -50292,7 +50305,7 @@ mod tests {
                 (&b"\x1b[200~new\x1b[201~y"[..], None, PASTE_SUFFIX),
                 (b"\x1b[200~new\x1b[201~", Some(&b"y"[..]), PASTE_STILL),
                 (
-                    b"\x1b[200~new\x1b[201~\x1b[200~two ",
+                    b"\x1b[200~new\x1b[201~y\x1b[200~two ",
                     Some(b"y"),
                     PASTE_UNTIL_END,
                 ),
@@ -56490,6 +56503,28 @@ mod tests {
             .iter()
             .map(|row| colourless(row))
             .collect()
+    }
+
+    #[test]
+    fn m25_history_recall_does_not_open_the_skill_list_or_replace_the_stashed_draft() {
+        let mut shell = skilled();
+        shell
+            .history
+            .record(HistoryEntry::new("explain $dem".to_string(), Vec::new()));
+        shell.route_bytes(b"keep");
+        // Up at the start of a nonempty draft recalls the previous entry.
+        shell.route_bytes(b"\x01\x1b[A");
+        assert_eq!(shell.editor.text(), "explain $dem");
+        assert!(shell.skills_menu.is_none());
+        skills_landed(&mut shell);
+        assert!(shell.skills_menu.is_none());
+        shell.route_bytes(b"\x1b[B");
+        assert_eq!(shell.editor.text(), "keep");
+        shell.route_bytes(b" $dem");
+        assert!(
+            shell.skills_menu.is_some(),
+            "typing still opens the skill list"
+        );
     }
 
     #[test]

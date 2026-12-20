@@ -36,9 +36,8 @@
 //! **entity summary** with a block id, and a feedback string that reached the
 //! model as `[#3 pasted 40 lines]` would be a summary standing in for text the
 //! user believes they sent. Feedback carries no entities, so [`DraftPaste`]
-//! assembles the bytes itself -- reusing `super::paste::accepted`, because which
-//! bytes of a bracketed paste are *content* is one fact about the terminal
-//! rather than one fact per surface.
+//! uses the shared [`super::paste::Capture`] with the amendment owner and
+//! checks the normalized text against its own feedback limit.
 //!
 //! # A draft is one line
 //!
@@ -203,31 +202,19 @@ fn fits(held: usize, more: usize) -> bool {
 /// `input_limit_feedback.zig:35-41`).
 #[derive(Default)]
 struct DraftPaste {
-    buffer: Vec<u8>,
-    refused: bool,
+    capture: super::paste::Capture,
 }
 
 impl DraftPaste {
     fn begin(&mut self) {
-        self.buffer.clear();
-        self.refused = false;
+        self.capture.begin(
+            super::paste::PasteOwner::ApprovalAmendment,
+            super::paste::MAX_PASTE_BYTES,
+        );
     }
 
-    /// One content byte.
-    ///
-    /// Filtered by `super::paste::accepted`, which is reused rather than
-    /// restated: which bytes of a bracketed paste are content is one fact
-    /// (`paste_framing.zig:112-135`), and a second answer here would let a
-    /// sequence the composer refuses into an amendment.
     fn byte(&mut self, byte: u8) {
-        if !super::paste::accepted(byte) {
-            return;
-        }
-        if self.buffer.len() >= super::paste::MAX_PASTE_BYTES {
-            self.refused = true;
-            return;
-        }
-        self.buffer.push(byte);
+        self.capture.byte(byte);
     }
 
     /// The finished text, or `None` when it was refused.
@@ -247,10 +234,10 @@ impl DraftPaste {
     /// fit. What it saves is decoding eight mebibytes into some twenty-four
     /// only to refuse them.
     fn finish(&mut self, held: usize) -> Option<String> {
-        let bytes = std::mem::take(&mut self.buffer);
-        if std::mem::take(&mut self.refused) {
-            return None;
-        }
+        let bytes = self
+            .capture
+            .take_text(super::paste::PasteOwner::ApprovalAmendment)
+            .ok()?;
         let room = MAX_FEEDBACK_BYTES.saturating_sub(held);
         if bytes.len() > room.saturating_mul(2) {
             return None;
@@ -346,6 +333,9 @@ impl Drafts {
     /// has always done: cycle to the next choice.
     pub(crate) fn enter(&mut self, choice: usize) -> Option<usize> {
         side(choice)?;
+        if self.active != Some(choice) {
+            self.paste.capture.reset();
+        }
         self.active = Some(choice);
         Some(choice)
     }
@@ -356,6 +346,7 @@ impl Drafts {
     /// updates `selected` and then calls `amendment.clearActive()`). Only a
     /// submit and the two refusals dispose of the text.
     pub(crate) fn leave(&mut self) {
+        self.paste.capture.reset();
         self.active = None;
     }
 
@@ -777,20 +768,27 @@ mod tests {
             paste.byte(b'x');
         }
         assert_eq!(
-            paste.buffer.len(),
+            paste.capture.captured().0,
             cap,
             "the capture stopped short of 8 MiB"
         );
         assert!(
-            !paste.refused,
+            !paste.capture.captured().1,
             "a paste of exactly 8 MiB was refused as it arrived"
         );
         paste.byte(b'x');
-        assert_eq!(paste.buffer.len(), cap, "a byte past 8 MiB was kept");
-        assert!(paste.refused, "a byte past 8 MiB did not refuse the paste");
+        assert_eq!(
+            paste.capture.captured().0,
+            cap,
+            "a byte past 8 MiB was kept"
+        );
+        assert!(
+            paste.capture.captured().1,
+            "a byte past 8 MiB did not refuse the paste"
+        );
         assert_eq!(paste.finish(0), None);
         assert!(
-            paste.buffer.is_empty() && !paste.refused,
+            paste.capture.captured() == (0, false),
             "the refused paste outlived its end"
         );
         // The next paste is a paste of its own.
@@ -1139,6 +1137,32 @@ mod tests {
         assert_eq!(drafts.text(ALLOW), "");
         assert_eq!(drafts.text(DENY), "");
         assert!(drafts.blocks(|_| COLS).is_empty());
+    }
+
+    #[test]
+    fn m25_abandoned_paste_cannot_move_to_the_other_approval_choice() {
+        let mut drafts = typed_into(ALLOW, "allow text");
+        drafts.edit(Action::PasteStart, COLS);
+        drafts.paste_byte(b'a');
+        drafts.leave();
+        drafts.enter(DENY);
+        drafts.paste_byte(b'b');
+        drafts.edit(Action::PasteEnd, COLS);
+        assert_eq!(drafts.text(ALLOW), "allow text");
+        assert_eq!(drafts.text(DENY), "");
+        assert_eq!(drafts.take_notice(), None);
+        assert_eq!(drafts.submit(ApprovalAnswer::Deny), None);
+    }
+
+    #[test]
+    fn m25_amendment_joins_a_line_without_crossing_into_another_choice() {
+        let mut drafts = typed_into(DENY, "keep\ndon't");
+        drafts.edit(Action::DeleteWordBackward, COLS);
+        assert_eq!(drafts.text(DENY), "keep\n");
+        drafts.edit(Action::KillToStart, COLS);
+        assert_eq!(drafts.text(DENY), "keep");
+        assert_eq!(drafts.active(), Some(DENY));
+        assert_eq!(drafts.text(ALLOW), "");
     }
 
     #[test]

@@ -118,6 +118,20 @@ fn ready(runtime: &McpRuntime, name: &str) {
 }
 
 #[test]
+fn m25_backslash_lf_elides_without_introducing_words_or_opening_quotes() {
+    assert_eq!(words("\\\n"), Vec::<String>::new());
+    assert_eq!(words("sh\\\now \\\n fix\\\nture \\\n"), ["show", "fixture"]);
+    assert_eq!(
+        words("a \"b\\\nc\" 'd\\\ne' \"\\\n\""),
+        ["a", "bc", "d\\\ne", ""]
+    );
+    assert_eq!(words("a\\\\\nb"), ["a\\", "b"]);
+    for malformed in ["\\\n\\", "\"\\\n", "'\\\n", "x\\\n\0"] {
+        assert_eq!(tokenize(malformed), None);
+    }
+}
+
+#[test]
 fn a_line_is_split_as_fxs_lexer_splits_it() {
     assert_eq!(words("  show   fixture "), ["show", "fixture"]);
     assert_eq!(
