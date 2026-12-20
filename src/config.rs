@@ -24,6 +24,8 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use crate::provider::ProviderId;
+use crate::secret::Secret;
+use zeroize::Zeroize;
 
 mod layer_json;
 
@@ -743,7 +745,7 @@ impl CredentialSource {
 #[derive(Clone)]
 pub struct Credential {
     source: CredentialSource,
-    secret: String,
+    secret: std::sync::Arc<Secret<String>>,
 }
 
 impl Credential {
@@ -757,7 +759,7 @@ impl Credential {
 
     /// The bearer value. Only the transport may call this.
     pub fn secret(&self) -> &str {
-        &self.secret
+        &self.secret.0
     }
 }
 
@@ -792,10 +794,31 @@ pub fn home_dir(home: Option<PathBuf>) -> Option<PathBuf> {
 ///
 /// Passing this explicitly keeps configuration a pure function of its inputs, so
 /// tests never mutate the process environment and never race each other.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct Environment {
     home: Option<PathBuf>,
     vars: BTreeMap<String, String>,
+}
+
+// The captured environment owns both credentials, even the one that lost
+// precedence. Do not expose their values in a config dump or leave either
+// allocation behind when a reload drops the snapshot.
+impl fmt::Debug for Environment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Environment")
+            .field("keys", &self.vars.keys())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for Environment {
+    fn drop(&mut self) {
+        for key in CREDENTIAL_VARIABLES {
+            if let Some(value) = self.vars.get_mut(key) {
+                value.zeroize();
+            }
+        }
+    }
 }
 
 impl Environment {
@@ -2806,7 +2829,7 @@ fn resolve_credential(env: &Environment) -> Option<Credential> {
         if let Some(secret) = env.nonblank(key) {
             return Some(Credential {
                 source,
-                secret: secret.to_string(),
+                secret: std::sync::Arc::new(Secret(secret.to_string())),
             });
         }
     }
@@ -3203,10 +3226,23 @@ mod tests {
     }
 
     #[test]
+    fn the_configuration_environment_never_formats_either_token() {
+        let env = Environment::new(
+            None,
+            [
+                (ENV_OIDC_TOKEN.to_owned(), "fixture-oidc".to_owned()),
+                (ENV_GATEWAY_KEY.to_owned(), "fixture-key".to_owned()),
+            ]
+            .into(),
+        );
+        assert!(!format!("{env:?}").contains("fixture-"));
+    }
+
+    #[test]
     fn a_credential_never_renders_its_secret() {
         let credential = Credential {
             source: CredentialSource::VercelOidcToken,
-            secret: "super-secret".to_string(),
+            secret: std::sync::Arc::new(Secret("super-secret".to_string())),
         };
         let rendered = format!("{credential:?}");
         assert!(!rendered.contains("super-secret"), "{rendered}");

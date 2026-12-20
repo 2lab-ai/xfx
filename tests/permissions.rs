@@ -4479,19 +4479,17 @@ async fn a_rule_that_asks_before_a_question_asks_in_auto_and_with_nobody_to_ask_
 }
 
 #[tokio::test]
-async fn a_terminal_hidden_by_a_shell_deny_and_called_anyway_is_judged_as_a_command_and_never_runs_unasked(
-) {
-    // `shell: deny` leaves the terminal out of the request, as upstream's
-    // `shell` is left out (`permissionNameForTool` maps `shell` to nothing,
-    // `permissions.zig:1455-1464`). A call to it anyway is judged as every
-    // command is, `bash`/`run_command`, which the rule does not name: in
-    // `ask`, with nobody to ask, it is refused -- not run because it was
-    // hidden, and not run because no rule matched it.
+async fn a_shell_deny_refuses_even_an_explicitly_allowed_command_in_a_hidden_terminal() {
+    // A model can name a tool the request omitted. A configured command
+    // allow would run this exact command even in ask mode, without a prompt.
     let tree = Tree::new();
     let context = ruled(
         &tree,
         PermissionMode::Ask,
-        &[("shell", "*", RuleAction::Deny)],
+        &[
+            ("shell", "*", RuleAction::Deny),
+            ("bash", "touch made", RuleAction::Allow),
+        ],
     );
     let provider = ScriptedProvider::new(vec![
         calls_step(vec![ToolCall {
@@ -4516,11 +4514,64 @@ async fn a_terminal_hidden_by_a_shell_deny_and_called_anyway_is_judged_as_a_comm
         .expect("the call was answered");
     assert!(!refusal.0, "{}", refusal.1);
     assert!(
-        refusal.1.contains("needs an interactive approval"),
+        refusal
+            .1
+            .contains("a configured permission rule denies `terminal`"),
         "{}",
         refusal.1
     );
     assert!(!tree.root().join("made").exists());
+}
+
+#[test]
+fn a_hidden_terminal_and_an_unanswered_command_ask_mint_no_authority() {
+    use RuleAction::{Ask, Deny};
+    let tree = Tree::new();
+    let input = json!({ "action": "exec", "command": "pwd" });
+    for (permission, action) in [
+        ("shell", Deny),
+        ("sh?ll", Deny),
+        ("*", Deny),
+        ("bash", Ask),
+        ("*", Ask),
+    ] {
+        let context = ruled(&tree, PermissionMode::Auto, &[(permission, "*", action)]);
+        let result = call(&context, "terminal", input.clone());
+        assert_eq!(result.outcome, Outcome::Denied, "{permission}: {result:?}");
+        if action == Ask {
+            assert!(result.output.contains("no approval channel"), "{result:?}");
+        }
+        assert_eq!(context.permissions().ledger_counts(), (0, 0));
+    }
+    // Positive controls: the executable is in auto's reporting grammar,
+    // and in full access even a matching deny must not block it.
+    for context in [
+        context(&tree, PermissionMode::Auto),
+        ruled(&tree, PermissionMode::Yolo, &[("shell", "*", Deny)]),
+    ] {
+        let output = succeeds(&context, "terminal", input.clone());
+        assert!(output.contains(tree.root().to_str().unwrap()), "{output}");
+        assert_eq!(context.permissions().ledger_counts(), (1, 1));
+    }
+}
+
+#[test]
+fn a_narrower_read_allow_preserves_the_tool_and_only_the_allowed_target() {
+    let tree = Tree::new();
+    tree.write("public", "hello");
+    tree.write("private", "hidden");
+    let context = ruled(
+        &tree,
+        PermissionMode::Auto,
+        &[
+            ("read", "*", RuleAction::Deny),
+            ("read", "public", RuleAction::Allow),
+        ],
+    );
+    assert!(read_whole(&context, "public").contains("hello"));
+    let denied = call(&context, "read_file", json!({ "path": "private" }));
+    assert_eq!(denied.outcome, Outcome::Denied);
+    assert!(!denied.output.contains("hidden"));
 }
 
 #[tokio::test]

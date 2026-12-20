@@ -862,7 +862,7 @@ async fn fetch_rows(
             detail: format!("HTTP {status}"),
         });
     }
-    let rows = parse_model_rows(&body).map_err(|invalid| Failed {
+    let rows = parse_model_rows(&body.0).map_err(|invalid| Failed {
         failure: Failure::BadResponse,
         detail: format!("unexpected report: {invalid}"),
     })?;
@@ -904,6 +904,14 @@ pub(crate) struct KeySpellings {
     exact: Vec<Vec<u8>>,
     /// Lowercase hex, compared against the text lowercased.
     hex: Vec<Vec<u8>>,
+}
+
+impl Drop for KeySpellings {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.exact.zeroize();
+        self.hex.zeroize();
+    }
 }
 
 impl KeySpellings {
@@ -981,11 +989,13 @@ fn no_answer() -> String {
 /// One authenticated `GET`: its status, and its body read in full before the
 /// status is judged, as fx reads it (`client.zig:424-434`), so an answer
 /// over the cap is a network failure whatever its status.
-async fn get(client: &reqwest::Client, url: &str, secret: &str) -> Result<(u16, Vec<u8>), Failed> {
-    let mut authorization = reqwest::header::HeaderValue::from_str(&format!("Bearer {secret}"))
-        .map_err(|_| Failed::network(UNSENDABLE_KEY))?;
-    // Keeps the credential out of reqwest's own diagnostics.
-    authorization.set_sensitive(true);
+async fn get(
+    client: &reqwest::Client,
+    url: &str,
+    secret: &str,
+) -> Result<(u16, crate::secret::Secret<Vec<u8>>), Failed> {
+    let authorization =
+        crate::secret::bearer(secret).map_err(|_| Failed::network(UNSENDABLE_KEY))?;
     let response = client
         .get(url)
         .header(reqwest::header::AUTHORIZATION, authorization)
@@ -1002,7 +1012,7 @@ async fn get(client: &reqwest::Client, url: &str, secret: &str) -> Result<(u16, 
             CappedRead::TooLarge => Failed::network(TOO_LARGE),
             CappedRead::Read(_) => Failed::network(CUT_SHORT),
         })?;
-    Ok((status, body))
+    Ok((status, crate::secret::Secret(body)))
 }
 
 #[cfg(test)]

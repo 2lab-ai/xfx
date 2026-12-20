@@ -205,12 +205,9 @@ async fn ask_at(url: &str, secret: &str) -> Answer {
     .build() else {
         return failed();
     };
-    let Ok(mut authorization) = reqwest::header::HeaderValue::from_str(&format!("Bearer {secret}"))
-    else {
+    let Ok(authorization) = crate::secret::bearer(secret) else {
         return failed();
     };
-    // Keeps the credential out of reqwest's own diagnostics.
-    authorization.set_sensitive(true);
     let Ok(response) = client
         .get(url)
         .header(reqwest::header::AUTHORIZATION, authorization)
@@ -222,19 +219,16 @@ async fn ask_at(url: &str, secret: &str) -> Answer {
     let status = response.status().as_u16();
     if status != 200 {
         // A refusal's body is only quoted, so a bounded start of it will do.
-        return answer(
-            status,
-            &read_bounded(response, MAX_BODY_BYTES).await,
-            secret,
-        );
+        let body = read_bounded(response, MAX_BODY_BYTES, secret).await;
+        return Answer::Failed(http_error(status, &body));
     }
     // An answer is read whole or not at all. Past the cap it is no credits
     // answer, which fx -- reading without one -- would say of a body it could
     // not parse; a read that stops partway is fx's failed fetch
     // (`gateway.zig:813-815,825-827@481104fd`).
     match read_capped(response, MAX_BODY_BYTES).await {
-        Ok(body) => match String::from_utf8(body) {
-            Ok(body) => answer(status, &body, secret),
+        Ok(body) => match std::str::from_utf8(&crate::secret::Secret(body).0) {
+            Ok(body) => answer(status, body, secret),
             Err(_) => Answer::Failed(INVALID_JSON.to_string()),
         },
         Err(CappedRead::TooLarge) => Answer::Failed(INVALID_JSON.to_string()),
@@ -248,12 +242,15 @@ async fn ask_at(url: &str, secret: &str) -> Answer {
 /// echoes it into an error body does not get it printed.
 pub fn answer(status: u16, body: &str, secret: &str) -> Answer {
     if status != 200 {
-        return Answer::Failed(http_error(status, &mask(body, secret)));
+        return Answer::Failed(http_error(
+            status,
+            &crate::secret::error_detail(body, secret),
+        ));
     }
-    let Ok(value) = serde_json::from_str::<Value>(body) else {
+    let Ok(value) = serde_json::from_str::<Value>(body).map(crate::secret::Json) else {
         return Answer::Failed(INVALID_JSON.to_string());
     };
-    let Some(object) = value.as_object() else {
+    let Some(object) = value.0.as_object() else {
         return Answer::Failed(NOT_AN_OBJECT.to_string());
     };
     // Only strings: a number in one of these fields is not the shape upstream
@@ -431,6 +428,16 @@ mod tests {
             ),
             "API access denied · HTTP 403 · forbidden"
         );
+    }
+
+    #[test]
+    fn an_escaped_credential_cannot_reappear_when_credits_decodes_the_message() {
+        let body = r#"{"error":{"message":"refused fixture\u002dkey"}}"#;
+        let Answer::Failed(reason) = answer(400, body, "fixture-key") else {
+            panic!("a refusal")
+        };
+        assert!(reason.contains("refused"));
+        assert!(!reason.contains("fixture-key"));
     }
 
     #[test]

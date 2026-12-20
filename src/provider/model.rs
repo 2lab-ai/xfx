@@ -1022,11 +1022,8 @@ impl ModelCatalog for GatewayCatalog {
         )
         .build()
         .map_err(|err| failed(format!("could not build HTTP client: {err}")))?;
-        let mut authorization =
-            reqwest::header::HeaderValue::from_str(&format!("Bearer {}", self.credential.secret()))
-                .map_err(|_| failed("the credential is not a valid header value".to_string()))?;
-        // Keeps the credential out of reqwest's own diagnostics.
-        authorization.set_sensitive(true);
+        let authorization = crate::secret::bearer(self.credential.secret())
+            .map_err(|_| failed("the credential is not a valid header value".to_string()))?;
         let response = client
             .get(&self.url)
             .header(reqwest::header::AUTHORIZATION, authorization)

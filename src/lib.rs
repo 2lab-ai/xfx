@@ -156,6 +156,7 @@ pub mod permission;
 pub mod process;
 pub mod profile_home;
 pub mod provider;
+mod secret;
 pub mod session;
 pub mod skills;
 pub mod sound;
@@ -163,6 +164,7 @@ pub mod tools;
 pub mod trace;
 #[cfg(unix)]
 pub mod tui;
+mod url_authority;
 pub mod usage;
 pub mod workspace;
 
