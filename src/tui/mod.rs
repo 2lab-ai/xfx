@@ -809,6 +809,7 @@ mod fork_menu;
 mod frame;
 mod freeform;
 mod full_transcript;
+mod fuzzy_match;
 mod gesture;
 mod grid;
 mod held_skills;

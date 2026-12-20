@@ -1,0 +1,49 @@
+{
+  "data": [
+    {
+      "id": "acme/a-gpt-4o",
+      "type": "language",
+      "owned_by": "acme"
+    },
+    {
+      "id": "openai/gpt-4o-mini",
+      "type": "language",
+      "owned_by": "openai"
+    },
+    {
+      "id": "azure/gpt-4o-mini-tts",
+      "type": "language",
+      "owned_by": "azure"
+    },
+    {
+      "id": "openai/gpt-4o",
+      "type": "language",
+      "owned_by": "openai"
+    },
+    {
+      "id": "openai/gpt-4.5-preview",
+      "type": "language",
+      "owned_by": "openai"
+    },
+    {
+      "id": "openai/gpt-5",
+      "type": "language",
+      "owned_by": "openai"
+    },
+    {
+      "id": "acme/gpt5-lite",
+      "type": "language",
+      "owned_by": "acme"
+    },
+    {
+      "id": "acme/gpt4omni",
+      "type": "language",
+      "owned_by": "acme"
+    },
+    {
+      "id": "anthropic/claude-sonnet-4.5",
+      "type": "language",
+      "owned_by": "anthropic"
+    }
+  ]
+}
