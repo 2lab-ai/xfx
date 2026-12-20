@@ -1,0 +1,41 @@
+# fx v0.0.20 and xfx. No prompts are submitted.
+fx: env FX_AUTO_UPGRADE=0
+wait 4
+type keep foo.don't
+type [127;5u
+wait 0.5
+snap kitty-word
+key C-u
+type keep foo.don’t
+type [27;5;127~
+wait 0.5
+snap mok-word
+key C-u
+type hello, world
+key C-a
+key M-d
+wait 0.5
+snap word-forward
+key C-e C-u
+type first
+key C-j
+key C-u
+type second
+wait 0.5
+snap cross-line
+key C-u
+type A
+key C-j
+type [127;9u
+type B
+wait 0.5
+snap super-backspace
+key C-u
+type [200~one[201~[200~two[201~
+wait 1.2
+snap joined
+key C-u
+type [200~first[201~y[200~second[201~
+wait 1.2
+snap rejected
+gwlog
