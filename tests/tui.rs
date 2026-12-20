@@ -3354,7 +3354,10 @@ fn edit_history_undo_and_yank_on_a_real_terminal() {
     );
     assert!(matches!(session.state(), Wait::Running));
 
-    session.type_bytes(&[0x15, 0x04]);
+    // A visible draft says nothing about whether the submitted turn
+    // has finished. Ctrl-D is ignored during a turn. Clear the draft and
+    // use the unconditional quit path after the editor assertions.
+    session.type_bytes(b"\x15/quit\r");
     assert_eq!(session.wait_exit().code(), Some(0));
 }
 
