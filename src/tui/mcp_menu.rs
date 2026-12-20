@@ -1,4 +1,5 @@
-//! `/mcp`'s menu: fx v0.0.16's picker of the servers, under the composer.
+//! `/mcp`'s menu
+//! The list keeps the pinned attention-first order and the tool count heading.: fx v0.0.16's picker of the servers, under the composer.
 //!
 //! A port of `vercel-labs/fx@481104fd src/core/mcp_host/menu.zig` (the state
 //! and its keys) and `src/ui/footer/mcp_host_menu_presentation.zig` (its
