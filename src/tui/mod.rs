@@ -826,6 +826,7 @@ mod layout;
 mod marks;
 mod mcp_args;
 mod mcp_menu;
+mod menu_frame;
 mod model_column;
 mod model_menu;
 mod model_search;

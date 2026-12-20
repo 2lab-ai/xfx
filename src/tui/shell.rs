@@ -1516,11 +1516,6 @@ pub(crate) struct Shell {
     /// Whether a tool group is drawn as its header alone: the profile's
     /// `collapse_tool_calls` at launch, and `/settings` since.
     collapse_tool_calls: bool,
-    /// What the profile says the next launch does with the shell's output:
-    /// `startup_scrollback` as this launch read it, and as `/settings` has
-    /// written it since. Not what this launch did -- that was settled before
-    /// the shell existed (`super::launch_origin`).
-    startup_scrollback: bool,
     /// Whether submitted lines are kept, where, and the thread that writes
     /// them down ([`super::recall`]).
     recall: Recall,
@@ -2764,7 +2759,6 @@ impl Shell {
             settings_menu: None,
             slash_menu_categories: config.slash_menu_categories,
             collapse_tool_calls: config.collapse_tool_calls,
-            startup_scrollback: config.startup_scrollback,
             recall: Recall::new(
                 config.prompt_history,
                 history_store,
@@ -5170,7 +5164,7 @@ impl Shell {
             // The picker's listing, if the picker is still up to take it.
             UiEvent::Sessions(listing) => {
                 if let Some(sessions) = self.sessions.as_mut() {
-                    sessions.listed(listing);
+                    sessions.listed(listing, self.editor.text());
                     self.refit();
                     self.render.request(Reason::Modal);
                 }
@@ -6038,11 +6032,11 @@ impl Shell {
     fn skills_landed(&mut self) {
         let mut shown = false;
         if let Some(menu) = self.skills_menu.as_mut() {
-            menu.replace_items(self.skills.skills().to_vec());
+            menu.replace_items(self.skills.skills().to_vec(), self.editor.text());
             shown = true;
         }
         if let Some(picker) = self.picker.as_mut() {
-            if !picker.replace_skills(self.skills.skills()) {
+            if !picker.refresh(self.editor.text(), self.skills.skills()) {
                 self.picker = None;
             }
             shown = true;
@@ -6359,7 +6353,7 @@ impl Shell {
             permission_mode: self.mode,
             session_titles: self.work.session_titles(),
             sound: self.sound.notifications(),
-            startup_scrollback: self.startup_scrollback,
+            search: self.editor.text(),
             prompt_history: self.recall.enabled,
             // `/model`'s menu beside the settings menu is the Model row's
             // list: nothing else opens one while the settings menu is up.
@@ -6831,9 +6825,6 @@ impl Shell {
                 );
             }
             Setting::PromptHistory => self.set_prompt_history(on),
-            // `handleSettings(app, "startup-scrollback on|off")`: the command
-            // itself, and the row reads the profile's answer back.
-            Setting::StartupScrollback => self.save_startup_scrollback(on),
             // The menu offers no change for the model: its row opens the list
             // of models instead ([`settings::SettingsMenu::change`]).
             Setting::Model => {}
@@ -6934,44 +6925,6 @@ impl Shell {
         ) {
             self.recall.enabled = true;
         }
-    }
-
-    /// `/settings startup-scrollback on|off` (`saveStartupScrollbackSetting`,
-    /// `session_commands.zig:1076-1127`): written to the profile and said as
-    /// what the next launch does -- `* settings: startup_scrollback: off
-    /// (applies on next launch)` -- and nothing else, the commit line being
-    /// dropped for a caller that announces the state itself
-    /// (`reportUserSettingsCommit(..., announce_commit = false)`, `:27-84`).
-    /// The source is always the profile's here: the key is profile-only
-    /// ([`crate::config::STARTUP_SCROLLBACK_KEY`]), and xfx reads no
-    /// per-workspace override of it. This launch is not changed -- it already
-    /// pushed, or did not. A write that failed is `✗ startup-scrollback: not
-    /// saved to user settings (<reason>)` (`reportUserSettingsFailure`,
-    /// `:110-133`).
-    fn save_startup_scrollback(&mut self, on: bool) {
-        let written = match self.settings_path.as_deref() {
-            Some(path) => crate::provider::profile::write_preference(
-                path,
-                &[crate::config::STARTUP_SCROLLBACK_KEY],
-                serde_json::Value::Bool(on),
-            )
-            .map_err(|err| err.to_string()),
-            None => Err("no home directory is set".to_string()),
-        };
-        match written {
-            Ok(()) => {
-                self.startup_scrollback = on;
-                self.announce(notice::Notice::neutral(
-                    settings::SETTINGS_TOPIC,
-                    settings::startup_scrollback_saved(on),
-                ));
-            }
-            Err(reason) => self.announce(notice::Notice::error(
-                settings::STARTUP_SCROLLBACK_TOPIC,
-                format!("not saved to user settings ({reason})"),
-            )),
-        }
-        self.render.request(Reason::Modal);
     }
 
     /// Writes one `/settings` preference to the profile and announces it
@@ -8773,7 +8726,7 @@ impl Shell {
             return;
         };
         let was = menu.screen();
-        if !menu.refresh(self.work.mcp(), now, false) {
+        if !menu.refresh(self.work.mcp(), now, false, self.editor.text()) {
             return;
         }
         self.swap_mcp_filter(was);
@@ -9695,18 +9648,14 @@ impl Shell {
             self.picker = None;
             return;
         }
-        // Rebuilt only when the query really changed: an arrow key that moved
-        // the caret inside the same word must not put the mark back on the
-        // first row.
-        if self
-            .picker
-            .as_ref()
-            .is_some_and(|open| open.query() == self.editor.text())
-        {
-            return;
+        let query = self.editor.text();
+        if let Some(picker) = self.picker.as_mut() {
+            if !picker.refresh(query, self.skills.skills()) {
+                self.picker = None;
+            }
+        } else {
+            self.picker = Picker::open(query, self.skills.skills());
         }
-        let query = self.editor.text().to_string();
-        self.picker = Picker::open(&query, self.skills.skills());
     }
 
     /// Settles `/mcp `'s argument completions for the draft, and says
@@ -15551,33 +15500,11 @@ impl CommandHandlers for Shell {
         }
     }
 
-    /// Upstream's `commandHandleSettings` (`app_commands.zig:2022-2041`):
-    /// bare, the menu opens on `All` with its first row marked, the composer
-    /// -- emptied by the submit that got here -- as its search, and the menus
-    /// that share its slot closed. With an argument, upstream's one form
-    /// (`handleSettings`, `session_commands.zig:313-353`):
-    /// `startup-scrollback on|off` saves that, `startup-scrollback` alone
-    /// saves the other one, either word in any case; anything else -- another
-    /// word, a third one -- is the usage line, as an error with no topic
-    /// (`writeSettingsUsage`, `:1129-1135`).
+    /// fx v0.0.20 no longer accepts any settings argument. Refuse
+    /// before opening the menu or writing the profile.
     fn settings(&mut self, argument: &str) {
-        let argument = argument.trim_matches([' ', '\t']);
-        if !argument.is_empty() {
-            let (word, rest) = first_word(argument);
-            let value = (!rest.is_empty()).then(|| first_word(rest));
-            let on = match value {
-                _ if !word.eq_ignore_ascii_case(settings::STARTUP_SCROLLBACK_TOPIC) => None,
-                None => Some(!self.startup_scrollback),
-                Some((value, "")) if value.eq_ignore_ascii_case("on") => Some(true),
-                Some((value, "")) if value.eq_ignore_ascii_case("off") => Some(false),
-                Some(_) => None,
-            };
-            match on {
-                Some(on) => self.save_startup_scrollback(on),
-                None => {
-                    self.write_notice(&notice::Notice::error("", interactive::SETTINGS_USAGE));
-                }
-            }
+        if !argument.trim_matches([' ', '\t']).is_empty() {
+            self.write_notice(&notice::Notice::error("", interactive::SETTINGS_USAGE));
             return;
         }
         self.picker = None;
@@ -17768,16 +17695,6 @@ impl Shell {
     }
 }
 
-/// The first word of `text` and what follows it, both without the spaces and
-/// tabs between (`splitFirstWord`, `session_commands.zig:1402-1414`).
-fn first_word(text: &str) -> (&str, &str) {
-    let text = text.trim_matches([' ', '\t']);
-    match text.find([' ', '\t']) {
-        Some(at) => (&text[..at], text[at..].trim_start_matches([' ', '\t'])),
-        None => (text, ""),
-    }
-}
-
 /// A transcript notice in one of the tones `/allowlist` and `/permissions`
 /// answer in.
 fn allowlist_notice(
@@ -18834,7 +18751,7 @@ mod tests {
         case.reread();
         assert!(case
             .screen()
-            .contains("Its tools show here once you approve it."));
+            .contains("its tools show here once you approve it."));
         case.keys([Input::Action(Action::Submit)]);
         assert!(case
             .screen()
@@ -19640,12 +19557,15 @@ mod tests {
         let before = case.files();
         for (path, question) in [
             (
-                vec![Input::Action(Action::Submit), Input::Action(Action::Submit)],
+                vec![
+                    Input::Action(Action::Down),
+                    Input::Action(Action::Submit),
+                    Input::Action(Action::Submit),
+                ],
                 "Remove keep from ~/.xfx/mcp.json?",
             ),
             (
                 vec![
-                    Input::Action(Action::Down),
                     Input::Action(Action::Submit),
                     Input::Action(Action::Down),
                     Input::Action(Action::Submit),
@@ -19653,11 +19573,7 @@ mod tests {
                 "Reject proj? xfx won't start it in this project.",
             ),
             (
-                vec![
-                    Input::Action(Action::Down),
-                    Input::Action(Action::Submit),
-                    Input::Action(Action::Submit),
-                ],
+                vec![Input::Action(Action::Submit), Input::Action(Action::Submit)],
                 "Approve proj for this project?",
             ),
         ] {
@@ -19844,7 +19760,11 @@ mod tests {
         case.open();
         case.reread();
         // keep, ready, is first; Enter opens it, Enter on Remove asks.
-        case.keys([Input::Action(Action::Submit), Input::Action(Action::Submit)]);
+        case.keys([
+            Input::Action(Action::Down),
+            Input::Action(Action::Submit),
+            Input::Action(Action::Submit),
+        ]);
         asking(&case, remove);
         for (cancel, why) in [
             (vec![Input::Action(Action::Escape)], "Esc"),
@@ -19873,7 +19793,6 @@ mod tests {
         case.open();
         case.reread();
         case.keys([
-            Input::Action(Action::Down),
             Input::Action(Action::Submit),
             Input::Action(Action::Down),
             Input::Action(Action::Submit),
@@ -19944,21 +19863,27 @@ mod tests {
         let screen_of = |case: &McpCase| case.shell.mcp_menu.as_ref().map(|menu| menu.screen());
         case.open();
         case.reread();
-        assert!(case.screen().contains("\u{203a} keep"), "{}", case.screen());
-        // ↓ and C-j move down, ↑ and C-k up.
+        let picked = |case: &McpCase| {
+            case.shell
+                .mcp_menu
+                .as_ref()
+                .unwrap()
+                .selected_server_for_test()
+        };
+        assert_eq!(picked(&case), "proj");
         case.keys([Input::Action(Action::Down)]);
-        assert!(case.screen().contains("\u{203a} proj"));
+        assert_eq!(picked(&case), "keep");
         case.keys([Input::Action(Action::ControlK)]);
-        assert!(case.screen().contains("\u{203a} keep"));
+        assert_eq!(picked(&case), "proj");
         case.keys([Input::Action(Action::ControlJ)]);
-        assert!(case.screen().contains("\u{203a} proj"));
+        assert_eq!(picked(&case), "keep");
         case.keys([Input::Action(Action::Up)]);
-        // Typing is the list's filter, in the composer; ← on the list moves
-        // the caret, and → with the caret inside the filter does too.
         case.typed("pr");
         assert_eq!(case.shell.editor.text(), "pr");
         assert!(
-            case.screen().contains("MCP servers  1 of 2"),
+            case.screen().contains("MCP servers")
+                && !case.screen().contains("  keep ")
+                && picked(&case) == "proj",
             "{}",
             case.screen()
         );
@@ -19982,7 +19907,7 @@ mod tests {
         case.typed("zz");
         assert!(case
             .screen()
-            .contains("Its tools show here once you approve it."));
+            .contains("its tools show here once you approve it."));
         case.keys([Input::Action(Action::Left)]);
         assert_eq!(screen_of(&case), Some(Screen::Server));
         // Esc goes back from it, the list's filter in the composer again.
@@ -40226,15 +40151,11 @@ mod tests {
         assert_eq!(usize::from(bare.geometry.panel), menu(&bare).len());
         assert_eq!(narrowed.geometry.panel, bare.geometry.panel);
         let header = menu(&bare)[0].clone();
-        assert!(
-            header.starts_with(&format!(
-                "{}Commands {} \u{b7} type to filter",
-                PALETTE.dim(),
-                crate::interactive::SLASH_COMMANDS.len()
-            )),
-            "{header:?}"
+        assert_eq!(visible_text(&header), "commands");
+        assert_eq!(
+            visible_text(&menu(&bare)[7]),
+            format!("  ↓ {} more", crate::interactive::SLASH_COMMANDS.len() - 5)
         );
-        assert!(header.ends_with(&format!("1\u{2013}6{}", PALETTE.reset())));
         assert_eq!(menu(&bare)[1], "", "the blank row under the header");
         assert!(
             rows.iter().any(|row| row.contains("/help")),
@@ -40242,7 +40163,7 @@ mod tests {
         );
         assert_eq!(
             rows[0],
-            format!("{}Commands 1{}", PALETTE.dim(), PALETTE.reset())
+            format!("{}commands{}", PALETTE.dim(), PALETTE.reset())
         );
         // The first match is the marked one, and the mark is brightness: bold
         // hint grey, no caret glyph.
@@ -40511,14 +40432,13 @@ mod tests {
         all.route_bytes(b"\x0a\x0a\x0a/");
         let rows = menu(&all);
         assert_eq!(rows.len(), 5);
-        assert!(visible_text(&rows[0]).contains("\u{b7} type to filter"));
-        assert!(
-            visible_text(&rows[0]).trim_end().ends_with("1\u{2013}3"),
-            "{:?}",
-            visible_text(&rows[0])
+        assert_eq!(visible_text(&rows[0]), "commands");
+        assert!(visible_text(&rows[2]).starts_with("  /help"));
+        assert!(visible_text(&rows[3]).starts_with("  /clear"));
+        assert_eq!(
+            visible_text(&rows[4]),
+            format!("  ↓ {} more", crate::interactive::SLASH_COMMANDS.len() - 2)
         );
-        assert!(visible_text(&rows[2]).starts_with("  /help"), "{rows:?}");
-        assert!(visible_text(&rows[4]).starts_with("  /new"), "{rows:?}");
     }
 
     #[test]
@@ -40563,7 +40483,7 @@ mod tests {
         let rows = menu(&exact);
         assert_eq!(
             rows[0],
-            format!("{}Commands 1{}", PALETTE.dim(), PALETTE.reset())
+            format!("{}commands{}", PALETTE.dim(), PALETTE.reset())
         );
         assert!(rows[2].starts_with(&format!("{}  /version", PALETTE.subtitle())));
         exact.route_bytes(&[0x0d]);
@@ -44549,7 +44469,10 @@ mod tests {
         let mut shell = slash_menu_second_row();
         shell.route_bytes(&[0x0a]);
         assert_eq!(shell.editor.text(), "/\n", "C-j did not reach the composer");
-        assert!(shell.picker.is_none(), "the menu is still up");
+        assert!(
+            shell.picker.is_some(),
+            "trailing whitespace retains matches"
+        );
         assert!(shell.full.is_open(), "C-j closed the transcript");
         assert!(shell.sent.try_recv().is_err(), "C-j sent the line");
     }
@@ -45461,10 +45384,10 @@ mod tests {
                 .and_then(|menu| menu.selected(&shell.settings_snapshot()))
         };
         let order = rows_walked(&mut shell, &marked);
-        assert_eq!(order.len(), 14, "{order:?}");
+        assert_eq!(order.len(), 13, "{order:?}");
         assert_eq!(order[0], Some(Setting::Statusline(StatusLineItem::Context)));
         assert_eq!(order[11], Some(Setting::SoundLevel));
-        assert_eq!(order[13], Some(Setting::PromptHistory));
+        assert_eq!(order[12], Some(Setting::PromptHistory));
         pages_as_fx_does(&mut shell, &order, 0, &marked);
         // Nothing listed: `Menu.move` answers `false` (`settings_catalog.zig:
         // 227`), so every move goes on, with the menu still up
@@ -54173,12 +54096,12 @@ mod tests {
         let mut shell = with_settings(root.path());
         assert!(shell.document().is_empty(), "the menu wrote a notice");
         assert_eq!(shell.geometry.input_rows(), 1, "the composer lost its row");
-        assert_eq!(shell.geometry.panel, 16);
+        assert_eq!(shell.geometry.panel, 15);
         let model = format!("  Model                    {}", shell.model);
         assert_eq!(
             settings_text(&shell),
             [
-                "Settings 14  [All]  Interface  Agent  Notifications  Advanced",
+                "Settings 13  [All]  Interface  Agent  Notifications  Advanced",
                 "",
                 "  Status line context      off  on",
                 "  Status line session      off  on",
@@ -54192,7 +54115,6 @@ mod tests {
                 "  Permission mode          ask  auto  full access",
                 "  Session titles           off  on",
                 "  Sound level              off  on",
-                "  Startup scrollback       off  on",
                 "  Prompt history           off  on",
             ]
         );
@@ -54333,10 +54255,9 @@ mod tests {
         assert_eq!(
             settings_text(&shell),
             [
-                "Settings 2  All  Interface  Agent  Notifications  [Advanced]",
+                "Settings 1  All  Interface  Agent  Notifications  [Advanced]",
                 "",
-                "  Startup scrollback    off  on",
-                "  Prompt history        off  on",
+                "  Prompt history    off  on",
             ]
         );
         assert_eq!(shell.mode, PermissionMode::Auto);
@@ -54350,8 +54271,8 @@ mod tests {
         let root = tempfile::tempdir().expect("a root");
         let mut shell = with_settings(root.path());
         shell.route_bytes(b"\x1b[A");
-        assert!(visible_text(&menu(&shell)[15]).starts_with("  Prompt history"));
-        assert_eq!(menu(&shell)[15].matches(PALETTE.subtitle()).count(), 2);
+        assert!(visible_text(&menu(&shell)[14]).starts_with("  Prompt history"));
+        assert_eq!(menu(&shell)[14].matches(PALETTE.subtitle()).count(), 2);
         let before = shell.band_rows();
         shell.route_bytes(b"\r");
         assert_eq!(shell.band_rows(), before);
@@ -55406,8 +55327,8 @@ mod tests {
         // "active" about it.
         shell.recall.enabled = false;
         shell.route_bytes(b"\x1b[A\x1b[A\x1b[A\x1b[A\x1b[A");
-        assert!(visible_text(&menu(&shell)[15]).starts_with("  Prompt history"));
-        assert_eq!(menu(&shell)[15].matches(PALETTE.subtitle()).count(), 2);
+        assert!(visible_text(&menu(&shell)[14]).starts_with("  Prompt history"));
+        assert_eq!(menu(&shell)[14].matches(PALETTE.subtitle()).count(), 2);
         shell.route_bytes(RIGHT);
         assert!(!shell.recall.enabled);
         assert_eq!(
@@ -55683,72 +55604,23 @@ mod tests {
     }
 
     #[test]
-    fn startup_scrollback_is_saved_for_the_next_launch_and_said_so() {
-        // `fx-settings-scrollback-*`: the row and its command both write
-        // `startup_scrollback` and say what the next launch does
-        // (`saveStartupScrollbackSetting`, `session_commands.zig:1076-1127`),
-        // with no `saved to user settings` line.
-        let root = tempfile::tempdir().expect("a root");
-        let mut shell = with_settings(root.path());
-        down(&mut shell, 12);
-        assert!(visible_text(&menu(&shell)[14]).starts_with("  Startup scrollback"));
-        shell.route_bytes(RIGHT);
-        assert_eq!(
-            shell.document(),
-            said(notice::Notice::neutral(
-                "settings",
-                "startup_scrollback: off (applies on next launch)"
-            ))
-        );
-        assert_eq!(
-            settings_text(&shell)[14],
-            "  Startup scrollback       off  on"
-        );
-        assert!(menu(&shell)[14].contains(&format!(
-            "{}off{}",
-            PALETTE.subtitle(),
-            PALETTE.reset()
-        )));
-        assert_eq!(
-            profile_at(root.path()),
-            "{\n  \"startup_scrollback\": false\n}\n"
-        );
-        escape(&mut shell);
-
-        // The command: `on`/`off` in any case, and alone the other value.
-        for (argument, on) in [
-            ("startup-scrollback ON", true),
-            ("Startup-Scrollback", false),
-            ("startup-scrollback", true),
-            ("  startup-scrollback \t off ", false),
+    fn retired_scrollback_forms_never_write_settings() {
+        let root = tempfile::tempdir().unwrap();
+        let mut shell = shell_at_home(root.path(), 40, 120);
+        for payload in [
+            "startup-scrollback",
+            "startup-scrollback on",
+            "Startup-Scrollback OFF",
+            "startup-scrollback maybe",
         ] {
-            shell.route_bytes(format!("/settings {argument}\r").as_bytes());
+            shell.route_bytes(format!("/settings {payload}\r").as_bytes());
             assert_eq!(
                 shell.document(),
-                said(notice::Notice::neutral(
-                    "settings",
-                    format!(
-                        "startup_scrollback: {} (applies on next launch)",
-                        if on { "on" } else { "off" }
-                    )
-                )),
-                "{argument}"
+                said(notice::Notice::error("", "usage: /settings"))
             );
-            assert!(profile_at(root.path()).contains(&format!("\"startup_scrollback\": {on}")));
-            assert!(shell.settings_menu.is_none(), "{argument} opened the menu");
+            assert!(shell.settings_menu.is_none());
+            assert_eq!(profile_at(root.path()), "");
         }
-
-        // A write that failed says so under the argument's name.
-        shell.settings_path = None;
-        shell.route_bytes(b"/settings startup-scrollback on\r");
-        assert_eq!(
-            shell.document(),
-            said(notice::Notice::error(
-                "startup-scrollback",
-                "not saved to user settings (no home directory is set)"
-            ))
-        );
-        assert!(!shell.startup_scrollback);
     }
 
     #[test]
@@ -55765,10 +55637,7 @@ mod tests {
             shell.route_bytes(format!("/settings {argument}\r").as_bytes());
             assert_eq!(
                 shell.document(),
-                said(notice::Notice::error(
-                    "",
-                    "usage: /settings [startup-scrollback [on|off]]"
-                )),
+                said(notice::Notice::error("", "usage: /settings")),
                 "{argument}"
             );
             assert!(shell.settings_menu.is_none(), "{argument} opened the menu");
@@ -57005,19 +56874,16 @@ mod tests {
     fn a_dollar_word_becomes_a_token(mut shell: Skilled) {
         shell.route_bytes(b"$");
         let band = skills_band(&shell);
-        assert!(
-            band.contains(&"Skills 2  [All]  xfx  Workspace".to_string()),
-            "{band:#?}"
-        );
-        assert!(band.contains(&"  demo             xfx \u{b7} Workspace".to_string()));
+        assert!(band.contains(&"skills   < All >".to_string()), "{band:#?}");
+        assert!(band.contains(&"  demo               xfx \u{b7} Workspace".to_string()));
         assert_eq!(
             band.last().map(String::as_str),
             Some("\u{2191}\u{2193} navigate     tab source     enter use     esc close")
         );
         shell.route_bytes(b"dem");
         let band = skills_band(&shell);
-        assert!(band.contains(&"Skills 1  [All]  xfx  Workspace".to_string()));
-        assert!(band.contains(&"  demo    xfx \u{b7} Workspace".to_string()));
+        assert!(band.contains(&"skills   < All >".to_string()));
+        assert!(band.contains(&"  demo      xfx \u{b7} Workspace".to_string()));
         shell.route_bytes(b"\r");
         assert!(shell.skills_menu.is_none());
         assert_eq!(
@@ -57148,10 +57014,7 @@ mod tests {
         skills_landed(&mut shell);
         assert!(shell.document().is_empty(), "/skills wrote to the document");
         let band = skills_band(&shell);
-        assert!(
-            band.contains(&"Skills 2  [All]  xfx  Workspace".to_string()),
-            "{band:#?}"
-        );
+        assert!(band.contains(&"skills   < All >".to_string()), "{band:#?}");
         let marked = |shell: &Skilled| {
             shell
                 .skills_menu
@@ -57166,7 +57029,7 @@ mod tests {
         assert_eq!(marked(&shell).as_deref(), Some("demo"));
         // Tab to `xfx`: `demo` alone.
         shell.route_bytes(b"\t");
-        assert!(skills_band(&shell).contains(&"Skills 1  All  [xfx]  Workspace".to_string()));
+        assert!(skills_band(&shell).contains(&"skills   < xfx >".to_string()));
         // The composer is the search; Escape closes it and empties it.
         shell.route_bytes(b"rel");
         escape(&mut shell);
@@ -57181,7 +57044,7 @@ mod tests {
         let mut shell = skilled();
         shell.route_bytes(b"/skills show demo\r");
         skills_landed(&mut shell);
-        assert!(skills_band(&shell).contains(&"Skills 1  All  [xfx]  Workspace".to_string()));
+        assert!(skills_band(&shell).contains(&"skills   < xfx >".to_string()));
         escape(&mut shell);
         let home = shell.home.clone();
         let work = shell.work.clone();
@@ -57644,7 +57507,7 @@ mod tests {
         assert_eq!(slash_rows(&shell), ["release-notes"]);
         assert_eq!(
             uncoloured(&menu(&shell)[0]).trim_end(),
-            "Results 1",
+            "results",
             "{:#?}",
             menu(&shell)
         );
@@ -57657,11 +57520,11 @@ mod tests {
         shell.route_bytes(&[0x15]);
         shell.route_bytes(b"/ ");
         assert_eq!(slash_rows(&shell).len(), 6, "{:?}", slash_rows(&shell));
-        assert_eq!(uncoloured(&menu(&shell)[0]).trim_end(), "Results 6");
+        assert_eq!(uncoloured(&menu(&shell)[0]).trim_end(), "results");
         // The name is looked up as typed: `/Help` is nobody's.
         shell.route_bytes(&[0x15]);
         shell.route_bytes(b"/Help ");
-        assert_eq!(slash_rows(&shell), ["pointer", "tidy"]);
+        assert_eq!(slash_rows(&shell), ["/help", "pointer", "tidy"]);
         // And a line nothing finds opens nothing.
         shell.route_bytes(&[0x15]);
         shell.route_bytes(b"/git blame");
@@ -57705,7 +57568,7 @@ mod tests {
         // A name that takes one, with no table of its own, lists the skills.
         shell.route_bytes(&[0x15]);
         shell.route_bytes(b"/rename the help");
-        assert_eq!(slash_rows(&shell), ["tidy"]);
+        assert!(shell.picker.is_none(), "the argument must not bind a skill");
     }
 
     #[test]
@@ -57722,7 +57585,7 @@ mod tests {
             (b"/git log\r", "release-notes "),
             (b"  /git log\t", "  release-notes "),
             (b"/notes \x1b[B\t", "release-notes "),
-            (b"/rename the help\r", "tidy "),
+            (b"/the help\r", "tidy "),
         ] {
             let mut shell = mixed();
             let before = shell.document().len();
@@ -57734,7 +57597,7 @@ mod tests {
         }
         let mut shell = mixed();
         shell.route_bytes(b"/rename ");
-        assert_eq!(slash_rows(&shell), ["tidy"]);
+        assert_eq!(slash_rows(&shell), ["/rename"]);
         shell.route_bytes(b"\r");
         assert!(shell.editor.entities().skills().is_empty());
         assert_eq!(shell.editor.text(), "");

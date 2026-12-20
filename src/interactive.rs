@@ -289,7 +289,7 @@ pub const SLASH_REGISTRY: &[SlashSpec] = &[
         command: Slash::Model,
         name: "/model",
         aliases: &[],
-        summary: "show the model, or `/model <id>` to use another one from now on",
+        summary: "choose what model and reasoning effort to use",
         category: "Model",
         has_args: true,
     },
@@ -385,9 +385,7 @@ pub const SLASH_REGISTRY: &[SlashSpec] = &[
         command: Slash::Settings,
         name: "/settings",
         aliases: &[],
-        // Upstream's words (`commands.zig:488`). It takes an argument there
-        // (`startup-scrollback [on|off]`) and here, so completing it leaves the
-        // caret past a space as upstream's popup does.
+        // Completion still leaves a space. The TUI accepts no payload.
         summary: "browse and update settings",
         category: "Appearance",
         has_args: true,
@@ -715,7 +713,7 @@ pub(crate) fn rename_conversation(
 
 /// What `/settings` says to an argument it does not take, upstream's words
 /// exactly (`writeSettingsUsage`, `session_commands.zig:1129-1135`).
-pub const SETTINGS_USAGE: &str = "usage: /settings [startup-scrollback [on|off]]";
+pub const SETTINGS_USAGE: &str = "usage: /settings";
 
 /// What `/settings` says on this surface.
 ///
