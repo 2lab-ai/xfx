@@ -2,12 +2,14 @@
 
 Status: in-progress
 
-## Active checks · 2026-12-19
+## Active checks · 2026-12-21
 
-[BUNDLE] At `a6703d38` use `scripts/smoke.sh` for CLI and line-shell behavior and
+[BUNDLE] At `ddc0b7c3` use `scripts/smoke.sh` for CLI and line-shell behavior and
 `scripts/smoke-tui.sh` for terminal scenarios including fault injection. The paired sweep
-still fetches fx v0.0.16. [TARGET] Verify the v0.0.20 release archive and executable separately,
-reconcile the help inventory and popup names, then run the changed surfaces and core set
+checks the fx v0.0.20 archive and executable separately. The [inventory](tui-phase6/receipts/repin-v0.0.20/README.md)
+observed 44 commands and seven key hints. Seven commands lacked a typed scenario.
+Use isolated profiles, a private tmux socket and the guarded loopback fixture.
+[TARGET] Run the changed surfaces and core set
 on the same builds and geometry. Run the full set at each epic preview. Keep raw evidence
 off-repo until scrubbed. For visual changes compare original and xfx captures side by side
 with a per-gap checklist and a comparison sheet. Record coordinates for layout claims.

@@ -2,12 +2,11 @@
 
 Status: in-progress
 
-## Comparison chain · 2026-12-19
+## Comparison chain · 2026-12-21
 
-[BUNDLE] The original evidence is `580a0c5d`. Phase 4 used `c1db9191`. At `a6703d38`
-[UPSTREAM.md](../UPSTREAM.md), `scripts/fxcap/ci-fetch.sh` and the sweep ledger still use
-v0.0.16 (`481104fd`) for the active comparison. [TARGET] Phase 6 compares against v0.0.20
-(`1da8221ca`) once REPIN-V0.0.20 lands. The [safety re-baseline](tui-phase6/ssot.md)
+[BUNDLE] The original evidence is `580a0c5d`. Phase 4 used `c1db9191`. Phase 5 used
+v0.0.16 (`481104fd`). At `ddc0b7c3` [UPSTREAM.md](../UPSTREAM.md),
+`scripts/fxcap/ci-fetch.sh` and the ledger use v0.0.20 (`1da8221ca`) since #108. The [safety re-baseline](tui-phase6/ssot.md)
 supersedes v0.0.19. See [release observations](tui-phase6/research/delta-v0.0.20.md)
 for the probe results and surfaces that need fresh captures. Track later releases separately.
 
