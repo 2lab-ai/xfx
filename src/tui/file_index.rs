@@ -1396,15 +1396,30 @@ fn rank_top(entries: &[Candidate], query: &Folded, s: &mut Scratch) -> Vec<(Scor
 /// nothing in particular, so no row has a bold run.
 pub(crate) fn search(entries: &[Candidate], query: &str) -> Vec<Found> {
     if query.is_empty() {
-        return entries
-            .iter()
-            .take(MOST_RESULTS)
-            .map(|candidate| Found {
+        let mut rows = Vec::with_capacity(MOST_RESULTS);
+        for wanted in ["AGENTS.md", "CLAUDE.md"] {
+            if let Some(candidate) = entries.iter().find(|candidate| candidate.path == wanted) {
+                rows.push(Found {
+                    path: candidate.path.clone(),
+                    kind: candidate.kind,
+                    spans: Vec::new(),
+                });
+            }
+        }
+        for candidate in entries {
+            if rows.len() == MOST_RESULTS {
+                break;
+            }
+            if rows.iter().any(|row| row.path == candidate.path) {
+                continue;
+            }
+            rows.push(Found {
                 path: candidate.path.clone(),
                 kind: candidate.kind,
                 spans: Vec::new(),
-            })
-            .collect();
+            });
+        }
+        return rows;
     }
     let folded = Folded::new(query);
     let mut scratch = Scratch::default();
@@ -1976,7 +1991,21 @@ impl Files {
             Some((listed, Ok(entries))) if *listed == directory => {
                 return Lookup::Rows(rank_listing(entries, &explicit));
             }
-            Some((listed, Err(()))) if *listed == directory => return Lookup::Unavailable,
+            Some((listed, Err(()))) if *listed == directory => {
+                if !query.starts_with('/')
+                    && !query.starts_with("~/")
+                    && !query.starts_with("./")
+                    && !query.starts_with("../")
+                {
+                    if let Some(index) = &self.index {
+                        let rows = search(index, query);
+                        if !rows.is_empty() {
+                            return Lookup::Rows(rows);
+                        }
+                    }
+                }
+                return Lookup::Unavailable;
+            }
             _ => {}
         }
         if self
