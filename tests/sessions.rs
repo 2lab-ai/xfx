@@ -3660,3 +3660,413 @@ fn replace_field(line: &str, key: &str, value: &str) -> String {
     parsed[key] = json!(value);
     serde_json::to_string(&parsed).expect("re-encode")
 }
+
+// ---------------------------------------------------------------------------
+// Phase 6 catalog. A cache may disappear or fail without changing a session.
+
+#[cfg(unix)]
+#[test]
+fn catalog_publications_are_private_append_only_and_never_listed_as_sessions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let profile = Profile::new();
+    let workspace = Workspace::new();
+    let store = profile.store();
+    let index = profile.dir.join("index.jsonl");
+    assert!(!index.exists());
+    let mut writer = store
+        .create(id("catalog"), new_session(workspace.path()))
+        .expect("create");
+    let initial = fs::read(&index).expect("a new session is indexed");
+    assert_eq!(
+        fs::metadata(&index).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(initial.iter().filter(|b| **b == b'\n').count(), 1);
+    for event in evidence_events() {
+        store.append(&mut writer, event).unwrap();
+    }
+    assert_eq!(fs::read(&index).unwrap(), initial, "an unpublished tail");
+    store.publish(&mut writer).unwrap();
+    let current = fs::read(&index).unwrap();
+    assert!(current.starts_with(&initial));
+    assert_eq!(current.iter().filter(|b| **b == b'\n').count(), 2);
+    let wire = String::from_utf8(current.clone()).unwrap();
+    for line in wire.lines() {
+        let record: Value = serde_json::from_str(line).unwrap();
+        assert_eq!(record["sha256"].as_str().unwrap().len(), 64);
+    }
+    assert!(
+        !wire.contains("Edited greeting.txt"),
+        "no tool result in the catalog"
+    );
+    let all = ListFilter::new(ListScope::AllWorkspaces);
+    let listed = profile
+        .read_only_store()
+        .with_scan_cap(1)
+        .list(&all)
+        .unwrap();
+    assert_eq!(listed.sessions.len(), 1);
+    assert_eq!(listed.sessions[0].history_turns, 1);
+    assert_eq!(listed.skipped_invalid, 0);
+    assert!(!listed.truncated);
+    assert_eq!(fs::read(&index).unwrap(), current);
+}
+
+#[test]
+fn catalog_missing_counts_are_rebuilt_in_memory_until_a_locked_resume_upgrades_once() {
+    let profile = Profile::new();
+    let workspace = Workspace::new();
+    let store = profile.store();
+    let session_id = id("older");
+    let selector = Selector::Id(session_id.clone());
+    let mut writer = store
+        .create(session_id.clone(), new_session(workspace.path()))
+        .unwrap();
+    for event in evidence_events() {
+        store.append(&mut writer, event).unwrap();
+    }
+    store.publish(&mut writer).unwrap();
+    let path = store.session_dir(&session_id).join(MANIFEST_FILE);
+    let log = store.session_dir(&session_id).join(EVENTS_FILE);
+    let before_log = fs::read(&log).unwrap();
+    let original: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let mut legacy = original.clone();
+    for key in [
+        "history_turns",
+        "permission_grants",
+        "total_input_tokens",
+        "total_output_tokens",
+    ] {
+        legacy.as_object_mut().unwrap().remove(key);
+    }
+    let old = serde_json::to_vec(&legacy).unwrap();
+    fs::write(&path, &old).unwrap();
+    let all = ListFilter::new(ListScope::AllWorkspaces);
+    let reader = profile.read_only_store();
+    let listed = reader.list(&all).unwrap();
+    assert_eq!(listed.sessions.len(), 1, "readable legacy projection");
+    assert_eq!(listed.sessions[0].history_turns, 1);
+    let detail = reader.detail(&selector, workspace.path()).unwrap();
+    assert_eq!(detail.manifest.permission_grants, 1);
+    assert_eq!(detail.manifest.total_input_tokens, 11);
+    assert_eq!(detail.manifest.total_output_tokens, 7);
+    assert!(store
+        .resume_without_waiting(&selector, workspace.path())
+        .is_err());
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        old,
+        "neither a read nor a busy resume writes"
+    );
+    drop(writer);
+    drop(store.resume(&selector, workspace.path()).unwrap());
+    let filled = fs::read(&path).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&filled).unwrap(), original);
+    let file = fs::File::open(&path).unwrap();
+    let index = profile.dir.join("index.jsonl");
+    let indexed = fs::read(&index).unwrap();
+    drop(store.resume(&selector, workspace.path()).unwrap());
+    assert_eq!(
+        fs::read(&index).unwrap(),
+        indexed,
+        "reopening appends no duplicate"
+    );
+    assert_eq!(fs::read(&path).unwrap(), filled);
+    assert_eq!(fs::read(&log).unwrap(), before_log);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(
+            file.metadata().unwrap().ino(),
+            fs::metadata(&path).unwrap().ino()
+        );
+    }
+}
+
+#[test]
+fn catalog_a_missing_count_never_excuses_an_invalid_published_field() {
+    let profile = Profile::new();
+    let store = profile.store();
+    let workspace = Workspace::new();
+    drop(
+        store
+            .create(id("older"), new_session(workspace.path()))
+            .unwrap(),
+    );
+    let path = store.session_dir(&id("older")).join(MANIFEST_FILE);
+    let mut partial: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    partial.as_object_mut().unwrap().remove("history_turns");
+    for (key, bad) in [
+        ("permission_grants", json!(4)),
+        ("total_input_tokens", Value::Null),
+        ("event_log_sha256", json!("0".repeat(64))),
+        ("id", json!("forged")),
+        ("unexpected", json!(true)),
+        ("history_turns", Value::Null),
+    ] {
+        let mut damaged = partial.clone();
+        damaged[key] = bad;
+        let raw = serde_json::to_vec(&damaged).unwrap();
+        fs::write(&path, &raw).unwrap();
+        assert!(
+            store
+                .resume(&Selector::Id(id("older")), workspace.path())
+                .is_err(),
+            "{key}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), raw, "{key}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn catalog_ignores_a_symlinked_log_or_manifest_even_after_a_warm_hit() {
+    use std::os::unix::fs::symlink;
+    for file in [EVENTS_FILE, MANIFEST_FILE] {
+        let profile = Profile::new();
+        let store = profile.store();
+        let workspace = Workspace::new();
+        let session_id = id("warm");
+        drop(
+            store
+                .create(session_id.clone(), new_session(workspace.path()))
+                .unwrap(),
+        );
+        let filter = ListFilter::new(ListScope::AllWorkspaces);
+        assert_eq!(store.list(&filter).unwrap().sessions.len(), 1);
+        let p = store.session_dir(&session_id).join(file);
+        let dest = workspace.path().join(file);
+        fs::rename(&p, &dest).unwrap();
+        symlink(&dest, &p).unwrap();
+        let listed = profile.read_only_store().list(&filter).unwrap();
+        assert_eq!(listed.skipped_invalid, 1, "{file}");
+        assert!(listed.sessions.is_empty(), "{file}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn catalog_corrupt_rows_torn_appends_and_unchanged_length_replacements_do_not_hide_a_session() {
+    use std::io::Write;
+    let profile = Profile::new();
+    let workspace = Workspace::new();
+    let store = profile.store();
+    let filter = ListFilter::new(ListScope::AllWorkspaces);
+    let session_id = id("catalog");
+    let index = profile.dir.join("index.jsonl");
+    let mut writer = store
+        .create(session_id.clone(), new_session(workspace.path()))
+        .unwrap();
+    store
+        .append(
+            &mut writer,
+            SessionEvent::UserMessage {
+                text: "alpha".into(),
+            },
+        )
+        .unwrap();
+    store.publish(&mut writer).unwrap();
+    drop(writer);
+    let reader = profile.read_only_store();
+    let expected = reader.list(&filter).unwrap();
+    let valid = fs::read_to_string(&index).unwrap();
+    let altered = valid.replace("alpha", "wrong");
+    assert_ne!(valid, altered);
+    fs::write(&index, &altered).unwrap();
+    assert_eq!(reader.list(&filter).unwrap(), expected);
+    assert_eq!(fs::read_to_string(&index).unwrap(), altered);
+    fs::write(&index, &valid).unwrap();
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&index)
+        .unwrap()
+        .write_all(b"{\"torn\":")
+        .unwrap();
+    let partial = fs::read(&index).unwrap();
+    assert_eq!(reader.list(&filter).unwrap(), expected);
+    drop(
+        store
+            .create(id("after"), new_session(workspace.path()))
+            .unwrap(),
+    );
+    let after = fs::read(&index).unwrap();
+    assert!(after.starts_with(&partial));
+    let line = std::str::from_utf8(&after).unwrap().lines().last().unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(line).unwrap()["put"]["summary"]["id"],
+        "after"
+    );
+    let dir = store.session_dir(&session_id);
+    let manifest = dir.join(MANIFEST_FILE);
+    let log = dir.join(EVENTS_FILE);
+    let changed = fs::read_to_string(&log).unwrap().replace("alpha", "bravo");
+    let mut replacement: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    replacement["title"] = json!("bravo");
+    replacement["event_log_sha256"] = json!(format!(
+        "{:x}",
+        <sha2::Sha256 as sha2::Digest>::digest(changed.as_bytes())
+    ));
+    fs::write(&log, &changed).unwrap();
+    fs::write(&manifest, format!("{replacement}\n")).unwrap();
+    assert_eq!(
+        reader.list(&filter).unwrap().sessions[0].title.as_deref(),
+        Some("bravo")
+    );
+    fs::write(&log, changed.replace("bravo", "wrong")).unwrap();
+    let invalid = reader.list(&filter).unwrap();
+    assert_eq!(invalid.skipped_invalid, 1);
+    assert_eq!(invalid.sessions[0].id, "after");
+    assert_eq!(fs::read(&index).unwrap(), after, "reads never rewrite");
+    fs::remove_dir_all(dir).unwrap();
+    let deleted = reader.list(&filter).unwrap();
+    assert_eq!(deleted.skipped_invalid, 0);
+    assert_eq!(deleted.sessions.len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn catalog_private_link_lock_and_permission_failures_leave_the_writer_and_listing_usable() {
+    use rustix::fs::{flock, FlockOperation};
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    for kind in ["link", "hardlink", "public", "directory", "busy"] {
+        let profile = Profile::new();
+        let workspace = Workspace::new();
+        let store = profile.store();
+        let index = profile.dir.join("index.jsonl");
+        let target = workspace.path().join("sentinel");
+        fs::write(&target, b"do not change").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        let mut lock = None;
+        match kind {
+            "link" => symlink(&target, &index).unwrap(),
+            "hardlink" => fs::hard_link(&target, &index).unwrap(),
+            "public" => {
+                fs::write(&index, b"untouched").unwrap();
+                fs::set_permissions(&index, fs::Permissions::from_mode(0o644)).unwrap();
+            }
+            "directory" => fs::create_dir(&index).unwrap(),
+            "busy" => {
+                fs::write(&index, b"untouched").unwrap();
+                fs::set_permissions(&index, fs::Permissions::from_mode(0o600)).unwrap();
+                let f = fs::File::open(&index).unwrap();
+                flock(&f, FlockOperation::NonBlockingLockExclusive).unwrap();
+                lock = Some(f);
+            }
+            _ => unreachable!(),
+        }
+        drop(
+            store
+                .create(id("catalog"), new_session(workspace.path()))
+                .unwrap(),
+        );
+        assert_eq!(
+            profile
+                .read_only_store()
+                .list(&ListFilter::new(ListScope::AllWorkspaces))
+                .unwrap()
+                .sessions
+                .len(),
+            1,
+            "{kind}"
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"do not change", "{kind}");
+        if matches!(kind, "public" | "busy") {
+            assert_eq!(fs::read(index).unwrap(), b"untouched", "{kind}");
+        }
+        drop(lock);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn catalog_cancellation_stops_mid_scan_and_mid_replay_without_returning_a_partial_page() {
+    use std::io::Write;
+    let profile = Profile::new();
+    let workspace = Workspace::new();
+    let store = profile.store();
+    let all = ListFilter::new(ListScope::AllWorkspaces);
+    for i in 0..12 {
+        let mut writer = store
+            .create(id(&format!("s{i:02}")), new_session(workspace.path()))
+            .unwrap();
+        for event in evidence_events() {
+            store.append(&mut writer, event).unwrap();
+        }
+        store.publish(&mut writer).unwrap();
+    }
+    let index = profile.dir.join("index.jsonl");
+    let before = fs::read(&index).unwrap();
+    let dir = store.session_dir(&id("s00"));
+    // An unpublished tail makes the index stale; replay must still stop at
+    // the verified boundary, and it must observe a cancellation mid-log.
+    fs::OpenOptions::new()
+        .append(true)
+        .open(dir.join(EVENTS_FILE))
+        .unwrap()
+        .write_all(b"unpublished")
+        .unwrap();
+    let reader = profile.read_only_store();
+    let mut total = 0;
+    let result = reader
+        .list_cancellable(&all, || {
+            total += 1;
+            false
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.sessions.len(), 12);
+    assert_eq!(result.skipped_invalid, 0);
+    assert!(total > 12 + 24 + 12);
+    for cutoff in [1, 7, 19, 43, total - 2] {
+        let mut calls = 0;
+        let stopped = reader
+            .list_cancellable(&all, || {
+                calls += 1;
+                calls == cutoff
+            })
+            .unwrap();
+        assert!(stopped.is_none(), "cutoff {cutoff} calls={calls}");
+        assert_eq!(calls, cutoff, "the first cancellation is final");
+    }
+    assert_eq!(before, fs::read(&index).unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn catalog_a_validly_framed_detour_cannot_choose_the_session_last_opens() {
+    let profile = Profile::new();
+    let workspace = Workspace::new();
+    let other = Workspace::new();
+    let store = profile.store();
+    drop(
+        store
+            .create(id("local"), new_session(workspace.path()))
+            .unwrap(),
+    );
+    drop(
+        store
+            .create(id("remote"), new_session(other.path()))
+            .unwrap(),
+    );
+    let path = profile.dir.join("index.jsonl");
+    let wire = fs::read_to_string(&path).unwrap();
+    let mut last: Value = serde_json::from_str(wire.lines().last().unwrap()).unwrap();
+    last["put"]["summary"]["workspace_root"] = json!(workspace.path());
+    last["put"]["summary"]["updated_at_ms"] = json!(99999);
+    last["sha256"] = json!(format!(
+        "{:x}",
+        <sha2::Sha256 as sha2::Digest>::digest(last["put"].to_string().as_bytes())
+    ));
+    fs::write(&path, format!("{wire}{last}\n")).unwrap();
+    let actual = store.resume(&Selector::Last, workspace.path()).unwrap();
+    assert_eq!(actual.session.id().as_str(), "local");
+    let foreign = profile
+        .read_only_store()
+        .detail(&Selector::Id(id("remote")), other.path())
+        .unwrap();
+    assert_eq!(
+        foreign.manifest.workspace_root,
+        other.path().to_string_lossy()
+    );
+}
