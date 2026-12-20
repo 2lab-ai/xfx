@@ -2,9 +2,8 @@
 //!
 //! Upstream's `commandShowCredits` asks the Gateway one authenticated question
 //! -- `GET {origin}/coding-agent/v1/credits` with the bearer a turn sends --
-//! and prints the three string fields it reads back, `balance`, `used` and
-//! `plan`, one per line under a `credits` notice (`vercel-labs/fx@c1db9191
-//! src/builtins/gateway.zig:725-822`, `src/core/output/output_contracts.zig:1513-1541`).
+//! and prints the balance, spend, plan and any usable Token Pass fields
+//! in gateway order (fx v0.0.20, gateway.zig:1110–1191).
 //! A provider with no such account answers with a sentence instead
 //! (`gateway_provider.zig:89-101`).
 //!
@@ -65,6 +64,19 @@ const MAX_ERROR_BYTES: usize = 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The gateway distinguishes an omitted or unrecognized field from a team
+/// with no active pass. An active pass may have an unknown balance.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub enum TokenPass {
+    #[default]
+    Unknown,
+    Inactive,
+    Active {
+        remaining: Option<String>,
+        resets_at: Option<String>,
+    },
+}
+
 /// What `/credits` found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Answer {
@@ -73,6 +85,7 @@ pub enum Answer {
         balance: Option<String>,
         used: Option<String>,
         plan: Option<String>,
+        token_pass: TokenPass,
     },
     /// Why there is nothing to show.
     Failed(String),
@@ -94,11 +107,25 @@ impl Answer {
                 balance,
                 used,
                 plan,
+                token_pass,
             } => {
-                let lines: Vec<String> = [("balance", balance), ("used", used), ("plan", plan)]
-                    .into_iter()
-                    .filter_map(|(key, value)| value.as_ref().map(|value| format!("{key}={value}")))
-                    .collect();
+                let mut lines = Vec::new();
+                let mut field = |key: &str, value: &Option<String>| {
+                    if let Some(value) = value {
+                        lines.push(format!("{key}={value}"));
+                    }
+                };
+                field("balance", balance);
+                field("used", used);
+                field("plan", plan);
+                if let TokenPass::Active {
+                    remaining,
+                    resets_at,
+                } = token_pass
+                {
+                    field("token_pass_remaining", remaining);
+                    field("token_pass_resets_at", resets_at);
+                }
                 if lines.is_empty() {
                     NO_DATA.to_string()
                 } else {
@@ -259,13 +286,59 @@ pub fn answer(status: u16, body: &str, secret: &str) -> Answer {
         object
             .get(key)
             .and_then(Value::as_str)
-            .map(|text| mask(text, secret))
+            .map(|text| crate::output::safe_one_line(&mask(text, secret), MAX_BODY_BYTES))
+    };
+    let token_pass = match object.get("token_pass") {
+        Some(Value::Null) => TokenPass::Inactive,
+        Some(Value::Object(credit)) => {
+            let take = |key: &str, valid: fn(&str) -> bool| {
+                credit
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .filter(|text| valid(text))
+                    .map(|text| mask(text, secret))
+            };
+            TokenPass::Active {
+                remaining: take("remaining", credit_amount),
+                resets_at: take("resets_at", reset_time),
+            }
+        }
+        _ => TokenPass::Unknown,
     };
     Answer::Credits {
         balance: field("balance"),
-        used: field("used"),
+        used: field("total_used").or_else(|| field("used")),
         plan: field("plan"),
+        token_pass,
     }
+}
+
+/// The protocol accepts a signed decimal with at most one point and at
+/// least one digit. Preserve the original precision and the sign of zero.
+fn credit_amount(text: &str) -> bool {
+    if text.len() > 32 {
+        return false;
+    }
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    let mut point = false;
+    let mut digit = false;
+    for byte in digits.bytes() {
+        match byte {
+            b'0'..=b'9' => digit = true,
+            b'.' if !point => point = true,
+            _ => return false,
+        }
+    }
+    digit
+}
+
+/// fx validates the timestamp's alphabet and byte limit, leaving calendar
+/// interpretation to the gateway.
+fn reset_time(text: &str) -> bool {
+    (1..=40).contains(&text.len())
+        && text
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'T' | b'Z' | b':' | b'.' | b'-' | b'+'))
 }
 
 /// `text` with every occurrence of the credential replaced.
@@ -349,6 +422,76 @@ mod tests {
     const KEY: &str = "xfx-credits-test-key-must-not-appear";
 
     #[test]
+    fn m23_credits_prefer_total_used_and_render_token_pass_in_order() {
+        let response = answer(
+            200,
+            r#"{"balance":"10","used":"9","total_used":"0.5","plan":"pro",
+            "token_pass":{"remaining":"79.92906","resets_at":"2026-12-05T08:00:00.000Z"}}"#,
+            KEY,
+        );
+        assert_eq!(response.body(),"balance=10\nused=0.5\nplan=pro\ntoken_pass_remaining=79.92906\ntoken_pass_resets_at=2026-12-05T08:00:00.000Z");
+        assert_eq!(response.render_text(),"[credits] balance=10\n[credits] used=0.5\n[credits] plan=pro\n[credits] token_pass_remaining=79.92906\n[credits] token_pass_resets_at=2026-12-05T08:00:00.000Z\n");
+        assert_eq!(
+            answer(
+                200,
+                r#"{"total_used":7,"used":"8","token_pass":{"remaining":"0"}}"#,
+                KEY
+            )
+            .body(),
+            "used=8\ntoken_pass_remaining=0"
+        );
+        assert_eq!(
+            answer(
+                200,
+                r#"{"token_pass":{"remaining":null,"resets_at":"2026-12-05T08:00:00Z"}}"#,
+                KEY
+            )
+            .body(),
+            "token_pass_resets_at=2026-12-05T08:00:00Z"
+        );
+    }
+
+    #[test]
+    fn m23_credit_fields_are_independently_validated_and_never_echo_the_credential() {
+        for invalid in [
+            "+1",
+            "-",
+            ".",
+            "1..5",
+            "1e3",
+            "2\nforged=7",
+            "\u{1b}[31m0",
+            &"1".repeat(33),
+        ] {
+            let body = serde_json::json!({"token_pass":{"remaining":invalid, "resets_at":"2027-01-01T12:00:00+00:00"}}).to_string();
+            assert_eq!(
+                answer(200, &body, KEY).body(),
+                "token_pass_resets_at=2027-01-01T12:00:00+00:00"
+            );
+        }
+        for invalid in ["", "recent", "12\n", "\u{1b}", &"T".repeat(41)] {
+            let body = serde_json::json!({"token_pass":{"remaining":"-1","resets_at":invalid}})
+                .to_string();
+            assert_eq!(answer(200, &body, KEY).body(), "token_pass_remaining=-1");
+        }
+        for extra in [
+            r#"{"token_pass":null}"#,
+            r#"{"token_pass":"yes"}"#,
+            r#"{"token_pass":{"remaining":4}}"#,
+        ] {
+            assert_eq!(answer(200, extra, KEY).body(), NO_DATA);
+        }
+        let masked = answer(
+            200,
+            r#"{"total_used":"123456","token_pass":{"remaining":"123456","resets_at":"123456"}}"#,
+            "123456",
+        )
+        .render_text();
+        assert!(!masked.contains("123456"));
+        assert!(masked.contains("[redacted]"));
+    }
+
+    #[test]
     fn three_fields_are_three_lines_in_upstreams_order() {
         let answer = answer(
             200,
@@ -364,10 +507,10 @@ mod tests {
     }
 
     #[test]
-    fn a_field_upstream_does_not_read_is_not_printed() {
-        // `credits-partial`: `total_used` is not `used`.
+    fn total_used_counts_as_spend_and_non_string_balance_is_ignored() {
+        // Newer gateways publish spend as `total_used`.
         let answer = answer(200, r#"{"balance":"42.17","total_used":"7.83"}"#, KEY);
-        assert_eq!(answer.body(), "balance=42.17");
+        assert_eq!(answer.body(), "balance=42.17\nused=7.83");
         // A number where a string belongs is left out, not reformatted.
         let answer = super::answer(200, r#"{"balance":42.17,"plan":"pro"}"#, KEY);
         assert_eq!(answer.body(), "plan=pro");

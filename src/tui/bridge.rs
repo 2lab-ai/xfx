@@ -697,6 +697,10 @@ impl UiEvent {
                         max_context: entry.max_context,
                         facts: crate::provider::model::ModelFacts {
                             owned_by: entry.facts.owned_by.map(inert_owned),
+                            fast_variant_of: entry
+                                .facts
+                                .fast_variant_of
+                                .map(|base| sanitize::terminal_safe(&base)),
                             ..entry.facts
                         },
                     })
