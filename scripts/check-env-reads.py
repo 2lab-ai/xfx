@@ -373,10 +373,14 @@ def dep_info(filename, package=None):
     may uplift the application via hard link or copy. Match the file before
     looking for a .d so missing evidence cannot resolve an ambiguity.
     """
+    directory, base = os.path.split(filename)
+    # Hashed outputs return before the uplift search checks its directories.
+    # Never accept a regular artifact and .d reached through a linked deps/.
+    if os.path.islink(directory):
+        return None
     mine = regular(filename)
     if mine is None:
         return None
-    directory, base = os.path.split(filename)
     parent, leaf = os.path.split(directory)
     package_dir, fingerprint = os.path.split(parent)
     build, owner = os.path.split(package_dir)
@@ -466,7 +470,7 @@ def split_paths(text):
 
 def read_dep_info(info, targets, root):
     """Require rustc's own .d rule and the output rule to name the same inputs."""
-    if regular(info) is None:
+    if os.path.islink(os.path.dirname(info)) or regular(info) is None:
         return None
     try:
         with open(info, "rb") as lines:
@@ -475,6 +479,13 @@ def read_dep_info(info, targets, root):
         return None
     if not text.endswith("\n"):
         return None
+    # rustc may emit both library and metadata rules for the same stem.
+    # No other output may share this file, even with an identical input list.
+    allowed = {info, *targets}
+    for target in targets:
+        stem, extension = os.path.splitext(target)
+        if extension in (".rlib", ".rmeta"):
+            allowed.update((stem + ".rlib", stem + ".rmeta"))
     names, rules, dependencies = set(), {}, set()
     for line in text.splitlines():
         if line.startswith("# env-dep:"):
@@ -489,14 +500,15 @@ def read_dep_info(info, targets, root):
         paths = split_paths(rule.group(2) or "")
         if not paths:
             dependencies.add(os.path.normpath(os.path.join(root, target)))
-        elif target == info or target in targets:
-            if target in rules:
+        else:
+            if target not in allowed or target in rules:
                 return None
             rules[target] = {os.path.normpath(os.path.join(root, path)) for path in paths}
     # A file cut just after its output rule has lost all the dependency
     # targets and any # env-dep lines that followed them.
     sources = rules.get(info)
-    if not sources or dependencies != sources or any(rules.get(target) != sources for target in targets):
+    if (not sources or dependencies != sources or not targets.issubset(rules)
+            or any(inputs != sources for inputs in rules.values())):
         return None
     return names, sources
 
@@ -1513,6 +1525,8 @@ def check_dep_layouts(scratch):
                 ("missing dependency targets", good.split(source + ":")[0]),
                 ("garbage in dep-info", good + "broken evidence\n"),
                 ("duplicate", good + good),
+                ("foreign output", good + "foreign: different.rs\n"),
+                ("unrelated output with same input", good + f"foreign: {source}\n"),
             ):
                 if text is not None:
                     info.write_text(text)
@@ -1555,6 +1569,29 @@ def check_dep_layouts(scratch):
             info = foreign.with_suffix(".d")
             info.write_text(rules(info, foreign, "src/main.rs"))
             check("different package", "src/main.rs", linked, missing)
+    deps = root / "legacy" / "debug" / "deps"
+    outside = root / "artifacts"
+    deps.parent.mkdir(parents=True)
+    outside.mkdir()
+    deps.symlink_to(outside, target_is_directory=True)
+    exe = deps / "fixture-123456789abcdef0"
+    exe.write_bytes(b"program")
+    info = exe.with_suffix(".d")
+    info.write_text(rules(info, exe, "src/main.rs"))
+    check("legacy executable under linked deps", "src/main.rs", exe, missing)
+
+    archive = outside / "libfixture-123456789abcdef0.rlib"
+    meta = archive.with_suffix(".rmeta")
+    archive.write_bytes(b"lib")
+    meta.write_bytes(b"metadata")
+    info = outside / "fixture-123456789abcdef0.d"
+    shared = rules(info, archive, "clippy.toml src/lib.rs").replace(
+        "clippy.toml src/lib.rs:\n", "clippy.toml:\nsrc/lib.rs:\n"
+    )
+    info.write_text(shared + f"{meta}: clippy.toml src/lib.rs\n")
+    check("library and metadata share inputs", "src/lib.rs", archive, version)
+    info.write_text(shared + f"{meta}: different.rs\n")
+    check("library and metadata disagree", "src/lib.rs", archive, missing)
     return cases, failures
 
 

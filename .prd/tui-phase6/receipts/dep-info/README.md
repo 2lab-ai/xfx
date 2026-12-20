@@ -32,16 +32,21 @@ caused a refusal for each of the two entry points. Both passed with their
 files restored. The original missing-`src/main.rs` self-test is back and
 there is a corresponding check for `build.rs`.
 
-The added 65 layout cases cover the previous and current layouts, including
+The added 76 layout cases cover the previous and current layouts, including
 renamed binaries, hard links, copies, duplicate candidates, foreign inputs,
 mismatched executables, missing or truncated rules, symlinks and altered
 outputs. The first 53 cases returned 51 incorrect verdicts before the repair.
-Ten of the next 12 cases exposed additional gaps before the final changes.
+Ten of the next 12 cases exposed additional gaps. Review added 11 more
+cases. Ten reproduced an error at `c63babffb`. The checker now rejects a
+linked output directory before handling a direct hashed executable and
+rejects foreign output rules even when their inputs match. A library and
+its metadata may share a dep-info file only for the same stem and the
+same input set. The crate root need not be the first input.
 
 | Local command | Result |
 |---|---|
-| `python3 scripts/check-env-reads.py --self-test`, Cargo 1.99.1 | 133 fixtures, 0 unexpected |
-| Same self-test, Cargo 1.100.1 | 133 fixtures, 0 unexpected |
+| `python3 scripts/check-env-reads.py --self-test`, Cargo 1.99.1 | 144 fixtures, 0 unexpected |
+| Same self-test, Cargo 1.100.1 | 144 fixtures, 0 unexpected |
 | `python3 scripts/check-env-reads.py`, Cargo 1.100.1 | Passed. 41 environment exception invocations, 75 compile-time reads of 7 names, 52 test executables probed. |
 
 The full run covered dev and release, each with default and all features.
