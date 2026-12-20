@@ -14,7 +14,7 @@ Keep xfx's identity and attribution. Copy neither upstream source nor branding.
 
 - [BUNDLE] `Cargo.toml` specifies `0.2.0`. The stable tag `v0.2.0` points to `35cb4c7a` (#96).
   The [public Phase 5 preview](tui-phase6/receipts/p5-integration/README.md) came from
-  #106 at `774bf1c6ddca`. Its package version is also 0.2.0. Phase 6 code followed that build.
+  #106 at `774bf1c6ddca`. Its package version is also 0.2.0. Phase 6 code followed that build. M2-2, M2-5 and M2-6 have focused receipts.
   Use `build_channel` and `build_revision` from `xfx status --json` to identify a build
   when the same package version appears on multiple channels.
 - [BUNDLE] A bare terminal opens the TUI by default, including slash and file pickers,

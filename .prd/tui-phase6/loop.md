@@ -13,6 +13,16 @@ Status: in-progress
    Finish SH-M1 before opening SH-M2. See [ownership and acceptance](ssot.md).
    🟡 in progress, 🔴 queued or unverified, 🚪 decision required. S needs security review.
 
+## R3 — M1 menu/input convergence `10b829d0` · 2026-12-21
+
+1. Close the shared menu frame, file picker and input units with their focused
+   tests, paired captures and public receipts. Keep MCP legacy layout and SH-M2
+   wiring as explicit follow-up work.
+2. Use the merged M2-2 frame for M2-3. Preserve provider/model facts and token
+   pass safety in its owned files. Do not move shell-owned active-model and
+   notice ordering into that unit.
+3. Keep the S preview delivery separate from code completion. No stable release.
+
 ## Gates
 
 - [BUNDLE] `Cargo.toml` uses MSRV 1.96 and all five workflow defaults are 1.100.1.
@@ -45,8 +55,6 @@ Status: in-progress
 
 | ID | Status | Source | Scope | Next evidence |
 |---|---|---|---|---|
-| DEP-INFO | 🟡 | regression:TOOLCHAIN-BUMP | #110 accepts absent evidence at two crate roots. | #115 restores both checks. Require the missing-file probes, both Cargo layouts and hosted CI. |
-| PREVIEW-S | 🔴 | #109, #112 | Security foundations on Rust 1.100.1. | Confirm DEP-INFO first. Verify the epoch at the merge, assets, tap, smoke and full v0.0.20 comparison. |
 | P5-DIFFS | 🔴 | [#106 full run](receipts/p5-integration/sweep.md) | Retain 745 unresolved pairs including 311 with at least one unclassified row. | Recheck equivalent scenarios against v0.0.20, classify changed surfaces separately and keep owners for the rest. |
 | COVERAGE-P6 | 🔴 | [#108 inventory](receipts/repin-v0.0.20/README.md) | Seven missing command scenarios and 334 scenarios outside the first subset. | Cover /launch, /close, /agents, /theme, /sandbox, /hook and /trust with isolated positive or refusal fixtures and measure the full set. |
 | P4-CARRY | 🟡 | #29 at `93f516b5` and its preview | [Phase 4](../tui-phase4/loop.md) still lists receipt, shipping, security findings and KEEP defects. | Reconcile each against the final integration and newer evidence. Retain unverified gaps and superseded surface classifications. |
@@ -56,12 +64,9 @@ Status: in-progress
 
 | ID | Status | Tag | Depends or gate | Branch | Check |
 |---|---|---|---|---|---|
-| M2-2 | 🔴 | — | M2-1, A4-2 | `p6/m2-2-menu-frame` | Share frame and matcher across seven menus with live queries. |
-| M2-6 | 🟡 | — | partial #114 | `p6/m2-6-index-completion` | Recover missing folders, order recent files and measure 100k paths. |
 | SH-M1 | 🔴 | S | other units of `M1` | `p6/sh-m1` | Restore draft and images on dismissal and print resume instructions. |
 | M2-3 | 🔴 | — | M2-1 | `p6/m2-3-model-menu` | Fold model variants, retain speed and effort, align credits and facts. |
 | M2-4 | 🔴 | — | M2-1 | `p6/m2-4-usage-effort` | Filter effort and usage live, recover selection and report empty plans. |
-| M2-5 | 🟡 | S | T3-1 | `p6/m2-5-input` | Test word and line deletion, chords, paste timeout and secret cleanup. |
 | SH-M2 | 🔴 | S | other units of `M2` | `p6/sh-m2` | Wire effort, usage refresh and Ctrl+O return to every menu. |
 | TC-1 | 🔴 | S | — | `p6/tc-1-theme` | Parse bounded themes safely, validate schema and retint. |
 | TC-2 | 🔴 | S | TC-1 | `p6/tc-2-terminal-env` | Verify color opt-out, dumb terminal refusal and child environment. |
