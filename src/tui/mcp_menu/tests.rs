@@ -240,7 +240,7 @@ fn a_servers_screen_is_its_facts_its_choices_with_their_commands_and_its_tools()
             "",
             "\u{203a} Remove        /mcp remove fixture",
             "",
-            "  Tools",
+            "  Tools 1",
             "  echo                  Echo text through the legacy MCP fixture",
         ]
     );
@@ -268,7 +268,7 @@ fn a_servers_screen_is_its_facts_its_choices_with_their_commands_and_its_tools()
     assert_eq!(rows.len(), 9);
     menu.set_filter("LEGACY");
     let rows = drawn(&menu, 120);
-    assert_eq!(rows[8], "  Tools");
+    assert_eq!(rows[8], "  Tools 1");
     assert!(rows[9].starts_with("\u{203a} echo"), "{rows:?}");
     // Escape goes back to the list, the selection where it was.
     menu.set_filter("");
@@ -302,7 +302,7 @@ fn a_remote_server_still_coming_up_is_loading_its_tools() {
     up.transport = Transport::Http;
     up.target = "http://127.0.0.1:9/mcp".into();
     menu.take(vec![ready("fixture"), up, pending("proj")], 0);
-    assert_eq!(drawn(&menu, 120)[8], "  Tools");
+    assert_eq!(drawn(&menu, 120)[8], "  Tools 1");
 }
 
 #[test]
@@ -631,7 +631,7 @@ fn an_approved_server_offers_reject_and_remove_and_its_tools_load() {
             "\u{203a} Reject        /mcp reject proj",
             "  Remove        /mcp remove proj",
             "",
-            "  Tools",
+            "  Tools 1",
             "  echo                  Echo text through the legacy MCP fixture",
         ]
     );
