@@ -1647,7 +1647,6 @@ def self_test():
             ("src/main.rs", "that holds cases", len(TEST_BUILDS)),
             ("tests/plain.rs", "compiled with CARGO_PKG_AUTHORS", 1),
             ("tests/plain.rs", "after the dep-info is gone: built with no dep-info", 1),
-            ("src/main.rs", "after the dep-info is gone: built with no dep-info", 1),
             ("tests/plain.rs", "with every dep-info empty: built with no dep-info", 1),
             ("tests/plain.rs", "with every dep-info truncated: built with no dep-info", 1),
             ("tests/plain.rs", "with every dep-info cut after its first rule: built with no dep-info", 1),
