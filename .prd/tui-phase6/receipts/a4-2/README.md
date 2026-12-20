@@ -73,3 +73,5 @@ The final `cargo test --offline --locked --lib --test sessions --test session_co
 passed 5,130 library tests, 75 session tests and 9 compatibility tests. Seven
 library tests were ignored by the suite. Formatting and both default and
 `fault-injection` all-target clippy runs passed with warnings denied.
+
+CI retry baseline remains 81c81f37 and uses the v0.0.20 reference tools merged before this unit.
