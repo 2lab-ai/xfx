@@ -539,7 +539,10 @@ fn open(
     // (`app_bootstrap_runtime.zig:619`): the session's own notice and turns
     // are the document, on the screen the launch's push left.
     match replay {
-        Some(replay) => shell.hydrate(replay, false),
+        Some(replay) => {
+            shell.hydrate(replay, false);
+            shell.restore_private_draft();
+        }
         None => {
             shell.welcome();
             shell.session_assembled();

@@ -5180,6 +5180,7 @@ impl Shell {
             UiEvent::Resumed(replay) => {
                 self.close_sessions(true);
                 self.hydrate(replay, true);
+                self.restore_private_draft();
             }
             // A `/workspace` change reached the runtime: the directories it
             // put in force, when it did, and what it says either way.
@@ -14129,7 +14130,9 @@ impl Shell {
         // The blocks go with the text, because they are runs of it: the
         // composer's own `take` clears them (`super::editor::Editor::take`), so
         // there is no second call site that has to remember to.
-        self.editor.take()
+        let draft = self.editor.take();
+        self.remove_private_draft();
+        draft
     }
 
     /// Throws the draft away, if there is one.
@@ -17506,6 +17509,46 @@ impl Shell {
             self.edit_history.record(delta);
         }
         self.moved();
+        self.persist_private_draft();
+    }
+
+    fn persist_private_draft(&self) {
+        if self.modal() || self.decoder.pasting() || self.editor.is_empty() {
+            return;
+        }
+        let Some(dir) = self.work.draft_path() else {
+            return;
+        };
+        let Some((_, session_id)) = self.work.trace_facts().1.session else {
+            return;
+        };
+        let _ = crate::draft::save(
+            &dir,
+            session_id.as_str(),
+            &self.workspace,
+            self.editor.text(),
+        );
+    }
+
+    fn remove_private_draft(&self) {
+        if let Some(dir) = self.work.draft_path() {
+            let _ = crate::draft::remove(&dir);
+        }
+    }
+
+    pub(crate) fn restore_private_draft(&mut self) {
+        let Some(dir) = self.work.draft_path() else {
+            return;
+        };
+        let Some((_, session_id)) = self.work.trace_facts().1.session else {
+            return;
+        };
+        if let Ok(Some(content)) = crate::draft::load(&dir, session_id.as_str(), &self.workspace) {
+            if self.editor.is_empty() {
+                self.editor.insert(&content);
+                self.moved();
+            }
+        }
     }
 
     /// What **any** keystroke that touched the composer owes: a frame, and a

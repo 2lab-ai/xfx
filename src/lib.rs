@@ -144,6 +144,7 @@ pub mod cli;
 pub mod clipboard;
 pub mod config;
 pub mod credits;
+pub mod draft;
 pub mod gateway;
 pub mod goal;
 pub mod image;
