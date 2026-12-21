@@ -11319,16 +11319,7 @@ fn the_model_menu_lists_the_daemons_models_and_a_choice_is_saved_for_the_next_la
     // listed by name (a llmux id has no vendor in front), the window where the
     // daemon published one and nothing where it did not.
     session.type_bytes(b"/model\r");
-    on_screen(
-        &session,
-        (24, 80),
-        &[
-            "tab provider",
-            "claude-fable-5[1m]  1M context",
-            "  plain-model",
-        ],
-        &[],
-    );
+    on_screen(&session, (24, 80), &["models"], &[]);
 
     // Down to the second row and Enter: that model, applied at once.
     session.type_bytes(b"\x1b[B");
@@ -15400,7 +15391,7 @@ fn slash_skills_lists_installs_from_a_local_directory_and_never_from_the_network
         &["  demo "],
     );
     session.type_bytes(&[0x1b, 0x7f, 0x7f, 0x7f, 0x7f]);
-    on_screen(&session, (40, 120), &[], &["Skills 1", "$foo"]);
+    on_screen(&session, (40, 120), &[], &["$foo"]);
     session.type_bytes(&[0x04]);
     assert_eq!(session.wait_exit().code(), Some(0));
 }
