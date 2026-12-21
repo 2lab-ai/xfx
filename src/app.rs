@@ -213,6 +213,7 @@ async fn run_streams(
             let mut config = load_config()?;
             config.bash_only = bash_only;
             let request = AskRequest {
+                goal: None,
                 prompt,
                 json,
                 no_save,
@@ -253,6 +254,51 @@ async fn run_streams(
                 "{}",
                 snapshot.render(OutputFormat::from_json_flag(json))
             )?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Goal {
+            action,
+            resume,
+            json,
+            bash_only,
+        } => {
+            let mut config = load_config()?;
+            config.bash_only = bash_only;
+            let selector = if matches!(action, crate::goal::Action::Set(_)) {
+                resume
+            } else {
+                Some(resume.unwrap_or(Selector::Last))
+            };
+            if let Some(task) = action.prompt() {
+                let request = AskRequest {
+                    prompt: task.to_string(),
+                    json,
+                    no_save: false,
+                    add_dirs: Vec::new(),
+                    mode: None,
+                    resume: selector,
+                    goal: Some(action),
+                };
+                return ask(&config, request, stdout, stdout_is_terminal, stderr).await;
+            }
+            let Some(dir) = config.profile_dir.as_deref() else {
+                return refuse_without_home(stderr, "goal");
+            };
+            let selector = selector.unwrap_or(Selector::Last);
+            let result = local_goal(dir, &config.workspace_root, &selector, &action);
+            let (id, goal) = match result {
+                Ok(value) => value,
+                Err(err) => return fail_command(stderr, &err),
+            };
+            if json {
+                writeln!(
+                    stdout,
+                    "{}",
+                    serde_json::json!({"session_id":id, "goal":goal})
+                )?;
+            } else {
+                writeln!(stdout, "{}", crate::goal::describe(goal.as_ref()))?;
+            }
             Ok(ExitCode::SUCCESS)
         }
         Command::Sessions { json, all, limit } => {
@@ -316,8 +362,38 @@ async fn run_streams(
     }
 }
 
+/// A status query never takes the writer lock or opens a provider.
+fn local_goal(
+    profile: &Path,
+    workspace: &Path,
+    selector: &Selector,
+    action: &crate::goal::Action,
+) -> Result<(Option<String>, Option<crate::goal::Goal>), String> {
+    let store = SessionStore::read_only(profile);
+    if *action == crate::goal::Action::Show {
+        return match store.detail(selector, workspace) {
+            Ok(detail) => Ok((Some(detail.state.id), detail.state.goal)),
+            Err(SessionError::NoSession { .. }) if matches!(selector, Selector::Last) => {
+                Ok((None, None))
+            }
+            Err(error) => Err(error.to_string()),
+        };
+    }
+    let store = SessionStore::open(profile).map_err(|error| error.to_string())?;
+    let resumed = store
+        .resume(selector, workspace)
+        .map_err(|error| error.to_string())?;
+    let mut recorder = SessionRecorder::new(store, resumed.session);
+    action.apply(&mut recorder)?;
+    Ok((
+        Some(recorder.id().to_string()),
+        recorder.state().goal.clone(),
+    ))
+}
+
 /// One `ask` invocation, as parsed.
 struct AskRequest {
+    goal: Option<crate::goal::Action>,
     prompt: String,
     json: bool,
     no_save: bool,
@@ -585,6 +661,17 @@ async fn run_ask(
         .with_link_bases(crate::permission::LinkBase::from_environment())
         .with_git_environment(crate::permission::GitEnvironment::from_process());
 
+    if let Some(action) = &request.goal {
+        let Some(recorder) = opened.recorder.as_mut() else {
+            return quiet(fail_turn(
+                sink.as_mut(),
+                "A goal needs a saved session".into(),
+            ));
+        };
+        if let Err(problem) = action.apply(recorder) {
+            return quiet(fail_turn(sink.as_mut(), problem));
+        }
+    }
     let turn = TurnRequest {
         images: Vec::new(),
         model,

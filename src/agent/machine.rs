@@ -354,6 +354,7 @@ fn user_message(request: &TurnRequest, saved: Option<&std::path::Path>) -> Messa
 #[derive(Debug)]
 pub struct TurnMachine {
     request: TurnRequest,
+    goal: Option<crate::goal::Goal>,
     /// The project's instructions, and the machinery to widen them when a tool
     /// call reaches a scope that has its own.
     context: ProjectContext,
@@ -591,6 +592,7 @@ impl TurnMachine {
         let tools = Registry::builtin().advertisement_for(&request.tools);
         Self {
             request,
+            goal: None,
             context: ProjectContext::none(),
             static_context: String::new(),
             mcp_servers,
@@ -673,6 +675,9 @@ impl TurnMachine {
             messages.push(Message::system(overlay.clone()));
         }
         messages.extend(self.history.iter().cloned());
+        if let Some(goal) = &self.goal {
+            messages.push(Message::user(goal.context()));
+        }
         messages.push(self.user.clone());
         messages.extend(
             self.suffix[self.suffix_start.min(self.suffix.len())..]
@@ -707,6 +712,18 @@ impl TurnMachine {
             return Err(TurnError::AlreadyFinalized);
         }
         self.finalized = true;
+        // Keep the objective outside history, otherwise compaction could
+        // silently drop it. No session means no inherited goal.
+        self.goal = journal
+            .state()
+            .and_then(|state| state.goal.clone())
+            .filter(|goal| goal.status == crate::goal::Status::Active);
+        if self.goal.is_some() {
+            self.request.max_steps = match self.request.max_steps {
+                0 => crate::goal::MAX_STEPS,
+                limit => limit.min(crate::goal::MAX_STEPS),
+            };
+        }
 
         // **A compaction the first request needs comes before the turn opens
         // in the log**, as upstream's does: one that fails leaves no turn
@@ -765,6 +782,16 @@ impl TurnMachine {
 
         // The answer a failed step had put in front of the user, as the turn's
         // last step: the conclusion closes it.
+        if let Some(mut goal) = self.goal.take() {
+            use crate::goal::Status;
+            match &result {
+                Err(TurnError::StepLimit { .. }) => goal.status = Status::Budget,
+                Err(_) => goal.status = Status::Interrupted,
+                Ok(_) if goal.status == Status::Active => goal.status = Status::Interrupted,
+                Ok(_) => {}
+            }
+            journal.record(SessionEvent::GoalChanged { goal: Some(goal) });
+        }
         if result.is_err() {
             let partial = std::mem::take(&mut self.partial);
             if !partial.is_empty() {
@@ -874,6 +901,7 @@ impl TurnMachine {
         journal: &mut dyn TurnJournal,
         start: Start,
     ) -> Result<TurnOutcome, TurnError> {
+        let mut continuations = 0;
         let mut overflow = Overflow::Ready;
         // A compaction has rebuilt the request, which has not gone yet.
         let mut rebuilt = start == Start::Rebuilt;
@@ -1010,7 +1038,13 @@ impl TurnMachine {
                 // `orchestrator.zig:215-238`). Finding none closes the turn to
                 // steers, so a prompt sent from here on is the next turn's.
                 if completion.finish_reason != FinishReason::ToolCalls {
-                    let steers = self.waiting_steers(true);
+                    let follow = self.goal.is_some()
+                        && completion.finish_reason == FinishReason::Stop
+                        && crate::goal::outcome(&completion.text).is_none()
+                        && !self.request.cancel.is_cancelled()
+                        && continuations < crate::goal::MAX_CONTINUATIONS
+                        && allows_step(self.request.max_steps, self.steps);
+                    let steers = self.waiting_steers(!follow);
                     if !steers.is_empty() {
                         self.suffix.push(if completion.raw_content.is_empty() {
                             Message::assistant(Some(&completion.text), Vec::new())
@@ -1019,6 +1053,37 @@ impl TurnMachine {
                         });
                         self.tell_steers(steers, events, journal);
                         continue;
+                    }
+                    if follow {
+                        // This is a continuation inside the same turn and
+                        // step budget. Never send a second request after a
+                        // tool refusal, cancellation or explicit stop.
+                        continuations += 1;
+                        self.suffix.push(if completion.raw_content.is_empty() {
+                            Message::assistant(Some(&completion.text), Vec::new())
+                        } else {
+                            Message::assistant_raw(completion.raw_content.clone(), Vec::new())
+                        });
+                        self.suffix.push(Message::user(crate::goal::CONTINUE));
+                        journal.record(SessionEvent::Steered {
+                            text: crate::goal::CONTINUE.into(),
+                        });
+                        events
+                            .emit(&Event::AssistantDelta { text: "\n".into() })
+                            .map_err(TurnError::Sink)?;
+                        self.output.push('\n');
+                        continue;
+                    }
+                    if let Some(goal) = &mut self.goal {
+                        use crate::goal::Status;
+                        if self.request.cancel.is_cancelled() {
+                            return Err(TurnError::Cancelled);
+                        }
+                        goal.status = if completion.finish_reason == FinishReason::Stop {
+                            crate::goal::outcome(&completion.text).unwrap_or(Status::Budget)
+                        } else {
+                            Status::Interrupted
+                        };
                     }
                 }
                 return match completion.finish_reason {

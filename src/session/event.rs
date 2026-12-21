@@ -532,6 +532,9 @@ pub enum SessionEvent {
         #[serde(default, skip_serializing_if = "TitleSource::is_user")]
         source: TitleSource,
     },
+    /// Independent of the replay window. Only sessions that use goals
+    /// write this additional event.
+    GoalChanged { goal: Option<crate::goal::Goal> },
     /// The conversation was compacted (`/compact`, or a turn that reached the
     /// automatic compaction point): every turn opened at or before
     /// `covers_through_seq` is replaced, in what the model reads from here on,
@@ -576,6 +579,7 @@ impl SessionEvent {
             Self::UsageRecorded { .. } => "usage_recorded",
             Self::TurnConcluded { .. } => "turn_concluded",
             Self::SessionRenamed { .. } => "session_renamed",
+            Self::GoalChanged { .. } => "goal_changed",
             Self::ContextCheckpoint { .. } => "context_checkpoint",
         }
     }

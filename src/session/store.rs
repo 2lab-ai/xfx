@@ -916,6 +916,7 @@ pub struct DurableState {
     /// The title the user gave the session, the last `session_renamed` in the
     /// log. Outranks the one derived from the first prompt ([`Self::title`]).
     pub renamed: Option<String>,
+    pub goal: Option<crate::goal::Goal>,
     /// The effort and speed switches the session last recorded, or `None` for
     /// a session that never recorded them -- a resume then keeps what the
     /// profile says. The TUI records them at a session's first save
@@ -946,6 +947,7 @@ impl DurableState {
             context_sources: Vec::new(),
             last_event_seq: 0,
             renamed: None,
+            goal: None,
             turn_settings: None,
             checkpoint: None,
         }
@@ -3756,6 +3758,12 @@ fn apply(state: &mut DurableState, envelope: &EventEnvelope) -> Result<(), Strin
             let turn = open_turn(state, "a turn conclusion", envelope.seq)?;
             turn.outcome = Some(outcome.clone());
             turn.timing.concluded_at_ms = Some(envelope.timestamp_ms);
+        }
+        SessionEvent::GoalChanged { goal } => {
+            if let Some(value) = goal {
+                crate::goal::validate(&value.text)?;
+            }
+            state.goal.clone_from(goal);
         }
         SessionEvent::SessionRenamed { title, .. } => {
             // A title the reader would have to second-guess is not one this

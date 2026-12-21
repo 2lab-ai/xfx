@@ -11361,8 +11361,7 @@ impl Shell {
         // check. Decision surfaces retain their frame until its end marker.
         // A completed end marker must settle for every owner, including a
         // modal. Only an unfinished, expirable capture can time out.
-        self.decoder
-            .set_stall_expiry(!self.modal());
+        self.decoder.set_stall_expiry(!self.modal());
         self.decoder.expire_paste(now, &mut self.paste.capture);
         match self.decoder.end_delivery(now) {
             Delivery::Quiet => {}
@@ -14386,6 +14385,15 @@ impl Shell {
     /// terminal's document, so a submission is something the session visibly
     /// did rather than something that vanished.
     fn send(&mut self, prompt: String, text: &str) -> bool {
+        self.send_request(prompt, text, None)
+    }
+
+    fn send_request(
+        &mut self,
+        prompt: String,
+        text: &str,
+        goal: Option<crate::goal::Action>,
+    ) -> bool {
         // Sending a prompt clears the MCP text the person has seen, whether
         // or not the prompt is then taken (`enqueuePromptForSubmit`,
         // `vercel-labs/fx@481104fd src/core/app/input_submit_runtime.zig:
@@ -14442,7 +14450,12 @@ impl Shell {
         // Nor one with skill tokens: their bindings are the next turn's
         // (`sameTurnSteeringEligible`'s `skill_bindings`, `:1111`).
         let skills = self.editor.entities().skills();
-        if images.is_empty() && skills.is_empty() && self.activity.working() && !self.cancelling {
+        if goal.is_none()
+            && images.is_empty()
+            && skills.is_empty()
+            && self.activity.working()
+            && !self.cancelling
+        {
             if let Some(id) = self.work.steer(prompt.clone()) {
                 // A steer asks too: upstream's steer is admitted through the
                 // same `snapshotPrompt` that asks for every prompt
@@ -14463,7 +14476,9 @@ impl Shell {
         // What the card's badges link to: the files these images were read
         // from, as the composer's badges did.
         let links = badge_links(images.iter().map(|image| (image.id, image.path.as_path())));
-        let work = if images.is_empty() && skills.is_empty() {
+        let work = if let Some(action) = goal {
+            TurnWork::Goal(action)
+        } else if images.is_empty() && skills.is_empty() {
             TurnWork::Submit(prompt)
         } else {
             TurnWork::Attached {
@@ -15260,6 +15275,42 @@ impl CommandHandlers for Shell {
         self.retitle();
         if announced {
             self.announce(renamed(&title));
+        }
+    }
+
+    fn goal(&mut self, argument: &str) {
+        let action = match crate::goal::Action::parse(argument) {
+            Ok(action) => action,
+            Err(problem) => {
+                self.write_notice(&notice::Notice::error("goal", problem));
+                return;
+            }
+        };
+        if self.unsaved {
+            self.write_notice(&notice::Notice::error(
+                "goal",
+                "A goal needs a saved session.",
+            ));
+            return;
+        }
+        if self.turn_pending() && action != crate::goal::Action::Show {
+            self.write_notice(&notice::Notice::warning(
+                "goal",
+                "Stop the current turn with Esc before changing its goal.",
+            ));
+            return;
+        }
+        if let Some(prompt) = action.prompt().map(str::to_owned) {
+            if !self.editor.text().is_empty() {
+                self.write_notice(&notice::Notice::warning(
+                    "goal",
+                    "Finish the current draft before starting a goal.",
+                ));
+                return;
+            }
+            self.send_request(prompt.clone(), &prompt, Some(action));
+        } else if let Err(error) = self.work.submit(TurnWork::Goal(action)) {
+            self.refused(error);
         }
     }
 
@@ -34536,6 +34587,7 @@ mod tests {
             context_sources: Vec::new(),
             last_event_seq: 0,
             renamed: None,
+            goal: None,
             checkpoint: None,
             turn_settings: None,
         };
@@ -63150,6 +63202,23 @@ mod tests {
             None,
             "a second message: the draft was sent as well as the cancel"
         );
+    }
+
+    #[test]
+    fn goal_slash_queues_a_typed_task_and_keeps_controls_local() {
+        let mut f = shell(40, 120);
+        f.route_bytes(b"/goal verify release\r");
+        assert_eq!(
+            f.picks_up(),
+            TurnWork::Goal(crate::goal::Action::Set("verify release".to_owned()))
+        );
+        assert!(f.editor.text().is_empty());
+        let mut fresh = shell(40, 120);
+        fresh.route_bytes(b"/goal\r");
+        assert_eq!(fresh.picks_up(), TurnWork::Goal(crate::goal::Action::Show));
+        fresh.work.give_back();
+        fresh.route_bytes(b"/goal clear\r");
+        assert_eq!(fresh.picks_up(), TurnWork::Goal(crate::goal::Action::Clear));
     }
 
     #[test]

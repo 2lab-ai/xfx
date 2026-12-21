@@ -145,6 +145,7 @@ pub mod clipboard;
 pub mod config;
 pub mod credits;
 pub mod gateway;
+pub mod goal;
 pub mod image;
 pub mod interactive;
 pub mod llmux;

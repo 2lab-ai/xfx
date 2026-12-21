@@ -451,6 +451,7 @@ mod tests {
             context_sources: Vec::new(),
             last_event_seq: 0,
             renamed: None,
+            goal: None,
             turn_settings: None,
             checkpoint: None,
         };

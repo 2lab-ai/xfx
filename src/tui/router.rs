@@ -49,6 +49,7 @@ pub(crate) trait CommandHandlers {
     /// there was none, which is the one refusal that names the command's own
     /// grammar (`usage: /rename <title>`).
     fn rename(&mut self, argument: &str);
+    fn goal(&mut self, argument: &str);
     /// `/fork`: the menu of the session's prompts a fork can start before. It
     /// takes nothing: `/fork 2` never reaches it ([`classify`]), as
     /// upstream's is no command (`command_router.zig:253-256@481104fd`).
@@ -222,6 +223,7 @@ pub(crate) fn route(submitted: &Submitted, handlers: &mut impl CommandHandlers) 
         Slash::Reset => handlers.reset(),
         Slash::Resume => handlers.resume(),
         Slash::Rename => handlers.rename(argument),
+        Slash::Goal => handlers.goal(argument),
         Slash::Fork => handlers.fork(),
         Slash::Model => handlers.model(argument),
         Slash::Effort => handlers.effort(argument),
@@ -323,6 +325,9 @@ mod tests {
         }
         fn resume(&mut self) {
             self.calls.push("resume".to_string());
+        }
+        fn goal(&mut self, argument: &str) {
+            self.calls.push(format!("goal {argument}"));
         }
         fn rename(&mut self, argument: &str) {
             self.calls.push(format!("rename {argument}"));
@@ -429,6 +434,7 @@ mod tests {
             ("/resume", "resume"),
             ("/rename", "rename "),
             ("/fork", "fork"),
+            ("/goal", "goal "),
             ("/model", "model "),
             ("/effort", "effort "),
             ("/copy", "copy"),

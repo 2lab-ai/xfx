@@ -30,6 +30,7 @@ use crate::session::Selector;
 pub const ADVERTISED_COMMANDS: &[&str] = &[
     "ask",
     "doctor",
+    "goal",
     "help",
     "session",
     "sessions",
@@ -101,6 +102,13 @@ pub enum Command {
     },
     /// Report resolved configuration and credentials.
     Status { json: bool },
+    /// Read, set, or clear the durable user goal.
+    Goal {
+        action: crate::goal::Action,
+        resume: Option<Selector>,
+        bash_only: bool,
+        json: bool,
+    },
     /// Run local diagnostics.
     Doctor { json: bool },
     /// List saved sessions, newest first.
@@ -226,9 +234,14 @@ impl RawCli {
                     .to_string(),
             };
         }
-        if self.bash_only && !matches!(self.command, None | Some(RawCommand::Ask { .. })) {
+        if self.bash_only
+            && !matches!(
+                self.command,
+                None | Some(RawCommand::Ask { .. } | RawCommand::Goal { .. })
+            )
+        {
             return Command::Rejected {
-                message: "xfx: --bash-only applies to interactive sessions and ask".into(),
+                message: "xfx: --bash-only applies to interactive sessions, ask and goal".into(),
             };
         }
         match self.command {
@@ -311,6 +324,34 @@ impl RawCli {
                 }
             }
             Some(RawCommand::Status { json }) => Command::Status { json },
+            Some(RawCommand::Goal {
+                text,
+                clear,
+                json,
+                resume,
+            }) => {
+                let joined = text.join(" ");
+                if !text.is_empty() && joined.trim().is_empty() {
+                    return Command::Rejected {
+                        message: "xfx goal: the objective is empty".into(),
+                    };
+                }
+                let action = match crate::goal::Action::parse(if clear { "clear" } else { &joined })
+                {
+                    Ok(value) => value,
+                    Err(message) => return Command::Rejected { message },
+                };
+                let resume = match resume_selector(resume.as_deref(), None) {
+                    Ok(value) => value,
+                    Err(message) => return Command::Rejected { message },
+                };
+                Command::Goal {
+                    action,
+                    resume,
+                    json,
+                    bash_only: self.bash_only,
+                }
+            }
             Some(RawCommand::Doctor { json }) => Command::Doctor { json },
             Some(RawCommand::Sessions { json, all, limit }) => Command::Sessions {
                 json,
@@ -422,6 +463,21 @@ enum RawCommand {
         /// of silently becoming part of the question.
         #[arg(trailing_var_arg = true, num_args = 1..)]
         prompt: Vec<String>,
+    },
+    /// Read, set, or clear the durable user goal.
+    Goal {
+        /// Forget the objective of the selected session
+        #[arg(long, conflicts_with = "text")]
+        clear: bool,
+        /// Select this workspace's last session or an exact session ID
+        #[arg(long, value_name = "last|ID")]
+        resume: Option<String>,
+        /// Print JSON for local actions or stream JSONL when running a goal
+        #[arg(long)]
+        json: bool,
+        /// Give a new task, or use status, pause, resume or clear
+        #[arg(value_name = "TEXT|ACTION", trailing_var_arg = true)]
+        text: Vec<String>,
     },
     /// Switch providers and record the selection
     Setup {

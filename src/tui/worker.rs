@@ -2299,6 +2299,27 @@ impl Runtime {
         );
     }
 
+    fn apply_goal(
+        &mut self,
+        action: &crate::goal::Action,
+        mirror: &CancelToken,
+    ) -> Result<String, String> {
+        if self.conversation.is_none() && matches!(action, crate::goal::Action::Set(_)) {
+            self.open_next(mirror)?;
+        }
+        let Some(current) = self.conversation.as_mut() else {
+            return if *action == crate::goal::Action::Show {
+                Ok(crate::goal::describe(None))
+            } else {
+                Err("No active session.".to_owned())
+            };
+        };
+        action.apply(&mut current.recorder)?;
+        Ok(crate::goal::describe(
+            current.recorder.state().goal.as_ref(),
+        ))
+    }
+
     /// Builds whatever this turn needs and does not have yet.
     fn ready(&mut self, mirror: &CancelToken) -> Result<(), String> {
         if self.provider.is_none() {
@@ -3509,6 +3530,57 @@ async fn turn_loop(
         // anything the work holds was given ([`Runtime::overwrote`]).
         state.overwrote = Overwrote::default();
         let ended = match item {
+            TurnWork::Goal(action) => {
+                let result = state.apply_goal(&action, &cancel.mirror());
+                let description = match &result {
+                    Ok(message) => Notice::neutral("goal", message),
+                    Err(message) => Notice::error("goal", message),
+                };
+                bridge::send_terminal(events, UiEvent::Notice(description)).await;
+                if let Some(task) = action.prompt() {
+                    if let Err(failure) = result {
+                        bridge::send_terminal(
+                            events,
+                            UiEvent::TurnStarted {
+                                submission: queue.taken,
+                            },
+                        )
+                        .await;
+                        bridge::send_terminal(
+                            events,
+                            UiEvent::TurnEnded {
+                                failure: Some(failure),
+                            },
+                        )
+                        .await;
+                        Ended::Turn
+                    } else {
+                        let ended = run_turn(
+                            &mut state,
+                            task.to_string(),
+                            (Vec::new(), Vec::new()),
+                            events,
+                            &cancel,
+                            &control,
+                            &mut queue,
+                        )
+                        .await;
+                        let status = state
+                            .conversation
+                            .as_ref()
+                            .and_then(|c| c.recorder.state().goal.as_ref());
+                        let description = crate::goal::describe(status);
+                        bridge::send_terminal(
+                            events,
+                            UiEvent::Notice(Notice::neutral("goal", description)),
+                        )
+                        .await;
+                        ended
+                    }
+                } else {
+                    Ended::Turn
+                }
+            }
             TurnWork::Submit(prompt) => {
                 run_turn(
                     &mut state,

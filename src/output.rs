@@ -2117,6 +2117,7 @@ mod tests {
             context_sources: vec!["/w/AGENTS.md".to_string()],
             turns,
             renamed: None,
+            goal: None,
             turn_settings: None,
             checkpoint: None,
         }

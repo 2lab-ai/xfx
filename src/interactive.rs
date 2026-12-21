@@ -68,6 +68,7 @@ pub const SLASH_COMMANDS: &[&str] = &[
     "/resume",
     "/rename",
     "/fork",
+    "/goal",
     "/provider",
     "/stats",
     "/usage",
@@ -226,6 +227,14 @@ pub const SLASH_REGISTRY: &[SlashSpec] = &[
         summary: "fork the session before a prompt",
         category: "Session",
         has_args: false,
+    },
+    SlashSpec {
+        command: Slash::Goal,
+        name: "/goal",
+        aliases: &[],
+        summary: "start, inspect, pause, resume or clear a goal",
+        category: "Session",
+        has_args: true,
     },
     SlashSpec {
         command: Slash::Setup,
@@ -836,6 +845,7 @@ pub enum Slash {
     /// `vercel-labs/fx@481104fd src/core/app/app_session_runtime.zig:2072-2127`;
     /// [`crate::session::SessionStore::fork`]).
     Fork,
+    Goal,
     Model,
     /// The reasoning effort for the current model: bare, a menu of the levels
     /// the catalog lists for it; with a word, that level (`handleEffort`,
@@ -1560,6 +1570,74 @@ pub async fn run(
             Submitted::Command { command, argument } => {
                 match command {
                     Slash::Quit => return Ok(ExitCode::SUCCESS),
+                    Slash::Goal => {
+                        let action = match crate::goal::Action::parse(&argument) {
+                            Ok(action) => action,
+                            Err(problem) => {
+                                writeln!(io::stderr(), "xfx goal: {problem}")?;
+                                continue;
+                            }
+                        };
+                        if action == crate::goal::Action::Show {
+                            let goal = conversation
+                                .as_ref()
+                                .and_then(|c| c.recorder.state().goal.as_ref());
+                            writeln!(io::stdout(), "[goal] {}", crate::goal::describe(goal))?;
+                            continue;
+                        }
+                        if conversation.is_none() && !matches!(action, crate::goal::Action::Set(_))
+                        {
+                            writeln!(io::stderr(), "xfx goal: no active session")?;
+                            continue;
+                        }
+                        let current = match &mut conversation {
+                            Some(value) => value,
+                            slot @ None => match open_conversation(
+                                &store,
+                                &config,
+                                &model,
+                                crate::app::permission_session(
+                                    config.permission_mode,
+                                    rules.clone(),
+                                ),
+                                None,
+                                &cancel,
+                            ) {
+                                Ok(opened) => slot.insert(opened),
+                                Err(problem) => {
+                                    report_turn_failure(problem)?;
+                                    continue;
+                                }
+                            },
+                        };
+                        if let Err(problem) = action.apply(&mut current.recorder) {
+                            report_turn_failure(problem)?;
+                            continue;
+                        }
+                        if let Some(prompt) = action.prompt() {
+                            let provider = match ensure_provider(&mut bundle, &config, &cancel) {
+                                Ok(value) => value,
+                                Err(problem) => {
+                                    report_turn_failure(problem)?;
+                                    continue;
+                                }
+                            };
+                            one_turn(
+                                provider.stream.as_ref(),
+                                current,
+                                &model,
+                                prompt.to_string(),
+                                &config,
+                                &interrupts,
+                            )
+                            .await?;
+                        }
+                        writeln!(
+                            io::stdout(),
+                            "[goal] {}",
+                            crate::goal::describe(current.recorder.state().goal.as_ref())
+                        )?;
+                    }
                     Slash::Help => {
                         write!(io::stdout(), "{}", help_text())?;
                     }

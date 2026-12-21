@@ -4734,3 +4734,94 @@ fn bash_only_rejects_the_whole_batch_before_any_effect() {
         run.assert_no_secret();
     }
 }
+
+#[test]
+fn goal_runs_to_an_explicit_stop_and_stays_with_its_session() {
+    let sandbox = Sandbox::new();
+    let gateway = FakeGateway::start(vec![
+        Reply::Sse(content_only(&["Collecting evidence"])),
+        Reply::Sse(content_only(&["Verified\n[goal:complete]"])),
+        Reply::Sse(content_only(&["Ordinary answer"])),
+        Reply::Sse(content_only(&["Needs input\n[goal:blocked]"])),
+    ]);
+    let url = gateway.chat_url();
+    let env = [
+        ("AI_GATEWAY_API_KEY", TEST_KEY),
+        ("XFX_GATEWAY_URL", url.as_str()),
+    ];
+    let task = "inspect the library and verify its tests";
+    let run = sandbox.run(&["goal", "--bash-only", "--json", task], &env);
+    run.assert_no_secret();
+    assert_eq!(run.code, Some(0), "{} {}", run.stderr, run.stdout);
+    assert!(run.stdout.contains("Verified"), "{}", run.stdout);
+    let requests = gateway.requests();
+    assert_eq!(requests.len(), 2);
+    for request in &requests {
+        let body = request.json();
+        assert_eq!(body["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(body["tools"][0]["name"], "terminal");
+        assert!(body.to_string().contains("Active user goal"));
+    }
+    assert!(requests[1].json().to_string().contains("Continue working"));
+    let status = |args: &[&str]| -> Value {
+        let read = sandbox.run(args, &[]);
+        assert_eq!(read.code, Some(0), "{} {}", read.stderr, read.stdout);
+        serde_json::from_str(&read.stdout).unwrap()
+    };
+    let first = status(&["goal", "--json"]);
+    let id = first["session_id"].as_str().unwrap();
+    assert_eq!(first["goal"]["text"], task);
+    assert_eq!(first["goal"]["status"], "complete");
+    let normal = sandbox.run(&["ask", "--json", "other session"], &env);
+    assert_eq!(normal.code, Some(0), "{}", normal.stdout);
+    let fresh = status(&["goal", "--json"]);
+    assert!(fresh["goal"].is_null());
+    assert_ne!(fresh["session_id"], id);
+    assert!(!gateway.requests()[2].json().to_string().contains(task));
+    let paused = status(&["goal", "--resume", id, "--json", "pause"]);
+    assert_eq!(paused["goal"]["status"], "paused");
+    let resumed = sandbox.run(&["goal", "--resume", id, "resume"], &env);
+    assert_eq!(
+        resumed.code,
+        Some(0),
+        "{} {}",
+        resumed.stderr,
+        resumed.stdout
+    );
+    let blocked = status(&["goal", "--resume", id, "--json"]);
+    assert_eq!(blocked["goal"]["status"], "blocked");
+    assert_eq!(gateway.requests().len(), 4);
+    let cleared = status(&["goal", "--resume", id, "--json", "clear"]);
+    assert!(cleared["goal"].is_null());
+    assert!(status(&["goal", "--resume", id, "--json"])["goal"].is_null());
+}
+
+#[test]
+fn goal_budget_stops_repeated_interim_answers() {
+    let sandbox = Sandbox::new();
+    let gateway = FakeGateway::start(
+        (0..4)
+            .map(|_| Reply::Sse(content_only(&["progress"])))
+            .collect(),
+    );
+    let run = sandbox.run(
+        &["goal", "--json", "run to the limit"],
+        &[
+            ("AI_GATEWAY_API_KEY", TEST_KEY),
+            ("XFX_GATEWAY_URL", &gateway.chat_url()),
+        ],
+    );
+    assert_eq!(gateway.requests().len(), 4, "{} {}", run.stderr, run.stdout);
+    let show = sandbox.run(&["goal", "--json"], &[]);
+    let record: Value = serde_json::from_str(&show.stdout).unwrap();
+    assert_eq!(record["goal"]["status"], "budget");
+    assert_eq!(
+        run.events()
+            .iter()
+            .filter(|event| event["kind"] == "final" || event["kind"] == "error")
+            .count(),
+        1,
+        "{}",
+        run.stdout
+    );
+}
