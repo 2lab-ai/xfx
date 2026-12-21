@@ -6270,9 +6270,9 @@ fn alias_is_offered_under_extensions_and_answers_every_form_with_upstreams_notic
             .map(|offset| screen.row_text(rule + 2 + offset))
             .collect::<Vec<_>>(),
         [
-            "  /allowlist   manage trusted commands, tools, and URLs                                                      Security",
-            "  /alias       show alias availability                                                                       Extensions",
-            "  /balance     show gateway credits balance                                                                  Account",
+            "  /allowlist      manage trusted commands, tools, and URLs           Security",
+            "  /alias          show alias availability                            Extensions",
+            "  /goal           start, inspect, pause, resume or clear a goal      Session",
         ]
     );
     session.type_bytes(b"\x15");
