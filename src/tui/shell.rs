@@ -4505,6 +4505,9 @@ impl Shell {
             // same clock every other row of the band is settled against
             // ([`Self::tick_activity`]).
             UiEvent::TurnStarted { submission } => {
+                // Activity reads the model catalog at turn start when its
+                // refresh clock is due, including after a stopped turn.
+                let _ = self.note_catalog_activity(self.catalog_clock.now());
                 // A new turn must not report an earlier turn's result once it
                 // settles (`noteTurnStarted`, `app_worker_runtime.zig:972`).
                 self.program_status.turn_started();
