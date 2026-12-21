@@ -1332,6 +1332,7 @@ pub(crate) struct Shell {
     recalled_slash: bool,
     draft_dirty: bool,
     draft_last_saved: Option<Instant>,
+    draft_binding: Option<(std::path::PathBuf, crate::session::SessionId)>,
     /// A Super+X whose clipboard write has not answered yet: its number and
     /// the draft and selection it was made against. The text leaves the draft
     /// only once the clipboard has it, and only if the draft is still what it
@@ -2713,6 +2714,7 @@ impl Shell {
             recalled_slash: false,
             draft_dirty: false,
             draft_last_saved: None,
+            draft_binding: None,
             pending_cut: None,
             cuts: 0,
             help_menu: None,
@@ -4509,6 +4511,7 @@ impl Shell {
             // same clock every other row of the band is settled against
             // ([`Self::tick_activity`]).
             UiEvent::TurnStarted { submission } => {
+                self.bind_private_draft();
                 // Activity reads the model catalog at turn start when its
                 // refresh clock is due, including after a stopped turn.
                 let _ = self.note_catalog_activity(self.catalog_clock.now());
@@ -17534,10 +17537,7 @@ impl Shell {
         if self.modal() || self.decoder.pasting() || self.editor.is_empty() {
             return;
         }
-        let Some(dir) = self.work.draft_path() else {
-            return;
-        };
-        let Some((_, session_id)) = self.work.trace_facts().1.session else {
+        let Some((dir, session_id)) = &self.draft_binding else {
             return;
         };
         let _ = crate::draft::save(
@@ -17549,16 +17549,26 @@ impl Shell {
     }
 
     fn remove_private_draft(&self) {
-        if let Some(dir) = self.work.draft_path() {
+        if let Some((dir, _)) = &self.draft_binding {
             let _ = crate::draft::remove(&dir);
         }
     }
 
+    fn bind_private_draft(&mut self) {
+        if self.draft_binding.is_none() {
+            let (_, facts) = self.work.trace_facts();
+            self.draft_binding = facts.session.map(|(profile, id)| {
+                (
+                    crate::session::store::SessionStore::read_only(&profile).session_dir(&id),
+                    id,
+                )
+            });
+        }
+    }
+
     pub(crate) fn restore_private_draft(&mut self) {
-        let Some(dir) = self.work.draft_path() else {
-            return;
-        };
-        let Some((_, session_id)) = self.work.trace_facts().1.session else {
+        self.bind_private_draft();
+        let Some((dir, session_id)) = &self.draft_binding else {
             return;
         };
         if let Ok(Some(content)) = crate::draft::load(&dir, session_id.as_str(), &self.workspace) {

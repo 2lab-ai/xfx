@@ -572,13 +572,6 @@ impl WorkHandle {
         self.status.lock().goal.clone()
     }
 
-    pub(crate) fn draft_path(&self) -> Option<std::path::PathBuf> {
-        let (_, facts) = self.status.read_with_trace();
-        facts.session.map(|(profile, id)| {
-            crate::session::store::SessionStore::read_only(&profile).session_dir(&id)
-        })
-    }
-
     pub(crate) fn status(&self) -> StatusSnapshot {
         self.status.read()
     }
