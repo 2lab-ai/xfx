@@ -2,7 +2,7 @@
 
 Status: in-progress
 
-## Product contract at `ddc0b7c3` · 2026-12-21
+## Product contract at `9de0d2c74` · 2026-12-21
 
 xfx is an independent Rust terminal coding agent. A developer can inspect a proposed change,
 approve or refuse it, and resume a session while retaining terminal scrollback.
@@ -12,9 +12,10 @@ Keep xfx's identity and attribution. Copy neither upstream source nor branding.
 
 ### What exists
 
-- [BUNDLE] `Cargo.toml` specifies `0.2.0`. The stable tag `v0.2.0` points to `35cb4c7a` (#96).
-  The [public Phase 5 preview](tui-phase6/receipts/p5-integration/README.md) came from
-  #106 at `774bf1c6ddca`. Its package version is also 0.2.0. Phase 6 code followed that build. M2-2, M2-5 and M2-6 have focused receipts.
+- [LIVE] [Stable v0.3.0](https://github.com/2lab-ai/xfx/releases/tag/v0.3.0)
+  shipped at `9de0d2c74` (#128). It includes the input and index work.
+  M2-2 has a branch receipt but is missing from that tag. Follow
+  [1.0 acceptance](08-v1.md) and [the active work](v1/loop.md).
   Use `build_channel` and `build_revision` from `xfx status --json` to identify a build
   when the same package version appears on multiple channels.
 - [BUNDLE] A bare terminal opens the TUI by default, including slash and file pickers,
