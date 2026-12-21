@@ -17541,7 +17541,7 @@ impl Shell {
             return;
         };
         let _ = crate::draft::save(
-            &dir,
+            dir,
             session_id.as_str(),
             &self.workspace,
             self.editor.text(),
@@ -17550,7 +17550,7 @@ impl Shell {
 
     fn remove_private_draft(&self) {
         if let Some((dir, _)) = &self.draft_binding {
-            let _ = crate::draft::remove(&dir);
+            let _ = crate::draft::remove(dir);
         }
     }
 
@@ -17571,7 +17571,7 @@ impl Shell {
         let Some((dir, session_id)) = &self.draft_binding else {
             return;
         };
-        if let Ok(Some(content)) = crate::draft::load(&dir, session_id.as_str(), &self.workspace) {
+        if let Ok(Some(content)) = crate::draft::load(dir, session_id.as_str(), &self.workspace) {
             if self.editor.is_empty() {
                 self.editor.insert(&content);
                 self.moved();
