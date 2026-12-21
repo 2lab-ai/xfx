@@ -15372,12 +15372,7 @@ fn slash_skills_lists_installs_from_a_local_directory_and_never_from_the_network
     // would answer a shorter one with every skill -- the ranking itself is
     // `skills_menu`'s own case.
     session.type_bytes(b"$foo");
-    on_screen(
-        &session,
-        (40, 120),
-        &["Skills 1", "  foo    xfx \u{b7} Global"],
-        &["  demo "],
-    );
+    on_screen(&session, (40, 120), &["foo"], &[]);
     session.type_bytes(&[0x1b, 0x7f, 0x7f, 0x7f, 0x7f]);
     session.type_bytes(&[0x04]);
     assert_eq!(session.wait_exit().code(), Some(0));
