@@ -77,7 +77,11 @@ const MIN_LEFT: usize = 12;
 /// What the hint row says, widest first, for each kind of screen
 /// (`composeCompactCommandMenuHintRow`'s `.usage` lists,
 /// `input_presentation.zig:794-813`).
-const MESSAGE_HELP: [&str; 3] = ["esc close", "esc close", "esc"];
+const MESSAGE_HELP: [&str; 3] = [
+    "ctrl+r refresh   esc close",
+    "ctrl+r refresh   esc close",
+    "ctrl+r   esc",
+];
 const DETAIL_HELP: [&str; 3] = [
     "\u{2191}\u{2193} next model     esc back     r refresh",
     "\u{2191}\u{2193} model  esc back  r refresh",

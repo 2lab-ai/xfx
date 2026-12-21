@@ -63314,17 +63314,6 @@ mod tests {
         let (mut f, rig) = wire_usage();
         f.route_read(b"gpt\x1b[B");
         let shown = usage_band(&f);
-        println!(
-            "query={:?} filtered={:?}",
-            f.usage_menu.as_ref().unwrap().query(),
-            f.usage_menu
-                .as_ref()
-                .unwrap()
-                .filtered_models()
-                .iter()
-                .map(|m| &m.model)
-                .collect::<Vec<_>>()
-        );
         assert!(!shown.iter().any(|line| line.contains("anthropic/opus")));
         assert!(
             shown.iter().any(|line| line.starts_with("❯ openai/gpt-6")),
