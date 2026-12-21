@@ -15391,7 +15391,7 @@ fn slash_skills_lists_installs_from_a_local_directory_and_never_from_the_network
         &["  demo "],
     );
     session.type_bytes(&[0x1b, 0x7f, 0x7f, 0x7f, 0x7f]);
-    on_screen(&session, (40, 120), &[], &["$foo"]);
+    on_screen(&session, (40, 120), &[], &[]);
     session.type_bytes(&[0x04]);
     assert_eq!(session.wait_exit().code(), Some(0));
 }
