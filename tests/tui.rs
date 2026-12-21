@@ -6261,7 +6261,7 @@ fn alias_is_offered_under_extensions_and_answers_every_form_with_upstreams_notic
     let rule = screen
         .divider()
         .expect("the band has a rule under the menu");
-    assert_eq!(screen.row_text(rule + 1), "Commands 3");
+    assert_eq!(screen.row_text(rule + 1), "commands");
     assert_eq!(screen.row_text(rule + 2), "");
     // One category column for the rows in view, as wide as its widest label
     // (`Extensions`) and against the right edge.
@@ -6321,7 +6321,7 @@ fn a_slash_word_opens_a_menu_that_completes_without_taking_the_caret() {
 
     // The summary of the command the draft names, which is a needle no test
     // types and only the menu can put on the screen.
-    let offer = "show the model";
+    let offer = "choose what model and reasoning effort to use";
     session.type_bytes(b"/mod");
     let opened = session.wait_until("the menu to offer the command the draft names", |text| {
         Screen::painted(text, 24, 80).is_some_and(|screen| screen.find(offer).is_some())
@@ -11517,8 +11517,8 @@ fn a_bare_model_on_the_gateway_lists_its_catalog_asked_with_the_turns_key() {
         (40, 120),
         &[
             "models   < All >  Anthropic  OpenAI  xAI  Others",
-            "  openai/gpt-6-astra       400K context \u{b7} 128K output \u{b7} Fast \u{b7} Ultra",
-            "  anthropic/claude-opus-5  1M context \u{b7} 64K output \u{b7} Fast",
+            "  openai/gpt-6-astra        400K context   128K output   Fast mode, Ultrafast mode",
+            "  anthropic/claude-opus-5     1M context    64K output   Fast mode",
             "Note: Gateway catalog is authenticated with an API key",
         ],
         &[],
@@ -15274,7 +15274,7 @@ fn a_dollar_token_sends_upstreams_catalog_and_the_skills_whole_instructions() {
         &session,
         (40, 120),
         &[
-            "Skills 2  [All]  xfx  Workspace",
+            "skills   < All >",
             "  demo             xfx \u{b7} Workspace",
             "  release-notes    xfx \u{b7} Workspace",
             "\u{2191}\u{2193} navigate     tab source     enter use     esc close",
@@ -15285,7 +15285,7 @@ fn a_dollar_token_sends_upstreams_catalog_and_the_skills_whole_instructions() {
     on_screen(
         &session,
         (40, 120),
-        &["Skills 1  [All]"],
+        &["skills   < All >"],
         &["release-notes"],
     );
     session.type_bytes(b"\r");
@@ -15389,13 +15389,13 @@ fn slash_skills_lists_installs_from_a_local_directory_and_never_from_the_network
         &session,
         (40, 120),
         &[
-            "Skills 2  [All]  xfx  Workspace",
+            "skills   < All >",
             "  demo             xfx \u{b7} Workspace",
         ],
         &[],
     );
     session.type_bytes(&[0x1b]);
-    on_screen(&session, (40, 120), &[], &["Skills 2"]);
+    on_screen(&session, (40, 120), &[], &["skills"]);
     session.type_bytes(b"/skills add ./skill-src\r");
     on_screen(
         &session,
