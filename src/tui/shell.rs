@@ -1330,6 +1330,8 @@ pub(crate) struct Shell {
     /// (`history_slash_recall_until_edit`, `picker_state.zig:451-466`) -- so
     /// the next `Up` goes on walking rather than moving a menu's mark.
     recalled_slash: bool,
+    draft_dirty: bool,
+    draft_last_saved: Option<Instant>,
     /// A Super+X whose clipboard write has not answered yet: its number and
     /// the draft and selection it was made against. The text leaves the draft
     /// only once the clipboard has it, and only if the draft is still what it
@@ -2709,6 +2711,8 @@ impl Shell {
             separator: None,
             model_draft: None,
             recalled_slash: false,
+            draft_dirty: false,
+            draft_last_saved: None,
             pending_cut: None,
             cuts: 0,
             help_menu: None,
@@ -11278,6 +11282,11 @@ impl Shell {
     /// `Fatal` on the way out is still an interrupted one, and a second reason
     /// arriving during the drain must not overwrite the one the user caused.
     fn leave_by(&mut self, why: Leaving) {
+        if self.draft_dirty {
+            self.persist_private_draft();
+            self.draft_dirty = false;
+            self.draft_last_saved = Some(Instant::now());
+        }
         self.leaving.get_or_insert(why);
         self.quit_usage();
     }
@@ -11467,6 +11476,15 @@ impl Shell {
     /// keystroke, and a row painted from a fresher read than the one that
     /// triggered it would show a number no frame was owed for.
     pub(crate) fn settle_band(&mut self, now: Instant) {
+        if self.draft_dirty
+            && self.draft_last_saved.is_none_or(|saved| {
+                now.saturating_duration_since(saved) >= Duration::from_millis(250)
+            })
+        {
+            self.persist_private_draft();
+            self.draft_dirty = false;
+            self.draft_last_saved = Some(now);
+        }
         // A copy finishing is another answer only the other thread produces.
         self.settle_copies();
         // And so is a clipboard image.
@@ -17509,7 +17527,7 @@ impl Shell {
             self.edit_history.record(delta);
         }
         self.moved();
-        self.persist_private_draft();
+        self.draft_dirty = true;
     }
 
     fn persist_private_draft(&self) {
