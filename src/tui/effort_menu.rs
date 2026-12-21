@@ -300,7 +300,11 @@ impl EffortMenu {
         let indices = self.filtered_indices();
         if indices.is_empty() && !self.query.is_empty() {
             let row = usize::from(layout.first_item_row).min(rows.len().saturating_sub(1));
-            rows[row] = format!("{}no matching levels{}", palette.dim(), palette.reset());
+            rows[row] = super::frame::clip(
+                &format!("{}no matching levels{}", palette.dim(), palette.reset()),
+                cols,
+            )
+            .to_string();
             return rows;
         }
         let selected_pos = indices
@@ -375,9 +379,10 @@ impl EffortMenu {
     /// Where everything goes in `row_budget` rows (`Layout.build`, `:24-35`).
     fn layout(&self, row_budget: u16) -> Layout {
         let count = u16::try_from(self.filtered_indices().len()).unwrap_or(u16::MAX);
-        if row_budget == 0 || count == 0 {
+        if row_budget == 0 || (count == 0 && self.query.is_empty()) {
             return Layout::default();
         }
+        let count = count.max(1); // Reserve the empty-search message.
         if row_budget == 1 {
             return Layout {
                 visible: 1,

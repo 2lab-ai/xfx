@@ -7161,6 +7161,7 @@ impl Shell {
                     let mut query = menu.query().to_string();
                     query.push(*character);
                     if menu.set_query(&query) {
+                        self.refit();
                         self.render.request(Reason::Modal);
                     }
                     return true;
@@ -7169,6 +7170,7 @@ impl Shell {
                     let mut query = menu.query().to_string();
                     if query.pop().is_some() {
                         menu.set_query(&query);
+                        self.refit();
                         self.render.request(Reason::Modal);
                     }
                     return true;
@@ -7198,6 +7200,9 @@ impl Shell {
                 return true;
             }
             EffortAction::Use => {
+                if menu.levels().is_empty() {
+                    return true;
+                }
                 let effort = menu.selected().clone();
                 self.effort_menu = None;
                 self.refit();
@@ -11298,34 +11303,38 @@ impl Shell {
     /// [`Self::end_delivery`]'s to say, once it is known whether anything
     /// followed the marker before the terminal went quiet.
     pub(crate) fn route_read(&mut self, bytes: &[u8]) {
-        let now = Instant::now();
+        self.route_read_at(bytes, Instant::now());
+        if !bytes.is_empty() {
+            self.decoder.read_finished(Instant::now());
+        }
+    }
+
+    pub(crate) fn route_read_at(&mut self, bytes: &[u8], now: Instant) {
         let mut events = Vec::new();
         for byte in bytes {
-            let pre_feature_focus = self.composer_feature_focus();
             let report = self.decoder.feed(*byte, now, &mut events);
-            if report.action.is_some() || report.chord.is_some() {
-                let pending = std::mem::take(&mut events);
-                if !pending.is_empty() {
-                    self.consume(pending, now);
-                }
-                let feature_focus = pre_feature_focus && self.composer_feature_focus();
-                let usage_focus = self.usage_menu.is_some() && !self.full.is_open();
-                let cycle = report.action.is_some();
-                let refresh = report.chord.is_some_and(|chord| {
-                    chord.ctrl
-                        && !chord.alt
-                        && !chord.shift
-                        && !chord.super_key
-                        && chord.key == Key::Char(b'r')
-                });
-                if (cycle && feature_focus) || (refresh && usage_focus) {
-                    self.handle_key_report(report);
-                }
+            // Ordinary key metadata must not split a delivery into one
+            // submission per byte. A shortcut is evaluated at its own key.
+            let refresh = report.chord.is_some_and(|chord| {
+                chord.ctrl
+                    && !chord.alt
+                    && !chord.shift
+                    && !chord.super_key
+                    && chord.key == Key::Char(b'r')
+            });
+            if report.action.is_none() && !refresh {
+                continue;
+            }
+            let before = self.composer_feature_focus();
+            let usage = self.usage_menu.is_some() && !self.full.is_open();
+            self.consume(std::mem::take(&mut events), now);
+            if (report.action.is_some() && before && self.composer_feature_focus())
+                || (refresh && usage && self.usage_menu.is_some() && !self.full.is_open())
+            {
+                self.handle_key_report(report);
             }
         }
-        if !events.is_empty() {
-            self.consume(events, now);
-        }
+        self.consume(events, now);
     }
 
     /// The terminal has nothing more to read: the delivery the reads since the
@@ -11350,18 +11359,11 @@ impl Shell {
     pub(crate) fn end_delivery_at(&mut self, now: Instant) {
         // A stalled composer frame is discarded only at a drained terminal
         // check. Decision surfaces retain their frame until its end marker.
-        let modal = self.slot().is_some();
+        // A completed end marker must settle for every owner, including a
+        // modal. Only an unfinished, expirable capture can time out.
         self.decoder
-            .set_stall_expiry(!modal && self.composer_feature_focus());
+            .set_stall_expiry(!self.modal());
         self.decoder.expire_paste(now, &mut self.paste.capture);
-        // A composer paste that becomes a decision prompt keeps its frame
-        // until the end marker. Do not let the ordinary quiet delivery close
-        // it while the modal owns the keyboard. Delayed bytes must remain
-        // quarantined and cannot become approval keys.
-        if modal && self.decoder.pasting() {
-            self.decoder.still(now);
-            return;
-        }
         match self.decoder.end_delivery(now) {
             Delivery::Quiet => {}
             Delivery::Pasted { dropped } => {
@@ -13165,6 +13167,13 @@ impl Shell {
             // ([`Self::offer_to_rule_confirm`]).
             if self.rule_confirm.is_some() {
                 self.offer_to_rule_confirm(event, now);
+                continue;
+            }
+            // Ctrl-O owns the transcript toggle over every non-question modal.
+            // Route it before usage and picker handlers, which intentionally
+            // swallow keys they do not bind.
+            if matches!(event, Input::Action(Action::ToggleTranscript)) {
+                self.open_full_transcript();
                 continue;
             }
             // Every spelling the decoder keeps apart means something apart
@@ -63143,43 +63152,6 @@ mod tests {
         );
     }
 
-    impl Shell {
-        /// [`Shell::route_read`] with the read's instant given rather than
-        /// read off the clock, for a case outside this module that drives the
-        /// loop's own turn (`super::super::event_loop`'s `loop_turn`) and
-        /// needs the decoder's stages on its own clock: a pair stamped ahead
-        /// of the clock is pending however long the thread is held before
-        /// the turn settles it.
-        pub(crate) fn route_read_at(&mut self, bytes: &[u8], now: Instant) {
-            let mut events = Vec::new();
-            for byte in bytes {
-                let feature_focus = self.composer_feature_focus();
-                let report = self.decoder.feed(*byte, now, &mut events);
-                if report.action.is_some() || report.chord.is_some() {
-                    let pending = std::mem::take(&mut events);
-                    if !pending.is_empty() {
-                        self.consume(pending, now);
-                    }
-                    let usage_focus = self.usage_menu.is_some() && !self.full.is_open();
-                    let cycle = report.action.is_some();
-                    let refresh = report.chord.is_some_and(|chord| {
-                        chord.ctrl
-                            && !chord.alt
-                            && !chord.shift
-                            && !chord.super_key
-                            && chord.key == Key::Char(b'r')
-                    });
-                    if (cycle && feature_focus) || (refresh && usage_focus) {
-                        self.handle_key_report(report);
-                    }
-                }
-            }
-            if !events.is_empty() {
-                self.consume(events, now);
-            }
-        }
-    }
-
     #[test]
     fn sh_m2_wire_feature_runs_at_its_own_event_and_stays_out_of_menu_dismissal() {
         let home = tempfile::tempdir().unwrap();
@@ -63321,6 +63293,12 @@ mod tests {
         );
         f.route_read(b"\x7f\x7f\x7f");
         assert!(f.usage_menu.as_ref().unwrap().query().is_empty());
+        // The table marks the selected row. Only the detail header reports
+        // its position in the unfiltered list.
+        assert!(usage_band(&f)
+            .iter()
+            .any(|row| row.starts_with("❯ openai/gpt-6")));
+        f.route_read(b"\r");
         assert!(
             usage_band(&f)[1].contains("openai/gpt-6, model 3 of 3"),
             "{:?}",

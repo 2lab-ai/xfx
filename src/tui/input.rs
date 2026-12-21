@@ -1011,6 +1011,14 @@ impl Decoder {
         self.quarantine.is_some()
     }
 
+    // Large pastes can take longer to decode than the quiet period. Bytes
+    // being consumed by the UI are not a stall at the terminal.
+    pub(crate) fn read_finished(&mut self, now: Instant) {
+        if self.pasting() {
+            self.last_paste_byte = Some(now);
+        }
+    }
+
     pub(crate) fn set_stall_expiry(&mut self, enabled: bool) {
         self.stall_expiry_enabled = enabled;
     }

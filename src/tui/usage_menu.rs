@@ -77,11 +77,7 @@ const MIN_LEFT: usize = 12;
 /// What the hint row says, widest first, for each kind of screen
 /// (`composeCompactCommandMenuHintRow`'s `.usage` lists,
 /// `input_presentation.zig:794-813`).
-const MESSAGE_HELP: [&str; 3] = [
-    "ctrl+r refresh   esc close",
-    "ctrl+r refresh   esc close",
-    "ctrl+r   esc",
-];
+const MESSAGE_HELP: [&str; 3] = ["esc close", "esc close", "esc"];
 const DETAIL_HELP: [&str; 3] = [
     "\u{2191}\u{2193} next model     esc back     r refresh",
     "\u{2191}\u{2193} model  esc back  r refresh",
@@ -189,22 +185,23 @@ impl Screen {
         if self.query == query {
             return false;
         }
-        if self.query.is_empty() && !query.is_empty() {
-            self.selected_before_query = self.selected_name();
+        let held = self.selected_name();
+        if self.query.is_empty() {
+            self.selected_before_query = held.clone();
         }
         self.query = query.to_string();
-        if query.is_empty() {
-            if let Some(name) = self.selected_before_query.take() {
-                if let Some(index) = self
-                    .filtered_models()
-                    .iter()
-                    .position(|model| model.model == name)
-                {
-                    self.selected = index;
-                }
-            }
+        let fallback = if query.is_empty() {
+            self.selected_before_query.take()
         } else {
-            self.selected = 0;
+            None
+        };
+        let models = self.filtered_models();
+        let selected = held
+            .or(fallback)
+            .and_then(|name| models.iter().position(|model| model.model == name));
+        self.selected = selected.unwrap_or(0);
+        if selected.is_none() {
+            self.detail = false;
         }
         self.window_start = 0;
         true
@@ -484,6 +481,7 @@ impl Screen {
             Line::ModelHeader => self.model_header(paint),
             Line::Model(index) => self.model_row(index, paint),
             Line::More(first) => self.more_row(first, paint),
+            Line::NoModels if !self.query.is_empty() => paint.text_row("No matching models"),
             Line::NoModels => paint.text_row(no_models_text(self.period)),
             Line::DetailPeriodHeader => paint.cells(&DETAIL_PERIOD_HEADER, Kind::Header),
             Line::DetailPeriod(period) => self.detail_period_row(period, paint),
