@@ -46,6 +46,7 @@ use crate::usage::report::{month_day, Failure, ModelRow, Totals, Unavailable};
 use crate::usage::view::Period;
 use crate::usage::{fixed, grouped};
 
+use super::fuzzy_match::{Filter, LabelMatches};
 use super::input::Action;
 use super::picker::cells;
 use super::theme::Palette;
@@ -144,6 +145,8 @@ pub(crate) struct Screen {
     window_start: usize,
     detail: bool,
     snapshot: Snapshot,
+    query: String,
+    selected_before_query: Option<String>,
 }
 
 impl Screen {
@@ -157,6 +160,8 @@ impl Screen {
             window_start: 0,
             detail: false,
             snapshot,
+            query: String::new(),
+            selected_before_query: None,
         }
     }
 
@@ -170,21 +175,71 @@ impl Screen {
         &self.snapshot
     }
 
+    pub(crate) fn query(&self) -> &str {
+        &self.query
+    }
+
+    /// Live model search uses the shared Filter and clears to the prior
+    /// selection. Shell wiring consumes this in SH-M2.
+    pub(crate) fn set_query(&mut self, query: &str) -> bool {
+        if self.query == query {
+            return false;
+        }
+        if self.query.is_empty() && !query.is_empty() {
+            self.selected_before_query = self.selected_name();
+        }
+        self.query = query.to_string();
+        if query.is_empty() {
+            if let Some(name) = self.selected_before_query.take() {
+                if let Some(index) = self
+                    .filtered_models()
+                    .iter()
+                    .position(|model| model.model == name)
+                {
+                    self.selected = index;
+                }
+            }
+        } else {
+            self.selected = 0;
+        }
+        self.window_start = 0;
+        true
+    }
+
+    pub(crate) fn clear_query(&mut self) -> bool {
+        self.set_query("")
+    }
+
+    pub(crate) fn filtered_models(&self) -> Vec<&ModelRow> {
+        let models = &self.snapshot.of(self.period).models;
+        let labels: Vec<String> = models.iter().map(|model| model.model.clone()).collect();
+        let filter = Filter::new(
+            LabelMatches::new(&labels, self.query.as_bytes()),
+            labels.len(),
+        );
+        (0..models.len())
+            .filter(|index| filter.keeps(*index))
+            .filter_map(|index| models.get(index))
+            .collect()
+    }
+
     /// Draws `snapshot` instead, keeping the selected model by name when it is
     /// still listed; a detail screen whose model left the list goes back to
     /// the tables (`replace`, `usage_menu.zig:33-49`).
     pub(crate) fn replace(&mut self, snapshot: Snapshot) {
-        let held = self.selected_name().map(str::to_owned);
-        let models = &snapshot.of(self.period).models;
-        let found = held
-            .as_deref()
-            .and_then(|name| models.iter().position(|model| model.model == name));
-        self.selected = found.unwrap_or_else(|| self.selected.min(models.len().saturating_sub(1)));
+        let held = self.selected_name();
+        self.snapshot = snapshot;
+        let found = held.as_deref().and_then(|name| {
+            self.filtered_models()
+                .iter()
+                .position(|model| model.model == name)
+        });
+        let count = self.filtered_models().len();
+        self.selected = found.unwrap_or_else(|| self.selected.min(count.saturating_sub(1)));
         self.window_start = self.window_start.min(self.selected);
         if found.is_none() {
             self.detail = false;
         }
-        self.snapshot = snapshot;
     }
 
     /// Lists `period` in the model table; the selection starts over. Refused
@@ -243,14 +298,14 @@ impl Screen {
         std::mem::replace(&mut self.detail, false)
     }
 
-    fn listed(&self) -> &[ModelRow] {
-        &self.snapshot.of(self.period).models
+    fn listed(&self) -> Vec<&ModelRow> {
+        self.filtered_models()
     }
 
-    fn selected_name(&self) -> Option<&str> {
+    fn selected_name(&self) -> Option<String> {
         self.listed()
             .get(self.selected)
-            .map(|model| model.model.as_str())
+            .map(|model| model.model.clone())
     }
 
     /// Nothing to tabulate: not signed in, or nothing cached yet
@@ -622,7 +677,8 @@ impl Screen {
     }
 
     fn model_row(&self, index: usize, paint: &Paint) -> String {
-        let Some(model) = self.listed().get(index) else {
+        let models = self.listed();
+        let Some(model) = models.get(index) else {
             return String::new();
         };
         let total = self.snapshot.of(self.period).totals.total_cost;

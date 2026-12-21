@@ -9,69 +9,20 @@
 //! therefore never both be up: `super::shell`'s `ask` dismisses a menu before
 //! it installs a question, and the band paints one block, not two.
 //!
-//! # What it looks like
-//!
-//! Upstream's slash popup (`vercel-labs/fx@c1db9191`,
-//! `src/ui/footer/picker_presentation.zig:721-768` and `:1194-1410`), row for
-//! row, between the two rules `super::shell` draws round it: a header saying
-//! how many commands match and which of them are in view, a blank row, then one
-//! row per command in the window -- two columns of indent, the name padded to
-//! the widest name **in view**, the summary, and the category in a column that
-//! ends one cell short of the right-hand edge. Rows the window has no command
-//! for are blank, so the menu keeps its height while the query narrows it. The
-//! mark is brightness alone: the marked row is bold in the hint grey, every
-//! other row is dim, and there is no caret glyph.
-//!
-//! # How tall it is
-//!
-//! Upstream's budget (`inlinePickerRowBudget`, `:751-768`), not a count of the
-//! matches: the rows a screen can spare after the band's fixed rows and five
-//! rows of document, at most six commands plus the header and its blank row.
-//! A budget of two rows or fewer has no header -- the commands are what the
-//! rows are for -- and a budget is never below one row, which is what makes the
-//! menu *unrefusable*: on the shortest screen a band fits on
-//! ([`super::layout::MIN_ROWS`]) it is one row, and `super::layout::solve_band`
-//! has an answer for that band even with a turn running.
-//!
-//! # What opens it, and what closes it
-//!
-//! A **trigger** is a property of the whole composer rather than of the last
-//! keystroke: the draft's first character past any spaces, tabs and line
-//! breaks is `/` ([`Trigger::of`]; upstream's `inlinePickerTriggerKind`,
-//! `src/core/input/picker_state.zig:293-294@481104fd`). The menu's query is
-//! the draft past those blanks ([`query_of`]; `slashCompletionPrefix`,
-//! `command_specs.zig:568-576@481104fd`): a slash word, or past its blank a
-//! line whose word names no command or one that takes an argument, which
-//! lists the skills the line finds -- the shape
-//! `crate::interactive::classify` calls a command, which is what keeps the menu
-//! from offering a completion for a line that would not be run as one.
-//! (`classify` skips every Unicode blank before the slash, these four and
-//! more: `docs/parity.md` says what that does to a line led by a no-break
-//! space.)
-//!
-//! Escape closes it, and the closing has to *stay* closed while the user keeps
-//! typing -- otherwise the next keystroke re-opens the thing they just
-//! dismissed. What is remembered is the **trigger kind** and not the query
-//! ([`Dismissed`]): `/he` dismissed and grown to `/hel`, or to `/he ` and back,
-//! is still dismissed, and a composer that stops beginning with `/` at all
-//! forgets the dismissal, so typing `/` again opens a menu.
-//!
-//! # Ranking
-//!
-//! Upstream's three tiers (`src/core/slash_commands/command_specs.zig:520-566`),
-//! in this order: a name that **is** the query, a name that **begins** with it,
-//! then a name that merely **contains** it after the slash. Each command is
-//! ranked by the best of its own name and its aliases, and the row shows the
-//! one that matched -- `/exit` for the letters `ex`, not `/quit`. Within a tier
-//! the order is `crate::interactive::SLASH_REGISTRY`'s, which is `/help`'s --
-//! so the list is a pure function of the query, and two sessions that typed the
-//! same letters see the same rows in the same order. The match is exact and
-//! case-sensitive for the reason the parser's is: a surface that guessed would
-//! be a surface whose answer depends on how it was feeling.
+//! The live composer supplies the query. Commands use the shared name
+//! ranking with the primary spelling before its aliases on a tie. Skills
+//! join only while the line can still be a skill invocation. The frame
+//! keeps its height, reserves a row for overflow and measures all matches.
+//! A dismissal belongs to the trigger, so editing a dismissed slash line
+//! does not reopen it. See fx v0.0.20, picker_presentation and menu_frame.
 
 use crate::interactive::{SlashSpec, SLASH_REGISTRY};
 use crate::skills::Skill;
 
+use super::fuzzy_match::{self, Field, Ranking, Tier as Rank};
+#[cfg(test)]
+use super::menu_frame::Window;
+use super::menu_frame::{self, Layout};
 use super::theme::Palette;
 
 /// The most commands the menu shows at once (`list_window.zig:3`,
@@ -93,19 +44,8 @@ const FIXED_ROWS: u16 = 5;
 /// (`minimum_transcript_rows`, `picker_presentation.zig:766`).
 const MINIMUM_TRANSCRIPT_ROWS: u16 = 5;
 
-/// What every row is written into, so the names line up under each other.
-///
-/// Fixed, and the same for the marked row: the mark is brightness, so there is
-/// no caret for the indent to make room for (`composeSlashMenuRow`'s
-/// `marker_width`).
+#[cfg(test)]
 const INDENT: &str = "  ";
-
-/// The columns between the name and the summary, and between the summary and
-/// the category.
-const COLUMN_GAP: usize = 3;
-
-/// The least summary a row keeps before it gives up showing the category.
-const MIN_SUMMARY_CELLS: usize = 24;
 
 /// What the hint row says while the menu is up, widest first
 /// (`src/ui/footer/input_presentation.zig:862-883`, `composeSlashMenuHintRow`).
@@ -122,21 +62,6 @@ const KEY_HELP: [&str; 5] = [
 
 /// What a cut row ends in.
 const ELLIPSIS: &str = "\u{2026}";
-
-/// How well a command answers a query.
-///
-/// Ordered by declaration, which is the ranking: `derive(PartialOrd, Ord)` on a
-/// fieldless enum is its variant order, and the sort below is what turns that
-/// into rows on a screen.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum Rank {
-    /// The name -- the command's own or an alias -- is the query.
-    Exact,
-    /// It begins with the query.
-    Prefix,
-    /// It contains the query's letters somewhere after its slash.
-    Substring,
-}
 
 /// What kind of completion the composer is asking for.
 ///
@@ -185,21 +110,8 @@ impl Trigger {
 /// `findAny(u8, prefix, " \t\r\n")`, `command_specs.zig:569-572`).
 pub(crate) const BLANKS: [char; 4] = [' ', '\t', '\r', '\n'];
 
-/// What the menu completes: the draft past its leading blanks, the line
-/// whole (`slashCompletionPrefix`, `command_specs.zig:568-576@481104fd`).
-///
-/// While it is one word, always. Past a blank, while that word names no
-/// command, or names one -- exactly, case kept, its own name or an alias
-/// (`matchExact`, `src/core/mods/registry.zig:42-55`) -- that takes an
-/// argument; past the blank of one that takes none, never. No command matches
-/// past a blank, as no name has one, so the menu there is the skills the line
-/// finds (`mixedSlashCompletionCount`, `picker_presentation.zig:1170-1175`):
-/// `/git log` lists a skill whose description holds `git log`. Never past the
-/// blank after `/mcp`, `/statusline`, `/sound`, `/permissions`, `/workspace`
-/// or `/allowlist` (`super::arg_lists::anchored`): those lines are their
-/// argument lists' (`super::mcp_args`, `super::arg_lists`), and list no
-/// skill. A `/model`, `/effort`, `/provider` or `/setup` line is its column's,
-/// which the shell asks for first (its `completion_kind`).
+/// The draft's leading slash prefix. Once a known command takes an
+/// argument its completion belongs to the argument menu.
 pub(crate) fn query_of(text: &str) -> Option<&str> {
     prefix_in(SLASH_REGISTRY, text)
 }
@@ -401,48 +313,12 @@ pub(crate) enum PickerOutcome {
     Dismiss,
 }
 
-/// Which matches are in view: an index range into them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Window {
-    start: usize,
-    end: usize,
-}
-
-/// The menu's shape on one screen (`SlashMenuLayout`,
-/// `picker_presentation.zig:721-749`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Layout {
-    /// Every row the menu takes, header included.
-    rows: u16,
-    /// The rows commands may be shown on.
-    selectable: u16,
-    /// Whether the header and its blank row are drawn.
-    header: bool,
-    /// The matches in view.
-    window: Window,
-}
-
-/// How wide the name and category columns are, over the window.
-#[derive(Debug, Clone, Copy)]
-struct Columns {
-    label: usize,
-    category: usize,
-}
-
 /// The matches for one query, and which of them is marked.
 #[derive(Debug)]
 pub(crate) struct Picker {
-    /// What produced [`Self::matches`], so a keystroke that did not change the
-    /// draft's text does not rebuild the list and move the mark back to the
-    /// top.
-    ///
-    /// The whole draft, blanks before the query included: a blank typed
-    /// or deleted there is an edit, and an edit puts the mark back on the
-    /// first row (`reconcileInlinePickerAfterEdit`,
-    /// `picker_state.zig:228-236@481104fd`).
-    query: String,
-    /// Where the query -- the draft past its leading blanks -- starts in
-    /// [`Self::query`] ([`query_of`]).
+    /// Used only to reset navigation on an edit. The results are always
+    /// computed from the current composer, including on catalog refresh.
+    navigation: menu_frame::Navigation,
     word: usize,
     /// The trigger this menu belongs to, for the dismissal it may become.
     trigger: Trigger,
@@ -481,22 +357,25 @@ impl Picker {
     /// three-tier order cannot be produced from it.
     fn over(registry: &'static [SlashSpec], query: &str, skills: &[Skill]) -> Option<Self> {
         let word = prefix_in(registry, query)?;
-        let mut commands: Vec<Match> = registry
-            .iter()
-            .filter_map(|spec| found(spec, word))
-            .collect();
-        // Stable, so the tie inside a rank is the registry's order rather than
-        // whatever the sort happened to do with it.
-        commands.sort_by_key(|found| found.rank);
-        let count = commands.len();
-        let mut matches: Vec<Entry> = commands.into_iter().map(Entry::Command).collect();
-        matches.extend(
-            super::skills_menu::matching(skills, &word[1..])
-                .into_iter()
-                .map(Entry::Skill),
+        let commands: Vec<_> = registry.iter().map(|spec| found(spec, word)).collect();
+        let order = Ranking::new(
+            |index: usize| commands[index].as_ref().map(|pair| pair.0),
+            commands.len(),
         );
+        let mut matches: Vec<_> = order
+            .iter()
+            .filter_map(|i| commands[i].map(|pair| Entry::Command(pair.1)))
+            .collect();
+        let count = matches.len();
+        if lists_skills(registry, word) {
+            matches.extend(
+                super::skills_menu::matching(skills, &word[1..])
+                    .into_iter()
+                    .map(Entry::Skill),
+            );
+        }
         (!matches.is_empty()).then(|| Self {
-            query: query.to_string(),
+            navigation: menu_frame::Navigation::new(query),
             word: query.len() - word.len(),
             // A query is a slash line, so the kind is the slash one.
             trigger: Trigger::Slash,
@@ -508,15 +387,17 @@ impl Picker {
         })
     }
 
-    /// What this menu was built for.
-    pub(crate) fn query(&self) -> &str {
-        &self.query
-    }
-
-    /// The query in it -- the slash word, or past its blank the whole line:
-    /// what is matched, and what the header reads.
-    fn word(&self) -> &str {
-        &self.query[self.word..]
+    pub(crate) fn refresh(&mut self, query: &str, skills: &[Skill]) -> bool {
+        let Some(mut next) = Self::open(query, skills) else {
+            return false;
+        };
+        if self.navigation == next.navigation {
+            next.selected = self.selected.min(next.matches.len() - 1);
+            next.window_start = self.window_start;
+            next.follow();
+        }
+        *self = next;
+        true
     }
 
     /// The trigger it belongs to.
@@ -542,16 +423,7 @@ impl Picker {
     /// xfx does not have.
     fn layout(&self, terminal_rows: u16, input_extra: u16) -> Layout {
         let budget = row_budget(terminal_rows, input_extra);
-        let header = budget > HEADER_ROWS;
-        let selectable = if header { budget - HEADER_ROWS } else { budget };
-        let count = self.matches.len();
-        let start = edge_start(self.window_start, count, self.selected, selectable);
-        Layout {
-            rows: budget,
-            selectable,
-            header,
-            window: window_from(count, start, selectable),
-        }
+        Layout::new(self.matches.len(), self.selected, self.window_start, budget)
     }
 
     /// The menu's rows, top first, exactly as many as [`Self::height`] says.
@@ -574,36 +446,27 @@ impl Picker {
         palette: Palette,
         categories: bool,
     ) -> Vec<String> {
-        let layout = self.layout(terminal_rows, input_extra);
-        let mut rows = Vec::with_capacity(usize::from(layout.rows));
-        if layout.header {
-            rows.push(self.header(&layout, cols, palette));
-            rows.push(String::new());
+        menu_frame::Frame {
+            title: if self.commands == self.matches.len() {
+                "commands"
+            } else {
+                "results"
+            },
+            tab: None,
+            selected: self.selected,
+            layout: self.layout(terminal_rows, input_extra),
+            empty: ["", ""],
+            flex_description: true,
         }
-        let in_view = &self.matches[layout.window.start..layout.window.end];
-        // Measured over the window, not over every match: the name column is
-        // as wide as the names **on the screen**, so it moves as the window
-        // scrolls and as the query narrows it -- skill names included
-        // (`mixedSlashMenuColumnWidths`, `:1291-1306`).
-        let columns = Columns {
-            label: widest(in_view.iter().map(Entry::label)),
-            category: widest(in_view.iter().map(|entry| entry.category(categories))),
-        };
-        for (offset, entry) in in_view.iter().enumerate() {
-            let marked = layout.window.start + offset == self.selected;
-            rows.push(item_row(
-                entry,
-                entry.category(categories),
-                marked,
-                columns,
-                cols,
-                palette,
-            ));
-        }
-        // The rows the window has no command for: blank, so a query that
-        // narrowed the list leaves the menu the height it was.
-        rows.resize(usize::from(layout.rows), String::new());
-        rows
+        .paint(
+            self.matches.len(),
+            |index| {
+                let entry = &self.matches[index];
+                [entry.label(), entry.summary(), entry.category(categories)]
+            },
+            cols,
+            palette,
+        )
     }
 
     /// How many rows the band has to give it.
@@ -656,23 +519,15 @@ impl Picker {
         }
     }
 
-    /// Reads the skills again -- a list that landed after the menu opened --
-    /// keeping the commands, the mark and the window, the mark held to what
-    /// is listed; `false` when nothing is listed any more.
-    pub(crate) fn replace_skills(&mut self, skills: &[Skill]) -> bool {
-        self.matches.truncate(self.commands);
-        self.matches.extend(
-            super::skills_menu::matching(skills, &self.word()[1..])
-                .into_iter()
-                .map(Entry::Skill),
-        );
-        let count = self.matches.len();
-        if count == 0 {
-            return false;
-        }
-        self.selected = self.selected.min(count - 1);
-        self.window_start = edge_start(self.window_start, count, self.selected, MOST_COMMAND_ROWS);
-        true
+    fn follow(&mut self) {
+        self.window_start = Layout::new(
+            self.matches.len(),
+            self.selected,
+            self.window_start,
+            MOST_COMMAND_ROWS + HEADER_ROWS,
+        )
+        .window
+        .start;
     }
 
     /// Moves the mark a page of `rows` (`routeComposerVertical` with `page`,
@@ -683,7 +538,7 @@ impl Picker {
         let count = self.matches.len();
         let rows = i64::from(rows.max(1));
         self.selected = advanced(self.selected, count, if down { rows } else { -rows });
-        self.window_start = edge_start(self.window_start, count, self.selected, MOST_COMMAND_ROWS);
+        self.follow();
     }
 
     /// Moves the mark one row, wrapping at both ends, and scrolls the window
@@ -696,113 +551,8 @@ impl Picker {
         } else {
             (self.selected + count - 1) % count
         };
-        self.window_start = edge_start(self.window_start, count, self.selected, MOST_COMMAND_ROWS);
+        self.follow();
     }
-
-    /// How many commands match, and which of them are in view
-    /// (`composeSlashMenuHeaderRow`, `picker_presentation.zig:1194-1232`).
-    ///
-    /// `Results` rather than `Commands` once a skill is among them;
-    /// `· type to filter` while the query is a bare slash; the range, in
-    /// upstream's en dash, only while there are more matches than rows, and
-    /// ending one cell short of the right-hand edge like every row of the menu.
-    fn header(&self, layout: &Layout, cols: u16, palette: Palette) -> String {
-        let count = self.matches.len();
-        let noun = if self.commands == count {
-            "Commands"
-        } else {
-            "Results"
-        };
-        let left = if self.word() == "/" {
-            format!("{noun} {count} \u{b7} type to filter")
-        } else {
-            format!("{noun} {count}")
-        };
-        let range = if count > usize::from(layout.selectable) {
-            format!("{}\u{2013}{}", layout.window.start + 1, layout.window.end)
-        } else {
-            String::new()
-        };
-        let content = usize::from(cols).saturating_sub(1);
-        let range_cells = cells(&range);
-        let room = range_cells > 0 && content > range_cells + 2;
-        let left_cells = if room {
-            content - range_cells - 2
-        } else {
-            content
-        };
-        let mut row = String::from(palette.dim());
-        row.push_str(&ellipsized(&left, left_cells));
-        if room {
-            pad_to(&mut row, content - range_cells);
-            row.push_str(&range);
-        }
-        row.push_str(palette.reset());
-        row
-    }
-}
-
-/// One command's row (`composeSlashMenuRow`, `picker_presentation.zig:1351-1404`).
-///
-/// The name in the row's own style -- bold hint grey when marked, dim
-/// otherwise -- padded to the name column, then the summary and the category
-/// in the dim grey. The marked row's bold carries through the summary and the
-/// category, because only the colour is switched for them.
-///
-/// The category is the first thing a narrow screen gives up: it is shown only
-/// while the summary keeps [`MIN_SUMMARY_CELLS`] beside it, and a summary too
-/// long for its room is cut with an ellipsis rather than run into it.
-fn item_row(
-    found: &Entry,
-    category: &str,
-    marked: bool,
-    columns: Columns,
-    cols: u16,
-    palette: Palette,
-) -> String {
-    let style = if marked {
-        // Upstream's `selected_completion_style`, which is the same bold hint
-        // grey as the welcome line's brand in both modes.
-        palette.subtitle()
-    } else {
-        palette.dim()
-    };
-    let mut row = format!("{style}{INDENT}");
-    let content = usize::from(cols).saturating_sub(1);
-    let indent = INDENT.len();
-    if content <= indent {
-        row.push_str(palette.reset());
-        return row;
-    }
-    row.push_str(&ellipsized(found.label(), content - indent));
-
-    let summary_start = content.min(indent + columns.label.max(cells(found.label())) + COLUMN_GAP);
-    pad_to(&mut row, summary_start);
-
-    let summary = found.summary();
-    let category_start = content.saturating_sub(columns.category);
-    let category_fits = !category.is_empty() && columns.category > 0 && columns.category <= content;
-    let category_shown = if summary.is_empty() {
-        category_fits && category_start >= summary_start + COLUMN_GAP
-    } else {
-        category_fits && category_start >= summary_start + MIN_SUMMARY_CELLS + COLUMN_GAP
-    };
-    let summary_cells = if category_shown {
-        category_start - summary_start - COLUMN_GAP
-    } else {
-        content - summary_start
-    };
-    if !summary.is_empty() && summary_cells > 0 {
-        row.push_str(palette.dim());
-        row.push_str(&ellipsized(summary, summary_cells));
-    }
-    if category_shown {
-        pad_to(&mut row, category_start);
-        row.push_str(palette.dim());
-        row.push_str(category);
-    }
-    row.push_str(palette.reset());
-    row
 }
 
 /// What the hint row says while a menu is up, on a screen `cols` wide.
@@ -872,32 +622,6 @@ pub(super) fn edge_start(current: usize, count: usize, selected: usize, rows: u1
     }
 }
 
-/// The window of `rows` over `count` matches that begins at `start`, pulled
-/// back so it does not run past the end (`list_window.zig:29-36`,
-/// `edgeFromStart`).
-fn window_from(count: usize, start: usize, rows: u16) -> Window {
-    let rows = usize::from(rows);
-    if count == 0 || rows == 0 {
-        return Window { start: 0, end: 0 };
-    }
-    if count <= rows {
-        return Window {
-            start: 0,
-            end: count,
-        };
-    }
-    let start = start.min(count - rows);
-    Window {
-        start,
-        end: start + rows,
-    }
-}
-
-/// The widest of `texts`, in cells.
-fn widest<'a>(texts: impl Iterator<Item = &'a str>) -> usize {
-    texts.map(cells).max().unwrap_or(0)
-}
-
 /// How many cells `text` takes, by the measure the painter cuts with.
 pub(super) fn cells(text: &str) -> usize {
     usize::from(super::wrap::width(text))
@@ -931,52 +655,36 @@ pub(super) fn ellipsized(text: &str, budget: usize) -> String {
     format!("{}{ELLIPSIS}", super::frame::clip(text, keep))
 }
 
-/// Whether `spec` answers `query`, and how well (`bestCompletionCommandMatch`,
-/// `command_specs.zig:528-546`).
-///
-/// The command's own name first and then each alias, and an alias wins only by
-/// ranking **strictly** better -- so a command is on the list once however many
-/// of its names the query could be read as, and under its own name whenever
-/// that is as good an answer.
-fn found(spec: &'static SlashSpec, query: &str) -> Option<Match> {
-    let mut best = rank(spec.name, query).map(|rank| Match {
-        spec,
-        rank,
-        label: spec.name,
-    });
-    for alias in spec.aliases {
-        let Some(rank) = rank(alias, query) else {
-            continue;
-        };
-        if best.is_none_or(|current| rank < current.rank) {
-            best = Some(Match {
-                spec,
-                rank,
-                label: alias,
-            });
-        }
-    }
-    best
+fn lists_skills(registry: &[SlashSpec], word: &str) -> bool {
+    word.find(BLANKS).is_none_or(|end| {
+        let command = &word[..end];
+        !registry
+            .iter()
+            .any(|spec| spec.name == command || spec.aliases.contains(&command))
+    })
 }
 
-/// How well one name answers `query` (`completionCommandMatchRank`,
-/// `command_specs.zig:520-526`).
-///
-/// The slash is what makes the draft a command rather than a word, so it is
-/// not part of what a *substring* is looked for in: `/e` is the letter `e`
-/// somewhere after a name's slash, and a bare `/` -- which every name begins
-/// with anyway -- looks for nothing.
-fn rank(name: &str, query: &str) -> Option<Rank> {
-    if name == query {
-        return Some(Rank::Exact);
+fn found(spec: &'static SlashSpec, query: &str) -> Option<(fuzzy_match::Match, Match)> {
+    let mut fields = [Field::name(spec.name); fuzzy_match::RANKED_FIELD_LIMIT];
+    let mut count = 1;
+    for (field, alias) in fields[1..].iter_mut().zip(spec.aliases) {
+        *field = Field::name(alias);
+        count += 1;
     }
-    if name.starts_with(query) {
-        return Some(Rank::Prefix);
-    }
-    let stem = query.get(1..).filter(|stem| !stem.is_empty())?;
-    name.get(1..)
-        .is_some_and(|rest| rest.contains(stem))
-        .then_some(Rank::Substring)
+    let hit = fuzzy_match::of(query, &fields[..count])?;
+    let label = if hit.field == 0 {
+        spec.name
+    } else {
+        spec.aliases[hit.field - 1]
+    };
+    Some((
+        hit,
+        Match {
+            spec,
+            rank: hit.tier,
+            label,
+        },
+    ))
 }
 
 /// What completing `name` puts in the composer.
@@ -1128,43 +836,26 @@ mod tests {
     }
 
     #[test]
-    fn an_exact_name_ranks_before_a_prefix_before_a_substring() {
+    fn a_primary_prefix_precedes_an_alias_in_the_same_tier() {
         let picker = Picker::over(THREE_TIERS, "/ex", &[]).expect("four matches");
-        // The prefix tier is the alias and the name together, in registry
-        // order: an alias is not a lesser kind of name.
-        assert_eq!(labels(&picker), vec!["/ex", "/exit", "/exercise", "/annex"]);
+        // The primary name outranks an alias on the same tier. The
+        // leading slash participates in literal matches, then the query
+        // can match at word boundaries.
+        assert_eq!(labels(&picker), ["/ex", "/exercise", "/exit", "/annex"]);
         assert_eq!(
             ranks(&picker),
-            vec![Rank::Exact, Rank::Prefix, Rank::Prefix, Rank::Substring]
+            [Rank::Exact, Rank::Prefix, Rank::Prefix, Rank::Words]
         );
-
-        // The live alias, through the same function: `/e` names no command, so
-        // the prefix tier is `/effort` and `/quit` -- on the screen **as**
-        // `/exit` because `/exit` reaches it -- in registry order, above every
-        // command that merely has an `e` after its slash.
-        let live = Picker::open("/e", &[]).expect("the alias and the substrings");
+        let live = Picker::open("/e", &[]).expect("alias and primary name");
         assert_eq!(command(&live.matches[0]).spec.name, "/effort");
-        assert_eq!(command(&live.matches[0]).rank, Rank::Prefix);
         assert_eq!(command(&live.matches[1]).spec.name, "/quit");
         assert_eq!(command(&live.matches[1]).label, "/exit");
-        assert_eq!(command(&live.matches[1]).rank, Rank::Prefix);
-        assert!(
-            live.matches[2..]
-                .iter()
-                .all(|found| command(found).rank == Rank::Substring),
-            "{:?}",
-            ranks(&live)
-        );
-        // Deterministic within a rank: registry order, which is `/help`'s --
-        // every other name with an `e` after its slash, read off the registry
-        // so a command added with one is a row here rather than a failure.
-        let substrings: Vec<&str> = crate::interactive::SLASH_REGISTRY
+        assert_eq!(&ranks(&live)[..2], &[Rank::Prefix, Rank::Prefix]);
+        assert!(live.matches[2..]
             .iter()
-            .map(|spec| spec.name)
-            .filter(|name| !["/quit", "/effort"].contains(name) && name[1..].contains('e'))
-            .collect();
-        assert_eq!(labels(&live)[2..], substrings[..]);
-        assert!(substrings.contains(&"/help") && substrings.contains(&"/version"));
+            .all(|entry| command(entry).rank < Rank::Prefix));
+        assert!(labels(&live).contains(&"/help"));
+        assert!(labels(&live).contains(&"/version"));
         // The slash is not a letter of any name: a second one finds nothing.
         assert!(Picker::open("//", &[]).is_none());
     }
@@ -1206,7 +897,7 @@ mod tests {
             assert_eq!(labels(&picker), labels(&bare), "{draft:?}");
             // Built for the whole draft, so a blank edited is a new query; the
             // word is where a skill's token goes.
-            assert_eq!(picker.query(), draft);
+            assert_eq!(picker.navigation, menu_frame::Navigation::new(draft));
             assert_eq!(picker.word_start(), draft.len() - "/he".len(), "{draft:?}");
         }
         // The header reads the word: a bare slash past blanks still says
@@ -1216,7 +907,7 @@ mod tests {
             plain(&picker.rows(120, 40, 0, PALETTE, true)[0])
         };
         assert_eq!(header("\n\n\n/"), header("/"));
-        assert!(header("  /").contains("\u{b7} type to filter"));
+        assert_eq!(header("  /"), "commands");
         // Other blanks are not upstream's four.
         for draft in ["\u{a0}/he", "\u{b}/he", "\u{c}/he", "\u{3000}/he", "x/he"] {
             assert_eq!(Trigger::of(draft), None, "{draft:?}");
@@ -1230,7 +921,7 @@ mod tests {
         // The kind outlives a blank after the word. The query goes on past it
         // for a name no command has, and for one that takes an argument
         // (`slashCompletionPrefix`, `command_specs.zig:568-576@481104fd`) --
-        // and no command matches there, so with no skill no menu opens.
+        // trailing whitespace does not hide a matching command.
         for draft in ["/he ", "  /model acme", "\n/he\nx", "/he\t"] {
             assert_eq!(Trigger::of(draft), Some(Trigger::Slash), "{draft:?}");
             assert_eq!(
@@ -1238,7 +929,11 @@ mod tests {
                 Some(draft.trim_start_matches(BLANKS)),
                 "{draft:?}"
             );
-            assert!(Picker::open(draft, &[]).is_none(), "{draft:?}");
+            assert_eq!(
+                Picker::open(draft, &[]).is_some(),
+                draft.trim() == "/he",
+                "{draft:?}"
+            );
         }
         // `/help` takes none: its line is nobody's past the blank.
         assert_eq!(Trigger::of("/help me"), Some(Trigger::Slash));
@@ -1288,7 +983,7 @@ mod tests {
         assert_eq!((picker.commands, picker.marked()), (0, (0, 1)));
         assert_eq!(
             plain(&picker.rows(120, 40, 0, PALETTE, true)[0]).trim_end(),
-            "Results 1"
+            "results"
         );
         assert!(Picker::open("/statusline git log", &skills).is_none());
         // A slash and a blank searches for nothing, which every skill
@@ -1296,7 +991,7 @@ mod tests {
         let all = Picker::open("/ ", &skills).expect("every skill");
         assert_eq!(
             plain(&all.rows(120, 40, 0, PALETTE, true)[0]).trim_end(),
-            "Results 1"
+            "results"
         );
     }
 
@@ -1324,20 +1019,15 @@ mod tests {
         );
         let skills = [tidy.clone()];
         // A name and a blank: no command row, so the line as typed.
-        let mut spaced = Picker::open("/rename ", &skills).expect("the skill");
-        assert_eq!(spaced.commands, 0);
-        assert_eq!(spaced.apply(PickerAction::Submit), PickerOutcome::Typed);
-        assert_eq!(
-            spaced.apply(PickerAction::Complete),
-            PickerOutcome::Bind(tidy.clone())
-        );
-        // A line that is no name binds.
-        let mut words = Picker::open("/rename the help", &skills).expect("the skill");
+        // The known command owns its argument, including the blank.
+        let spaced = Picker::open("/rename ", &skills).expect("the command");
+        assert_eq!(labels(&spaced), ["/rename"]);
+        assert!(Picker::open("/rename the help", &skills).is_none());
+        let mut words = Picker::open("/the help", &skills).expect("skill by description");
         assert_eq!(
             words.apply(PickerAction::Submit),
             PickerOutcome::Bind(tidy.clone())
         );
-        // The name alone: the marked skill row runs the command.
         let mut name = Picker::open("/rename", &skills).expect("the command and the skill");
         assert_eq!(name.apply(PickerAction::Down), PickerOutcome::Changed);
         assert_eq!(
@@ -1422,136 +1112,92 @@ mod tests {
     }
 
     #[test]
-    fn a_bare_slash_has_a_header_a_blank_row_and_six_commands() {
-        let picker = Picker::open("/", &[]).expect("every command");
+    fn a_bare_slash_has_five_commands_and_the_remaining_count() {
+        let picker = Picker::open("/", &[]).unwrap();
         let rows = picker.rows(120, 40, 0, PALETTE, true);
         assert_eq!(rows.len(), 8);
-        // The header: dim, the range in an en dash against the last column but
-        // one, because the registry's commands do not fit in six rows.
-        let left = format!("Commands {} \u{b7} type to filter", SLASH_REGISTRY.len());
-        let range = "1\u{2013}6";
-        assert_eq!(
-            rows[0],
-            format!(
-                "{DIM}{left}{}{range}{RESET}",
-                " ".repeat(119 - left.chars().count() - range.chars().count())
-            )
-        );
-        assert_eq!(rows[1], "", "the blank row under the header");
-        // The names in view are padded to the widest of them -- seven cells,
-        // `/resume` and `/rename` -- plus the three-column gap; the categories
-        // share one column that ends a cell short of the edge, each written
-        // from its left. Upstream's first six rows, row for row
-        // (`fx-slash-40x120-slash.txt`, rows 7-12).
-        let body: Vec<String> = rows[2..].iter().map(|row| plain(row)).collect();
-        let expected = [
-            ("/help", "show available slash commands", "General"),
-            ("/clear", SLASH_REGISTRY[1].summary, "General"),
-            ("/new", "start a fresh session", "Session"),
-            ("/reset", "reset the current session context", "Session"),
-            ("/resume", "resume a saved session", "Session"),
-            ("/rename", "rename the current session", "Session"),
-        ];
-        for (row, (name, summary, category)) in body.iter().zip(expected) {
-            assert_eq!(
-                *row,
-                format!(
-                    "  {name:<10}{summary}{}{category}",
-                    " ".repeat(112 - 12 - summary.len())
-                ),
-                "{row:?}"
-            );
+        assert_eq!(rows[0], format!("{DIM}commands{RESET}"));
+        assert_eq!(rows[1], "");
+        for (row, spec) in rows[2..7].iter().zip(SLASH_REGISTRY) {
+            let text = plain(row);
+            assert!(text.starts_with(&format!("  {} ", spec.name)), "{text:?}");
+            assert!(text.contains(spec.summary), "{text:?}");
+            assert!(text.ends_with(spec.category), "{text:?}");
         }
+        assert_eq!(
+            plain(&rows[7]),
+            format!("  ↓ {} more", SLASH_REGISTRY.len() - 5)
+        );
     }
 
     #[test]
     fn the_marked_row_is_bright_and_the_rest_are_dim() {
-        let picker = walked("/", 2);
-        let rows = picker.rows(120, 40, 0, PALETTE, true);
-        // Upstream's selected row: bold hint grey for the name and its
-        // padding, then only the colour switched, so the summary and the
-        // category stay bold; closed by a reset.
-        let summary = "start a fresh session";
-        assert_eq!(
-            rows[4],
-            format!(
-                "{MARKED}  /new{}{DIM}{summary}{}{DIM}Session{RESET}",
-                " ".repeat(12 - 6),
-                " ".repeat(112 - 12 - summary.len()),
-            )
-        );
-        // Every other row is dim from its first cell to its last.
+        let rows = walked("/", 2).rows(120, 40, 0, PALETTE, true);
+        assert!(rows[4].starts_with(&format!("{MARKED}  /new ")));
+        assert!(rows[4].ends_with(&format!("Session{RESET}")));
+        assert!(rows[4].contains("start a fresh session"));
+        assert!(!rows[4].contains(DIM));
         for (index, row) in rows.iter().enumerate().skip(2) {
-            if index == 4 {
-                continue;
+            if index != 4 {
+                assert!(
+                    row.starts_with(DIM) && row.ends_with(RESET) && !row.contains(MARKED),
+                    "{row:?}"
+                );
             }
-            assert!(row.starts_with(DIM), "{row:?}");
-            assert!(!row.contains(MARKED), "{row:?}");
-            assert!(row.ends_with(RESET), "{row:?}");
         }
     }
 
     #[test]
     fn the_window_scrolls_at_its_edge_and_only_there() {
-        // Down to the sixth row: the window has not moved.
-        let picker = walked("/", 5);
-        assert_eq!(picker.layout(40, 0).window, Window { start: 0, end: 6 });
-        // One more: the window moves by one, the mark on its last row.
-        let mut picker = walked("/", 6);
-        assert_eq!(picker.layout(40, 0).window, Window { start: 1, end: 7 });
+        let mut picker = walked("/", 4);
+        assert_eq!(picker.layout(40, 0).window, Window { start: 0, end: 5 });
+        picker.apply(PickerAction::Down);
+        assert_eq!(picker.layout(40, 0).window, Window { start: 1, end: 6 });
         let rows = picker.rows(120, 40, 0, PALETTE, true);
-        assert!(plain(&rows[0]).ends_with("2\u{2013}7"), "{:?}", rows[0]);
-        assert!(rows[7].starts_with(MARKED), "{:?}", rows[7]);
-        assert!(
-            plain(&rows[7]).starts_with(&format!("  {}", SLASH_REGISTRY[6].name)),
-            "{:?}",
-            rows[7]
+        assert!(rows[6].starts_with(MARKED));
+        assert!(plain(&rows[6]).starts_with(&format!("  {}", SLASH_REGISTRY[5].name)));
+        assert_eq!(
+            plain(&rows[7]),
+            format!("  ↓ {} more", SLASH_REGISTRY.len() - 6)
         );
-        // Back up one: the mark moves and the window stays.
-        assert_eq!(picker.apply(PickerAction::Up), PickerOutcome::Changed);
-        assert_eq!(picker.layout(40, 0).window, Window { start: 1, end: 7 });
-        assert!(picker.rows(120, 40, 0, PALETTE, true)[6].starts_with(MARKED));
-        // Down to the last command, the window following it a row at a time.
+        picker.apply(PickerAction::Up);
+        assert_eq!(picker.layout(40, 0).window, Window { start: 1, end: 6 });
+        assert!(picker.rows(120, 40, 0, PALETTE, true)[5].starts_with(MARKED));
         let last = SLASH_REGISTRY.len() - 1;
         while picker.selected < last {
-            assert_eq!(picker.apply(PickerAction::Down), PickerOutcome::Changed);
+            picker.apply(PickerAction::Down);
         }
         assert_eq!(
             picker.layout(40, 0).window,
             Window {
-                start: last - 5,
+                start: last - 4,
                 end: last + 1
             }
         );
-        assert!(plain(&picker.rows(120, 40, 0, PALETTE, true)[7]).starts_with("  /quit"));
-        // And past the bottom it wraps to the top, taking the window with it.
-        assert_eq!(picker.apply(PickerAction::Down), PickerOutcome::Changed);
+        let rows = picker.rows(120, 40, 0, PALETTE, true);
+        assert!(plain(&rows[6]).starts_with("  /quit"));
+        assert!(rows[7].is_empty());
+        picker.apply(PickerAction::Down);
         assert_eq!(picker.selected, 0);
-        assert_eq!(picker.layout(40, 0).window, Window { start: 0, end: 6 });
+        assert_eq!(picker.layout(40, 0).window, Window { start: 0, end: 5 });
     }
 
     #[test]
-    fn the_name_column_is_as_wide_as_the_names_in_view() {
-        // `/quit` alone: the summary starts past four letters and a slash,
-        // plus the gap.
-        let quit = Picker::open("/q", &[]).expect("one command");
+    fn the_name_column_is_stable_after_the_widest_name_scrolls_out() {
+        let quit = Picker::open("/q", &[]).unwrap();
         assert_eq!(
             summary_column(&quit.rows(120, 40, 0, PALETTE, true)[2]),
-            2 + 5 + 3
+            2 + 5 + 6
         );
-
-        // A list whose widest name is in view at the top and scrolls out of
-        // it: the column follows the window, not the list.
-        let mut picker = Picker::over(SCROLLING, "/", &[]).expect("every name");
+        let mut picker = Picker::over(SCROLLING, "/", &[]).unwrap();
         let top = picker.rows(120, 40, 0, PALETTE, true);
-        assert_eq!(summary_column(&top[2]), 2 + "/the-widest".len() + 3);
         for _ in 0..7 {
-            assert_eq!(picker.apply(PickerAction::Down), PickerOutcome::Changed);
+            picker.apply(PickerAction::Down);
         }
         let scrolled = picker.rows(120, 40, 0, PALETTE, true);
-        assert!(plain(&scrolled[0]).ends_with("3\u{2013}8"), "{scrolled:?}");
-        assert!(scrolled.iter().all(|row| !row.contains("/the-widest")));
-        assert_eq!(summary_column(&scrolled[2]), 2 + 2 + 3);
+        assert!(scrolled.iter().all(|s| !s.contains("/the-widest")));
+        assert_eq!(summary_column(&top[2]), 2 + "/the-widest".len() + 6);
+        assert_eq!(summary_column(&top[2]), summary_column(&scrolled[2]));
     }
 
     #[test]
@@ -1561,15 +1207,12 @@ mod tests {
         assert_eq!(rows.len(), 8, "the menu shrank with the list");
         // No `type to filter` once something is typed, and no range while
         // everything fits.
-        assert_eq!(rows[0], format!("{DIM}Commands 1{RESET}"));
+        assert_eq!(rows[0], format!("{DIM}commands{RESET}"));
         assert_eq!(rows[1], "");
         assert!(rows[2].starts_with(MARKED), "{:?}", rows[2]);
         assert_eq!(
             plain(&rows[2]),
-            format!(
-                "  /quit   exit the interactive shell{}General",
-                " ".repeat(112 - 10 - "exit the interactive shell".len())
-            )
+            "  /quit      exit the interactive shell      General"
         );
         assert!(rows[3..].iter().all(String::is_empty), "{rows:?}");
     }
@@ -1581,39 +1224,30 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert!(rows[0].starts_with(MARKED), "{rows:?}");
         assert!(plain(&rows[0]).starts_with("  /help"), "{rows:?}");
-        assert!(plain(&rows[1]).starts_with("  /clear"), "{rows:?}");
-        let rows = picker.rows(20, 7, 0, PALETTE, true);
+        assert_eq!(
+            plain(&rows[1]),
+            format!("  ↓ {} more", SLASH_REGISTRY.len() - 1)
+        );
+        let rows = picker.rows(80, 11, 0, PALETTE, true);
         assert_eq!(rows.len(), 1);
-        assert!(plain(&rows[0]).starts_with("  /help"), "{rows:?}");
-        // With three rows the header is back, over one command.
+        assert!(plain(&rows[0]).starts_with("  /help"));
         let rows = picker.rows(80, 13, 0, PALETTE, true);
         assert_eq!(rows.len(), 3);
-        assert!(
-            plain(&rows[0]).starts_with(&format!("Commands {}", SLASH_REGISTRY.len())),
-            "{rows:?}"
-        );
-        assert!(plain(&rows[0]).ends_with("1\u{2013}1"), "{rows:?}");
+        assert_eq!(plain(&rows[0]), "commands");
         assert_eq!(rows[1], "");
+        assert!(plain(&rows[2]).starts_with("  /help"));
     }
 
     #[test]
     fn a_narrow_screen_drops_the_category_and_cuts_the_summary() {
-        // 42 columns: the summary cannot keep 24 cells beside a category, so
-        // the category goes and the summary is cut with an ellipsis
-        // (`tui-slash-menu.test.ts`, "remains alive when descriptions clip").
-        let picker = Picker::open("/mo", &[]).expect("one command");
-        let rows = picker.rows(42, 18, 0, PALETTE, true);
-        let row = plain(&rows[2]);
+        let picker = Picker::open("/mo", &[]).unwrap();
+        let row = plain(&picker.rows(32, 18, 0, PALETTE, true)[2]);
         assert!(!row.contains("Model"), "{row:?}");
-        assert!(row.ends_with('\u{2026}'), "{row:?}");
-        assert_eq!(row.chars().count(), 41, "{row:?}");
-        // The header is cut the same way rather than run off the row.
-        let rows = Picker::open("/", &[])
-            .expect("all")
-            .rows(20, 40, 0, PALETTE, true);
-        assert!(plain(&rows[0]).contains('\u{2026}'), "{:?}", rows[0]);
-        assert!(plain(&rows[0]).ends_with("1\u{2013}6"), "{:?}", rows[0]);
-        assert!(super::super::wrap::width(&rows[0]) < 20);
+        assert!(row.ends_with('…'));
+        assert_eq!(cells(&row), 31);
+        let tiny = picker.rows(6, 40, 0, PALETTE, true);
+        assert_eq!(plain(&tiny[0]), "comm…");
+        assert!(tiny.iter().all(|row| cells(row) < 6));
     }
 
     #[test]
@@ -1638,7 +1272,10 @@ mod tests {
         }
         assert_eq!(
             hidden[2],
-            format!("{MARKED}  /help     {DIM}show available slash commands{RESET}")
+            format!(
+                "{MARKED}  /help{}show available slash commands{RESET}",
+                " ".repeat(summary_column(&hidden[2]) - 7)
+            )
         );
         // On a narrow screen the summary keeps the room a category would have
         // taken.
@@ -1748,21 +1385,16 @@ mod tests {
             .iter()
             .map(|row| plain(row))
             .collect();
-        assert_eq!(rows[0].trim_end(), "Results 1");
+        assert_eq!(rows[0].trim_end(), "results");
         assert_eq!(
             rows[2],
-            format!(
-                "  demo   Demo workspace skill for the capture{}workspace .xfx",
-                " ".repeat(119 - 2 - 4 - 3 - 36 - 14)
-            )
+            "  demo      Demo workspace skill for the capture      workspace .xfx"
         );
         // The commands first, then the skills, in one name column.
         let picker = Picker::open("/", &skills).expect("everything");
         let all = picker.rows(120, 40, 0, PALETTE, true);
-        assert!(plain(&all[0]).starts_with(&format!(
-            "Results {} \u{b7} type to filter",
-            SLASH_REGISTRY.len() + 2
-        )));
+        assert_eq!(plain(&all[0]), "results");
+        assert_eq!(picker.matches.len(), SLASH_REGISTRY.len() + 2);
         assert!(
             matches!(picker.matches.last(), Some(Entry::Skill(found)) if found.name == "release-notes")
         );
@@ -1778,6 +1410,46 @@ mod tests {
         );
         // Commands alone are still `Commands`.
         let only = Picker::open("/he", &[]).expect("a command");
-        assert!(plain(&only.rows(120, 40, 0, PALETTE, true)[0]).starts_with("Commands "));
+        assert!(plain(&only.rows(120, 40, 0, PALETTE, true)[0]).starts_with("commands"));
+    }
+
+    #[test]
+    fn p6_commands_filter_live_and_leave_space_for_hidden_rows() {
+        let mut p = Picker::open("/", &[]).unwrap();
+        let count = p.marked().1;
+        let rows = p.rows(120, 40, 0, PALETTE, true);
+        assert_eq!(plain(&rows[0]), "commands");
+        assert_eq!(plain(&rows[7]), format!("  ↓ {} more", count - 5));
+        let column = summary_column(&rows[2]);
+        for _ in 0..5 {
+            p.apply(PickerAction::Down);
+        }
+        let rows = p.rows(120, 40, 0, PALETTE, true);
+        assert_eq!(summary_column(&rows[2]), column);
+        assert_eq!(plain(&rows[7]), format!("  ↓ {} more", count - 6));
+        for cols in 0..=9 {
+            let rows = p.rows(cols, 40, 0, PALETTE, true);
+            assert!(rows
+                .iter()
+                .all(|s| cells(s) <= usize::from(cols.saturating_sub(1))));
+        }
+    }
+
+    #[test]
+    fn p6_mdl_selects_model_at_two_widths() {
+        let mut p = Picker::open("/mdl", &[]).expect("fx ordered-subsequence match");
+        assert_eq!(p.marked(), (0, 1));
+        assert_eq!(
+            plain(&p.rows(120, 40, 0, PALETTE, true)[2]),
+            "  /model      choose what model and reasoning effort to use      Model"
+        );
+        assert_eq!(
+            plain(&p.rows(48, 24, 0, PALETTE, true)[2]),
+            "  /model  choose what model and reasoni…  Model"
+        );
+        assert_eq!(
+            p.apply(PickerAction::Complete),
+            PickerOutcome::Complete("/model")
+        );
     }
 }

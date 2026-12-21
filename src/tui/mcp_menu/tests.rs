@@ -112,42 +112,29 @@ fn three() -> McpMenu {
 }
 
 #[test]
-fn the_list_is_fxs_picker_working_servers_first_then_the_ones_that_need_attention() {
+fn the_list_shows_servers_needing_attention_first() {
     // `fx-p5-mcp-menu-new-40x120-list.txt`, rows 5-10 and 12.
     let menu = three();
     assert_eq!(
         drawn(&menu, 120),
         [
-            "  MCP servers  3",
-            "\u{203a} fixture                 ready, 1 tool           profile",
-            "  remote                  connecting              profile",
-            "",
-            "  Needs attention  1",
+            "MCP servers",
+            "  Needs attention",
             "  proj                    waiting for approval    project",
+            "",
+            "  fixture                 ready, 1 tool           profile",
+            "  remote                  connecting              profile",
         ]
     );
     assert_eq!(
         menu.key_help(120),
         "\u{2191}\u{2193} navigate     enter open     esc close"
     );
-    // The selected row bold 255 with `› `, the others dim; a status that
-    // needs the person 255, not bold (`-list.ansi`).
     let rows = menu.rows(120, 6, PALETTE);
-    assert!(
-        rows[1].starts_with("\u{1b}[1;38;5;255m\u{203a} fixture"),
-        "{:?}",
-        rows[1]
-    );
-    assert!(
-        rows[2].starts_with("\u{1b}[38;5;245m  remote"),
-        "{:?}",
-        rows[2]
-    );
-    assert!(
-        rows[5].contains("\u{1b}[38;5;255mwaiting for approval"),
-        "{:?}",
-        rows[5]
-    );
+    assert!(rows[2].starts_with("\u{1b}[1;38;5;255m  proj"), "{rows:?}");
+    assert!(rows[2].contains("\u{1b}[38;5;255mwaiting for approval"));
+    assert!(rows[4].starts_with("\u{1b}[38;5;245m  fixture"));
+    assert!(rows[5].starts_with("\u{1b}[38;5;245m  remote"));
 }
 
 #[test]
@@ -157,9 +144,9 @@ fn no_servers_points_to_add_and_its_hint_only_closes() {
     assert_eq!(
         drawn(&menu, 120),
         [
-            "  MCP servers  none yet",
-            "  Add one with /mcp add NAME URL",
-            "           or /mcp add NAME -- COMMAND",
+            "MCP servers",
+            "  no MCP servers.",
+            "  add one with /mcp add NAME URL or /mcp add NAME -- COMMAND.",
         ]
     );
     assert_eq!(menu.key_help(120), "esc close");
@@ -178,8 +165,8 @@ fn no_servers_points_to_add_and_its_hint_only_closes() {
     assert_eq!(
         drawn(&one, 120),
         [
-            "  MCP servers  1",
-            "\u{203a} fixture                 ready, 1 tool           profile",
+            "MCP servers",
+            "  fixture                 ready, 1 tool           profile",
             "  1 config note: /mcp list shows it",
         ]
     );
@@ -193,8 +180,8 @@ fn the_filter_keeps_matching_names_and_says_when_none_match() {
     assert_eq!(
         drawn(&menu, 120),
         [
-            "  MCP servers  2 of 3",
-            "\u{203a} fixture                 ready, 1 tool           profile",
+            "MCP servers",
+            "  fixture                 ready, 1 tool           profile",
             "  remote                  connecting              profile",
         ]
     );
@@ -202,19 +189,13 @@ fn the_filter_keeps_matching_names_and_says_when_none_match() {
     assert_eq!(
         drawn(&menu, 120),
         [
-            "  MCP servers  1 of 3",
-            "  Needs attention  1",
-            "\u{203a} proj                    waiting for approval    project",
+            "MCP servers",
+            "  Needs attention",
+            "  proj                    waiting for approval    project",
         ]
     );
     menu.set_filter("zz\u{1b}[2J");
-    assert_eq!(
-        drawn(&menu, 120),
-        [
-            "  MCP servers  0 of 3",
-            "  No server matches \"zz\\x1b[2J\""
-        ]
-    );
+    assert_eq!(drawn(&menu, 120), ["MCP servers", "  no matching servers."]);
     // Nothing to open, so Enter opens nothing.
     assert_eq!(menu.press(Key::Enter), Effect::None);
     assert_eq!(menu.screen(), Screen::List);
@@ -223,35 +204,35 @@ fn the_filter_keeps_matching_names_and_says_when_none_match() {
 #[test]
 fn down_follows_the_groups_and_the_selection_is_kept_by_name() {
     let mut menu = three();
+    let marked = |menu: &McpMenu| {
+        let (rows, _) = menu.listed();
+        rows[menu.selected_index(&rows).unwrap()].name.clone()
+    };
+    assert_eq!(marked(&menu), "proj");
+    menu.press(Key::Down);
+    assert_eq!(marked(&menu), "fixture");
     menu.press(Key::Down);
     menu.press(Key::Down);
-    assert!(drawn(&menu, 120)[5].starts_with("\u{203a} proj"));
-    // The last row stays the last: no wrap.
-    menu.press(Key::Down);
-    assert!(drawn(&menu, 120)[5].starts_with("\u{203a} proj"));
-    // A read that drops a server above keeps proj selected.
-    menu.take(vec![ready("fixture"), pending("proj")], 0);
-    let rows = drawn(&menu, 120);
-    assert!(
-        rows.iter().any(|row| row.starts_with("\u{203a} proj")),
-        "{rows:?}"
-    );
+    assert_eq!(marked(&menu), "remote");
+    assert!(menu.rows(120, 6, PALETTE)[5].starts_with(&format!("{}  remote", PALETTE.subtitle())));
+    menu.take(vec![connecting("remote"), pending("proj")], 0);
+    assert_eq!(marked(&menu), "remote");
     menu.press(Key::Up);
-    assert!(drawn(&menu, 120)[1].starts_with("\u{203a} fixture"));
     menu.press(Key::Up);
-    assert!(drawn(&menu, 120)[1].starts_with("\u{203a} fixture"));
+    assert_eq!(marked(&menu), "proj");
 }
 
 #[test]
 fn a_servers_screen_is_its_facts_its_choices_with_their_commands_and_its_tools() {
     // `-server-fixture`, `-server-fixture-tool`, `-server-fixture-nomatch`.
     let mut menu = three();
+    menu.press(Key::Down);
     menu.press(Key::Enter);
     assert_eq!(menu.screen(), Screen::Server);
     assert_eq!(
         drawn(&menu, 120),
         [
-            "  fixture",
+            "fixture",
             "  runs      /opt/homebrew/bin/bun /scenarios/p5-mcp-stdio.ts",
             "  file      ~/.xfx/mcp.json",
             "  status    ready",
@@ -283,17 +264,17 @@ fn a_servers_screen_is_its_facts_its_choices_with_their_commands_and_its_tools()
     menu.set_filter("zzz");
     let rows = drawn(&menu, 120);
     assert_eq!(rows[6], "\u{203a} Remove        /mcp remove fixture");
-    assert_eq!(rows[8], "  No tools match.");
+    assert_eq!(rows[8], "  no matching tools.");
     assert_eq!(rows.len(), 9);
     menu.set_filter("LEGACY");
     let rows = drawn(&menu, 120);
-    assert_eq!(rows[8], "  Tools 1 of 1");
+    assert_eq!(rows[8], "  Tools 1");
     assert!(rows[9].starts_with("\u{203a} echo"), "{rows:?}");
     // Escape goes back to the list, the selection where it was.
     menu.set_filter("");
     assert_eq!(menu.press(Key::Escape), Effect::None);
     assert_eq!(menu.screen(), Screen::List);
-    assert!(drawn(&menu, 120)[1].starts_with("\u{203a} fixture"));
+    assert!(menu.rows(120, 6, PALETTE)[4].starts_with(&format!("{}  fixture", PALETTE.subtitle())));
 }
 
 #[test]
@@ -301,18 +282,19 @@ fn a_remote_server_still_coming_up_is_loading_its_tools() {
     // `-server-remote`.
     let mut menu = three();
     menu.press(Key::Down);
+    menu.press(Key::Down);
     menu.press(Key::Enter);
     assert_eq!(
         drawn(&menu, 120),
         [
-            "  remote",
+            "remote",
             "  http      http://127.0.0.1:9/mcp",
             "  file      ~/.xfx/mcp.json",
             "  status    connecting",
             "",
             "\u{203a} Remove        /mcp remove remote",
             "",
-            "  Loading tools\u{2026}",
+            "  loading tools\u{2026}",
         ]
     );
     // Its tools arrive with the read that finds it ready.
@@ -327,6 +309,7 @@ fn a_remote_server_still_coming_up_is_loading_its_tools() {
 fn remove_asks_on_its_own_row_and_only_yes_runs_it() {
     // `-remove-inplace`, `-remove-no`, `-remove-cancel`.
     let mut menu = three();
+    menu.press(Key::Down);
     menu.press(Key::Down);
     menu.press(Key::Enter);
     let before = menu.height(120, MAX_ROWS, 30);
@@ -389,13 +372,11 @@ fn remove_asks_on_its_own_row_and_only_yes_runs_it() {
 fn reject_asks_on_its_row_and_approve_keeps_a_screen_that_shows_what_it_trusts() {
     // `-server-proj`, `-reject-inplace`, `-approve-confirm`.
     let mut menu = three();
-    menu.press(Key::Down);
-    menu.press(Key::Down);
     menu.press(Key::Enter);
     assert_eq!(
         drawn(&menu, 120),
         [
-            "  proj",
+            "proj",
             "  runs      /opt/homebrew/bin/bun /scenarios/p5-mcp-stdio.ts",
             "  file      .mcp.json",
             "  status    waiting for approval",
@@ -404,7 +385,7 @@ fn reject_asks_on_its_row_and_approve_keeps_a_screen_that_shows_what_it_trusts()
             "  Reject        /mcp reject proj",
             "  Remove        /mcp remove proj",
             "",
-            "  Its tools show here once you approve it.",
+            "  its tools show here once you approve it.",
         ]
     );
     menu.press(Key::Down);
@@ -431,7 +412,7 @@ fn reject_asks_on_its_row_and_approve_keeps_a_screen_that_shows_what_it_trusts()
     assert_eq!(
         drawn(&menu, 120),
         [
-            "  proj  waiting for approval",
+            "proj · waiting for approval",
             "",
             "  Approve proj for this project? It runs:",
             "    /opt/homebrew/bin/bun /scenarios/p5-mcp-stdio.ts",
@@ -465,7 +446,7 @@ fn an_approval_wraps_what_it_trusts_at_spaces_and_never_cuts_it() {
     assert_eq!(
         drawn(&menu, 48),
         [
-            "  docs  waiting for approval",
+            "docs · waiting for approval",
             "",
             "  Approve docs for this project? It runs:",
             "    node ./scripts/docs-server.js --root .",
@@ -512,7 +493,7 @@ fn an_approval_shows_each_variable_and_header_as_written_its_wrapped_rows_led() 
     assert_eq!(
         drawn(&menu, 60),
         [
-            "  proj  waiting for approval",
+            "proj · waiting for approval",
             "",
             "  Approve proj for this project? It runs:",
             "    /bin/sh server.sh",
@@ -586,8 +567,6 @@ fn a_row_too_long_to_show_is_shortened_saying_so_and_approves_nothing() {
 #[test]
 fn approve_binds_only_the_entry_its_screen_drew_whole() {
     let mut menu = three();
-    menu.press(Key::Down);
-    menu.press(Key::Down);
     menu.press(Key::Enter);
     menu.press(Key::Enter);
     // No frame of it yet: Enter waits for one.
@@ -635,8 +614,6 @@ fn approve_binds_only_the_entry_its_screen_drew_whole() {
 fn an_approved_server_offers_reject_and_remove_and_its_tools_load() {
     // `-approved`, then `-rejected`: fx keeps the tools it loaded.
     let mut menu = three();
-    menu.press(Key::Down);
-    menu.press(Key::Down);
     menu.press(Key::Enter);
     let mut proj = ready("proj");
     proj.source = Source::Workspace;
@@ -645,7 +622,7 @@ fn an_approved_server_offers_reject_and_remove_and_its_tools_load() {
     assert_eq!(
         drawn(&menu, 120),
         [
-            "  proj",
+            "proj",
             "  runs      /opt/homebrew/bin/bun /scenarios/p5-mcp-stdio.ts",
             "  file      .mcp.json",
             "  status    ready",
@@ -678,12 +655,13 @@ fn an_approved_server_offers_reject_and_remove_and_its_tools_load() {
 #[test]
 fn a_server_that_goes_away_takes_its_screen_back_to_the_list() {
     let mut menu = three();
+    menu.press(Key::Down);
     menu.press(Key::Enter);
     menu.press(Key::Enter);
     assert_eq!(menu.screen(), Screen::Confirm(Choice::Remove));
     menu.take(vec![connecting("remote"), pending("proj")], 0);
     assert_eq!(menu.screen(), Screen::List);
-    assert!(drawn(&menu, 120)[1].starts_with("\u{203a} remote"));
+    assert!(menu.rows(120, 5, PALETTE)[2].starts_with(&format!("{}  proj", PALETTE.subtitle())));
 }
 
 #[test]
@@ -694,23 +672,23 @@ fn a_narrow_screen_drops_the_source_column_then_the_commands() {
     assert_eq!(
         drawn(&menu, 60),
         [
-            "  MCP servers  3",
-            "\u{203a} fixture          ready, 1 tool",
-            "  remote           connecting",
-            "",
-            "  Needs attention  1",
+            "MCP servers",
+            "  Needs attention",
             "  proj             waiting for approval",
+            "",
+            "  fixture          ready, 1 tool",
+            "  remote           connecting",
         ]
     );
     assert_eq!(
         drawn(&menu, 48),
         [
-            "  MCP servers  3",
-            "\u{203a} fixture       ready, 1 tool",
-            "  remote        connecting",
-            "",
-            "  Needs attention  1",
+            "MCP servers",
+            "  Needs attention",
             "  proj          waiting for approval",
+            "",
+            "  fixture       ready, 1 tool",
+            "  remote        connecting",
         ]
     );
     assert_eq!(
@@ -719,6 +697,7 @@ fn a_narrow_screen_drops_the_source_column_then_the_commands() {
     );
     assert_eq!(menu.key_help(30), "\u{2191}\u{2193} move  enter open  esc");
     let mut server = three();
+    server.press(Key::Down);
     server.press(Key::Enter);
     assert_eq!(
         drawn(&server, 60)[6],
@@ -756,7 +735,8 @@ fn a_long_tool_list_scrolls_with_the_selection_and_counts_whats_below() {
         "{rows:?}"
     );
     assert!(
-        rows.last().is_some_and(|row| row.ends_with("more below")),
+        rows.last()
+            .is_some_and(|row| row.starts_with("  ↓ ") && row.ends_with(" more")),
         "{rows:?}"
     );
     assert!(!rows.iter().any(|row| row.contains("above")));
@@ -799,11 +779,12 @@ fn every_name_target_error_and_tool_is_spelled_and_a_name_stops_at_its_equals_si
     // The list, the working server's screen on its tool, the project
     // server's screen, its Reject question, and its approval.
     take(&menu);
+    menu.press(Key::Down);
     menu.press(Key::Enter);
     menu.press(Key::Down);
     take(&menu);
     menu.press(Key::Escape);
-    menu.press(Key::Down);
+    menu.press(Key::Up);
     menu.press(Key::Enter);
     take(&menu);
     menu.press(Key::Down);
@@ -864,7 +845,7 @@ fn a_server_that_needs_a_login_says_sign_in_is_unavailable_and_offers_no_login()
     assert_eq!(
         drawn(&menu, 80),
         [
-            "  linear",
+            "linear",
             "  http      http://127.0.0.1:9/mcp",
             "  file      ~/.xfx/mcp.json",
             "  status    needs login",
@@ -959,6 +940,7 @@ fn remove_and_reject_take_no_answer_before_a_frame_painted_the_question() {
     // a burst of Enters in one read never answers one nobody saw.
     let mut menu = three();
     menu.press(Key::Down);
+    menu.press(Key::Down);
     menu.press(Key::Enter);
     menu.press(Key::Enter);
     assert_eq!(menu.screen(), Screen::Confirm(Choice::Remove));
@@ -974,8 +956,6 @@ fn remove_and_reject_take_no_answer_before_a_frame_painted_the_question() {
         Effect::Run(Run::Remove { .. })
     ));
     let mut menu = three();
-    menu.press(Key::Down);
-    menu.press(Key::Down);
     menu.press(Key::Enter);
     menu.press(Key::Down);
     menu.press(Key::Enter);
@@ -993,8 +973,6 @@ fn a_question_whose_server_moved_to_the_other_file_is_cancelled() {
     // gpt6-C: the removal is of the name and the file the question named;
     // a read that finds the name in the other file now cancels it.
     let mut menu = three();
-    menu.press(Key::Down);
-    menu.press(Key::Down);
     menu.press(Key::Enter);
     menu.press(Key::Down);
     menu.press(Key::Down);
@@ -1012,6 +990,7 @@ fn a_question_whose_server_moved_to_the_other_file_is_cancelled() {
 #[test]
 fn up_and_down_on_a_question_leave_its_answer() {
     let mut menu = three();
+    menu.press(Key::Down);
     menu.press(Key::Enter);
     menu.press(Key::Enter);
     let answer = |menu: &McpMenu| {
@@ -1070,8 +1049,6 @@ fn opening_an_approval_again_forgets_the_one_drawn_before() {
     // The approval drawn, Esc, opened again: its Enter waits for a frame of
     // the screen now up, not the one drawn before it.
     let mut menu = three();
-    menu.press(Key::Down);
-    menu.press(Key::Down);
     menu.press(Key::Enter);
     menu.press(Key::Enter);
     drawn(&menu, 120);
@@ -1121,6 +1098,7 @@ fn a_panel_of_the_title_alone_draws_no_question_and_takes_no_answer() {
     // 1` underflowed (a wrap in a release build), every line was composed,
     // the question marked drawn, and `rows` cut it all away but the title.
     let mut menu = three();
+    menu.press(Key::Down);
     menu.press(Key::Down);
     menu.press(Key::Enter);
     menu.press(Key::Enter);
@@ -1184,6 +1162,7 @@ fn a_question_asked_again_waits_for_a_frame_of_its_own() {
     // opus-X pin: asking resets what the last question drew -- Esc does not,
     // so an answer to the second ask would ride on the first one's frame.
     let mut menu = three();
+    menu.press(Key::Down);
     menu.press(Key::Down);
     menu.press(Key::Enter);
     menu.press(Key::Enter);
@@ -1296,4 +1275,43 @@ fn a_name_cut_to_its_ellipsis_alone_is_not_a_question_drawn_whole() {
         matches!(answer, Effect::Run(Run::Remove { .. })),
         "{answer:?}"
     );
+}
+
+#[test]
+fn p6_a_literal_server_beats_an_ordered_name_even_across_groups() {
+    let mut menu = McpMenu::open(
+        vec![ready("alpha"), pending("alpine"), ready("alp")],
+        0,
+        Instant::now(),
+    );
+    menu.set_filter("aln");
+    assert!(drawn(&menu, 120).iter().any(|r| r.contains("alpine")));
+    menu.set_filter("alpi");
+    assert_eq!(menu.listed().0.len(), 1);
+    menu.set_filter("aph");
+    assert_eq!(menu.listed().0[0].name, "alpha");
+    let rows = vec![ready("alpha"), pending("alphabet"), ready("aph")];
+    menu.take_filtered(rows, 0, "aph");
+    assert_eq!(
+        menu.listed()
+            .0
+            .iter()
+            .map(|r| r.name.as_str())
+            .collect::<Vec<_>>(),
+        ["aph"]
+    );
+}
+
+#[test]
+fn p6_delayed_tool_lists_obey_the_current_filter() {
+    let mut menu = McpMenu::open(vec![connecting("remote")], 0, Instant::now());
+    menu.press(Key::Enter);
+    menu.set_filter("nothing-matches");
+    menu.take_filtered(vec![ready("remote")], 0, "nothing-matches");
+    assert_eq!(menu.tool_count(), 0);
+    assert!(drawn(&menu, 120)
+        .iter()
+        .any(|r| r.contains("no matching tools.")));
+    menu.set_filter("");
+    assert_eq!(menu.tool_count(), 1);
 }

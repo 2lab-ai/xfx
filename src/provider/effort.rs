@@ -312,6 +312,33 @@ mod tests {
     }
 
     #[test]
+    fn m23_token_pass_never_buys_fast_and_folded_ids_still_resolve() {
+        let rows = crate::provider::model::parse_gateway_catalog(
+            r#"{"data":[
+            {"id":"v/covered","token_pass":true,"fast_options":[{"type":"toggle"}]},
+            {"id":"v/covered-fast","fast_variant_of":"v/covered"},
+            {"id":"v/missing-fast","fast_variant_of":"v/missing"},
+            {"id":"v/solo","fast_variant_of":"v/solo","token_pass":"true"},
+            {"id":"v/free","fast_variant_of":""},
+            {"id":"v/free-fast","fast_variant_of":"v/free"},
+            {"id":"v/wrong","fast_variant_of":["v/free"]},
+            {"id":"v/plain","fast_options":[{"type":"toggle"}]}
+        ]}"#,
+        )
+        .unwrap();
+        assert!(rows[0].facts.token_pass && !rows[0].facts.fast);
+        assert_eq!(Speed::options(&rows[0]), [Speed::Normal]);
+        assert!(TurnSettings::default().after_fast(Some(&rows[0])).is_none());
+        assert!(rows[1].facts.folded && intrinsic_fast(&rows[1].id));
+        assert!(!rows[2].facts.folded && !rows[5].facts.folded);
+        for index in [3, 4, 6] {
+            assert!(rows[index].facts.fast_variant_of.is_none());
+        }
+        assert!(!rows[3].facts.token_pass);
+        assert!(rows[7].facts.fast);
+    }
+
+    #[test]
     fn a_model_change_turns_the_switches_off_and_a_pick_keeps_what_the_model_offers() {
         let on = TurnSettings {
             effort: Effort::Named("low".to_string()),

@@ -162,15 +162,12 @@ impl ListedSession {
         )
     }
 
-    /// Whether the search finds it (`matchesQuery`).
-    fn matches(&self, query: &str) -> bool {
-        let query = query.trim_matches([' ', '\t', '\r', '\n']);
-        if query.is_empty() {
-            return true;
-        }
-        let query = query.to_ascii_lowercase();
-        self.title().to_ascii_lowercase().contains(&query)
-            || self.workspace.to_ascii_lowercase().contains(&query)
+    fn hit(&self, query: &str) -> Option<super::fuzzy_match::Match> {
+        use super::fuzzy_match::{of, Field};
+        of(
+            query,
+            &[Field::name(self.title()), Field::text(&self.workspace)],
+        )
     }
 }
 
@@ -308,8 +305,10 @@ pub(crate) struct SessionPicker {
     selected: usize,
     /// The first session in view, as the last move left it.
     window_start: usize,
-    /// The composer's text.
-    query: String,
+    // Query text belongs to the composer. Keep search results separately
+    // for the two scopes so switching tabs cannot mix their row indexes.
+    navigation: super::menu_frame::Navigation,
+    hits: [Vec<Option<super::fuzzy_match::Match>>; 2],
     /// Why the last Enter did not resume, and which session it was about.
     failure: Option<(String, ResumeFailure)>,
     /// The session an Enter has asked the runtime for, until it answers. A
@@ -332,7 +331,8 @@ impl SessionPicker {
             load: Load::Loading,
             selected: 0,
             window_start: 0,
-            query: query.to_string(),
+            navigation: super::menu_frame::Navigation::new(query),
+            hits: Default::default(),
             failure: None,
             pending: None,
             page,
@@ -342,8 +342,9 @@ impl SessionPicker {
 
     /// The listing the runtime read, or `None` when it could not read one: its
     /// first page.
-    pub(crate) fn listed(&mut self, listing: Option<Listing>) {
+    pub(crate) fn listed(&mut self, listing: Option<Listing>, query: &str) {
         self.load = listing.map_or(Load::Failed, Load::Ready);
+        self.rebuild(query);
         self.loaded = self.page;
         self.reset();
     }
@@ -352,9 +353,19 @@ impl SessionPicker {
     /// mark back on the first session and forgets a failure that was about the
     /// old one (`setQuery`, `app_session_runtime.zig:513-520`).
     pub(crate) fn set_query(&mut self, query: &str) {
-        if self.query != query {
-            self.query = query.to_string();
+        if self.navigation != super::menu_frame::Navigation::new(query) {
             self.reset();
+        }
+        self.rebuild(query);
+    }
+
+    fn rebuild(&mut self, query: &str) {
+        self.navigation = super::menu_frame::Navigation::new(query);
+        if let Load::Ready(listing) = &self.load {
+            self.hits = [&listing.current, &listing.all]
+                .map(|sessions| sessions.iter().map(|session| session.hit(query)).collect());
+        } else {
+            self.hits = Default::default();
         }
     }
 
@@ -495,10 +506,13 @@ impl SessionPicker {
 
     /// What the picker lists: the loaded sessions the search finds.
     fn items(&self) -> Vec<&ListedSession> {
-        self.scope_sessions()
-            .iter()
-            .take(self.loaded)
-            .filter(|session| session.matches(&self.query))
+        let sessions = self.scope_sessions();
+        let hits = &self.hits[usize::from(self.scope == Scope::All)];
+        let count = self.loaded.min(sessions.len());
+        let filter = super::fuzzy_match::Filter::new(|i: usize| hits[i], count);
+        (0..count)
+            .filter(|&i| filter.keeps(i))
+            .map(|i| &sessions[i])
             .collect()
     }
 
@@ -820,7 +834,7 @@ fn title_row(
     let content = width.saturating_sub(1);
     let available = content.saturating_sub(prefix + COLUMN_GAP + metadata);
     let show_metadata = metadata > 0 && available >= MINIMUM_TITLE_COLUMN;
-    let measured = columns.title.max(cells(&title));
+    let measured = columns.title.max(cells(&title)).min(60);
     let title_col = if show_metadata {
         measured.min(available)
     } else {
@@ -1030,7 +1044,7 @@ mod tests {
 
     fn ready(listing: Listing) -> SessionPicker {
         let mut picker = SessionPicker::open("", page_for(40));
-        picker.listed(Some(listing));
+        picker.listed(Some(listing), "");
         picker
     }
 
@@ -1091,7 +1105,7 @@ mod tests {
         // band of fourteen rows -- the header, the gap, eleven sessions and
         // `↓ Load more`.
         let mut picker = SessionPicker::open("", page_for(24));
-        picker.listed(Some(many(18)));
+        picker.listed(Some(many(18)), "");
         let rows = texts(&picker, 14);
         assert_eq!(rows.len(), 14);
         assert!(
@@ -1163,7 +1177,7 @@ mod tests {
         ]) {
             session.title = Some(format!("question {word}"));
         }
-        picker.listed(Some(listing));
+        picker.listed(Some(listing), "");
         picker.set_query("ve");
         let rows = texts(&picker, 14);
         assert!(rows[0].starts_with("Sessions 5 "), "{rows:?}");
@@ -1196,7 +1210,7 @@ mod tests {
         {
             session.title = Some(title.to_string());
         }
-        picker.listed(Some(listing));
+        picker.listed(Some(listing), "alpha");
         let visible = picker.visible_items(14);
         picker.step(true, visible);
         assert!(picker.on_load_more());
@@ -1229,7 +1243,7 @@ mod tests {
             )
         );
         assert_eq!(rows[1], "");
-        let gap = |title: &str| " ".repeat(62 + 4 - title.len());
+        let gap = |title: &str| " ".repeat(60 + 4 - title.len());
         assert_eq!(
             rows[2],
             format!(
@@ -1246,7 +1260,7 @@ mod tests {
         );
         assert_eq!(
             plain(&rows[4]),
-            "  Renamed alpha session with a much longer title than the others    work \u{b7} now \u{b7} 1 turn"
+            "  Renamed alpha session with a m… longer title than the others    work \u{b7} now \u{b7} 1 turn"
         );
         assert_eq!(picker.height(40, 0), 5);
     }
@@ -1313,7 +1327,7 @@ mod tests {
         // in the other workspace: a wider workspace, an age right-aligned in
         // its column, a plural.
         assert_eq!(picker.selected().as_deref(), Some("c"));
-        let title = |text: &str| " ".repeat(62 + 4 - text.len());
+        let title = |text: &str| " ".repeat(60 + 4 - text.len());
         assert_eq!(
             plain(&rows[2]),
             format!(
@@ -1399,7 +1413,7 @@ mod tests {
         );
         assert_eq!(loading.selected(), None);
         let mut failed = SessionPicker::open("", page_for(40));
-        failed.listed(None);
+        failed.listed(None, "");
         assert_eq!(
             plain(&failed.rows(120, 22, PALETTE)[2]),
             "  Unable to load sessions."
@@ -1552,5 +1566,22 @@ mod tests {
             Some(SessionAction::Close)
         );
         assert_eq!(SessionAction::of(Action::Backspace), None);
+    }
+
+    #[test]
+    fn a_listing_uses_the_latest_query_and_prefers_literal_hits() {
+        let mut picker = SessionPicker::open("old", 10);
+        picker.set_query("mdl");
+        let mut listing = three();
+        listing.current[0].title = Some("model".to_owned());
+        listing.current[1].title = Some("mdl settings".to_owned());
+        picker.listed(Some(listing), "mdl");
+        assert_eq!(picker.items().len(), 1);
+        assert_eq!(picker.selected().as_deref(), Some("b"));
+        picker.set_query("mdel");
+        assert_eq!(picker.items().len(), 1);
+        assert_eq!(picker.selected().as_deref(), Some("c"));
+        picker.set_query("xwk");
+        assert!(picker.items().is_empty(), "a workspace is prose");
     }
 }

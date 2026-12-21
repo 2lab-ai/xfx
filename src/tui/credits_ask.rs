@@ -118,10 +118,21 @@ impl Asks {
                 balance,
                 used,
                 plan,
+                token_pass,
             } => Answer::Credits {
                 balance: balance.map(inert),
                 used: used.map(inert),
                 plan: plan.map(inert),
+                token_pass: match token_pass {
+                    crate::credits::TokenPass::Active {
+                        remaining,
+                        resets_at,
+                    } => crate::credits::TokenPass::Active {
+                        remaining: remaining.map(inert),
+                        resets_at: resets_at.map(inert),
+                    },
+                    other => other,
+                },
             },
         })
     }
@@ -138,6 +149,10 @@ mod tests {
             balance: Some("4\u{1b}[2J2".to_string()),
             used: Some("1\n2".to_string()),
             plan: None,
+            token_pass: crate::credits::TokenPass::Active {
+                remaining: Some("12\u{1b}".to_string()),
+                resets_at: Some("2026\u{7}".to_string()),
+            },
         });
         assert_eq!(
             asks.finished(),
@@ -145,6 +160,10 @@ mod tests {
                 balance: Some("4 [2J2".to_string()),
                 used: Some("1\n2".to_string()),
                 plan: None,
+                token_pass: crate::credits::TokenPass::Active {
+                    remaining: Some("12 ".to_string()),
+                    resets_at: Some("2026 ".to_string()),
+                },
             })
         );
         asks.deliver(Answer::Failed("HTTP 500: \u{7}".to_string()));
