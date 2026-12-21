@@ -6165,7 +6165,7 @@ fn every_slash_command_is_answered_by_the_session_rather_than_by_the_model() {
     on_screen(
         &session,
         (24, 80),
-        &["tab provider", "Unable to load models."],
+        &["tab provider", "  unable to load models."],
         &[],
     );
     // Escape takes it down; the hint row painted back is what says it settled,
@@ -6400,7 +6400,7 @@ fn a_slash_word_opens_a_menu_that_completes_without_taking_the_caret() {
     on_screen(
         &session,
         (24, 80),
-        &["tab provider", "Unable to load models."],
+        &["tab provider", "  unable to load models."],
         &[],
     );
     session.type_bytes(&[0x1b]);
@@ -11516,7 +11516,7 @@ fn a_bare_model_on_the_gateway_lists_its_catalog_asked_with_the_turns_key() {
         &session,
         (40, 120),
         &[
-            "Models 4  [All]  Anthropic  OpenAI  xAI  Others",
+            "models   < All >  Anthropic  OpenAI  xAI  Others",
             "  openai/gpt-6-astra       400K context \u{b7} 128K output \u{b7} Fast \u{b7} Ultra",
             "  anthropic/claude-opus-5  1M context \u{b7} 64K output \u{b7} Fast",
             "Note: Gateway catalog is authenticated with an API key",
