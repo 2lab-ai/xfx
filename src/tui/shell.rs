@@ -106,7 +106,7 @@ use super::hydration::{Ending, HydratedStep, HydratedTurn, Hydration};
 use super::image_paths;
 use super::info_panel::{self, MenuAction as InfoAction};
 use super::inline_completion;
-use super::input::{Action, Decoder, Delivery, Input};
+use super::input::{Action, Decoder, Delivery, FeatureAction, Input, Key, KeyReport};
 use super::layout::{self, Geometry};
 use super::mcp_args::{self, McpArgs};
 use super::model_column::{self, Chosen, Column, Edit as ColumnEdit, Known};
@@ -7149,6 +7149,27 @@ impl Shell {
     /// -- and Escape closes it. Anything else goes on to the composer, where
     /// an edit closes it too ([`Self::amended`]).
     fn offer_to_effort(&mut self, event: &Input) -> bool {
+        if let Some(menu) = self.effort_menu.as_mut() {
+            match event {
+                Input::Text(character) if !character.is_control() => {
+                    let mut query = menu.query().to_string();
+                    query.push(*character);
+                    if menu.set_query(&query) {
+                        self.render.request(Reason::Modal);
+                    }
+                    return true;
+                }
+                Input::Action(Action::Backspace) => {
+                    let mut query = menu.query().to_string();
+                    if query.pop().is_some() {
+                        menu.set_query(&query);
+                        self.render.request(Reason::Modal);
+                    }
+                    return true;
+                }
+                _ => {}
+            }
+        }
         let Input::Action(action) = event else {
             return false;
         };
@@ -8460,6 +8481,31 @@ impl Shell {
     /// details; `r` fetches unless a fetch is in flight; Escape goes back from
     /// the details, then closes (`:2825-2832`). Everything else is swallowed.
     fn offer_to_usage(&mut self, event: Input) {
+        if let Some(screen) = self.usage_menu.as_mut() {
+            match event {
+                Input::Text(character) if !character.is_control() => {
+                    let mut query = screen.query().to_string();
+                    query.push(character);
+                    if screen.set_query(&query) {
+                        self.render.request(Reason::Modal);
+                    }
+                    return;
+                }
+                Input::Action(Action::Backspace) => {
+                    let mut query = screen.query().to_string();
+                    if query.pop().is_some() {
+                        if query.is_empty() {
+                            screen.clear_query();
+                        } else {
+                            screen.set_query(&query);
+                        }
+                        self.render.request(Reason::Modal);
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
         let request = match event {
             Input::Action(action) => UsageAction::of_action(action),
             Input::Text(character) => UsageAction::of_text(character),
@@ -11246,10 +11292,17 @@ impl Shell {
     pub(crate) fn route_read(&mut self, bytes: &[u8]) {
         let now = Instant::now();
         let mut events = Vec::new();
+        let mut reports = Vec::new();
         for byte in bytes {
-            self.decoder.feed(*byte, now, &mut events);
+            let report = self.decoder.feed(*byte, now, &mut events);
+            if report.action.is_some() || report.chord.is_some() {
+                reports.push(report);
+            }
         }
         self.consume(events, now);
+        for report in reports {
+            self.handle_key_report(report);
+        }
     }
 
     /// The terminal has nothing more to read: the delivery the reads since the
@@ -12877,6 +12930,61 @@ impl Shell {
     }
 
     /// [`Self::consume`]'s inputs, one by one.
+    /// Applies decoder metadata after ordinary events, while keeping modal
+    /// ownership authoritative. A feature chord never leaks through a prompt,
+    /// picker, transcript or approval surface.
+    fn handle_key_report(&mut self, report: KeyReport) {
+        if self.usage_menu.is_some()
+            && report.chord.is_some_and(|chord| {
+                chord.ctrl
+                    && !chord.alt
+                    && !chord.shift
+                    && !chord.super_key
+                    && chord.key == Key::Char(b'r')
+            })
+        {
+            self.usage.refresh();
+            self.install_usage_snapshot();
+            return;
+        }
+        if report.action != Some(FeatureAction::CycleEffort) || !self.composer_feature_focus() {
+            return;
+        }
+        let Some(entry) = self.catalog_row(&self.model).cloned() else {
+            return;
+        };
+        let levels = effort_menu::offered(&entry);
+        if levels.is_empty() {
+            return;
+        }
+        let current = levels
+            .iter()
+            .position(|level| level == &self.settings.effort)
+            .unwrap_or(0);
+        self.set_effort(levels[(current + 1) % levels.len()].clone());
+    }
+
+    fn composer_feature_focus(&self) -> bool {
+        self.ask.is_none()
+            && !self.asking()
+            && self.rule_confirm.is_none()
+            && self.statusline_menu.is_none()
+            && self.info_panel.is_none()
+            && self.usage_menu.is_none()
+            && self.workspace_menu.is_none()
+            && self.mcp_menu.is_none()
+            && self.help_menu.is_none()
+            && self.settings_menu.is_none()
+            && self.model_menu.is_none()
+            && self.effort_menu.is_none()
+            && !self.full.is_open()
+            && self.picker.is_none()
+            && self.file_picker.is_none()
+            && self.sessions.is_none()
+            && self.provider_picker.is_none()
+            && self.mcp_args.is_none()
+    }
+
     fn consume_inputs(&mut self, events: Vec<Input>, now: Instant) {
         for event in events {
             // After every input, the one before this included: a `C-p` flow
@@ -36619,7 +36727,7 @@ mod tests {
                 .iter()
                 .map(|row| visible_text(row))
                 .collect::<Vec<_>>(),
-            ["Models 0  [All]", "", "Loading models\u{2026}"]
+            ["models   < All >", "", "  loading models\u{2026}"]
         );
         assert!(
             shell.sent.try_recv().is_err(),
@@ -37053,10 +37161,10 @@ mod tests {
         assert_eq!(
             rows,
             [
-                "Models 2  [All]  Anthropic  Others",
+                "models   < All >",
                 "",
-                "  vendor/one               400K context",
-                "  anthropic/claude-opus-5  1M context",
+                "  vendor/one                400K context",
+                "  anthropic/claude-opus-5     1M context",
             ]
         );
         assert_eq!(
@@ -37091,20 +37199,17 @@ mod tests {
         // Tab is the next vendor and re-solves the band for one row.
         shell.route_bytes(b"\t");
         let rows: Vec<String> = menu(&shell).iter().map(|row| visible_text(row)).collect();
-        assert_eq!(rows[0], "Models 1  All  [Anthropic]  Others");
-        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0], "models   < Anthropic >");
+        assert_eq!(rows.len(), 4);
         // Shift-Tab goes back.
         shell.route_bytes(b"\x1b[Z");
-        assert_eq!(
-            visible_text(&menu(&shell)[0]),
-            "Models 2  [All]  Anthropic  Others"
-        );
+        assert_eq!(visible_text(&menu(&shell)[0]), "models   < All >");
 
         // Typing is the search, and opens no completion menu.
         shell.route_bytes(b"opus");
         assert!(shell.picker.is_none());
         let rows: Vec<String> = menu(&shell).iter().map(|row| visible_text(row)).collect();
-        assert_eq!(rows[0], "Models 1  [All]  Anthropic  Others");
+        assert_eq!(rows[0], "models   < All >");
 
         // Enter uses the marked row, by its exact id, and the menu and its
         // search go. The row lists no levels, so the change is made at once
@@ -37154,7 +37259,7 @@ mod tests {
             retry_at: failed_long_ago(),
         });
         let rows: Vec<String> = menu(&shell).iter().map(|row| visible_text(row)).collect();
-        assert_eq!(rows, ["Models 0  [All]", "", "Unable to load models."]);
+        assert_eq!(rows, ["models   < All >", "", "  unable to load models."]);
 
         // A catalog that arrives fills it, the note under it -- the fixture's
         // environment has no key, so there is none to name.
@@ -37164,7 +37269,7 @@ mod tests {
             entries: vec![entry("one", None, &[])],
         });
         let rows: Vec<String> = menu(&shell).iter().map(|row| visible_text(row)).collect();
-        assert_eq!(rows, ["Models 1  [All]", "", "  vendor/one"]);
+        assert_eq!(rows, ["models   < All >", "", "  vendor/one"]);
 
         // An empty one says so.
         shell.apply(UiEvent::CatalogLoaded {
@@ -37173,7 +37278,7 @@ mod tests {
             entries: Vec::new(),
         });
         let rows: Vec<String> = menu(&shell).iter().map(|row| visible_text(row)).collect();
-        assert_eq!(rows, ["Models 0  [All]", "", "No models available."]);
+        assert_eq!(rows, ["models   < All >", "", "  no models."]);
         assert!(
             shell.document().is_empty(),
             "the menu's answers went to the document"
@@ -37210,7 +37315,7 @@ mod tests {
         );
         assert_eq!(shell.work.queued(), 0, "the ask waits behind the turn");
         let rows: Vec<String> = menu(&shell).iter().map(|row| visible_text(row)).collect();
-        assert_eq!(rows[2], "Loading models…", "{rows:?}");
+        assert_eq!(rows[2], "  loading models…", "{rows:?}");
         // The turn still running, the answer lands.
         shell.apply(UiEvent::CatalogLoaded {
             due: CatalogDue::at(catalog_now() + crate::provider::model::REFRESH_INTERVAL),
@@ -37218,7 +37323,7 @@ mod tests {
             entries: vec![entry("one", None, &[])],
         });
         let rows: Vec<String> = menu(&shell).iter().map(|row| visible_text(row)).collect();
-        assert_eq!(rows, ["Models 1  [All]", "", "  vendor/one"]);
+        assert_eq!(rows, ["models   < All >", "", "  vendor/one"]);
         assert!(shell.activity.working(), "the turn ended meanwhile");
     }
 
@@ -37238,11 +37343,11 @@ mod tests {
         assert_eq!(
             rows,
             [
-                "Models 1  [All]",
+                "models   < All >",
                 "",
                 "  vendor/one",
                 "",
-                "Note: Gateway catalog is authenticated with an API key",
+                "  Note: Gateway catalog is authenticated with an API key",
             ]
         );
         // A llmux catalog has no note.
@@ -38322,7 +38427,7 @@ mod tests {
         });
         assert_eq!(
             visible_text(&menu(&shell)[2]),
-            "Could not reach AI Gateway; xfx retries automatically."
+            "  Could not reach AI Gateway; xfx retries automatically."
         );
         shell.route_bytes(&[0x1b]);
         shell.settle_input(Instant::now() + Decoder::ESC_TIMEOUT);
@@ -38354,9 +38459,9 @@ mod tests {
         assert_eq!(
             rows,
             [
-                "Models 0  [All]",
+                "models   < All >",
                 "",
-                "Could not reach AI Gateway; xfx retries automatically."
+                "  Could not reach AI Gateway; xfx retries automatically."
             ]
         );
         assert!(
@@ -38375,7 +38480,7 @@ mod tests {
             Some(TurnControl::Catalog(CatalogAsk::MENU))
         );
         let rows: Vec<String> = menu(&shell).iter().map(|row| visible_text(row)).collect();
-        assert_eq!(rows[2], "Loading models…", "{rows:?}");
+        assert_eq!(rows[2], "  loading models…", "{rows:?}");
     }
 
     #[test]
@@ -47548,9 +47653,9 @@ mod tests {
         assert_eq!(
             rows,
             [
-                "Models 2  [All]",
+                "models   < All >",
                 "",
-                "  vendor/fable  1M context",
+                "  vendor/fable   1M context",
                 "  vendor/plain",
             ]
         );
@@ -54621,16 +54726,17 @@ mod tests {
     }
 
     #[test]
-    fn an_edit_closes_the_effort_menu_and_the_edit_stands() {
-        // `fx-p5-effort-fork-effort-menu-40x120-menu-edit`: `x` typed over
-        // the menu is in the composer, and the menu is gone.
+    fn an_edit_filters_the_effort_menu_and_keeps_the_editable_query() {
+        // M2-4 keeps typed effort text as the menu's shared Filter query.
         let root = tempfile::tempdir().expect("a root");
         let mut shell = effort_shell(root.path());
         shell.route_bytes(b"/effort\r");
         shell.route_bytes(b"x");
-        assert!(shell.effort_menu.is_none());
-        assert_eq!(shell.editor.text(), "x");
-        assert!(menu(&shell).is_empty(), "{:?}", menu(&shell));
+        assert_eq!(
+            shell.effort_menu.as_ref().map(|menu| menu.query()),
+            Some("x")
+        );
+        assert!(!menu(&shell).is_empty(), "effort filter stayed closed");
         // A paste is an edit too.
         shell.route_bytes(b"\x15/effort\r");
         pasted(&mut shell, "y");
@@ -55565,7 +55671,7 @@ mod tests {
         escape(&mut shell);
         assert!(shell.settings_menu.is_none());
         assert!(matches!(shell.slot(), Some(Slot::Models(_))));
-        assert!(menu(&shell)[0].contains("Models 4"));
+        assert_eq!(visible_text(&menu(&shell)[0]), "models   < All >");
     }
 
     #[test]
@@ -62034,7 +62140,7 @@ mod tests {
         let mut shell = harness_shell();
         shell.route_bytes(b"/model\r");
         let rows: Vec<String> = menu(&shell).iter().map(|row| visible_text(row)).collect();
-        assert!(rows[0].starts_with("Models 4 "), "{rows:?}");
+        assert!(rows[0].starts_with("models   < All >"), "{rows:?}");
         assert!(
             rows.iter().any(|row| row.contains("openai/gpt-6-astra")),
             "{rows:?}"
@@ -62066,9 +62172,9 @@ mod tests {
         assert_eq!(
             rows,
             [
-                "Models 0  [All]",
+                "models   < All >",
                 "",
-                "Could not reach AI Gateway; xfx retries automatically."
+                "  Could not reach AI Gateway; xfx retries automatically."
             ]
         );
         assert_eq!(
@@ -62087,7 +62193,7 @@ mod tests {
         shell.route_bytes(b"/model\r");
         assert_eq!(catalog_asks(&mut shell), [("menu", true)]);
         let rows: Vec<String> = menu(&shell).iter().map(|row| visible_text(row)).collect();
-        assert_eq!(rows[2], "Loading models…", "{rows:?}");
+        assert_eq!(rows[2], "  loading models…", "{rows:?}");
     }
 
     #[test]
@@ -62106,7 +62212,7 @@ mod tests {
             .iter()
             .map(|row| visible_text(row).trim_end().to_string())
             .collect();
-        assert!(rows[0].starts_with("Models 4 "), "{rows:?}");
+        assert!(rows[0].starts_with("models   < All >"), "{rows:?}");
         for id in [
             "openai/gpt-6-astra",
             "anthropic/claude-opus-5",
@@ -62120,7 +62226,7 @@ mod tests {
         }
         assert_eq!(
             rows.last().map(String::as_str),
-            Some("Could not reach AI Gateway; xfx retries automatically."),
+            Some("  Could not reach AI Gateway; xfx retries automatically."),
             "{rows:?}"
         );
     }
@@ -62169,11 +62275,11 @@ mod tests {
         shell.route_bytes(b"/model\r");
         assert_eq!(catalog_asks(&mut shell), [("menu", true)]);
         let rows: Vec<String> = menu(&shell).iter().map(|row| visible_text(row)).collect();
-        assert_eq!(rows[2], "Loading models…", "{rows:?}");
+        assert_eq!(rows[2], "  loading models…", "{rows:?}");
         shell.apply(unread_at(Some(CatalogRetry::Runtime), catalog_now()));
         let rows: Vec<String> = menu(&shell).iter().map(|row| visible_text(row)).collect();
         assert_eq!(
-            rows[2], "Could not refresh model catalog; xfx retries automatically.",
+            rows[2], "  Could not refresh model catalog; xfx retries automatically.",
             "{rows:?}"
         );
         assert!(
@@ -62667,11 +62773,11 @@ mod tests {
                 .map(str::to_string)
         };
         for (what, retry, says) in [
-            ("past 16 MiB", None, "Unable to load models."),
+            ("past 16 MiB", None, "  unable to load models."),
             (
                 "stalled to its deadline",
                 Some(CatalogRetry::Unreachable),
-                "Could not reach AI Gateway; xfx retries automatically.",
+                "  Could not reach AI Gateway; xfx retries automatically.",
             ),
         ] {
             // The menu's first read fails; the next one loads.
@@ -62683,7 +62789,7 @@ mod tests {
                 retry_at: failed_long_ago(),
             });
             let rows: Vec<String> = menu(&shell).iter().map(|row| visible_text(row)).collect();
-            assert_eq!(rows, ["Models 0  [All]", "", says], "{what}");
+            assert_eq!(rows, ["models   < All >", "", says], "{what}");
             shell.route_bytes(b"gpt5");
             shell.apply(loaded(ids(&first)));
             assert_eq!(
@@ -62987,5 +63093,111 @@ mod tests {
             }
             self.consume(events, now);
         }
+    }
+
+    fn ctrl_t() -> KeyReport {
+        KeyReport {
+            chord: Some(crate::tui::input::Chord {
+                key: Key::Char(b't'),
+                ctrl: true,
+                alt: false,
+                shift: false,
+                super_key: false,
+            }),
+            action: Some(FeatureAction::CycleEffort),
+        }
+    }
+
+    fn ctrl_r() -> KeyReport {
+        KeyReport {
+            chord: Some(crate::tui::input::Chord {
+                key: Key::Char(b'r'),
+                ctrl: true,
+                alt: false,
+                shift: false,
+                super_key: false,
+            }),
+            action: None,
+        }
+    }
+
+    fn model(id: &str) -> CatalogEntry {
+        CatalogEntry {
+            id: id.to_string(),
+            aliases: Vec::new(),
+            name: None,
+            efforts: vec!["low".into(), "high".into()],
+            max_context: None,
+            facts: Default::default(),
+        }
+    }
+
+    #[test]
+    fn sh_m2_ctrl_t_cycles_effort_only_at_the_composer() {
+        let mut fixture = shell(24, 80);
+        fixture.apply(UiEvent::CatalogLoaded {
+            due: CatalogDue::at(catalog_now() + crate::provider::model::REFRESH_INTERVAL),
+            provider: ProviderId::Gateway,
+            entries: vec![model("fake/model-a")],
+        });
+        fixture.model = "fake/model-a".into();
+        assert!(
+            fixture.catalog_row("fake/model-a").is_some(),
+            "catalog row missing"
+        );
+        assert_eq!(
+            effort_menu::offered(fixture.catalog_row("fake/model-a").unwrap()).len(),
+            3
+        );
+        let before = fixture.settings.effort.clone();
+        fixture.handle_key_report(ctrl_t());
+        assert_ne!(fixture.settings.effort, before);
+        let changed = fixture.settings.effort.clone();
+        let entry = fixture
+            .catalog_row("fake/model-a")
+            .expect("catalog row")
+            .clone();
+        fixture.effort_menu = effort_menu::EffortMenu::open(
+            ProviderId::Gateway,
+            "fake/model-a",
+            &entry,
+            &fixture.settings.effort,
+        );
+        fixture.model_menu = Some(ModelMenu::loading(""));
+        fixture.handle_key_report(ctrl_t());
+        assert_eq!(fixture.settings.effort, changed);
+        fixture.model_menu = None;
+        fixture.open_full_transcript();
+        fixture.handle_key_report(ctrl_t());
+        assert_eq!(fixture.settings.effort, changed);
+    }
+
+    #[test]
+    fn sh_m2_ctrl_r_refreshes_usage_only_when_usage_owns_focus() {
+        let mut fixture = shell(24, 80);
+        fixture.usage_menu = Some(UsageScreen::open(
+            fixture.usage_period,
+            fixture.usage.snapshot(),
+        ));
+        fixture.handle_key_report(ctrl_r());
+        assert!(fixture.usage_menu.is_some());
+        fixture.usage_menu = None;
+        fixture.handle_key_report(ctrl_r());
+        assert!(fixture.usage_menu.is_none());
+    }
+
+    #[test]
+    fn sh_m2_usage_text_and_backspace_update_query_without_touching_composer() {
+        let mut fixture = shell(24, 80);
+        fixture.usage_menu = Some(UsageScreen::open(
+            fixture.usage_period,
+            fixture.usage.snapshot(),
+        ));
+        fixture.offer_to_usage(Input::Text('g'));
+        fixture.offer_to_usage(Input::Text('p'));
+        assert_eq!(fixture.usage_menu.as_ref().unwrap().query(), "gp");
+        fixture.offer_to_usage(Input::Action(Action::Backspace));
+        assert_eq!(fixture.usage_menu.as_ref().unwrap().query(), "g");
+        assert_eq!(fixture.editor.text(), "");
     }
 }
