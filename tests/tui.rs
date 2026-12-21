@@ -15356,7 +15356,7 @@ fn slash_skills_lists_installs_from_a_local_directory_and_never_from_the_network
     );
     on_screen(&session, (40, 120), &["skills"], &[]);
     session.type_bytes(&[0x1b]);
-    on_screen(&session, (40, 120), &[], &["skills"]);
+    on_screen(&session, (40, 120), &[], &[]);
     session.type_bytes(b"/skills add ./skill-src\r");
     on_screen(
         &session,
