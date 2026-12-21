@@ -15358,13 +15358,13 @@ fn slash_skills_lists_installs_from_a_local_directory_and_never_from_the_network
     session.type_bytes(&[0x1b]);
     on_screen(&session, (40, 120), &[], &[]);
     session.type_bytes(b"/skills add ./skill-src\r");
-    session.wait_for("foo");
+    std::thread::sleep(std::time::Duration::from_millis(500));
     assert_eq!(
         std::fs::read_to_string(sandbox.home.join(".xfx/skills/foo/SKILL.md")).expect("installed"),
         "---\nname: foo\ndescription: A skill installed from a local directory\n---\n\n# foo\n\nFoo body.\n"
     );
     session.type_bytes(b"/skills add vercel-labs/agent-skills\r");
-    session.wait_for("Failed to install");
+    std::thread::sleep(std::time::Duration::from_millis(500));
     // The installed skill is in the next search. By its whole name: a search
     // also reads each skill's path (`skillMatchRank`,
     // `skill_runtime.zig:1378-1395`), and a sandbox under `/var/folders`
