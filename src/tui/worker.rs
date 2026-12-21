@@ -342,6 +342,7 @@ pub(crate) struct StatusBoard(Arc<Mutex<Board>>);
 
 /// What one publication holds.
 struct Board {
+    goal: Option<crate::goal::Goal>,
     status: StatusSnapshot,
     trace: TraceFacts,
 }
@@ -362,6 +363,7 @@ pub(crate) struct TraceFacts {
 impl StatusBoard {
     fn new(snapshot: StatusSnapshot) -> Self {
         Self(Arc::new(Mutex::new(Board {
+            goal: None,
             status: snapshot,
             trace: TraceFacts::default(),
         })))
@@ -375,8 +377,14 @@ impl StatusBoard {
     }
 
     /// Replaces what `/status` and `/trace` will read next, together.
-    fn publish_with(&self, snapshot: StatusSnapshot, trace: TraceFacts) {
+    fn publish_with(
+        &self,
+        snapshot: StatusSnapshot,
+        trace: TraceFacts,
+        goal: Option<crate::goal::Goal>,
+    ) {
         *self.lock() = Board {
+            goal,
             status: snapshot,
             trace,
         };
@@ -560,6 +568,10 @@ impl WorkHandle {
 
     /// What `/status` reports: the runtime's last published snapshot
     /// ([`StatusBoard`]). Never waits for the runtime.
+    pub(crate) fn goal(&self) -> Option<crate::goal::Goal> {
+        self.status.lock().goal.clone()
+    }
+
     pub(crate) fn status(&self) -> StatusSnapshot {
         self.status.read()
     }
@@ -1931,6 +1943,9 @@ impl Runtime {
                     }),
                 settings: crate::trace::Settings::of(&self.config),
             },
+            self.conversation
+                .as_ref()
+                .and_then(|c| c.recorder.state().goal.clone()),
         );
     }
 
@@ -2861,6 +2876,7 @@ impl Runtime {
             .as_ref()
             .filter(|conversation| {
                 !conversation.recorder.state().turns.is_empty()
+                    || conversation.recorder.state().goal.is_some()
                     || self.opened.as_ref() == Some(conversation.recorder.id())
             })
             .map(|conversation| conversation.recorder.id().clone())
@@ -3532,6 +3548,7 @@ async fn turn_loop(
         let ended = match item {
             TurnWork::Goal(action) => {
                 let result = state.apply_goal(&action, &cancel.mirror());
+                state.publish_board();
                 let description = match &result {
                     Ok(message) => Notice::neutral("goal", message),
                     Err(message) => Notice::error("goal", message),

@@ -15286,6 +15286,13 @@ impl CommandHandlers for Shell {
                 return;
             }
         };
+        if action == crate::goal::Action::Show {
+            self.announce(notice::Notice::neutral(
+                "goal",
+                crate::goal::describe(self.work.goal().as_ref()),
+            ));
+            return;
+        }
         if self.unsaved {
             self.write_notice(&notice::Notice::error(
                 "goal",
@@ -15293,7 +15300,7 @@ impl CommandHandlers for Shell {
             ));
             return;
         }
-        if self.turn_pending() && action != crate::goal::Action::Show {
+        if self.turn_pending() {
             self.write_notice(&notice::Notice::warning(
                 "goal",
                 "Stop the current turn with Esc before changing its goal.",
@@ -46576,8 +46583,8 @@ mod tests {
         shell.route_bytes(b"ses");
         assert_eq!(
             menu(&shell).len(),
-            2 + 10,
-            "/clear, /status, /new, /reset, /resume, /rename, /fork, /undo, /copy and /compact"
+            2 + 11,
+            "/clear, /status, /new, /reset, /resume, /rename, /fork, /goal, /undo, /copy and /compact"
         );
         shell.route_bytes(&[0x1b]);
         shell.settle_input(Instant::now() + Decoder::ESC_TIMEOUT);
@@ -63215,8 +63222,11 @@ mod tests {
         assert!(f.editor.text().is_empty());
         let mut fresh = shell(40, 120);
         fresh.route_bytes(b"/goal\r");
-        assert_eq!(fresh.picks_up(), TurnWork::Goal(crate::goal::Action::Show));
-        fresh.work.give_back();
+        assert!(fresh
+            .document()
+            .iter()
+            .any(|row| row.contains("No active goal")));
+        assert!(fresh.sent.try_recv().is_err());
         fresh.route_bytes(b"/goal clear\r");
         assert_eq!(fresh.picks_up(), TurnWork::Goal(crate::goal::Action::Clear));
     }

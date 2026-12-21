@@ -2934,8 +2934,8 @@ mod tests {
         // `/skills`, thirty-two since `/alias`, thirty-three since `/fork`,
         // and thirty-four since `/effort` (fx 0.0.16); `/provider` took
         // `/setup`'s place rather than adding one, and `/models` stays
-        // deferred.
-        assert_eq!(SLASH_COMMANDS.len(), 34);
+        // deferred. The 35th command is the xfx goal extension.
+        assert_eq!(SLASH_COMMANDS.len(), 35);
         let mut sorted = SLASH_COMMANDS.to_vec();
         sorted.sort_unstable();
         sorted.dedup();
@@ -3243,6 +3243,7 @@ mod tests {
                     | "/statusline"
                     | "/sound"
                     | "/rename"
+                    | "/goal"
                     | "/ultrafast"
                     | "/image"
                     | "/images"

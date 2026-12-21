@@ -789,8 +789,8 @@ mod tests {
         assert_eq!(
             found("SESSION"),
             [
-                "/status", "/new", "/reset", "/resume", "/rename", "/fork", "/undo", "/copy",
-                "/compact"
+                "/status", "/new", "/reset", "/resume", "/rename", "/fork", "/goal", "/undo",
+                "/copy", "/compact"
             ]
         );
         // `/clear` by its summary's "processes", as upstream's `ses` finds it
@@ -798,8 +798,8 @@ mod tests {
         assert_eq!(
             found("ses"),
             [
-                "/clear", "/status", "/new", "/reset", "/resume", "/rename", "/fork", "/undo",
-                "/copy", "/compact"
+                "/clear", "/status", "/new", "/reset", "/resume", "/rename", "/fork", "/goal",
+                "/undo", "/copy", "/compact"
             ]
         );
         assert_eq!(found("/version"), ["/version"]);
