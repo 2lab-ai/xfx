@@ -7,6 +7,29 @@ worth stating out loud: **a version number here never encodes closeness to
 upstream `fx`.** What is and is not implemented lives in
 [`docs/parity.md`](docs/parity.md) and nowhere else.
 
+## [0.3.0] - 2026-12-21
+
+This release advances the TUI parity program against fx v0.0.20.
+
+### Added
+
+- Shared menu-frame rendering and live catalog queries for slash, skills, help, settings and sessions.
+- File-picker index fallback for missing relative folders, recent file ordering and files-only indexing caps.
+- Model catalog facts, Token Pass grouping and effort/usage query APIs.
+
+### Changed
+
+- Input handling now preserves delayed bracketed-paste continuations and routes feature chords by focused surface.
+
+### Fixed
+
+- Strict Cargo dep-info evidence now covers relocated Rust 1.100.1 artifacts.
+- Workspace paths named `~` remain literal when selected from the file picker.
+
+### Security
+
+- Terminal output, provider errors, credentials and permission decisions keep fail-closed handling and redaction boundaries.
+
 ## [Unreleased]
 
 ## [0.2.0] - 2026-11-11
