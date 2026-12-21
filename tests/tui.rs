@@ -15359,7 +15359,10 @@ fn slash_skills_lists_installs_from_a_local_directory_and_never_from_the_network
     pty.resize(40, 120);
     let mut session = Session::spawn_without_taking_the_terminal(&pty, tui(&sandbox));
     session.wait_for(READY);
-    session.type_bytes(b"/skills");
+    session.type_bytes(
+        b"/skills
+",
+    );
     on_screen(&session, (40, 120), &["skills"], &[]);
     session.type_bytes(&[0x1b]);
     on_screen(&session, (40, 120), &[], &["skills"]);
