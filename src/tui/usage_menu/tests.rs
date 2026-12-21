@@ -1015,3 +1015,27 @@ fn m24_usage_filter_uses_shared_filter_and_query_clear_restores() {
     assert_eq!(screen.query(), "");
     assert_eq!(screen.filtered_models().len(), 5);
 }
+
+#[test]
+fn sh_m2_filtered_refresh_reconciles_selection_in_display_order() {
+    let mut rows = month_models();
+    let mut f = screen(snapshot(Status::Ready, false, &rows));
+    f.set_query("gpt");
+    assert!(f.move_model(true, 2));
+    assert!(f.open_detail());
+    assert_eq!(f.selected_name().as_deref(), Some("openai/gpt-6.1-sol"));
+    rows.swap(1, 2);
+    f.replace(snapshot(Status::Ready, false, &rows));
+    assert_eq!(f.selected_name().as_deref(), Some("openai/gpt-6.1-sol"));
+    assert!(f.detail);
+    f.clear_query();
+    assert_eq!(f.selected_name().as_deref(), Some("openai/gpt-6.1-sol"));
+    assert!(f.detail);
+    f.set_query("impossible-model-name");
+    assert!(!f.detail);
+    assert!(!f.open_detail());
+    assert!(f
+        .rows(100, 16, PALETTE)
+        .iter()
+        .any(|line| line.contains("No matching models")));
+}

@@ -146,6 +146,7 @@ pub(crate) struct Screen {
     detail: bool,
     snapshot: Snapshot,
     query: String,
+    selected_before_query: Option<String>,
 }
 
 impl Screen {
@@ -160,6 +161,7 @@ impl Screen {
             detail: false,
             snapshot,
             query: String::new(),
+            selected_before_query: None,
         }
     }
 
@@ -183,8 +185,23 @@ impl Screen {
         if self.query == query {
             return false;
         }
+        if self.query.is_empty() && !query.is_empty() {
+            self.selected_before_query = self.selected_name();
+        }
         self.query = query.to_string();
-        self.selected = 0;
+        if query.is_empty() {
+            if let Some(name) = self.selected_before_query.take() {
+                if let Some(index) = self
+                    .filtered_models()
+                    .iter()
+                    .position(|model| model.model == name)
+                {
+                    self.selected = index;
+                }
+            }
+        } else {
+            self.selected = 0;
+        }
         self.window_start = 0;
         true
     }
@@ -211,16 +228,18 @@ impl Screen {
     /// the tables (`replace`, `usage_menu.zig:33-49`).
     pub(crate) fn replace(&mut self, snapshot: Snapshot) {
         let held = self.selected_name();
-        let models = &snapshot.of(self.period).models;
-        let found = held
-            .as_deref()
-            .and_then(|name| models.iter().position(|model| model.model == name));
-        self.selected = found.unwrap_or_else(|| self.selected.min(models.len().saturating_sub(1)));
+        self.snapshot = snapshot;
+        let found = held.as_deref().and_then(|name| {
+            self.filtered_models()
+                .iter()
+                .position(|model| model.model == name)
+        });
+        let count = self.filtered_models().len();
+        self.selected = found.unwrap_or_else(|| self.selected.min(count.saturating_sub(1)));
         self.window_start = self.window_start.min(self.selected);
         if found.is_none() {
             self.detail = false;
         }
-        self.snapshot = snapshot;
     }
 
     /// Lists `period` in the model table; the selection starts over. Refused

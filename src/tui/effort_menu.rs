@@ -298,6 +298,11 @@ impl EffortMenu {
             rows[0] = self.header(cols, palette);
         }
         let indices = self.filtered_indices();
+        if indices.is_empty() && !self.query.is_empty() {
+            let row = usize::from(layout.first_item_row).min(rows.len().saturating_sub(1));
+            rows[row] = format!("{}no matching levels{}", palette.dim(), palette.reset());
+            return rows;
+        }
         let selected_pos = indices
             .iter()
             .position(|index| *index == self.selected)

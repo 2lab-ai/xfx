@@ -4951,6 +4951,7 @@ impl Shell {
             // focus, and the clock that stops while it is up -- follows from
             // this one field being `Some`.
             UiEvent::Approval(asked) => {
+                self.paste.capture.reset();
                 self.ask(asked.id, asked.request);
             }
             // The same three facts for a question the **model** asked: the
@@ -4958,6 +4959,8 @@ impl Shell {
             // not is an approval -- nothing is granted, and refusing it denies
             // nothing ([`super::question`]).
             UiEvent::Question(request) => {
+                self.paste.capture.reset();
+
                 self.ask_question(request);
             }
             UiEvent::TurnEnded { failure } => {
@@ -8490,6 +8493,7 @@ impl Shell {
                     let mut query = screen.query().to_string();
                     query.push(character);
                     if screen.set_query(&query) {
+                        self.refit();
                         self.render.request(Reason::Modal);
                     }
                     return;
@@ -8502,6 +8506,7 @@ impl Shell {
                         } else {
                             screen.set_query(&query);
                         }
+                        self.refit();
                         self.render.request(Reason::Modal);
                     }
                     return;
@@ -11295,16 +11300,34 @@ impl Shell {
     pub(crate) fn route_read(&mut self, bytes: &[u8]) {
         let now = Instant::now();
         let mut events = Vec::new();
-        let mut reports = Vec::new();
+        let mut feature_blocked = false;
         for byte in bytes {
+            let pre_feature_focus = !feature_blocked && self.composer_feature_focus();
             let report = self.decoder.feed(*byte, now, &mut events);
             if report.action.is_some() || report.chord.is_some() {
-                reports.push(report);
+                let pending = std::mem::take(&mut events);
+                if !pending.is_empty() {
+                    self.consume(pending, now);
+                }
+                let feature_focus = pre_feature_focus && self.composer_feature_focus();
+                let usage_focus = self.usage_menu.is_some() && !self.full.is_open();
+                let cycle = report.action.is_some();
+                let refresh = report.chord.is_some_and(|chord| {
+                    chord.ctrl
+                        && !chord.alt
+                        && !chord.shift
+                        && !chord.super_key
+                        && chord.key == Key::Char(b'r')
+                });
+                if (cycle && feature_focus) || (refresh && usage_focus) {
+                    self.handle_key_report(report);
+                } else {
+                    feature_blocked = true;
+                }
             }
         }
-        self.consume(events, now);
-        for report in reports {
-            self.handle_key_report(report);
+        if !events.is_empty() {
+            self.consume(events, now);
         }
     }
 
@@ -11328,6 +11351,11 @@ impl Shell {
 
     /// [`Self::end_delivery`], for a check that found nothing at `now`.
     pub(crate) fn end_delivery_at(&mut self, now: Instant) {
+        // A stalled composer frame is discarded only at a drained terminal
+        // check. Decision surfaces retain their frame until its end marker.
+        self.decoder
+            .set_stall_expiry(self.slot().is_none() && self.composer_feature_focus());
+        self.decoder.expire_paste(now, &mut self.paste.capture);
         match self.decoder.end_delivery(now) {
             Delivery::Quiet => {}
             Delivery::Pasted { dropped } => {
@@ -12964,10 +12992,37 @@ impl Shell {
             .iter()
             .position(|level| level == &self.settings.effort)
             .unwrap_or(0);
-        self.set_effort(levels[(current + 1) % levels.len()].clone());
+        self.cycle_effort(levels[(current + 1) % levels.len()].clone());
+    }
+
+    fn cycle_effort(&mut self, effort: Effort) {
+        let next_turn = self.turn_pending();
+        self.settings.effort = effort.clone();
+        self.work.control(TurnControl::Model(ModelChange {
+            name: self.model.clone(),
+            effort: Some(effort.clone()),
+            speed: None,
+            picker: false,
+            announced: true,
+            next_turn,
+            provider: self.provider,
+            effort_only: true,
+        }));
+        self.save_preference_saying(
+            settings::EFFORT_TOPIC,
+            &[crate::config::EFFORT_KEY],
+            serde_json::Value::String(effort.label().to_string()),
+            true,
+            false,
+        );
+        self.render.request(Reason::Footer);
     }
 
     fn composer_feature_focus(&self) -> bool {
+        let text = self.editor.text().trim_start_matches([' ', '\t']);
+        if text.starts_with("/model") || text.starts_with("/effort") {
+            return false;
+        }
         self.ask.is_none()
             && !self.asking()
             && self.rule_confirm.is_none()
@@ -63091,10 +63146,262 @@ mod tests {
         /// the turn settles it.
         pub(crate) fn route_read_at(&mut self, bytes: &[u8], now: Instant) {
             let mut events = Vec::new();
+            let mut feature_blocked = false;
             for byte in bytes {
-                self.decoder.feed(*byte, now, &mut events);
+                let feature_focus = !feature_blocked && self.composer_feature_focus();
+                let report = self.decoder.feed(*byte, now, &mut events);
+                if report.action.is_some() || report.chord.is_some() {
+                    let pending = std::mem::take(&mut events);
+                    if !pending.is_empty() {
+                        self.consume(pending, now);
+                    }
+                    let usage_focus = self.usage_menu.is_some() && !self.full.is_open();
+                    let cycle = report.action.is_some();
+                    let refresh = report.chord.is_some_and(|chord| {
+                        chord.ctrl
+                            && !chord.alt
+                            && !chord.shift
+                            && !chord.super_key
+                            && chord.key == Key::Char(b'r')
+                    });
+                    if (cycle && feature_focus) || (refresh && usage_focus) {
+                        self.handle_key_report(report);
+                    } else {
+                        feature_blocked = true;
+                    }
+                }
             }
-            self.consume(events, now);
+            if !events.is_empty() {
+                self.consume(events, now);
+            }
+        }
+    }
+
+    #[test]
+    fn sh_m2_wire_feature_runs_at_its_own_event_and_stays_out_of_menu_dismissal() {
+        let home = tempfile::tempdir().unwrap();
+        let mut f = effort_shell(home.path());
+        f.route_read(b"\x14/help\r");
+        assert_eq!(f.settings.effort, Effort::Named("low".into()));
+        assert!(f.help_menu.is_some());
+        assert!(matches!(f.controlled(), Some(TurnControl::Model(_))));
+        assert!(f.document().is_empty(), "successful cycle must stay silent");
+        f.route_read(b"\x14\x1b\x14");
+        assert!(f.help_menu.is_none());
+        assert_eq!(f.settings.effort, Effort::Named("low".into()));
+        assert!(f.controlled().is_none());
+        f.route_read(b"\x1b[116;5u");
+        assert_eq!(f.settings.effort, Effort::Named("medium".into()));
+    }
+
+    #[test]
+    fn sh_m2_wire_same_byte_escape_and_control_do_not_retarget_a_menu_shortcut() {
+        for prefix in [
+            b"/".as_slice(),
+            b"/help\r",
+            b"/settings\r",
+            b"/model\r",
+            b"/effort\r",
+            b"/usage\r",
+            b"@",
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let mut f = effort_shell(home.path());
+            f.route_bytes(prefix);
+            assert!(f.slot().is_some(), "fixture {prefix:?}");
+            f.route_read(b"\x1b\x14");
+            assert_eq!(f.settings.effort, Effort::Auto, "{prefix:?}");
+            assert!(!matches!(
+                f.controlled_past_reask(),
+                Some(TurnControl::Model(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn sh_m2_wire_ctrl_t_rejects_columns_and_sessions_even_if_closed_later() {
+        use super::super::session_picker::{ListedSession, Listing};
+        let home = tempfile::tempdir().unwrap();
+        let mut f = effort_shell(home.path());
+        f.route_read(b"/model \x14");
+        assert!(matches!(f.slot(), Some(Slot::Column)));
+        assert_eq!(f.settings.effort, Effort::Auto);
+        f.route_bytes(b"\x15/resume\r");
+        let _ = f.picks_up();
+        f.work.give_back();
+        f.apply(UiEvent::Sessions(Some(Listing {
+            current: vec![ListedSession {
+                id: "a".into(),
+                title: Some("example".into()),
+                workspace: "/w".into(),
+                updated_at_ms: 0,
+                turns: 1,
+            }],
+            all: Vec::new(),
+            now_ms: 0,
+        })));
+        assert!(f.sessions.is_some());
+        f.route_read(b"\x14\x1b\x14");
+        assert_eq!(f.settings.effort, Effort::Auto);
+        assert!(f.sessions.is_none());
+    }
+
+    #[test]
+    fn sh_m2_wire_empty_effort_result_cannot_change_or_submit_a_model() {
+        let home = tempfile::tempdir().unwrap();
+        let mut f = effort_shell(home.path());
+        f.route_read(b"/effort\rzzz");
+        assert!(
+            effort_text(&f)
+                .iter()
+                .any(|line| line.contains("no matching levels")),
+            "{:?}",
+            effort_text(&f)
+        );
+        f.route_read(b"\r");
+        assert!(f.effort_menu.is_some());
+        assert_eq!(f.settings.effort, Effort::Auto);
+        assert!(f.controlled().is_none());
+        f.route_read(b"\x7f\x7f\x7fhgh\r");
+        assert_eq!(f.settings.effort, Effort::Named("high".into()));
+        assert!(f.effort_menu.is_none());
+    }
+
+    fn wire_usage() -> (Fixture, UsageRig) {
+        let mut f = shell(40, 120);
+        let rig = UsageRig::put_in(&mut f);
+        let q = usage_question_at("http://127.0.0.1:9", USAGE_KEY);
+        rig.seed(
+            &q,
+            &[
+                ("anthropic/opus", 9.0),
+                ("openai/gpt-5", 7.0),
+                ("openai/gpt-6", 5.0),
+            ],
+        );
+        f.work.publish_usage(Ok(q));
+        f.route_bytes(b"/usage\r");
+        assert_eq!(rig.started(), 1);
+        // Drop the held mock job. No network request is made.
+        rig.jobs.lock().unwrap().clear();
+        f.usage.tick();
+        rig.advance(120_000);
+        (f, rig)
+    }
+
+    #[test]
+    fn sh_m2_wire_ctrl_r_respects_transcript_focus_and_key_release() {
+        for chord in [b"\x12".as_slice(), b"\x1b[114;5u", b"\x1b[27;5;114~"] {
+            let (mut f, rig) = wire_usage();
+            f.route_read(b"\x0f");
+            assert!(f.full.is_open());
+            f.route_read(&[chord, b"\x0f"].concat());
+            assert!(!f.full.is_open());
+            assert_eq!(rig.started(), 0, "hidden dashboard refreshed");
+            f.route_read(b"\x1b[114;5:3u");
+            assert_eq!(rig.started(), 0);
+            f.route_read(&[chord, b"\x0f"].concat());
+            assert!(f.full.is_open());
+            assert_eq!(rig.started(), 1, "focused dashboard missed refresh");
+        }
+    }
+
+    #[test]
+    fn sh_m2_wire_usage_filter_selects_the_shown_name_and_keeps_it_on_clear() {
+        let (mut f, rig) = wire_usage();
+        f.route_read(b"gpt\x1b[B");
+        let shown = usage_band(&f);
+        println!(
+            "query={:?} filtered={:?}",
+            f.usage_menu.as_ref().unwrap().query(),
+            f.usage_menu
+                .as_ref()
+                .unwrap()
+                .filtered_models()
+                .iter()
+                .map(|m| &m.model)
+                .collect::<Vec<_>>()
+        );
+        assert!(!shown.iter().any(|line| line.contains("anthropic/opus")));
+        assert!(
+            shown.iter().any(|line| line.starts_with("❯ openai/gpt-6")),
+            "{shown:?}"
+        );
+        f.route_read(b"\x7f\x7f\x7f");
+        assert!(f.usage_menu.as_ref().unwrap().query().is_empty());
+        assert!(
+            usage_band(&f)[1].contains("openai/gpt-6, model 3 of 3"),
+            "{:?}",
+            usage_band(&f)
+        );
+        assert_eq!(rig.started(), 0);
+        assert!(!f.leaving());
+    }
+
+    #[test]
+    fn sh_m2_wire_stalled_composer_drops_all_bytes_only_at_a_drained_check() {
+        let mut f = shell(24, 80);
+        let t = Instant::now();
+        f.route_read_at(b"keep\x1b[200~partial\x1b[2", t);
+        f.end_delivery_at(t + Duration::from_millis(999));
+        assert!(f.decoder.pasting());
+        f.still_at(t + Duration::from_secs(1));
+        assert!(f.decoder.pasting());
+        f.end_delivery_at(t + Duration::from_secs(1));
+        assert!(!f.decoder.pasting());
+        assert_eq!(f.editor.text(), "keep");
+        assert_eq!(*f.paste.ids(), 0);
+        f.route_bytes(b"x");
+        assert_eq!(f.editor.text(), "keepx");
+        f.route_bytes(b"\x1b[200~ok\x1b[201~");
+        assert_eq!(f.editor.text(), "keepxok");
+        assert!(f.sent.try_recv().is_err());
+    }
+
+    #[test]
+    fn sh_m2_wire_stall_cannot_release_paste_into_an_approval_or_question() {
+        for during in [false, true] {
+            for question in [false, true] {
+                let mut f = shell(24, 80);
+                let started = turn_running(&mut f, b"setup\r");
+                let _ = f.picks_up();
+                let install = |f: &mut Fixture| {
+                    if question {
+                        f.apply(UiEvent::Question(one_question()));
+                    } else {
+                        f.apply(UiEvent::Approval(self::question(asked())));
+                    }
+                    f.settle_band(started);
+                    delivered(f);
+                };
+                if !during {
+                    install(&mut f);
+                }
+                f.route_read(b"\x1b[200~partial");
+                if during {
+                    install(&mut f);
+                }
+                f.end_delivery_at(Instant::now() + Duration::from_secs(2));
+                println!("during={during} question={question} pasting={} quarantine={} owner={:?} slot={:?}", f.decoder.pasting(), f.decoder.quarantined(), f.paste.capture, f.slot());
+                println!(
+                    "owner-state pasting={} quarantine={} capture={:?} modal={}",
+                    f.decoder.pasting(),
+                    f.decoder.quarantined(),
+                    f.paste.capture,
+                    f.modal()
+                );
+                assert!(f.decoder.pasting() || f.decoder.quarantined());
+                f.route_read(b"1\r\x14\x1b[201~\r");
+                f.end_delivery();
+                assert!(f.controlled().is_none());
+                assert!(f.sent.try_recv().is_err());
+                assert!(f.modal());
+                assert_eq!(f.editor.text(), "");
+                assert!(
+                    !f.paste.capture.expires(),
+                    "a stale composer capture survived focus loss"
+                );
+            }
         }
     }
 
