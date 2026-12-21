@@ -226,6 +226,8 @@ pub(crate) enum Act {
     AltB,
     WordRight,
     DeleteWordLeft,
+    DeleteWordBackward,
+    DeleteWordRight,
     KillToStart,
     KillToEnd,
     /// A bracketed paste begins, ends, and the bytes between: into the
@@ -266,9 +268,11 @@ impl Act {
             // leaves Right and its field reads as the word move
             // (`input_question_runtime.zig:196-199@481104fd`).
             Action::WordRight | Action::AltF => Some(Self::WordRight),
-            // `C-w`, and Alt-Backspace, which the decoder reads as a deletion
-            // by word characters: this field has the whitespace one only.
-            Action::DeleteWordLeft | Action::DeleteWordBackward => Some(Self::DeleteWordLeft),
+            // C-w deletes a whitespace token. Ctrl/Alt+Backspace and the
+            // forward word delete stop at the same edges as word motion.
+            Action::DeleteWordLeft => Some(Self::DeleteWordLeft),
+            Action::DeleteWordBackward => Some(Self::DeleteWordBackward),
+            Action::DeleteWordRight => Some(Self::DeleteWordRight),
             Action::KillToStart => Some(Self::KillToStart),
             // `C-k` is its own action to the decoder -- a menu's Up -- and the
             // kill to the line's end here (`shortcuts.zig:18`,
@@ -451,10 +455,8 @@ pub(crate) struct QuestionPanel {
     entries: Vec<Entry>,
     /// An index into [`Self::entries`]: the one question that is shown.
     current: usize,
-    /// The bytes of a bracketed paste, while one is arriving into an open
-    /// answer. `None` between pastes, and for a paste that began while a
-    /// choice was marked -- which is dropped whole.
-    paste: Option<Vec<u8>>,
+    /// Only a paste begun in a freeform entry can supply its answer.
+    paste: super::paste::Capture,
 }
 
 /// A manual `Debug`, because the band's slot is a `Debug` enum
@@ -505,7 +507,7 @@ impl QuestionPanel {
             id: request.id,
             entries: request.entries.into_iter().map(Entry::new).collect(),
             current: 0,
-            paste: None,
+            paste: super::paste::Capture::default(),
         }
     }
 
@@ -828,7 +830,7 @@ impl QuestionPanel {
             // tell apart: Ctrl-C stops the turn as well.
             Act::Escape | Act::Cancel => Answered::Cancelled,
             Act::Tab => {
-                self.paste = None;
+                self.paste.reset();
                 self.current = (self.current + 1) % self.entries.len();
                 Answered::Redraw
             }
@@ -859,7 +861,7 @@ impl QuestionPanel {
                 self.typed(character, shape)
             }
             Act::Submit => {
-                self.paste = None;
+                self.paste.reset();
                 let taken = self.entry_mut().choice();
                 self.record(taken)
             }
@@ -878,17 +880,25 @@ impl QuestionPanel {
             // A paste while a choice is marked is dropped whole, its bytes
             // included (`paste_framing.zig:113`, `.decision_prompt`).
             Act::PasteStart => {
-                self.paste = drafting.then(Vec::new);
+                let owner = if drafting {
+                    super::paste::PasteOwner::QuestionFreeform
+                } else {
+                    super::paste::PasteOwner::DecisionPrompt
+                };
+                // Even if every two bytes normalize to one LF, a larger
+                // capture cannot fit the answer's encoded-byte budget.
+                self.paste.begin(owner, MAX_FREEFORM_ENCODED_BYTES * 2);
                 Answered::Nothing
             }
             Act::PasteByte(byte) => {
-                if let Some(held) = self.paste.as_mut() {
-                    held.push(byte);
-                }
+                self.paste.byte(byte);
                 Answered::Nothing
             }
-            Act::PasteEnd => match self.paste.take() {
-                Some(bytes) if drafting => self.insert(&pasted(&bytes)),
+            Act::PasteEnd => match self
+                .paste
+                .take_text(super::paste::PasteOwner::QuestionFreeform)
+            {
+                Ok(bytes) if drafting => self.insert(&pasted(&bytes)),
                 _ => Answered::Nothing,
             },
             Act::Backspace
@@ -902,6 +912,8 @@ impl QuestionPanel {
             | Act::AltB
             | Act::WordRight
             | Act::DeleteWordLeft
+            | Act::DeleteWordBackward
+            | Act::DeleteWordRight
             | Act::KillToStart
             | Act::KillToEnd => {
                 if !drafting {
@@ -920,6 +932,12 @@ impl QuestionPanel {
                     }
                     Act::DeleteWordLeft => {
                         draft.delete_token_left();
+                    }
+                    Act::DeleteWordBackward => {
+                        draft.delete_word_left();
+                    }
+                    Act::DeleteWordRight => {
+                        draft.delete_word_right();
                     }
                     Act::KillToStart => {
                         draft.kill_to_start();
@@ -952,7 +970,7 @@ impl QuestionPanel {
             (entry.selected + 1) % count
         };
         entry.top = window(entry.top, entry.selected, visible, count);
-        self.paste = None;
+        self.paste.reset();
         Answered::Redraw
     }
 
@@ -1034,6 +1052,7 @@ impl QuestionPanel {
     /// in **entry** order, which is the order the questions were asked in and
     /// the order the tool pairs them up in.
     fn record(&mut self, answer: String) -> Answered {
+        self.paste.reset();
         self.entry_mut().answer = Some(answer);
         let count = self.entries.len();
         for step in 1..=count {
@@ -1156,16 +1175,8 @@ pub(crate) fn asked_row(palette: &Palette) -> String {
 /// `input_paste_runtime.zig:227-229`). Bytes that are not UTF-8 become the
 /// replacement character rather than being dropped.
 fn pasted(bytes: &[u8]) -> String {
-    let kept: Vec<u8> = bytes
-        .iter()
-        .filter_map(|&byte| match byte {
-            b'\t' => Some(b' '),
-            b'\r' | b'\n' => Some(byte),
-            0x00..=0x1f | 0x7f => None,
-            _ => Some(byte),
-        })
-        .collect();
-    String::from_utf8_lossy(&kept)
+    // Capture filtered controls and converted tabs before charging the budget.
+    String::from_utf8_lossy(bytes)
         .replace("\r\n", "\n")
         .replace('\r', "\n")
 }
@@ -2762,12 +2773,42 @@ mod tests {
     }
 
     #[test]
+    fn m25_forward_word_delete_reaches_only_the_freeform() {
+        let mut panel = captured();
+        let act = Act::of(Action::DeleteWordRight).expect("forward delete");
+        assert_eq!(panel.apply(act, 120, 40), Answered::Nothing);
+        panel.apply(Act::Text('4'), 120, 40);
+        paste(&mut panel, "one don't", 120, 40);
+        panel.apply(Act::Home, 120, 40);
+        panel.apply(act, 120, 40);
+        assert_eq!(panel.draft(), Some(" don't"));
+        panel.apply(act, 120, 40);
+        assert_eq!(panel.draft(), Some(""));
+    }
+
+    #[test]
+    fn m25_freeform_word_delete_is_distinct_from_ctrl_w_and_harmless_at_a_choice() {
+        for (key, after) in [
+            (Action::DeleteWordBackward, "use foo."),
+            (Action::DeleteWordLeft, "use "),
+        ] {
+            let mut panel = captured();
+            let act = Act::of(key).expect("bound");
+            assert_eq!(panel.apply(act, 120, 40), Answered::Nothing);
+            panel.apply(Act::Text('4'), 120, 40);
+            paste(&mut panel, "use foo.don't", 120, 40);
+            panel.apply(act, 120, 40);
+            assert_eq!(panel.draft(), Some(after));
+        }
+    }
+
+    #[test]
     fn ctrl_k_and_alt_backspace_reach_the_answer_as_its_kill_keys() {
         assert_eq!(Act::of(Action::ControlK), Some(Act::KillToEnd));
         assert_eq!(Act::of(Action::KillToEnd), Some(Act::KillToEnd));
         assert_eq!(
             Act::of(Action::DeleteWordBackward),
-            Some(Act::DeleteWordLeft)
+            Some(Act::DeleteWordBackward)
         );
     }
 

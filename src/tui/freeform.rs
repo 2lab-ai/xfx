@@ -25,6 +25,7 @@
 
 use unicode_segmentation::UnicodeSegmentation;
 
+use super::editor::{is_word_at, kill_start};
 use super::wrap::width;
 
 /// One row of the field: where its text starts and ends in the answer, and
@@ -129,6 +130,17 @@ impl Freeform {
         self.cursor = next_word_end(&self.text, self.cursor);
     }
 
+    /// Ctrl/Alt+Backspace and forward word delete use the word movement edges.
+    pub(crate) fn delete_word_left(&mut self) -> bool {
+        self.preferred = None;
+        self.remove(previous_word_start(&self.text, self.cursor), self.cursor)
+    }
+
+    pub(crate) fn delete_word_right(&mut self) -> bool {
+        self.preferred = None;
+        self.remove(self.cursor, next_word_end(&self.text, self.cursor))
+    }
+
     /// The whitespace-delimited token before the caret, on its own line, gone
     /// -- `C-w` (`freeformDeleteWhitespaceDelimitedWordLeft`,
     /// `question_prompt.zig:531-542`).
@@ -157,8 +169,7 @@ impl Freeform {
     /// (`freeformDeleteToLineStart`, `question_prompt.zig:552-558`).
     pub(crate) fn kill_to_start(&mut self) -> bool {
         self.preferred = None;
-        let start = self.text[..self.cursor].rfind('\n').map_or(0, |at| at + 1);
-        self.remove(start, self.cursor)
+        self.remove(kill_start(&self.text, self.cursor), self.cursor)
     }
 
     /// From the caret to the end of its line, gone, and the line break with it
@@ -308,15 +319,6 @@ fn next_end(text: &str, cursor: usize) -> usize {
         .map_or(cursor, |unit| cursor + unit.len())
 }
 
-/// Whether a grapheme is part of a word (`isWordCharacter`,
-/// `text_boundaries.zig:71-77`): ASCII letters, digits and `_`, and every code
-/// point from U+00C0 up.
-fn is_word(unit: &str) -> bool {
-    unit.chars().next().is_some_and(|character| {
-        character == '_' || character.is_ascii_alphanumeric() || u32::from(character) >= 0xc0
-    })
-}
-
 /// Whether a grapheme is white space, for `C-w`'s token.
 fn is_space(unit: &str) -> bool {
     unit.chars().next().is_some_and(char::is_whitespace)
@@ -327,14 +329,14 @@ fn previous_word_start(text: &str, cursor: usize) -> usize {
     let mut at = cursor;
     while at > 0 {
         let previous = previous_start(text, at);
-        if is_word(&text[previous..at]) {
+        if is_word_at(text, previous) {
             break;
         }
         at = previous;
     }
     while at > 0 {
         let previous = previous_start(text, at);
-        if !is_word(&text[previous..at]) {
+        if !is_word_at(text, previous) {
             break;
         }
         at = previous;
@@ -345,10 +347,10 @@ fn previous_word_start(text: &str, cursor: usize) -> usize {
 /// `nextWordEnd`: on over what is not a word, then over the word.
 fn next_word_end(text: &str, cursor: usize) -> usize {
     let mut at = cursor;
-    while at < text.len() && !is_word(&text[at..next_end(text, at)]) {
+    while at < text.len() && !is_word_at(text, at) {
         at = next_end(text, at);
     }
-    while at < text.len() && is_word(&text[at..next_end(text, at)]) {
+    while at < text.len() && is_word_at(text, at) {
         at = next_end(text, at);
     }
     at
@@ -650,6 +652,23 @@ mod tests {
         let mut combining = field("e\u{301}x\nab", "e\u{301}x\nab".len());
         combining.move_vertical(20, Direction::Up);
         assert_eq!(combining.cursor, 4);
+    }
+
+    #[test]
+    fn m25_freeform_joins_lines_and_stops_at_apostrophes_only_outside_words() {
+        let text = "그만\n😅don’t";
+        let mut draft = field(text, text.len());
+        draft.word_left();
+        assert_eq!(draft.cursor, "그만\n😅".len());
+        draft.word_right();
+        assert_eq!(draft.cursor, text.len());
+        draft.word_left();
+        draft.left();
+        assert!(draft.kill_to_start());
+        assert_eq!(draft.text(), "그만😅don’t");
+        assert_eq!(draft.cursor, "그만".len());
+        draft.home();
+        assert!(!draft.kill_to_start());
     }
 
     #[test]

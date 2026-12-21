@@ -448,13 +448,13 @@ pub fn usage(verb: Option<Verb>) -> String {
     }
 }
 
-/// Splits a `/mcp` line into its words as fx's shell-command lexer does
-/// (`tokenize_argv`, `command_lex.zig:140-226@481104fd`): blanks (space, tab,
-/// CR, LF) between words; `'…'` taken as written; `"…"` with a backslash
-/// quoting only `$`, `` ` ``, `"`, `\` and a line break; a backslash outside
-/// quotes quoting the next character; and every unquoted redirection or
-/// control operator (`<`, `>>`, `&>`, `|`, `;`, `&&`, `(`, …) a word of its
-/// own. `None` for a quote never closed, a backslash at the end, or a NUL.
+/// Splits a `/mcp` line into words (fx v0.0.20, command_lex.zig:275–365).
+/// Blanks separate words and single quotes preserve their contents. A
+/// backslash followed by LF continues a line outside single quotes. Other
+/// backslashes quote the next character, limited inside double quotes to
+/// dollar, backtick, double quote and backslash. Unquoted redirections and
+/// control operators each form a word. Rejects unclosed quotes, trailing
+/// backslashes and NUL.
 pub fn tokenize(line: &str) -> Option<Vec<String>> {
     if line.contains('\0') {
         return None;
@@ -486,6 +486,12 @@ pub fn tokenize(line: &str) -> Option<Vec<String>> {
                 continue;
             }
         }
+        // A continuation cannot start an empty word. Inside single quotes
+        // both bytes stay literal (command_lex.zig:324-330 at v0.0.20).
+        if !single && ch == '\\' && chars.get(i + 1) == Some(&'\n') {
+            i += 2;
+            continue;
+        }
         active = true;
         match ch {
             '\'' if !double => single = !single,
@@ -494,7 +500,7 @@ pub fn tokenize(line: &str) -> Option<Vec<String>> {
                 let next = *chars.get(i + 1)?;
                 // Inside double quotes a backslash quotes only these; before
                 // any other character it stays.
-                if double && !matches!(next, '$' | '`' | '"' | '\\' | '\n') {
+                if double && !matches!(next, '$' | '`' | '"' | '\\') {
                     value.push('\\');
                 }
                 value.push(next);
