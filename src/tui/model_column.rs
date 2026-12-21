@@ -107,7 +107,7 @@ pub(crate) enum Stage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Command<'a> {
     /// A `/model` line: the models, then the pending one's later columns.
-    Model,
+    Model { current: &'a str },
     /// An `/effort` line: the levels of `model`, the one in force.
     Effort {
         /// The model in force, as the session names it.
@@ -216,7 +216,8 @@ pub(crate) struct Column {
     stage: Stage,
     /// The model the effort column is for.
     pending: Option<String>,
-    model_index: usize,
+    /// Retain the model identity when catalog refresh moves its row.
+    model_highlight: Option<String>,
     model_window: usize,
     effort_index: usize,
     effort_window: usize,
@@ -257,7 +258,7 @@ impl Column {
         match self.stage {
             Stage::Model => Some(Query {
                 stage: Stage::Model,
-                command: Command::Model,
+                command: Command::Model { current },
                 query: &trimmed[PREFIX.len()..],
                 token_start: lead + PREFIX.len(),
             }),
@@ -278,7 +279,7 @@ impl Column {
                 }
                 Some(Query {
                     stage: self.stage,
-                    command: Command::Model,
+                    command: Command::Model { current },
                     query: &trimmed[start..],
                     token_start: lead + start,
                 })
@@ -312,7 +313,7 @@ impl Column {
     pub(crate) fn at_rest(&self) -> bool {
         self.stage == Stage::Model
             && self.pending.is_none()
-            && self.model_index == 0
+            && self.model_highlight.is_none()
             && self.model_window == 0
             && !self.dismissed
     }
@@ -412,7 +413,7 @@ impl Column {
                 .row_for(model)
                 .map(effort_menu::offered)
                 .unwrap_or_default(),
-            Command::Model => self
+            Command::Model { .. } => self
                 .pending
                 .as_deref()
                 .and_then(|id| catalog.entry(id))
@@ -441,7 +442,7 @@ impl Column {
             // `/effort`'s own set, which has a `default` only beside a level
             // (`exactEffortCompletion` asks for one, `:1484`).
             Command::Effort { .. } => self.levels(query, catalog).contains(&effort),
-            Command::Model => effort.supported_by(catalog.entry(self.pending.as_deref()?)?),
+            Command::Model { .. } => effort.supported_by(catalog.entry(self.pending.as_deref()?)?),
         };
         offered.then_some(effort)
     }
@@ -455,18 +456,48 @@ impl Column {
         !query.effort_command() || !self.levels(query, catalog).is_empty()
     }
 
-    /// The model Enter takes: the one the query spells, else the marked row
-    /// (`selectedModelCompletion`, `:1212-1221`).
+    /// Visible models and the one mark shared by drawing, arrows, Tab and
+    /// Enter (input_completion_runtime.zig:1379–1425, fx v0.0.20).
+    fn model_rows<'c>(
+        &self,
+        query: &Query<'_>,
+        catalog: Known<'c>,
+    ) -> (Vec<&'c CatalogEntry>, usize) {
+        let Command::Model { current } = query.command else {
+            return (Vec::new(), 0);
+        };
+        let typed = query.query.trim_matches([' ', '\t']);
+        let mut rows = Self::models(query.query, catalog);
+        if typed.is_empty() && !rows.iter().any(|entry| entry.id == current) {
+            if let Some(active) = catalog.entry(current) {
+                rows.truncate(MOST_MODELS - 1);
+                rows.push(active);
+            }
+        }
+        let index = self
+            .model_highlight
+            .as_deref()
+            .and_then(|id| rows.iter().position(|entry| entry.id == id))
+            .or_else(|| {
+                rows.iter().position(|entry| {
+                    if typed.is_empty() {
+                        entry.id == current
+                    } else {
+                        entry.id.eq_ignore_ascii_case(typed)
+                    }
+                })
+            })
+            .unwrap_or(0);
+        (rows, index)
+    }
+
     pub(crate) fn chosen_model<'c>(
         &self,
         query: &Query<'_>,
         catalog: Known<'c>,
     ) -> Option<&'c CatalogEntry> {
-        if let Some(exact) = Self::exact_model(query.query, catalog) {
-            return Some(exact);
-        }
-        let models = Self::models(query.query, catalog);
-        (!models.is_empty()).then(|| models[self.model_index % models.len()])
+        let (rows, at) = self.model_rows(query, catalog);
+        rows.get(at).copied()
     }
 
     /// The level Enter takes: the one the query spells, else the marked row
@@ -651,11 +682,12 @@ impl Column {
         // `syncModelCompletionSelection`: the mark on the model the text now
         // spells, among the models it lists.
         let models = Self::models(&model, catalog);
-        self.model_index = models
+        let index = models
             .iter()
             .position(|entry| entry.id == model)
             .unwrap_or(0);
-        self.model_window = edge_start(0, models.len(), self.model_index, MOST_ROWS);
+        self.model_highlight = Some(model.clone());
+        self.model_window = edge_start(0, models.len(), index, MOST_ROWS);
         Some(format!("{PREFIX}{model}"))
     }
 
@@ -679,7 +711,7 @@ impl Column {
         match query.stage {
             Stage::Model => {
                 let id = self.chosen_model(query, catalog)?.id.clone();
-                self.model_index = 0;
+                self.model_highlight = Some(id.clone());
                 self.model_window = 0;
                 Some(format!("{PREFIX}{id}"))
             }
@@ -731,18 +763,25 @@ impl Column {
             self.speed_index = listed[row].index();
             return true;
         }
-        let count = match query.stage {
-            Stage::Model => Self::models(query.query, catalog).len(),
-            Stage::Effort | Stage::Speed => self.efforts(query, catalog).len(),
-        };
+        if query.stage == Stage::Model {
+            let (models, mut index) = self.model_rows(query, catalog);
+            if models.is_empty() {
+                return false;
+            }
+            advance(&mut index, &mut self.model_window, models.len(), delta);
+            self.model_highlight = Some(models[index].id.clone());
+            return true;
+        }
+        let count = self.efforts(query, catalog).len();
         if count == 0 {
             return false;
         }
-        let (index, window) = match query.stage {
-            Stage::Model => (&mut self.model_index, &mut self.model_window),
-            Stage::Effort | Stage::Speed => (&mut self.effort_index, &mut self.effort_window),
-        };
-        advance(index, window, count, delta);
+        advance(
+            &mut self.effort_index,
+            &mut self.effort_window,
+            count,
+            delta,
+        );
         true
     }
 
@@ -799,14 +838,14 @@ impl Column {
         palette: Palette,
     ) -> Vec<String> {
         let (labels, marked, window): (Vec<String>, usize, usize) = match query.stage {
-            Stage::Model => (
-                Self::models(query.query, catalog)
-                    .into_iter()
-                    .map(|entry| entry.id.clone())
-                    .collect(),
-                self.model_index,
-                self.model_window,
-            ),
+            Stage::Model => {
+                let (rows, index) = self.model_rows(query, catalog);
+                (
+                    rows.into_iter().map(|entry| entry.id.clone()).collect(),
+                    index,
+                    self.model_window,
+                )
+            }
             Stage::Effort => (
                 self.efforts(query, catalog)
                     .iter()
@@ -1032,6 +1071,69 @@ mod tests {
     }
 
     #[test]
+    fn m23_empty_model_column_marks_current_even_past_the_first_32() {
+        let catalog: Vec<_> = (0..36)
+            .map(|i| entry(&format!("provider/model-{i:02}"), &[]))
+            .collect();
+        let known = Known::Rows(&catalog);
+        let mut column = Column::default();
+        let query = column.query("/model ", "provider/model-35").unwrap();
+        assert_eq!(column.chosen_model(&query, known), Some(&catalog[35]));
+        let visible = column.rows(&query, known, 7, 120, 6, PALETTE);
+        assert!(
+            visible[5].contains(PALETTE.subtitle()) && visible[5].contains("provider/model-35")
+        );
+        assert!(column.step_by(&query, known, 1));
+        assert_eq!(column.chosen_model(&query, known), Some(&catalog[0]));
+        assert_eq!(
+            column.complete(&query, known),
+            Some("/model provider/model-00".into())
+        );
+    }
+
+    #[test]
+    fn m23_model_highlight_stays_with_the_selected_id_across_refresh() {
+        let mut catalog = vec![entry("x/a", &[]), entry("x/b", &[]), entry("x/c", &[])];
+        let mut column = Column::default();
+        let query = column.query("/model ", "x/b").unwrap();
+        assert_eq!(
+            column.chosen_model(&query, Known::Rows(&catalog)),
+            Some(&catalog[1])
+        );
+        assert!(column.step_by(&query, Known::Rows(&catalog), 1));
+        catalog.reverse();
+        assert_eq!(
+            column
+                .chosen_model(&query, Known::Rows(&catalog))
+                .unwrap()
+                .id,
+            "x/c"
+        );
+        let drawn = column.rows(&query, Known::Rows(&catalog), 7, 120, 3, PALETTE);
+        assert!(drawn[0].contains(PALETTE.subtitle()) && drawn[0].contains("x/c"));
+        catalog.remove(0);
+        assert_eq!(
+            column
+                .chosen_model(&query, Known::Rows(&catalog))
+                .unwrap()
+                .id,
+            "x/b"
+        );
+    }
+
+    #[test]
+    fn m23_arrows_override_exact_matches_and_tab_uses_the_painted_value() {
+        let catalog = vec![entry("x/a", &[]), entry("x/abc", &[])];
+        let known = Known::Rows(&catalog);
+        let mut column = Column::default();
+        let query = column.query("/model x/a", "x/abc").unwrap();
+        assert_eq!(column.chosen_model(&query, known), Some(&catalog[0]));
+        assert!(column.step_by(&query, known, 1));
+        assert_eq!(column.chosen_model(&query, known), Some(&catalog[1]));
+        assert_eq!(column.complete(&query, known), Some("/model x/abc".into()));
+    }
+
+    #[test]
     fn the_model_column_is_everything_after_model_and_a_space() {
         let column = Column::default();
         assert_eq!(column.query("/model", ""), None, "no argument position yet");
@@ -1039,7 +1141,7 @@ mod tests {
             column.query("/model ", ""),
             Some(Query {
                 stage: Stage::Model,
-                command: Command::Model,
+                command: Command::Model { current: "" },
                 query: "",
                 token_start: 7
             })
@@ -1801,7 +1903,7 @@ mod tests {
     fn typed(query: &str) -> Query<'_> {
         Query {
             stage: Stage::Model,
-            command: Command::Model,
+            command: Command::Model { current: "" },
             query,
             token_start: PREFIX.len(),
         }

@@ -60,8 +60,16 @@ pub struct ModelFacts {
     pub image_input: bool,
     /// The most tokens one answer may carry (`max_tokens`).
     pub max_output: Option<u64>,
-    /// Whether the catalog offers Fast mode for it (`supportsFastMode`).
+    /// Whether Fast can be requested under this account. Token Pass
+    /// covers the model only at its ordinary speed.
     pub fast: bool,
+    /// A separate model that another row can run with Fast enabled.
+    pub fast_variant_of: Option<String>,
+    /// The named base exists with a Fast toggle in this catalog. Keep
+    /// the variant resolvable even when the full menu hides its row.
+    pub folded: bool,
+    /// The gateway marks a covered row only for a team with a live pass.
+    pub token_pass: bool,
     /// Whether the catalog offers Ultra mode for it (`supportsUltrafastMode`).
     pub ultrafast: bool,
 }
@@ -291,45 +299,87 @@ pub fn parse_gateway_catalog(body: &str) -> Option<Vec<CatalogEntry>> {
     let Some(Value::Array(models)) = document.get("data") else {
         return None;
     };
-    Some(
-        models
-            .iter()
-            .filter_map(|model| {
-                let object = model.as_object()?;
-                if let Some(Value::String(kind)) = object.get("type") {
-                    if !kind.eq_ignore_ascii_case("language") {
-                        return None;
-                    }
-                }
-                let id = object.get("id")?.as_str()?;
-                if id.is_empty() {
+    let mut entries: Vec<CatalogEntry> = models
+        .iter()
+        .filter_map(|model| {
+            let object = model.as_object()?;
+            if let Some(Value::String(kind)) = object.get("type") {
+                if !kind.eq_ignore_ascii_case("language") && !kind.eq_ignore_ascii_case("router") {
                     return None;
                 }
-                let owned_by = object
-                    .get("owned_by")
+            }
+            let id = object.get("id")?.as_str()?;
+            if id.is_empty() {
+                return None;
+            }
+            let owned_by = object
+                .get("owned_by")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let max_context = positive(object.get("context_window"));
+            let max_output = positive(object.get("max_tokens"));
+            let facts = ModelFacts {
+                released: object.get("released").and_then(Value::as_i64).unwrap_or(0),
+                tool_use: tagged(object.get("tags"), "tool-use"),
+                image_input: tagged(object.get("tags"), "vision")
+                    && tagged(object.get("tags"), "file-input"),
+                // fx v0.0.20 gateway.zig:3633–3646 corrects only this
+                // exact metadata pair while the provider reports it.
+                max_output: match (id, max_context, max_output) {
+                    ("google/gemini-4-neon", Some(1_000_000), Some(1_000_000)) => Some(65_536),
+                    _ => max_output,
+                },
+                fast: supports_fast(object, owned_by.as_deref()),
+                fast_variant_of: object
+                    .get("fast_variant_of")
                     .and_then(Value::as_str)
-                    .map(str::to_string);
-                let facts = ModelFacts {
-                    released: object.get("released").and_then(Value::as_i64).unwrap_or(0),
-                    tool_use: tagged(object.get("tags"), "tool-use"),
-                    image_input: tagged(object.get("tags"), "vision")
-                        && tagged(object.get("tags"), "file-input"),
-                    max_output: positive(object.get("max_tokens")),
-                    fast: supports_fast(object, owned_by.as_deref()),
-                    ultrafast: supports_ultrafast(object, owned_by.as_deref()),
-                    owned_by,
-                };
-                Some(CatalogEntry {
-                    id: id.to_string(),
-                    aliases: Vec::new(),
-                    name: None,
-                    efforts: gateway_efforts(object.get("reasoning_options")),
-                    max_context: positive(object.get("context_window")),
-                    facts,
-                })
+                    .filter(|base| !base.is_empty() && *base != id)
+                    .map(str::to_owned),
+                folded: false,
+                token_pass: object.get("token_pass").and_then(Value::as_bool) == Some(true),
+                ultrafast: supports_ultrafast(object, owned_by.as_deref()),
+                owned_by,
+            };
+            Some(CatalogEntry {
+                id: id.to_string(),
+                aliases: Vec::new(),
+                name: None,
+                efforts: gateway_efforts(object.get("reasoning_options")),
+                max_context,
+                facts,
             })
-            .collect(),
-    )
+        })
+        .collect();
+    // Resolve the raw IDs before display sanitization. The first matching
+    // base wins. Compute this once, without a scan for every variant or
+    // any allocation for a catalog with no variants.
+    if entries
+        .iter()
+        .any(|entry| entry.facts.fast_variant_of.is_some())
+    {
+        let mut bases = std::collections::HashMap::new();
+        for entry in &entries {
+            bases.entry(entry.id.as_str()).or_insert(entry.facts.fast);
+        }
+        let folded: Vec<_> = entries
+            .iter()
+            .map(|entry| {
+                entry
+                    .facts
+                    .fast_variant_of
+                    .as_deref()
+                    .is_some_and(|base| bases.get(base) == Some(&true))
+            })
+            .collect();
+        for (entry, folded) in entries.iter_mut().zip(folded) {
+            entry.facts.folded = folded;
+        }
+    }
+    // All request and picker paths already consult this effective bit.
+    for entry in &mut entries {
+        entry.facts.fast &= !entry.facts.token_pass;
+    }
+    Some(entries)
 }
 
 /// Whether a `tags` array carries `tag`, in any case (`tagListContains`).
@@ -466,7 +516,7 @@ pub fn picker_order(entries: &[CatalogEntry]) -> Vec<CatalogEntry> {
         for _ in 0..*count {
             let newest = candidates
                 .iter()
-                .filter(|candidate| picker_candidate(&candidate.id))
+                .filter(|candidate| picker_candidate(candidate))
                 .filter(|candidate| picker_family(&candidate.id) == *family)
                 .filter(|candidate| !contains_id(&selected, &candidate.id))
                 .reduce(|newest, candidate| {
@@ -485,12 +535,23 @@ pub fn picker_order(entries: &[CatalogEntry]) -> Vec<CatalogEntry> {
     let mut vendors: Vec<&str> = Vec::new();
     for candidate in &candidates {
         let vendor = picker_vendor(&candidate.id);
-        if picker_candidate(&candidate.id) && !vendors.contains(&vendor) {
+        if picker_candidate(candidate) && !vendors.contains(&vendor) {
             vendors.push(vendor);
         }
     }
     vendors.sort_unstable();
     for vendor in vendors {
+        if vendor == "google" {
+            for model in GEMINI_LINEUP {
+                if let Some(entry) = candidates.iter().find(|entry| {
+                    entry.id.strip_prefix("google/") == Some(model) && picker_candidate(entry)
+                }) {
+                    if !contains_id(&selected, &entry.id) {
+                        selected.push(entry.clone());
+                    }
+                }
+            }
+        }
         while selected
             .iter()
             .filter(|entry| picker_vendor(&entry.id) == vendor)
@@ -499,7 +560,7 @@ pub fn picker_order(entries: &[CatalogEntry]) -> Vec<CatalogEntry> {
         {
             let newest = candidates
                 .iter()
-                .filter(|candidate| picker_candidate(&candidate.id))
+                .filter(|candidate| picker_candidate(candidate))
                 .filter(|candidate| picker_vendor(&candidate.id) == vendor)
                 .filter(|candidate| vendor_candidate(vendor, candidate, &candidates))
                 .filter(|candidate| !contains_id(&selected, &candidate.id))
@@ -544,6 +605,7 @@ fn catalog_order(a: &CatalogEntry, b: &CatalogEntry) -> std::cmp::Ordering {
         .cmp(&a.facts.tool_use)
         .then_with(|| tier_rank(&a.id).cmp(&tier_rank(&b.id)))
         .then_with(|| vendor_rank(&a.id).cmp(&vendor_rank(&b.id)))
+        .then_with(|| gemini_rank(&a.id).cmp(&gemini_rank(&b.id)))
         .then_with(|| b.facts.released.cmp(&a.facts.released))
         .then_with(|| a.id.cmp(&b.id))
 }
@@ -567,17 +629,66 @@ fn vendor_rank(id: &str) -> u8 {
 }
 
 /// `modelTierRank` (`model_catalog.zig:425-441`).
+const GEMINI_LINEUP: [&str; 3] = ["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen"];
+
+fn gemini_rank(id: &str) -> usize {
+    let bare = id.strip_prefix("google/").unwrap_or(id);
+    GEMINI_LINEUP
+        .iter()
+        .position(|name| *name == bare)
+        .unwrap_or(GEMINI_LINEUP.len())
+}
+
+/// ASCII word boundaries, including punctuation and underscores. A partial
+/// vendor name such as "mini" inside "gemini" must not demote the row.
+fn has_word_ignore_case(text: &str, word: &str) -> bool {
+    text.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|part| !part.is_empty() && part.eq_ignore_ascii_case(word))
+}
+
+fn has_major_version_at_least(text: &str, family: &str, minimum: u32) -> bool {
+    if family.is_empty() {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    bytes.windows(family.len()).enumerate().any(|(at, part)| {
+        if !part.eq_ignore_ascii_case(family.as_bytes()) {
+            return false;
+        }
+        let mut value = None;
+        for &digit in bytes[at + family.len()..]
+            .iter()
+            .take_while(|b| b.is_ascii_digit())
+        {
+            let Some(next) = value
+                .unwrap_or(0u32)
+                .checked_mul(10)
+                .and_then(|n| n.checked_add(u32::from(digit - b'0')))
+            else {
+                return false;
+            };
+            value = Some(next);
+        }
+        value.is_some_and(|major| major >= minimum)
+    })
+}
+
 fn tier_rank(id: &str) -> u8 {
-    let has = |word: &str| contains_ignore_case(id, word);
-    if has("preview") || has("beta") {
+    let has = |fragment| contains_ignore_case(id, fragment);
+    let word = |keyword| has_word_ignore_case(id, keyword);
+    if gemini_rank(id) < GEMINI_LINEUP.len() {
+        0
+    } else if has("preview") || word("beta") {
         4
-    } else if has("haiku") || has("mini") || has("lite") {
+    } else if has("haiku") || word("mini") || word("lite") {
         3
     } else if has("flash") {
         2
-    } else if ["opus", "sonnet", "gpt-5", "o1", "o3", "o4", "pro", "grok-4"]
-        .iter()
-        .any(|word| has(word))
+    } else if has("opus")
+        || has("sonnet")
+        || has_major_version_at_least(id, "gpt-", 5)
+        || ["o1", "o3", "o4", "pro"].into_iter().any(word)
+        || has_major_version_at_least(id, "grok-", 4)
     {
         0
     } else {
@@ -585,18 +696,14 @@ fn tier_rank(id: &str) -> u8 {
     }
 }
 
-/// `isPickerCandidate` (`model_catalog.zig:530-541`): the variants the
-/// featured and per-vendor passes leave for the rest.
-fn picker_candidate(id: &str) -> bool {
-    if contains_ignore_case(id, "claude-sonnet") {
-        return false;
-    }
-    if id.starts_with("zai/glm-") && id.ends_with("-fast") {
-        return false;
-    }
-    !["-mini", "-nano", "-oss", "-safeguard"]
-        .iter()
-        .any(|variant| contains_ignore_case(id, variant))
+fn picker_candidate(entry: &CatalogEntry) -> bool {
+    let id = &entry.id;
+    !contains_ignore_case(id, "claude-sonnet")
+        && entry.facts.fast_variant_of.is_none()
+        && !(id.starts_with("zai/glm-") && id.ends_with("-fast"))
+        && !["mini", "nano", "oss", "safeguard"]
+            .iter()
+            .any(|word| has_word_ignore_case(id, word))
 }
 
 /// `modelPickerFamily` (`model_catalog.zig:562-579`): the id up to the first
@@ -649,7 +756,7 @@ fn vendor_candidate(vendor: &str, candidate: &CatalogEntry, all: &[CatalogEntry]
 
 /// `isWithinPickerFamilyLimit` (`model_catalog.zig:546-560`).
 fn within_family_limit(candidate: &CatalogEntry, all: &[CatalogEntry]) -> bool {
-    if !picker_candidate(&candidate.id) {
+    if !picker_candidate(candidate) {
         return false;
     }
     let family = picker_family(&candidate.id);
@@ -659,7 +766,7 @@ fn within_family_limit(candidate: &CatalogEntry, all: &[CatalogEntry]) -> bool {
         _ => 3,
     };
     all.iter()
-        .filter(|other| picker_candidate(&other.id))
+        .filter(|other| picker_candidate(other))
         .filter(|other| picker_family(&other.id) == family)
         .filter(|other| newer(other, candidate))
         .count()
@@ -3305,6 +3412,79 @@ mod tests {
     }
 
     #[test]
+    fn m23_gateway_accepts_chat_routers_and_rejects_non_chat_rows() {
+        let catalog = parse_gateway_catalog(
+            r#"{"data":[
+            {"id":"vercel/auto","type":"router"},
+            {"id":"route/vendor","type":"RoUtEr"},
+            {"id":"not/text","type":"embedding"},
+            {"id":"language","type":"language"},
+            {"id":"legacy"}
+        ]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            ids(&catalog),
+            ["vercel/auto", "route/vendor", "language", "legacy"]
+        );
+    }
+
+    #[test]
+    fn m23_rank_reads_whole_keywords_and_checked_major_numbers() {
+        for (name, rank) in [
+            ("openai/gpt-6.1-sol", 0),
+            ("openai/GPT-4000000000", 0),
+            ("openai/GPT-5000000000", 1),
+            ("openai/gpt-0-gpt-6", 0),
+            ("openai/gpt-", 1),
+            ("openai/gpt-oss", 1),
+            ("xai/grok-10", 0),
+            ("google/gemini-3.1-pro", 0),
+            ("google/gemini-3-flash", 2),
+            ("prover", 1),
+            ("miniMax", 1),
+            ("abc-o10", 1),
+            ("my.beta2", 1),
+            ("my.beta", 4),
+            ("my.mini", 3),
+            ("openai/gpt-6-MINI", 3),
+            ("google/gemini-4-hydrogen", 0),
+        ] {
+            assert_eq!(tier_rank(name), rank, "{name}");
+        }
+    }
+
+    #[test]
+    fn m23_picker_leads_google_lineup_and_never_highlights_a_fast_variant() {
+        let catalog = parse_gateway_catalog(
+            r#"{"data":[
+            {"id":"google/new-pro","released":999},
+            {"id":"google/gemini-4-hydrogen","released":99},
+            {"id":"google/gemini-4-neon","released":1},
+            {"id":"google/gemini-4-carbon","released":20},
+            {"id":"openai/gpt-8-fast","fast_variant_of":"openai/gpt-8","released":30},
+            {"id":"openai/gpt-8","fast_options":[{"type":"toggle"}],"released":10}
+        ]}"#,
+        )
+        .unwrap();
+        let ordered = picker_order(&catalog);
+        assert_eq!(
+            &ids(&ordered)[..4],
+            [
+                "openai/gpt-8",
+                "google/gemini-4-neon",
+                "google/gemini-4-carbon",
+                "google/gemini-4-hydrogen"
+            ]
+        );
+        assert_eq!(
+            resolve_in_order(&ordered, "openai/gpt-8-fast"),
+            "openai/gpt-8-fast"
+        );
+        assert!(ordered.iter().any(|e| e.id == "openai/gpt-8-fast"));
+    }
+
+    #[test]
     fn a_row_reads_images_inline_only_when_it_is_tagged_vision_and_file_input_both() {
         // `image_input_support` is `.native` only for the two tags together
         // (`gateway.zig:2847-2848`, `model_capabilities.zig:96-104`); either
@@ -3353,6 +3533,9 @@ mod tests {
                 // A `priority` tier on an OpenAI row is Fast; a priced
                 // `ultrafast` tier, cached input included, is Ultra.
                 fast: true,
+                fast_variant_of: None,
+                token_pass: false,
+                folded: false,
                 ultrafast: true,
             }
         );

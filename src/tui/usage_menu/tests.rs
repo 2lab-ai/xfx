@@ -995,3 +995,23 @@ fn the_height_is_what_it_wants_never_more_than_the_screen_less_three() {
     assert_eq!(screen.height(10), 7);
     assert_eq!(screen.height(2), 1);
 }
+
+#[test]
+fn m24_usage_filter_uses_shared_filter_and_query_clear_restores() {
+    let snapshot = snapshot(Status::Ready, false, &month_models());
+    let mut screen = Screen::open(Period::Month, snapshot);
+    assert!(screen.set_query("gpt"));
+    assert_eq!(
+        screen
+            .filtered_models()
+            .iter()
+            .map(|model| model.model.as_str())
+            .collect::<Vec<_>>(),
+        ["openai/gpt-5.6-luna", "openai/gpt-6.1-sol"]
+    );
+    assert!(screen.set_query("zz"));
+    assert!(screen.filtered_models().is_empty());
+    assert!(screen.clear_query());
+    assert_eq!(screen.query(), "");
+    assert_eq!(screen.filtered_models().len(), 5);
+}

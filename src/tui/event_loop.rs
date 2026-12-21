@@ -18852,7 +18852,7 @@ mod tests {
                         if answered {
                             loading
                         } else {
-                            holds(&wire, "Loading models".as_bytes())
+                            holds(&wire, "loading models".as_bytes())
                         },
                         shown,
                         before_the_end,
@@ -18884,7 +18884,6 @@ mod tests {
             );
         }
         let before_the_end = |case: &str| case == "in a drain that empties before the end";
-        let framed = |case: &str| case != "in the keystroke's own tick";
         assert_eq!(
             got,
             got.iter()
@@ -18896,7 +18895,7 @@ mod tests {
                     true,
                     true,
                     (true, false, false, false),
-                    (framed(case), true, before_the_end(case), true),
+                    (false, true, before_the_end(case), true),
                 ))
                 .collect::<Vec<_>>(),
             "each: the stop as without the answer (reports and titles, Cancelled lines, late \
