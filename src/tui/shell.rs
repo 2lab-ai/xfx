@@ -11300,9 +11300,8 @@ impl Shell {
     pub(crate) fn route_read(&mut self, bytes: &[u8]) {
         let now = Instant::now();
         let mut events = Vec::new();
-        let mut feature_blocked = false;
         for byte in bytes {
-            let pre_feature_focus = !feature_blocked && self.composer_feature_focus();
+            let pre_feature_focus = self.composer_feature_focus();
             let report = self.decoder.feed(*byte, now, &mut events);
             if report.action.is_some() || report.chord.is_some() {
                 let pending = std::mem::take(&mut events);
@@ -11321,8 +11320,6 @@ impl Shell {
                 });
                 if (cycle && feature_focus) || (refresh && usage_focus) {
                     self.handle_key_report(report);
-                } else {
-                    feature_blocked = true;
                 }
             }
         }
@@ -63155,9 +63152,8 @@ mod tests {
         /// the turn settles it.
         pub(crate) fn route_read_at(&mut self, bytes: &[u8], now: Instant) {
             let mut events = Vec::new();
-            let mut feature_blocked = false;
             for byte in bytes {
-                let feature_focus = !feature_blocked && self.composer_feature_focus();
+                let feature_focus = self.composer_feature_focus();
                 let report = self.decoder.feed(*byte, now, &mut events);
                 if report.action.is_some() || report.chord.is_some() {
                     let pending = std::mem::take(&mut events);
@@ -63175,8 +63171,6 @@ mod tests {
                     });
                     if (cycle && feature_focus) || (refresh && usage_focus) {
                         self.handle_key_report(report);
-                    } else {
-                        feature_blocked = true;
                     }
                 }
             }
