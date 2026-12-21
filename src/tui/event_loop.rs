@@ -18884,7 +18884,6 @@ mod tests {
             );
         }
         let before_the_end = |case: &str| case == "in a drain that empties before the end";
-        let framed = |case: &str| case != "in the keystroke's own tick";
         assert_eq!(
             got,
             got.iter()
