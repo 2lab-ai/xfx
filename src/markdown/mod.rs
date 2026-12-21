@@ -35,7 +35,7 @@ mod inline_render;
 mod payload;
 mod processor;
 mod text_util;
-mod unicode_classes;
+pub(crate) mod unicode_classes;
 mod unicode_display_data;
 
 pub use ansi::{write_horizontal_rule, Styles};
