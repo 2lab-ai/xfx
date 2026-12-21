@@ -59,10 +59,7 @@ Status: in-progress
 | M2-2 | 🔴 | — | M2-1, A4-2 | `p6/m2-2-menu-frame` | Share frame and matcher across seven menus with live queries. |
 | M2-6 | 🟡 | — | partial #114 | `p6/m2-6-index-completion` | Recover missing folders, order recent files and measure 100k paths. |
 | SH-M1 | 🔴 | S | other units of `M1` | `p6/sh-m1` | Restore draft and images on dismissal and print resume instructions. |
-| M2-3 | 🔴 | — | M2-1 | `p6/m2-3-model-menu` | Fold model variants, retain speed and effort, align credits and facts. |
-| M2-4 | 🔴 | — | M2-1 | `p6/m2-4-usage-effort` | Filter effort and usage live, recover selection and report empty plans. |
 | M2-5 | 🟡 | S | T3-1 | `p6/m2-5-input` | Test word and line deletion, chords, paste timeout and secret cleanup. |
-| SH-M2 | 🔴 | S | other units of `M2` | `p6/sh-m2` | Wire effort, usage refresh and Ctrl+O return to every menu. |
 | TC-1 | 🔴 | S | — | `p6/tc-1-theme` | Parse bounded themes safely, validate schema and retint. |
 | TC-2 | 🔴 | S | TC-1 | `p6/tc-2-terminal-env` | Verify color opt-out, dumb terminal refusal and child environment. |
 | T3-4 | 🔴 | — | — | `p6/t3-4-tables` | Check boxed, borderless and card layouts, list alignment and safe breaks. |

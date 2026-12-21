@@ -79,3 +79,19 @@ and [Sweep](https://github.com/2lab-ai/xfx/actions/runs/50635963892). The PTY te
 after checking the editor while the model could still be working.
 #114 at `a468a93f` contains a partial file-index change only. Its recorded
 test count is insufficient evidence for the complete M2-6 behavior.
+
+## R3 — closed 2026-12-21
+
+M2-3, M2-4 and SH-M2 closed with local focused evidence.
+
+### Closed rows
+
+| ID | Status | Scope | Verification Evidence | Last Measured |
+|---|---|---|---|---|
+| M2-3 | ✅ | Model catalog facts, Token Pass grouping and fixed model framing | eab602fa0 plus 0c3f5ad8, 139 focused tests and Clippy | 2026-12-21 |
+| M2-4 | ✅ | Effort Filter and Usage query APIs | 428dd0c5d, 33 existing and 3 focused tests | 2026-12-21 |
+| SH-M2 | ✅ | KeyReport routing, focused Ctrl-T, Ctrl-R, usage query and Ctrl+O wiring | 15b8b53c8 plus ca23903b6, full shell module 1,065 tests and Clippy | 2026-12-21 |
+
+### Round section
+
+R3 used the shared menu frame from M2-2 and kept MCP server/tool fuzzy filtering as a follow-up. The catalog stop-window expectation was updated to the pinned lower-case model frame and the integrated library suite passed 5,245 with 7 ignored.
