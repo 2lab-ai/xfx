@@ -113,6 +113,8 @@ There is no sandbox: an approved command runs with the invoking user's privilege
 When to use: build, test, lint, or inspect version control state. \
 When NOT to use: reading or searching files (use the file tools), long-lived or interactive processes, or anything that publishes, installs, deletes, or reaches the network.";
 
+pub(crate) const BASH_ONLY_DESCRIPTION: &str = "Your only tool. Set action to exec. Run one command in the workspace. Use it to inspect, search, edit, test and verify results. When useful, write a small helper script in the workspace, test it and reuse it in later commands. Files persist across calls. Shell variables and cwd do not. Recognized read-only commands run directly. Other commands run in Bash under the current approval policy. Respect refusals. Execution is time limited, output bounded and approved processes are not sandboxed.";
+
 pub const TERMINAL: ToolSpec = ToolSpec::new(
     "terminal",
     TERMINAL_DESCRIPTION,
@@ -193,11 +195,12 @@ fn execute_terminal(input: &ToolInput, context: &ToolContext) -> ToolResult {
 
     // Preparation resolves the working directory and classifies the command. It
     // starts nothing: by the time policy sees this, the command is a value.
-    let plan = match CommandPlan::prepare(
+    let plan = match CommandPlan::prepare_for_shell(
         &input.command,
         context.scope(),
         input.cwd.as_deref(),
         context.limits(),
+        context.bash_only(),
     ) {
         Ok(plan) => plan,
         Err(reason) => return ToolResult::failure(reason),
@@ -461,6 +464,9 @@ fn run(plan: &CommandPlan, context: &ToolContext) -> Result<Outcome, String> {
         }
         CommandRoute::Shell { program } => {
             let mut command = crate::process::command(program);
+            if context.bash_only() {
+                command.args(["--noprofile", "--norc"]);
+            }
             command.arg("-c").arg(plan.command());
             command
         }

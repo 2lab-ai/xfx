@@ -1142,6 +1142,18 @@ impl CommandPlan {
         cwd: Option<&str>,
         limits: &ToolLimits,
     ) -> Result<Self, String> {
+        Self::prepare_for_shell(command, scope, cwd, limits, false)
+    }
+
+    /// Prepares a command with the selected shell. Bash-only mode pins the
+    /// interpreter before the approval fingerprint is made.
+    pub fn prepare_for_shell(
+        command: &str,
+        scope: &AccessScope,
+        cwd: Option<&str>,
+        limits: &ToolLimits,
+        bash_only: bool,
+    ) -> Result<Self, String> {
         let trimmed = command.trim();
         if trimmed.is_empty() {
             return Err("terminal exec requires a non-empty `command`".to_string());
@@ -1207,7 +1219,11 @@ impl CommandPlan {
                 argv: hardened(argv),
             },
             CommandEffect::Denied(_) => CommandRoute::Shell {
-                program: platform_shell(),
+                program: if bash_only {
+                    PathBuf::from("/bin/bash")
+                } else {
+                    platform_shell()
+                },
             },
         };
 

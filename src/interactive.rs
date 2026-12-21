@@ -1827,16 +1827,21 @@ async fn one_turn(
     let window = (config.provider == ProviderId::Gateway)
         .then(|| crate::provider::model::gateway_context_window(model))
         .flatten();
-    let skills = crate::skills::TurnSkills::prepare(
-        conversation.tools.scope().primary(),
-        config.home(),
-        &prompt,
-        &[],
-        window,
-    );
+    let skills = if config.bash_only {
+        crate::skills::TurnSkills::default()
+    } else {
+        crate::skills::TurnSkills::prepare(
+            conversation.tools.scope().primary(),
+            config.home(),
+            &prompt,
+            &[],
+            window,
+        )
+    };
     let mut tools = conversation
         .tools
         .clone()
+        .with_bash_only(config.bash_only)
         .with_link_bases(crate::permission::LinkBase::from_environment())
         .with_git_environment(crate::permission::GitEnvironment::from_process());
     tools.set_skills(
@@ -2080,7 +2085,9 @@ async fn apply_setup(
     // environment override the report just warned about.
     match RuntimeConfig::load_with(env, &config.workspace_root) {
         Ok(reloaded) => {
+            let bash_only = config.bash_only;
             *config = reloaded;
+            config.bash_only = bash_only;
             selector.renew(config);
             *bundle = None;
             let model = selector.model().to_string();

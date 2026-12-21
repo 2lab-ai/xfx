@@ -71,14 +71,15 @@ pub fn should_run(cli: &Cli) -> bool {
 
 /// Runs the TUI on the calling thread, which must be the process's main thread.
 pub fn run_blocking(cli: Cli) -> ExitCode {
-    let resume = match cli.command {
-        Command::Interactive { resume } => resume,
-        _ => None,
+    let (resume, bash_only) = match cli.command {
+        Command::Interactive { resume, bash_only } => (resume, bash_only),
+        _ => (None, false),
     };
-    let config = match crate::app::load_config() {
+    let mut config = match crate::app::load_config() {
         Ok(config) => config,
         Err(err) => return fail(&format!("{err}")),
     };
+    config.bash_only = bash_only;
     // A profile fx refuses, before the terminal is taken and before a resume
     // looks for its session: upstream loads it after its terminal check and
     // before raw mode (`bootstrapInteractiveApp`,

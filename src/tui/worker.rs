@@ -1262,15 +1262,20 @@ pub(crate) fn spawn(
     let publishes_credits = credits.clone();
     // The session's MCP servers: read and connected from now on, off this
     // thread and off the runtime's ([`crate::mcp::McpRuntime::start`]).
-    let mcp = crate::mcp::McpRuntime::new(crate::mcp::Paths {
-        profile: config
-            .profile_dir
-            .as_deref()
-            .map(crate::mcp::config::profile_path),
-        settings: config.user_settings_path.clone(),
-        workspace: config.workspace_root.clone(),
-    });
-    mcp.start();
+    let mcp = if config.bash_only {
+        crate::mcp::McpRuntime::inert()
+    } else {
+        let mcp = crate::mcp::McpRuntime::new(crate::mcp::Paths {
+            profile: config
+                .profile_dir
+                .as_deref()
+                .map(crate::mcp::config::profile_path),
+            settings: config.user_settings_path.clone(),
+            workspace: config.workspace_root.clone(),
+        });
+        mcp.start();
+        mcp
+    };
     let loops_mcp = Arc::clone(&mcp);
     // One desk for the session, the switch from the profile: the band asks
     // there at submit, the runtime publishes where to and settles answers.
@@ -2315,7 +2320,7 @@ impl Runtime {
             conversation.tools.set_scope(scope);
             // Every conversation of this session calls its MCP servers,
             // however it was opened -- a first prompt, a `/rename`, a resume.
-            if conversation.tools.mcp().is_none() {
+            if !self.config.bash_only && conversation.tools.mcp().is_none() {
                 conversation.tools = conversation.tools.clone().with_mcp(Arc::clone(&self.mcp));
             }
         }
@@ -2902,7 +2907,9 @@ impl Runtime {
         let switches_were_on = self.settings.fast || self.settings.ultrafast;
         self.settings.fast = false;
         self.settings.ultrafast = false;
+        let bash_only = self.config.bash_only;
         self.config = reloaded;
+        self.config.bash_only = bash_only;
         self.config.permission_mode = mode;
         self.config.yolo_acknowledged = acknowledged;
         if switches_were_on {
@@ -6243,19 +6250,23 @@ async fn one_turn(
     // loaded whole for this turn (`crate::skills`). The catalog's budget is
     // sized by the model's window, as the catalog read at launch gives it
     // (`prepareSkillCatalog`'s `request_capabilities.context_window`).
-    let skills = crate::skills::TurnSkills::prepare(
-        state
-            .conversation
-            .as_ref()
-            .expect("the conversation was just opened")
-            .tools
-            .scope()
-            .primary(),
-        state.config.home(),
-        &prompt,
-        &bindings,
-        state.context_window(),
-    );
+    let skills = if state.config.bash_only {
+        crate::skills::TurnSkills::default()
+    } else {
+        crate::skills::TurnSkills::prepare(
+            state
+                .conversation
+                .as_ref()
+                .expect("the conversation was just opened")
+                .tools
+                .scope()
+                .primary(),
+            state.config.home(),
+            &prompt,
+            &bindings,
+            state.context_window(),
+        )
+    };
     say_skills(&skills, events, turn).await;
     let options = match state.request_options() {
         Ok(options) => options,
@@ -6343,6 +6354,7 @@ async fn one_turn(
         tools: conversation
             .tools
             .clone()
+            .with_bash_only(state.config.bash_only)
             .with_skills(
                 Some(std::sync::Arc::new(skills.catalog.locations.clone())),
                 state.config.home().map(std::path::Path::to_path_buf),

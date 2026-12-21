@@ -33,9 +33,8 @@ pub struct TurnRequest {
     pub cancel: CancelToken,
     /// Where this turn's tool calls may read, and the bounds they run under.
     ///
-    /// The registry itself is a compile-time constant, so a turn chooses the
-    /// *scope* of its tools, never their identity: two turns in one process
-    /// cannot advertise different tool sets.
+    /// The invocation may restrict the built-in registry to a single tool
+    /// without changing the permission mode.
     pub tools: ToolContext,
 }
 

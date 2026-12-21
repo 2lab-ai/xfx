@@ -296,6 +296,13 @@ impl Registry {
             (permissions.mode(), permissions.rules())
         };
         let mut tools = self.advertisement_under(mode, &rules, context.mcp().is_some());
+        if context.bash_only() {
+            tools.retain(|tool| tool["name"] == "terminal");
+            if let Some(tool) = tools.first_mut() {
+                tool["description"] = Value::from(terminal::BASH_ONLY_DESCRIPTION);
+            }
+            return tools;
+        }
         tools.extend(mcp::offered_selected(context));
         tools
     }
@@ -316,6 +323,11 @@ impl Registry {
         call: &ToolCall,
         context: &ToolContext,
     ) -> Result<ToolResult, UnadvertisedTool> {
+        if context.bash_only() && call.name != "terminal" {
+            return Err(UnadvertisedTool {
+                name: call.name.clone(),
+            });
+        }
         let Some(spec) = self.spec(&call.name) else {
             return Err(UnadvertisedTool {
                 name: call.name.clone(),

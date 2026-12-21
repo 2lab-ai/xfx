@@ -67,6 +67,7 @@ pub struct Cli {
 pub enum Command {
     /// Run the interactive shell. What a bare `xfx` means.
     Interactive {
+        bash_only: bool,
         /// The session the TUI continues, if the invocation named one
         /// (`xfx --resume <last|ID>`, what upstream's exit tells the user to
         /// run). `None` starts with no conversation, as a bare `xfx` always has.
@@ -79,6 +80,7 @@ pub enum Command {
     Version,
     /// Run one streamed model turn against the configured provider.
     Ask {
+        bash_only: bool,
         /// The already-joined user prompt. Never blank; a blank one is turned
         /// into [`Command::Rejected`] rather than sent.
         prompt: String,
@@ -190,6 +192,10 @@ struct RawCli {
     #[arg(short = 'v', long = "version", action = ArgAction::SetTrue, global = true)]
     version: bool,
 
+    /// Offer only the terminal tool. Approved shell commands run in Bash.
+    #[arg(long, global = true)]
+    bash_only: bool,
+
     // Not `global`: it means something only to the bare invocation, which is
     // the TUI, and `ask` spells its own. Upstream's exit prints
     // `fx --resume <id>` (`render.zig:795-810`) and its parser takes the same
@@ -218,6 +224,11 @@ impl RawCli {
                 message: "xfx: `--resume` belongs to a bare `xfx`; `ask` takes its own \
                           (`xfx ask --resume <last|ID> <prompt>`)"
                     .to_string(),
+            };
+        }
+        if self.bash_only && !matches!(self.command, None | Some(RawCommand::Ask { .. })) {
+            return Command::Rejected {
+                message: "xfx: --bash-only applies to interactive sessions and ask".into(),
             };
         }
         match self.command {
@@ -256,6 +267,7 @@ impl RawCli {
                     Err(message) => return Command::Rejected { message },
                 };
                 Command::Ask {
+                    bash_only: self.bash_only,
                     prompt,
                     json,
                     no_save,
@@ -322,7 +334,10 @@ impl RawCli {
             // Whether this terminal can host one is not a grammar question, so
             // it is decided by the handler rather than here.
             None => match resume_selector(self.resume.as_deref(), None) {
-                Ok(resume) => Command::Interactive { resume },
+                Ok(resume) => Command::Interactive {
+                    resume,
+                    bash_only: self.bash_only,
+                },
                 Err(message) => Command::Rejected { message },
             },
         }
@@ -524,6 +539,7 @@ mod tests {
         assert_eq!(
             parse(&["ask", "explain", "this", "code"]),
             Command::Ask {
+                bash_only: false,
                 prompt: "explain this code".to_string(),
                 json: false,
                 no_save: false,
@@ -535,6 +551,7 @@ mod tests {
         assert_eq!(
             parse(&["ask", "--json", "--no-save", "hi"]),
             Command::Ask {
+                bash_only: false,
                 prompt: "hi".to_string(),
                 json: true,
                 no_save: true,
@@ -550,6 +567,7 @@ mod tests {
         assert_eq!(
             parse(&["ask", "--add-dir", "/one", "--add-dir=/two", "hi"]),
             Command::Ask {
+                bash_only: false,
                 prompt: "hi".to_string(),
                 json: false,
                 no_save: false,
@@ -777,8 +795,42 @@ mod tests {
     }
 
     #[test]
+    fn bash_only_is_explicit_and_works_on_both_entry_points() {
+        assert!(matches!(
+            parse(&["--bash-only", "--resume", "last"]),
+            Command::Interactive {
+                bash_only: true,
+                resume: Some(Selector::Last)
+            }
+        ));
+        for args in [
+            ["ask", "--bash-only", "hello"],
+            ["--bash-only", "ask", "hello"],
+        ] {
+            assert!(matches!(
+                parse(&args),
+                Command::Ask {
+                    bash_only: true,
+                    mode: None,
+                    ..
+                }
+            ));
+        }
+        assert!(matches!(
+            parse(&["status", "--bash-only"]),
+            Command::Rejected { .. }
+        ));
+    }
+
+    #[test]
     fn a_bare_invocation_asks_for_the_shell() {
-        assert_eq!(parse(&[]), Command::Interactive { resume: None });
+        assert_eq!(
+            parse(&[]),
+            Command::Interactive {
+                resume: None,
+                bash_only: false
+            }
+        );
     }
 
     #[test]
@@ -788,6 +840,7 @@ mod tests {
         assert_eq!(
             parse(&["--resume", "0001-abc_DEF"]),
             Command::Interactive {
+                bash_only: false,
                 resume: Some(Selector::Id(
                     crate::session::SessionId::parse("0001-abc_DEF").unwrap()
                 ))
@@ -797,12 +850,14 @@ mod tests {
         assert_eq!(
             parse(&["--resume", "last"]),
             Command::Interactive {
+                bash_only: false,
                 resume: Some(Selector::Last)
             }
         );
         assert_eq!(
             parse(&["--resume=last"]),
             Command::Interactive {
+                bash_only: false,
                 resume: Some(Selector::Last)
             }
         );

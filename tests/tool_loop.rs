@@ -4641,3 +4641,96 @@ async fn a_lost_or_stopped_request_counts_what_it_streamed() {
         assert_eq!((turn, answering), (Some(3), None));
     }
 }
+
+#[test]
+fn bash_only_reuses_a_helper_across_provider_requests() {
+    let shell = |id: &str, command: &str| {
+        Reply::Sse(sse_body(&[
+            tool_call(id, "terminal", json!({"action":"exec", "command":command})),
+            finish("tool-calls"),
+        ]))
+    };
+    let gateway = FakeGateway::start(vec![
+        shell(
+            "c1",
+            r#"printf '%s\n' 'parts=(hello tools)' 'echo "$1-${parts[1]}"' > helper.sh"#,
+        ),
+        shell("c2", "source helper.sh first"),
+        shell("c3", "source helper.sh second"),
+        Reply::Sse(content_only(&["done"])),
+    ]);
+    let sandbox = Sandbox::new();
+    let run = sandbox.run(
+        &[
+            "ask",
+            "--bash-only",
+            "--yolo",
+            "--json",
+            "--no-save",
+            "test helper",
+        ],
+        &[
+            ("AI_GATEWAY_API_KEY", TEST_KEY),
+            ("XFX_GATEWAY_URL", &gateway.chat_url()),
+        ],
+    );
+    run.assert_no_secret();
+    assert_eq!(run.code, Some(0), "{} {}", run.stderr, run.stdout);
+    let requests = gateway.requests();
+    assert_eq!(requests.len(), 4);
+    for request in &requests {
+        let body = request.json();
+        assert_eq!(body["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(body["tools"][0]["name"], "terminal");
+        assert!(body["tools"][0]["description"]
+            .as_str()
+            .unwrap()
+            .contains("reuse"));
+    }
+    let second = requests[2].json().to_string();
+    let third = requests[3].json().to_string();
+    assert!(second.contains("first-tools"), "{second}");
+    assert!(third.contains("second-tools"), "{third}");
+}
+
+#[test]
+fn bash_only_rejects_the_whole_batch_before_any_effect() {
+    for tool in [
+        "write_file",
+        "read_file",
+        "skill",
+        "ask_user_question",
+        "mcp_select_tool",
+        "mcp_unoffered",
+    ] {
+        let gateway = FakeGateway::start(vec![Reply::Sse(sse_body(&[
+            tool_call(
+                "first",
+                "terminal",
+                json!({"action":"exec","command":"echo side-effect > sentinel"}),
+            ),
+            tool_call("second", tool, json!({"path":"bad","content":"bad"})),
+            finish("tool-calls"),
+        ]))]);
+        let sandbox = Sandbox::new();
+        let run = sandbox.run(
+            &[
+                "ask",
+                "--bash-only",
+                "--yolo",
+                "--json",
+                "--no-save",
+                "test",
+            ],
+            &[
+                ("AI_GATEWAY_API_KEY", TEST_KEY),
+                ("XFX_GATEWAY_URL", &gateway.chat_url()),
+            ],
+        );
+        assert_eq!(run.code, Some(1), "{}", run.stdout);
+        assert!(run.stdout.contains(tool), "{}", run.stdout);
+        assert!(!sandbox.workspace.join("sentinel").exists());
+        assert!(!sandbox.workspace.join("bad").exists());
+        run.assert_no_secret();
+    }
+}

@@ -170,15 +170,21 @@ async fn run_streams(
         // defined by the terminal the process was given, and it refuses to run
         // when there is not one. Its startup diagnostics still go through the
         // caller's stderr, so the refusal is testable without a terminal.
-        Command::Interactive { resume: None } => {
-            let config = load_config()?;
+        Command::Interactive {
+            resume: None,
+            bash_only,
+        } => {
+            let mut config = load_config()?;
+            config.bash_only = bash_only;
             crate::interactive::run(&config, stderr).await
         }
         // Reached only when the TUI was not: a pipe on either end, or
         // `XFX_TUI=0`. The line shell continues no saved session, so the flag
         // is refused here rather than quietly opening a fresh conversation
         // under a command line that asked for an old one.
-        Command::Interactive { resume: Some(_) } => {
+        Command::Interactive {
+            resume: Some(_), ..
+        } => {
             writeln!(stderr, "{RESUME_NEEDS_THE_TUI}")?;
             Ok(ExitCode::from(REJECTED_EXIT_CODE))
         }
@@ -196,6 +202,7 @@ async fn run_streams(
             Ok(ExitCode::SUCCESS)
         }
         Command::Ask {
+            bash_only,
             prompt,
             json,
             no_save,
@@ -203,7 +210,8 @@ async fn run_streams(
             mode,
             resume,
         } => {
-            let config = load_config()?;
+            let mut config = load_config()?;
+            config.bash_only = bash_only;
             let request = AskRequest {
                 prompt,
                 json,
@@ -555,14 +563,19 @@ async fn run_ask(
     let window = (config.provider == ProviderId::Gateway)
         .then(|| crate::provider::model::gateway_context_window(&model))
         .flatten();
-    let skills = crate::skills::TurnSkills::prepare(
-        scope.primary(),
-        config.home(),
-        &request.prompt,
-        &[],
-        window,
-    );
+    let skills = if config.bash_only {
+        crate::skills::TurnSkills::default()
+    } else {
+        crate::skills::TurnSkills::prepare(
+            scope.primary(),
+            config.home(),
+            &request.prompt,
+            &[],
+            window,
+        )
+    };
     let tools = ToolContext::new(scope)
+        .with_bash_only(config.bash_only)
         .with_permissions(permissions)
         .with_cancel(cancel.clone())
         .with_skills(
@@ -1450,7 +1463,11 @@ mod tests {
         let _process = crate::test_env::FakeProcess::new()
             .home(home.path())
             .enter();
-        let (code, stdout, stderr) = run_capture(Command::Interactive { resume: None }).await;
+        let (code, stdout, stderr) = run_capture(Command::Interactive {
+            resume: None,
+            bash_only: false,
+        })
+        .await;
         assert_eq!(
             format!("{code:?}"),
             format!("{:?}", ExitCode::from(REJECTED_EXIT_CODE))
@@ -1466,6 +1483,7 @@ mod tests {
         // running it here would answer `--resume <id>` with a session that is
         // not the one named.
         let (code, stdout, stderr) = run_capture(Command::Interactive {
+            bash_only: false,
             resume: Some(crate::session::Selector::Last),
         })
         .await;

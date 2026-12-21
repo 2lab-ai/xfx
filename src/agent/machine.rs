@@ -588,14 +588,7 @@ impl TurnMachine {
             .unwrap_or_default();
         let history = request.history.clone();
         let user = user_message(&request, None);
-        let tools = {
-            let permissions = request.tools.permissions();
-            Registry::builtin().advertisement_under(
-                permissions.mode(),
-                &permissions.rules(),
-                request.tools.mcp().is_some(),
-            )
-        };
+        let tools = Registry::builtin().advertisement_for(&request.tools);
         Self {
             request,
             context: ProjectContext::none(),
@@ -653,6 +646,9 @@ impl TurnMachine {
     /// request carries and the instructions this query named
     /// ([`crate::skills::TurnSkills`]). Both empty is no message at all.
     pub fn with_skills(mut self, skills: &crate::skills::TurnSkills) -> Self {
+        if self.request.tools.bash_only() {
+            return self;
+        }
         self.skills_catalog = skills.catalog_block().unwrap_or_default().to_string();
         self.skills_explicit = skills.explicit_block().unwrap_or_default().to_string();
         self
@@ -1146,6 +1142,12 @@ impl TurnMachine {
         // Gateway rejects a prompt that reuses one.
         let mut announced = self.announced_call_ids();
         for call in &completion.tool_calls {
+            if self.request.tools.bash_only() && (call.name != "terminal" || self.tools.is_empty())
+            {
+                return Err(TurnError::ToolCallUnsupported {
+                    tool: call.name.clone(),
+                });
+            }
             if announced.contains(&call.id) {
                 return Err(TurnError::DuplicateToolCallId {
                     call_id: call.id.clone(),
@@ -2496,6 +2498,43 @@ mod tests {
             .collect();
         assert_eq!(request.tools, expected);
         assert_eq!(request.tool_choice, ToolChoice::Auto);
+    }
+
+    #[test]
+    fn bash_only_advertises_only_terminal_and_blocks_other_calls() {
+        let (_dir, tools) = tools();
+        let tools = tools.with_bash_only(true);
+        let machine = TurnMachine::new(TurnRequest {
+            images: Vec::new(),
+            model: "m".to_string(),
+            prompt: "use a script".to_string(),
+            history: Vec::new(),
+            max_steps: 1,
+            max_attempts: 1,
+            cancel: crate::gateway::CancelToken::new(),
+            tools: tools.clone(),
+        });
+        assert_eq!(names(&machine.completion_request()), ["terminal"]);
+        assert!(tools
+            .clone()
+            .with_mcp(crate::mcp::McpRuntime::inert())
+            .mcp()
+            .is_none());
+        let call = crate::gateway::protocol::ToolCall {
+            id: "bad".into(),
+            name: "read_file".into(),
+            input: serde_json::json!({"path": "secret"}),
+        };
+        let error = Registry::builtin().execute(&call, &tools).unwrap_err();
+        assert_eq!(error.name, "read_file");
+        use crate::permission::{
+            ConfiguredRule, PermissionMode, PermissionSession, RuleAction, RuleSet,
+        };
+        let denied =
+            tools.with_permissions(PermissionSession::new(PermissionMode::Ask).with_rules(
+                RuleSet::new(vec![ConfiguredRule::new("shell", "*", RuleAction::Deny)]),
+            ));
+        assert!(Registry::builtin().advertisement_for(&denied).is_empty());
     }
 
     /// The names a request offers.

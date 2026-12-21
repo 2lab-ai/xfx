@@ -914,6 +914,8 @@ impl std::error::Error for ConfigError {
 /// The fully resolved runtime configuration for one invocation.
 #[derive(Debug, Clone)]
 pub struct RuntimeConfig {
+    /// Process-only tool restriction. Neither project nor profile can set it.
+    pub bash_only: bool,
     pub workspace_root: PathBuf,
     /// `~/.xfx`, whether or not it exists. Loading never creates it.
     pub profile_dir: Option<PathBuf>,
@@ -1414,6 +1416,7 @@ impl RuntimeConfig {
             model,
             permission_mode: settings.permission_mode.unwrap_or_default(),
             yolo_acknowledged: settings.yolo_acknowledged.unwrap_or(false),
+            bash_only: false,
             max_agent_steps: settings.max_agent_steps.unwrap_or(DEFAULT_MAX_AGENT_STEPS),
             notifications: Notifications {
                 turn_end: settings

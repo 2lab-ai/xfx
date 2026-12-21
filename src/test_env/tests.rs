@@ -87,7 +87,10 @@ fn the_usage_clock_file_is_refused() {
 #[test]
 fn whether_the_tui_runs_is_refused() {
     let cli = crate::cli::Cli {
-        command: crate::cli::Command::Interactive { resume: None },
+        command: crate::cli::Command::Interactive {
+            resume: None,
+            bash_only: false,
+        },
     };
     refused("tui::should_run", || {
         let _ = crate::tui::should_run(&cli);

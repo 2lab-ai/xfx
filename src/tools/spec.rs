@@ -951,6 +951,9 @@ pub struct ToolContext {
     /// Absent on a surface that runs no MCP client: the meta-tools are not
     /// advertised there at all ([`super::Registry::advertisement_for`]).
     mcp: Option<McpLink>,
+    /// Whether this turn deliberately exposes only the terminal tool. The
+    /// mode is a capability projection, never an authority grant.
+    bash_only: bool,
 }
 
 /// A context's view of the session's MCP servers.
@@ -977,6 +980,7 @@ impl std::fmt::Debug for ToolContext {
             .field("has_race_interlude", &self.interlude.is_some())
             .field("has_questioner", &self.questioner.is_some())
             .field("has_skills", &self.skills.is_some())
+            .field("bash_only", &self.bash_only)
             .field("has_mcp", &self.mcp.is_some())
             .finish()
     }
@@ -1007,6 +1011,7 @@ impl ToolContext {
             link_bases: Vec::new(),
             git_environment: crate::permission::GitEnvironment::default(),
             mcp: None,
+            bash_only: false,
         }
     }
 
@@ -1098,11 +1103,28 @@ impl ToolContext {
 
     /// The same context, with the session's MCP servers.
     pub fn with_mcp(mut self, runtime: Arc<crate::mcp::McpRuntime>) -> Self {
+        if self.bash_only {
+            return self;
+        }
         self.mcp = Some(McpLink {
             runtime,
             selected: Arc::new(Mutex::new(Vec::new())),
         });
         self
+    }
+
+    /// Expose only `terminal` to the model. The terminal executor retains all
+    /// existing workspace, approval, timeout and output bounds.
+    pub fn with_bash_only(mut self, enabled: bool) -> Self {
+        self.bash_only = enabled;
+        if enabled {
+            self.mcp = None;
+        }
+        self
+    }
+
+    pub fn bash_only(&self) -> bool {
+        self.bash_only
     }
 
     /// The session's MCP servers, when this surface runs an MCP client.
