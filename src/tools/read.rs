@@ -1709,8 +1709,8 @@ fn unresolved(tool: &str, requested: &str, err: PathError) -> ToolResult {
 /// `said` -- `tool` finding nothing at `requested` -- with the files beside it
 /// whose names are close, in upstream's words (`readFileMissingPathRefusal`,
 /// `vercel-labs/fx@v0.0.21 src/core/tooling/tool_admission.zig:2245-2293`).
-/// The names are the workspace's text: the model reads them encoded inside
-/// their quotes, and the person as they are, for the screen to spell.
+/// The names are the workspace's text and the path the model's: the model
+/// reads them encoded, and the person as they are, for the screen to spell.
 /// Upstream names them for `read_file` alone; `edit_file` has them here too.
 pub(crate) fn missing(
     tool: &'static str,
@@ -1728,7 +1728,8 @@ pub(crate) fn missing(
             .map(|name| format!("\"{}\"", spelled(name)))
             .collect();
         format!(
-            "{said}. Similar files in that directory: {}",
+            "{}. Similar files in that directory: {}",
+            spelled(&said),
             names.join(", ")
         )
     };
@@ -1764,8 +1765,11 @@ fn similar_files(
     requested: &str,
     context: &ToolContext,
 ) -> Option<Vec<String>> {
-    let scope = context.scope();
-    let typed = scope.primary().join(requested.trim());
+    let (scope, requested) = (context.scope(), requested.trim());
+    if requested.ends_with('/') {
+        return None;
+    }
+    let typed = scope.primary().join(requested);
     let (parent, asked) = (typed.parent()?, typed.file_name()?.to_str()?);
     let resolved = scope.resolve_existing(parent.to_str()?).ok()?;
     let (root, folder) = (resolved.root(), resolved.absolute());
@@ -1865,7 +1869,7 @@ fn ignored(rules: &[Gitignore], path: &Path, is_dir: bool) -> bool {
 /// `read_file_suggestions.zig:347-383@v0.0.21`): the kind of likeness, then
 /// whether the extension differs, then by how much.
 fn closeness(asked: &str, name: &str) -> Option<(u8, bool, usize)> {
-    let (asked, name) = (asked.to_lowercase(), name.to_lowercase());
+    let (asked, name) = (asked.to_ascii_lowercase(), name.to_ascii_lowercase());
     let split = |name: &'_ str| match name.rsplit_once('.') {
         Some((stem, extension)) if !stem.is_empty() && !extension.is_empty() => stem.len(),
         _ => name.len(),
@@ -1913,12 +1917,12 @@ fn closeness(asked: &str, name: &str) -> Option<(u8, bool, usize)> {
 }
 
 /// How many bytes were added, dropped, changed or swapped with the next one
-/// between `a` and `b`, when at most `limit`; `-` and `_` are one
-/// (`editDistanceWithin`, `tool_dispatch.zig:807-841@v0.0.21`).
+/// between `a` and `b`, when at most `limit`; `-` and `_` are one, and a name
+/// over 128 bytes is compared with none (`editDistanceWithin`, `tool_dispatch.zig:807-841@v0.0.21`).
 fn edits(a: &str, b: &str, limit: usize) -> Option<usize> {
     let letters = |text: &str| text.replace('-', "_").into_bytes();
     let (a, b) = (letters(a), letters(b));
-    if a.len().abs_diff(b.len()) > limit {
+    if a.len().max(b.len()) > 128 || a.len().abs_diff(b.len()) > limit {
         return None;
     }
     let mut before: Vec<usize> = Vec::new();
@@ -2055,6 +2059,10 @@ mod tests {
             Some((3, false, 0))
         );
         assert_eq!(closeness("a.json", "b.json"), None);
+        // Nor is a name longer than one is compared letter by letter.
+        let long = |end: &str, length: usize| format!("{}{end}", "x".repeat(length - 1));
+        assert_eq!(edits(&long("a", 128), &long("b", 128), 1), Some(1));
+        assert_eq!(edits(&long("a", 129), &long("b", 129), 1), None);
     }
 
     #[test]

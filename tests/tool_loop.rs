@@ -696,6 +696,7 @@ fn a_missing_file_is_answered_with_the_close_names_beside_it() {
         "app/gone_config.toml",
         "door/config.toml",
         "app/deep/../config.toml",
+        "app/site_confg.toml/",
     ] {
         assert_eq!(said(path), format!("Path not found: {path}"));
     }
@@ -733,33 +734,37 @@ fn a_missing_file_outside_every_root_is_answered_with_no_name_and_one_in_an_adde
 #[test]
 fn the_names_beside_a_missing_file_are_few_and_a_crowded_folder_gives_none() {
     let tree = Tree::new();
-    for name in ["f", "e", "d", "c", "b", "a"] {
-        tree.write(&format!("many/{name}_store.rs"), "");
+    for name in ["june", "may", "april", "march", "feb", "jan"] {
+        tree.write(&format!("logs/{name}-report.csv"), "");
     }
     let context = context(&tree);
     assert_eq!(
-        fails(&context, "read_file", json!({ "path": "many/store.rs" })),
-        "Path not found: many/store.rs. Similar files in that directory: \"many/a_store.rs\", \"many/b_store.rs\", \"many/c_store.rs\", \"many/d_store.rs\", \"many/e_store.rs\""
+        fails(&context, "read_file", json!({ "path": "logs/report.csv" })),
+        "Path not found: logs/report.csv. Similar files in that directory: \"logs/feb-report.csv\", \"logs/jan-report.csv\", \"logs/may-report.csv\", \"logs/june-report.csv\", \"logs/april-report.csv\""
     );
-    let long = "d".repeat(160);
-    for name in ["a", "b", "c"] {
-        tree.write(&format!("{long}/{name}_store.rs"), "");
+    let long = "z".repeat(170);
+    for name in ["x", "y", "z"] {
+        tree.write(&format!("{long}/{name}-report.csv"), "");
     }
     let said = fails(
         &context,
         "read_file",
-        json!({ "path": format!("{long}/store.rs") }),
+        json!({ "path": format!("{long}/report.csv") }),
     );
-    assert_eq!(said.matches("_store.rs").count(), 2, "{said}");
+    assert_eq!(said.matches("-report.csv").count(), 2, "{said}");
 
-    tree.write("crowd/main_store.rs", "");
+    tree.write("crowd/last-report.csv", "");
     for index in 1..2048 {
-        tree.write(&format!("crowd/entry{index}"), "");
+        tree.write(&format!("crowd/{index}.tmp"), "");
     }
-    let said = || fails(&context, "read_file", json!({ "path": "crowd/store.rs" }));
-    assert!(said().ends_with(": \"crowd/main_store.rs\""), "{}", said());
+    let said = || fails(&context, "read_file", json!({ "path": "crowd/report.csv" }));
+    assert!(
+        said().ends_with(": \"crowd/last-report.csv\""),
+        "{}",
+        said()
+    );
     tree.write("crowd/one_more", "");
-    assert_eq!(said(), "Path not found: crowd/store.rs");
+    assert_eq!(said(), "Path not found: crowd/report.csv");
 }
 
 /// A name is the workspace's text, not xfx's: the model reads it inside its
@@ -783,6 +788,11 @@ fn a_close_name_that_would_break_out_of_its_quotes_is_encoded_for_the_model() {
     assert_eq!(
         &*result.detail,
         "Path not found: r/plan.md. Similar files in that directory: \"r/R&D_plan.md\""
+    );
+    // So does the path the model asked for, in the same sentence.
+    assert_eq!(
+        fails(&context(&tree), "read_file", json!({ "path": "r/R&D.md" })),
+        "Path not found: r/R&amp;D.md. Similar files in that directory: \"r/R&amp;D_plan.md\""
     );
 }
 
