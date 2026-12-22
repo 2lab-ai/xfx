@@ -510,6 +510,7 @@ fn status_text_reports_the_same_facts_as_status_json() {
         "history_turns",
         "session_permission_grants",
         "agent_step_limit",
+        "instruction_tokens",
     ] {
         let value = match &json[key] {
             Value::String(s) => s.clone(),

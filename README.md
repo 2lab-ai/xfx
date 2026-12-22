@@ -9,6 +9,21 @@ workspace, change files in it, and
 run a bounded set of commands to answer you -- under a permission mode you choose
 and a session log you can resume.
 
+[한국어 README](README.ko.md)
+
+Facts as of [v0.3.0](https://github.com/2lab-ai/xfx/releases/tag/v0.3.0), released 2026-12-21:
+
+| | |
+|---|---|
+| **Runs on** | macOS (Apple Silicon and Intel) and Linux (arm64 and x86_64). No Windows build. The Linux arm64 build needs glibc 2.39 or newer, as in Ubuntu 24.04 or Debian 13. ([Status](#status)) |
+| **Asks before changes** | In `ask` mode, xfx asks before every file change and every command, and reads files without asking. Rules you saved and earlier "always" answers still apply. Without a terminal to ask on, it refuses the change. Turn it on with `XFX_PERMISSION_MODE=ask`, or type `/permissions ask` inside xfx, which saves it. ([Safety](#safety-in-plain-terms)) |
+| **Other modes** | `auto`, the default, edits ordinary workspace files and runs reporting-only commands without asking, and refuses the rest, unless one of your rules says otherwise. `yolo` skips the permission checks. There is no OS sandbox in any mode. ([Safety](#safety-in-plain-terms)) |
+| **Model backends** | Two: Vercel AI Gateway in the cloud, the default, with your own key or token; or [llmux](https://github.com/2lab-ai/llmux), a model proxy running on your own computer. llmux is optional. `xfx setup gateway` and `xfx setup llmux` switch between them. ([Backends](#backends)) |
+| **JSON output** | `xfx ask --json "..."` prints one JSON event per line (JSONL) and ends with a `final` or an `error` event. ([event list](docs/parity.md#output-and-ui)) |
+| **Resuming** | `xfx ask --resume last "..."` continues the latest session of this workspace; `xfx --resume last` opens it in the full-screen interface. ([Run](#run)) |
+| **Size** | One executable, written in Rust: 12.0 to 13.6 MB depending on the platform, from a 5.7 to 6.1 MB download. ([release files](https://github.com/2lab-ai/xfx/releases/tag/v0.3.0)) |
+| **Cost** | [Apache-2.0](LICENSE), free to install. Model use is billed by the provider you connect. |
+
 It is **a behavioral port of the load-bearing loop, not a reimplementation of the
 whole product.** Upstream `fx` is larger: it has subagents, an ACP server,
 OAuth logins, web tools and an updater, none of which xfx has. xfx has two
@@ -56,7 +71,7 @@ are running can be tied back to a source revision; a build from a tag answers
 | **Tools** | `list_files`, `glob_files`, `grep_files`, `read_file`, `write_file`, `edit_file`, `create_folder`, `terminal` (one action: `exec`), `capability_search`, `skill`, `mcp_select_tool` and `ask_user_question`. The two MCP tools are offered only where an MCP client runs, the TUI, and `ask_user_question` is answered only there. Reads are bounded; writes are canonicalized inside the workspace, staged in the same directory, and renamed atomically. |
 | **Permissions** | `ask` asks you on the terminal, `auto` admits bounded reversible changes and a reporting-only command grammar, `yolo` skips the checks and says so on stderr. |
 | **Sessions** | Every turn is recorded to an append-only log under `~/.xfx/sessions/<id>/`, with an atomically published manifest. `xfx sessions`, `xfx session <id>`, and `xfx ask --resume last` read it back. `--no-save` writes nothing at all. |
-| **Context** | Bounded `AGENTS.md` instructions from the filesystem root down to your workspace, refreshed every turn rather than remembered. |
+| **Context** | xfx's own short working instructions, your `~/.xfx/AGENTS.md` for every project, and bounded `AGENTS.md` files from the filesystem root down to your workspace, refreshed every turn rather than remembered; then the folder, platform, date, branch, permission mode and model. Only you can ask for a commit, a push or a pull request, in the conversation or in your own file. |
 | **Diagnostics** | `xfx status [--json]` and `xfx doctor [--json]` report what xfx resolved, without needing a credential and without creating anything. |
 
 ## What it does not do

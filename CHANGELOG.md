@@ -21,6 +21,13 @@ upstream `fx`.** What is and is not implemented lives in
 - In full access the file tools open any path a command could: absolute, `~/` and
   `../`. `ask` and `auto` keep them in the workspace and the directories you
   added, and a refusal says how to open more.
+- The model is told how to work and where: xfx's own short instructions, then the
+  folder, platform, date, git branch, permission mode and model as they are now.
+- `~/.xfx/AGENTS.md` holds your standing instructions for every project. Only it
+  or the conversation can ask for a commit, a push or a pull request; a project's
+  file cannot. xfx reads it when nobody else can write to it, and never makes it.
+- `/status` and `xfx status` say how large the instructions are, and why your own
+  file was left out when it was.
 
 ### Fixed
 
@@ -49,8 +56,8 @@ upstream `fx`.** What is and is not implemented lives in
 ### Security
 
 - A file tool or an MCP call that would change xfx's own settings, approvals, MCP
-  servers or your `~/.xfx/AGENTS.md` asks you every time, in full access too and whatever your rules
-  allow. A command is not covered.
+  servers or your `~/.xfx/AGENTS.md` asks you every time, in full access too and
+  whatever your rules allow. A command is not covered.
 - A deny rule about a file holds for the file tools in full access.
 - Replies, traces and logs also mask cookie headers, `--password`, MySQL's `-p`,
   netrc passwords, Vercel and Google sign-in tokens, xAI keys, and keys that were

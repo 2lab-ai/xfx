@@ -51,7 +51,8 @@ These three close the slice that #129 carries. The hosted result at its head is 
 | ID | Status | Scope | Verification Evidence | Last Measured |
 |---|---|---|---|---|
 | V1-DRAFT | ✅ | [Draft contract](../08-v1.md#draft-contract): unsent text over a crash, a quit and a session move | `44de8a102`, `6cfc302a9`, `c76c6052f`. Driven on the built binary: `kill -9`, hang-up, a second window, `/new`, `/resume`, a link, a wrong mode, bad JSON, a pipe. A disk that never answers held no key: median 2.4 ms, longest 20 ms. Two security reviews. One found that text was lost when the new session's folder could not be opened, which is fixed. Its later point about a text saved twice did not reproduce, and the test that shows it stays. | 2026-12-23 |
+| V1-PROMPT | ✅ | [Base instructions](../08-v1.md#base-instructions) and a context block, the user's own `~/.xfx/AGENTS.md` | `0368bced8` and the order fix after review. On the wire, a branch switched in the middle of a turn changed one line and left the 3,428 bytes before it as they were, also after a resume. Compared on two live models with one run per cell, which is weak evidence: both used the macOS form of `sed`, one answered branch and date without a command, and one model announced a commit and push that only a project file asked for without the text, and not with it. About 610 tokens per request. Not taken from the review: a check of access lists, because `settings.json` is trusted on the same terms and only the owner can add one. | 2026-12-23 |
 
 ### Round section
 
-First unit of the slice after #129.
+First units of the slice after #129.

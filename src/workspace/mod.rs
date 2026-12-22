@@ -19,7 +19,7 @@ pub mod path;
 
 pub use context::{
     ContextLimits, ContextOmission, ContextScopeKind, ContextSection, OmissionReason,
-    ProjectContext, CONTEXT_FILE_NAME, CONTEXT_GUIDANCE,
+    ProjectContext, CONTEXT_FILE_NAME, CONTEXT_GUIDANCE, PROJECT_NOTE,
 };
 pub use path::{
     fold_case, is_ignored_directory, is_protected_write_directory, AccessScope, PathError, Reach,

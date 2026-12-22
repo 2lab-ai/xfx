@@ -708,6 +708,18 @@ pub fn tool_call(id: &str, name: &str, input: Value) -> Value {
     json!({ "type": "tool-call", "toolCallId": id, "toolName": name, "input": input })
 }
 
+/// The messages of a request body after what xfx says ahead of them: the
+/// conversation, which most cases are about. What comes ahead is
+/// `tests/sessions.rs`'s to hold.
+pub fn conversation(body: &Value) -> Vec<&Value> {
+    body["prompt"]
+        .as_array()
+        .expect("a prompt array")
+        .iter()
+        .filter(|message| message["role"] != "system")
+        .collect()
+}
+
 /// A complete content-only answer: the deltas, then a `stop` finish with usage.
 pub fn content_only(deltas: &[&str]) -> String {
     let mut events: Vec<Value> = deltas
