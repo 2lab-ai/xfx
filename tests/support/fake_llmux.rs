@@ -499,6 +499,47 @@ pub fn anthropic_answer(fragments: &[&str]) -> String {
     out
 }
 
+/// A complete answer as llmux streams a GPT model's: noughts when the message
+/// opens, because the provider has counted nothing yet, and every counter of
+/// the prompt -- `fresh`, read from the cache, written to it -- when it closes
+/// (`2lab-ai/llmux@152db987 src/provider/responses.rs:589-600`, `:1009-1017`).
+pub fn gpt_answer(text: &str, (fresh, read, written): (u64, u64, u64)) -> String {
+    let mut out = anthropic_event(
+        "message_start",
+        json!({
+            "type": "message_start",
+            "message": {
+                "id": "msg_fake",
+                "type": "message",
+                "role": "assistant",
+                "model": "gpt-fake",
+                "content": [],
+                "stop_reason": null,
+                "usage": { "input_tokens": 0, "output_tokens": 0 },
+            },
+        }),
+    );
+    out.push_str(&anthropic_text_block(0, &[text]));
+    out.push_str(&anthropic_event(
+        "message_delta",
+        json!({
+            "type": "message_delta",
+            "delta": { "stop_reason": "end_turn", "stop_sequence": null },
+            "usage": {
+                "input_tokens": fresh,
+                "cache_read_input_tokens": read,
+                "cache_creation_input_tokens": written,
+                "output_tokens": 5,
+            },
+        }),
+    ));
+    out.push_str(&anthropic_event(
+        "message_stop",
+        json!({ "type": "message_stop" }),
+    ));
+    out
+}
+
 /// A complete answer whose only content is one tool call.
 pub fn anthropic_tool_answer(id: &str, name: &str, input: &str) -> String {
     let mut out = anthropic_start("claude-fake", 3);

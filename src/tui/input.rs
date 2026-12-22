@@ -911,6 +911,7 @@ pub(crate) struct Decoder {
     params: Vec<u8>,
     pasting: bool,
     last_paste_byte: Option<Instant>,
+    stall_expiry_enabled: bool,
     /// How many bytes of [`PASTE_END`] have matched so far. The bytes
     /// themselves are known, so the count is the whole of the held prefix.
     matched: usize,
@@ -988,6 +989,7 @@ impl Decoder {
             params: Vec::new(),
             pasting: false,
             last_paste_byte: None,
+            stall_expiry_enabled: true,
             matched: 0,
             behind: None,
             quarantine: None,
@@ -1007,6 +1009,18 @@ impl Decoder {
     /// ([`Self::PASTE_QUIET`]).
     pub(crate) fn quarantined(&self) -> bool {
         self.quarantine.is_some()
+    }
+
+    // Large pastes can take longer to decode than the quiet period. Bytes
+    // being consumed by the UI are not a stall at the terminal.
+    pub(crate) fn read_finished(&mut self, now: Instant) {
+        if self.pasting() {
+            self.last_paste_byte = Some(now);
+        }
+    }
+
+    pub(crate) fn set_stall_expiry(&mut self, enabled: bool) {
+        self.stall_expiry_enabled = enabled;
     }
 
     /// What holds the quarantine on now ([`Hold`]). A lone ESC held as a
@@ -1099,7 +1113,7 @@ impl Decoder {
         // If it stalls, keep the complete text and count its prefix as dropped.
         let discard_prefix =
             self.following > 0 && self.behind == Some(self.following) && !self.dropping_paste;
-        if discard_prefix && !self.stalled(now) {
+        if discard_prefix && (!self.stall_expiry_enabled || !self.stalled(now)) {
             return Delivery::Quiet;
         }
         // What a quarantine dropped before a paste's start marker ended it,

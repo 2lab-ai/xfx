@@ -2080,7 +2080,7 @@ fn assert_nothing_left_in_force(asked: &str) {
     assert!(asked.contains("Running the check now."), "{asked:?}");
     assert!(asked.contains(" [8m [30;40m [2;3r ]0;xfx  8m"), "{asked:?}");
     assert!(
-        last_question(asked).contains("xfx wants to run `touch marker` in ."),
+        last_question(asked).contains("xfx wants to run `touch marker` with /bin/bash in ."),
         "{asked:?}"
     );
 }
@@ -2169,7 +2169,7 @@ fn a_failed_turn_cannot_leave_terminal_state_for_the_next_turns_question() {
         "the refusal does not show the name as text: {asked:?}"
     );
     assert!(
-        last_question(&asked).contains("xfx wants to run `touch marker` in ."),
+        last_question(&asked).contains("xfx wants to run `touch marker` with /bin/bash in ."),
         "{asked:?}"
     );
     session.type_line("n");
@@ -2224,7 +2224,7 @@ fn an_ask_json_answer_on_a_terminal_carries_no_c1_or_invisible_code_point_raw() 
         "{asked:?}"
     );
     assert!(
-        last_question(&asked).contains("xfx wants to run `touch marker` in ."),
+        last_question(&asked).contains("xfx wants to run `touch marker` with /bin/bash in ."),
         "{asked:?}"
     );
     session.type_line("n");

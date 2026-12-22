@@ -625,8 +625,9 @@ pub(crate) fn blank() -> String {
 ///
 /// A command's is the bold question, an empty reason row (upstream's
 /// `approvalReasonLine` has nothing to say about a command without a URL), and
-/// the command under `$`, opened by a comment naming the tool and where it
-/// runs -- upstream's `# shell.run profile=user shell=…` line, in xfx's terms.
+/// the command under `$`, opened by a comment naming the tool, the shell --
+/// for a command that runs in one -- and where it runs: upstream's
+/// `# shell.run profile=user shell=…` line, in xfx's terms.
 pub(crate) fn subject_rows(
     kind: Kind,
     request: &ApprovalRequest,
@@ -669,12 +670,19 @@ pub(crate) fn subject_rows(
             rows
         }
         Kind::Command => {
-            let (command, cwd) = match &request.subject {
-                ApprovalSubject::Command { command, cwd } => (command.as_str(), cwd.as_str()),
+            let (command, shell, cwd) = match &request.subject {
+                ApprovalSubject::Command {
+                    command,
+                    shell,
+                    cwd,
+                } => (command.as_str(), shell.as_deref(), cwd.as_str()),
                 ApprovalSubject::Path(_) | ApprovalSubject::Call(_) => {
-                    (request.target.as_str(), ".")
+                    (request.target.as_str(), None, ".")
                 }
             };
+            let shell = shell
+                .map(|shell| format!(" shell={shell}"))
+                .unwrap_or_default();
             let mut rows = vec![
                 styles.finish(
                     &format!("{inset}{}", styles.run(styles.bold, COMMAND_QUESTION)),
@@ -682,7 +690,7 @@ pub(crate) fn subject_rows(
                 ),
                 blank(),
             ];
-            let text = format!("# terminal.exec cwd={cwd}\n{command}");
+            let text = format!("# terminal.exec{shell} cwd={cwd}\n{command}");
             let segments = command_rows(&text, cols.saturating_sub(4).max(1));
             for (index, segment) in segments.iter().enumerate() {
                 let lead = if index == 0 { "  $ " } else { "    " };
@@ -1825,6 +1833,7 @@ mod tests {
             diff: None,
             subject: ApprovalSubject::Command {
                 command: "echo hi > out.txt && cat out.txt".into(),
+                shell: Some("/bin/bash".into()),
                 cwd: ".".into(),
             },
         };
@@ -1833,13 +1842,14 @@ mod tests {
             [
                 "  Would you like to run the following command?",
                 "",
-                "  $ # terminal.exec cwd=.",
+                "  $ # terminal.exec shell=/bin/bash cwd=.",
                 "    echo hi > out.txt && cat out.txt",
             ]
         );
         let mut long = request.clone();
         long.subject = ApprovalSubject::Command {
             command: "echo step ".repeat(20),
+            shell: None,
             cwd: ".".into(),
         };
         let rows = subject_rows(Kind::Command, &long, 40, &Styles::PLAIN);
@@ -1973,6 +1983,7 @@ mod tests {
                 diff: None,
                 subject: ApprovalSubject::Command {
                     command: format!("echo hi{}{tail}", hidden.to_string().repeat(120)),
+                    shell: Some("/bin/bash".into()),
                     cwd: ".".into(),
                 },
             };

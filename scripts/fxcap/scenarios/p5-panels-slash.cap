@@ -1,5 +1,7 @@
-# v0.0.20 shows five rows at a time. Walk the registry without skipping
-# the sixth row, then filter and keep the refusal for the retired /alias.
+# fx shows five rows at a time. Walk the registry without skipping the sixth
+# row, then filter and keep the refusal for the retired /alias. v0.0.21 has 42
+# commands where v0.0.20 had 44 (/sandbox and /hook left), so `down43` keeps
+# its name and is the last row, 41 Downs in, and `down44` the wrap past it.
 fx: env FX_AUTO_UPGRADE=0
 wait 2
 type /
@@ -47,7 +49,7 @@ snap down38
 key Down Down
 wait 0.5
 snap down40
-key Down Down Down
+key Down
 wait 0.5
 snap down43
 fx: expect down43 /quit

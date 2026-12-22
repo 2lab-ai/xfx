@@ -106,7 +106,7 @@ use super::hydration::{Ending, HydratedStep, HydratedTurn, Hydration};
 use super::image_paths;
 use super::info_panel::{self, MenuAction as InfoAction};
 use super::inline_completion;
-use super::input::{Action, Decoder, Delivery, Input};
+use super::input::{Action, Decoder, Delivery, FeatureAction, Input, Key, KeyReport};
 use super::layout::{self, Geometry};
 use super::mcp_args::{self, McpArgs};
 use super::model_column::{self, Chosen, Column, Edit as ColumnEdit, Known};
@@ -201,8 +201,8 @@ fn welcome_line_of(build: crate::BuildInfo, palette: Palette) -> String {
 /// in the dim grey, ended by a reset and a line feed. `xfx` where upstream says
 /// `fx`, because the command has to be one this binary answers: a bare
 /// `xfx --resume <id>` is the TUI on that session (`crate::cli`).
-pub(crate) fn resume_handoff(id: &str, columns: u16, palette: Palette) -> String {
-    let command = format!("{RESUME_COMMAND} {id}");
+pub(crate) fn resume_handoff(id: &str, bash_only: bool, columns: u16, palette: Palette) -> String {
+    let command = resume_command(id, bash_only);
     let one_row = RESUME_LABEL.len() + 1 + command.len();
     let separator = if one_row <= usize::from(columns) {
         " "
@@ -214,6 +214,16 @@ pub(crate) fn resume_handoff(id: &str, columns: u16, palette: Palette) -> String
         palette.dim(),
         palette.reset()
     )
+}
+
+/// The command that opens the session `id` as this one is run. A Bash-only one
+/// says so: the mode is the launch's, and no session records it.
+fn resume_command(id: &str, bash_only: bool) -> String {
+    if bash_only {
+        format!("xfx --bash-only --resume {id}")
+    } else {
+        format!("{RESUME_COMMAND} {id}")
+    }
 }
 
 /// Upstream's label for that line (`render.zig:801`).
@@ -768,6 +778,8 @@ pub(crate) struct StagedDocument {
 
 /// The UI's state: what the band shows, and what it owes the screen.
 pub(crate) struct Shell {
+    /// Whether this launch offers the model `terminal` alone (`--bash-only`).
+    bash_only: bool,
     pub(crate) geometry: Geometry,
     /// The screen's size as the terminal last reported it.
     ///
@@ -975,7 +987,8 @@ pub(crate) struct Shell {
     /// stages care: set by the typing and the Backspace that may keep them, and
     /// taken by the reconcile.
     column_edit: ColumnEdit,
-    /// What the last **completed** turn reported as its input tokens.
+    /// What the last **completed** turn that was counted reported as its input
+    /// tokens.
     ///
     /// The meter's numerator, and it is `input_tokens` alone rather than
     /// input-plus-output on purpose: what a context meter answers is "how much
@@ -1330,6 +1343,9 @@ pub(crate) struct Shell {
     /// (`history_slash_recall_until_edit`, `picker_state.zig:451-466`) -- so
     /// the next `Up` goes on walking rather than moving a menu's mark.
     recalled_slash: bool,
+    draft_dirty: bool,
+    draft_last_saved: Option<Instant>,
+    draft_binding: Option<(std::path::PathBuf, crate::session::SessionId)>,
     /// A Super+X whose clipboard write has not answered yet: its number and
     /// the draft and selection it was made against. The text leaves the draft
     /// only once the clipboard has it, and only if the draft is still what it
@@ -1516,11 +1532,6 @@ pub(crate) struct Shell {
     /// Whether a tool group is drawn as its header alone: the profile's
     /// `collapse_tool_calls` at launch, and `/settings` since.
     collapse_tool_calls: bool,
-    /// What the profile says the next launch does with the shell's output:
-    /// `startup_scrollback` as this launch read it, and as `/settings` has
-    /// written it since. Not what this launch did -- that was settled before
-    /// the shell existed (`super::launch_origin`).
-    startup_scrollback: bool,
     /// Whether submitted lines are kept, where, and the thread that writes
     /// them down ([`super::recall`]).
     recall: Recall,
@@ -2590,6 +2601,7 @@ impl Shell {
             Box::new(|_| Err(std::io::Error::other("a test shell fetches nothing"))),
         );
         let mut shell = Self {
+            bash_only: config.bash_only,
             // Under a document of no rows: the launch pushed the shell's output
             // into scrollback, so the screen this session opens on is empty.
             geometry: geometry.floated(0),
@@ -2714,6 +2726,9 @@ impl Shell {
             separator: None,
             model_draft: None,
             recalled_slash: false,
+            draft_dirty: false,
+            draft_last_saved: None,
+            draft_binding: None,
             pending_cut: None,
             cuts: 0,
             help_menu: None,
@@ -2764,7 +2779,6 @@ impl Shell {
             settings_menu: None,
             slash_menu_categories: config.slash_menu_categories,
             collapse_tool_calls: config.collapse_tool_calls,
-            startup_scrollback: config.startup_scrollback,
             recall: Recall::new(
                 config.prompt_history,
                 history_store,
@@ -3808,12 +3822,17 @@ impl Shell {
     /// The full transcript's record of the session a fresh launch assembled,
     /// as upstream writes one for a fresh session and none for a resumed one
     /// (`writeSessionAssemblyNotice`, `app_bootstrap_runtime.zig:640-642`).
-    /// The document is not given it (`visibility = .full_only`).
+    /// The document is not given it (`visibility = .full_only`). A Bash-only
+    /// session offers the model one tool, and the record names that one.
     pub(crate) fn session_assembled(&mut self) {
         self.full.full_detail(full_transcript::session_record(
             self.provider.label(),
             &self.model,
-            crate::tools::ADVERTISED_TOOLS,
+            if self.bash_only {
+                &["terminal"]
+            } else {
+                crate::tools::ADVERTISED_TOOLS
+            },
             &self.work.mcp().views(),
         ));
     }
@@ -3902,7 +3921,7 @@ impl Shell {
     /// under `session forked` whose body is the fork's title, then **a plain
     /// line**, no glyph and no colour, so the command in it copies whole:
     /// `original session xfx --resume <id>`, this product's own resume
-    /// spelling. The title is the window's from here on, as [`Self::resumed`]
+    /// spelling ([`resume_command`]). The title is the window's from here on, as [`Self::resumed`]
     /// makes a resumed one's.
     ///
     /// `source` is the id the runtime forked from, its own conversation's;
@@ -3917,7 +3936,8 @@ impl Shell {
             .unwrap_or_else(|| UNTITLED_SESSION.to_string());
         self.announce(notice::Notice::neutral("session forked", body));
         if let Ok(source) = crate::session::SessionId::parse(source) {
-            let line = format!("original session xfx --resume {source}");
+            let command = resume_command(source.as_str(), self.bash_only);
+            let line = format!("original session {command}");
             // An entry of the record, as upstream's raw line is one of its transcript's
             // (`appendRaw`, a `raw_bytes` entry, `resume_projection.zig:106-128@481104fd`).
             let mode = self.palette.mode;
@@ -4511,6 +4531,10 @@ impl Shell {
             // same clock every other row of the band is settled against
             // ([`Self::tick_activity`]).
             UiEvent::TurnStarted { submission } => {
+                self.bind_private_draft();
+                // Activity reads the model catalog at turn start when its
+                // refresh clock is due, including after a stopped turn.
+                let _ = self.note_catalog_activity(self.catalog_clock.now());
                 // A new turn must not report an earlier turn's result once it
                 // settles (`noteTurnStarted`, `app_worker_runtime.zig:972`).
                 self.program_status.turn_started();
@@ -4616,6 +4640,15 @@ impl Shell {
                     self.mark(Mark::Operational(text));
                 } else if self.keeps_late_text() {
                     self.late.push(Late::Operational(text));
+                }
+            }
+            // Under the last line of the answer it is about, which the
+            // presenter lets go of first. Not after a cancel, whose own line
+            // says why the answer ends there.
+            UiEvent::CutShort => {
+                if !self.cancelling {
+                    self.mark(Mark::EndOfLine);
+                    self.announce(notice::Notice::warning("", crate::output::CUT_SHORT));
                 }
             }
             // A request failed and the turn will try it again. Not after a
@@ -4940,9 +4973,11 @@ impl Shell {
                 }
             }
             // The numerator, and only the numerator: see [`Self::context_used`]
-            // for why the output half is deliberately left out of it.
+            // for why the output half is deliberately left out of it. A turn
+            // nobody counted leaves the last count standing, as upstream does
+            // (`agentReportUsage`, `app_callbacks.zig:1960` at v0.0.21).
             UiEvent::Usage { input } => {
-                self.context_used = input;
+                self.context_used = input.or(self.context_used);
                 self.render.request(Reason::Footer);
             }
             UiEvent::Output(progress) => {
@@ -4954,6 +4989,7 @@ impl Shell {
             // focus, and the clock that stops while it is up -- follows from
             // this one field being `Some`.
             UiEvent::Approval(asked) => {
+                self.paste.capture.reset();
                 self.ask(asked.id, asked.request);
             }
             // The same three facts for a question the **model** asked: the
@@ -4961,6 +4997,8 @@ impl Shell {
             // not is an approval -- nothing is granted, and refusing it denies
             // nothing ([`super::question`]).
             UiEvent::Question(request) => {
+                self.paste.capture.reset();
+
                 self.ask_question(request);
             }
             UiEvent::TurnEnded { failure } => {
@@ -5170,7 +5208,7 @@ impl Shell {
             // The picker's listing, if the picker is still up to take it.
             UiEvent::Sessions(listing) => {
                 if let Some(sessions) = self.sessions.as_mut() {
-                    sessions.listed(listing);
+                    sessions.listed(listing, self.editor.text());
                     self.refit();
                     self.render.request(Reason::Modal);
                 }
@@ -5180,6 +5218,7 @@ impl Shell {
             UiEvent::Resumed(replay) => {
                 self.close_sessions(true);
                 self.hydrate(replay, true);
+                self.restore_private_draft();
             }
             // A `/workspace` change reached the runtime: the directories it
             // put in force, when it did, and what it says either way.
@@ -6038,11 +6077,11 @@ impl Shell {
     fn skills_landed(&mut self) {
         let mut shown = false;
         if let Some(menu) = self.skills_menu.as_mut() {
-            menu.replace_items(self.skills.skills().to_vec());
+            menu.replace_items(self.skills.skills().to_vec(), self.editor.text());
             shown = true;
         }
         if let Some(picker) = self.picker.as_mut() {
-            if !picker.replace_skills(self.skills.skills()) {
+            if !picker.refresh(self.editor.text(), self.skills.skills()) {
                 self.picker = None;
             }
             shown = true;
@@ -6359,7 +6398,7 @@ impl Shell {
             permission_mode: self.mode,
             session_titles: self.work.session_titles(),
             sound: self.sound.notifications(),
-            startup_scrollback: self.startup_scrollback,
+            search: self.editor.text(),
             prompt_history: self.recall.enabled,
             // `/model`'s menu beside the settings menu is the Model row's
             // list: nothing else opens one while the settings menu is up.
@@ -6831,9 +6870,6 @@ impl Shell {
                 );
             }
             Setting::PromptHistory => self.set_prompt_history(on),
-            // `handleSettings(app, "startup-scrollback on|off")`: the command
-            // itself, and the row reads the profile's answer back.
-            Setting::StartupScrollback => self.save_startup_scrollback(on),
             // The menu offers no change for the model: its row opens the list
             // of models instead ([`settings::SettingsMenu::change`]).
             Setting::Model => {}
@@ -6934,44 +6970,6 @@ impl Shell {
         ) {
             self.recall.enabled = true;
         }
-    }
-
-    /// `/settings startup-scrollback on|off` (`saveStartupScrollbackSetting`,
-    /// `session_commands.zig:1076-1127`): written to the profile and said as
-    /// what the next launch does -- `* settings: startup_scrollback: off
-    /// (applies on next launch)` -- and nothing else, the commit line being
-    /// dropped for a caller that announces the state itself
-    /// (`reportUserSettingsCommit(..., announce_commit = false)`, `:27-84`).
-    /// The source is always the profile's here: the key is profile-only
-    /// ([`crate::config::STARTUP_SCROLLBACK_KEY`]), and xfx reads no
-    /// per-workspace override of it. This launch is not changed -- it already
-    /// pushed, or did not. A write that failed is `✗ startup-scrollback: not
-    /// saved to user settings (<reason>)` (`reportUserSettingsFailure`,
-    /// `:110-133`).
-    fn save_startup_scrollback(&mut self, on: bool) {
-        let written = match self.settings_path.as_deref() {
-            Some(path) => crate::provider::profile::write_preference(
-                path,
-                &[crate::config::STARTUP_SCROLLBACK_KEY],
-                serde_json::Value::Bool(on),
-            )
-            .map_err(|err| err.to_string()),
-            None => Err("no home directory is set".to_string()),
-        };
-        match written {
-            Ok(()) => {
-                self.startup_scrollback = on;
-                self.announce(notice::Notice::neutral(
-                    settings::SETTINGS_TOPIC,
-                    settings::startup_scrollback_saved(on),
-                ));
-            }
-            Err(reason) => self.announce(notice::Notice::error(
-                settings::STARTUP_SCROLLBACK_TOPIC,
-                format!("not saved to user settings ({reason})"),
-            )),
-        }
-        self.render.request(Reason::Modal);
     }
 
     /// Writes one `/settings` preference to the profile and announces it
@@ -7196,6 +7194,29 @@ impl Shell {
     /// -- and Escape closes it. Anything else goes on to the composer, where
     /// an edit closes it too ([`Self::amended`]).
     fn offer_to_effort(&mut self, event: &Input) -> bool {
+        if let Some(menu) = self.effort_menu.as_mut() {
+            match event {
+                Input::Text(character) if !character.is_control() => {
+                    let mut query = menu.query().to_string();
+                    query.push(*character);
+                    if menu.set_query(&query) {
+                        self.refit();
+                        self.render.request(Reason::Modal);
+                    }
+                    return true;
+                }
+                Input::Action(Action::Backspace) => {
+                    let mut query = menu.query().to_string();
+                    if query.pop().is_some() {
+                        menu.set_query(&query);
+                        self.refit();
+                        self.render.request(Reason::Modal);
+                    }
+                    return true;
+                }
+                _ => {}
+            }
+        }
         let Input::Action(action) = event else {
             return false;
         };
@@ -7218,6 +7239,9 @@ impl Shell {
                 return true;
             }
             EffortAction::Use => {
+                if menu.levels().is_empty() {
+                    return true;
+                }
                 let effort = menu.selected().clone();
                 self.effort_menu = None;
                 self.refit();
@@ -8507,6 +8531,33 @@ impl Shell {
     /// details; `r` fetches unless a fetch is in flight; Escape goes back from
     /// the details, then closes (`:2825-2832`). Everything else is swallowed.
     fn offer_to_usage(&mut self, event: Input) {
+        if let Some(screen) = self.usage_menu.as_mut() {
+            match event {
+                Input::Text(character) if !character.is_control() => {
+                    let mut query = screen.query().to_string();
+                    query.push(character);
+                    if screen.set_query(&query) {
+                        self.refit();
+                        self.render.request(Reason::Modal);
+                    }
+                    return;
+                }
+                Input::Action(Action::Backspace) => {
+                    let mut query = screen.query().to_string();
+                    if query.pop().is_some() {
+                        if query.is_empty() {
+                            screen.clear_query();
+                        } else {
+                            screen.set_query(&query);
+                        }
+                        self.refit();
+                        self.render.request(Reason::Modal);
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
         let request = match event {
             Input::Action(action) => UsageAction::of_action(action),
             Input::Text(character) => UsageAction::of_text(character),
@@ -8773,7 +8824,7 @@ impl Shell {
             return;
         };
         let was = menu.screen();
-        if !menu.refresh(self.work.mcp(), now, false) {
+        if !menu.refresh(self.work.mcp(), now, false, self.editor.text()) {
             return;
         }
         self.swap_mcp_filter(was);
@@ -9695,18 +9746,14 @@ impl Shell {
             self.picker = None;
             return;
         }
-        // Rebuilt only when the query really changed: an arrow key that moved
-        // the caret inside the same word must not put the mark back on the
-        // first row.
-        if self
-            .picker
-            .as_ref()
-            .is_some_and(|open| open.query() == self.editor.text())
-        {
-            return;
+        let query = self.editor.text();
+        if let Some(picker) = self.picker.as_mut() {
+            if !picker.refresh(query, self.skills.skills()) {
+                self.picker = None;
+            }
+        } else {
+            self.picker = Picker::open(query, self.skills.skills());
         }
-        let query = self.editor.text().to_string();
-        self.picker = Picker::open(&query, self.skills.skills());
     }
 
     /// Settles `/mcp `'s argument completions for the draft, and says
@@ -11260,7 +11307,7 @@ impl Shell {
     /// terminal last reported -- upstream measures it against its own layout's
     /// columns (`resumeHandoffColumns`, `main.zig:918-920`).
     pub(crate) fn resume_handoff(&self, id: &crate::session::SessionId) -> String {
-        resume_handoff(id.as_str(), self.screen.1, self.palette)
+        resume_handoff(id.as_str(), self.bash_only, self.screen.1, self.palette)
     }
 
     /// Ends the session, keeping the first reason it was given.
@@ -11269,6 +11316,11 @@ impl Shell {
     /// `Fatal` on the way out is still an interrupted one, and a second reason
     /// arriving during the drain must not overwrite the one the user caused.
     fn leave_by(&mut self, why: Leaving) {
+        if self.draft_dirty {
+            self.persist_private_draft();
+            self.draft_dirty = false;
+            self.draft_last_saved = Some(Instant::now());
+        }
         self.leaving.get_or_insert(why);
         self.quit_usage();
     }
@@ -11295,10 +11347,36 @@ impl Shell {
     /// [`Self::end_delivery`]'s to say, once it is known whether anything
     /// followed the marker before the terminal went quiet.
     pub(crate) fn route_read(&mut self, bytes: &[u8]) {
-        let now = Instant::now();
+        self.route_read_at(bytes, Instant::now());
+        if !bytes.is_empty() {
+            self.decoder.read_finished(Instant::now());
+        }
+    }
+
+    pub(crate) fn route_read_at(&mut self, bytes: &[u8], now: Instant) {
         let mut events = Vec::new();
         for byte in bytes {
-            self.decoder.feed(*byte, now, &mut events);
+            let report = self.decoder.feed(*byte, now, &mut events);
+            // Ordinary key metadata must not split a delivery into one
+            // submission per byte. A shortcut is evaluated at its own key.
+            let refresh = report.chord.is_some_and(|chord| {
+                chord.ctrl
+                    && !chord.alt
+                    && !chord.shift
+                    && !chord.super_key
+                    && chord.key == Key::Char(b'r')
+            });
+            if report.action.is_none() && !refresh {
+                continue;
+            }
+            let before = self.composer_feature_focus();
+            let usage = self.usage_menu.is_some() && !self.full.is_open();
+            self.consume(std::mem::take(&mut events), now);
+            if (report.action.is_some() && before && self.composer_feature_focus())
+                || (refresh && usage && self.usage_menu.is_some() && !self.full.is_open())
+            {
+                self.handle_key_report(report);
+            }
         }
         self.consume(events, now);
     }
@@ -11323,6 +11401,12 @@ impl Shell {
 
     /// [`Self::end_delivery`], for a check that found nothing at `now`.
     pub(crate) fn end_delivery_at(&mut self, now: Instant) {
+        // A stalled composer frame is discarded only at a drained terminal
+        // check. Decision surfaces retain their frame until its end marker.
+        // A completed end marker must settle for every owner, including a
+        // modal. Only an unfinished, expirable capture can time out.
+        self.decoder.set_stall_expiry(!self.modal());
+        self.decoder.expire_paste(now, &mut self.paste.capture);
         match self.decoder.end_delivery(now) {
             Delivery::Quiet => {}
             Delivery::Pasted { dropped } => {
@@ -11426,6 +11510,15 @@ impl Shell {
     /// keystroke, and a row painted from a fresher read than the one that
     /// triggered it would show a number no frame was owed for.
     pub(crate) fn settle_band(&mut self, now: Instant) {
+        if self.draft_dirty
+            && self.draft_last_saved.is_none_or(|saved| {
+                now.saturating_duration_since(saved) >= Duration::from_millis(250)
+            })
+        {
+            self.persist_private_draft();
+            self.draft_dirty = false;
+            self.draft_last_saved = Some(now);
+        }
         // A copy finishing is another answer only the other thread produces.
         self.settle_copies();
         // And so is a clipboard image.
@@ -12928,6 +13021,88 @@ impl Shell {
     }
 
     /// [`Self::consume`]'s inputs, one by one.
+    /// Applies decoder metadata after ordinary events, while keeping modal
+    /// ownership authoritative. A feature chord never leaks through a prompt,
+    /// picker, transcript or approval surface.
+    fn handle_key_report(&mut self, report: KeyReport) {
+        if self.usage_menu.is_some()
+            && report.chord.is_some_and(|chord| {
+                chord.ctrl
+                    && !chord.alt
+                    && !chord.shift
+                    && !chord.super_key
+                    && chord.key == Key::Char(b'r')
+            })
+        {
+            self.usage.refresh();
+            self.install_usage_snapshot();
+            return;
+        }
+        if report.action != Some(FeatureAction::CycleEffort) || !self.composer_feature_focus() {
+            return;
+        }
+        let Some(entry) = self.catalog_row(&self.model).cloned() else {
+            return;
+        };
+        let levels = effort_menu::offered(&entry);
+        if levels.is_empty() {
+            return;
+        }
+        let current = levels
+            .iter()
+            .position(|level| level == &self.settings.effort)
+            .unwrap_or(0);
+        self.cycle_effort(levels[(current + 1) % levels.len()].clone());
+    }
+
+    fn cycle_effort(&mut self, effort: Effort) {
+        let next_turn = self.turn_pending();
+        self.settings.effort = effort.clone();
+        self.work.control(TurnControl::Model(ModelChange {
+            name: self.model.clone(),
+            effort: Some(effort.clone()),
+            speed: None,
+            picker: false,
+            announced: true,
+            next_turn,
+            provider: self.provider,
+            effort_only: true,
+        }));
+        self.save_preference_saying(
+            settings::EFFORT_TOPIC,
+            &[crate::config::EFFORT_KEY],
+            serde_json::Value::String(effort.label().to_string()),
+            true,
+            false,
+        );
+        self.render.request(Reason::Footer);
+    }
+
+    fn composer_feature_focus(&self) -> bool {
+        let text = self.editor.text().trim_start_matches([' ', '\t']);
+        if text.starts_with("/model") || text.starts_with("/effort") {
+            return false;
+        }
+        self.ask.is_none()
+            && !self.asking()
+            && self.rule_confirm.is_none()
+            && self.statusline_menu.is_none()
+            && self.info_panel.is_none()
+            && self.usage_menu.is_none()
+            && self.workspace_menu.is_none()
+            && self.mcp_menu.is_none()
+            && self.help_menu.is_none()
+            && self.settings_menu.is_none()
+            && self.model_menu.is_none()
+            && self.effort_menu.is_none()
+            && !self.full.is_open()
+            && self.picker.is_none()
+            && self.file_picker.is_none()
+            && self.sessions.is_none()
+            && self.provider_picker.is_none()
+            && self.mcp_args.is_none()
+    }
+
     fn consume_inputs(&mut self, events: Vec<Input>, now: Instant) {
         for event in events {
             // After every input, the one before this included: a `C-p` flow
@@ -13044,6 +13219,13 @@ impl Shell {
             // ([`Self::offer_to_rule_confirm`]).
             if self.rule_confirm.is_some() {
                 self.offer_to_rule_confirm(event, now);
+                continue;
+            }
+            // Ctrl-O owns the transcript toggle over every non-question modal.
+            // Route it before usage and picker handlers, which intentionally
+            // swallow keys they do not bind.
+            if matches!(event, Input::Action(Action::ToggleTranscript)) {
+                self.open_full_transcript();
                 continue;
             }
             // Every spelling the decoder keeps apart means something apart
@@ -14000,7 +14182,9 @@ impl Shell {
         // The blocks go with the text, because they are runs of it: the
         // composer's own `take` clears them (`super::editor::Editor::take`), so
         // there is no second call site that has to remember to.
-        self.editor.take()
+        let draft = self.editor.take();
+        self.remove_private_draft();
+        draft
     }
 
     /// Throws the draft away, if there is one.
@@ -14063,11 +14247,15 @@ impl Shell {
             compaction.answer();
         }
         let mut text = self.editor.text().to_string();
-        if let Some((cut, submitted)) = self.after_badges(&text) {
-            self.run_command_after_badges(&text, cut, &submitted);
-            return;
-        }
-        let mut submitted = router::classify(&text);
+        let mut submitted = match self.after_badges(&text) {
+            // The images are the task's, as they are a prompt's.
+            Some((_, submitted)) if starts_goal(&submitted) => submitted,
+            Some((cut, submitted)) => {
+                self.run_command_after_badges(&text, cut, &submitted);
+                return;
+            }
+            None => router::classify(&text),
+        };
         // A prompt's typed image paths first, because a path that cannot be
         // attached stops the prompt before anything below records it; then
         // its badges' numbers against the ones its words say.
@@ -14133,9 +14321,11 @@ impl Shell {
                 entities.filter_map(|entity| entity.earlier(lead)).collect(),
             )
         });
+        // A goal's task is a prompt here too.
+        let prompts = matches!(submitted, Submitted::Prompt(_)) || starts_goal(&submitted);
         if !recording {
             self.history.leave();
-        } else if !matches!(submitted, Submitted::Prompt(_)) {
+        } else if !prompts {
             if let Some(entry) = entry.take() {
                 self.history.record(entry);
             }
@@ -14164,6 +14354,26 @@ impl Shell {
                 }
                 _ => self.write_notice(&notice::Notice::error("", MODEL_USAGE)),
             },
+            Submitted::Command {
+                command: interactive::Slash::Goal,
+                argument,
+            } => {
+                let carries_images = self.editor.entities().images().next().is_some();
+                if self.run_goal(argument) {
+                    self.take_draft();
+                    self.edited(None);
+                    self.gestures.submitted();
+                    if let Some(entry) = entry.take() {
+                        self.history.record(entry);
+                    }
+                    if carries_images {
+                        saved = None;
+                    }
+                } else {
+                    self.history.leave();
+                    saved = None;
+                }
+            }
             Submitted::Command { .. } => self.run_command(&submitted),
             // A line that begins with `/` and names nothing -- or names a
             // command that takes nothing, with something after it -- is a
@@ -14256,6 +14466,15 @@ impl Shell {
     /// terminal's document, so a submission is something the session visibly
     /// did rather than something that vanished.
     fn send(&mut self, prompt: String, text: &str) -> bool {
+        self.send_request(prompt, text, None)
+    }
+
+    fn send_request(
+        &mut self,
+        prompt: String,
+        text: &str,
+        goal: Option<crate::goal::Action>,
+    ) -> bool {
         // Sending a prompt clears the MCP text the person has seen, whether
         // or not the prompt is then taken (`enqueuePromptForSubmit`,
         // `vercel-labs/fx@481104fd src/core/app/input_submit_runtime.zig:
@@ -14312,7 +14531,12 @@ impl Shell {
         // Nor one with skill tokens: their bindings are the next turn's
         // (`sameTurnSteeringEligible`'s `skill_bindings`, `:1111`).
         let skills = self.editor.entities().skills();
-        if images.is_empty() && skills.is_empty() && self.activity.working() && !self.cancelling {
+        if goal.is_none()
+            && images.is_empty()
+            && skills.is_empty()
+            && self.activity.working()
+            && !self.cancelling
+        {
             if let Some(id) = self.work.steer(prompt.clone()) {
                 // A steer asks too: upstream's steer is admitted through the
                 // same `snapshotPrompt` that asks for every prompt
@@ -14333,7 +14557,13 @@ impl Shell {
         // What the card's badges link to: the files these images were read
         // from, as the composer's badges did.
         let links = badge_links(images.iter().map(|image| (image.id, image.path.as_path())));
-        let work = if images.is_empty() && skills.is_empty() {
+        let work = if let Some(action) = goal {
+            TurnWork::Goal {
+                action,
+                images,
+                skills,
+            }
+        } else if images.is_empty() && skills.is_empty() {
             TurnWork::Submit(prompt)
         } else {
             TurnWork::Attached {
@@ -14752,6 +14982,94 @@ impl Shell {
         self.close_prose();
     }
 
+    /// `/goal`, and whether it was taken: one that was refused has said why,
+    /// and its line stays in the composer.
+    fn run_goal(&mut self, argument: &str) -> bool {
+        use crate::goal::Action;
+        let refusal = match Action::parse(argument) {
+            Ok(Action::Show) => {
+                let goal = self.work.goal();
+                let said = crate::goal::describe(
+                    goal.as_ref(),
+                    self.turn_pending(),
+                    crate::goal::Reader::Shell,
+                );
+                self.announce(notice::Notice::neutral("goal", said));
+                return true;
+            }
+            Err(problem) => notice::Notice::error("goal", problem),
+            Ok(_) if self.unsaved => notice::Notice::error("goal", "A goal needs a saved session."),
+            Ok(_) if self.turn_pending() => notice::Notice::warning(
+                "goal",
+                "Stop the current turn with Esc before changing its goal.",
+            ),
+            Ok(Action::Set(_)) => return self.start_goal(crate::goal::task(argument)),
+            Ok(Action::Resume) if !self.editor.entities().is_empty() => {
+                notice::Notice::warning("goal", "Finish the current draft before resuming a goal.")
+            }
+            Ok(action) => {
+                if let Some(prompt) = action.prompt().map(str::to_owned) {
+                    return self.send_request(prompt.clone(), &prompt, Some(action));
+                }
+                let work = TurnWork::Goal {
+                    action,
+                    images: Vec::new(),
+                    skills: Vec::new(),
+                };
+                match self.work.submit(work) {
+                    Ok(()) => return true,
+                    Err(error) => self.refused(error),
+                }
+                return false;
+            }
+        };
+        self.write_notice(&refusal);
+        false
+    }
+
+    /// Sends `task`, the end of the draft, as a prompt that sets the goal: the
+    /// command goes from the draft, what stands before it and in the task
+    /// stays, and the goal's text is what the draft then stands for.
+    fn start_goal(&mut self, task: &str) -> bool {
+        let typed = self.draft_before();
+        let Some(head) = typed.text.trim_end().strip_suffix(task) else {
+            return false;
+        };
+        let at = head.rfind('/').unwrap_or(head.len());
+        let cut = head.len() - at;
+        let mut entities = Entities::new();
+        for span in &typed.spans {
+            let mut span = span.clone();
+            if span.start >= head.len() {
+                span.start -= cut;
+                span.end -= cut;
+            }
+            entities.register(span);
+        }
+        let draft = format!("{}{task}", &head[..at]);
+        let sent = self.editor.set_text(&draft, entities)
+            && !matches!(self.attach_typed(&draft), Typed::Refused)
+            && {
+                self.renumber_lookalikes();
+                let text = self.editor.text().to_string();
+                let prompt = self.expanded_prompt(&text, text.trim());
+                match crate::goal::validate(&prompt) {
+                    Ok(()) => {
+                        let action = crate::goal::Action::Set(prompt.clone());
+                        self.send_request(prompt, &text, Some(action))
+                    }
+                    Err(problem) => {
+                        self.write_notice(&notice::Notice::error("goal", problem));
+                        false
+                    }
+                }
+            };
+        if !sent {
+            self.restore_draft(typed);
+        }
+        sent
+    }
+
     /// One canonical command, with the rest of the line as its argument.
     ///
     /// The composer is cleared first for all of them: a command is not offered
@@ -14832,6 +15150,20 @@ impl Shell {
         self.gestures.submitted();
         router::route(submitted, self);
     }
+}
+
+/// Whether the line gives a goal its task, which goes out as a prompt -- or
+/// would, were it not one that is refused.
+fn starts_goal(submitted: &Submitted) -> bool {
+    use crate::goal::Action;
+    let Submitted::Command {
+        command: interactive::Slash::Goal,
+        argument,
+    } = submitted
+    else {
+        return false;
+    };
+    matches!(Action::parse(argument), Ok(Action::Set(_)) | Err(_))
 }
 
 /// What [`Shell::attach_typed`] did to a prompt's draft.
@@ -15131,6 +15463,10 @@ impl CommandHandlers for Shell {
         if announced {
             self.announce(renamed(&title));
         }
+    }
+
+    fn goal(&mut self, argument: &str) {
+        self.run_goal(argument);
     }
 
     fn model(&mut self, argument: &str) {
@@ -15551,33 +15887,11 @@ impl CommandHandlers for Shell {
         }
     }
 
-    /// Upstream's `commandHandleSettings` (`app_commands.zig:2022-2041`):
-    /// bare, the menu opens on `All` with its first row marked, the composer
-    /// -- emptied by the submit that got here -- as its search, and the menus
-    /// that share its slot closed. With an argument, upstream's one form
-    /// (`handleSettings`, `session_commands.zig:313-353`):
-    /// `startup-scrollback on|off` saves that, `startup-scrollback` alone
-    /// saves the other one, either word in any case; anything else -- another
-    /// word, a third one -- is the usage line, as an error with no topic
-    /// (`writeSettingsUsage`, `:1129-1135`).
+    /// fx v0.0.20 no longer accepts any settings argument. Refuse
+    /// before opening the menu or writing the profile.
     fn settings(&mut self, argument: &str) {
-        let argument = argument.trim_matches([' ', '\t']);
-        if !argument.is_empty() {
-            let (word, rest) = first_word(argument);
-            let value = (!rest.is_empty()).then(|| first_word(rest));
-            let on = match value {
-                _ if !word.eq_ignore_ascii_case(settings::STARTUP_SCROLLBACK_TOPIC) => None,
-                None => Some(!self.startup_scrollback),
-                Some((value, "")) if value.eq_ignore_ascii_case("on") => Some(true),
-                Some((value, "")) if value.eq_ignore_ascii_case("off") => Some(false),
-                Some(_) => None,
-            };
-            match on {
-                Some(on) => self.save_startup_scrollback(on),
-                None => {
-                    self.write_notice(&notice::Notice::error("", interactive::SETTINGS_USAGE));
-                }
-            }
+        if !argument.trim_matches([' ', '\t']).is_empty() {
+            self.write_notice(&notice::Notice::error("", interactive::SETTINGS_USAGE));
             return;
         }
         self.picker = None;
@@ -16803,6 +17117,7 @@ impl Shell {
             | UiEvent::Retrying { .. }
             | UiEvent::Recovered { .. }
             | UiEvent::Steered { .. }
+            | UiEvent::CutShort
             | UiEvent::Usage { .. }
             | UiEvent::Output(_) => true,
             // A question the cancelled turn asked before it heard about the
@@ -17340,6 +17655,53 @@ impl Shell {
             self.edit_history.record(delta);
         }
         self.moved();
+        self.draft_dirty = true;
+    }
+
+    fn persist_private_draft(&self) {
+        if self.modal() || self.decoder.pasting() || self.editor.is_empty() {
+            return;
+        }
+        let Some((dir, session_id)) = &self.draft_binding else {
+            return;
+        };
+        let _ = crate::draft::save(
+            dir,
+            session_id.as_str(),
+            &self.workspace,
+            self.editor.text(),
+        );
+    }
+
+    fn remove_private_draft(&self) {
+        if let Some((dir, _)) = &self.draft_binding {
+            let _ = crate::draft::remove(dir);
+        }
+    }
+
+    fn bind_private_draft(&mut self) {
+        if self.draft_binding.is_none() {
+            let (_, facts) = self.work.trace_facts();
+            self.draft_binding = facts.session.map(|(profile, id)| {
+                (
+                    crate::session::store::SessionStore::read_only(&profile).session_dir(&id),
+                    id,
+                )
+            });
+        }
+    }
+
+    pub(crate) fn restore_private_draft(&mut self) {
+        self.bind_private_draft();
+        let Some((dir, session_id)) = &self.draft_binding else {
+            return;
+        };
+        if let Ok(Some(content)) = crate::draft::load(dir, session_id.as_str(), &self.workspace) {
+            if self.editor.is_empty() {
+                self.editor.insert(&content);
+                self.moved();
+            }
+        }
     }
 
     /// What **any** keystroke that touched the composer owes: a frame, and a
@@ -17765,16 +18127,6 @@ impl Shell {
     #[cfg(test)]
     pub(crate) fn tail_rows(&self) -> usize {
         self.transcript.tail_rows()
-    }
-}
-
-/// The first word of `text` and what follows it, both without the spaces and
-/// tabs between (`splitFirstWord`, `session_commands.zig:1402-1414`).
-fn first_word(text: &str) -> (&str, &str) {
-    let text = text.trim_matches([' ', '\t']);
-    match text.find([' ', '\t']) {
-        Some(at) => (&text[..at], text[at..].trim_start_matches([' ', '\t'])),
-        None => (text, ""),
     }
 }
 
@@ -18834,7 +19186,7 @@ mod tests {
         case.reread();
         assert!(case
             .screen()
-            .contains("Its tools show here once you approve it."));
+            .contains("its tools show here once you approve it."));
         case.keys([Input::Action(Action::Submit)]);
         assert!(case
             .screen()
@@ -19640,12 +19992,15 @@ mod tests {
         let before = case.files();
         for (path, question) in [
             (
-                vec![Input::Action(Action::Submit), Input::Action(Action::Submit)],
+                vec![
+                    Input::Action(Action::Down),
+                    Input::Action(Action::Submit),
+                    Input::Action(Action::Submit),
+                ],
                 "Remove keep from ~/.xfx/mcp.json?",
             ),
             (
                 vec![
-                    Input::Action(Action::Down),
                     Input::Action(Action::Submit),
                     Input::Action(Action::Down),
                     Input::Action(Action::Submit),
@@ -19653,11 +20008,7 @@ mod tests {
                 "Reject proj? xfx won't start it in this project.",
             ),
             (
-                vec![
-                    Input::Action(Action::Down),
-                    Input::Action(Action::Submit),
-                    Input::Action(Action::Submit),
-                ],
+                vec![Input::Action(Action::Submit), Input::Action(Action::Submit)],
                 "Approve proj for this project?",
             ),
         ] {
@@ -19844,7 +20195,11 @@ mod tests {
         case.open();
         case.reread();
         // keep, ready, is first; Enter opens it, Enter on Remove asks.
-        case.keys([Input::Action(Action::Submit), Input::Action(Action::Submit)]);
+        case.keys([
+            Input::Action(Action::Down),
+            Input::Action(Action::Submit),
+            Input::Action(Action::Submit),
+        ]);
         asking(&case, remove);
         for (cancel, why) in [
             (vec![Input::Action(Action::Escape)], "Esc"),
@@ -19873,7 +20228,6 @@ mod tests {
         case.open();
         case.reread();
         case.keys([
-            Input::Action(Action::Down),
             Input::Action(Action::Submit),
             Input::Action(Action::Down),
             Input::Action(Action::Submit),
@@ -19944,21 +20298,27 @@ mod tests {
         let screen_of = |case: &McpCase| case.shell.mcp_menu.as_ref().map(|menu| menu.screen());
         case.open();
         case.reread();
-        assert!(case.screen().contains("\u{203a} keep"), "{}", case.screen());
-        // ↓ and C-j move down, ↑ and C-k up.
+        let picked = |case: &McpCase| {
+            case.shell
+                .mcp_menu
+                .as_ref()
+                .unwrap()
+                .selected_server_for_test()
+        };
+        assert_eq!(picked(&case), "proj");
         case.keys([Input::Action(Action::Down)]);
-        assert!(case.screen().contains("\u{203a} proj"));
+        assert_eq!(picked(&case), "keep");
         case.keys([Input::Action(Action::ControlK)]);
-        assert!(case.screen().contains("\u{203a} keep"));
+        assert_eq!(picked(&case), "proj");
         case.keys([Input::Action(Action::ControlJ)]);
-        assert!(case.screen().contains("\u{203a} proj"));
+        assert_eq!(picked(&case), "keep");
         case.keys([Input::Action(Action::Up)]);
-        // Typing is the list's filter, in the composer; ← on the list moves
-        // the caret, and → with the caret inside the filter does too.
         case.typed("pr");
         assert_eq!(case.shell.editor.text(), "pr");
         assert!(
-            case.screen().contains("MCP servers  1 of 2"),
+            case.screen().contains("MCP servers")
+                && !case.screen().contains("  keep ")
+                && picked(&case) == "proj",
             "{}",
             case.screen()
         );
@@ -19982,7 +20342,7 @@ mod tests {
         case.typed("zz");
         assert!(case
             .screen()
-            .contains("Its tools show here once you approve it."));
+            .contains("its tools show here once you approve it."));
         case.keys([Input::Action(Action::Left)]);
         assert_eq!(screen_of(&case), Some(Screen::Server));
         // Esc goes back from it, the list's filter in the composer again.
@@ -23275,6 +23635,7 @@ mod tests {
             diff: None,
             subject: crate::permission::ApprovalSubject::Command {
                 command: "echo hi".to_string(),
+                shell: None,
                 cwd: ".".to_string(),
             },
         }
@@ -29176,6 +29537,37 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_cut_at_the_output_limit_says_so_under_its_last_unfinished_line() {
+        // `fx-cut-40x120-text`, fx v0.0.21: the answer's words, then the
+        // warning, then the summary.
+        let cut_short = "The response hit the provider's length limit and may be incomplete.";
+        let mut shell = running("say something");
+        shell.apply(UiEvent::Delta("MARKER-WHOLE\n\nMARKER-HA".to_string()));
+        shell.apply(UiEvent::CutShort);
+        shell.apply(UiEvent::TurnEnded { failure: None });
+        let shown = shell.released();
+        let at = |needle: &str| {
+            shown
+                .iter()
+                .position(|row| row.contains(needle))
+                .unwrap_or_else(|| panic!("{needle} not shown: {shown:?}"))
+        };
+        assert!(at("MARKER-WHOLE") < at("MARKER-HA"), "{shown:?}");
+        assert!(at("MARKER-HA") < at(cut_short), "{shown:?}");
+        assert!(at(cut_short) < at("0s"), "{shown:?}");
+        // An answer the user stopped ends where they stopped it.
+        let mut stopped = running("again");
+        stopped.route_bytes(&[0x03]);
+        stopped.apply(UiEvent::CutShort);
+        stopped.apply(UiEvent::TurnEnded { failure: None });
+        let shown = stopped.released();
+        assert!(
+            !shown.iter().any(|row| row.contains(cut_short)),
+            "{shown:?}"
+        );
+    }
+
+    #[test]
     fn operational_text_is_answer_prose_ahead_of_the_line_the_presenter_holds() {
         // `fx-fast-unconfirmed-40x120-turn`: the sentence about the tier, in
         // the answer's gutter, then the answer's unfinished line, in one block.
@@ -33872,7 +34264,7 @@ mod tests {
         // upstream's own reset and line feed (`render.zig:806-809`).
         let id = "1759800000000-0123456789abcdef";
         assert_eq!(
-            resume_handoff(id, 120, PALETTE),
+            resume_handoff(id, false, 120, PALETTE),
             format!("\u{1b}[38;5;245mContinue session with: xfx --resume {id}\u{1b}[0m\n")
         );
         // The light theme's dim grey (`theme.zig:128`).
@@ -33880,7 +34272,7 @@ mod tests {
             mode: super::super::theme::Mode::Light,
         };
         assert_eq!(
-            resume_handoff(id, 120, light),
+            resume_handoff(id, false, 120, light),
             format!("\u{1b}[38;5;247mContinue session with: xfx --resume {id}\u{1b}[0m\n")
         );
     }
@@ -33893,12 +34285,23 @@ mod tests {
         let whole = "Continue session with: xfx --resume abc".len();
         let width = u16::try_from(whole).expect("short");
         assert_eq!(
-            resume_handoff(id, width, PALETTE),
+            resume_handoff(id, false, width, PALETTE),
             "\u{1b}[38;5;245mContinue session with: xfx --resume abc\u{1b}[0m\n"
         );
         assert_eq!(
-            resume_handoff(id, width - 1, PALETTE),
+            resume_handoff(id, false, width - 1, PALETTE),
             "\u{1b}[38;5;245mContinue session with:\n  xfx --resume abc\u{1b}[0m\n"
+        );
+        // The flag of a Bash-only session is part of what has to fit.
+        let whole = "Continue session with: xfx --bash-only --resume abc".len();
+        let width = u16::try_from(whole).expect("short");
+        assert_eq!(
+            resume_handoff(id, true, width, PALETTE),
+            "\u{1b}[38;5;245mContinue session with: xfx --bash-only --resume abc\u{1b}[0m\n"
+        );
+        assert_eq!(
+            resume_handoff(id, true, width - 1, PALETTE),
+            "\u{1b}[38;5;245mContinue session with:\n  xfx --bash-only --resume abc\u{1b}[0m\n"
         );
         // Measured against the screen the session is on.
         let shell = shell(24, 40);
@@ -33967,6 +34370,70 @@ mod tests {
             "{hint}"
         );
         assert!(hint.ends_with("m-1"), "{hint}");
+    }
+
+    #[test]
+    fn a_goals_turn_reads_the_same_resumed_as_live_and_shows_no_word_of_xfxs_own() {
+        use crate::session::{SteerSource, TurnConclusion, TurnStep};
+        let answer = |text: &str| TurnStep::Assistant {
+            text: text.to_string(),
+            tool_calls: Vec::new(),
+            raw_content: Vec::new(),
+            responses_state: Vec::new(),
+            wire: None,
+            model: None,
+        };
+        let went_on = |source| TurnStep::Steered {
+            text: crate::goal::CONTINUE.to_string(),
+            source,
+        };
+        let mut live = shell(40, 120);
+        live.route_bytes(b"/goal write the report\r");
+        let _ = live.picks_up();
+        live.start_turn();
+        for text in [
+            "Half of it is written.",
+            crate::goal::BETWEEN_ANSWERS,
+            "Done.\n",
+        ] {
+            live.apply(UiEvent::Delta(text.to_string()));
+        }
+        live.apply(UiEvent::TurnEnded { failure: None });
+        let live = live.released();
+
+        let resumed = |source| {
+            let mut turn = logged_turn(
+                "write the report",
+                vec![
+                    answer("Half of it is written."),
+                    went_on(source),
+                    answer("Done.\n[goal:complete]"),
+                ],
+                TurnConclusion::Final {
+                    finish_reason: "stop".to_string(),
+                    steps: 2,
+                },
+            );
+            turn.goal = true;
+            let mut resumed = shell(40, 120);
+            resumed.hydrate(logged(vec![turn]), false);
+            resumed.released()
+        };
+        let shown = resumed(SteerSource::Goal);
+        let answers = |rows: &[String]| {
+            let from = rows.iter().position(|row| row.contains("Half of it"));
+            let to = rows.iter().position(|row| row.contains("Done."));
+            rows[from.expect("the first answer")..=to.expect("the second")].to_vec()
+        };
+        assert_eq!(answers(&shown), answers(&live), "{shown:?} {live:?}");
+        for row in shown.iter().chain(&live) {
+            assert!(!row.contains("Continue working"), "{row}");
+            assert!(!row.contains("[goal:"), "{row}");
+        }
+        // The same sentence from the person is a card of theirs.
+        assert!(resumed(SteerSource::User)
+            .iter()
+            .any(|row| row.contains("Continue working")));
     }
 
     #[test]
@@ -34430,6 +34897,7 @@ mod tests {
             context_sources: Vec::new(),
             last_event_seq: 0,
             renamed: None,
+            goal: None,
             checkpoint: None,
             turn_settings: None,
         };
@@ -34444,6 +34912,7 @@ mod tests {
         crate::session::HistoryTurn {
             user: user.to_string(),
             images: Vec::new(),
+            goal: false,
             steps,
             outcome: Some(outcome),
             timing: crate::session::TurnTiming::default(),
@@ -36694,7 +37163,7 @@ mod tests {
                 .iter()
                 .map(|row| visible_text(row))
                 .collect::<Vec<_>>(),
-            ["Models 0  [All]", "", "Loading models\u{2026}"]
+            ["models   < All >", "", "  loading models\u{2026}"]
         );
         assert!(
             shell.sent.try_recv().is_err(),
@@ -37128,10 +37597,10 @@ mod tests {
         assert_eq!(
             rows,
             [
-                "Models 2  [All]  Anthropic  Others",
+                "models   < All >",
                 "",
-                "  vendor/one               400K context",
-                "  anthropic/claude-opus-5  1M context",
+                "  vendor/one                400K context",
+                "  anthropic/claude-opus-5     1M context",
             ]
         );
         assert_eq!(
@@ -37166,20 +37635,17 @@ mod tests {
         // Tab is the next vendor and re-solves the band for one row.
         shell.route_bytes(b"\t");
         let rows: Vec<String> = menu(&shell).iter().map(|row| visible_text(row)).collect();
-        assert_eq!(rows[0], "Models 1  All  [Anthropic]  Others");
-        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0], "models   < Anthropic >");
+        assert_eq!(rows.len(), 4);
         // Shift-Tab goes back.
         shell.route_bytes(b"\x1b[Z");
-        assert_eq!(
-            visible_text(&menu(&shell)[0]),
-            "Models 2  [All]  Anthropic  Others"
-        );
+        assert_eq!(visible_text(&menu(&shell)[0]), "models   < All >");
 
         // Typing is the search, and opens no completion menu.
         shell.route_bytes(b"opus");
         assert!(shell.picker.is_none());
         let rows: Vec<String> = menu(&shell).iter().map(|row| visible_text(row)).collect();
-        assert_eq!(rows[0], "Models 1  [All]  Anthropic  Others");
+        assert_eq!(rows[0], "models   < All >");
 
         // Enter uses the marked row, by its exact id, and the menu and its
         // search go. The row lists no levels, so the change is made at once
@@ -37229,7 +37695,7 @@ mod tests {
             retry_at: failed_long_ago(),
         });
         let rows: Vec<String> = menu(&shell).iter().map(|row| visible_text(row)).collect();
-        assert_eq!(rows, ["Models 0  [All]", "", "Unable to load models."]);
+        assert_eq!(rows, ["models   < All >", "", "  unable to load models."]);
 
         // A catalog that arrives fills it, the note under it -- the fixture's
         // environment has no key, so there is none to name.
@@ -37239,7 +37705,7 @@ mod tests {
             entries: vec![entry("one", None, &[])],
         });
         let rows: Vec<String> = menu(&shell).iter().map(|row| visible_text(row)).collect();
-        assert_eq!(rows, ["Models 1  [All]", "", "  vendor/one"]);
+        assert_eq!(rows, ["models   < All >", "", "  vendor/one"]);
 
         // An empty one says so.
         shell.apply(UiEvent::CatalogLoaded {
@@ -37248,7 +37714,7 @@ mod tests {
             entries: Vec::new(),
         });
         let rows: Vec<String> = menu(&shell).iter().map(|row| visible_text(row)).collect();
-        assert_eq!(rows, ["Models 0  [All]", "", "No models available."]);
+        assert_eq!(rows, ["models   < All >", "", "  no models."]);
         assert!(
             shell.document().is_empty(),
             "the menu's answers went to the document"
@@ -37285,7 +37751,7 @@ mod tests {
         );
         assert_eq!(shell.work.queued(), 0, "the ask waits behind the turn");
         let rows: Vec<String> = menu(&shell).iter().map(|row| visible_text(row)).collect();
-        assert_eq!(rows[2], "Loading models…", "{rows:?}");
+        assert_eq!(rows[2], "  loading models…", "{rows:?}");
         // The turn still running, the answer lands.
         shell.apply(UiEvent::CatalogLoaded {
             due: CatalogDue::at(catalog_now() + crate::provider::model::REFRESH_INTERVAL),
@@ -37293,7 +37759,7 @@ mod tests {
             entries: vec![entry("one", None, &[])],
         });
         let rows: Vec<String> = menu(&shell).iter().map(|row| visible_text(row)).collect();
-        assert_eq!(rows, ["Models 1  [All]", "", "  vendor/one"]);
+        assert_eq!(rows, ["models   < All >", "", "  vendor/one"]);
         assert!(shell.activity.working(), "the turn ended meanwhile");
     }
 
@@ -37313,11 +37779,11 @@ mod tests {
         assert_eq!(
             rows,
             [
-                "Models 1  [All]",
+                "models   < All >",
                 "",
                 "  vendor/one",
                 "",
-                "Note: Gateway catalog is authenticated with an API key",
+                "  Note: Gateway catalog is authenticated with an API key",
             ]
         );
         // A llmux catalog has no note.
@@ -38397,7 +38863,7 @@ mod tests {
         });
         assert_eq!(
             visible_text(&menu(&shell)[2]),
-            "Could not reach AI Gateway; xfx retries automatically."
+            "  Could not reach AI Gateway; xfx retries automatically."
         );
         shell.route_bytes(&[0x1b]);
         shell.settle_input(Instant::now() + Decoder::ESC_TIMEOUT);
@@ -38429,9 +38895,9 @@ mod tests {
         assert_eq!(
             rows,
             [
-                "Models 0  [All]",
+                "models   < All >",
                 "",
-                "Could not reach AI Gateway; xfx retries automatically."
+                "  Could not reach AI Gateway; xfx retries automatically."
             ]
         );
         assert!(
@@ -38450,7 +38916,7 @@ mod tests {
             Some(TurnControl::Catalog(CatalogAsk::MENU))
         );
         let rows: Vec<String> = menu(&shell).iter().map(|row| visible_text(row)).collect();
-        assert_eq!(rows[2], "Loading models…", "{rows:?}");
+        assert_eq!(rows[2], "  loading models…", "{rows:?}");
     }
 
     #[test]
@@ -40228,15 +40694,11 @@ mod tests {
         assert_eq!(usize::from(bare.geometry.panel), menu(&bare).len());
         assert_eq!(narrowed.geometry.panel, bare.geometry.panel);
         let header = menu(&bare)[0].clone();
-        assert!(
-            header.starts_with(&format!(
-                "{}Commands {} \u{b7} type to filter",
-                PALETTE.dim(),
-                crate::interactive::SLASH_COMMANDS.len()
-            )),
-            "{header:?}"
+        assert_eq!(visible_text(&header), "commands");
+        assert_eq!(
+            visible_text(&menu(&bare)[7]),
+            format!("  ↓ {} more", crate::interactive::SLASH_COMMANDS.len() - 5)
         );
-        assert!(header.ends_with(&format!("1\u{2013}6{}", PALETTE.reset())));
         assert_eq!(menu(&bare)[1], "", "the blank row under the header");
         assert!(
             rows.iter().any(|row| row.contains("/help")),
@@ -40244,7 +40706,7 @@ mod tests {
         );
         assert_eq!(
             rows[0],
-            format!("{}Commands 1{}", PALETTE.dim(), PALETTE.reset())
+            format!("{}commands{}", PALETTE.dim(), PALETTE.reset())
         );
         // The first match is the marked one, and the mark is brightness: bold
         // hint grey, no caret glyph.
@@ -40513,14 +40975,13 @@ mod tests {
         all.route_bytes(b"\x0a\x0a\x0a/");
         let rows = menu(&all);
         assert_eq!(rows.len(), 5);
-        assert!(visible_text(&rows[0]).contains("\u{b7} type to filter"));
-        assert!(
-            visible_text(&rows[0]).trim_end().ends_with("1\u{2013}3"),
-            "{:?}",
-            visible_text(&rows[0])
+        assert_eq!(visible_text(&rows[0]), "commands");
+        assert!(visible_text(&rows[2]).starts_with("  /help"));
+        assert!(visible_text(&rows[3]).starts_with("  /clear"));
+        assert_eq!(
+            visible_text(&rows[4]),
+            format!("  ↓ {} more", crate::interactive::SLASH_COMMANDS.len() - 2)
         );
-        assert!(visible_text(&rows[2]).starts_with("  /help"), "{rows:?}");
-        assert!(visible_text(&rows[4]).starts_with("  /new"), "{rows:?}");
     }
 
     #[test]
@@ -40565,7 +41026,7 @@ mod tests {
         let rows = menu(&exact);
         assert_eq!(
             rows[0],
-            format!("{}Commands 1{}", PALETTE.dim(), PALETTE.reset())
+            format!("{}commands{}", PALETTE.dim(), PALETTE.reset())
         );
         assert!(rows[2].starts_with(&format!("{}  /version", PALETTE.subtitle())));
         exact.route_bytes(&[0x0d]);
@@ -44551,7 +45012,10 @@ mod tests {
         let mut shell = slash_menu_second_row();
         shell.route_bytes(&[0x0a]);
         assert_eq!(shell.editor.text(), "/\n", "C-j did not reach the composer");
-        assert!(shell.picker.is_none(), "the menu is still up");
+        assert!(
+            shell.picker.is_some(),
+            "trailing whitespace retains matches"
+        );
         assert!(shell.full.is_open(), "C-j closed the transcript");
         assert!(shell.sent.try_recv().is_err(), "C-j sent the line");
     }
@@ -45463,10 +45927,10 @@ mod tests {
                 .and_then(|menu| menu.selected(&shell.settings_snapshot()))
         };
         let order = rows_walked(&mut shell, &marked);
-        assert_eq!(order.len(), 14, "{order:?}");
+        assert_eq!(order.len(), 13, "{order:?}");
         assert_eq!(order[0], Some(Setting::Statusline(StatusLineItem::Context)));
         assert_eq!(order[11], Some(Setting::SoundLevel));
-        assert_eq!(order[13], Some(Setting::PromptHistory));
+        assert_eq!(order[12], Some(Setting::PromptHistory));
         pages_as_fx_does(&mut shell, &order, 0, &marked);
         // Nothing listed: `Menu.move` answers `false` (`settings_catalog.zig:
         // 227`), so every move goes on, with the menu still up
@@ -46423,8 +46887,8 @@ mod tests {
         shell.route_bytes(b"ses");
         assert_eq!(
             menu(&shell).len(),
-            2 + 10,
-            "/clear, /status, /new, /reset, /resume, /rename, /fork, /undo, /copy and /compact"
+            2 + 11,
+            "/clear, /status, /new, /reset, /resume, /rename, /fork, /goal, /undo, /copy and /compact"
         );
         shell.route_bytes(&[0x1b]);
         shell.settle_input(Instant::now() + Decoder::ESC_TIMEOUT);
@@ -47625,9 +48089,9 @@ mod tests {
         assert_eq!(
             rows,
             [
-                "Models 2  [All]",
+                "models   < All >",
                 "",
-                "  vendor/fable  1M context",
+                "  vendor/fable   1M context",
                 "  vendor/plain",
             ]
         );
@@ -47725,6 +48189,22 @@ mod tests {
         shell.shell.apply(UiEvent::Usage { input: None });
         assert_eq!(shell.shell.context_meter(), None);
         assert!(!shell.hint().contains('%'), "{}", shell.hint());
+    }
+
+    #[test]
+    fn a_turn_nobody_counted_leaves_the_meter_at_the_last_one_that_was() {
+        // Upstream stores a count only when a request has one
+        // (`agentReportUsage`, `app_callbacks.zig:1958-1962` at v0.0.21): an
+        // answer with no usage says nothing about how full the window is, so
+        // it takes nothing off the row.
+        let mut shell = shell(24, 80);
+        shell.shell.statusline.context = true;
+        shell.shell.apply(UiEvent::Usage {
+            input: Some(12_345),
+        });
+        shell.shell.apply(UiEvent::Usage { input: None });
+        assert_eq!(shell.shell.context_meter(), Some((12_345, None)));
+        assert!(shell.hint().ends_with(" \u{b7} 12k"), "{}", shell.hint());
     }
 
     #[test]
@@ -54095,6 +54575,7 @@ mod tests {
         // `fx-credits-ok-40x120-after`: three fields, one per row, the later
         // two under the first's gutter.
         shell.credit_asks.deliver(crate::credits::Answer::Credits {
+            token_pass: crate::credits::TokenPass::Unknown,
             balance: Some("42.17".to_string()),
             used: Some("7.83".to_string()),
             plan: Some("pro".to_string()),
@@ -54106,6 +54587,7 @@ mod tests {
         );
         // `credits-empty`: neutral, and says there was nothing.
         shell.credit_asks.deliver(crate::credits::Answer::Credits {
+            token_pass: crate::credits::TokenPass::Unknown,
             balance: None,
             used: None,
             plan: None,
@@ -54161,6 +54643,7 @@ mod tests {
             "the Ctrl-C did not interrupt the turn"
         );
         shell.credit_asks.deliver(crate::credits::Answer::Credits {
+            token_pass: crate::credits::TokenPass::Unknown,
             balance: Some("42.17".to_string()),
             used: None,
             plan: None,
@@ -54248,12 +54731,12 @@ mod tests {
         let mut shell = with_settings(root.path());
         assert!(shell.document().is_empty(), "the menu wrote a notice");
         assert_eq!(shell.geometry.input_rows(), 1, "the composer lost its row");
-        assert_eq!(shell.geometry.panel, 16);
+        assert_eq!(shell.geometry.panel, 15);
         let model = format!("  Model                    {}", shell.model);
         assert_eq!(
             settings_text(&shell),
             [
-                "Settings 14  [All]  Interface  Agent  Notifications  Advanced",
+                "Settings 13  [All]  Interface  Agent  Notifications  Advanced",
                 "",
                 "  Status line context      off  on",
                 "  Status line session      off  on",
@@ -54267,7 +54750,6 @@ mod tests {
                 "  Permission mode          ask  auto  full access",
                 "  Session titles           off  on",
                 "  Sound level              off  on",
-                "  Startup scrollback       off  on",
                 "  Prompt history           off  on",
             ]
         );
@@ -54408,10 +54890,9 @@ mod tests {
         assert_eq!(
             settings_text(&shell),
             [
-                "Settings 2  All  Interface  Agent  Notifications  [Advanced]",
+                "Settings 1  All  Interface  Agent  Notifications  [Advanced]",
                 "",
-                "  Startup scrollback    off  on",
-                "  Prompt history        off  on",
+                "  Prompt history    off  on",
             ]
         );
         assert_eq!(shell.mode, PermissionMode::Auto);
@@ -54425,8 +54906,8 @@ mod tests {
         let root = tempfile::tempdir().expect("a root");
         let mut shell = with_settings(root.path());
         shell.route_bytes(b"\x1b[A");
-        assert!(visible_text(&menu(&shell)[15]).starts_with("  Prompt history"));
-        assert_eq!(menu(&shell)[15].matches(PALETTE.subtitle()).count(), 2);
+        assert!(visible_text(&menu(&shell)[14]).starts_with("  Prompt history"));
+        assert_eq!(menu(&shell)[14].matches(PALETTE.subtitle()).count(), 2);
         let before = shell.band_rows();
         shell.route_bytes(b"\r");
         assert_eq!(shell.band_rows(), before);
@@ -54697,16 +55178,17 @@ mod tests {
     }
 
     #[test]
-    fn an_edit_closes_the_effort_menu_and_the_edit_stands() {
-        // `fx-p5-effort-fork-effort-menu-40x120-menu-edit`: `x` typed over
-        // the menu is in the composer, and the menu is gone.
+    fn an_edit_filters_the_effort_menu_and_keeps_the_editable_query() {
+        // M2-4 keeps typed effort text as the menu's shared Filter query.
         let root = tempfile::tempdir().expect("a root");
         let mut shell = effort_shell(root.path());
         shell.route_bytes(b"/effort\r");
         shell.route_bytes(b"x");
-        assert!(shell.effort_menu.is_none());
-        assert_eq!(shell.editor.text(), "x");
-        assert!(menu(&shell).is_empty(), "{:?}", menu(&shell));
+        assert_eq!(
+            shell.effort_menu.as_ref().map(|menu| menu.query()),
+            Some("x")
+        );
+        assert!(!menu(&shell).is_empty(), "effort filter stayed closed");
         // A paste is an edit too.
         shell.route_bytes(b"\x15/effort\r");
         pasted(&mut shell, "y");
@@ -55481,8 +55963,8 @@ mod tests {
         // "active" about it.
         shell.recall.enabled = false;
         shell.route_bytes(b"\x1b[A\x1b[A\x1b[A\x1b[A\x1b[A");
-        assert!(visible_text(&menu(&shell)[15]).starts_with("  Prompt history"));
-        assert_eq!(menu(&shell)[15].matches(PALETTE.subtitle()).count(), 2);
+        assert!(visible_text(&menu(&shell)[14]).starts_with("  Prompt history"));
+        assert_eq!(menu(&shell)[14].matches(PALETTE.subtitle()).count(), 2);
         shell.route_bytes(RIGHT);
         assert!(!shell.recall.enabled);
         assert_eq!(
@@ -55641,7 +56123,7 @@ mod tests {
         escape(&mut shell);
         assert!(shell.settings_menu.is_none());
         assert!(matches!(shell.slot(), Some(Slot::Models(_))));
-        assert!(menu(&shell)[0].contains("Models 4"));
+        assert_eq!(visible_text(&menu(&shell)[0]), "models   < All >");
     }
 
     #[test]
@@ -55758,72 +56240,23 @@ mod tests {
     }
 
     #[test]
-    fn startup_scrollback_is_saved_for_the_next_launch_and_said_so() {
-        // `fx-settings-scrollback-*`: the row and its command both write
-        // `startup_scrollback` and say what the next launch does
-        // (`saveStartupScrollbackSetting`, `session_commands.zig:1076-1127`),
-        // with no `saved to user settings` line.
-        let root = tempfile::tempdir().expect("a root");
-        let mut shell = with_settings(root.path());
-        down(&mut shell, 12);
-        assert!(visible_text(&menu(&shell)[14]).starts_with("  Startup scrollback"));
-        shell.route_bytes(RIGHT);
-        assert_eq!(
-            shell.document(),
-            said(notice::Notice::neutral(
-                "settings",
-                "startup_scrollback: off (applies on next launch)"
-            ))
-        );
-        assert_eq!(
-            settings_text(&shell)[14],
-            "  Startup scrollback       off  on"
-        );
-        assert!(menu(&shell)[14].contains(&format!(
-            "{}off{}",
-            PALETTE.subtitle(),
-            PALETTE.reset()
-        )));
-        assert_eq!(
-            profile_at(root.path()),
-            "{\n  \"startup_scrollback\": false\n}\n"
-        );
-        escape(&mut shell);
-
-        // The command: `on`/`off` in any case, and alone the other value.
-        for (argument, on) in [
-            ("startup-scrollback ON", true),
-            ("Startup-Scrollback", false),
-            ("startup-scrollback", true),
-            ("  startup-scrollback \t off ", false),
+    fn retired_scrollback_forms_never_write_settings() {
+        let root = tempfile::tempdir().unwrap();
+        let mut shell = shell_at_home(root.path(), 40, 120);
+        for payload in [
+            "startup-scrollback",
+            "startup-scrollback on",
+            "Startup-Scrollback OFF",
+            "startup-scrollback maybe",
         ] {
-            shell.route_bytes(format!("/settings {argument}\r").as_bytes());
+            shell.route_bytes(format!("/settings {payload}\r").as_bytes());
             assert_eq!(
                 shell.document(),
-                said(notice::Notice::neutral(
-                    "settings",
-                    format!(
-                        "startup_scrollback: {} (applies on next launch)",
-                        if on { "on" } else { "off" }
-                    )
-                )),
-                "{argument}"
+                said(notice::Notice::error("", "usage: /settings"))
             );
-            assert!(profile_at(root.path()).contains(&format!("\"startup_scrollback\": {on}")));
-            assert!(shell.settings_menu.is_none(), "{argument} opened the menu");
+            assert!(shell.settings_menu.is_none());
+            assert_eq!(profile_at(root.path()), "");
         }
-
-        // A write that failed says so under the argument's name.
-        shell.settings_path = None;
-        shell.route_bytes(b"/settings startup-scrollback on\r");
-        assert_eq!(
-            shell.document(),
-            said(notice::Notice::error(
-                "startup-scrollback",
-                "not saved to user settings (no home directory is set)"
-            ))
-        );
-        assert!(!shell.startup_scrollback);
     }
 
     #[test]
@@ -55840,10 +56273,7 @@ mod tests {
             shell.route_bytes(format!("/settings {argument}\r").as_bytes());
             assert_eq!(
                 shell.document(),
-                said(notice::Notice::error(
-                    "",
-                    "usage: /settings [startup-scrollback [on|off]]"
-                )),
+                said(notice::Notice::error("", "usage: /settings")),
                 "{argument}"
             );
             assert!(shell.settings_menu.is_none(), "{argument} opened the menu");
@@ -57102,19 +57532,16 @@ mod tests {
     fn a_dollar_word_becomes_a_token(mut shell: Skilled) {
         shell.route_bytes(b"$");
         let band = skills_band(&shell);
-        assert!(
-            band.contains(&"Skills 2  [All]  xfx  Workspace".to_string()),
-            "{band:#?}"
-        );
-        assert!(band.contains(&"  demo             xfx \u{b7} Workspace".to_string()));
+        assert!(band.contains(&"skills   < All >".to_string()), "{band:#?}");
+        assert!(band.contains(&"  demo               xfx \u{b7} Workspace".to_string()));
         assert_eq!(
             band.last().map(String::as_str),
             Some("\u{2191}\u{2193} navigate     tab source     enter use     esc close")
         );
         shell.route_bytes(b"dem");
         let band = skills_band(&shell);
-        assert!(band.contains(&"Skills 1  [All]  xfx  Workspace".to_string()));
-        assert!(band.contains(&"  demo    xfx \u{b7} Workspace".to_string()));
+        assert!(band.contains(&"skills   < All >".to_string()));
+        assert!(band.contains(&"  demo      xfx \u{b7} Workspace".to_string()));
         shell.route_bytes(b"\r");
         assert!(shell.skills_menu.is_none());
         assert_eq!(
@@ -57245,10 +57672,7 @@ mod tests {
         skills_landed(&mut shell);
         assert!(shell.document().is_empty(), "/skills wrote to the document");
         let band = skills_band(&shell);
-        assert!(
-            band.contains(&"Skills 2  [All]  xfx  Workspace".to_string()),
-            "{band:#?}"
-        );
+        assert!(band.contains(&"skills   < All >".to_string()), "{band:#?}");
         let marked = |shell: &Skilled| {
             shell
                 .skills_menu
@@ -57263,7 +57687,7 @@ mod tests {
         assert_eq!(marked(&shell).as_deref(), Some("demo"));
         // Tab to `xfx`: `demo` alone.
         shell.route_bytes(b"\t");
-        assert!(skills_band(&shell).contains(&"Skills 1  All  [xfx]  Workspace".to_string()));
+        assert!(skills_band(&shell).contains(&"skills   < xfx >".to_string()));
         // The composer is the search; Escape closes it and empties it.
         shell.route_bytes(b"rel");
         escape(&mut shell);
@@ -57278,7 +57702,7 @@ mod tests {
         let mut shell = skilled();
         shell.route_bytes(b"/skills show demo\r");
         skills_landed(&mut shell);
-        assert!(skills_band(&shell).contains(&"Skills 1  All  [xfx]  Workspace".to_string()));
+        assert!(skills_band(&shell).contains(&"skills   < xfx >".to_string()));
         escape(&mut shell);
         let home = shell.home.clone();
         let work = shell.work.clone();
@@ -57741,7 +58165,7 @@ mod tests {
         assert_eq!(slash_rows(&shell), ["release-notes"]);
         assert_eq!(
             uncoloured(&menu(&shell)[0]).trim_end(),
-            "Results 1",
+            "results",
             "{:#?}",
             menu(&shell)
         );
@@ -57754,11 +58178,11 @@ mod tests {
         shell.route_bytes(&[0x15]);
         shell.route_bytes(b"/ ");
         assert_eq!(slash_rows(&shell).len(), 6, "{:?}", slash_rows(&shell));
-        assert_eq!(uncoloured(&menu(&shell)[0]).trim_end(), "Results 6");
+        assert_eq!(uncoloured(&menu(&shell)[0]).trim_end(), "results");
         // The name is looked up as typed: `/Help` is nobody's.
         shell.route_bytes(&[0x15]);
         shell.route_bytes(b"/Help ");
-        assert_eq!(slash_rows(&shell), ["pointer", "tidy"]);
+        assert_eq!(slash_rows(&shell), ["/help", "pointer", "tidy"]);
         // And a line nothing finds opens nothing.
         shell.route_bytes(&[0x15]);
         shell.route_bytes(b"/git blame");
@@ -57802,7 +58226,7 @@ mod tests {
         // A name that takes one, with no table of its own, lists the skills.
         shell.route_bytes(&[0x15]);
         shell.route_bytes(b"/rename the help");
-        assert_eq!(slash_rows(&shell), ["tidy"]);
+        assert!(shell.picker.is_none(), "the argument must not bind a skill");
     }
 
     #[test]
@@ -57819,7 +58243,7 @@ mod tests {
             (b"/git log\r", "release-notes "),
             (b"  /git log\t", "  release-notes "),
             (b"/notes \x1b[B\t", "release-notes "),
-            (b"/rename the help\r", "tidy "),
+            (b"/the help\r", "tidy "),
         ] {
             let mut shell = mixed();
             let before = shell.document().len();
@@ -57831,7 +58255,7 @@ mod tests {
         }
         let mut shell = mixed();
         shell.route_bytes(b"/rename ");
-        assert_eq!(slash_rows(&shell), ["tidy"]);
+        assert_eq!(slash_rows(&shell), ["/rename"]);
         shell.route_bytes(b"\r");
         assert!(shell.editor.entities().skills().is_empty());
         assert_eq!(shell.editor.text(), "");
@@ -62168,7 +62592,7 @@ mod tests {
         let mut shell = harness_shell();
         shell.route_bytes(b"/model\r");
         let rows: Vec<String> = menu(&shell).iter().map(|row| visible_text(row)).collect();
-        assert!(rows[0].starts_with("Models 4 "), "{rows:?}");
+        assert!(rows[0].starts_with("models   < All >"), "{rows:?}");
         assert!(
             rows.iter().any(|row| row.contains("openai/gpt-6-astra")),
             "{rows:?}"
@@ -62200,9 +62624,9 @@ mod tests {
         assert_eq!(
             rows,
             [
-                "Models 0  [All]",
+                "models   < All >",
                 "",
-                "Could not reach AI Gateway; xfx retries automatically."
+                "  Could not reach AI Gateway; xfx retries automatically."
             ]
         );
         assert_eq!(
@@ -62221,7 +62645,7 @@ mod tests {
         shell.route_bytes(b"/model\r");
         assert_eq!(catalog_asks(&mut shell), [("menu", true)]);
         let rows: Vec<String> = menu(&shell).iter().map(|row| visible_text(row)).collect();
-        assert_eq!(rows[2], "Loading models…", "{rows:?}");
+        assert_eq!(rows[2], "  loading models…", "{rows:?}");
     }
 
     #[test]
@@ -62240,7 +62664,7 @@ mod tests {
             .iter()
             .map(|row| visible_text(row).trim_end().to_string())
             .collect();
-        assert!(rows[0].starts_with("Models 4 "), "{rows:?}");
+        assert!(rows[0].starts_with("models   < All >"), "{rows:?}");
         for id in [
             "openai/gpt-6-astra",
             "anthropic/claude-opus-5",
@@ -62254,7 +62678,7 @@ mod tests {
         }
         assert_eq!(
             rows.last().map(String::as_str),
-            Some("Could not reach AI Gateway; xfx retries automatically."),
+            Some("  Could not reach AI Gateway; xfx retries automatically."),
             "{rows:?}"
         );
     }
@@ -62303,11 +62727,11 @@ mod tests {
         shell.route_bytes(b"/model\r");
         assert_eq!(catalog_asks(&mut shell), [("menu", true)]);
         let rows: Vec<String> = menu(&shell).iter().map(|row| visible_text(row)).collect();
-        assert_eq!(rows[2], "Loading models…", "{rows:?}");
+        assert_eq!(rows[2], "  loading models…", "{rows:?}");
         shell.apply(unread_at(Some(CatalogRetry::Runtime), catalog_now()));
         let rows: Vec<String> = menu(&shell).iter().map(|row| visible_text(row)).collect();
         assert_eq!(
-            rows[2], "Could not refresh model catalog; xfx retries automatically.",
+            rows[2], "  Could not refresh model catalog; xfx retries automatically.",
             "{rows:?}"
         );
         assert!(
@@ -62801,11 +63225,11 @@ mod tests {
                 .map(str::to_string)
         };
         for (what, retry, says) in [
-            ("past 16 MiB", None, "Unable to load models."),
+            ("past 16 MiB", None, "  unable to load models."),
             (
                 "stalled to its deadline",
                 Some(CatalogRetry::Unreachable),
-                "Could not reach AI Gateway; xfx retries automatically.",
+                "  Could not reach AI Gateway; xfx retries automatically.",
             ),
         ] {
             // The menu's first read fails; the next one loads.
@@ -62817,7 +63241,7 @@ mod tests {
                 retry_at: failed_long_ago(),
             });
             let rows: Vec<String> = menu(&shell).iter().map(|row| visible_text(row)).collect();
-            assert_eq!(rows, ["Models 0  [All]", "", says], "{what}");
+            assert_eq!(rows, ["models   < All >", "", says], "{what}");
             shell.route_bytes(b"gpt5");
             shell.apply(loaded(ids(&first)));
             assert_eq!(
@@ -63107,19 +63531,454 @@ mod tests {
         );
     }
 
-    impl Shell {
-        /// [`Shell::route_read`] with the read's instant given rather than
-        /// read off the clock, for a case outside this module that drives the
-        /// loop's own turn (`super::super::event_loop`'s `loop_turn`) and
-        /// needs the decoder's stages on its own clock: a pair stamped ahead
-        /// of the clock is pending however long the thread is held before
-        /// the turn settles it.
-        pub(crate) fn route_read_at(&mut self, bytes: &[u8], now: Instant) {
-            let mut events = Vec::new();
-            for byte in bytes {
-                self.decoder.feed(*byte, now, &mut events);
-            }
-            self.consume(events, now);
+    /// The task a goal was handed to the runtime with, the numbers of its
+    /// images and the names of its skills.
+    fn goal_taken(shell: &mut Fixture) -> (String, Vec<u32>, Vec<String>) {
+        match shell.picks_up() {
+            TurnWork::Goal {
+                action: crate::goal::Action::Set(task),
+                images,
+                skills,
+            } => (
+                task,
+                images.iter().map(|image| image.id).collect(),
+                skills.into_iter().map(|skill| skill.name).collect(),
+            ),
+            other => panic!("not a goal's task: {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_goals_task_is_the_draft_behind_the_command_with_everything_it_stands_for() {
+        // Kept as the composer shows it, a paste would be saved as the summary
+        // of itself, and the images and skills would go nowhere.
+        let mut shell = shell(24, 80);
+        let block = format!("{}\n{}", "y".repeat(900), "z".repeat(900));
+        shell.route_bytes(b"/goal fix this: ");
+        shell.route_bytes(format!("\x1b[200~{block}\x1b[201~").as_bytes());
+        shell.route_bytes(b"\r");
+        assert_eq!(
+            goal_taken(&mut shell),
+            (format!("fix this: {block}"), vec![], vec![])
+        );
+        assert!(shell.editor.is_empty());
+
+        let mut shell = skilled();
+        shell.route_bytes(b"/goal $dem");
+        shell.route_bytes(b"\r");
+        shell.route_bytes(b" run it\r");
+        assert_eq!(
+            goal_taken(&mut shell),
+            ("$demo run it".to_string(), vec![], vec!["demo".to_string()])
+        );
+
+        // An image attached before the command, and one named in the task.
+        for line in [&b" /goal describe it\r"[..], b" /goal set describe it\r"] {
+            let mut shell = attaching();
+            shell.route_bytes(b"/image shot.png\r");
+            shell.route_bytes(line);
+            assert_eq!(
+                goal_taken(&mut shell),
+                ("[Image #1] describe it".to_string(), vec![1], vec![])
+            );
+            assert!(shell.editor.is_empty());
+        }
+        let mut shell = attaching();
+        shell.route_bytes(b"/goal describe shot.png please\r");
+        assert_eq!(
+            goal_taken(&mut shell),
+            ("describe [Image #1] please".to_string(), vec![1], vec![])
+        );
+    }
+
+    #[test]
+    fn a_goal_that_is_refused_stays_in_the_composer_as_it_was_typed() {
+        let mut running = shell(24, 80);
+        turn_running(&mut running, b"a question\r");
+        let _ = running.picks_up();
+        running.route_bytes(b"/goal ");
+        running.route_bytes(format!("\x1b[200~{}\x1b[201~", "y".repeat(1200)).as_bytes());
+        let typed = running.editor.text().to_string();
+        running.route_bytes(b"\r");
+        assert!(running
+            .document()
+            .iter()
+            .any(|row| row.contains("Stop the current turn")));
+        assert_eq!(running.editor.text(), typed);
+        assert_eq!(running.editor.entities().len(), 1, "the paste is still one");
+        assert!(running.sent.try_recv().is_err());
+
+        // Longer than a goal may be, once its paste is put back.
+        let mut long = shell(24, 80);
+        long.route_bytes(b"/goal ");
+        long.route_bytes(format!("\x1b[200~{}\x1b[201~", "y".repeat(20_000)).as_bytes());
+        let typed = long.editor.text().to_string();
+        long.route_bytes(b"\r");
+        assert_eq!(long.editor.text(), typed);
+        assert!(long
+            .document()
+            .iter()
+            .any(|row| row.contains("A goal needs 1 to 16384 bytes")));
+
+        // Behind an image, too: neither it nor the words are lost.
+        let mut pictured = attaching();
+        pictured.route_bytes(b"/image shot.png\r");
+        pictured.route_bytes(format!(" /goal {}", "y".repeat(17_000)).as_bytes());
+        let typed = pictured.editor.text().to_string();
+        pictured.route_bytes(b"\r");
+        assert_eq!(pictured.editor.text(), typed);
+        assert_eq!(attached_ids(&pictured), [1]);
+
+        let mut unsaved = shell(24, 80);
+        unsaved.shell.unsaved = true;
+        unsaved.route_bytes(b"/goal write the report\r");
+        assert_eq!(unsaved.editor.text(), "/goal write the report");
+    }
+
+    #[test]
+    fn goal_slash_queues_a_typed_task_and_keeps_controls_local() {
+        let mut f = shell(40, 120);
+        f.route_bytes(b"/goal verify release\r");
+        assert_eq!(
+            goal_taken(&mut f),
+            ("verify release".to_owned(), vec![], vec![])
+        );
+        assert!(f.editor.text().is_empty());
+        let mut fresh = shell(40, 120);
+        fresh.route_bytes(b"/goal\r");
+        assert!(fresh
+            .document()
+            .iter()
+            .any(|row| row.contains("No active goal")));
+        assert!(fresh.sent.try_recv().is_err());
+        fresh.route_bytes(b"/goal clear\r");
+        assert!(matches!(
+            fresh.picks_up(),
+            TurnWork::Goal {
+                action: crate::goal::Action::Clear,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn sh_m2_wire_feature_runs_at_its_own_event_and_stays_out_of_menu_dismissal() {
+        let home = tempfile::tempdir().unwrap();
+        let mut f = effort_shell(home.path());
+        f.route_read(b"\x14/help\r");
+        assert_eq!(f.settings.effort, Effort::Named("low".into()));
+        assert!(f.help_menu.is_some());
+        assert!(matches!(f.controlled(), Some(TurnControl::Model(_))));
+        assert!(f.document().is_empty(), "successful cycle must stay silent");
+        f.route_read(b"\x14\x1b\x14");
+        assert!(f.help_menu.is_none());
+        assert_eq!(f.settings.effort, Effort::Named("low".into()));
+        assert!(f.controlled().is_none());
+        f.route_read(b"\x1b[116;5u");
+        assert_eq!(f.settings.effort, Effort::Named("medium".into()));
+    }
+
+    #[test]
+    fn sh_m2_wire_same_byte_escape_and_control_do_not_retarget_a_menu_shortcut() {
+        for prefix in [
+            b"/".as_slice(),
+            b"/help\r",
+            b"/settings\r",
+            b"/model\r",
+            b"/effort\r",
+            b"/usage\r",
+            b"@",
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let mut f = effort_shell(home.path());
+            f.route_bytes(prefix);
+            assert!(f.slot().is_some(), "fixture {prefix:?}");
+            f.route_read(b"\x1b\x14");
+            assert_eq!(f.settings.effort, Effort::Auto, "{prefix:?}");
+            assert!(!matches!(
+                f.controlled_past_reask(),
+                Some(TurnControl::Model(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn sh_m2_wire_ctrl_t_rejects_columns_and_sessions_even_if_closed_later() {
+        use super::super::session_picker::{ListedSession, Listing};
+        let home = tempfile::tempdir().unwrap();
+        let mut f = effort_shell(home.path());
+        f.route_read(b"/model \x14");
+        assert!(matches!(f.slot(), Some(Slot::Column)));
+        assert_eq!(f.settings.effort, Effort::Auto);
+        f.route_bytes(b"\x15/resume\r");
+        let _ = f.picks_up();
+        f.work.give_back();
+        f.apply(UiEvent::Sessions(Some(Listing {
+            current: vec![ListedSession {
+                id: "a".into(),
+                title: Some("example".into()),
+                workspace: "/w".into(),
+                updated_at_ms: 0,
+                turns: 1,
+            }],
+            all: Vec::new(),
+            now_ms: 0,
+        })));
+        assert!(f.sessions.is_some());
+        f.route_read(b"\x14\x1b\x14");
+        assert_eq!(f.settings.effort, Effort::Auto);
+        assert!(f.sessions.is_none());
+    }
+
+    #[test]
+    fn sh_m2_wire_empty_effort_result_cannot_change_or_submit_a_model() {
+        let home = tempfile::tempdir().unwrap();
+        let mut f = effort_shell(home.path());
+        f.route_read(b"/effort\rzzz");
+        assert!(
+            effort_text(&f)
+                .iter()
+                .any(|line| line.contains("no matching levels")),
+            "{:?}",
+            effort_text(&f)
+        );
+        f.route_read(b"\r");
+        assert!(f.effort_menu.is_some());
+        assert_eq!(f.settings.effort, Effort::Auto);
+        assert!(f.controlled().is_none());
+        f.route_read(b"\x7f\x7f\x7fhgh\r");
+        assert_eq!(f.settings.effort, Effort::Named("high".into()));
+        assert!(f.effort_menu.is_none());
+    }
+
+    fn wire_usage() -> (Fixture, UsageRig) {
+        let mut f = shell(40, 120);
+        let rig = UsageRig::put_in(&mut f);
+        let q = usage_question_at("http://127.0.0.1:9", USAGE_KEY);
+        rig.seed(
+            &q,
+            &[
+                ("anthropic/opus", 9.0),
+                ("openai/gpt-5", 7.0),
+                ("openai/gpt-6", 5.0),
+            ],
+        );
+        f.work.publish_usage(Ok(q));
+        f.route_bytes(b"/usage\r");
+        assert_eq!(rig.started(), 1);
+        // Drop the held mock job. No network request is made.
+        rig.jobs.lock().unwrap().clear();
+        f.usage.tick();
+        rig.advance(120_000);
+        (f, rig)
+    }
+
+    #[test]
+    fn sh_m2_wire_ctrl_r_respects_transcript_focus_and_key_release() {
+        for chord in [b"\x12".as_slice(), b"\x1b[114;5u", b"\x1b[27;5;114~"] {
+            let (mut f, rig) = wire_usage();
+            f.route_read(b"\x0f");
+            assert!(f.full.is_open());
+            f.route_read(&[chord, b"\x0f"].concat());
+            assert!(!f.full.is_open());
+            assert_eq!(rig.started(), 0, "hidden dashboard refreshed");
+            f.route_read(b"\x1b[114;5:3u");
+            assert_eq!(rig.started(), 0);
+            f.route_read(&[chord, b"\x0f"].concat());
+            assert!(f.full.is_open());
+            assert_eq!(rig.started(), 1, "focused dashboard missed refresh");
+        }
+    }
+
+    #[test]
+    fn sh_m2_wire_usage_filter_selects_the_shown_name_and_keeps_it_on_clear() {
+        let (mut f, rig) = wire_usage();
+        f.route_read(b"gpt\x1b[B");
+        let shown = usage_band(&f);
+        assert!(!shown.iter().any(|line| line.contains("anthropic/opus")));
+        assert!(
+            shown.iter().any(|line| line.starts_with("❯ openai/gpt-6")),
+            "{shown:?}"
+        );
+        f.route_read(b"\x7f\x7f\x7f");
+        assert!(f.usage_menu.as_ref().unwrap().query().is_empty());
+        // The table marks the selected row. Only the detail header reports
+        // its position in the unfiltered list.
+        assert!(usage_band(&f)
+            .iter()
+            .any(|row| row.starts_with("❯ openai/gpt-6")));
+        f.route_read(b"\r");
+        assert!(
+            usage_band(&f)[1].contains("openai/gpt-6, model 3 of 3"),
+            "{:?}",
+            usage_band(&f)
+        );
+        assert_eq!(rig.started(), 0);
+        assert!(!f.leaving());
+    }
+
+    #[test]
+    fn sh_m2_wire_stalled_composer_drops_all_bytes_only_at_a_drained_check() {
+        let mut f = shell(24, 80);
+        let t = Instant::now();
+        f.route_read_at(b"keep\x1b[200~partial\x1b[2", t);
+        f.end_delivery_at(t + Duration::from_millis(999));
+        assert!(f.decoder.pasting());
+        f.still_at(t + Duration::from_secs(1));
+        assert!(f.decoder.pasting());
+        f.end_delivery_at(t + Duration::from_secs(1));
+        assert!(!f.decoder.pasting());
+        assert_eq!(f.editor.text(), "keep");
+        assert_eq!(*f.paste.ids(), 0);
+        f.route_bytes(b"x");
+        assert_eq!(f.editor.text(), "keepx");
+        f.route_bytes(b"\x1b[200~ok\x1b[201~");
+        assert_eq!(f.editor.text(), "keepxok");
+        assert!(f.sent.try_recv().is_err());
+    }
+
+    #[test]
+    fn sh_m2_wire_stall_cannot_release_paste_into_an_approval_or_question() {
+        for during in [false, true] {
+            for question in [false, true] {
+                let mut f = shell(24, 80);
+                let started = turn_running(&mut f, b"setup\r");
+                let _ = f.picks_up();
+                let install = |f: &mut Fixture| {
+                    if question {
+                        f.apply(UiEvent::Question(one_question()));
+                    } else {
+                        f.apply(UiEvent::Approval(self::question(asked())));
+                    }
+                    f.settle_band(started);
+                    delivered(f);
+                };
+                if !during {
+                    install(&mut f);
+                }
+                f.route_read(b"\x1b[200~partial");
+                if during {
+                    install(&mut f);
+                }
+                f.end_delivery_at(Instant::now() + Duration::from_secs(2));
+                assert!(f.decoder.pasting() || f.decoder.quarantined());
+                f.route_read(b"1\r\x14\x1b[201~\r");
+                f.end_delivery();
+                assert!(f.controlled().is_none());
+                assert!(f.sent.try_recv().is_err());
+                assert!(f.modal());
+                assert_eq!(f.editor.text(), "");
+                assert!(
+                    !f.paste.capture.expires(),
+                    "a stale composer capture survived focus loss"
+                );
+            }
+        }
+    }
+
+    fn ctrl_t() -> KeyReport {
+        KeyReport {
+            chord: Some(crate::tui::input::Chord {
+                key: Key::Char(b't'),
+                ctrl: true,
+                alt: false,
+                shift: false,
+                super_key: false,
+            }),
+            action: Some(FeatureAction::CycleEffort),
+        }
+    }
+
+    fn ctrl_r() -> KeyReport {
+        KeyReport {
+            chord: Some(crate::tui::input::Chord {
+                key: Key::Char(b'r'),
+                ctrl: true,
+                alt: false,
+                shift: false,
+                super_key: false,
+            }),
+            action: None,
+        }
+    }
+
+    fn model(id: &str) -> CatalogEntry {
+        CatalogEntry {
+            id: id.to_string(),
+            aliases: Vec::new(),
+            name: None,
+            efforts: vec!["low".into(), "high".into()],
+            max_context: None,
+            facts: Default::default(),
+        }
+    }
+
+    #[test]
+    fn sh_m2_ctrl_t_cycles_effort_only_at_the_composer() {
+        let mut fixture = shell(24, 80);
+        fixture.apply(UiEvent::CatalogLoaded {
+            due: CatalogDue::at(catalog_now() + crate::provider::model::REFRESH_INTERVAL),
+            provider: ProviderId::Gateway,
+            entries: vec![model("fake/model-a")],
+        });
+        fixture.model = "fake/model-a".into();
+        assert!(
+            fixture.catalog_row("fake/model-a").is_some(),
+            "catalog row missing"
+        );
+        assert_eq!(
+            effort_menu::offered(fixture.catalog_row("fake/model-a").unwrap()).len(),
+            3
+        );
+        let before = fixture.settings.effort.clone();
+        fixture.handle_key_report(ctrl_t());
+        assert_ne!(fixture.settings.effort, before);
+        let changed = fixture.settings.effort.clone();
+        let entry = fixture
+            .catalog_row("fake/model-a")
+            .expect("catalog row")
+            .clone();
+        fixture.effort_menu = effort_menu::EffortMenu::open(
+            ProviderId::Gateway,
+            "fake/model-a",
+            &entry,
+            &fixture.settings.effort,
+        );
+        fixture.model_menu = Some(ModelMenu::loading(""));
+        fixture.handle_key_report(ctrl_t());
+        assert_eq!(fixture.settings.effort, changed);
+        fixture.model_menu = None;
+        fixture.open_full_transcript();
+        fixture.handle_key_report(ctrl_t());
+        assert_eq!(fixture.settings.effort, changed);
+    }
+
+    #[test]
+    fn sh_m2_ctrl_r_refreshes_usage_only_when_usage_owns_focus() {
+        let mut fixture = shell(24, 80);
+        fixture.usage_menu = Some(UsageScreen::open(
+            fixture.usage_period,
+            fixture.usage.snapshot(),
+        ));
+        fixture.handle_key_report(ctrl_r());
+        assert!(fixture.usage_menu.is_some());
+        fixture.usage_menu = None;
+        fixture.handle_key_report(ctrl_r());
+        assert!(fixture.usage_menu.is_none());
+    }
+
+    #[test]
+    fn sh_m2_usage_text_and_backspace_update_query_without_touching_composer() {
+        let mut fixture = shell(24, 80);
+        fixture.usage_menu = Some(UsageScreen::open(
+            fixture.usage_period,
+            fixture.usage.snapshot(),
+        ));
+        fixture.offer_to_usage(Input::Text('g'));
+        fixture.offer_to_usage(Input::Text('p'));
+        assert_eq!(fixture.usage_menu.as_ref().unwrap().query(), "gp");
+        fixture.offer_to_usage(Input::Action(Action::Backspace));
+        assert_eq!(fixture.usage_menu.as_ref().unwrap().query(), "g");
+        assert_eq!(fixture.editor.text(), "");
     }
 }

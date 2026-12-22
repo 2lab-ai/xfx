@@ -1,39 +1,12 @@
-//! `/model`'s menu: the provider's models, by vendor, in the band under the
-//! composer.
-//!
-//! Upstream's model menu (`vercel-labs/fx@c1db9191`,
-//! `src/ui/footer/model_menu_presentation.zig`, state `ModelMenu` in
-//! `src/core/app/model_cache_runtime.zig:128-262`), in the slot the slash
-//! popup and the `/help` catalog use ([`super::picker`],
-//! [`super::help_menu`]): between the rule under the composer and the bottom
-//! rule, with its own key help where the hint row was. Like the catalog it is
-//! a **view of the composer**: the composer, emptied when the menu opens, is
-//! its search, and only the six keys [`ModelAction::of`] names are taken out
-//! of the stream.
-//!
-//! # What it looks like
-//!
-//! `Models N` and the vendor tabs -- `All`, then `Anthropic`, `OpenAI`, `xAI`,
-//! `Z.AI` and `Others`, each **only when the catalog has a model for it** and
-//! only when it has models of more than one -- a blank row, one row per model,
-//! and, under a blank row, a note on where the catalog came from. A model's
-//! row is its id and, in one column shared by every row, the facts the catalog
-//! published about it: `400K context · 128K output · Fast · Ultra`, with a fact
-//! nobody published left out. The marked row's id is the bold hint grey and
-//! everything else is dim. In place of the rows: `Loading models…`,
-//! `Unable to load models.`, `No models available.` (the catalog is empty) or
-//! `No models found.` (the search or the tab found nothing).
-//!
-//! # What it lists
-//!
-//! The rows the runtime sent (`super::bridge::UiEvent::CatalogLoaded`), in
-//! the order they came: upstream's featured projection, applied before the
-//! rows crossed the channel ([`crate::provider::model::picker_order`]). The
-//! search keeps a row when it is in the id or in the vendor's name, ignoring
-//! case (`modelMenuItemMatches`, `model_cache_runtime.zig:247-256`).
+//! The full-screen model catalog (fx v0.0.20 model_menu_presentation.zig).
+//! The composer keeps its place as the query and tab change. Navigation
+//! counts model rows only. Optional headings and the status note consume
+//! display rows without becoming selectable. Column widths use all rows
+//! of the current tab, so filtering and scrolling keep facts aligned.
 
 use crate::provider::model::{CatalogEntry, CatalogRetry};
 
+use super::menu_frame;
 use super::model_search;
 use super::picker::{cells, edge_start, ellipsized, pad_to};
 use super::theme::Palette;
@@ -66,19 +39,11 @@ const MINIMUM_TRANSCRIPT_ROWS: u16 = 5;
 /// What every model row starts with.
 const INDENT: usize = 2;
 
-/// The narrowest an id is allowed to be squeezed to before its facts give way
-/// (`composeTitleRow`'s `8`, `:321`).
-const NARROWEST_ID: usize = 8;
-
-/// What separates the title, the tabs and the facts' column from what is
-/// before them.
-const GAP: &str = "  ";
-
-/// What joins one fact to the next.
-const FACT_SEPARATOR: &str = " \u{b7} ";
-
-/// What stands for the tabs a narrow header had no room for, and for the part
-/// of an id a narrow row had no room for.
+/// Small IDs keep only their own width. Longer IDs retain at least
+/// twenty cells before the columns on the right start disappearing.
+const NARROWEST_ID: usize = 20;
+const FACT_GAP: usize = 3;
+const GROUP_ROWS: usize = 3;
 const ELLIPSIS: &str = "\u{2026}";
 
 /// What the hint row says while the menu is up, widest first
@@ -213,53 +178,137 @@ struct Item {
     /// the id's first `/`, or nothing (`modelProvider`,
     /// `model_cache_runtime.zig:1148-1152@481104fd`).
     tab: Vendor,
-    /// Its facts, joined; empty when the catalog published none.
-    facts: String,
+    /// Preformatted ASCII cells, measured once when the catalog arrives.
+    facts: [String; 4],
 }
 
 impl Item {
     fn of(entry: &CatalogEntry) -> Self {
-        let vendor = match entry.id.split_once('/') {
-            Some((vendor, _)) if !vendor.is_empty() => vendor,
-            _ => "",
-        };
+        let vendor = entry.id.split_once('/').map_or("", |(vendor, _)| vendor);
+        let mut speeds = Vec::new();
+        if crate::provider::effort::intrinsic_fast(&entry.id) {
+            speeds.push("Fast");
+        }
+        if entry.facts.fast && !entry.facts.token_pass {
+            speeds.push("Fast mode");
+        }
+        if entry.facts.ultrafast {
+            speeds.push("Ultrafast mode");
+        }
         Self {
             tab: Vendor::of(vendor),
             id: entry.id.clone(),
-            facts: facts(entry),
+            facts: [
+                if entry.facts.token_pass {
+                    "Token Pass".into()
+                } else {
+                    String::new()
+                },
+                entry
+                    .max_context
+                    .map(|n| token_fact(n, "context"))
+                    .unwrap_or_default(),
+                entry
+                    .facts
+                    .max_output
+                    .map(|n| token_fact(n, "output"))
+                    .unwrap_or_default(),
+                speeds.join(", "),
+            ],
         }
     }
+
+    fn covered(&self) -> bool {
+        !self.facts[0].is_empty()
+    }
 }
 
-/// The facts upstream prints beside a model, in its order
-/// (`appendCompactFacts`, `model_menu_presentation.zig:335-344`) -- and only
-/// the ones the catalog published: a llmux row says its window or nothing.
-fn facts(entry: &CatalogEntry) -> String {
-    let mut facts: Vec<String> = Vec::new();
-    if let Some(tokens) = entry.max_context {
-        facts.push(token_fact(tokens, "context"));
-    }
-    if let Some(tokens) = entry.facts.max_output {
-        facts.push(token_fact(tokens, "output"));
-    }
-    if entry.facts.fast {
-        facts.push("Fast".to_string());
-    }
-    if entry.facts.ultrafast {
-        facts.push("Ultra".to_string());
-    }
-    facts.join(FACT_SEPARATOR)
-}
-
-/// `400K context`, `1M context`, or the exact count when it is not a whole
-/// number of either (`formatTokenFact`, `:379-387`).
+/// Binary multiples such as 131072 read as 128K. For other counts use
+/// decimal units. Widen before arithmetic since llmux accepts u64.
 fn token_fact(tokens: u64, suffix: &str) -> String {
-    if tokens >= 1_000_000 && tokens.is_multiple_of(1_000_000) {
-        format!("{}M {suffix}", tokens / 1_000_000)
-    } else if tokens >= 1_000 && tokens.is_multiple_of(1_000) {
-        format!("{}K {suffix}", tokens / 1_000)
+    if tokens < 1000 {
+        return format!("{tokens} {suffix}");
+    }
+    let unit: u128 = if tokens.is_multiple_of(1024) && !tokens.is_multiple_of(1000) {
+        1024
     } else {
-        format!("{tokens} {suffix}")
+        1000
+    };
+    let tokens = u128::from(tokens);
+    let thousands = (tokens + unit / 2) / unit;
+    if thousands < 1000 {
+        return format!("{thousands}K {suffix}");
+    }
+    let scale = unit * unit;
+    let hundredths = (tokens * 100 + scale / 2) / scale;
+    let whole = hundredths / 100;
+    match hundredths % 100 {
+        0 => format!("{whole}M {suffix}"),
+        fraction if fraction.is_multiple_of(10) => format!("{whole}.{}M {suffix}", fraction / 10),
+        fraction => format!("{whole}.{fraction:02}M {suffix}"),
+    }
+}
+
+/// One tab's Token Pass, context, output and speed columns. A missing
+/// value takes space only when a later value on that row needs it.
+#[derive(Clone, Copy, Default)]
+struct FactColumns {
+    start: usize,
+    widths: [usize; 4],
+}
+
+impl FactColumns {
+    fn build(menu: &ModelMenu, cols: u16, headings: bool) -> Option<Self> {
+        let width = usize::from(cols);
+        let indent = if width <= INDENT { 0 } else { INDENT };
+        let mut longest = 8;
+        let mut widths = [0; 4];
+        for item in menu
+            .items
+            .iter()
+            .filter(|item| menu.tab == Vendor::All || menu.tab == item.tab)
+        {
+            longest = longest.max(cells(&item.id));
+            for (slot, value) in widths.iter_mut().zip(&item.facts) {
+                *slot = (*slot).max(value.len());
+            }
+        }
+        if headings {
+            widths[0] = 0;
+        }
+        let floor = indent + longest.min(NARROWEST_ID) + FACT_GAP;
+        while let Some(last) = widths.iter().rposition(|&size| size != 0) {
+            let total = widths
+                .iter()
+                .filter(|&&size| size != 0)
+                .map(|size| size + FACT_GAP)
+                .sum::<usize>()
+                - FACT_GAP;
+            if floor + total <= width {
+                return Some(Self {
+                    start: (indent + longest + FACT_GAP).min(width - total),
+                    widths,
+                });
+            }
+            widths[last] = 0;
+        }
+        None
+    }
+
+    fn append(self, row: &mut String, item: &Item) {
+        let mut start = self.start;
+        for (width, value) in self.widths.into_iter().zip(&item.facts) {
+            if width == 0 {
+                continue;
+            }
+            if !value.is_empty() {
+                // The two numeric columns are right aligned.
+                let numeric = value.as_bytes()[0].is_ascii_digit();
+                pad_to(row, start + if numeric { width - value.len() } else { 0 });
+                row.push_str(value);
+            }
+            start += width + FACT_GAP;
+        }
     }
 }
 
@@ -276,8 +325,10 @@ struct Layout {
     note: Option<u16>,
     /// The row the first model is on.
     first_item_row: u16,
-    /// How many models are in view.
+    /// Model rows available to navigation after reserving headings.
     visible: usize,
+    body_rows: usize,
+    covered: Option<usize>,
     /// The marked model, as an index into the filtered list.
     selected: usize,
     /// How many models the tab and the search leave.
@@ -356,7 +407,14 @@ impl ModelMenu {
         let marked = self.selected().map(str::to_string);
         let (selected, window_start) = (self.selected, self.window_start);
         self.load = Load::Ready;
-        self.items = entries.iter().map(Item::of).collect();
+        // Fast variants stay in the unfiltered catalog for direct commands
+        // and resume. Only the full menu folds them under the base row.
+        self.items = entries
+            .iter()
+            .filter(|entry| !entry.facts.folded)
+            .map(Item::of)
+            .collect();
+        self.items.sort_by_key(|item| !item.covered());
         self.note = note;
         if !was_ready {
             self.tab = Vendor::All;
@@ -515,7 +573,7 @@ impl ModelMenu {
     }
 
     /// The menu's shape in `budget` rows (`ModelMenuLayout.build`, `:31-91`).
-    fn layout(&self, count: usize, budget: u16) -> Layout {
+    fn layout(&self, count: usize, covered: usize, budget: u16) -> Layout {
         if budget == 0 {
             return Layout::default();
         }
@@ -549,6 +607,7 @@ impl ModelMenu {
                 header: budget == 2,
                 first_item_row: budget - 1,
                 visible: 1,
+                body_rows: 1,
                 selected,
                 count,
                 ..Layout::default()
@@ -556,9 +615,13 @@ impl ModelMenu {
         }
         let first_item_row = HEADER_ROWS + TOP_GAP_ROWS;
         let item_budget = usize::from(budget - first_item_row);
-        let visible = count.min(item_budget.max(1)).min(MOST_ITEMS);
-        let shown = u16::try_from(visible).unwrap_or(u16::MAX);
-        let note = (self.note.is_some() && item_budget - visible > usize::from(NOTE_GAP_ROWS))
+        let budget = item_budget.min(MOST_ITEMS);
+        let grouped = covered > 0 && covered < count && budget >= GROUP_ROWS + 2;
+        let headings = if grouped { GROUP_ROWS } else { 0 };
+        let body_rows = (count + headings).min(budget);
+        let visible = body_rows - headings;
+        let shown = u16::try_from(body_rows).unwrap_or(u16::MAX);
+        let note = (self.note.is_some() && item_budget - body_rows > usize::from(NOTE_GAP_ROWS))
             .then_some(first_item_row + shown + NOTE_GAP_ROWS);
         Layout {
             rows: first_item_row + shown + note.map_or(0, |_| NOTE_GAP_ROWS + 1),
@@ -567,229 +630,140 @@ impl ModelMenu {
             note,
             first_item_row,
             visible,
+            body_rows,
+            covered: grouped.then_some(covered),
             selected,
             count,
         }
     }
 
-    /// How many rows the band has to give it on a screen `terminal_rows` tall
-    /// whose composer is `input_extra` rows taller than one (`menuRowCount`
-    /// under `inlinePickerRowBudgetCapped`).
-    pub(crate) fn height(&self, terminal_rows: u16, input_extra: u16) -> u16 {
-        self.layout(self.items().len(), row_budget(terminal_rows, input_extra))
-            .rows
+    /// Reserve the height of All with an empty query, even when the
+    /// visible matches occupy only a small part of the catalog.
+    fn reserved(&self, budget: u16) -> u16 {
+        let covered = self.items.iter().take_while(|row| row.covered()).count();
+        self.layout(self.items.len(), covered, budget).rows
     }
 
-    /// How many models are in view in `max_rows` rows, and never fewer than
-    /// one: the window a move scrolls against
-    /// (`visibleNavigationItemsForBudget`, `:98-100`).
+    fn filtered(&self, items: &[&Item], reserved: u16) -> Layout {
+        let covered = if self.query.is_empty() {
+            items.iter().take_while(|row| row.covered()).count()
+        } else {
+            0
+        };
+        self.layout(items.len(), covered, reserved)
+    }
+
+    pub(crate) fn height(&self, terminal_rows: u16, input_extra: u16) -> u16 {
+        self.reserved(row_budget(terminal_rows, input_extra))
+    }
+
     pub(crate) fn visible_items(&self, max_rows: u16) -> u16 {
-        let visible = self.layout(self.items().len(), max_rows).visible;
+        let visible = self
+            .filtered(&self.items(), self.reserved(max_rows))
+            .visible;
         u16::try_from(visible.max(1)).unwrap_or(u16::MAX)
     }
 
-    /// The menu's rows in `max_rows` rows of a `cols`-wide screen, top first:
-    /// exactly as many as [`Self::height`] gave the band when `max_rows` is that
-    /// height (`composeModelMenuRow`, `:102-153`). A gap row is empty.
     pub(crate) fn rows(&self, cols: u16, max_rows: u16, palette: Palette) -> Vec<String> {
-        let items = self.items();
-        let layout = self.layout(items.len(), max_rows);
-        let mut rows = vec![String::new(); usize::from(layout.rows)];
-        if layout.rows == 0 {
+        let reserved = self.reserved(max_rows);
+        let mut rows = vec![String::new(); usize::from(reserved)];
+        if reserved == 0 || cols == 0 {
             return rows;
         }
+        let items = self.items();
+        let layout = self.filtered(&items, reserved);
         if layout.header {
-            rows[0] = self.header(items.len(), cols, palette);
+            rows[0] = menu_frame::title("models", Some(self.tab.label()), cols, palette);
         }
         if let Some(state) = layout.state {
-            rows[usize::from(state)] = dimmed(self.state_text(), cols, palette);
+            rows[usize::from(state)] = menu_frame::message(self.state_text(), cols, palette);
         }
         if let (Some(row), Some(note)) = (layout.note, self.note) {
-            rows[usize::from(row)] = dimmed(note, cols, palette);
+            rows[usize::from(row)] = menu_frame::message(note, cols, palette);
         }
-        if layout.visible > 0 {
-            let first = edge_start(
-                self.window_start,
-                layout.count,
-                layout.selected,
-                u16::try_from(layout.visible).unwrap_or(u16::MAX),
-            );
-            let column = self.facts_column(cols);
-            for offset in 0..layout.visible {
-                let Some(item) = items.get(first + offset) else {
-                    break;
-                };
-                let row = usize::from(layout.first_item_row) + offset;
-                rows[row] = item_row(
-                    item,
-                    first + offset == layout.selected,
-                    column,
-                    cols,
-                    palette,
-                );
+        if layout.visible == 0 {
+            return rows;
+        }
+        let first = edge_start(
+            self.window_start,
+            layout.count,
+            layout.selected,
+            u16::try_from(layout.visible).unwrap_or(u16::MAX),
+        );
+        let columns = FactColumns::build(self, cols, layout.covered.is_some());
+        let first_line = if let Some(covered) = layout.covered {
+            let line = if first == 0 {
+                0
+            } else if first < covered {
+                first + 1
+            } else if first == covered {
+                covered + 2
+            } else {
+                first + GROUP_ROWS
+            };
+            line.min((items.len() + GROUP_ROWS).saturating_sub(layout.body_rows))
+        } else {
+            first
+        };
+        for offset in 0..layout.body_rows {
+            let row = &mut rows[usize::from(layout.first_item_row) + offset];
+            let line = first_line + offset;
+            let index = if let Some(covered) = layout.covered {
+                if line == 0 || line == covered + 2 {
+                    let label = if line == 0 {
+                        "Token Pass"
+                    } else {
+                        "All Models"
+                    };
+                    let indent = if cols > 2 { "  " } else { "" };
+                    let text = format!("{indent}{label}");
+                    *row = format!(
+                        "{}{}{}",
+                        palette.subtitle(),
+                        super::frame::clip(&text, cols),
+                        palette.reset()
+                    );
+                    continue;
+                }
+                if line == covered + 1 {
+                    continue;
+                }
+                if line <= covered {
+                    line - 1
+                } else {
+                    line - GROUP_ROWS
+                }
+            } else {
+                line
+            };
+            if let Some(item) = items.get(index) {
+                *row = item_row(item, index == layout.selected, columns, cols, palette);
             }
         }
         rows
     }
 
-    /// What the menu says in place of its rows (`composeStateRow`, `:394-401`):
-    /// for a failure asking again could change, upstream's `xfx retries
-    /// automatically.` sentence instead of `Unable to load models.`
-    /// (`retryableFailureText`, `:435-443@481104fd`).
     fn state_text(&self) -> &'static str {
         match self.load {
-            Load::Loading => "Loading models\u{2026}",
+            Load::Loading => "loading models…",
             Load::Failed(Some(retry)) => retry.text(),
-            Load::Failed(None) => "Unable to load models.",
-            Load::Ready if self.items.is_empty() => "No models available.",
-            Load::Ready => "No models found.",
+            Load::Failed(None) => "unable to load models.",
+            Load::Ready if self.query.is_empty() => "no models.",
+            Load::Ready => "no matching models.",
         }
-    }
-
-    /// Where every row's facts start: past the indent, the widest id of
-    /// **every** model -- not the filtered ones, so the column stays put as the
-    /// search and the tabs narrow the list -- and two cells; pulled left when
-    /// the widest facts would not fit after it, and no column at all when the
-    /// screen has no room for an id and the facts side by side
-    /// (`modelFactsColumn`, `:287-299`).
-    fn facts_column(&self, cols: u16) -> Option<usize> {
-        let width = usize::from(cols);
-        let indent = if width <= INDENT { 0 } else { INDENT };
-        let facts = self
-            .items
-            .iter()
-            .map(|item| cells(&item.facts))
-            .max()
-            .unwrap_or(0);
-        let longest = self
-            .items
-            .iter()
-            .map(|item| cells(&item.id))
-            .max()
-            .unwrap_or(0)
-            .max(NARROWEST_ID);
-        if facts == 0 || width < indent + NARROWEST_ID + GAP.len() + facts {
-            return None;
-        }
-        Some((indent + longest + GAP.len()).min(width - facts))
-    }
-
-    /// `Models N` and the tabs (`composeHeaderRow`, `:155-199`).
-    ///
-    /// The tabs that fit, grown outwards from the active one -- a dim `…` on
-    /// a side that had to be cut -- so the tab that is up is always on the row;
-    /// the title and the active tab alone when not even one more fits.
-    fn header(&self, count: usize, cols: u16, palette: Palette) -> String {
-        let width = usize::from(cols);
-        let title = format!("{}Models {count}{}", palette.subtitle(), palette.reset());
-        let title_width = cells(&title);
-        let tabs = self.tabs();
-        let active = tabs.iter().position(|tab| *tab == self.tab).unwrap_or(0);
-        let tab_width =
-            |index: usize| cells(tabs[index].label()) + 2 * usize::from(index == active);
-        let range_width = |start: usize, end: usize| {
-            let mut total = if start > 0 { 3 } else { 0 };
-            for index in start..end {
-                if index > start {
-                    total += GAP.len();
-                }
-                total += tab_width(index);
-            }
-            if end < tabs.len() {
-                total += 3;
-            }
-            total
-        };
-        let painted = |index: usize| painted_tab(tabs[index].label(), index == active, palette);
-        if title_width + GAP.len() + tab_width(active) > width {
-            return clipped(&format!("{title}{GAP}{}", painted(active)), cols, palette);
-        }
-        let (mut start, mut end) = (active, active + 1);
-        loop {
-            let mut grown = false;
-            if end < tabs.len() && title_width + GAP.len() + range_width(start, end + 1) <= width {
-                end += 1;
-                grown = true;
-            }
-            if start > 0 && title_width + GAP.len() + range_width(start - 1, end) <= width {
-                start -= 1;
-                grown = true;
-            }
-            if !grown {
-                break;
-            }
-        }
-        let ellipsis = format!("{}{ELLIPSIS}{}", palette.dim(), palette.reset());
-        let mut row = format!("{title}{GAP}");
-        if start > 0 {
-            row.push_str(&ellipsis);
-            row.push_str(GAP);
-        }
-        for index in start..end {
-            if index > start {
-                row.push_str(GAP);
-            }
-            row.push_str(&painted(index));
-        }
-        if end < tabs.len() {
-            row.push_str(GAP);
-            row.push_str(&ellipsis);
-        }
-        clipped(&row, cols, palette)
     }
 }
 
-/// One tab: the active one bold in brackets, the rest dim
-/// (`appendProviderTab`, `:232-238`).
-fn painted_tab(label: &str, active: bool, palette: Palette) -> String {
-    if active {
-        format!("{}[{label}]{}", palette.subtitle(), palette.reset())
-    } else {
-        format!("{}{label}{}", palette.dim(), palette.reset())
-    }
-}
-
-/// A row cut to the screen, the reset kept inside the cut
-/// (`cloneClippedRow`, `:454-460`).
-fn clipped(row: &str, cols: u16, palette: Palette) -> String {
-    format!("{}{}", super::frame::clip(row, cols), palette.reset())
-}
-
-/// A whole row in the dim grey, ellipsized to the screen
-/// (`composeDimmedRow`, `:445-452`).
-fn dimmed(text: &str, cols: u16, palette: Palette) -> String {
-    format!(
-        "{}{}{}",
-        palette.dim(),
-        ellipsized(text, usize::from(cols)),
-        palette.reset()
-    )
-}
-
-/// One model's row (`composeTitleRow`, `:301-333`).
-///
-/// The indent, then the id in the row's style -- the marked one closed after
-/// the id, every other one left dim through the padding, as upstream's are --
-/// then, at the facts' column, the facts in the dim grey. An id too wide for
-/// the room before the column loses its middle, so two long ids that share a
-/// family still differ on the screen; facts too wide for the screen lose their
-/// tail; and on a screen with no room for both the facts go.
 fn item_row(
     item: &Item,
     marked: bool,
-    column: Option<usize>,
+    columns: Option<FactColumns>,
     cols: u16,
     palette: Palette,
 ) -> String {
     let width = usize::from(cols);
     let indent = if width <= INDENT { 0 } else { INDENT };
-    let start = column.unwrap_or(width);
-    let show_facts = !item.facts.is_empty() && start >= indent + NARROWEST_ID + GAP.len();
-    let id_budget = if show_facts {
-        start - indent - GAP.len()
-    } else {
-        width.saturating_sub(indent)
-    };
+    let id_budget = columns.map_or(width, |column| column.start - FACT_GAP) - indent;
     let mut row = " ".repeat(indent);
     row.push_str(if marked {
         palette.subtitle()
@@ -797,23 +771,13 @@ fn item_row(
         palette.dim()
     });
     row.push_str(&middle_ellipsized(&item.id, id_budget));
-    if marked {
-        row.push_str(palette.reset());
+    if let Some(columns) = columns {
+        columns.append(&mut row, item);
     }
-    if show_facts {
-        pad_to(&mut row, start);
-        row.push_str(palette.dim());
-        row.push_str(&ellipsized(&item.facts, width - start));
-    }
-    if show_facts || !marked {
-        row.push_str(palette.reset());
-    }
+    row.push_str(palette.reset());
     row
 }
 
-/// `text` in at most `budget` cells, its middle swapped for an ellipsis when
-/// it does not fit: the first half rounded up, then the last
-/// (`appendSingleLineMiddleEllipsized`, `row_text.zig:64-107`).
 pub(super) fn middle_ellipsized(text: &str, budget: usize) -> String {
     if cells(text) <= budget {
         return text.to_string();
@@ -879,6 +843,7 @@ mod tests {
     const RESET: &str = "\u{1b}[0m";
 
     const NOTE: &str = "Note: Gateway catalog is authenticated with an API key";
+    const PAINTED_NOTE: &str = "  Note: Gateway catalog is authenticated with an API key";
 
     /// The research harness's catalog, as the runtime would send it.
     fn captured() -> Vec<CatalogEntry> {
@@ -934,20 +899,70 @@ mod tests {
     }
 
     #[test]
+    fn m23_menu_folds_only_linked_variants_and_groups_covered_models() {
+        let catalog = parse_gateway_catalog(
+            r#"{"data":[
+           {"id":"v/regular","fast_options":[{"type":"toggle"}]},
+           {"id":"v/linked-fast","fast_variant_of":"v/regular"},
+           {"id":"v/paid","token_pass":true,"fast_options":[{"type":"toggle"}]},
+           {"id":"v/standalone-fast","fast_variant_of":"v/absent"},
+           {"id":"v/off"},
+           {"id":"v/off-fast","fast_variant_of":"v/off"}
+        ]}"#,
+        )
+        .unwrap();
+        let mut menu = ModelMenu::ready(&catalog, None, "");
+        assert_eq!(
+            listed(&menu),
+            [
+                "v/paid",
+                "v/regular",
+                "v/standalone-fast",
+                "v/off",
+                "v/off-fast"
+            ]
+        );
+        let rows = shown(&menu, 120, 40);
+        let at = |word: &str| rows.iter().position(|row| row.contains(word)).unwrap();
+        assert!(at("Token Pass") < at("v/paid") && at("v/paid") < at("All Models"));
+        assert!(at("All Models") < at("v/regular"));
+        assert!(rows[at("v/regular")].contains("Fast mode"));
+        assert!(!rows[at("v/paid")].contains("Fast mode"));
+        assert!(rows[at("v/standalone-fast")].ends_with("Fast"));
+        menu.set_query("paid");
+        let results = shown(&menu, 120, 40);
+        assert!(!results.iter().any(|line| line.contains("All Models")));
+        assert!(results
+            .iter()
+            .any(|line| line.contains("v/paid") && line.contains("Token Pass")));
+    }
+
+    #[test]
+    fn m23_filtering_a_loaded_catalog_keeps_its_height() {
+        let catalog = captured();
+        let mut menu = ModelMenu::ready(&catalog, Some(NOTE), "");
+        let expected = menu.height(40, 0);
+        menu.set_query("no such model");
+        assert_eq!(menu.height(40, 0), expected);
+        menu.set_query("astra");
+        assert_eq!(menu.height(40, 0), expected);
+    }
+
+    #[test]
     fn the_menu_opens_as_upstreams_does_over_the_same_catalog() {
         // `fx-model-40x120-open`, row for row.
         let menu = open();
         assert_eq!(
             shown(&menu, 120, 40),
             [
-                "Models 4  [All]  Anthropic  OpenAI  xAI  Others",
+                "models   < All >",
                 "",
-                "  openai/gpt-6-astra       400K context \u{b7} 128K output \u{b7} Fast \u{b7} Ultra",
-                "  anthropic/claude-opus-5  1M context \u{b7} 64K output \u{b7} Fast",
+                "  openai/gpt-6-astra        400K context   128K output   Fast mode, Ultrafast mode",
+                "  anthropic/claude-opus-5     1M context    64K output   Fast mode",
                 "  fake/model-a",
                 "  xai/grok-4.7",
                 "",
-                NOTE,
+                PAINTED_NOTE,
             ]
         );
     }
@@ -957,25 +972,25 @@ mod tests {
         let rows = open().rows(120, 8, PALETTE);
         assert_eq!(
             rows[0],
-            format!(
-                "{BRIGHT}Models 4{RESET}  {BRIGHT}[All]{RESET}  {DIM}Anthropic{RESET}  {DIM}OpenAI{RESET}  {DIM}xAI{RESET}  {DIM}Others{RESET}{RESET}"
-            )
+            format!("{DIM}models{RESET}   {BRIGHT}< All >{RESET}")
         );
         // The marked id bold and closed; its facts dim at the column.
         assert_eq!(
             rows[2],
             format!(
-                "  {BRIGHT}openai/gpt-6-astra{RESET}       {DIM}400K context \u{b7} 128K output \u{b7} Fast \u{b7} Ultra{RESET}"
+                "  {BRIGHT}openai/gpt-6-astra        400K context   128K output   Fast mode, Ultrafast mode{RESET}"
             )
         );
         // An unmarked id stays dim through the padding.
         assert_eq!(
             rows[3],
-            format!("  {DIM}anthropic/claude-opus-5  {DIM}1M context \u{b7} 64K output \u{b7} Fast{RESET}")
+            format!(
+                "  {DIM}anthropic/claude-opus-5     1M context    64K output   Fast mode{RESET}"
+            )
         );
         // A row with no facts is the dim id, closed.
         assert_eq!(rows[4], format!("  {DIM}fake/model-a{RESET}"));
-        assert_eq!(rows[7], format!("{DIM}{NOTE}{RESET}"));
+        assert_eq!(rows[7], format!("{DIM}{PAINTED_NOTE}{RESET}"));
     }
 
     #[test]
@@ -1004,9 +1019,9 @@ mod tests {
         assert_eq!(
             shown(&menu, 120, 40)[..3],
             [
-                "Models 1  All  [Anthropic]  OpenAI  xAI  Others",
+                "models   < Anthropic >",
                 "",
-                "  anthropic/claude-opus-5  1M context \u{b7} 64K output \u{b7} Fast",
+                "  anthropic/claude-opus-5   1M context   64K output   Fast mode",
             ]
         );
         menu.cycle(true);
@@ -1033,20 +1048,20 @@ mod tests {
         assert_eq!(
             shown(&menu, 120, 40),
             [
-                "Models 0  All  Anthropic  [OpenAI]  xAI  Others",
+                "models   < OpenAI >",
                 "",
-                "No models found.",
+                "  no matching models.",
                 "",
-                NOTE,
+                PAINTED_NOTE,
+                "",
+                "",
+                "",
             ]
         );
         assert_eq!(menu.selected(), None, "Enter has nothing to use");
         // `menu-btab`: Shift-Tab keeps the search.
         menu.cycle(false);
-        assert_eq!(
-            shown(&menu, 120, 40)[0],
-            "Models 0  All  [Anthropic]  OpenAI  xAI  Others"
-        );
+        assert_eq!(shown(&menu, 120, 40)[0], "models   < Anthropic >");
         // On All the search finds grok -- by the vendor at the front of its id too.
         menu.cycle(false);
         assert_eq!(menu.selected(), Some("xai/grok-4.7"));
@@ -1059,14 +1074,14 @@ mod tests {
         let loading = ModelMenu::loading("");
         assert_eq!(
             shown(&loading, 120, 40),
-            ["Models 0  [All]", "", "Loading models\u{2026}"]
+            ["models   < All >", "", "  loading models\u{2026}"]
         );
         assert_eq!(loading.selected(), None);
         let mut failed = ModelMenu::loading("");
         failed.failed(None);
         assert_eq!(
             shown(&failed, 120, 40),
-            ["Models 0  [All]", "", "Unable to load models."]
+            ["models   < All >", "", "  unable to load models."]
         );
         // A failure asking again may not repeat says so, in upstream's
         // words (`retryableFailureText`, `model_menu_presentation.zig:435-443
@@ -1075,20 +1090,20 @@ mod tests {
         assert_eq!(
             shown(&failed, 120, 40),
             [
-                "Models 0  [All]",
+                "models   < All >",
                 "",
-                "Could not reach AI Gateway; xfx retries automatically."
+                "  Could not reach AI Gateway; xfx retries automatically."
             ]
         );
         failed.failed(Some(CatalogRetry::RateLimited));
         assert_eq!(
             shown(&failed, 120, 40)[2],
-            "AI Gateway rate limited model discovery; xfx retries automatically."
+            "  AI Gateway rate limited model discovery; xfx retries automatically."
         );
         let empty = ModelMenu::ready(&[], Some(NOTE), "");
         assert_eq!(
             shown(&empty, 120, 40),
-            ["Models 0  [All]", "", "No models available.", "", NOTE]
+            ["models   < All >", "", "  no models.", "", PAINTED_NOTE]
         );
         let mut tab = ModelMenu::loading("");
         assert!(!tab.cycle(true), "no tab moves before the rows are in");
@@ -1108,9 +1123,9 @@ mod tests {
         assert_eq!(
             shown(&menu, 80, 40),
             [
-                "Models 2  [All]",
+                "models   < All >",
                 "",
-                "  claude-fable-5[1m]  1M context",
+                "  claude-fable-5[1m]   1M context",
                 "  grok-4.5",
             ]
         );
@@ -1120,8 +1135,8 @@ mod tests {
     fn facts_are_compact_and_exact_when_not_round() {
         assert_eq!(token_fact(400_000, "context"), "400K context");
         assert_eq!(token_fact(1_000_000, "context"), "1M context");
-        assert_eq!(token_fact(1_500_000, "context"), "1500K context");
-        assert_eq!(token_fact(131_072, "output"), "131072 output");
+        assert_eq!(token_fact(1_500_000, "context"), "1.5M context");
+        assert_eq!(token_fact(131_072, "output"), "128K output");
         assert_eq!(token_fact(999, "output"), "999 output");
     }
 
@@ -1132,8 +1147,9 @@ mod tests {
             menu.cycle(true);
         }
         let header = shown(&menu, 30, 40)[0].clone();
-        assert!(header.contains("[Others]"), "{header}");
-        assert!(header.contains('\u{2026}'), "{header}");
+        assert_eq!(header, "models   < Others >");
+        let narrower = shown(&menu, 17, 40)[0].clone();
+        assert!(narrower.contains('…'), "{narrower}");
         assert!(cells(&header) <= 30, "{header}");
 
         assert_eq!(
@@ -1145,7 +1161,9 @@ mod tests {
         // the row padded to the screen and nothing after it, as upstream's
         // (`composeTitleRow` with no facts column).
         let rows = shown(&open(), 40, 40);
-        assert_eq!(rows[2].trim_end(), "  openai/gpt-6-astra");
+        assert!(rows[2].ends_with("400K context"));
+        assert!(!rows[2].contains("output"));
+        assert_eq!(shown(&open(), 28, 40)[2], "  openai/gpt-6-astra");
         for row in &rows {
             assert!(cells(row) <= 40, "{row}");
         }
@@ -1165,7 +1183,7 @@ mod tests {
         // A short screen shows fewer, and the note gives way first.
         let short = ModelMenu::ready(&many, Some(NOTE), "");
         assert_eq!(short.height(16, 0), 6);
-        assert!(!shown(&short, 80, 16).contains(&NOTE.to_string()));
+        assert!(!shown(&short, 80, 16).contains(&PAINTED_NOTE.to_string()));
     }
 
     #[test]

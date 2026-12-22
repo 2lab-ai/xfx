@@ -170,15 +170,21 @@ async fn run_streams(
         // defined by the terminal the process was given, and it refuses to run
         // when there is not one. Its startup diagnostics still go through the
         // caller's stderr, so the refusal is testable without a terminal.
-        Command::Interactive { resume: None } => {
-            let config = load_config()?;
+        Command::Interactive {
+            resume: None,
+            bash_only,
+        } => {
+            let mut config = load_config()?;
+            config.bash_only = bash_only;
             crate::interactive::run(&config, stderr).await
         }
         // Reached only when the TUI was not: a pipe on either end, or
         // `XFX_TUI=0`. The line shell continues no saved session, so the flag
         // is refused here rather than quietly opening a fresh conversation
         // under a command line that asked for an old one.
-        Command::Interactive { resume: Some(_) } => {
+        Command::Interactive {
+            resume: Some(_), ..
+        } => {
             writeln!(stderr, "{RESUME_NEEDS_THE_TUI}")?;
             Ok(ExitCode::from(REJECTED_EXIT_CODE))
         }
@@ -196,6 +202,7 @@ async fn run_streams(
             Ok(ExitCode::SUCCESS)
         }
         Command::Ask {
+            bash_only,
             prompt,
             json,
             no_save,
@@ -203,8 +210,10 @@ async fn run_streams(
             mode,
             resume,
         } => {
-            let config = load_config()?;
+            let mut config = load_config()?;
+            config.bash_only = bash_only;
             let request = AskRequest {
+                goal: None,
                 prompt,
                 json,
                 no_save,
@@ -245,6 +254,57 @@ async fn run_streams(
                 "{}",
                 snapshot.render(OutputFormat::from_json_flag(json))
             )?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Goal {
+            action,
+            resume,
+            add_dirs,
+            mode,
+            json,
+            bash_only,
+        } => {
+            let mut config = load_config()?;
+            config.bash_only = bash_only;
+            let selector = if matches!(action, crate::goal::Action::Set(_)) {
+                resume
+            } else {
+                Some(resume.unwrap_or(Selector::Last))
+            };
+            if let Some(task) = action.prompt() {
+                let request = AskRequest {
+                    prompt: task.to_string(),
+                    json,
+                    no_save: false,
+                    add_dirs,
+                    mode,
+                    resume: selector,
+                    goal: Some(action),
+                };
+                return ask(&config, request, stdout, stdout_is_terminal, stderr).await;
+            }
+            let Some(dir) = config.profile_dir.as_deref() else {
+                return refuse_without_home(stderr, "goal");
+            };
+            let selector = selector.unwrap_or(Selector::Last);
+            let result = local_goal(dir, &config.workspace_root, &selector, &action);
+            let (id, goal) = match result {
+                Ok(value) => value,
+                Err(err) => return fail_command(stderr, &err),
+            };
+            if json {
+                writeln!(
+                    stdout,
+                    "{}",
+                    serde_json::json!({"session_id":id, "goal":goal})
+                )?;
+            } else {
+                writeln!(
+                    stdout,
+                    "{}",
+                    crate::goal::describe(goal.as_ref(), true, goal_reader(Some(&selector)))
+                )?;
+            }
             Ok(ExitCode::SUCCESS)
         }
         Command::Sessions { json, all, limit } => {
@@ -308,8 +368,52 @@ async fn run_streams(
     }
 }
 
+/// Who a goal's words are for, when the command chose its session by
+/// `selector`.
+fn goal_reader(selector: Option<&Selector>) -> crate::goal::Reader<'_> {
+    crate::goal::Reader::CommandLine(match selector {
+        Some(Selector::Id(id)) => Some(id.as_str()),
+        _ => None,
+    })
+}
+
+/// A status query never takes the writer lock or opens a provider.
+fn local_goal(
+    profile: &Path,
+    workspace: &Path,
+    selector: &Selector,
+    action: &crate::goal::Action,
+) -> Result<(Option<String>, Option<crate::goal::Goal>), String> {
+    let store = SessionStore::read_only(profile);
+    if *action == crate::goal::Action::Show {
+        return match store.detail(selector, workspace) {
+            Ok(detail) => {
+                let running = SessionId::parse(&detail.state.id).is_ok_and(|id| store.is_open(&id));
+                let goal = detail.state.goal;
+                let shown = goal.map(|goal| if running { goal } else { goal.at_rest() });
+                Ok((Some(detail.state.id), shown))
+            }
+            Err(SessionError::NoSession { .. }) if matches!(selector, Selector::Last) => {
+                Ok((None, None))
+            }
+            Err(error) => Err(error.to_string()),
+        };
+    }
+    let store = SessionStore::open(profile).map_err(|error| error.to_string())?;
+    let resumed = store
+        .resume(selector, workspace)
+        .map_err(|error| error.to_string())?;
+    let mut recorder = SessionRecorder::new(store, resumed.session);
+    action.apply(&mut recorder)?;
+    Ok((
+        Some(recorder.id().to_string()),
+        recorder.state().goal.clone(),
+    ))
+}
+
 /// One `ask` invocation, as parsed.
 struct AskRequest {
+    goal: Option<crate::goal::Action>,
     prompt: String,
     json: bool,
     no_save: bool,
@@ -374,9 +478,9 @@ async fn ask(
 
     // The sink borrows both streams in text mode, so the whole turn happens in
     // here and anything that still has to be said afterwards comes back out.
-    let (code, warning) =
+    let (code, warnings) =
         run_ask(config, request, mode, stdout, stdout_is_terminal, stderr).await?;
-    if let Some(warning) = warning {
+    for warning in warnings {
         writeln!(stderr, "{warning}")?;
     }
     Ok(code)
@@ -390,8 +494,8 @@ async fn run_ask(
     stdout: &mut dyn Write,
     stdout_is_terminal: bool,
     stderr: &mut dyn Write,
-) -> Result<(ExitCode, Option<String>), AppError> {
-    let quiet = |code: Result<ExitCode, AppError>| code.map(|code| (code, None));
+) -> Result<(ExitCode, Vec<String>), AppError> {
+    let quiet = |code: Result<ExitCode, AppError>| code.map(|code| (code, Vec::new()));
 
     // The authority the turn's tools will run under, resolved before anything
     // else. A directory the user named but xfx cannot use is a mistake in the
@@ -555,14 +659,19 @@ async fn run_ask(
     let window = (config.provider == ProviderId::Gateway)
         .then(|| crate::provider::model::gateway_context_window(&model))
         .flatten();
-    let skills = crate::skills::TurnSkills::prepare(
-        scope.primary(),
-        config.home(),
-        &request.prompt,
-        &[],
-        window,
-    );
+    let skills = if config.bash_only {
+        crate::skills::TurnSkills::default()
+    } else {
+        crate::skills::TurnSkills::prepare(
+            scope.primary(),
+            config.home(),
+            &request.prompt,
+            &[],
+            window,
+        )
+    };
     let tools = ToolContext::new(scope)
+        .with_bash_only(config.bash_only)
         .with_permissions(permissions)
         .with_cancel(cancel.clone())
         .with_skills(
@@ -572,12 +681,30 @@ async fn run_ask(
         .with_link_bases(crate::permission::LinkBase::from_environment())
         .with_git_environment(crate::permission::GitEnvironment::from_process());
 
+    if let Some(action) = &request.goal {
+        let Some(recorder) = opened.recorder.as_mut() else {
+            return quiet(fail_turn(
+                sink.as_mut(),
+                "A goal needs a saved session".into(),
+            ));
+        };
+        if let Err(problem) = action.apply(recorder) {
+            return quiet(fail_turn(sink.as_mut(), problem));
+        }
+    }
+    let carried = opened.recorder.as_ref().is_some_and(|recorder| {
+        let goal = recorder.state().goal.as_ref();
+        goal.is_some_and(crate::goal::Goal::carried)
+    });
     let turn = TurnRequest {
         images: Vec::new(),
         model,
         prompt: request.prompt,
         history: opened.history,
-        max_steps: config.max_agent_steps,
+        max_steps: match config.sources.max_agent_steps {
+            SettingSource::CompiledDefault if carried => crate::goal::UNWATCHED_STEPS,
+            _ => config.max_agent_steps,
+        },
         max_attempts: DEFAULT_MAX_ATTEMPTS,
         cancel,
         // Cloned rather than moved: a context shares one permission ledger and
@@ -618,22 +745,33 @@ async fn run_ask(
     // the step itself is the recorder's
     // ([`SessionRecorder::record_new_grants`]) so that every front end takes
     // the same one.
-    let mut warning = None;
+    let mut warnings = Vec::new();
+    let mut finished = outcome.is_ok();
     if let Some(recorder) = opened.recorder.as_mut() {
         let granted = tools.permissions().grants().to_vec();
         recorder.record_new_grants(&granted);
+        if carried {
+            let stopped = crate::goal::stopped(recorder, goal_reader(request.resume.as_ref()));
+            warnings.extend(stopped.map(|stopped| format!("goal: {stopped}")));
+        }
+        // `xfx goal` succeeds when its goal does, and `ask` when its turn does.
+        if request.goal.is_some() {
+            let goal = recorder.state().goal.as_ref();
+            finished &= goal.is_some_and(|goal| goal.status == crate::goal::Status::Complete);
+        }
         // A turn that could not be recorded is reported next to the answer
         // rather than instead of it: the answer did arrive, and saying the turn
         // failed would be a lie in the other direction.
-        warning = recorder.failure().map(|failure| format!("xfx: {failure}"));
+        warnings.extend(recorder.failure().map(|failure| format!("xfx: {failure}")));
     }
 
     Ok((
-        match outcome {
-            Ok(_) => ExitCode::SUCCESS,
-            Err(_) => ExitCode::from(TURN_FAILURE_EXIT_CODE),
+        if finished {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(TURN_FAILURE_EXIT_CODE)
         },
-        warning,
+        warnings,
     ))
 }
 
@@ -734,6 +872,10 @@ impl EventSink for CopyErrorNamed<'_> {
 
     fn output_tokens(&mut self, progress: crate::agent::tokens::Progress) {
         self.inner.output_tokens(progress);
+    }
+
+    fn goal_marker(&mut self, text: &str) -> io::Result<()> {
+        self.inner.goal_marker(text)
     }
 }
 
@@ -1185,7 +1327,7 @@ fn permissions_check(mode: PermissionMode) -> DoctorCheck {
                 ),
                 None => (
                     CheckStatus::Warn,
-                    "mode=ask, but this run has no terminal to ask on, so every change and command will be refused; use --auto for bounded workspace changes".to_string(),
+                    "mode=ask, but this run has no terminal to ask on, so a change or a command that no rule of yours allows will be refused; --auto runs bounded workspace changes and recognized read-only commands".to_string(),
                 ),
             };
             DoctorCheck::new("permissions", status, detail)
@@ -1450,7 +1592,11 @@ mod tests {
         let _process = crate::test_env::FakeProcess::new()
             .home(home.path())
             .enter();
-        let (code, stdout, stderr) = run_capture(Command::Interactive { resume: None }).await;
+        let (code, stdout, stderr) = run_capture(Command::Interactive {
+            resume: None,
+            bash_only: false,
+        })
+        .await;
         assert_eq!(
             format!("{code:?}"),
             format!("{:?}", ExitCode::from(REJECTED_EXIT_CODE))
@@ -1466,6 +1612,7 @@ mod tests {
         // running it here would answer `--resume <id>` with a session that is
         // not the one named.
         let (code, stdout, stderr) = run_capture(Command::Interactive {
+            bash_only: false,
             resume: Some(crate::session::Selector::Last),
         })
         .await;

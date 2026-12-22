@@ -28,6 +28,7 @@ use crate::provider::effort::Effort;
 use crate::provider::model::CatalogEntry;
 use crate::provider::ProviderId;
 
+use super::fuzzy_match::{Filter, LabelMatches};
 use super::input::Action;
 use super::model_menu::middle_ellipsized;
 use super::picker::{cells, edge_start, ellipsized, pad_to};
@@ -133,6 +134,8 @@ pub(crate) struct EffortMenu {
     selected: usize,
     /// The first level shown when they do not all fit.
     window_start: usize,
+    query: String,
+    selected_before_query: Option<Effort>,
 }
 
 impl EffortMenu {
@@ -166,6 +169,8 @@ impl EffortMenu {
             current,
             selected: current,
             window_start: 0,
+            query: String::new(),
+            selected_before_query: None,
         })
     }
 
@@ -174,6 +179,52 @@ impl EffortMenu {
     /// cannot apply one model's level to another and name it for the second.
     pub(crate) fn is_for(&self, provider: ProviderId, model: &str) -> bool {
         self.provider == provider && self.id == model
+    }
+
+    /// Search query currently filtering the levels.
+    pub(crate) fn query(&self) -> &str {
+        &self.query
+    }
+
+    /// Applies a shared fuzzy Filter to level labels. Clearing restores the
+    /// pre-query selection when that level remains offered.
+    pub(crate) fn set_query(&mut self, query: &str) -> bool {
+        if self.query == query {
+            return false;
+        }
+        if self.query.is_empty() && !query.is_empty() {
+            self.selected_before_query = Some(self.selected().clone());
+        }
+        self.query = query.to_string();
+        let indices = self.filtered_indices();
+        if query.is_empty() {
+            if let Some(previous) = self.selected_before_query.take() {
+                if let Some(index) = self.options.iter().position(|option| option == &previous) {
+                    self.selected = index;
+                }
+            }
+        } else if let Some(index) = indices.first() {
+            if !indices.contains(&self.selected) {
+                self.selected = *index;
+            }
+        }
+        self.window_start = 0;
+        true
+    }
+
+    fn filtered_indices(&self) -> Vec<usize> {
+        let labels: Vec<String> = self
+            .options
+            .iter()
+            .map(|option| option.display().to_string())
+            .collect();
+        let filter = Filter::new(
+            LabelMatches::new(&labels, self.query.as_bytes()),
+            labels.len(),
+        );
+        (0..labels.len())
+            .filter(|index| filter.keeps(*index))
+            .collect()
     }
 
     /// The marked level.
@@ -192,7 +243,10 @@ impl EffortMenu {
     /// -- the list `/effort <level>`'s refusals end with
     /// (`session_commands.zig:1020-1025@481104fd`).
     pub(crate) fn levels(&self) -> Vec<&str> {
-        self.options.iter().map(Effort::display).collect()
+        self.filtered_indices()
+            .into_iter()
+            .filter_map(|index| self.options.get(index).map(Effort::display))
+            .collect()
     }
 
     /// Moves the mark `delta` levels, wrapping past either end, and the
@@ -200,10 +254,18 @@ impl EffortMenu {
     /// (`move` and `routeEffortMenuMove`, `effort_menu.zig:53-57`,
     /// `input_completion_runtime.zig:519-528`). Whether anything changed.
     pub(crate) fn step_by(&mut self, delta: i64, visible: u16) -> bool {
-        let count = i64::try_from(self.options.len()).unwrap_or(i64::MAX);
-        let at = i64::try_from(self.selected).unwrap_or(0);
-        let next = usize::try_from((at + delta).rem_euclid(count)).unwrap_or(0);
-        let start = edge_start(self.window_start, self.options.len(), next, visible.max(1));
+        let indices = self.filtered_indices();
+        let count = i64::try_from(indices.len()).unwrap_or(i64::MAX);
+        if count == 0 {
+            return false;
+        }
+        let current = indices
+            .iter()
+            .position(|index| *index == self.selected)
+            .unwrap_or(0) as i64;
+        let next_pos = usize::try_from((current + delta).rem_euclid(count)).unwrap_or(0);
+        let next = indices[next_pos];
+        let start = edge_start(self.window_start, indices.len(), next_pos, visible.max(1));
         let changed = next != self.selected || start != self.window_start;
         self.selected = next;
         self.window_start = start;
@@ -235,18 +297,32 @@ impl EffortMenu {
         if layout.header {
             rows[0] = self.header(cols, palette);
         }
+        let indices = self.filtered_indices();
+        if indices.is_empty() && !self.query.is_empty() {
+            let row = usize::from(layout.first_item_row).min(rows.len().saturating_sub(1));
+            rows[row] = super::frame::clip(
+                &format!("{}no matching levels{}", palette.dim(), palette.reset()),
+                cols,
+            )
+            .to_string();
+            return rows;
+        }
+        let selected_pos = indices
+            .iter()
+            .position(|index| *index == self.selected)
+            .unwrap_or(0);
         let first = edge_start(
             self.window_start,
-            self.options.len(),
-            self.selected,
+            indices.len(),
+            selected_pos,
             layout.visible.max(1),
         );
         let width = usize::from(cols);
         let indent = if width <= INDENT { 0 } else { INDENT };
         let marker = indent + self.widest_label() + 2;
         for offset in 0..usize::from(layout.visible) {
-            let index = first + offset;
-            let Some(option) = self.options.get(index) else {
+            let position = first + offset;
+            let Some(index) = indices.get(position).copied() else {
                 break;
             };
             let mut row = " ".repeat(indent);
@@ -255,7 +331,10 @@ impl EffortMenu {
             } else {
                 palette.dim()
             });
-            row.push_str(&ellipsized(option.display(), width.saturating_sub(indent)));
+            row.push_str(&ellipsized(
+                self.options[index].display(),
+                width.saturating_sub(indent),
+            ));
             row.push_str(palette.reset());
             if index == self.current && marker + CURRENT.len() <= width {
                 pad_to(&mut row, marker);
@@ -299,10 +378,11 @@ impl EffortMenu {
 
     /// Where everything goes in `row_budget` rows (`Layout.build`, `:24-35`).
     fn layout(&self, row_budget: u16) -> Layout {
-        let count = u16::try_from(self.options.len()).unwrap_or(u16::MAX);
-        if row_budget == 0 || count == 0 {
+        let count = u16::try_from(self.filtered_indices().len()).unwrap_or(u16::MAX);
+        if row_budget == 0 || (count == 0 && self.query.is_empty()) {
             return Layout::default();
         }
+        let count = count.max(1); // Reserve the empty-search message.
         if row_budget == 1 {
             return Layout {
                 visible: 1,
@@ -664,5 +744,25 @@ mod tests {
         assert_eq!(EffortAction::of(Action::Escape), Some(EffortAction::Close));
         assert_eq!(EffortAction::of(Action::Tab), None);
         assert_eq!(EffortAction::of(Action::Backspace), None);
+    }
+    #[test]
+    fn m24_effort_query_filters_with_shared_filter_and_restores_selection() {
+        let mut menu = astra(&Effort::Named("high".to_string()));
+        assert!(menu.set_query("xhi"));
+        assert_eq!(menu.levels(), ["xhigh"]);
+        assert_eq!(menu.selected(), &Effort::Named("xhigh".to_string()));
+        assert!(menu.set_query("zzz"));
+        assert!(menu.levels().is_empty());
+        assert!(menu.set_query(""));
+        assert_eq!(menu.selected(), &Effort::Named("high".to_string()));
+        assert_eq!(menu.query(), "");
+    }
+
+    #[test]
+    fn m24_effort_no_match_is_empty_and_does_not_move_the_base_options() {
+        let mut menu = astra(&Effort::Auto);
+        menu.set_query("missing");
+        assert!(menu.levels().is_empty());
+        assert_eq!(menu.options.len(), 5);
     }
 }

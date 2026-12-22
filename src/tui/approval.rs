@@ -1343,6 +1343,7 @@ mod tests {
         let subject = if tool == "terminal" {
             crate::permission::ApprovalSubject::Command {
                 command: "cat notes.txt".into(),
+                shell: None,
                 cwd: ".".into(),
             }
         } else {
@@ -1617,10 +1618,11 @@ mod tests {
     #[test]
     fn the_band_question_is_upstreams_command_question_row_for_row() {
         // `fx-approvals-40x120-cmd-ask`, rows 13-23, in xfx's terms: the
-        // command's comment names xfx's tool and where it runs.
+        // command's comment names xfx's tool, the shell and where it runs.
         let mut asked = request("terminal");
         asked.subject = crate::permission::ApprovalSubject::Command {
             command: "echo hi > out.txt && cat out.txt".into(),
+            shell: Some("/bin/bash".into()),
             cwd: ".".into(),
         };
         asked.always_scope = "allow every future run of exactly `echo hi` in .".into();
@@ -1636,7 +1638,7 @@ mod tests {
                 String::new(),
                 "  Would you like to run the following command?".to_string(),
                 String::new(),
-                "  $ # terminal.exec cwd=.".to_string(),
+                "  $ # terminal.exec shell=/bin/bash cwd=.".to_string(),
                 "    echo hi > out.txt && cat out.txt".to_string(),
                 String::new(),
                 "  ❯ 1. Yes".to_string(),
@@ -1733,6 +1735,7 @@ mod tests {
         let mut vast = request("terminal");
         vast.subject = crate::permission::ApprovalSubject::Command {
             command: "x".repeat(9_000),
+            shell: None,
             cwd: ".".into(),
         };
         let height = Panel::new(vast).height(80, 24);

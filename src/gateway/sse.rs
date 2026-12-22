@@ -148,6 +148,9 @@ pub struct SseReader {
     text: String,
     tool_calls: Vec<ToolCall>,
     streamed: Vec<StreamedInput>,
+    /// The first call whose streamed arguments nobody can read, until the
+    /// finish says whether the output limit cut it ([`Self::finish`]).
+    unreadable: Option<SseError>,
     finish_reason: Option<FinishReason>,
     usage: Usage,
     provider_detail: Option<String>,
@@ -190,6 +193,7 @@ impl SseReader {
             text: String::new(),
             tool_calls: Vec::new(),
             streamed: Vec::new(),
+            unreadable: None,
             finish_reason: None,
             usage: Usage::default(),
             provider_detail: None,
@@ -277,6 +281,26 @@ impl SseReader {
             let line = std::mem::take(&mut self.line);
             let mut discard = DiscardDeltas;
             self.consume_line(&line.0, &mut discard)?;
+        }
+
+        if self.finish_reason == Some(FinishReason::Length) {
+            // The limit cut a call the Gateway started and never finished
+            // handing over, so it is named and never run
+            // (`StreamedToolStarts.unfinished`, `assistant_stream.zig:125` at
+            // v0.0.21).
+            for started in self.streamed {
+                if !started.name.is_empty()
+                    && !self.tool_calls.iter().any(|call| call.id == started.id)
+                {
+                    self.tool_calls.push(ToolCall {
+                        id: started.id,
+                        name: started.name,
+                        input: Value::Null,
+                    });
+                }
+            }
+        } else if let Some(err) = self.unreadable {
+            return Err(err);
         }
 
         match self.finish_reason {
@@ -489,13 +513,20 @@ impl SseReader {
         let input = match event.get("input") {
             Some(value) => normalize_input(value),
             None => match streamed.map(|record| record.arguments.as_str()) {
-                Some(arguments) if !arguments.trim().is_empty() => serde_json::from_str(arguments)
-                    .map_err(|err| SseError::InvalidToolCall {
-                        detail: format!(
-                            "tool call `{}` streamed unusable input: {err}",
-                            display_id()
-                        ),
-                    })?,
+                Some(arguments) if !arguments.trim().is_empty() => {
+                    match serde_json::from_str(arguments) {
+                        Ok(input) => input,
+                        Err(err) => {
+                            let detail = format!(
+                                "tool call `{}` streamed unusable input: {err}",
+                                display_id()
+                            );
+                            self.unreadable
+                                .get_or_insert(SseError::InvalidToolCall { detail });
+                            return Ok(());
+                        }
+                    }
+                }
                 _ => Value::Object(Map::new()),
             },
         };

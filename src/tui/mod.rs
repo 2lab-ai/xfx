@@ -71,14 +71,15 @@ pub fn should_run(cli: &Cli) -> bool {
 
 /// Runs the TUI on the calling thread, which must be the process's main thread.
 pub fn run_blocking(cli: Cli) -> ExitCode {
-    let resume = match cli.command {
-        Command::Interactive { resume } => resume,
-        _ => None,
+    let (resume, bash_only) = match cli.command {
+        Command::Interactive { resume, bash_only } => (resume, bash_only),
+        _ => (None, false),
     };
-    let config = match crate::app::load_config() {
+    let mut config = match crate::app::load_config() {
         Ok(config) => config,
         Err(err) => return fail(&format!("{err}")),
     };
+    config.bash_only = bash_only;
     // A profile fx refuses, before the terminal is taken and before a resume
     // looks for its session: upstream loads it after its terminal check and
     // before raw mode (`bootstrapInteractiveApp`,
@@ -370,6 +371,9 @@ fn hold(
         replay.model_replaced = resumed.replaces_model(config);
         replay
     });
+    let goal = resumed
+        .as_ref()
+        .and_then(worker::Resumption::unfinished_goal);
     let (mut worker, mut events) = worker::spawn(config.clone(), cancel.clone(), resumed)?;
 
     // The block lifts inside `install`, so anything held across the transition
@@ -500,7 +504,7 @@ fn hold(
         colorterm.as_deref(),
         term_program.as_deref(),
     ));
-    open(&mut shell, config, replay);
+    open(&mut shell, config, replay, goal);
     let code = event_loop::run(
         &mut shell,
         band,
@@ -533,12 +537,19 @@ fn open(
     shell: &mut shell::Shell,
     config: &crate::config::RuntimeConfig,
     replay: Option<hydration::Hydration>,
+    goal: Option<notice::Notice>,
 ) {
     // A resumed launch writes no welcome line, as upstream's does not
     // (`app_bootstrap_runtime.zig:619`): the session's own notice and turns
     // are the document, on the screen the launch's push left.
     match replay {
-        Some(replay) => shell.hydrate(replay, false),
+        Some(replay) => {
+            shell.hydrate(replay, false);
+            if let Some(goal) = goal {
+                shell.apply(bridge::UiEvent::Notice(goal).made_inert());
+            }
+            shell.restore_private_draft();
+        }
         None => {
             shell.welcome();
             shell.session_assembled();
@@ -826,6 +837,7 @@ mod layout;
 mod marks;
 mod mcp_args;
 mod mcp_menu;
+mod menu_frame;
 mod model_column;
 mod model_menu;
 mod model_search;
@@ -845,7 +857,7 @@ mod render_request;
 mod retry;
 mod router;
 mod rule_confirm;
-mod sanitize;
+pub(crate) mod sanitize;
 mod session_picker;
 mod settings;
 mod shell;
@@ -1217,6 +1229,50 @@ mod tests {
     }
 
     #[test]
+    fn a_launch_says_a_resumed_sessions_unfinished_goal_under_the_session() {
+        let home = tempfile::tempdir().expect("a home");
+        let workspace = tempfile::tempdir().expect("a workspace");
+        let config = crate::config::RuntimeConfig::load_with(
+            &crate::config::Environment::new(
+                Some(home.path().to_path_buf()),
+                std::collections::BTreeMap::new(),
+            ),
+            workspace.path(),
+        )
+        .expect("a configuration");
+        let (work, _work, _control) = worker::WorkHandle::detached();
+        let mut shell = shell::Shell::new(
+            &config,
+            layout::solve(24, 80, 1).expect("a band"),
+            theme::Palette {
+                mode: theme::Mode::Dark,
+            },
+            false,
+            work,
+        );
+        let state = crate::session::DurableState::empty_for_tests();
+        let goal = notice::Notice::neutral("goal", "paused \u{b7} write the report");
+        open(
+            &mut shell,
+            &config,
+            Some(hydration::Hydration::of(&state, None)),
+            Some(goal),
+        );
+        let mut document: Vec<String> = Vec::new();
+        while shell
+            .emit_document_front(|append| {
+                document.extend(append.rows.iter().cloned());
+                transcript::Landed::<std::convert::Infallible>::All
+            })
+            .is_some()
+        {}
+        let row = |text: &str| document.iter().position(|row| row.contains(text));
+        let resumed = row("session resumed").expect("the resume's notice");
+        let goal = row("write the report").expect("the goal's notice");
+        assert!(resumed < goal, "{document:?}");
+    }
+
+    #[test]
     fn the_launch_starts_the_index_walk_fresh_or_resumed() {
         // fx's launch walks the `@` index once the app is built -- `App.init`,
         // which resumes -- and before the loop paints: `startFileIndex` at
@@ -1258,7 +1314,7 @@ mod tests {
             );
             let built = shell.files_for_test().walks_for_test();
             let fresh = replay.is_none();
-            open(&mut shell, &config, replay);
+            open(&mut shell, &config, replay, None);
             assert_eq!(
                 (built, shell.files_for_test().walks_for_test()),
                 (0, 1),
@@ -1351,7 +1407,7 @@ mod tests {
                 work,
             );
             let fresh = replay.is_none();
-            open(&mut shell, &config, replay);
+            open(&mut shell, &config, replay, None);
             let files = shell.files_for_test();
             // One change of scope before the walk -- the launch's, which
             // applied its directories -- and the walk carries its epoch.

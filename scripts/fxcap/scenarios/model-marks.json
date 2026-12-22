@@ -1,0 +1,6 @@
+{"object":"list","data":[
+ {"id": "fake/model-a", "type": "language", "owned_by": "fake", "released": 1700000000, "tags": ["tool-use"]},
+ {"id": "openai/gpt-6-astra", "type": "language", "owned_by": "openai", "released": 1780000000, "tags": ["tool-use", "reasoning"], "context_window": 400000, "max_tokens": 128000, "reasoning_options": [{"type": "effort", "values": ["low", "high"]}], "pricing": {"input": "0.000002", "output": "0.00001", "service_tiers": {"priority": {"input": "0.000004", "output": "0.00002"}, "ultrafast": {"input": "0.00006", "output": "0.0003"}}}},
+ {"id": "openai/gpt-6-luna", "type": "language", "owned_by": "openai", "released": 1779000000, "tags": ["tool-use"], "context_window": 272000, "max_tokens": 64000, "pricing": {"input": "0.000002", "output": "0.00001", "service_tiers": {"priority": {"input": "0.000004", "output": "0.00002"}}}},
+ {"id": "openai/gpt-6-astra-fast", "type": "language", "owned_by": "openai", "released": 1778000000, "tags": ["tool-use"], "context_window": 400000, "max_tokens": 128000, "pricing": {"input": "0.000004", "output": "0.00002"}}
+]}

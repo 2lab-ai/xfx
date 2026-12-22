@@ -2596,6 +2596,118 @@ fn seed_grant(sandbox: &Sandbox, session_id: &str, tool: &str, target: &str) {
     store.publish(&mut session).expect("publish");
 }
 
+/// The text of the last tool result in a Gateway request body.
+fn last_tool_output(body: &Value) -> String {
+    body["prompt"]
+        .as_array()
+        .expect("a prompt array")
+        .iter()
+        .filter_map(|message| message["content"].as_array())
+        .flatten()
+        .filter(|part| part["type"] == "tool-result")
+        .map(|part| part["output"]["value"].as_str().expect("text").to_string())
+        .next_back()
+        .expect("a tool result in the request")
+}
+
+#[test]
+fn a_long_commands_last_lines_and_exit_code_reach_the_next_request_and_a_resumed_one() {
+    // 40,000 lines are 428,894 bytes: the errors a build ends on come last, on
+    // either stream, and are what the model asked for.
+    for (error, stream) in [
+        ("echo ERROR at the end >&2", "stderr"),
+        ("echo ERROR at the end", "stdout"),
+    ] {
+        let sandbox = Sandbox::new();
+        let command = format!("for i in $(seq 1 40000); do echo line $i; done; {error}; exit 3");
+        let first = FakeGateway::start(vec![
+            Reply::Sse(sse_body(&[
+                tool_call(
+                    "c1",
+                    "terminal",
+                    json!({ "action": "exec", "command": command }),
+                ),
+                finish("tool-calls"),
+            ])),
+            Reply::Sse(content_only(&["it failed"])),
+        ]);
+        let url = first.chat_url();
+        let run = sandbox.run(
+            &["ask", "--yolo", "--json", "build it"],
+            &gateway_env(&url, TEST_KEY),
+        );
+        assert_eq!(run.code, Some(0), "stderr={:?}", run.stderr);
+        let told = last_tool_output(&first.requests()[1].json());
+        assert!(told.contains("<exit_code>3</exit_code>"), "{stream}");
+        let (_, streams) = told.split_once("<stdout>\n").expect("stdout");
+        let (stdout, stderr) = streams
+            .split_once("</stdout>\n<stderr>\n")
+            .expect("both streams, each in its own frame");
+        let error = "ERROR at the end\n";
+        if stream == "stderr" {
+            assert!(stdout.ends_with("line 39999\nline 40000\n"), "{stream}");
+            assert_eq!(stderr, format!("{error}</stderr>\n"));
+        } else {
+            assert!(
+                stdout.ends_with(&format!("line 40000\n{error}")),
+                "{stream}"
+            );
+            assert_eq!(stderr, "</stderr>\n");
+        }
+        // The start too, and between the two a line that counts what is gone:
+        // what is shown and what the line says is missing are the whole.
+        assert!(stdout.starts_with("line 1\nline 2\n"), "{stream}");
+        let (head, rest) = stdout.split_once("[... ").expect("a gap line");
+        let (omitted, tail) = rest
+            .split_once(" bytes truncated ...]\n")
+            .expect("the gap line's end");
+        let omitted: usize = omitted.parse().expect("a count");
+        let printed = (1..=40_000)
+            .map(|line| format!("line {line}\n"))
+            .collect::<String>()
+            + if stream == "stdout" { error } else { "" };
+        let tail_at = printed.len() - tail.len();
+        assert_eq!(&printed[tail_at..], tail, "{stream}");
+        // A line the cut left unfinished is ended before the gap line.
+        let head = match printed.starts_with(head) {
+            true => head,
+            false => head.strip_suffix('\n').expect("an ended line"),
+        };
+        assert!(printed.starts_with(head), "{stream}");
+        assert_eq!(head.len() + omitted + tail.len(), printed.len(), "{stream}");
+        assert!(head.len() + tail.len() <= 64 * 1024, "{stream}");
+        assert!(head.len() + tail.len() > 48 * 1024, "{stream}");
+        // `ask --json` says how the command ended.
+        let result = run
+            .stdout
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).expect("JSONL"))
+            .find(|event| event["kind"] == "tool_result")
+            .expect("a tool_result event");
+        assert!(
+            result["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.ends_with("(exit 3)")),
+            "{result}"
+        );
+        drop(first);
+
+        // The log is all a later process has.
+        let second = FakeGateway::start(vec![Reply::Sse(content_only(&["the last line"]))]);
+        let url = second.chat_url();
+        let run = sandbox.run(
+            &["ask", "--resume", "last", "what was the error?"],
+            &gateway_env(&url, TEST_KEY),
+        );
+        assert_eq!(run.code, Some(0), "stderr={:?}", run.stderr);
+        assert_eq!(
+            last_tool_output(&second.only_request().json()),
+            told,
+            "{stream}: a resumed session reads the result the turn sent"
+        );
+    }
+}
+
 /// One turn whose only step is `write_file` on `path`, then an answer.
 fn write_file_turn(path: &str) -> Vec<Reply> {
     vec![
@@ -2663,6 +2775,157 @@ fn a_standing_mutation_grant_is_keyed_by_the_file_it_approved() {
         run.stdout
     );
     assert_eq!(fs::read_to_string(&target).expect("read"), "rewritten\n");
+}
+
+/// The session's saved rules as a build before the shell was named wrote
+/// them: one command each, keyed by its text, its directory, `foreground` and
+/// the platform (`fx-permission-state-v2`), and nothing about a shell.
+fn write_old_rules(sandbox: &Sandbox, session_id: &str, rules: &[(&str, &str)]) {
+    use xfx::permission::session_rules::{Decision, KeyKind, Rule, RuleKey, State};
+    let rules: Vec<Rule> = rules
+        .iter()
+        .zip(1..)
+        .map(|((decision, command), id)| {
+            let mut canonical = Vec::new();
+            for part in [
+                "fx-permission-state-v2",
+                command,
+                sandbox.workspace.to_str().expect("a UTF-8 path"),
+                "foreground",
+                std::env::consts::OS,
+            ] {
+                canonical.extend_from_slice(&(part.len() as u64).to_be_bytes());
+                canonical.extend_from_slice(part.as_bytes());
+            }
+            Rule {
+                id,
+                key: RuleKey::new(KeyKind::Command, canonical).expect("a key"),
+                display: format!("terminal.exec {command} in ."),
+                decision: match *decision {
+                    "allow" => Decision::Allow,
+                    _ => Decision::Deny,
+                },
+                generation: id,
+            }
+        })
+        .collect();
+    let state = State {
+        next_generation: rules.len() as u64 + 1,
+        rules,
+    };
+    fs::write(
+        sandbox
+            .sessions_dir()
+            .join(session_id)
+            .join("permissions.json"),
+        state.encode(),
+    )
+    .expect("the old store");
+}
+
+#[test]
+fn an_approval_saved_before_the_shell_was_named_is_asked_about_again_and_a_deny_still_denies() {
+    // Before the shell was part of what is approved, an "always" and a
+    // remembered allow meant `/bin/sh`. The same words now run in Bash, so
+    // neither answers for them; a remembered deny is about the command,
+    // whatever runs it.
+    let sandbox = Sandbox::new();
+    let gateway = FakeGateway::start(vec![Reply::Sse(content_only(&["first"]))]);
+    let url = gateway.chat_url();
+    let first = sandbox.run(&["ask", "first turn"], &gateway_env(&url, TEST_KEY));
+    assert_eq!(first.code, Some(0), "{}", first.stderr);
+    let session_id = sandbox.saved_ids().into_iter().next().expect("one session");
+    drop(gateway);
+
+    let at = sandbox.workspace.display();
+    seed_grant(
+        &sandbox,
+        &session_id,
+        "terminal",
+        &format!("echo a > granted.txt in {at}"),
+    );
+    write_old_rules(
+        &sandbox,
+        &session_id,
+        &[
+            ("allow", "echo b > allowed.txt"),
+            ("deny", "echo c > denied.txt"),
+        ],
+    );
+    // The person's own table allows the denied one, and a remembered deny
+    // beats that.
+    fs::write(
+        sandbox.profile_dir().join("settings.json"),
+        r#"{"permission":{"bash":{"echo c *":"allow"}}}"#,
+    )
+    .expect("the profile");
+
+    let asked = "needs an interactive approval";
+    for (command, file, refusal) in [
+        ("echo a > granted.txt", "granted.txt", asked),
+        ("echo b > allowed.txt", "allowed.txt", asked),
+        (
+            "echo c > denied.txt",
+            "denied.txt",
+            "a saved-session permission rule denies",
+        ),
+    ] {
+        let gateway = FakeGateway::start(vec![
+            Reply::Sse(sse_body(&[
+                tool_call(
+                    file,
+                    "terminal",
+                    json!({ "action": "exec", "command": command }),
+                ),
+                finish("tool-calls"),
+            ])),
+            Reply::Sse(content_only(&["done"])),
+        ]);
+        let url = gateway.chat_url();
+        let mut env = gateway_env(&url, TEST_KEY);
+        env.push(("XFX_PERMISSION_MODE", "ask"));
+        let run = sandbox.run(
+            &["ask", "--json", "--resume-id", &session_id, "again"],
+            &env,
+        );
+        assert_eq!(run.code, Some(0), "{} {}", run.stderr, run.stdout);
+        assert!(
+            !sandbox.workspace.join(file).exists(),
+            "`{command}` ran on an approval given for another shell: {}",
+            run.stdout
+        );
+        assert!(run.stdout.contains(refusal), "{command}: {}", run.stdout);
+    }
+}
+
+#[test]
+fn a_secret_in_an_approved_command_can_be_masked_in_what_xfx_session_prints() {
+    // The listing is a grant's own key, as text and as JSON. What reads it for
+    // a secret meets the command as the model typed it, in no other quoting.
+    let sandbox = Sandbox::new();
+    let gateway = FakeGateway::start(vec![Reply::Sse(content_only(&["first"]))]);
+    let url = gateway.chat_url();
+    let first = sandbox.run(&["ask", "first turn"], &gateway_env(&url, TEST_KEY));
+    assert_eq!(first.code, Some(0), "{}", first.stderr);
+    let session_id = sandbox.saved_ids().into_iter().next().expect("one session");
+    let plan = xfx::permission::CommandPlan::prepare(
+        "PGPASSWORD='hunter2 and more' psql && true",
+        &AccessScope::primary_only(&sandbox.workspace).expect("a root"),
+        None,
+        &xfx::tools::ToolLimits::default(),
+    )
+    .expect("a plan");
+    let target = xfx::permission::ProposedAction::Command(&plan).target();
+    seed_grant(&sandbox, &session_id, "terminal", &target);
+    for format in [&[][..], &["--json"]] {
+        let mut args = vec!["session", "--id", &session_id];
+        args.extend(format);
+        let shown = sandbox.run(&args, &[]).stdout;
+        assert!(shown.contains("hunter2 and more"), "{shown}");
+        let masked = xfx::trace::mask_secrets(&shown);
+        assert!(!masked.contains("hunter2"), "{masked}");
+        assert!(!masked.contains("and more"), "{masked}");
+    }
 }
 
 #[test]

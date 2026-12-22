@@ -63,7 +63,8 @@ are running can be tied back to a source revision; a build from a tag answers
 
 | | |
 |---|---|
-| **Ask** | `xfx ask "..."` runs one bounded, multi-step turn: streamed assistant text, tool calls executed locally, then exactly one terminal event. `--json` gives you JSONL. |
+| **Ask** | `xfx ask "..."` runs one multi-step turn: streamed assistant text, tool calls executed locally, then exactly one terminal event. `--json` gives you JSONL. |
+| **Goal** | `/goal ...` or `xfx goal "..."` keeps working until the model says the task is done or needs you, and says why it stopped. It grants no permission: `xfx goal` takes `--auto` or `--yolo` as `xfx ask` does. It exits 0 only when the goal is complete. |
 | **Shell** | `XFX_TUI=0` on a bare `xfx` opens the line-oriented shell instead of the TUI. It never takes the alternate screen, so your scrollback survives. It knows the same thirty-four commands -- `/help` lists them -- and the ones that need the full screen (`/resume`, `/fork`, `/settings`, `/mcp`, `/usage`, `/stats`, `/compact`, `/effort`, `/fast`, `/ultrafast`, `/image`, `/images`, `/paste`) say so and point back to it. |
 | **TUI** | A bare `xfx` with a terminal on both ends opens a full-screen band: a divider, the composer and a status row at the bottom of the terminal's **normal** buffer, with a slash-completion menu, an `@` file picker, prompt history, framed paste and all thirty-four commands, their menus and panels among them. It borrows the alternate screen for two things only -- reviewing a change too large for the band, and the full transcript Ctrl-O opens -- and gives it straight back. `XFX_TUI=0` opts out to the line shell. Subcommands never open the TUI (what changed in their output is in [`CHANGELOG.md`](CHANGELOG.md)'s Breaking items), and a bare `xfx` with a pipe on either end opens neither shell and points at `xfx ask`. The default, and narrower than upstream's: [`docs/parity.md`](docs/parity.md)'s `full-screen TUI` row is the whole contract. |
 | **Models** | `/model` opens a menu of the provider's models -- the Gateway's catalog or a llmux daemon's -- with their context window, output ceiling and Fast/Ultra facts; `/model <query>` switches to the model the query names best (or to the id as typed) from the next turn on, records it in the session and saves it as the provider's model in `~/.xfx/settings.json`. `/setup <gateway\|llmux>` switches which backend a prompt goes to. |
@@ -108,9 +109,11 @@ documents are bugs.
 Read this before using `--auto` or `--yolo` on a repository you care about.
 
 - **There is no OS sandbox.** xfx reports `sandbox=none` in `status` because
-  that is true. A command xfx agrees to run runs with your privileges, with your
-  environment, with your network. The permission modes decide *what xfx agrees
-  to start*; they cannot constrain what a started process then does.
+  that is true. A command xfx agrees to run runs with your privileges and your
+  network: a recognized read-only one with no shell, any other in `/bin/bash`
+  (`/bin/sh` where there is none). It sees your `PATH` and `HOME` and nothing
+  else of xfx's environment. The permission modes decide *what xfx agrees to
+  start*; they cannot constrain what a started process then does.
 - **Your own rules come first, in every mode but `yolo`.** An allow rule from
   `/allowlist`, a saved session's rule from `/permissions remember`, and a
   resumed session's "always" grants admit a call before the mode is asked; a
@@ -141,8 +144,9 @@ Read this before using `--auto` or `--yolo` on a repository you care about.
   every time. Use it in a container you are willing to lose.
 - **Approvals are scoped.** Answering "always" grants exactly one tool and one
   target -- the target being the file's absolute path, so an approval cannot
-  follow a resumed session into another workspace -- and it is recorded against
-  one session id; `xfx session <id>` lists every standing grant by name.
+  follow a resumed session into another workspace, or a command with its folder
+  and the shell it runs in -- and it is recorded against one session id;
+  `xfx session <id>` lists every standing grant by name.
 - **xfx's own Gateway credential is never persisted.** No session event,
   snapshot, or tool result carries it: xfx reads the token from the environment
   and sends it to one endpoint. **What the model reads is a different question,
@@ -414,7 +418,9 @@ workspace's own entry replaces) or `XFX_SKILL_SYMLINK_AUTHORITIES`
 (colon-separated absolute paths). None is named by default, and an unreadable
 list names none at all.
 
-`max_agent_steps` is the one key a project `.xfx.json` can set. Every other key
+`max_agent_steps` limits the model steps of one turn. Without it, or at `0`,
+there is no limit, except that a goal run from the command line stops after 200
+steps when it is not set. It is the one key a project `.xfx.json` can set. Every other key
 is **profile-only** -- among them `model`, `models`, `provider`,
 `permission_mode`, `backend`, `llmux_url`, the `permission` rules `/allowlist`
 writes, and what `/settings`, `/statusline`, `/sound` and `/workspace` save.
@@ -482,7 +488,7 @@ daemon over the Anthropic Messages wire.
 [`docs/architecture.md`](docs/architecture.md) has the real data flow, module by
 module, with the boundaries that make it testable without a credential. The
 short version: `cli` decides what was asked, `config` resolves how, `agent`
-drives one bounded turn against a `Provider`, `tools` execute under a one-use
+drives one turn against a `Provider`, `tools` execute under a one-use
 authority minted by `permission`, `session` records what happened, and `output`
 is the only thing that writes bytes.
 

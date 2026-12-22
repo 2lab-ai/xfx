@@ -298,6 +298,22 @@ class Refusals(unittest.TestCase):
                 self.assertEqual(r.stdout, "", "nothing ran: no roots line, no guards line")
                 self.assertEqual(glob.glob(os.path.join(long, "fxcap.*")), [], "no run directory")
 
+    def test_a_run_under_a_folder_with_xfx_skills_is_refused(self):
+        # xfx reads skills from every folder above a workspace that is not
+        # under its HOME (src/skills/discovery.rs `roots`), and a run's never
+        # is: under the user's home, `~/.xfx/skills` would be on the screen.
+        for folder in (".xfx/skills", "skills"):
+            with self.subTest(folder=folder):
+                d = scratch()
+                os.makedirs(os.path.join(d, folder))
+                tmp = os.path.join(d, "a", "tmp")
+                os.makedirs(tmp)
+                r = capture("wait 1\nsnap a\n", d=d, env={"TMPDIR": tmp})
+                self.assertEqual(r.code, 2, r.stdout + r.stderr)
+                self.assertIn("a folder above TMPDIR holds %s, which xfx reads" % folder, r.stderr)
+                self.assertNotIn(d, r.stderr, "no path in the message")
+                self.assertEqual(glob.glob(os.path.join(tmp, "fxcap.*")), [], "no run directory")
+
     def test_such_a_directory_still_runs_a_scenario_that_names_no_placeholder(self):
         r = capture("wait 1\nsnap a\n", scen_name="my scenarios")
         self.assertEqual(r.code, 0, r.stdout + r.stderr)
@@ -2143,6 +2159,22 @@ class RepinVerbs(unittest.TestCase):
         self.assertRegex(origin, r"^http://127\.0\.0\.1:\d+$")
         for key, path in routes.items():
             self.assertIn("FX_TEST_" + key + "=" + origin + path, rows)
+
+    def test_unsendable_gives_each_product_a_chat_address_no_request_can_leave_for(self):
+        # fx v0.0.21 asks `Not sent: ...` when a request fails before it
+        # leaves (orchestrator.zig:14645-14669@1790ba8e6); its own test uses
+        # this address (tests/e2e/tui-interrupt-recovery.test.ts:1207).
+        for which, name in (("fx", "FX_TEST_GATEWAY_CHAT_URL"), ("xfx", "XFX_GATEWAY_URL")):
+            for cap, want in (("unsendable\n", "http://[::1"), ("", "http://127.0.0.1:")):
+                with self.subTest(which=which, cap=cap):
+                    r = capture(cap + "wait 0.5\ntype echo \"chat=$%s\"; printf 'end-%%s\\n' it\nkey Enter\nuntil shown end-it\nsnap a\n" % name, which=which)
+                    self.assertEqual(r.code, 0, r.stdout + r.stderr)
+                    row = next(x for x in r.file("a").split("\n") if x.startswith("chat="))
+                    self.assertTrue(row.startswith("chat=" + want), row)
+                    self.assertEqual("[::1" in row, bool(cap), row)
+        r = capture("unsendable now\nsnap a\n")
+        self.assertEqual(r.code, 2, r.stdout + r.stderr)
+        self.assertIn("unsendable takes no argument, not now", r.stderr)
 
     def test_every_cue_is_a_directory_under_both_names_before_launch(self):
         # fx v0.0.20 writes every cue as `fx-<cue>.caf` (sound.zig:30-33

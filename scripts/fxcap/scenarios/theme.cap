@@ -1,0 +1,49 @@
+# /theme (fx v0.0.21): each move of the mark repaints the screen in that
+# theme, the transcript above it too, so the pairs differ in colour and not in
+# text; Escape goes back and saves nothing, Enter saves the choice. `home`
+# reads the settings file after each.
+gateway theme-turns.json
+wait 2
+type a line to colour
+key Enter
+until shown fn main
+wait 1
+snap before
+type /theme
+key Enter
+wait 1
+snap open
+key Down
+wait 0.6
+snap down1
+key Down
+wait 0.6
+snap down2
+key Up
+wait 0.6
+snap up
+key Escape
+wait 0.8
+snap esc
+home after-esc
+key C-u
+wait 0.3
+type /theme
+key Enter
+wait 1
+key Down
+wait 0.6
+key Enter
+wait 1
+snap enter
+home after-enter
+key C-u
+wait 0.3
+type /theme nosuch
+key Enter
+wait 1
+snap nosuch
+type /theme beige
+key Enter
+wait 1
+snap named

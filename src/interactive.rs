@@ -68,6 +68,7 @@ pub const SLASH_COMMANDS: &[&str] = &[
     "/resume",
     "/rename",
     "/fork",
+    "/goal",
     "/provider",
     "/stats",
     "/usage",
@@ -228,6 +229,14 @@ pub const SLASH_REGISTRY: &[SlashSpec] = &[
         has_args: false,
     },
     SlashSpec {
+        command: Slash::Goal,
+        name: "/goal",
+        aliases: &[],
+        summary: "start, inspect, pause, resume or clear a goal",
+        category: "Session",
+        has_args: true,
+    },
+    SlashSpec {
         command: Slash::Setup,
         name: "/provider",
         // Upstream's own alias for the same command
@@ -289,7 +298,7 @@ pub const SLASH_REGISTRY: &[SlashSpec] = &[
         command: Slash::Model,
         name: "/model",
         aliases: &[],
-        summary: "show the model, or `/model <id>` to use another one from now on",
+        summary: "choose what model and reasoning effort to use",
         category: "Model",
         has_args: true,
     },
@@ -385,9 +394,7 @@ pub const SLASH_REGISTRY: &[SlashSpec] = &[
         command: Slash::Settings,
         name: "/settings",
         aliases: &[],
-        // Upstream's words (`commands.zig:488`). It takes an argument there
-        // (`startup-scrollback [on|off]`) and here, so completing it leaves the
-        // caret past a space as upstream's popup does.
+        // Completion still leaves a space. The TUI accepts no payload.
         summary: "browse and update settings",
         category: "Appearance",
         has_args: true,
@@ -715,7 +722,7 @@ pub(crate) fn rename_conversation(
 
 /// What `/settings` says to an argument it does not take, upstream's words
 /// exactly (`writeSettingsUsage`, `session_commands.zig:1129-1135`).
-pub const SETTINGS_USAGE: &str = "usage: /settings [startup-scrollback [on|off]]";
+pub const SETTINGS_USAGE: &str = "usage: /settings";
 
 /// What `/settings` says on this surface.
 ///
@@ -838,6 +845,7 @@ pub enum Slash {
     /// `vercel-labs/fx@481104fd src/core/app/app_session_runtime.zig:2072-2127`;
     /// [`crate::session::SessionStore::fork`]).
     Fork,
+    Goal,
     Model,
     /// The reasoning effort for the current model: bare, a menu of the levels
     /// the catalog lists for it; with a word, that level (`handleEffort`,
@@ -1562,6 +1570,77 @@ pub async fn run(
             Submitted::Command { command, argument } => {
                 match command {
                     Slash::Quit => return Ok(ExitCode::SUCCESS),
+                    Slash::Goal => {
+                        let action = match crate::goal::Action::parse(&argument) {
+                            Ok(action) => action,
+                            Err(problem) => {
+                                writeln!(io::stderr(), "xfx goal: {problem}")?;
+                                continue;
+                            }
+                        };
+                        if action == crate::goal::Action::Show {
+                            let goal = conversation
+                                .as_ref()
+                                .and_then(|c| c.recorder.state().goal.as_ref());
+                            let said =
+                                crate::goal::describe(goal, false, crate::goal::Reader::Shell);
+                            writeln!(io::stdout(), "[goal] {said}")?;
+                            continue;
+                        }
+                        if conversation.is_none() && !matches!(action, crate::goal::Action::Set(_))
+                        {
+                            writeln!(io::stderr(), "xfx goal: no active session")?;
+                            continue;
+                        }
+                        let current = match &mut conversation {
+                            Some(value) => value,
+                            slot @ None => match open_conversation(
+                                &store,
+                                &config,
+                                &model,
+                                crate::app::permission_session(
+                                    config.permission_mode,
+                                    rules.clone(),
+                                ),
+                                None,
+                                &cancel,
+                            ) {
+                                Ok(opened) => slot.insert(opened),
+                                Err(problem) => {
+                                    report_turn_failure(problem)?;
+                                    continue;
+                                }
+                            },
+                        };
+                        if let Err(problem) = action.apply(&mut current.recorder) {
+                            report_turn_failure(problem)?;
+                            continue;
+                        }
+                        if let Some(prompt) = action.prompt() {
+                            let provider = match ensure_provider(&mut bundle, &config, &cancel) {
+                                Ok(value) => value,
+                                Err(problem) => {
+                                    report_turn_failure(problem)?;
+                                    say_goal_stopped(current)?;
+                                    continue;
+                                }
+                            };
+                            one_turn(
+                                provider.stream.as_ref(),
+                                current,
+                                &model,
+                                prompt.to_string(),
+                                &config,
+                                &interrupts,
+                            )
+                            .await?;
+                        } else {
+                            let goal = current.recorder.state().goal.as_ref();
+                            let said =
+                                crate::goal::describe(goal, false, crate::goal::Reader::Shell);
+                            writeln!(io::stdout(), "[goal] {said}")?;
+                        }
+                    }
                     Slash::Help => {
                         write!(io::stdout(), "{}", help_text())?;
                     }
@@ -1829,16 +1908,21 @@ async fn one_turn(
     let window = (config.provider == ProviderId::Gateway)
         .then(|| crate::provider::model::gateway_context_window(model))
         .flatten();
-    let skills = crate::skills::TurnSkills::prepare(
-        conversation.tools.scope().primary(),
-        config.home(),
-        &prompt,
-        &[],
-        window,
-    );
+    let skills = if config.bash_only {
+        crate::skills::TurnSkills::default()
+    } else {
+        crate::skills::TurnSkills::prepare(
+            conversation.tools.scope().primary(),
+            config.home(),
+            &prompt,
+            &[],
+            window,
+        )
+    };
     let mut tools = conversation
         .tools
         .clone()
+        .with_bash_only(config.bash_only)
         .with_link_bases(crate::permission::LinkBase::from_environment())
         .with_git_environment(crate::permission::GitEnvironment::from_process());
     tools.set_skills(
@@ -1880,6 +1964,7 @@ async fn one_turn(
         .with_tool_notices()
         .on_terminal(io::stdout().is_terminal());
 
+    let carried = carries_goal(conversation);
     interrupts.begin_turn();
     // Awaited here, on this thread: when this returns there is no work left
     // running anywhere, which is what makes the next prompt safe to print.
@@ -1904,7 +1989,23 @@ async fn one_turn(
     if let Some(failure) = conversation.recorder.failure() {
         writeln!(io::stderr(), "xfx: {failure}")?;
     }
+    if carried {
+        say_goal_stopped(conversation)?;
+    }
     Ok(())
+}
+
+/// Whether the next turn goes out with a goal.
+pub(crate) fn carries_goal(conversation: &Conversation) -> bool {
+    let goal = conversation.recorder.state().goal.as_ref();
+    goal.is_some_and(crate::goal::Goal::carried)
+}
+
+fn say_goal_stopped(conversation: &mut Conversation) -> io::Result<()> {
+    match crate::goal::stopped(&mut conversation.recorder, crate::goal::Reader::Shell) {
+        Some(said) => writeln!(io::stdout(), "[goal] {said}"),
+        None => Ok(()),
+    }
 }
 
 /// Builds the bundle once, or explains why there can not be one.
@@ -2082,7 +2183,9 @@ async fn apply_setup(
     // environment override the report just warned about.
     match RuntimeConfig::load_with(env, &config.workspace_root) {
         Ok(reloaded) => {
+            let bash_only = config.bash_only;
             *config = reloaded;
+            config.bash_only = bash_only;
             selector.renew(config);
             *bundle = None;
             let model = selector.model().to_string();
@@ -2851,8 +2954,8 @@ mod tests {
         // `/skills`, thirty-two since `/alias`, thirty-three since `/fork`,
         // and thirty-four since `/effort` (fx 0.0.16); `/provider` took
         // `/setup`'s place rather than adding one, and `/models` stays
-        // deferred.
-        assert_eq!(SLASH_COMMANDS.len(), 34);
+        // deferred. The 35th command is the xfx goal extension.
+        assert_eq!(SLASH_COMMANDS.len(), 35);
         let mut sorted = SLASH_COMMANDS.to_vec();
         sorted.sort_unstable();
         sorted.dedup();
@@ -3160,6 +3263,7 @@ mod tests {
                     | "/statusline"
                     | "/sound"
                     | "/rename"
+                    | "/goal"
                     | "/ultrafast"
                     | "/image"
                     | "/images"

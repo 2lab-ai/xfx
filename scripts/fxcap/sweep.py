@@ -23,7 +23,9 @@ Each scenario is one capture.sh run per binary, used as it is, `--jobs`
 scenarios at a time, longest first. A scenario's two runs share a TMPDIR of
 their own under --tmp (default $TMPDIR) and one run directory name in it
 (FXCAP_RUN), one after the other, so a path on screen is the same path on
-both sides, byte for byte, and the one socket in it is the run's:
+both sides, byte for byte, and the one socket in it is the run's (a --tmp of
+at most some 30 characters, as CI's: fx v0.0.21 cuts a longer workspace path at
+its start on the status line, and capture.sh refuses a frame with half of one):
 if the run outlives its deadline -- 60 s plus 1.5 times the scenario's waits
 for that binary -- its tmux server is stopped through that socket, then the
 run and what it started, each by PID.

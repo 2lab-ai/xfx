@@ -374,7 +374,10 @@ fn rule_target_matches(
     if !is_static_command(pattern.as_bytes(), true) || !is_static_command(candidate, false) {
         return false;
     }
-    static_command_wildcard_match(pattern.as_bytes(), candidate)
+    // The command itself is the person's own words, whatever is in its quotes.
+    pattern.as_bytes() == candidate
+        || (!expands_a_subscript(candidate)
+            && static_command_wildcard_match(pattern.as_bytes(), candidate))
 }
 
 /// `containsWildcard` (`permissions.zig:1632-1635`).
@@ -435,6 +438,33 @@ fn is_static_command(command: impl AsRef<[u8]>, allow_wildcards: bool) -> bool {
         index += 1;
     }
     in_word
+}
+
+/// Whether a word of a static command holds a command or a parameter to expand
+/// after a `[`: an array subscript Bash 4 and later expands when a builtin is
+/// given it as a variable's name, single quotes or not -- `printf -v
+/// 'a[$(cmd)]' x`, and `test -v`, `read` and `unset` the same. Upstream's
+/// grammar takes every quoted literal for inert.
+fn expands_a_subscript(command: &[u8]) -> bool {
+    let mut quoted = false;
+    let mut subscript = false;
+    let mut dollar = false;
+    for &byte in command {
+        match byte {
+            // The quotes come off before the builtin sees the word.
+            b'\'' => {
+                quoted = !quoted;
+                continue;
+            }
+            b' ' | b'\t' if !quoted => subscript = false,
+            b'[' => subscript = true,
+            b'`' if subscript => return true,
+            b'(' | b'{' if subscript && dollar => return true,
+            _ => {}
+        }
+        dollar = byte == b'$';
+    }
+    false
 }
 
 /// `firstWordIsAssignment` (`permissions.zig:1676-1686`).
@@ -804,6 +834,56 @@ mod tests {
         ] {
             assert_eq!(rules.decide(BASH, None, dynamic), None, "{dynamic:?}");
         }
+    }
+
+    #[test]
+    fn a_wildcard_allow_does_not_admit_a_quoted_subscript_that_bash_would_expand() {
+        // Quotes do not make an array subscript inert: from Bash 4 a builtin
+        // given `'a[$(cmd)]'` as a variable's name runs the command. Upstream's
+        // grammar takes every quoted literal.
+        let rules = set(&[("bash", "*", Allow)]);
+        for expands in [
+            "printf -v 'a[$(touch x)]' y",
+            "printf -v 'a[`touch x`]' y",
+            "test -v 'a[$(touch x)]'",
+            "read 'a[$(touch x)]'",
+            "unset 'a[${x}]'",
+            // The quotes come off before the builtin sees the word.
+            "printf -v 'a['$(touch x)']' y",
+            "printf -v 'a[''$(touch x)]' y",
+            "printf -v 'a['b'$(touch x)]' y",
+        ] {
+            assert_eq!(rules.decide(BASH, None, expands), None, "{expands}");
+        }
+        for inert in [
+            "grep '[0-9]*' notes.txt",
+            "printf '%s' 'cost: $5'",
+            "printf '$(date) [x]'",
+            "printf '[x]' '$HOME'",
+            "printf '[x]' '$(date)'",
+            // Expressions a search is given every day.
+            "rg '[0-9]+$' src",
+            "grep '^[a-z]*$' notes.txt",
+        ] {
+            assert_eq!(rules.decide(BASH, None, inert), Some(Allow), "{inert}");
+        }
+        // A rule that is the command itself is the person's own words, also
+        // when its quotes hold what would be a wildcard outside them.
+        for exact in [
+            "printf -v 'a[$(touch x)]' y",
+            "printf -v 'a[$(ls *)]' y",
+            "rg '^[a-z]*$' src",
+        ] {
+            let rules = set(&[("bash", exact, Allow)]);
+            assert_eq!(rules.decide(BASH, None, exact), Some(Allow), "{exact}");
+        }
+        // Outside them it is one: the shell would put file names in its place.
+        let rules = set(&[("bash", "git add *", Allow)]);
+        assert_eq!(rules.decide(BASH, None, "git add *"), None);
+        let exact = "printf -v 'a[$(touch x)]' y";
+        // A deny keeps catching more.
+        let rules = set(&[("bash", "printf *", Deny)]);
+        assert_eq!(rules.decide(BASH, None, exact), Some(Deny));
     }
 
     #[test]

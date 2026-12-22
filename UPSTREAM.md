@@ -6,9 +6,9 @@ xfx is an unofficial Rust port of [`vercel-labs/fx`](https://github.com/vercel-l
 |---|---|
 | Upstream | `vercel-labs/fx` |
 | Original pin | `580a0c5da9386317251968c09c1cee69e763487a` |
-| Current parity target | fx v0.0.20, `1da8221cafc4df7893d5afd78ede6b93f1413837` |
-| Reference archive | [fx-macos-aarch64.tar.gz](https://github.com/vercel-labs/fx/releases/download/v0.0.20/fx-macos-aarch64.tar.gz) · SHA-256 `b0a2a869349ddbbefd6d1002e2a80f14ee89ab9e9d4c310a400fbd6a23260b65` |
-| Reference executable | `fx` · SHA-256 `76a259490ded4102280618a0b710cfc16224197c29ca22c68afc24f070a8201c` |
+| Current parity target | fx v0.0.21, `1790ba8e60805e815050114481c3110f260ab7d0` |
+| Reference archive | [fx-macos-aarch64.tar.gz](https://github.com/vercel-labs/fx/releases/download/v0.0.21/fx-macos-aarch64.tar.gz) · SHA-256 `a1f799cb78d43198de20aa1eca492fdbcc9a291dbfa24b2a183a2f80fa81d3eb` |
+| Reference executable | `fx` · SHA-256 `1e1110a90e22f8314dd547f3178cb7bcd554682ed69fdc6ea89e45c8c2547760` |
 | Upstream license | Apache-2.0, Copyright 2025 Vercel, Inc. |
 | xfx license | Apache-2.0, Copyright 2026 2lab.ai |
 | Relationship | Independent reimplementation. No Zig source is copied. |
@@ -44,11 +44,12 @@ Of what upstream added after the original pin, xfx 0.2.0 has workspace skills
 with `/setup` as its alias). It does not have Codex or Grok subscription OAuth,
 ACP or the WASM SDK, and `docs/parity.md` records each of those as absent.
 
-The Phase 6 sweep measures xfx against v0.0.20. Its [ledger](scripts/fxcap/parity-ledger.toml)
-keeps historical measurements and their pins. No earlier divergence carries over
-to this release. For example, fx retired `/setup` and the startup scrollback
-setting. The capture scenarios exercise both refusals and retain xfx's responses
-in the comparison. See the [release research](.prd/tui-phase6/research/delta-v0.0.20.md).
+The 1.0 sweep measures xfx against v0.0.21. Its [ledger](scripts/fxcap/parity-ledger.toml)
+keeps earlier measurements and their pins, v0.0.20's with them. No earlier
+divergence carries over to this release. fx v0.0.21 removed `/sandbox` and
+`/hook`, reads skills only from `.fx/skills` and `.agents/skills`, and keeps an
+unsent draft. The [receipt](.prd/v1/receipts/repin-v0.0.21/README.md) has the
+hashes, the inventory change and what the comparison dropped.
 
 ## Behavior taken from upstream
 
@@ -84,11 +85,11 @@ in the comparison. See the [release research](.prd/tui-phase6/research/delta-v0.
 
 Each of these is a decision, not an omission.
 
-1. **Default agent step limit is bounded.** Upstream compiles in `0`, meaning
-   unbounded (`src/core/config/agent_steps.zig:3`). xfx compiles in `25`.
-   Configuring `0` still selects unbounded, so the configured semantics match;
-   only the shipped default differs. An unbounded default contradicts the
-   bounded-turn guarantee xfx's design makes.
+1. **The step limit of an unwatched goal.** xfx compiles in `0`, unbounded, as
+   upstream does (`src/core/config/agent_steps.zig:3`). Goals are xfx's own, and
+   one that runs from the command line, where nobody watches it, stops after 200
+   steps unless `max_agent_steps` or `XFX_MAX_AGENT_STEPS` says otherwise, `0`
+   included.
 2. **`sandbox` is always `none`.** Upstream reports `os` on macOS
    (`tests/e2e/cli.test.ts:572`). xfx does not confine commands in v0.1, so
    reporting a sandbox it does not have would be the most dangerous possible

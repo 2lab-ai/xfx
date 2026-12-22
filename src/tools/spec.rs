@@ -592,20 +592,19 @@ impl ToolResult {
         }
     }
 
-    /// Attaches what the user said. Blank is absent.
-    ///
-    /// A draft of spaces is not a sentence, and an empty user message on the
-    /// wire is worse than none: it would spend a turn saying nothing.
-    /// The same result with its output cut at `limit` bytes, saying so --
-    /// the registry's backstop ([`super::Registry::execute`]) for a result
-    /// that did not come through the registry.
-    pub fn clipped(mut self, limit: usize) -> Self {
-        if let Some(kept) = clip(&self.output, limit) {
-            self.output = format!("{kept}\n... [tool output truncated at {limit} bytes]");
+    /// The same result of `tool`, its output held to `limit` bytes: its two
+    /// ends when it is longer, saying so ([`super::head_tail`]).
+    pub fn clipped(mut self, tool: &str, limit: usize) -> Self {
+        if self.output.len() > limit {
+            self.output = super::head_tail::held(tool, &self.output, limit);
         }
         self
     }
 
+    /// Attaches what the user said. Blank is absent.
+    ///
+    /// A draft of spaces is not a sentence, and an empty user message on the
+    /// wire is worse than none: it would spend a turn saying nothing.
     pub fn with_feedback(mut self, feedback: Option<String>) -> Self {
         self.feedback = feedback
             .filter(|text| !text.trim().is_empty())
@@ -951,6 +950,9 @@ pub struct ToolContext {
     /// Absent on a surface that runs no MCP client: the meta-tools are not
     /// advertised there at all ([`super::Registry::advertisement_for`]).
     mcp: Option<McpLink>,
+    /// Whether this turn deliberately exposes only the terminal tool. The
+    /// mode is a capability projection, never an authority grant.
+    bash_only: bool,
 }
 
 /// A context's view of the session's MCP servers.
@@ -977,6 +979,7 @@ impl std::fmt::Debug for ToolContext {
             .field("has_race_interlude", &self.interlude.is_some())
             .field("has_questioner", &self.questioner.is_some())
             .field("has_skills", &self.skills.is_some())
+            .field("bash_only", &self.bash_only)
             .field("has_mcp", &self.mcp.is_some())
             .finish()
     }
@@ -1007,6 +1010,7 @@ impl ToolContext {
             link_bases: Vec::new(),
             git_environment: crate::permission::GitEnvironment::default(),
             mcp: None,
+            bash_only: false,
         }
     }
 
@@ -1098,11 +1102,28 @@ impl ToolContext {
 
     /// The same context, with the session's MCP servers.
     pub fn with_mcp(mut self, runtime: Arc<crate::mcp::McpRuntime>) -> Self {
+        if self.bash_only {
+            return self;
+        }
         self.mcp = Some(McpLink {
             runtime,
             selected: Arc::new(Mutex::new(Vec::new())),
         });
         self
+    }
+
+    /// Expose only `terminal` to the model. The terminal executor retains all
+    /// existing workspace, approval, timeout and output bounds.
+    pub fn with_bash_only(mut self, enabled: bool) -> Self {
+        self.bash_only = enabled;
+        if enabled {
+            self.mcp = None;
+        }
+        self
+    }
+
+    pub fn bash_only(&self) -> bool {
+        self.bash_only
     }
 
     /// The session's MCP servers, when this surface runs an MCP client.

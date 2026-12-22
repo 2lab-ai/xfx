@@ -11,6 +11,9 @@
 # kitty Ctrl+J is the byte replayed. One `key` line is one tmux send-keys,
 # one write. The session is open from launch on both (PERMISSIONS-EARLY), so
 # no turn first; the turn at the end is read under the deny confirmed last.
+# Since fx v0.0.19 C-j, and the kitty Ctrl+J, answer nothing here: an Escape
+# after each closes the prompt they leave up (it finds an empty composer where
+# they answered), and fx confirms the last rule with Enter.
 fx: env FX_AUTO_UPGRADE=0
 gateway p5-permissions-early-read-turn.json
 work permissions-early-ws
@@ -48,12 +51,16 @@ snap nothing-keys
 key -H 0a
 wait 1
 snap ctrl-j-cancel
+key Escape
+wait 0.8
 type /permissions remember allow write_file {"path":"b.txt","content":"y"}
 key Enter
 until shown 1. Confirm
 key -H 0a
 wait 1
 snap ctrl-j
+key Escape
+wait 0.8
 type /permissions remember deny write_file {"path":"c.txt","content":"z"}
 key Enter
 until shown 1. Confirm
@@ -73,6 +80,13 @@ until shown 1. Confirm
 key -H 1b 5b 31 30 36 3b 35 75
 wait 1
 snap kitty-ctrl-j
+key Escape
+wait 0.8
+fx: type /permissions remember deny read_file {"path":"a.txt"}
+fx: key Enter
+fx: until shown 1. Confirm
+fx: key Enter
+fx: wait 1
 type read it
 key Enter
 wait 3

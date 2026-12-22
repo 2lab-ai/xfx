@@ -167,6 +167,32 @@ impl ReadPlan {
         self.tool
     }
 
+    /// What a saved-session rule's key for this read starts and ends with: the
+    /// tool, and the file or directory. The call's typed input is between them
+    /// ([`ProposedAction::state_key`]).
+    fn key_ends(&self) -> (Vec<u8>, Vec<u8>) {
+        use super::session_rules::{field, os_bytes};
+        let (mut start, mut end) = (Vec::new(), Vec::new());
+        field(&mut start, b"xfx-permission-state-read-v1");
+        field(&mut start, self.tool.as_bytes());
+        field(&mut end, &os_bytes(self.target.as_os_str()));
+        (start, end)
+    }
+
+    /// Whether `saved` holds a deny made from a read of this target by this
+    /// tool, whatever else that call asked for (`savedStructuredToolDeniesTarget`,
+    /// `vercel-labs/fx@v0.0.21 src/core/tooling/tool_admission.zig`). The end
+    /// of a key is its target and no part of a longer one: the length before
+    /// it starts with a NUL, which no path has.
+    fn denied_by(&self, saved: &super::session_rules::State) -> bool {
+        let (start, end) = self.key_ends();
+        saved.rules.iter().any(|rule| {
+            rule.decision == super::session_rules::Decision::Deny
+                && rule.key.canonical.starts_with(&start)
+                && rule.key.canonical.ends_with(&end)
+        })
+    }
+
     /// Whether this read lists or searches a directory rather than reading a
     /// file: what the question and the grant say it is about.
     fn searches(&self) -> bool {
@@ -331,9 +357,10 @@ impl<'a> ProposedAction<'a> {
     /// for a change whose executor did not bind one.
     ///
     /// A command: its text, the directory it runs in, how and where
-    /// (`commandKeyV2`). A change: the tool, the call's typed input and the
-    /// identity of the directory it is made in (the executor's binding), the
-    /// canonical target, the kind, the preimage -- absent, or its device,
+    /// (`commandKeyV2`), and the shell it runs in, if any
+    /// ([`super::session_rules::RuleKey::in_shell`]). A change: the tool, the
+    /// call's typed input and the identity of the directory it is made in
+    /// (the executor's binding), the canonical target, the kind, the preimage -- absent, or its device,
     /// inode and digest -- the digest of what it would leave, and every path
     /// a configured rule judges it at. A read: the tool, the call's typed
     /// input, and the file or directory it resolved -- upstream's structured
@@ -344,13 +371,17 @@ impl<'a> ProposedAction<'a> {
     pub fn state_key(&self) -> Option<super::session_rules::RuleKey> {
         use super::session_rules::{field, os_bytes, target_os, KeyKind, RuleKey};
         match self {
-            Self::Command(plan) => RuleKey::command(plan.command(), plan.cwd(), target_os()),
+            Self::Command(plan) => {
+                let key = RuleKey::command(plan.command(), plan.cwd(), target_os());
+                Some(match plan.shell_line() {
+                    Some(shell) => key.in_shell(&shell),
+                    None => key,
+                })
+            }
             Self::Read(plan) => {
-                let mut canonical = Vec::new();
-                field(&mut canonical, b"xfx-permission-state-read-v1");
-                field(&mut canonical, plan.tool.as_bytes());
+                let (mut canonical, target) = plan.key_ends();
                 field(&mut canonical, &plan.binding);
-                field(&mut canonical, &os_bytes(plan.target.as_os_str()));
+                canonical.extend(target);
                 RuleKey::new(KeyKind::StructuredTool, canonical)
             }
             Self::Mcp(plan) => {
@@ -448,15 +479,37 @@ impl<'a> ProposedAction<'a> {
     /// [`Self::always_scope`] -- keeps the friendly relative path, because that
     /// is the name the user and the model both use.
     ///
-    /// The rest of a command plan -- the route and the environment -- is a
-    /// function of the command text and the process environment, so (tool,
-    /// command, cwd) determines the whole plan within one run. The fingerprint
-    /// test `a_command_fingerprint_covers_the_command_the_cwd_and_the_environment`
-    /// pins that.
+    /// **A command that runs in a shell is named with it**,
+    /// `<command> // in <directory> // <shell>`, because the same text is a
+    /// different program in another shell. The route is not a function of the
+    /// text and the directory: which shell this machine has, and whether the
+    /// repository leaves a `git` to run without one, can both change under a
+    /// grant that outlives the process. The command stands as the model typed
+    /// it: a grant is shown, and searched for the secrets in it
+    /// (`crate::trace::mask_secrets`), by readers that would have to undo any
+    /// quoting put on it here.
+    ///
+    /// The older key was `<command> in <directory>` whatever ran it, and a
+    /// grant still in that form is about a command that runs in **no** shell,
+    /// whose key it still is; one given for `/bin/sh` matches nothing, and the
+    /// person is asked again. `//` holds that for every string: an older key
+    /// ends in ` in ` and a canonical path, which never has one, and after
+    /// every ` in ` of this key there is one. Nor do two commands share a key:
+    /// the last `//` before the shell's is where the directory begins.
+    ///
+    /// The environment is the one part of the plan not named: it is a function
+    /// of the process's own.
     pub fn target(&self) -> String {
         match self {
             Self::Mutation(plan) => plan.target().to_string_lossy().into_owned(),
-            Self::Command(plan) => format!("{} in {}", plan.command(), plan.cwd().display()),
+            Self::Command(plan) => match plan.shell_line() {
+                Some(shell) => format!(
+                    "{} // in {} // {shell}",
+                    plan.command(),
+                    plan.cwd().display()
+                ),
+                None => format!("{} in {}", plan.command(), plan.cwd().display()),
+            },
             // The file it resolved, for the reason a mutation's is.
             Self::Read(plan) => plan.target.to_string_lossy().into_owned(),
             Self::Mcp(plan) => plan.alias.clone(),
@@ -515,7 +568,12 @@ impl<'a> ProposedAction<'a> {
                     }
                 }
             }
-            Self::Command(plan) => format!("run `{}` in {}", plan.command(), plan.display_cwd()),
+            Self::Command(plan) => format!(
+                "run `{}`{} in {}",
+                plan.command(),
+                with_shell(plan),
+                plan.display_cwd()
+            ),
             Self::Read(plan) => match plan.tool {
                 "list_files" => format!("list the entries of `{}`", plan.display),
                 "glob_files" => format!(
@@ -566,8 +624,9 @@ impl<'a> ProposedAction<'a> {
                 plan.display()
             ),
             Self::Command(plan) => format!(
-                "allow every future run of exactly `{}` in {} for the rest of this session",
+                "allow every future run of exactly `{}`{} in {} for the rest of this session",
                 plan.command(),
+                with_shell(plan),
                 plan.display_cwd()
             ),
             // The grant is this tool at this path, whatever else the call
@@ -606,6 +665,7 @@ impl<'a> ProposedAction<'a> {
             Self::Mutation(plan) => ApprovalSubject::Path(plan.display().to_string()),
             Self::Command(plan) => ApprovalSubject::Command {
                 command: plan.command().to_string(),
+                shell: plan.shell().map(|shell| shell.into_owned()),
                 cwd: plan.display_cwd().to_string(),
             },
             Self::Read(plan) => ApprovalSubject::Call(plan.argument.clone()),
@@ -658,6 +718,13 @@ impl<'a> ProposedAction<'a> {
             )),
         }
     }
+}
+
+/// ` with /bin/bash`, for a sentence about a command that runs in a shell.
+fn with_shell(plan: &CommandPlan) -> String {
+    plan.shell()
+        .map(|shell| format!(" with {shell}"))
+        .unwrap_or_default()
 }
 
 // ---------------------------------------------------------------------------
@@ -764,9 +831,14 @@ pub enum ApprovalSubject {
     /// A file or folder, by the workspace-relative name the user and the model
     /// both use ([`MutationPlan::display`]).
     Path(String),
-    /// A command exactly as it would run, and the directory it would run in,
-    /// named the way the always-scope names it ([`CommandPlan::display_cwd`]).
-    Command { command: String, cwd: String },
+    /// A command exactly as it would run, the shell it would run in -- `None`
+    /// for one that runs in none -- and the directory, named the way the
+    /// always-scope names it ([`CommandPlan::display_cwd`]).
+    Command {
+        command: String,
+        shell: Option<String>,
+        cwd: String,
+    },
     /// A call as upstream's question names one that is neither a change nor
     /// a command: its one label argument -- a read's path, a search's
     /// pattern -- as the model wrote it, shown after the request's tool
@@ -1486,6 +1558,30 @@ impl PermissionSession {
         }
     }
 
+    /// The saved-session rules as they stand now: `None` for a session that
+    /// keeps none, and in full access, which consults none.
+    fn saved_rules(&self) -> Result<Option<super::session_rules::State>, String> {
+        match &self.session_rules {
+            Some(path) if self.mode() != PermissionMode::Yolo => {
+                super::session_rules::load(path).map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Which reads would go ahead now with nobody asked and nothing refused,
+    /// for what xfx may name to the model without being asked for it. `None`
+    /// when the saved-session rules do not read, which refuses every read.
+    pub(crate) fn unasked_reads(&self) -> Option<impl Fn(&ReadPlan) -> bool + '_> {
+        let saved = self.saved_rules().ok()?.unwrap_or_default();
+        Some(move |plan: &ReadPlan| {
+            matches!(
+                self.evaluate(ProposedAction::Read(plan)),
+                PolicyDecision::Allow { .. }
+            ) && !plan.denied_by(&saved)
+        })
+    }
+
     /// Evaluates `action` and, when a human is needed, asks one.
     ///
     /// Never returns [`PolicyDecision::Prompt`]: by the time this returns, the
@@ -1497,25 +1593,20 @@ impl PermissionSession {
     /// no sentence to carry and says so with `feedback: None`.
     pub fn decide_with_feedback(&mut self, action: ProposedAction<'_>) -> Decided {
         self.sync_grants();
-        // The saved-session rules as they stand now. A store that cannot be
-        // read refuses the call, as upstream's failed snapshot fails it: a
-        // deny the person saved must not lapse because its file broke.
-        let saved = match &self.session_rules {
-            Some(path) if self.mode() != PermissionMode::Yolo => {
-                match super::session_rules::load(path) {
-                    Ok(state) => Some(state),
-                    Err(reason) => {
-                        return Decided {
-                            decision: PolicyDecision::Deny {
-                                cause: DenyCause::SavedSessionRule,
-                                reason,
-                            },
-                            feedback: None,
-                        }
-                    }
+        // A store that cannot be read refuses the call, as upstream's failed
+        // snapshot fails it: a deny the person saved must not lapse because
+        // its file broke.
+        let saved = match self.saved_rules() {
+            Ok(saved) => saved,
+            Err(reason) => {
+                return Decided {
+                    decision: PolicyDecision::Deny {
+                        cause: DenyCause::SavedSessionRule,
+                        reason,
+                    },
+                    feedback: None,
                 }
             }
-            _ => None,
         };
         match self.evaluate_with(action, saved.as_ref()) {
             PolicyDecision::Prompt => self.ask(action),
@@ -1551,8 +1642,29 @@ impl PermissionSession {
                     "a configured permission rule asks before `{tool}` on `{target}`, and this run has no approval channel; rerun in a terminal, or change the rule"
                 )
             } else {
+                // Only what works for this action: what `--auto` would do is
+                // asked of the check it would make.
+                let instead = match (action, action.auto_admission()) {
+                    (ProposedAction::Command(_), Ok(())) => {
+                        "rerun in a terminal, or use --auto, which runs recognized read-only commands like this one"
+                    }
+                    (ProposedAction::Command(plan), Err(_))
+                        if super::allowlist::admits_exactly(plan.command()) =>
+                    {
+                        "rerun in a terminal to be asked, or first allow exactly this command with `/allowlist add command <command>`; --auto runs only recognized read-only commands, and this is not one"
+                    }
+                    (ProposedAction::Command(_), Err(_)) => {
+                        "rerun in a terminal to be asked; --auto runs only recognized read-only commands, and this is not one"
+                    }
+                    (_, Ok(())) => {
+                        "rerun in a terminal, or use --auto for bounded workspace changes"
+                    }
+                    (_, Err(_)) => {
+                        "rerun in a terminal to be asked; --auto does not admit this either"
+                    }
+                };
                 format!(
-                    "`ask` mode needs an interactive approval for `{tool}` on `{target}`, and this run has no approval channel; rerun in a terminal, or use --auto for bounded workspace changes"
+                    "`ask` mode needs an interactive approval for `{tool}` on `{target}`, and this run has no approval channel; {instead}"
                 )
             };
             return Decided {

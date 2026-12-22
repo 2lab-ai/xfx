@@ -23,10 +23,10 @@ until shown Edited.
 until gone Generating (
 snap edited
 key C-o
-until shown full detail
+until shown esc close
 snap full
 wire full
 key C-o
-until gone full detail
+until gone esc close
 snap closed
 gwlog
