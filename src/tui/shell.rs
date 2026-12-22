@@ -12046,7 +12046,8 @@ impl Shell {
         Ok(image)
     }
 
-    /// Puts `image`'s badge into the draft at the caret, the image behind it,
+    /// Puts `image`'s badge into the draft at the caret, a space after it
+    /// ([`super::editor::Editor::badge_takes_space`]), the image behind it,
     /// and spends its number. `false` when the composer has no room for the
     /// badge, which spends nothing and removes the copy made for `image`
     /// ([`Self::discard_copy`]).
@@ -12061,15 +12062,21 @@ impl Shell {
             return false;
         };
         let image = std::sync::Arc::new(image);
-        let kind = EntityKind::Image {
-            token: std::sync::Arc::from(crate::image::token(id)),
-            image: std::sync::Arc::clone(&image),
+        let mut text = crate::image::badge(id);
+        let spaced = self.editor.badge_takes_space(text.len());
+        let badge = Span {
+            start: 0,
+            end: text.len(),
+            kind: EntityKind::Image {
+                token: std::sync::Arc::from(crate::image::token(id)),
+                image: std::sync::Arc::clone(&image),
+                spaced,
+            },
         };
-        if self
-            .editor
-            .insert_entity(&crate::image::badge(id), kind)
-            .is_none()
-        {
+        if spaced {
+            text.push(' ');
+        }
+        if self.editor.insert_with_entities(&text, &[badge]).is_none() {
             self.discard_copy(&image);
             return false;
         }
@@ -12180,6 +12187,7 @@ impl Shell {
                 kind: EntityKind::Image {
                     token: std::sync::Arc::from(crate::image::token(id)),
                     image: std::sync::Arc::new(image),
+                    spaced: false,
                 },
             });
             cut = word.range.end;
@@ -12241,6 +12249,21 @@ impl Shell {
         if !paste::fits(draft, self.editor.retained(), replacement.len()) {
             unmade(self, &spans);
             return;
+        }
+        // A paste that ends in a badge takes a space after it, as
+        // [`Self::attach`]'s does (`separateTrailingImage`,
+        // `input_paste_runtime.zig:88-99@1790ba8e6`).
+        let ends = spans
+            .last()
+            .is_some_and(|span| span.end == replacement.len())
+            && self.editor.badge_takes_space(replacement.len())
+            && paste::fits(draft, self.editor.retained(), replacement.len() + 1);
+        if let Some(EntityKind::Image { spaced, .. }) = spans.last_mut().map(|span| &mut span.kind)
+        {
+            *spaced = ends;
+        }
+        if ends {
+            replacement.push(' ');
         }
         if consume {
             self.take_draft();
@@ -12353,6 +12376,7 @@ impl Shell {
             let kind = EntityKind::Image {
                 token: std::sync::Arc::from(crate::image::token(id)),
                 image: std::sync::Arc::new(image),
+                spaced: false,
             };
             let placed = self
                 .editor
@@ -12431,6 +12455,7 @@ impl Shell {
                     EntityKind::Image {
                         token: std::sync::Arc::from(crate::image::token(id)),
                         image: std::sync::Arc::new(renamed),
+                        spaced: span.spaced(),
                     }
                 }
                 _ => {
@@ -13340,6 +13365,11 @@ impl Shell {
                 }
             }
         }
+        // The space after a badge, typed: the draft has it already.
+        if character == ' ' && self.editor.after_own_space() {
+            self.claim_badge_space();
+            return;
+        }
         let mut encoded = [0u8; 4];
         let typed = character.encode_utf8(&mut encoded);
         // **Against the prompt's budget, not the composer's.** What the draft
@@ -13379,6 +13409,13 @@ impl Shell {
             }
             self.amended(Some(delta));
         }
+    }
+
+    /// The person put in the space a badge already has after it: the text stays
+    /// as it is and the space is theirs ([`super::editor::Editor::claim_space`]).
+    fn claim_badge_space(&mut self) {
+        self.editor.claim_space();
+        self.moved();
     }
 
     /// A paste whose end marker shared its delivery with more input
@@ -13442,11 +13479,13 @@ impl Shell {
         // there would outlive the query, so a path pasted into it is the words
         // it is (`modelPickerBorrowsComposer`, `input_paste_runtime.zig:355-364`, `:370-377`).
         let borrowed = self.model_draft.is_some() || self.model_menu.is_some();
-        let pasted =
-            self.paste
-                .finish_with(self.editor.text().len(), self.editor.retained(), |text| {
-                    !borrowed && image_paths::any(text)
-                });
+        let after_space = self.editor.after_own_space();
+        let pasted = self.paste.finish_with(
+            self.editor.text().len(),
+            self.editor.retained(),
+            after_space,
+            |text| !borrowed && image_paths::any(text),
+        );
         match pasted {
             Pasted::Paths(text) => self.paste_paths(&text),
             Pasted::Refused(Refusal::Oversized) => self.over_budget(),
@@ -13454,6 +13493,7 @@ impl Shell {
                 self.notice = Some(PASTE_UNNUMBERED);
                 self.render.request(Reason::Footer);
             }
+            Pasted::Inline(text) if after_space && text == " " => self.claim_badge_space(),
             Pasted::Inline(text) => {
                 // An empty paste is not an edit: asking for a frame and
                 // re-solving the band for a composer nobody changed is the
@@ -52823,7 +52863,7 @@ mod tests {
                 "attached image: shot.png"
             ))
         );
-        assert_eq!(shell.editor.text(), "[Image 1]");
+        assert_eq!(shell.editor.text(), "[Image 1] ");
         assert_eq!(attached_ids(&shell), [1]);
         // Nothing went to the runtime: an attachment waits for its prompt.
         assert!(shell.sent.try_recv().is_err());
@@ -52839,6 +52879,138 @@ mod tests {
             shell.route_bytes(line);
         }
         assert_eq!(attached_ids(&shell), [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn a_badge_has_a_space_after_it_unless_the_draft_or_the_paste_has_one() {
+        // `imageSeparatorNeeded` (`registered_entities.zig:789-794@1790ba8e6`)
+        // and `a paste that ends in an image gets the space only where text
+        // would touch it` (`input_paste_runtime.zig:101-121`).
+        for (paste, draft, after) in [
+            ("shot.png", "", "[Image 1] "),
+            ("shot.png", "tail", "[Image 1] tail"),
+            ("shot.png", " tail", "[Image 1] tail"),
+            ("shot.png ", "", "[Image 1] "),
+            ("shot.png,", "", "[Image 1],"),
+            ("shot.png and shot.png", "", "[Image 1] and [Image 2] "),
+        ] {
+            let mut shell = attaching();
+            shell.route_bytes(draft.as_bytes());
+            shell.route_bytes(b"\x01");
+            pasted(&mut shell, paste);
+            assert_eq!(shell.editor.text(), after, "{paste:?} before {draft:?}");
+        }
+        // `/image` and the clipboard ask the same question at the caret.
+        let mut shell = attaching();
+        shell.route_bytes(b"tail\x01");
+        shell.image("shot.png");
+        assert_eq!(shell.editor.text(), "[Image 1] tail");
+        shell.route_bytes(b"x");
+        assert_eq!(shell.editor.text(), "[Image 1] xtail");
+    }
+
+    #[test]
+    fn a_space_typed_or_pasted_after_a_badges_own_space_is_that_space_once() {
+        // `claimAutoSeparator` and `textToPasteAt`
+        // (`registered_entities.zig:573-604@1790ba8e6`).
+        let mut shell = attaching();
+        shell.image("shot.png");
+        // Moving away and back, or typing and taking it back, keeps it.
+        shell.route_bytes(b"\x1b[D\x1b[Cx\x7f");
+        assert_eq!(shell.editor.text(), "[Image 1] ");
+        shell.route_bytes(b" ");
+        assert_eq!(shell.editor.text(), "[Image 1] ");
+        shell.route_bytes(b" ");
+        assert_eq!(shell.editor.text(), "[Image 1]  ");
+        // A paste's first space is the same space, and the badge keeps it.
+        let mut shell = attaching();
+        shell.image("shot.png");
+        pasted(&mut shell, " and more");
+        assert_eq!(shell.editor.text(), "[Image 1] and more");
+        shell.route_bytes(b"\x1f");
+        assert_eq!(shell.editor.text(), "[Image 1] ");
+        pasted(&mut shell, " shot.png");
+        assert_eq!(shell.editor.text(), "[Image 1] [Image 2] ");
+        // A paste of the space alone makes it the person's.
+        pasted(&mut shell, " ");
+        assert_eq!(shell.editor.text(), "[Image 1] [Image 2] ");
+        shell.route_bytes(b" ");
+        assert_eq!(shell.editor.text(), "[Image 1] [Image 2]  ");
+        // Over a selection a space is a space.
+        let mut shell = attaching();
+        shell.image("shot.png");
+        assert!(shell.editor.select_all());
+        shell.route_bytes(b" ");
+        assert_eq!(shell.editor.text(), " ");
+    }
+
+    #[test]
+    fn deleting_a_badge_takes_its_own_space_unless_words_would_touch() {
+        // `deleting an image takes its separator only where nothing would then
+        // touch` (`registered_entities.zig:949-985@1790ba8e6`): Backspace after
+        // the space and at the badge's end, Delete at its start, and the word
+        // deletions there.
+        const HOME: &[u8] = b"\x01";
+        for (before, after, left) in [
+            ("", "tail", "tail"),
+            ("look ", "tail", "look tail"),
+            ("look:", "tail", "look: tail"),
+            ("look:", "", "look:"),
+        ] {
+            for (name, keys) in [
+                ("backspace at its end", &b"\x1b[D\x7f"[..]),
+                ("alt-backspace at its end", b"\x1b[D\x1b\x7f"),
+                ("delete at its start", b"\x1b[D\x1b[D\x1b[3~"),
+                ("alt-d at its start", b"\x1b[D\x1b[D\x1bd"),
+            ] {
+                let mut shell = attaching();
+                shell.route_bytes(after.as_bytes());
+                shell.route_bytes(HOME);
+                shell.route_bytes(before.as_bytes());
+                shell.image("shot.png");
+                assert_eq!(shell.editor.text(), format!("{before}[Image 1] {after}"));
+                shell.route_bytes(keys);
+                assert_eq!(shell.editor.text(), left, "{name}");
+                assert!(attached_ids(&shell).is_empty(), "{name}");
+            }
+        }
+        // A space the person typed is theirs: Backspace takes it alone.
+        let mut shell = attaching();
+        shell.image("shot.png");
+        shell.route_bytes(b" \x7f");
+        assert_eq!(shell.editor.text(), "[Image 1]");
+        assert_eq!(attached_ids(&shell), [1]);
+        // So is one that something else has moved away from its badge.
+        let mut shell = attaching();
+        shell.image("shot.png");
+        shell.route_bytes(b"\x1b[Dx\x1b[C\x7f");
+        assert_eq!(shell.editor.text(), "[Image 1]x");
+        // A yanked and a recalled badge bring theirs back.
+        let mut shell = attaching();
+        shell.image("shot.png");
+        shell.route_bytes(b"look\x15\x19\x01\x1b[3~");
+        assert_eq!(shell.editor.text(), "look");
+        shell.route_bytes(b"\x05\x15");
+        shell.image("shot.png");
+        shell.route_bytes(b"look\r");
+        let _ = shell.picks_up();
+        shell.work.finished_one();
+        shell.route_bytes(b"\x1b[A\x01\x1b[3~");
+        assert_eq!(shell.editor.text(), "look");
+    }
+
+    #[test]
+    fn a_badge_with_room_for_itself_alone_goes_in_without_the_space() {
+        // `image_commands.zig:318-323@1790ba8e6`.
+        let mut shell = attaching();
+        let room = "[Image 1]".len();
+        assert!(shell
+            .editor
+            .insert(&"x".repeat(editor::MAX_COMPOSER_BYTES - room))
+            .is_some());
+        shell.image("shot.png");
+        assert_eq!(attached_ids(&shell), [1]);
+        assert!(shell.editor.text().ends_with("[Image 1]"));
     }
 
     #[test]
@@ -52869,12 +53041,12 @@ mod tests {
     fn a_command_typed_after_the_badges_runs_with_the_badges_kept() {
         // `fx-image-40x120-two-attached.ansi`: `/img shot.png` and then
         // `/image shot.png` typed straight after its badge leave
-        // `┃ [Image 3][Image 4]` (`pendingImagesPrefixEnd`,
+        // `┃ [Image 3] [Image 4]` (`pendingImagesPrefixEnd`,
         // `input_submit_runtime.zig:718-736`).
         let mut shell = attaching();
         shell.route_bytes(b"/img shot.png\r");
         shell.route_bytes(b"/image shot.png\r");
-        assert_eq!(shell.editor.text(), "[Image 1][Image 2]");
+        assert_eq!(shell.editor.text(), "[Image 1] [Image 2] ");
         shell.document();
         // `fx-image-40x120-images-listed.ansi`: one notice, a row per image,
         // and the composer keeps what it had.
@@ -52888,7 +53060,7 @@ mod tests {
                 ""
             ]
         );
-        assert_eq!(shell.editor.text(), "[Image 1][Image 2] ");
+        assert_eq!(shell.editor.text(), "[Image 1] [Image 2] ");
         assert_eq!(attached_ids(&shell), [1, 2]);
         // A word after the badges that names no command is a prompt, and the
         // badges go with it.
@@ -52896,7 +53068,7 @@ mod tests {
         assert!(matches!(
             shell.picks_up(),
             TurnWork::Attached { prompt, images, .. }
-                if prompt == "[Image #1][Image #2] /nosuch" && images.len() == 2
+                if prompt == "[Image #1] [Image #2] /nosuch" && images.len() == 2
         ));
     }
 
@@ -52959,12 +53131,12 @@ mod tests {
         // included.
         shell.route_bytes(b"look ");
         pasted(&mut shell, "shot.png");
-        assert_eq!(shell.editor.text(), "look [Image 2]");
+        assert_eq!(shell.editor.text(), "look [Image 2] ");
         shell.route_bytes(b"\x7f");
         assert_eq!(
             shell.editor.text(),
             "look ",
-            "a backspace at a badge takes it whole"
+            "a backspace after a badge and its space takes both"
         );
         shell.document();
         shell.route_bytes(b"\x1f");
@@ -53004,16 +53176,16 @@ mod tests {
         let mut shell = attaching();
         pasted(&mut shell, "shot.png");
         shell.route_bytes(b"\x15\x19");
-        assert_eq!(shell.editor.text(), "[Image 2]");
+        assert_eq!(shell.editor.text(), "[Image 2] ");
         shell.route_bytes(b"\x1f");
-        assert_eq!(shell.editor.text(), "[Image 2]");
+        assert_eq!(shell.editor.text(), "[Image 2] ");
         assert_eq!(attached_ids(&shell), [2]);
         // A character typed after it is an entry of its own, and only it is
         // taken.
         shell.route_bytes(b"x");
-        assert_eq!(shell.editor.text(), "[Image 2]x");
+        assert_eq!(shell.editor.text(), "[Image 2] x");
         shell.route_bytes(b"\x1f");
-        assert_eq!(shell.editor.text(), "[Image 2]");
+        assert_eq!(shell.editor.text(), "[Image 2] ");
         assert_eq!(attached_ids(&shell), [2]);
     }
 
@@ -53025,17 +53197,17 @@ mod tests {
         let mut shell = attaching();
         pasted(&mut shell, "shot.png");
         shell.route_bytes(b"\x15\x19\x19");
-        assert_eq!(shell.editor.text(), "[Image 2][Image 3]");
+        assert_eq!(shell.editor.text(), "[Image 2] [Image 3] ");
         assert_eq!(attached_ids(&shell), [2, 3]);
         shell.route_bytes(b"\r");
         assert_eq!(
             sent_with_images(&mut shell),
-            ("[Image #2][Image #3]".to_string(), vec![2, 3])
+            ("[Image #2] [Image #3]".to_string(), vec![2, 3])
         );
         shell.work.finished_one();
         pasted(&mut shell, "shot.png");
         shell.route_bytes(b"\x01\x0b\x19");
-        assert_eq!(shell.editor.text(), "[Image 5]");
+        assert_eq!(shell.editor.text(), "[Image 5] ");
         assert_eq!(attached_ids(&shell), [5]);
         // A kill spends no number; only a yank does.
         shell.route_bytes(b"\x15");
@@ -53074,7 +53246,7 @@ mod tests {
         let TurnWork::Attached { prompt, images, .. } = shell.picks_up() else {
             panic!("the images were not handed to the runtime");
         };
-        assert_eq!(prompt, "[Image #1][Image #2] what is in this image?");
+        assert_eq!(prompt, "[Image #1] [Image #2] what is in this image?");
         assert_eq!(
             images.iter().map(|image| image.id).collect::<Vec<_>>(),
             [1, 2]
@@ -53086,16 +53258,15 @@ mod tests {
         assert!(images
             .iter()
             .all(|image| &*image.bytes == crate::image::fixture::SHOT_PNG));
-        // Both badges are one run under one link to the file they name, and
-        // the text after them is outside it: `fx-image-40x120-sent.ansi`'s
-        // card is `\x1b[1m\x1b]8;;file://<scratch>/work/shot.png\x1b\\[Image
-        // 3][Image 4]\x1b]8;;\x1b\\ what is in this image?`.
+        // Each badge is a link to the file it names, and the space between
+        // them and the text after them are outside it.
         let uri = crate::tui::hyperlink::file_uri(&images[0].path).expect("a resolved path");
         assert!(uri.ends_with("/shot.png"), "{uri}");
         assert_eq!(
             shell.document(),
             card(&format!(
-                "\x1b]8;;{uri}\x1b\\[Image 1][Image 2]\x1b]8;;\x1b\\ what is in this image?"
+                "\x1b]8;;{uri}\x1b\\[Image 1]\x1b]8;;\x1b\\ \x1b]8;;{uri}\x1b\\[Image 2]\
+                 \x1b]8;;\x1b\\ what is in this image?"
             ))
         );
         assert!(shell.editor.is_empty());
@@ -53286,7 +53457,7 @@ mod tests {
         assert_eq!(attached_ids(&shell), [1]);
         assert_eq!(
             shell.editor.text(),
-            format!("{} and [Image 1]", outside.display())
+            format!("{} and [Image 1] ", outside.display())
         );
         assert_eq!(
             squeezed(&shell.document()),
@@ -53367,7 +53538,7 @@ mod tests {
         let mut shell = attaching();
         rule_table(&mut shell, "read", &[("*", "ask")]);
         pasted(&mut shell, "shot.png");
-        assert_eq!(shell.editor.text(), "[Image 1]");
+        assert_eq!(shell.editor.text(), "[Image 1] ");
         assert_eq!(attached_ids(&shell), [1]);
         assert!(shell.document().is_empty());
     }
@@ -53382,7 +53553,7 @@ mod tests {
         shell.route_bytes(b"\x15");
         shell.route_bytes(b"/img ");
         pasted(&mut shell, "shot.png");
-        assert_eq!(shell.editor.text(), "[Image 2]");
+        assert_eq!(shell.editor.text(), "[Image 2] ");
         assert_eq!(attached_ids(&shell), [2]);
         // With no image the prefix is the words it is.
         shell.route_bytes(b"\x15");
@@ -53391,7 +53562,7 @@ mod tests {
         // And after a word, a pasted `/image` is not a command.
         shell.route_bytes(b"\x15");
         pasted(&mut shell, "see /image shot.png");
-        assert_eq!(shell.editor.text(), "see /image [Image 3]");
+        assert_eq!(shell.editor.text(), "see /image [Image 3] ");
     }
 
     #[test]
@@ -53560,7 +53731,7 @@ mod tests {
             written.is_empty(),
             "a pasted image wrote a notice: {written:?}"
         );
-        assert_eq!(shell.editor.text(), "look [Image 1]");
+        assert_eq!(shell.editor.text(), "look [Image 1] ");
         let name =
             crate::image::snapshot_name(1, &crate::image::digest(crate::image::fixture::SHOT_PNG));
         shell.route_bytes(b" /images\r");

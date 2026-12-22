@@ -13198,7 +13198,7 @@ fn paste_reads_the_clipboard_through_the_tool_on_the_path_and_badges_it() {
     on_screen(&session, (40, 120), &["\u{2503} [Image 1]"], &[]);
     // Ctrl-V is the same read, at the caret.
     session.type_bytes(&[0x16]);
-    on_screen(&session, (40, 120), &["\u{2503} [Image 1][Image 2]"], &[]);
+    on_screen(&session, (40, 120), &["\u{2503} [Image 1] [Image 2]"], &[]);
     session.type_bytes(b" /images\r");
     on_screen(
         &session,

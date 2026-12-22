@@ -272,6 +272,7 @@ impl Editor {
         for span in &placed {
             self.entities.register(span.clone());
         }
+        self.disown_missing_spaces();
         Some(Delta::new(
             at,
             removed,
@@ -282,6 +283,36 @@ impl Editor {
             self.cursor,
             DeltaKind::Ordinary,
         ))
+    }
+
+    /// A badge owns the space after it only while there is one: a kill can
+    /// take the badge and leave its space, and what a yank puts back then has
+    /// none of its own (`kill_ring.zig:484,516@1790ba8e6`).
+    fn disown_missing_spaces(&mut self) {
+        let text = self.text.as_bytes();
+        self.entities.keep_spaces(|at| text.get(at) == Some(&b' '));
+    }
+
+    /// Whether a badge `len` bytes long going in at the caret takes a space
+    /// after it (`imageSeparatorNeeded`,
+    /// `registered_entities.zig:789-794@1790ba8e6`): not in front of white
+    /// space, and not when only the badge fits.
+    pub(crate) fn badge_takes_space(&self, len: usize) -> bool {
+        let at = self.selection().map_or(self.cursor, |range| range.end);
+        !self.text[at..].starts_with(|c: char| c.is_ascii_whitespace())
+            && self.can_insert(len.saturating_add(1))
+    }
+
+    /// Whether the caret is right after a badge's own space: a space put in
+    /// there is that one (`claimAutoSeparator`, `textToPasteAt`,
+    /// `registered_entities.zig:573-594@1790ba8e6`).
+    pub(crate) fn after_own_space(&self) -> bool {
+        self.selection().is_none() && self.entities.spaced_before(self.cursor).is_some()
+    }
+
+    /// The person typed that space: it is theirs, and the next is a second.
+    pub(crate) fn claim_space(&mut self) {
+        self.entities.claim_space(self.cursor);
     }
 
     /// Whether [`Self::insert`] would take `len` bytes at the caret now --
@@ -395,6 +426,7 @@ impl Editor {
         // summary on the screen standing for nothing
         // (`super::shell::Shell::recall`).
         self.entities = entities;
+        self.disown_missing_spaces();
         self.cursor = self.text.len();
         self.anchor = None;
         // The text under the caret is a different text, so a column remembered
@@ -521,8 +553,21 @@ impl Editor {
             // The two that are not kills: what a `Backspace` or a `Delete`
             // takes does **not** go to the kill ring, so `C-y` still yanks the
             // last thing that was really killed (`kill_ring.zig:86-116`).
-            Action::Backspace => self.delete(self.left(), self.cursor, DeltaKind::Ordinary),
-            Action::Delete => self.delete(self.cursor, self.right(), DeltaKind::Ordinary),
+            Action::Backspace => {
+                let (start, end) = match self.entities.spaced_before(self.cursor) {
+                    Some(span) => (span.start, self.cursor),
+                    None => self
+                        .whole_unit(Direction::Backward)
+                        .unwrap_or((before(&self.text, self.cursor), self.cursor)),
+                };
+                self.delete(start, end, DeltaKind::Ordinary)
+            }
+            Action::Delete => {
+                let (start, end) = self
+                    .whole_unit(Direction::Forward)
+                    .unwrap_or((self.cursor, after(&self.text, self.cursor)));
+                self.delete(start, end, DeltaKind::Ordinary)
+            }
             Action::DeleteWordLeft => self.delete(
                 self.outside(self.word_left(), Direction::Backward),
                 self.cursor,
@@ -532,13 +577,19 @@ impl Editor {
             // `deletionState`, not the kill ring (`app_input_runtime.zig:475-485`),
             // so what it takes is not what `C-y` yanks.
             Action::DeleteWordRight => {
-                self.delete(self.cursor, self.word_move_right(), DeltaKind::Ordinary)
+                let (start, end) = self
+                    .whole_unit(Direction::Forward)
+                    .unwrap_or((self.cursor, self.word_move_right()));
+                self.delete(start, end, DeltaKind::Ordinary)
             }
             // Alt-Backspace: a deletion by word characters, not `C-w`'s kill
             // (`delete_word_left` through `deletionState`,
             // `app_input_runtime.zig:454-465`).
             Action::DeleteWordBackward => {
-                self.delete(self.word_move_left(), self.cursor, DeltaKind::Ordinary)
+                let (start, end) = self
+                    .whole_unit(Direction::Backward)
+                    .unwrap_or((self.word_move_left(), self.cursor));
+                self.delete(start, end, DeltaKind::Ordinary)
             }
             // `C-k` is the kill everywhere a menu is not up, and a menu is the
             // session's to know about (`super::shell`).
@@ -955,6 +1006,19 @@ impl Editor {
         self.entities
             .step_over(self.cursor, Direction::Forward)
             .unwrap_or_else(|| after(&self.text, self.cursor))
+    }
+
+    /// What deleting the unit beside the caret takes: all of it, and the space
+    /// a badge owns, unless that space is all that keeps the words on its two
+    /// sides apart (`atomicDeleteEnd`,
+    /// `registered_entities.zig:693-713@1790ba8e6`).
+    fn whole_unit(&self, direction: Direction) -> Option<(usize, usize)> {
+        let span = self.entities.unit(self.cursor, direction)?;
+        let text = self.text.as_bytes();
+        let word = |at: usize| text.get(at).is_some_and(|byte| !byte.is_ascii_whitespace());
+        let joins = span.start.checked_sub(1).is_some_and(word) && word(span.end + 1);
+        let end = span.end + usize::from(span.spaced() && !joins);
+        Some((span.start, end))
     }
 
     /// `at`, pushed out of any unit it is inside, the way the motion was going.
@@ -1842,6 +1906,7 @@ mod tests {
             .insert_entity(
                 &crate::image::badge(id),
                 EntityKind::Image {
+                    spaced: false,
                     token: std::sync::Arc::from(crate::image::token(id)),
                     image: std::sync::Arc::new(image),
                 },
