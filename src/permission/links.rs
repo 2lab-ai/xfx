@@ -276,21 +276,6 @@ impl ControlFiles {
         if let Some(because) = project_control_file(target) {
             return Some(because);
         }
-        // By its place, whatever is there: what the file tools let past the
-        // `.xfx` on its path is always asked about.
-        if let Some(home) = self
-            .homes
-            .iter()
-            .filter_map(|profile| profile.parent())
-            .find(|home| is_profile_file(target, home))
-        {
-            return Some(format!(
-                "`{}` is one of xfx's own files",
-                home.join(crate::config::PROFILE_DIR_NAME)
-                    .join(target.file_name()?)
-                    .display()
-            ));
-        }
         let unchecked = |why: &str| {
             format!("xfx could not check whether this is one of its own permission files ({why})")
         };
@@ -302,6 +287,14 @@ impl ControlFiles {
             .iter()
             .find(|(lead, _)| chain.reached_by(lead))
             .map(|(_, because)| because.clone())
+            // By its place, whatever is there: what the file tools let past
+            // the `.xfx` on its path is always asked about.
+            .or_else(|| {
+                let mut homes = self.homes.iter().filter_map(|profile| profile.parent());
+                homes
+                    .any(|home| is_profile_file(target, home))
+                    .then(|| format!("`{}` is one of xfx's own files", target.display()))
+            })
             .or_else(|| self.unchecked.as_deref().map(unchecked))
     }
 
