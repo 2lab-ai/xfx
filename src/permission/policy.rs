@@ -1968,8 +1968,8 @@ mod tests {
     fn auto_does_not_change_a_login_or_git_configuration_file_in_any_root() {
         // Upstream sends these to its reviewer even inside a root
         // (`sensitiveAutoWriteTarget`, `tool_admission.zig:679-693`). xfx's
-        // auto has no reviewer, so "review" is a refusal: the user can still
-        // approve it in `ask`. Without this, `/workspace add ~` would let auto
+        // auto has no reviewer, so "review" is the person's, and a refusal with
+        // nobody to ask, as here. Without this, `/workspace add ~` would let auto
         // rewrite `~/.zshrc`, which upstream never does unreviewed. xfx's list
         // goes on past upstream's to the rest of the same kind.
         let session = PermissionSession::new(PermissionMode::Auto);

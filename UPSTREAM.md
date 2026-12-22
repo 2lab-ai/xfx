@@ -130,12 +130,15 @@ Each of these is a decision, not an omission.
    `model`, `permission_mode`, `max_agent_steps`, and the two the llmux backend
    added, `backend` and `llmux_url` -- which are the keys its runtime actually
    consumes. An unread key is not configuration; it is decoration.
-9. **The default permission mode asks for less.** Upstream's `auto` runs
-   "routine understood development actions" directly and gives an unresolved
-   sensitive action one bounded automatic review (`README.md:96-98`). xfx's
-   `auto` admits a reporting-only command grammar that cannot compile or run
-   project code, has no automatic review, and never widens itself. Narrower is
-   the right direction to be wrong in for a port with no sandbox.
+9. **The default permission mode asks you, where upstream asks a model.**
+   Upstream's `auto` runs routine work such as edits and tests directly and
+   sends the rest to a reviewing model (`README.md:33@v0.0.21`). xfx has no
+   reviewer and no sandbox. Its `auto` runs by itself only reads, bounded
+   workspace writes and a grammar of reporting commands that cannot compile or
+   run project code, and puts the rest to the person, tests included, with the
+   question of `ask` and why it asks -- as upstream does when its review gives
+   no decision (`promptUnavailableReview`, `tool_admission.zig:1484@v0.0.21`).
+   With nobody to ask it refuses.
 10. **The version line names the build.** Upstream's `--version` and `-v`
     print the bare version with no program name (`tests/e2e/cli.test.ts:441-452`)
     and its welcome line says `v<version>`. xfx says llmux's line everywhere it

@@ -52,6 +52,10 @@ upstream `fx`.** What is and is not implemented lives in
 
 ### Changed
 
+- `auto`, the default mode, asks you instead of refusing. What it does not run by
+  itself, such as your tests, is the question `ask` puts, with a line that says
+  why, so a `/goal` can finish in the default mode. It runs nothing new by
+  itself, and with no terminal to ask on it still refuses.
 - `xfx ask --json` writes `assistant_restarted` when an answer was cut and starts
   over. Its `discarded` is the text to drop. `final` holds only the whole answer.
 - A turn has no step limit unless `max_agent_steps` or `XFX_MAX_AGENT_STEPS`

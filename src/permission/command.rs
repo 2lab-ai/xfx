@@ -4,8 +4,8 @@
 //! argument vector whose effects are read-only and recoverable? If yes, the
 //! answer carries the argv, and execution never involves a shell at all --
 //! nothing re-parses the string, so nothing in it can be re-interpreted. If no,
-//! the answer names the *effect* that stopped it, so `auto` can refuse with a
-//! reason a model can act on and a human can judge
+//! the answer names the *effect* that stopped it, so `auto` can ask, or refuse,
+//! with a reason a model can act on and a human can judge
 //! (`vercel-labs/fx@580a0c5d src/core/shell_command/command_effect.zig:249-262`,
 //! `:306-355`).
 //!
