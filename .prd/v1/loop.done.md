@@ -43,3 +43,15 @@ First units of the slice that #129 carries. Each was reviewed on its own branch 
 ### Round section
 
 These three close the slice that #129 carries. The hosted result at its head is recorded with V1-MERGE.
+
+## R5 — closed units, second slice
+
+### Closed rows
+
+| ID | Status | Scope | Verification Evidence | Last Measured |
+|---|---|---|---|---|
+| V1-DRAFT | ✅ | [Draft contract](../08-v1.md#draft-contract): unsent text over a crash, a quit and a session move | `44de8a102`, `6cfc302a9`, `c76c6052f`. Driven on the built binary: `kill -9`, hang-up, a second window, `/new`, `/resume`, a link, a wrong mode, bad JSON, a pipe. A disk that never answers held no key: median 2.4 ms, longest 20 ms. Two security reviews. One found that text was lost when the new session's folder could not be opened, which is fixed. Its later point about a text saved twice did not reproduce, and the test that shows it stays. | 2026-12-23 |
+
+### Round section
+
+First unit of the slice after #129.

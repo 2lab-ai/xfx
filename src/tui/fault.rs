@@ -114,6 +114,10 @@ pub(crate) enum Fault {
     /// a test can kill the process at exactly that moment and find no report
     /// (`crate::trace::write_report`).
     TraceBeforePublish,
+    /// A disk under the unsent drafts that never answers: their thread stops
+    /// at its first job for good, and no key and no exit may wait for it
+    /// (`super::drafts`).
+    DraftDisk,
 }
 
 impl Fault {
@@ -135,6 +139,7 @@ impl Fault {
             Self::RefusesFrames => "frame-refusal",
             Self::FullPaintReference => "full-paint-reference",
             Self::TraceBeforePublish => "trace-before-publish",
+            Self::DraftDisk => "draft-disk",
         }
     }
 }

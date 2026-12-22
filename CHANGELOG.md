@@ -14,6 +14,8 @@ upstream `fx`.** What is and is not implemented lives in
 - `/goal` and `xfx goal` keep working on a task until the model closes it, needs
   input or stops making progress, and say which it was. `xfx goal` takes the
   permission flags of `xfx ask`: `--auto`, `--full-access`, `--yolo`, `--add-dir`.
+- Text you typed and did not send comes back after a crash, a quit or a move to
+  another session. It is kept in a private file until it is sent or cleared.
 - A read or an edit of a file that is not there names up to five close names in
   the same folder.
 - The model is told how to work and where: xfx's own short instructions, then the

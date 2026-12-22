@@ -88,6 +88,7 @@ use super::bridge::{
 use super::clipboard_image::ClipboardReads;
 use super::compaction::{self, Compaction};
 use super::copy::Copies;
+use super::drafts::{Drafts, Holder, Look};
 use super::edit_history::{Delta, EditHistory};
 use super::editor::{self, Editor, Lent, Step as EditorStep};
 use super::effort_menu::{self, EffortAction, EffortMenu};
@@ -1343,9 +1344,16 @@ pub(crate) struct Shell {
     /// (`history_slash_recall_until_edit`, `picker_state.zig:451-466`) -- so
     /// the next `Up` goes on walking rather than moving a menu's mark.
     recalled_slash: bool,
-    draft_dirty: bool,
-    draft_last_saved: Option<Instant>,
-    draft_binding: Option<(std::path::PathBuf, crate::session::SessionId)>,
+    /// Counts every change of the composer's text ([`Self::edited`]).
+    draft_revision: u64,
+    /// The unsent text's file, and the thread that keeps it
+    /// ([`super::drafts`]).
+    drafts: Drafts,
+    /// Prompts that could not be sent, until the composer is the person's to
+    /// take them ([`Self::give_back_prompt`]).
+    given_back: VecDeque<HistoryEntry>,
+    /// The prompt of the turn in hand, as the composer held it.
+    turn_prompt: Option<HistoryEntry>,
     /// A Super+X whose clipboard write has not answered yet: its number and
     /// the draft and selection it was made against. The text leaves the draft
     /// only once the clipboard has it, and only if the draft is still what it
@@ -2120,6 +2128,9 @@ struct WaitingPrompt {
     /// Upstream would have queued it at once rather than hold it as a
     /// pending submission ([`Shell::take_status_moved_by_input`]).
     queued_at_once: bool,
+    /// The line as the composer held it, for the composer to have back if it
+    /// does not get through ([`Shell::give_back_prompt`]).
+    sent: Option<HistoryEntry>,
 }
 
 /// [`BadgeLinks`] for these images.
@@ -2726,9 +2737,10 @@ impl Shell {
             separator: None,
             model_draft: None,
             recalled_slash: false,
-            draft_dirty: false,
-            draft_last_saved: None,
-            draft_binding: None,
+            draft_revision: 0,
+            drafts: Drafts::new(None),
+            given_back: VecDeque::new(),
+            turn_prompt: None,
             pending_cut: None,
             cuts: 0,
             help_menu: None,
@@ -4524,6 +4536,11 @@ impl Shell {
             return;
         }
         self.full_transcript_sees(&event);
+        // The model has the prompt: whatever ends the turn now, sending it
+        // again would do its work again.
+        if matches!(event, UiEvent::Delta(_) | UiEvent::ToolStart { .. }) {
+            self.turn_prompt = None;
+        }
         match event {
             // A turn is running, which is what the row above the divider is
             // about. The clock is not read here: the *label* is this event's
@@ -4531,7 +4548,6 @@ impl Shell {
             // same clock every other row of the band is settled against
             // ([`Self::tick_activity`]).
             UiEvent::TurnStarted { submission } => {
-                self.bind_private_draft();
                 // Activity reads the model catalog at turn start when its
                 // refresh clock is due, including after a stopped turn.
                 let _ = self.note_catalog_activity(self.catalog_clock.now());
@@ -4589,6 +4605,7 @@ impl Shell {
                     estimate,
                     title,
                     card,
+                    sent,
                     ..
                 } = if self
                     .prompts
@@ -4601,6 +4618,7 @@ impl Shell {
                 };
                 self.tally.begin(Instant::now(), estimate);
                 self.turn_title = title;
+                self.turn_prompt = sent;
                 // The waiting prompt is delivered: its card goes into the
                 // document behind whatever the last turn still has to say,
                 // and its rows leave the band -- a stopped one's too, as
@@ -5126,6 +5144,7 @@ impl Shell {
                 } else {
                     (failure, summary)
                 };
+                let refused = failure.is_some();
                 match (failure, summary) {
                     // Upstream reports a request that failed as an error under
                     // `system` (`app_process_runtime.zig:58-63`).
@@ -5164,6 +5183,17 @@ impl Shell {
                 // Whichever way it went, the prompt this turn carried is no
                 // longer the one a later conclusion is about.
                 self.turn_title = None;
+                // One that failed before the model had written anything --
+                // the request, or the compaction in front of it -- never got
+                // through: it is the person's again, to send or to edit
+                // (`giveBack` with `answeredNothing`, `orchestrator.zig`,
+                // `vercel-labs/fx` v0.0.21).
+                let sent = self.turn_prompt.take();
+                if (refused || noted) && self.tally.output() == 0 {
+                    if let Some(prompt) = sent {
+                        self.give_back_prompt(prompt);
+                    }
+                }
                 // The gesture is **not** deferred with it. What the last Ctrl-C
                 // was about ended when the turn did, whatever is left to paint,
                 // and a session that kept remembering it would answer the
@@ -5218,7 +5248,6 @@ impl Shell {
             UiEvent::Resumed(replay) => {
                 self.close_sessions(true);
                 self.hydrate(replay, true);
-                self.restore_private_draft();
             }
             // A `/workspace` change reached the runtime: the directories it
             // put in force, when it did, and what it says either way.
@@ -11316,11 +11345,6 @@ impl Shell {
     /// `Fatal` on the way out is still an interrupted one, and a second reason
     /// arriving during the drain must not overwrite the one the user caused.
     fn leave_by(&mut self, why: Leaving) {
-        if self.draft_dirty {
-            self.persist_private_draft();
-            self.draft_dirty = false;
-            self.draft_last_saved = Some(Instant::now());
-        }
         self.leaving.get_or_insert(why);
         self.quit_usage();
     }
@@ -11510,15 +11534,8 @@ impl Shell {
     /// keystroke, and a row painted from a fresher read than the one that
     /// triggered it would show a number no frame was owed for.
     pub(crate) fn settle_band(&mut self, now: Instant) {
-        if self.draft_dirty
-            && self.draft_last_saved.is_none_or(|saved| {
-                now.saturating_duration_since(saved) >= Duration::from_millis(250)
-            })
-        {
-            self.persist_private_draft();
-            self.draft_dirty = false;
-            self.draft_last_saved = Some(now);
-        }
+        // The text not sent: what its thread said, and what it is owed.
+        self.settle_draft(now);
         // A copy finishing is another answer only the other thread produces.
         self.settle_copies();
         // And so is a clipboard image.
@@ -12478,11 +12495,8 @@ impl Shell {
     /// upstream's composer does when the admission fails
     /// (`input_submit_runtime.zig:872-874`).
     fn restore_draft(&mut self, before: DraftBefore) {
-        let DraftBefore { text, spans, next } = before;
-        let mut entities = Entities::new();
-        for span in spans {
-            entities.register(span);
-        }
+        let entities = before.entities();
+        let DraftBefore { text, next, .. } = before;
         self.edit_history.boundary();
         if self.editor.set_text(&text, entities) {
             self.images_next = next;
@@ -14182,9 +14196,7 @@ impl Shell {
         // The blocks go with the text, because they are runs of it: the
         // composer's own `take` clears them (`super::editor::Editor::take`), so
         // there is no second call site that has to remember to.
-        let draft = self.editor.take();
-        self.remove_private_draft();
-        draft
+        self.editor.take()
     }
 
     /// Throws the draft away, if there is one.
@@ -14594,6 +14606,9 @@ impl Shell {
                 // on its hint row. The row above the divider is about the turn
                 // the runtime is *running*, so it waits for the runtime to say
                 // that this one is (`UiEvent::TurnStarted`).
+                // The composer's words, not `text`: a goal that goes on is
+                // sent xfx's own.
+                let unsent = self.draft_before().line();
                 self.take_draft();
                 self.edited(None);
                 let mut estimate = Estimator::default();
@@ -14624,6 +14639,7 @@ impl Shell {
                     card,
                     shown: waits,
                     queued_at_once: behind,
+                    sent: Some(unsent),
                 });
                 if waits {
                     self.refit();
@@ -14682,7 +14698,7 @@ impl Shell {
     /// Sends on, as ordinary prompts, the steers the turn ended without taking
     /// ([`Self::steers`]), each waiting in the band for its own turn as a
     /// prompt submitted behind a running one does. One the queue has no room
-    /// for goes back into an empty composer rather than nowhere.
+    /// for goes back into the composer ([`Self::give_back_prompt`]).
     fn hand_on_steers(&mut self) {
         for (_, prompt, card) in std::mem::take(&mut self.steers) {
             match self.work.submit(TurnWork::Submit(prompt.clone())) {
@@ -14704,13 +14720,11 @@ impl Shell {
                         card: Some((card, BadgeLinks::new(), SkillRuns::new())),
                         shown: true,
                         queued_at_once: true,
+                        sent: Some(HistoryEntry::new(prompt, Vec::new())),
                     });
                 }
                 Err(rejected) => {
-                    if self.editor.is_empty() {
-                        let _ = self.editor.set_text(&prompt, Entities::new());
-                        self.edited(None);
-                    }
+                    self.give_back_prompt(HistoryEntry::new(prompt, Vec::new()));
                     self.refused(rejected);
                 }
             }
@@ -15066,6 +15080,10 @@ impl Shell {
             };
         if !sent {
             self.restore_draft(typed);
+        } else if let Some(waiting) = self.prompts.back_mut() {
+            // What would come back is the line, its command with it: the task
+            // alone would go out as a prompt.
+            waiting.sent = Some(typed.line());
         }
         sent
     }
@@ -15152,6 +15170,28 @@ impl Shell {
     }
 }
 
+/// `text` as a draft file keeps it: each paste written out, each skill token
+/// the `$name` it is sent as, and no image -- its badge goes, and the blank
+/// that set it off.
+fn kept_text(text: &str, entities: &Entities) -> String {
+    let mut out = String::with_capacity(text.len().saturating_add(entities.retained()));
+    let mut cut = 0;
+    for span in entities.spans() {
+        out.push_str(&text[cut..span.start]);
+        cut = span.end;
+        if span.image().is_none() {
+            out.push_str(span.text());
+        } else if (out.is_empty() || out.ends_with([' ', '\n'])) && text[cut..].starts_with(' ') {
+            cut += 1;
+        }
+    }
+    out.push_str(&text[cut..]);
+    if out.trim().is_empty() {
+        out.clear();
+    }
+    out
+}
+
 /// Whether the line gives a goal its task, which goes out as a prompt -- or
 /// would, were it not one that is refused.
 fn starts_goal(submitted: &Submitted) -> bool {
@@ -15182,6 +15222,21 @@ struct DraftBefore {
     text: String,
     spans: Vec<Span>,
     next: u32,
+}
+
+impl DraftBefore {
+    fn entities(&self) -> Entities {
+        let mut entities = Entities::new();
+        for span in &self.spans {
+            entities.register(span.clone());
+        }
+        entities
+    }
+
+    /// It as a line the composer can be given again.
+    fn line(&self) -> HistoryEntry {
+        HistoryEntry::new(self.text.clone(), self.entities().snapshots())
+    }
 }
 
 /// Where the path after a pasted `/image ` or `/img ` begins, or `None` when
@@ -17655,53 +17710,136 @@ impl Shell {
             self.edit_history.record(delta);
         }
         self.moved();
-        self.draft_dirty = true;
+        self.draft_revision += 1;
     }
 
-    fn persist_private_draft(&self) {
-        if self.modal() || self.decoder.pasting() || self.editor.is_empty() {
-            return;
+    /// Keeps the text that is not sent, in `profile`, from here on
+    /// ([`super::drafts`]). A shell nobody told keeps nothing.
+    pub(crate) fn keep_drafts_in(&mut self, profile: Option<&std::path::Path>) {
+        self.drafts =
+            Drafts::new(profile.map(|profile| (profile.to_path_buf(), self.workspace.clone())));
+    }
+
+    /// Where the person's own unsent text is, and that text as it stands
+    /// (`ownDraft`, `src/core/input/runtime.zig`, `vercel-labs/fx` v0.0.21).
+    /// A question, an approval and an amendment have fields of their own, so
+    /// none of them is ever in it.
+    fn own_draft(&self) -> (Holder, &str) {
+        if let Some(entry) = self.history.set_aside() {
+            (Holder::SetAside, entry.text())
+        } else if let Some(lent) = &self.model_draft {
+            (Holder::Lent, lent.text())
+        } else if self.composer_searched() {
+            (Holder::Nowhere, "")
+        } else {
+            (Holder::Composer, self.editor.text())
         }
-        let Some((dir, session_id)) = &self.draft_binding else {
-            return;
+    }
+
+    /// That text as its file keeps it ([`kept_text`]).
+    fn own_draft_kept(&self) -> String {
+        match (
+            self.own_draft(),
+            self.history.set_aside(),
+            &self.model_draft,
+        ) {
+            ((Holder::SetAside, text), Some(entry), _) => {
+                kept_text(text, &Entities::recalled(entry.entities()))
+            }
+            ((Holder::Lent, text), _, Some(lent)) => kept_text(text, lent.entities()),
+            ((Holder::Composer, text), ..) => kept_text(text, self.editor.entities()),
+            _ => String::new(),
+        }
+    }
+
+    /// Hands the unsent text to the thread that keeps it, when it is due, and
+    /// says whether it did. `last` is the exit's.
+    fn hand_draft(&mut self, now: Instant, last: bool) -> bool {
+        // A reset is the new session's at the keystroke, and the runtime's a
+        // moment later.
+        let session = self
+            .draining
+            .is_none()
+            .then(|| self.work.saved_session())
+            .flatten();
+        let (holder, text) = self.own_draft();
+        let look = Look {
+            holder,
+            revision: self.draft_revision,
+            empty: text.is_empty(),
         };
-        let _ = crate::draft::save(
-            dir,
-            session_id.as_str(),
-            &self.workspace,
-            self.editor.text(),
-        );
-    }
-
-    fn remove_private_draft(&self) {
-        if let Some((dir, _)) = &self.draft_binding {
-            let _ = crate::draft::remove(dir);
+        let due = self.drafts.due(session.as_ref(), look, now, last);
+        if due {
+            let text = self.own_draft_kept();
+            self.drafts.hand(session.as_ref(), text);
         }
+        due
     }
 
-    fn bind_private_draft(&mut self) {
-        if self.draft_binding.is_none() {
-            let (_, facts) = self.work.trace_facts();
-            self.draft_binding = facts.session.map(|(profile, id)| {
-                (
-                    crate::session::store::SessionStore::read_only(&profile).session_dir(&id),
-                    id,
-                )
-            });
+    fn settle_draft(&mut self, now: Instant) {
+        self.drafts.collect();
+        if let Some(reason) = self.drafts.failure() {
+            let reason = super::sanitize::terminal_safe(&reason);
+            self.announce(notice::Notice::warning("draft", reason));
         }
-    }
-
-    pub(crate) fn restore_private_draft(&mut self) {
-        self.bind_private_draft();
-        let Some((dir, session_id)) = &self.draft_binding else {
+        self.hand_draft(now, false);
+        if self.own_draft().0 != Holder::Composer {
             return;
-        };
-        if let Ok(Some(content)) = crate::draft::load(dir, session_id.as_str(), &self.workspace) {
-            if self.editor.is_empty() {
-                self.editor.insert(&content);
-                self.moved();
+        }
+        // Into an empty composer only: an Enter on its way is about what was
+        // typed, and must not send a draft with it.
+        if self.editor.is_empty() {
+            if let Some(kept) = self.drafts.take_offered() {
+                // A file's words, so none of them is one the terminal obeys.
+                let kept = super::sanitize::spelled(&kept, true).into_owned();
+                self.put_unsent_back(&HistoryEntry::new(kept, Vec::new()));
             }
         }
+        while let Some(prompt) = self.given_back.pop_front() {
+            self.put_unsent_back(&prompt);
+        }
+    }
+
+    /// The exit's own write, after any that is under way, so the last words
+    /// typed survive it -- for as long as the exit waits for the runtime, and
+    /// a disk that never answers holds it no longer.
+    pub(crate) fn keep_last_draft(&mut self) {
+        let deadline = Instant::now() + super::worker::DRAIN_DEADLINE;
+        // At most a move to the session's folder and the text typed since.
+        for _ in 0..2 {
+            if !self.drafts.wait(deadline) || !self.hand_draft(Instant::now(), true) {
+                return;
+            }
+        }
+        self.drafts.wait(deadline);
+    }
+
+    /// A prompt that could not be sent, back in the composer with its blocks
+    /// and its images, so Enter sends it again. **The one way in for whatever
+    /// finds that a prompt did not get through**; it waits while a menu or a
+    /// history walk has the composer.
+    fn give_back_prompt(&mut self, prompt: HistoryEntry) {
+        self.given_back.push_back(prompt);
+    }
+
+    /// Puts text the person has not sent in front of whatever they have typed
+    /// since, a blank line between, so neither is lost and the caret stays in
+    /// the words being typed.
+    fn put_unsent_back(&mut self, entry: &HistoryEntry) {
+        let mut text = entry.text().to_string();
+        let mut entities = Entities::recalled(entry.entities());
+        let mut images = self.images_next;
+        entities.renumber_recalled_with_images(&mut text, self.paste.ids(), &mut Some(&mut images));
+        if !self.editor.is_empty() {
+            text.push_str(crate::draft::SEPARATOR);
+        }
+        if !self.editor.put_before(&text, entities.spans()) {
+            self.over_budget();
+            return;
+        }
+        self.images_next = images;
+        self.edit_history.boundary();
+        self.edited(None);
     }
 
     /// What **any** keystroke that touched the composer owes: a frame, and a
@@ -63983,5 +64121,523 @@ mod tests {
         fixture.offer_to_usage(Input::Action(Action::Backspace));
         assert_eq!(fixture.usage_menu.as_ref().unwrap().query(), "g");
         assert_eq!(fixture.editor.text(), "");
+    }
+
+    // -- the text not sent --------------------------------------------------
+
+    /// A shell that keeps its unsent text under `home`, its launch settled.
+    fn keeping(home: &std::path::Path, session: Option<&str>) -> Fixture {
+        let mut shell = shell(24, 80);
+        // One workspace for every shell of one home.
+        shell.workspace = home.to_path_buf();
+        shell.keep_drafts_in(Some(&home.join(".xfx")));
+        in_session(&mut shell, home, session);
+        drafts_settled(&mut shell, Instant::now());
+        shell
+    }
+
+    /// The runtime says which session the conversation is saved in.
+    fn in_session(shell: &mut Fixture, home: &std::path::Path, session: Option<&str>) {
+        let id = session.unwrap_or("1730000000000-0123456789abcdef");
+        if session.is_some() {
+            let profile = home.join(".xfx");
+            crate::profile_home::ensure(&profile, &profile.join("sessions").join(id))
+                .expect("the session's folder");
+        }
+        shell
+            .work
+            .publish_status(a_status_in(id, session.is_some(), 0, 0));
+    }
+
+    /// Turns of the loop at `now` until the drafts' thread has nothing out.
+    fn drafts_settled(shell: &mut Fixture, now: Instant) {
+        for _ in 0..4 {
+            shell.settle_band(now);
+            assert!(
+                shell.drafts.wait(Instant::now() + START_PATIENCE),
+                "the drafts' thread never answered"
+            );
+        }
+    }
+
+    /// Every draft the profile keeps, as its session -- or none -- and its text.
+    fn drafts_on_disk(home: &std::path::Path) -> Vec<(Option<String>, String)> {
+        let mut found = Vec::new();
+        for kind in ["drafts", "sessions"] {
+            let Ok(folders) = std::fs::read_dir(home.join(".xfx").join(kind)) else {
+                continue;
+            };
+            for folder in folders {
+                let folder = folder.expect("a folder").path();
+                let Ok(bytes) = std::fs::read(folder.join("draft.json")) else {
+                    continue;
+                };
+                let kept: serde_json::Value = serde_json::from_slice(&bytes).expect("a draft");
+                let session = (kind == "sessions")
+                    .then(|| folder.file_name().unwrap().to_string_lossy().into_owned());
+                let text = kept["content"].as_str().expect("its text").to_string();
+                found.push((session, text));
+            }
+        }
+        found.sort();
+        found
+    }
+
+    fn unstarted(text: &str) -> Vec<(Option<String>, String)> {
+        vec![(None, text.to_string())]
+    }
+
+    fn of_session(id: &str, text: &str) -> Vec<(Option<String>, String)> {
+        vec![(Some(id.to_string()), text.to_string())]
+    }
+
+    const SESSION_A: &str = "1730000000001-0123456789abcdef";
+    const SESSION_B: &str = "1730000000002-0123456789abcdef";
+
+    #[test]
+    fn unsent_text_is_written_once_it_has_been_still_and_removed_at_once_when_it_goes() {
+        let home = tempfile::tempdir().expect("a home");
+        let mut shell = keeping(home.path(), None);
+        let typed = Instant::now();
+        let after = |millis| typed + Duration::from_millis(millis);
+        shell.route_bytes(b"wor");
+        drafts_settled(&mut shell, typed);
+        drafts_settled(&mut shell, after(200));
+        shell.route_bytes(b"ds");
+        drafts_settled(&mut shell, after(200));
+        drafts_settled(&mut shell, after(499));
+        assert_eq!(
+            drafts_on_disk(home.path()),
+            [],
+            "written while it was typed"
+        );
+        drafts_settled(&mut shell, after(500));
+        assert_eq!(drafts_on_disk(home.path()), unstarted("words"));
+        // Sent: gone on the next turn of the loop.
+        shell.route_bytes(b"\r");
+        drafts_settled(&mut shell, after(501));
+        assert_eq!(drafts_on_disk(home.path()), []);
+        // Cleared the same.
+        shell.route_bytes(b"again");
+        drafts_settled(&mut shell, after(600));
+        drafts_settled(&mut shell, after(900));
+        assert_eq!(drafts_on_disk(home.path()), unstarted("again"));
+        shell.route_bytes(b"\x15");
+        drafts_settled(&mut shell, after(901));
+        assert_eq!(drafts_on_disk(home.path()), []);
+    }
+
+    #[test]
+    fn the_exit_keeps_the_last_words_typed_whatever_is_on_the_screen() {
+        let home = tempfile::tempdir().expect("a home");
+        let mut shell = keeping(home.path(), None);
+        // A question stands over the composer: it is no part of the text, and
+        // no reason to lose it.
+        turn_running(&mut shell, b"edit the notes\r");
+        shell.route_bytes(b"the last words");
+        shell.apply(UiEvent::Approval(question(asked_to_run())));
+        assert!(shell.modal());
+        shell.keep_last_draft();
+        assert_eq!(drafts_on_disk(home.path()), unstarted("the last words"));
+        // The exit that comes with the first prompt still opening its session.
+        in_session(&mut shell, home.path(), Some(SESSION_A));
+        shell.keep_last_draft();
+        assert_eq!(
+            drafts_on_disk(home.path()),
+            of_session(SESSION_A, "the last words")
+        );
+    }
+
+    #[test]
+    fn a_menus_search_and_a_recalled_line_are_not_the_unsent_text() {
+        let home = tempfile::tempdir().expect("a home");
+        let mut shell = keeping(home.path(), None);
+        let mut now = Instant::now();
+        let mut later = || {
+            now += Duration::from_secs(1);
+            now
+        };
+        submitted(&mut shell, "an earlier line");
+        shell.route_bytes(b"mine");
+        // `C-p` lends it to the model catalog's search.
+        shell.route_bytes(&[0x10]);
+        shell.route_bytes(b"opus");
+        assert_eq!(shell.editor.text(), "opus");
+        drafts_settled(&mut shell, later());
+        drafts_settled(&mut shell, later());
+        assert_eq!(drafts_on_disk(home.path()), unstarted("mine"));
+        shell.route_bytes(&[0x10]);
+        // A walk shows the earlier line in its place.
+        older(&mut shell);
+        assert_eq!(shell.editor.text(), "an earlier line");
+        drafts_settled(&mut shell, later());
+        drafts_settled(&mut shell, later());
+        assert_eq!(drafts_on_disk(home.path()), unstarted("mine"));
+        // Changed, that line is what the person is writing.
+        shell.route_bytes(b" again");
+        drafts_settled(&mut shell, later());
+        drafts_settled(&mut shell, later());
+        assert_eq!(
+            drafts_on_disk(home.path()),
+            unstarted("an earlier line again")
+        );
+        // And a search over an empty composer is nobody's text.
+        shell.route_bytes(b"\x15/help\rses");
+        assert_eq!(shell.editor.text(), "ses");
+        drafts_settled(&mut shell, later());
+        drafts_settled(&mut shell, later());
+        assert_eq!(drafts_on_disk(home.path()), []);
+    }
+
+    #[test]
+    fn the_unsent_text_follows_the_session_and_each_keeps_its_own() {
+        let home = tempfile::tempdir().expect("a home");
+        let mut now = Instant::now();
+        let mut later = || {
+            now += Duration::from_secs(1);
+            now
+        };
+        // Another session has a draft of its own.
+        let mut other = keeping(home.path(), Some(SESSION_B));
+        other.route_bytes(b"in b");
+        other.keep_last_draft();
+        drop(other);
+
+        // Typed before the first prompt's session opened, it goes there.
+        let mut shell = keeping(home.path(), None);
+        shell.route_bytes(b"in a");
+        drafts_settled(&mut shell, later());
+        drafts_settled(&mut shell, later());
+        in_session(&mut shell, home.path(), Some(SESSION_A));
+        drafts_settled(&mut shell, later());
+        let both = [of_session(SESSION_A, "in a"), of_session(SESSION_B, "in b")].concat();
+        assert_eq!(drafts_on_disk(home.path()), both);
+        assert_eq!(shell.editor.text(), "in a");
+
+        // `/new` is the new session's at the keystroke, though the runtime has
+        // not dropped the old one yet.
+        shell.route_bytes(b"\x15/new\r");
+        shell.route_bytes(b"in the new one");
+        drafts_settled(&mut shell, later());
+        drafts_settled(&mut shell, later());
+        let both = [unstarted("in the new one"), of_session(SESSION_B, "in b")].concat();
+        assert_eq!(drafts_on_disk(home.path()), both);
+        in_session(&mut shell, home.path(), None);
+        shell.apply(UiEvent::Fresh {
+            through: usize::MAX,
+        });
+        assert!(shell.draining.is_none());
+
+        // Into B with that still in the composer: B's own waits for an empty
+        // one, and a crash loses neither.
+        in_session(&mut shell, home.path(), Some(SESSION_B));
+        drafts_settled(&mut shell, later());
+        assert_eq!(shell.editor.text(), "in the new one");
+        assert_eq!(
+            drafts_on_disk(home.path()),
+            of_session(SESSION_B, "in b\n\nin the new one")
+        );
+        // Sent, it takes nothing of B's with it, and B's text is back.
+        shell.route_bytes(b"\r");
+        drafts_settled(&mut shell, later());
+        assert_eq!(shell.editor.text(), "in b");
+        assert!(matches!(shell.picks_up(), TurnWork::Submit(prompt) if prompt == "in the new one"));
+        assert_eq!(
+            drafts_on_disk(home.path()),
+            of_session(SESSION_B, "in b"),
+            "what was sent was kept"
+        );
+        // Out again before the composer has taken it: it stays where it is.
+        drop(shell);
+        let mut shell = keeping(home.path(), None);
+        shell.route_bytes(b"typed");
+        in_session(&mut shell, home.path(), Some(SESSION_B));
+        drafts_settled(&mut shell, later());
+        in_session(&mut shell, home.path(), Some(SESSION_A));
+        drafts_settled(&mut shell, later());
+        let both = [
+            of_session(SESSION_A, "typed"),
+            of_session(SESSION_B, "in b"),
+        ]
+        .concat();
+        assert_eq!(drafts_on_disk(home.path()), both);
+    }
+
+    #[test]
+    fn a_kept_draft_waits_for_the_composer_and_its_file_with_it() {
+        let home = tempfile::tempdir().expect("a home");
+        let mut first = keeping(home.path(), None);
+        first.route_bytes(b"kept");
+        first.keep_last_draft();
+        drop(first);
+        let mut shell = shell(24, 80);
+        shell.workspace = home.path().to_path_buf();
+        shell.route_bytes(b"/help\rses");
+        shell.keep_drafts_in(Some(&home.path().join(".xfx")));
+        let mut now = Instant::now();
+        for _ in 0..3 {
+            now += Duration::from_secs(1);
+            drafts_settled(&mut shell, now);
+            assert_eq!(shell.editor.text(), "ses", "it went into a menu's search");
+            assert_eq!(drafts_on_disk(home.path()), unstarted("kept"));
+        }
+        shell.keep_last_draft();
+        assert_eq!(drafts_on_disk(home.path()), unstarted("kept"));
+        escape(&mut shell);
+        drafts_settled(&mut shell, now);
+        assert_eq!(shell.editor.text(), "kept");
+        assert!(shell.sent.try_recv().is_err(), "a kept draft was sent");
+    }
+
+    #[test]
+    fn a_kept_drafts_text_is_not_obeyed_and_its_tabs_and_lines_are_its_own() {
+        let home = tempfile::tempdir().expect("a home");
+        let mut first = keeping(home.path(), None);
+        first.route_bytes(b"x");
+        first.keep_last_draft();
+        drop(first);
+        let folder = std::fs::read_dir(home.path().join(".xfx/drafts"))
+            .expect("the drafts")
+            .next()
+            .expect("one")
+            .expect("one")
+            .path();
+        std::fs::write(
+            folder.join("draft.json"),
+            serde_json::json!({
+                "schema_version": 1,
+                "content": "\tall:\n\t\tcc \u{e9} \u{1b}[2J\u{9b}2J\u{202e}x",
+            })
+            .to_string(),
+        )
+        .expect("write");
+        let shell = keeping(home.path(), None);
+        assert_eq!(
+            shell.editor.text(),
+            "\tall:\n\t\tcc \u{e9} \\x1b[2J\\u{009b}2J\\u{202e}x"
+        );
+    }
+
+    #[test]
+    fn a_draft_that_cannot_be_kept_is_said_once_and_typing_goes_on() {
+        let home = tempfile::tempdir().expect("a home");
+        let drafts = home.path().join(".xfx/drafts");
+        crate::profile_home::ensure(&home.path().join(".xfx"), &drafts).expect("a profile");
+        let mut shell = keeping(home.path(), None);
+        std::fs::remove_dir(&drafts).expect("remove");
+        std::fs::write(&drafts, "in the way").expect("a file in the way");
+        let mut now = Instant::now();
+        let mut said = Vec::new();
+        for typed in [b"a", b"b", b"c"] {
+            shell.route_bytes(typed);
+            for _ in 0..2 {
+                now += Duration::from_secs(1);
+                drafts_settled(&mut shell, now);
+                said.extend(shell.document());
+            }
+        }
+        assert_eq!(shell.editor.text(), "abc");
+        let said: Vec<_> = said.iter().filter(|row| row.contains("draft:")).collect();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains("unsent text is not saved"), "{said:?}");
+        // It can be again: written at the next change, and the exit owes it too.
+        std::fs::remove_file(&drafts).expect("out of the way");
+        shell.keep_last_draft();
+        assert_eq!(drafts_on_disk(home.path()), unstarted("abc"));
+    }
+
+    #[test]
+    fn a_session_folder_that_cannot_be_opened_is_said_once_and_tried_again_unasked() {
+        let home = tempfile::tempdir().expect("a home");
+        let mut shell = keeping(home.path(), None);
+        let mut now = Instant::now();
+        shell.route_bytes(b"typed");
+        drafts_settled(&mut shell, now);
+        now += Duration::from_secs(1);
+        drafts_settled(&mut shell, now);
+        assert_eq!(drafts_on_disk(home.path()), unstarted("typed"));
+        // The session opens, and its folder is not there.
+        shell
+            .work
+            .publish_status(a_status_in(SESSION_A, true, 0, 0));
+        let mut said = Vec::new();
+        for typed in [&b""[..], b" on", b" and on"] {
+            shell.route_bytes(typed);
+            for _ in 0..2 {
+                now += Duration::from_secs(6);
+                drafts_settled(&mut shell, now);
+                said.extend(shell.document());
+            }
+        }
+        let said: Vec<_> = said.iter().filter(|row| row.contains("draft:")).collect();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains("unsent text is not saved"), "{said:?}");
+        assert_eq!(drafts_on_disk(home.path()), unstarted("typed"));
+        // There again: saved without another key, though not at every tick.
+        in_session(&mut shell, home.path(), Some(SESSION_A));
+        now += Duration::from_secs(1);
+        drafts_settled(&mut shell, now);
+        assert_eq!(drafts_on_disk(home.path()), unstarted("typed"));
+        now += Duration::from_secs(5);
+        drafts_settled(&mut shell, now);
+        assert_eq!(
+            drafts_on_disk(home.path()),
+            of_session(SESSION_A, "typed on and on")
+        );
+    }
+
+    #[test]
+    fn what_a_draft_keeps_is_the_paste_in_full_and_no_image() {
+        let mut shell = attaching();
+        shell.route_bytes(b"/image shot.png\r");
+        assert_eq!(shell.own_draft_kept(), "", "a badge alone is no text");
+        shell.route_bytes(b" look at ");
+        shell.route_bytes(b"/image shot.png");
+        let block = "a line of it\n".repeat(200);
+        pasted(&mut shell, &block);
+        assert!(shell.editor.text().contains("[Pasted text #1"));
+        shell.route_bytes(b" now");
+        assert_eq!(
+            shell.own_draft_kept(),
+            format!("look at /image shot.png{block} now")
+        );
+    }
+
+    #[test]
+    fn a_prompt_that_did_not_get_through_comes_back_with_its_image_and_its_paste() {
+        let mut shell = attaching();
+        shell.route_bytes(b"/image shot.png\r what is this? ");
+        pasted(&mut shell, &"a line of it\n".repeat(200));
+        shell.route_bytes(b"\r");
+        let (prompt, _) = sent_with_images(&mut shell);
+        shell.start_turn();
+        assert!(shell.editor.is_empty());
+        shell.route_bytes(b"next");
+        shell.apply(UiEvent::TurnEnded {
+            failure: Some("no route to the provider".to_string()),
+        });
+        shell.settle_band(Instant::now());
+        // Over what was typed since, the caret still in it.
+        shell.route_bytes(b"!");
+        assert_eq!(
+            shell.editor.text(),
+            "[Image 2] what is this? [Pasted text #2, 200 lines]\n\nnext!"
+        );
+        assert_eq!(attached_ids(&shell), [2]);
+        shell.work.give_back();
+        for _ in "\n\nnext!".chars() {
+            shell.route_bytes(b"\x7f");
+        }
+        shell.route_bytes(b"\r");
+        let (again, images) = sent_with_images(&mut shell);
+        assert_eq!(again, prompt.replace("[Image #1]", "[Image #2]"));
+        assert_eq!(images, [2]);
+    }
+
+    #[test]
+    fn a_prompt_whose_turn_ran_a_tool_does_not_come_back_though_no_output_was_counted() {
+        // A provider may report nought written for a step that called a tool:
+        // sent again, the prompt would run the tool again.
+        let mut shell = shell(24, 80);
+        turn_running(&mut shell, b"ask something\r");
+        shell.apply(tool_start("c1", "terminal", serde_json::json!({})));
+        shell.apply(UiEvent::Output(Progress::Settled(0)));
+        assert_eq!(shell.tally.output(), 0);
+        shell.apply(UiEvent::TurnEnded {
+            failure: Some("no route to the provider".to_string()),
+        });
+        shell.settle_band(Instant::now());
+        assert_eq!(shell.editor.text(), "");
+    }
+
+    #[test]
+    fn a_goal_that_did_not_get_through_comes_back_as_it_was_typed_and_goes_out_again() {
+        for (typed, back) in [
+            ("/goal write the report", "/goal write the report"),
+            ("/goal set resume", "/goal set resume"),
+            // As typed: the path, not the badge it was sent as.
+            (
+                "/goal describe shot.png please",
+                "/goal describe shot.png please",
+            ),
+            // Its own words go to the model, and never to the composer.
+            ("/goal resume", "/goal resume"),
+            (
+                "/image shot.png\r /goal what is it?",
+                "[Image 2] /goal what is it?",
+            ),
+        ] {
+            let mut shell = attaching();
+            shell.route_bytes(typed.as_bytes());
+            shell.route_bytes(b"\r");
+            let TurnWork::Goal { action, .. } = shell.picks_up() else {
+                panic!("{typed}: not a goal");
+            };
+            assert!(shell.editor.is_empty(), "{typed}");
+            shell.start_turn();
+            shell.apply(UiEvent::TurnEnded {
+                failure: Some("no route to the provider".to_string()),
+            });
+            shell.settle_band(Instant::now());
+            assert_eq!(shell.editor.text(), back, "{typed}");
+            shell.work.give_back();
+            shell.route_bytes(b"\r");
+            let TurnWork::Goal { action: again, .. } = shell.picks_up() else {
+                panic!("{typed}: not a goal again");
+            };
+            let task = |action: &crate::goal::Action| match action {
+                crate::goal::Action::Set(task) => task.replace("#2]", "#1]"),
+                other => format!("{other:?}"),
+            };
+            assert_eq!(task(&again), task(&action), "{typed}");
+        }
+    }
+
+    #[test]
+    fn a_goals_follow_up_never_comes_back_to_the_composer() {
+        // A goal that has gone on: its turn was answered, and then failed on
+        // xfx's own follow-up.
+        let mut answered = shell(24, 80);
+        turn_running(&mut answered, b"/goal write the report\r");
+        answered.apply(UiEvent::Delta("a first answer".to_string()));
+        // And a turn nobody's line started.
+        let mut unasked = shell(24, 80);
+        unasked.apply(UiEvent::TurnStarted { submission: 7 });
+        for shell in [&mut answered, &mut unasked] {
+            shell.apply(UiEvent::TurnEnded {
+                failure: Some("no route to the provider".to_string()),
+            });
+            shell.settle_band(Instant::now());
+            assert_eq!(shell.editor.text(), "");
+            assert!(shell.given_back.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_prompt_that_was_answered_or_stopped_does_not_come_back() {
+        for (delta, stop, back) in [
+            (None, false, "ask something"),
+            (Some("an answer"), false, ""),
+            (None, true, ""),
+        ] {
+            let mut shell = shell(24, 80);
+            turn_running(&mut shell, b"ask something\r");
+            if let Some(delta) = delta {
+                shell.apply(UiEvent::Delta(delta.to_string()));
+            }
+            if stop {
+                shell.route_bytes(&[0x03]);
+            }
+            let failure = if stop {
+                bridge::TURN_CANCELLED
+            } else {
+                "no route to the provider"
+            };
+            shell.apply(UiEvent::TurnEnded {
+                failure: Some(failure.to_string()),
+            });
+            shell.settle_band(Instant::now());
+            assert_eq!(shell.editor.text(), back, "{delta:?} {stop}");
+        }
     }
 }
