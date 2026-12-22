@@ -200,6 +200,15 @@ pub struct StatusSnapshot {
     pub history_turns: u64,
     pub session_permission_grants: u64,
     pub agent_step_limit: u32,
+    /// How large the instructions ahead of the conversation are: xfx's own
+    /// text, the user's file, the project's files and the context block, by
+    /// the estimate compaction decides with
+    /// ([`crate::agent::instructions::measured`]). Not the skills, the MCP
+    /// servers or the tools.
+    pub instruction_tokens: usize,
+    /// Why the user's own `~/.xfx/AGENTS.md` is there and not among them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instructions_help: Option<String>,
     /// Whether the next turn asks for Ultra mode (`/ultrafast`), which the
     /// serving model may still not grant. Only the TUI's `/status` panel shows
     /// it (`Ultrafast`, `output_contracts.zig:773@481104fd`); the `status`
@@ -247,6 +256,7 @@ impl StatusSnapshot {
     /// Builds the snapshot from resolved configuration and build metadata.
     pub fn new(config: &RuntimeConfig, build: crate::BuildInfo, session: SessionFacts) -> Self {
         let auth = AuthSnapshot::for_config(config);
+        let (instruction_tokens, instructions_help) = crate::agent::instructions::measured(config);
         Self {
             kind: "status",
             model: config.model.clone(),
@@ -268,6 +278,8 @@ impl StatusSnapshot {
             history_turns: session.history_turns,
             session_permission_grants: session.permission_grants,
             agent_step_limit: config.max_agent_steps,
+            instruction_tokens,
+            instructions_help,
             ultrafast_requested: config.ultrafast_mode,
             session: None,
         }
@@ -286,7 +298,8 @@ impl StatusSnapshot {
     /// that is not the Gateway -- the llmux daemon, or a selection xfx could
     /// not read -- and no `Connected` row, which lists signed-in providers xfx
     /// has none of; a `Sandbox` row after `Permissions`, the confinement in
-    /// force being a safety fact; and no `Updates` row, xfx having no updater.
+    /// force being a safety fact; an `Instructions` row, how much xfx says
+    /// ahead of the conversation; and no `Updates` row, xfx having no updater.
     ///
     /// The values are not made terminal-safe here: the panel's rows are, at
     /// the door, whoever builds them (`crate::tui`'s `info_panel::Row`).
@@ -335,6 +348,11 @@ impl StatusSnapshot {
         rows.push(("Workspace", self.workspace.clone()));
         rows.push(("Turns", self.history_turns.to_string()));
         rows.push(("Session grants", self.session_permission_grants.to_string()));
+        let mut instructions = format!("~{} tokens", self.instruction_tokens);
+        if let Some(help) = &self.instructions_help {
+            instructions.push_str(&format!(" \u{b7} {help}"));
+        }
+        rows.push(("Instructions", instructions));
         rows.push((
             "Step limit",
             match self.agent_step_limit {
@@ -420,6 +438,10 @@ impl StatusSnapshot {
             &self.session_permission_grants.to_string(),
         );
         line("agent_step_limit", &self.agent_step_limit.to_string());
+        line("instruction_tokens", &self.instruction_tokens.to_string());
+        if let Some(help) = &self.instructions_help {
+            line("instructions_help", help);
+        }
         out
     }
 
@@ -1877,11 +1899,12 @@ mod tests {
     }
 
     #[test]
-    fn the_status_panel_rows_are_upstreams_in_its_order_with_xfxs_sandbox_and_no_updates() {
+    fn the_status_panel_rows_are_upstreams_in_its_order_with_xfxs_two_and_no_updates() {
         // `cap/panels/new/fx-p5-panels-status-40x120-open`: Session, Model,
         // Auth, Permissions, Workspace, Turns, Session grants, Step limit,
-        // Ultrafast, Updates, Build -- with xfx's Sandbox after Permissions
-        // and no Updates (`docs/parity.md`, `/status`).
+        // Ultrafast, Updates, Build -- with xfx's Sandbox after Permissions,
+        // its Instructions after Session grants, and no Updates
+        // (`docs/parity.md`, `/status`).
         let (_workspace, config) = keyed_config();
         let mut snapshot = StatusSnapshot::new(
             &config,
@@ -1894,6 +1917,7 @@ mod tests {
         snapshot.model = "fake/model-a".to_string();
         snapshot.workspace = "/w/work".to_string();
         snapshot.agent_step_limit = 0;
+        snapshot.instruction_tokens = 640;
         snapshot.build_channel = "stable".to_string();
         snapshot.build_revision = Some("481104fdbc24".to_string());
         snapshot.session = Some(ShellSession::Open {
@@ -1911,6 +1935,7 @@ mod tests {
                 "Workspace=/w/work",
                 "Turns=2",
                 "Session grants=1",
+                "Instructions=~640 tokens",
                 "Step limit=unlimited",
                 "Ultrafast=not requested",
                 "Build=stable \u{b7} 481104fdbc24",

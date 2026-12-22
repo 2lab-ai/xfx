@@ -22,7 +22,6 @@ machine-wide lock, and at most one of them owns `src/tui/shell.rs`.
 
 | ID | Status | Branch | Scope and next evidence |
 |---|---|---|---|
-| V1-PROMPT | 🟡 | v1/prompt | [Base instructions](../08-v1.md#base-instructions) in the request, checked on the wire and on live models. |
 | V1-RETRY | 🟡 | v1/retry | 503 for a minute, a cut stream and a refused connection all recover. Esc and typing during a wait. |
 | V1-LONGCMD | 🔴 | v1/longcmd | A three-minute command finishes. Wait, stop, quit and hang-up leave no process behind. |
 | V1-RESUME | 🔴 | v1/resume | Folder question, question asked again, note on calls that may have run, 100 MB log. |
