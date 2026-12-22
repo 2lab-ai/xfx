@@ -18716,7 +18716,7 @@ mod tests {
         // MODELS-REASK: a prompt past a failed catalog's hold asks the
         // runtime to read it again (`noteModelCatalogActivity`,
         // `src/main.zig:1225-1232@481104fd`), and `/model` over the failure
-        // says `Loading models…` until the answer lands (`refreshMenuLocked`,
+        // says `loading models…` until the answer lands (`refreshMenuLocked`,
         // `model_cache_runtime.zig:1046-1050`); the answer is told by the
         // read's own thread, whatever the work is doing. STOP-NEXT-2: after a
         // Ctrl-C the stopped turn's text is held for its end (`Shell::late`),
@@ -18772,12 +18772,15 @@ mod tests {
                     status_tick(&mut shell, &mut band, &mut out);
                 }
                 // `/model` while the stopped turn unwinds: over the failure,
-                // `Loading models…`, and asked again.
+                // `loading models…`, and asked again.
                 shell.route_bytes(b"/model\r");
                 if !own_tick {
                     status_tick(&mut shell, &mut band, &mut out);
                 }
-                let loading = holds(&out.vectors[before..].concat(), "Loading models".as_bytes());
+                let loading = holds(
+                    &out.vectors[before..].concat(),
+                    "loading models\u{2026}".as_bytes(),
+                );
                 let stop = controls(&mut shell);
                 let (events, mut receiver) = tokio::sync::mpsc::channel(bridge::UI_EVENTS);
                 events
@@ -18845,14 +18848,14 @@ mod tests {
                         .filter(|m| matches!(m, crate::tui::bridge::TurnControl::Cancel { .. }))
                         .count(),
                     (
-                        // With the answer: whether a frame said `Loading
+                        // With the answer: whether a frame said `loading
                         // models…` before it came (none comes between
                         // `/model` and the answer in the keystroke's own
                         // tick); without it, whether any did.
                         if answered {
                             loading
                         } else {
-                            holds(&wire, "loading models".as_bytes())
+                            holds(&wire, "loading models\u{2026}".as_bytes())
                         },
                         shown,
                         before_the_end,
@@ -18870,7 +18873,7 @@ mod tests {
                 with.2 == without.2,
                 with.3 && without.3,
                 with.4 == 1 && without.4 == 1,
-                // Without the answer: `Loading models…`, no row, no ask.
+                // Without the answer: `loading models…`, no row, no ask.
                 without.5,
                 // With it: the row, before the end where the drain came
                 // first, and activity asks again.
@@ -18884,6 +18887,7 @@ mod tests {
             );
         }
         let before_the_end = |case: &str| case == "in a drain that empties before the end";
+        let framed = |case: &str| case != "in the keystroke's own tick";
         assert_eq!(
             got,
             got.iter()
@@ -18895,12 +18899,12 @@ mod tests {
                     true,
                     true,
                     (true, false, false, false),
-                    (false, true, before_the_end(case), true),
+                    (framed(case), true, before_the_end(case), true),
                 ))
                 .collect::<Vec<_>>(),
             "each: the stop as without the answer (reports and titles, Cancelled lines, late \
              text, idle < Cancelled < title, one stop); without the answer the menu says \
-             `Loading models…` and nothing asks again; with it the menu said so until the \
+             `loading models…` and nothing asks again; with it the menu said so until the \
              answer (when a frame came between), the row is shown (before the end when its \
              drain came first) and activity asks again"
         );

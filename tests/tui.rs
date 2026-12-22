@@ -45,9 +45,9 @@ fn tui_with(sandbox: &Sandbox, gateway: &FakeGateway) -> Command {
 /// every one of `needles`, and none of `gone`.
 ///
 /// Read off the cells rather than the byte stream because the painter writes
-/// only the cells a frame changed: a menu whose `Models 0` became `Models 4`
-/// sends a `4` and nothing else, so a needle looked for in the bytes can be on
-/// the screen and never in the stream.
+/// only the cells a frame changed: a menu whose `< All >` became `< xAI >`
+/// sends the letters that differ and nothing else, so a needle looked for in
+/// the bytes can be on the screen and never in the stream.
 fn on_screen(session: &Session, (rows, cols): (usize, usize), needles: &[&str], gone: &[&str]) {
     session.wait_until(
         &format!("{needles:?} on the screen, {gone:?} off it"),
@@ -59,6 +59,28 @@ fn on_screen(session: &Session, (rows, cols): (usize, usize), needles: &[&str], 
         },
     );
 }
+
+/// Waits until the band's menu is exactly `menu` ([`Screen::menu`]) and the
+/// hint row under it holds `keys`.
+///
+/// **The whole menu and not a needle out of it.** fx v0.0.20's header says no
+/// count, so what says how many entries there are is the entries themselves:
+/// a row too many, a row missing, one out of order, or a `N more` row under
+/// a list that should fit is a menu this wait never sees.
+fn menu_on_screen(session: &Session, (rows, cols): (usize, usize), menu: &[&str], keys: &str) {
+    session.wait_until(&format!("the menu to be {menu:?} over {keys:?}"), |text| {
+        Screen::painted(text, rows, cols).is_some_and(|screen| {
+            screen.menu().is_some_and(|shown| shown == menu)
+                && screen.row_text(screen.hint_row()).contains(keys)
+        })
+    });
+}
+
+/// The whole key help of the slash popup, of `/model`'s menu with a model to
+/// use, and of the skills menu (fx v0.0.20 at 24x80 and at 40x120).
+const SLASH_KEYS: &str = "\u{2191}\u{2193} navigate     enter use     esc close";
+const MODEL_KEYS: &str = "\u{2191}\u{2193} navigate     tab provider     enter use     esc close";
+const SKILL_KEYS: &str = "\u{2191}\u{2193} navigate     tab source     enter use     esc close";
 
 /// [`on_screen`] for a notice that names a path: the notice is found
 /// whether or not it fits on one row.
@@ -283,6 +305,27 @@ impl Screen {
     /// The one-based row the band's rule is on, if the band has painted one.
     fn divider(&self) -> Option<usize> {
         (1..=self.lines.len()).find(|row| self.row_text(*row).starts_with('\u{2500}'))
+    }
+
+    /// The band's menu, top row first: every row between the rule under the
+    /// composer and the rule over the key help, without the blank ones at the
+    /// end -- a menu keeps its height while its list narrows. `None` when no
+    /// menu is up.
+    ///
+    /// The two rules are the last two on the screen, so a rule an answer drew
+    /// in the document is not taken for the band's.
+    fn menu(&self) -> Option<Vec<String>> {
+        let is_rule = |row: usize| self.row_text(row).starts_with('\u{2500}');
+        let bottom = self.hint_row().checked_sub(1).filter(|row| *row > 0)?;
+        if !is_rule(bottom) {
+            return None;
+        }
+        let top = (1..bottom).rev().find(|row| is_rule(*row))?;
+        let mut rows: Vec<String> = (top + 1..bottom).map(|row| self.row_text(row)).collect();
+        while rows.last().is_some_and(String::is_empty) {
+            rows.pop();
+        }
+        Some(rows)
     }
 
     /// The one-based row the hint is on: the band's last row, and the last row
@@ -6202,11 +6245,11 @@ fn every_slash_command_is_answered_by_the_session_rather_than_by_the_model() {
     // `/model`'s menu, which only it opens: its key help says `tab provider`.
     // This fake publishes no catalog, so the menu says the load failed -- and
     // the catalog request is not a turn ([`FakeGateway::catalog_requests`]).
-    on_screen(
+    menu_on_screen(
         &session,
         (24, 80),
-        &["tab provider", "  unable to load models."],
-        &[],
+        &["models   < All >", "", "  unable to load models."],
+        "tab provider",
     );
     // Escape takes it down; the hint row painted back is what says it settled,
     // a lone ESC being the Escape key only after 50 ms of quiet.
@@ -6280,8 +6323,10 @@ fn alias_is_offered_under_extensions_and_answers_every_form_with_upstreams_notic
     // `/allowlist` and before `/balance`, which `al` finds inside its name as
     // fx's popup does, and bare, with a name, and with a name and a command it
     // is one neutral notice -- never a prompt, so the scripted marker is a
-    // reply nobody may see. Every row below is fx's own at 40x120
-    // (`.prd/tui-phase4/receipts/c7`, `fx-alias-40x120-popup-al.txt`).
+    // reply nobody may see. The frame, and the `/allowlist` and `/balance`
+    // rows but for their gaps, are fx v0.0.20's at 40x120
+    // (`scripts/fxcap/scenarios/alias.cap`, `popup-al`); fx took `/alias` out
+    // in that release, and that row and `/goal`'s are xfx's.
     let gateway = FakeGateway::start(vec![support::fake_gateway::Reply::Sse(
         support::fake_gateway::content_only(&["MARKER-AN-ALIAS-WAS-ASKED"]),
     )]);
@@ -6293,27 +6338,21 @@ fn alias_is_offered_under_extensions_and_answers_every_form_with_upstreams_notic
     session.wait_for(READY);
 
     session.type_bytes(b"/al");
-    let opened = session.wait_until("the menu to offer /alias", |text| {
-        Screen::painted(text, 40, 120)
-            .is_some_and(|screen| screen.find("show alias availability").is_some())
-    });
-    let screen = Screen::painted(&opened, 40, 120).expect("a painted frame");
-    let rule = screen
-        .divider()
-        .expect("the band has a rule under the menu");
-    assert_eq!(screen.row_text(rule + 1), "commands");
-    assert_eq!(screen.row_text(rule + 2), "");
-    // One category column for the rows in view, as wide as its widest label
-    // (`Extensions`) and against the right edge.
-    assert_eq!(
-        (1..=3)
-            .map(|offset| screen.row_text(rule + 2 + offset))
-            .collect::<Vec<_>>(),
-        [
+    // The whole list, and nothing under it: the two names `al` begins, then
+    // the two it is inside of, the last by its alias. Each column starts six
+    // cells past the widest entry of the one before it.
+    menu_on_screen(
+        &session,
+        (40, 120),
+        &[
+            "commands",
+            "",
             "  /allowlist      manage trusted commands, tools, and URLs           Security",
             "  /alias          show alias availability                            Extensions",
             "  /goal           start, inspect, pause, resume or clear a goal      Session",
-        ]
+            "  /balance        show gateway credits balance                       Account",
+        ],
+        SLASH_KEYS,
     );
     session.type_bytes(b"\x15");
 
@@ -6382,22 +6421,20 @@ fn a_slash_word_opens_a_menu_that_completes_without_taking_the_caret() {
         "the menu offers a summary without the name it belongs to: {:?}",
         screen.row_text(offered)
     );
-    // Upstream's popup: the count under the rule, a blank row, then the row,
-    // its category against the right of the screen; the hint row says the
-    // menu's keys.
-    assert_eq!(screen.row_text(rule + 1), "commands");
-    assert_eq!(screen.row_text(rule + 2), "");
+    // Upstream's popup: the header under the rule, a blank row, then the one
+    // command the draft names with its summary and its category, and nothing
+    // else (fx v0.0.20's own row, `slash-filter.cap`'s `filter-mo` at 24x80);
+    // the hint row says the menu's keys.
     assert_eq!(offered, rule + 3, "the command is not under the header");
-    assert!(
-        screen.row_text(offered).starts_with("  /model   ")
-            && screen.row_text(offered).ends_with(" Model"),
-        "{:?}",
-        screen.row_text(offered)
-    );
     assert_eq!(
-        screen.row_text(screen.hint_row()),
-        "\u{2191}\u{2193} navigate     enter use     esc close"
+        screen.menu().expect("a menu between the band's rules"),
+        [
+            "commands",
+            "",
+            "  /model      choose what model and reasoning effort to use      Model",
+        ]
     );
+    assert_eq!(screen.row_text(screen.hint_row()), SLASH_KEYS);
     assert_eq!(
         screen.row_text(rule - 1),
         "\u{2503} /mod",
@@ -6437,11 +6474,11 @@ fn a_slash_word_opens_a_menu_that_completes_without_taking_the_caret() {
     // only it says; Escape takes it down, which the hint row painted back
     // shows has settled.
     session.type_bytes(b"\r");
-    on_screen(
+    menu_on_screen(
         &session,
         (24, 80),
-        &["tab provider", "  unable to load models."],
-        &[],
+        &["models   < All >", "", "  unable to load models."],
+        "tab provider",
     );
     session.type_bytes(&[0x1b]);
     on_screen(&session, (24, 80), &["glm-5.2"], &["tab provider"]);
@@ -11359,7 +11396,17 @@ fn the_model_menu_lists_the_daemons_models_and_a_choice_is_saved_for_the_next_la
     // listed by name (a llmux id has no vendor in front), the window where the
     // daemon published one and nothing where it did not.
     session.type_bytes(b"/model\r");
-    on_screen(&session, (24, 80), &["models"], &[]);
+    menu_on_screen(
+        &session,
+        (24, 80),
+        &[
+            "models   < All >",
+            "",
+            "  claude-fable-5[1m]   1M context",
+            "  plain-model",
+        ],
+        MODEL_KEYS,
+    );
 
     // Down to the second row and Enter: that model, applied at once.
     session.type_bytes(b"\x1b[B");
@@ -11543,7 +11590,43 @@ fn a_bare_model_on_the_gateway_lists_its_catalog_asked_with_the_turns_key() {
     session.wait_for(READY);
 
     session.type_bytes(b"/model\r");
-    on_screen(&session, (40, 120), &["models"], &[]);
+    let note = "  Note: Gateway catalog is authenticated with an API key";
+    let all = [
+        "models   < All >",
+        "",
+        "  openai/gpt-6-astra        400K context   128K output   Fast mode, Ultrafast mode",
+        "  anthropic/claude-opus-5     1M context    64K output   Fast mode",
+        "  fake/model-a",
+        "  xai/grok-4.7",
+        "",
+        note,
+    ];
+    menu_on_screen(&session, (40, 120), &all, MODEL_KEYS);
+    // The header names one vendor at a time: Tab walks them in upstream's
+    // order, each with its own models and its own columns, and back to `All`.
+    for vendor in [
+        [
+            "models   < Anthropic >",
+            "  anthropic/claude-opus-5   1M context   64K output   Fast mode",
+        ],
+        [
+            "models   < OpenAI >",
+            "  openai/gpt-6-astra   400K context   128K output   Fast mode, Ultrafast mode",
+        ],
+        ["models   < xAI >", "  xai/grok-4.7"],
+        ["models   < Others >", "  fake/model-a"],
+    ] {
+        session.type_bytes(b"\t");
+        let [header, row] = vendor;
+        menu_on_screen(
+            &session,
+            (40, 120),
+            &[header, "", row, "", note],
+            MODEL_KEYS,
+        );
+    }
+    session.type_bytes(b"\t");
+    menu_on_screen(&session, (40, 120), &all, MODEL_KEYS);
     assert!(
         !session.text().contains("text-embedding"),
         "a row that is not a language model was listed"
@@ -13832,13 +13915,15 @@ fn compact_with_no_credential_is_not_started_and_asks_nobody() {
 #[test]
 fn a_turn_that_reaches_the_compaction_point_is_compacted_before_it_is_sent() {
     // Upstream's automatic trigger (`orchestrator.zig:7306-7322`): the request
-    // the turn opens with is measured against 80% of the model's usable input,
-    // known from the catalog read at launch, and compacted first when it
-    // reaches it. A 16K window keeping 4K for output is 12K usable and
-    // compacts at 9.6K. The first turn reads a small file; the provider
-    // counts its answering request at the point, and the second turn's
-    // request -- that one and a little more -- is measured by that count
-    // (`calibrateProviderRequest`, `prompt_context.zig:153-171`).
+    // the turn opens with is measured against the model's usable input, known
+    // from the catalog read at launch, and compacted first when its
+    // conversation fills 80% of what the instructions and tools leave of it
+    // (`due`, `window.zig:128-141` at v0.0.21). A 16K window keeping 4K for
+    // output is 12K usable. The first turn reads a file; the provider counts
+    // its answering request at 10.6K, of which the instructions and tools are
+    // about 4K, and the second turn's request -- that one and a little more --
+    // is measured by that count (`calibrateProviderRequest`,
+    // `prompt_context.zig:153-171`): 6.6K of conversation in the 8K left.
     use support::fake_gateway::{finish, sse_body, tool_call, Reply};
     let gateway = FakeGateway::start(vec![
         Reply::Sse(sse_body(&[
@@ -13849,13 +13934,13 @@ fn a_turn_that_reaches_the_compaction_point_is_compacted_before_it_is_sent() {
             ),
             finish("tool-calls"),
         ])),
-        counted("MARKER-ONE", 9_600),
+        counted("MARKER-ONE", 10_600),
         uncounted(NOTES),
         uncounted("MARKER-TWO"),
     ])
     .with_catalog(small_window());
     let sandbox = Sandbox::new();
-    std::fs::write(sandbox.workspace.join("big.txt"), lines_of_evidence(20))
+    std::fs::write(sandbox.workspace.join("big.txt"), lines_of_evidence(100))
         .expect("write the fixture");
     let pty = Pty::open();
     pty.resize(40, 120);
@@ -13914,8 +13999,9 @@ fn a_turn_whose_tool_result_reaches_the_compaction_point_is_compacted_before_its
     // (`orchestrator.zig:7286-7322`): the second turn opens under the point,
     // its read takes the next request past it, and the turns before it are
     // compacted between the read and that request. 16K window, 4K output:
-    // 12K usable, compacting at 9.6K; the tool schemas are about 3K. The
-    // first answer carries no count, so the estimate alone measures.
+    // 12K usable, of which the instructions and tools are about 4K, so the
+    // conversation compacts at about 6.6K. The first answer carries no count,
+    // so the estimate alone measures.
     use support::fake_gateway::{content_only, finish, sse_body, tool_call, Reply};
     let line = "evidence ".repeat(25);
     let lines = |count: usize| -> String { (0..count).map(|_| format!("{line}\n")).collect() };
@@ -14059,13 +14145,233 @@ fn a_turn_whose_tool_result_reaches_the_compaction_point_is_compacted_before_its
 }
 
 /// A catalog that gives the sandbox's model a 16K window keeping 4K for
-/// output: 12K usable, the automatic point at 9.6K.
+/// output: 12K usable. The automatic point is 80% of what the instructions
+/// and tools leave of it (`Size::due`).
 fn small_window() -> Value {
     serde_json::json!({"object": "list", "data": [
         {"id": "zai/glm-5.2", "type": "language", "owned_by": "zai",
          "released": 1_700_000_000, "tags": ["tool-use"],
          "context_window": 16_000, "max_tokens": 4_000},
     ]})
+}
+
+/// A TUI on `daemon`, whose `m-1` has a window of `max_context`, with the
+/// context meter on.
+fn metered_llmux(
+    sandbox: &Sandbox,
+    replies: Vec<String>,
+    max_context: u64,
+) -> (support::fake_llmux::FakeLlmux, Command) {
+    use support::fake_llmux::{described_catalog, CatalogModel, FakeLlmux};
+    let daemon = FakeLlmux::start(
+        replies
+            .into_iter()
+            .map(support::fake_gateway::Reply::Sse)
+            .collect(),
+    )
+    .with_catalog(described_catalog(&[CatalogModel {
+        id: "m-1",
+        aliases: &[],
+        efforts: &[],
+        max_context: Some(max_context),
+    }]));
+    let mut command = sandbox.command_with_llmux(&daemon);
+    command.env("XFX_TUI", "1");
+    command.env_remove("TMUX");
+    let settings = std::fs::read_to_string(sandbox.settings_path()).expect("the profile");
+    let mut settings: Value = serde_json::from_str(&settings).expect("a document");
+    settings["statusLine"] = serde_json::json!({ "context": true });
+    std::fs::write(sandbox.settings_path(), settings.to_string()).expect("the profile");
+    (daemon, command)
+}
+
+/// A saved llmux session of one turn, whose log says its prompt was
+/// `input_tokens: 0`: every one a build before the count was read from
+/// `message_delta` wrote for a GPT model.
+fn session_recorded_at_nought(sandbox: &Sandbox, reply: &str) -> String {
+    use xfx::session::{NewSession, SessionEvent, SessionId, SessionStore, TurnConclusion};
+    let store = SessionStore::open(&sandbox.home.join(".xfx")).expect("open the store");
+    let id = SessionId::parse("recorded-at-nought").expect("an id");
+    let mut session = store
+        .create(
+            id.clone(),
+            NewSession {
+                origin_workspace_root: sandbox.workspace.clone(),
+                workspace_root: sandbox.workspace.clone(),
+                model: "m-1".to_string(),
+                permission_mode: xfx::config::PermissionMode::Auto,
+                provider: Some(xfx::provider::ProviderId::Llmux),
+            },
+        )
+        .expect("create");
+    for event in [
+        SessionEvent::UserMessage {
+            text: "the first question".to_string(),
+        },
+        SessionEvent::AssistantMessage {
+            text: reply.to_string(),
+            tool_calls: Vec::new(),
+            raw_content: Vec::new(),
+            responses_state: Vec::new(),
+            wire: None,
+            model: None,
+        },
+        SessionEvent::UsageRecorded {
+            input_tokens: Some(0),
+            output_tokens: Some(5),
+            turn_output_tokens: Some(5),
+        },
+        SessionEvent::TurnConcluded {
+            outcome: TurnConclusion::Final {
+                finish_reason: "stop".to_string(),
+                steps: 1,
+            },
+        },
+    ] {
+        store.append(&mut session, event).expect("append");
+    }
+    store.publish(&mut session).expect("publish");
+    id.as_str().to_string()
+}
+
+#[test]
+fn a_gpt_turn_through_llmux_is_on_the_meter_in_the_log_and_in_the_sessions_total() {
+    // 1_200 fresh, 10_000 read from the cache and 1_145 written to it, named
+    // only when the message closes: 12_345 of a 200K window. The session it
+    // resumes recorded a nought, which measured nothing and hides nothing.
+    use support::fake_llmux::gpt_answer;
+    let sandbox = Sandbox::new();
+    let (_daemon, mut command) = metered_llmux(
+        &sandbox,
+        vec![gpt_answer("MARKER-COUNTED", (1_200, 10_000, 1_145))],
+        200_000,
+    );
+    let id = session_recorded_at_nought(&sandbox, "MARKER-BEFORE");
+    command.arg("--resume").arg(&id);
+    let pty = Pty::open();
+    pty.resize(24, 120);
+    let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
+    session.wait_for(READY);
+    session.wait_for("MARKER-BEFORE");
+    session.type_bytes(b"count this\r");
+    session.wait_for("MARKER-COUNTED");
+    wait_for_conclusions(&sandbox, 2);
+    on_screen(&session, (24, 120), &["m-1 \u{b7} 12k/200k 6%"], &[]);
+    session.type_bytes(b"/quit\r");
+    assert_eq!(session.wait_exit().code(), Some(0));
+
+    let counts: Vec<Value> = session_frames(&sandbox)
+        .into_iter()
+        .filter(|frame| frame["event"]["kind"] == "usage_recorded")
+        .map(|frame| frame["event"]["input_tokens"].clone())
+        .collect();
+    assert_eq!(counts, [Value::from(0), Value::from(12_345)]);
+    let shown = xfx::process::output(sandbox.command().args(["session", "--json"]).arg(&id))
+        .expect("xfx session");
+    let shown: Value = serde_json::from_slice(&shown.stdout).expect("a document");
+    assert_eq!(shown["total_input_tokens"], 12_345);
+}
+
+#[test]
+fn llmuxs_count_of_a_gpt_turn_says_when_the_next_request_is_compacted() {
+    // By the estimate the conversation is about 10K of a 16K window; the
+    // daemon counts the resumed turn at 15K. That count is what the next
+    // request is measured by (`calibrateProviderRequest`,
+    // `prompt_context.zig:153-171`), so the turns before it are compacted,
+    // where a nought in its place left the estimate alone and sent them all.
+    use support::fake_llmux::gpt_answer;
+    let sandbox = Sandbox::new();
+    let (daemon, mut command) = metered_llmux(
+        &sandbox,
+        vec![
+            gpt_answer("MARKER-COUNTED", (15_000, 0, 0)),
+            gpt_answer("MARKER-AFTER", (9_000, 0, 0)),
+        ],
+        16_000,
+    );
+    let id = session_recorded_at_nought(&sandbox, &lines_of_evidence(100));
+    command.arg("--resume").arg(&id);
+    let pty = Pty::open();
+    pty.resize(24, 120);
+    let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
+    session.wait_for(READY);
+    session.type_bytes(b"count this\r");
+    session.wait_for("MARKER-COUNTED");
+    wait_for_conclusions(&sandbox, 2);
+    assert!(checkpoints(&sandbox).is_empty(), "the estimate was past it");
+    session.type_bytes(b"and go on\r");
+    session.wait_for("MARKER-AFTER");
+    wait_for_checkpoints(&sandbox, 1);
+    let sent = daemon.message_requests();
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert!(!sent[0].body.contains("<compacted_conversation>"));
+    assert!(sent[1].body.contains("<compacted_conversation>"));
+    session.type_bytes(b"/quit\r");
+    assert_eq!(session.wait_exit().code(), Some(0));
+}
+
+#[test]
+fn long_instructions_do_not_compact_every_turn_and_the_window_is_still_never_passed() {
+    // 12K usable, of which the project's instructions and the tools take
+    // about 10K. That is past 80% of the whole on its own, so measured whole
+    // every turn compacted a conversation of a few words. Measured as `due`
+    // measures it (`window.zig:128-141` at v0.0.21) the conversation may fill
+    // 80% of the 2K left; a read that takes it past that is compacted before
+    // the next step, while the request still fits.
+    let gateway = FakeGateway::start(vec![
+        uncounted("MARKER-ONE"),
+        uncounted("MARKER-TWO"),
+        uncounted("MARKER-THREE"),
+        read_reply("read-1", "big.txt"),
+        uncounted(NOTES),
+        uncounted("MARKER-FOUR"),
+        uncounted("MARKER-FIVE"),
+        uncounted("MARKER-SIX"),
+    ])
+    .with_catalog(small_window());
+    let sandbox = Sandbox::new();
+    std::fs::write(sandbox.workspace.join("AGENTS.md"), lines_of_evidence(120))
+        .expect("write the instructions");
+    std::fs::write(sandbox.workspace.join("big.txt"), lines_of_evidence(40))
+        .expect("write the fixture");
+    let pty = Pty::open();
+    pty.resize(40, 120);
+    let mut session =
+        Session::spawn_without_taking_the_terminal(&pty, tui_with(&sandbox, &gateway));
+    session.wait_for(READY);
+    for (turn, (asked, answered)) in [
+        ("one", "MARKER-ONE"),
+        ("two", "MARKER-TWO"),
+        ("three", "MARKER-THREE"),
+        ("read it", "MARKER-FOUR"),
+        ("five", "MARKER-FIVE"),
+        ("six", "MARKER-SIX"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        session.type_bytes(format!("{asked}\r").as_bytes());
+        session.wait_for(answered);
+        wait_for_conclusions(&sandbox, turn + 1);
+        assert_eq!(
+            checkpoints(&sandbox).len(),
+            usize::from(turn >= 3),
+            "after {asked:?}"
+        );
+    }
+    let sizes: Vec<usize> = gateway
+        .requests()
+        .iter()
+        .map(|request| xfx::agent::compact::text_tokens(&request.body))
+        .collect();
+    assert_eq!(sizes.len(), 8, "{sizes:?}");
+    assert!(
+        sizes[0] > 9_600,
+        "the instructions alone are not past the point: {sizes:?}"
+    );
+    assert!(sizes.iter().all(|size| *size <= 12_000), "{sizes:?}");
+    session.type_bytes(b"/quit\r");
+    assert_eq!(session.wait_exit().code(), Some(0));
 }
 
 /// `count` lines of words, about 57 tokens each by the estimate.
@@ -15291,15 +15597,41 @@ fn a_dollar_token_sends_upstreams_catalog_and_the_skills_whole_instructions() {
     session.wait_for(READY);
 
     session.type_bytes(b"$");
-    on_screen(&session, (40, 120), &["skills"], &[]);
+    let all = [
+        "skills   < All >",
+        "",
+        "  demo               xfx \u{b7} Workspace",
+        "  release-notes      xfx \u{b7} Workspace",
+    ];
+    menu_on_screen(&session, (40, 120), &all, SKILL_KEYS);
+    // The header names one source at a time: Tab walks the ones that have a
+    // skill, and back to `All`.
+    for source in [
+        ["skills   < xfx >", "  demo      xfx \u{b7} Workspace"],
+        [
+            "skills   < Workspace >",
+            "  release-notes      xfx \u{b7} Workspace",
+        ],
+    ] {
+        session.type_bytes(b"\t");
+        let [header, row] = source;
+        menu_on_screen(&session, (40, 120), &[header, "", row], SKILL_KEYS);
+    }
+    session.type_bytes(b"\t");
+    menu_on_screen(&session, (40, 120), &all, SKILL_KEYS);
     session.type_bytes(b"dem");
-    on_screen(&session, (40, 120), &["skills"], &["release-notes"]);
+    menu_on_screen(
+        &session,
+        (40, 120),
+        &["skills   < All >", "", "  demo      xfx \u{b7} Workspace"],
+        SKILL_KEYS,
+    );
     session.type_bytes(b"\r");
     on_screen(
         &session,
         (40, 120),
         &["\u{2503} demo"],
-        &["Skills 1", "$dem"],
+        &["skills   < ", "tab source", "$dem"],
     );
     session.type_bytes(b" run it\r");
     session.wait_for("the skill.");
@@ -15390,30 +15722,71 @@ fn slash_skills_lists_installs_from_a_local_directory_and_never_from_the_network
     pty.resize(40, 120);
     let mut session = Session::spawn_without_taking_the_terminal(&pty, tui(&sandbox));
     session.wait_for(READY);
-    session.type_bytes(
-        b"/skills
-",
+    session.type_bytes(b"/skills\r");
+    menu_on_screen(
+        &session,
+        (40, 120),
+        &[
+            "skills   < All >",
+            "",
+            "  demo               xfx \u{b7} Workspace",
+            "  release-notes      xfx \u{b7} Workspace",
+        ],
+        SKILL_KEYS,
     );
-    on_screen(&session, (40, 120), &["skills"], &[]);
     session.type_bytes(&[0x1b]);
-    on_screen(&session, (40, 120), &[], &[]);
-    session.type_bytes(&[0x15]);
+    on_screen(&session, (40, 120), &[], &["skills   < ", "tab source"]);
     session.type_bytes(b"/skills add ./skill-src\r");
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    on_screen(
+        &session,
+        (40, 120),
+        &[
+            "* skills: Installing from ./skill-src...",
+            "* skills: Installed: foo",
+        ],
+        &[],
+    );
     assert_eq!(
         std::fs::read_to_string(sandbox.home.join(".xfx/skills/foo/SKILL.md")).expect("installed"),
         "---\nname: foo\ndescription: A skill installed from a local directory\n---\n\n# foo\n\nFoo body.\n"
     );
     session.type_bytes(b"/skills add vercel-labs/agent-skills\r");
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    on_screen(
+        &session,
+        (40, 120),
+        &["* skills: Failed to install. Check the source path or URL and try again."],
+        &[],
+    );
     // The installed skill is in the next search. By its whole name: a search
     // also reads each skill's path (`skillMatchRank`,
     // `skill_runtime.zig:1378-1395`), and a sandbox under `/var/folders`
     // would answer a shorter one with every skill -- the ranking itself is
     // `skills_menu`'s own case.
     session.type_bytes(b"$foo");
-    on_screen(&session, (40, 120), &["foo"], &[]);
-    session.type_bytes(&[0x1b, 0x7f, 0x7f, 0x7f, 0x7f]);
+    menu_on_screen(
+        &session,
+        (40, 120),
+        &["skills   < All >", "", "  foo      xfx \u{b7} Global"],
+        SKILL_KEYS,
+    );
+    // Escape alone takes the menu down and leaves the word it was opened on;
+    // four backspaces take the word.
+    session.type_bytes(&[0x1b]);
+    on_screen(
+        &session,
+        (40, 120),
+        &["\u{2503} $foo"],
+        &["skills   < ", "tab source"],
+    );
+    session.type_bytes(&[0x7f, 0x7f, 0x7f, 0x7f]);
+    session.wait_until("an empty composer with no menu under it", |text| {
+        Screen::painted(text, 40, 120).is_some_and(|screen| {
+            screen.above_hint(2) == "\u{2503}"
+                && screen.menu().is_none()
+                && screen.find("skills   < ").is_none()
+                && screen.find("$foo").is_none()
+        })
+    });
     session.type_bytes(&[0x04]);
     assert_eq!(session.wait_exit().code(), Some(0));
 }
