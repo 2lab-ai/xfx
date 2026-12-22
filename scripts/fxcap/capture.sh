@@ -4,7 +4,7 @@
 #
 # usage: scripts/fxcap/capture.sh <fx|xfx> <scenario> <rows>x<cols> [out-dir]
 #
-#   FX_BIN     the reference fx binary (required for `fx`), e.g. v0.0.20
+#   FX_BIN     the reference fx binary (required for `fx`), e.g. v0.0.21
 #   XFX_BIN    the xfx binary (default: target/debug/xfx in this checkout)
 #   FXCAP_RUN  the run directory's name under TMPDIR, `fxcap.` and six digits
 #              (default: six random ones); the sweep gives a unit's two runs
@@ -93,6 +93,10 @@
 #   nomodel                launch without FX_MODEL / XFX_MODEL, so the model
 #                          comes from the profile and no process override
 #                          shadows what a command saves there
+#   unsendable             the chat address is one no request can leave for
+#                          (`http://[::1`), for the whole run: a prompt fails
+#                          before it is sent, which fx v0.0.21 says as `Not
+#                          sent: ...` and asks what to do with
 #   work <dir>             a directory under scenarios/ copied into the
 #                          workspace before launch
 #   githead <branch>       makes the workspace a checkout on <branch>: a
@@ -349,7 +353,7 @@
 # `fx-click.caf`, v0.0.20 all seven as `fx-<cue>.caf`, renamed into place
 # over the name (src/core/notifications/sound.zig:30-33, :47-49, :90-95
 # @1da8221ca), which a directory there refuses; so every cue is made a
-# directory under both names.
+# directory under both names. v0.0.21 writes the same seven.
 #
 # fx also upgrades itself: ten seconds after launch its auto-upgrade thread
 # fetches the latest release from https://releases.fx.sh and copies it over its
@@ -367,7 +371,10 @@
 #
 # Each binary gets a TMPDIR inside the run (fx `$run/fxtmp`, xfx
 # `$run/xfxtmp`), so what either writes there -- `/trace`'s report -- stays in
-# the run and is read out with `reports`.
+# the run and is read out with `reports`. What fx v0.0.21 writes anew, the
+# model list it keeps (~/.fx/model-catalog) and the unsent draft (draft.json in
+# the session's folder), is under the run's HOME, and a launch and a turn open
+# no other connection than v0.0.20's.
 #
 # Every file a run writes for the out directory -- a snap's .txt and .ansi, the
 # gateway log and every request body, mcphttp's log and port, a wire log, a
@@ -881,6 +888,19 @@ main() {
     echo "TMPDIR is too long for this run's tmux socket: <TMPDIR>/fxcap.XXXXXX/s would be $((sock_len)) bytes, and a socket path holds at most 103 (macOS's sun_path is 104 bytes with its NUL): a TMPDIR of at most $((tmp_len - sock_len + 103)) bytes, not $((tmp_len))" >&2
     exit 2
   fi
+  # xfx reads skills from every folder above a workspace that is not under its
+  # HOME (src/skills/discovery.rs `roots`), and a run's never is, so a run
+  # under the user's home would put their own `~/.xfx/skills` on the screen.
+  # A TMPDIR that is not there is make_run's to refuse.
+  local above='' folder
+  above=$(cd "$tmpdir" 2> /dev/null && pwd -P) || above=''
+  while [[ -n $above ]]; do
+    for folder in .xfx/skills skills; do
+      [[ ! -e ${above%/}/$folder ]] ||
+        { echo "a folder above TMPDIR holds $folder, which xfx reads as the workspace's own: use a TMPDIR outside it" >&2; exit 2; }
+    done
+    if [[ $above == / ]]; then above=''; else above=${above%/*}; above=${above:-/}; fi
+  done
   run=$(make_run "$tmpdir") || exit 2
   mkdir -p "$run/home" "$run/work"
   # What roots.py writes each of this run's roots as (the list at the top),
@@ -910,7 +930,7 @@ main() {
   # What lsof names as the executable of the binary's pid, for `signal`.
   bin_real=$(realpath "$bin")
 
-  local turns='[]' extra_env='' models='' credits='' titled='' nomodel='' modelsdown='' modelsup='' modelsdelay='' modelspad='' modelsstall=''
+  local turns='[]' extra_env='' models='' credits='' titled='' nomodel='' unsendable='' modelsdown='' modelsup='' modelsdelay='' modelspad='' modelsstall=''
   local jobctl='' clock='' usage='' mcpmode='' keep='' nodraw=''
   # The directories `work` and `dir` copied into, whose files get the
   # placeholders too; and whether a line the run fills names `@MCPPORT@`.
@@ -962,6 +982,7 @@ main() {
     [[ $line == credits\ * ]] && credits=$scenarios/${line#credits }
     [[ $line == titled\ * ]] && titled=$scenarios/${line#titled }
     [[ $line == nomodel ]] && nomodel=1
+    [[ $line == unsendable ]] && unsendable=1
     [[ $line == work\ * ]] && { cp -R "$scenarios/${line#work }/." "$run/work/"; copied+=("$run/work"); }
     [[ $line == githead\ * ]] && { mkdir -p "$run/work/.git"; printf 'ref: refs/heads/%s\n' "${line#githead }" > "$run/work/.git/HEAD"; }
     if [[ $line == sparsepng\ * ]]; then
@@ -1030,7 +1051,7 @@ main() {
         [[ -n $from && -f $scenarios/$from ]] || { echo "rehomefile takes <path> <file in $scenarios>, not ${line#rehomefile }" >&2; exit 2; } ;;
       jobctl\ *) echo "jobctl takes no argument, not ${line#jobctl }" >&2; exit 2 ;;
       nodraw\ *) echo "nodraw takes no argument, not ${line#nodraw }" >&2; exit 2 ;;
-      held\ *|release\ *|modelsup\ *|settingsmark\ *|settingsunchanged\ *) echo "${line%% *} takes no argument, not ${line#* }" >&2; exit 2 ;;
+      held\ *|release\ *|modelsup\ *|settingsmark\ *|settingsunchanged\ *|unsendable\ *) echo "${line%% *} takes no argument, not ${line#* }" >&2; exit 2 ;;
       # The old form, a moment on the gateway's clock: refused, not read anew.
       modelsdown\ *) echo "modelsdown takes no argument (down from the launch until a \`modelsup\` line), not ${line#modelsdown }: the wall-clock form is retired (FLAKE-MODELSDOWN)" >&2; exit 2 ;;
       until\ *)
@@ -1191,6 +1212,8 @@ SHIM
   local base="HOME=$run/home TERM=xterm-256color PATH=$run/shim:/usr/bin:/bin LANG=en_US.UTF-8 AI_GATEWAY_API_KEY=fake-key-not-real FX_NO_OPEN_BROWSER=1"
   local launch fx_model=FX_MODEL=fake/model-a xfx_model=XFX_MODEL=fake/model-a
   [[ -n $nomodel ]] && { fx_model=''; xfx_model=''; }
+  local chat=http://127.0.0.1:$port/v4/ai/language-model
+  [[ -z $unsendable ]] || chat="'http://[::1'"
   # A renamed provider override could silently select the real service.
   # Constrain the process and its children independently of those names.
   # The pinned binary and both capture jobs run on macOS. No fallback if
@@ -1210,7 +1233,7 @@ SHIM
     local origin=http://127.0.0.1:$port
     launch="env -i $base FX_SOUND=0 TMPDIR=$run/fxtmp $fx_model $extra_env \
 FX_DISABLE_KEYCHAIN=1 FX_NO_OPEN_BROWSER=1 FX_TEST_SKIP_ONBOARDING=1 \
-FX_GATEWAY_BASE_URL=$origin FX_TEST_GATEWAY_CHAT_URL=$origin/v4/ai/language-model \
+FX_GATEWAY_BASE_URL=$origin FX_TEST_GATEWAY_CHAT_URL=$chat \
 FX_TEST_GATEWAY_MODELS_URL=$origin/coding-agent/v1/models \
 FX_TEST_OPENAI_CODEX_MODELS_URL=$origin/codex/models FX_TEST_OPENAI_CODEX_RESPONSES_URL=$origin/codex/responses \
 FX_TEST_CHATGPT_ORIGIN=$origin FX_TEST_GROK_ORIGIN=$origin \
@@ -1223,7 +1246,7 @@ FX_TEST_UPGRADE_BASE_URL=$origin ${clockfile:+FX_TEST_USAGE_CLOCK_FILE=$clockfil
 FX_AUTO_UPGRADE=0 $runner"
   else
     mkdir -p "$run/xfxtmp"
-    launch="env -i $base TMPDIR=$run/xfxtmp XFX_GATEWAY_URL=http://127.0.0.1:$port/v4/ai/language-model \
+    launch="env -i $base TMPDIR=$run/xfxtmp XFX_GATEWAY_URL=$chat \
 $xfx_model ${clockfile:+XFX_E2E_USAGE_CLOCK_FILE=$clockfile} $extra_env $runner"
   fi
   # Every bell the pane rings, one line each, for `bells`. The hook is set on a
@@ -1267,7 +1290,7 @@ $xfx_model ${clockfile:+XFX_E2E_USAGE_CLOCK_FILE=$clockfile} $extra_env $runner"
     # binary again with no arguments, rather than with the word `relaunch`.
     [[ $line == *' '* ]] || rest=''
     case $verb in
-      ''|'#'*|gateway|env|seed|homefile|themefile|work|models|credits|titled|modelsdown|modelsdelay|modelspad|modelsstall|jobctl|nomodel|nodraw|githead|sparsepng|pnghdr|dir) ;;
+      ''|'#'*|gateway|env|seed|homefile|themefile|work|models|credits|titled|modelsdown|modelsdelay|modelspad|modelsstall|jobctl|nomodel|unsendable|nodraw|githead|sparsepng|pnghdr|dir) ;;
       wait) sleep "$rest" ;;
       held)
         holds=$((holds + 1))

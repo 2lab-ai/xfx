@@ -1,0 +1,39 @@
+# /copy and a target (fx v0.0.21, src/core/clipboard/copy_target.zig): the
+# list after the blank, a target taken from it, the newest block of a kind by
+# its name, and a name no reply has. `clip` is what reached the clipboard.
+gateway copy-targets.json
+wait 2
+type show the pieces
+key Enter
+until shown Done.
+wait 1
+snap turn
+type /copy
+key Space
+wait 0.8
+snap targets
+key Down
+key Down
+wait 0.4
+snap targets-down
+key Tab
+wait 0.4
+snap targets-tab
+key Enter
+wait 1
+snap copied
+clip copied
+key C-u
+wait 0.3
+type /copy table
+key Enter
+wait 1
+snap table
+clip table
+key C-u
+wait 0.3
+type /copy nosuch
+key Enter
+wait 1
+snap nosuch
+clip nosuch

@@ -1,0 +1,38 @@
+# Unsent text over a relaunch (fx v0.0.21 keeps it as the session's
+# draft.json, src/core/session/draft_file.zig@1790ba8e6): a session with a
+# turn and a draft, ended by SIGTERM with the text still in the composer, then
+# resumed; and the same with a draft typed before any prompt. A Ctrl-C clears
+# the composer, and the draft with it, so the end is a signal.
+gateway resume-turns.json
+keep
+wait 2
+type first question alpha
+key Enter
+until shown Second paragraph
+wait 1
+type unsent words, kept
+wait 1.5
+snap typed
+signal SIGTERM
+wait 1
+snap ended
+relaunch --resume last
+until shown first question alpha
+wait 1.5
+snap resumed
+key Enter
+wait 2.5
+snap sent
+key C-c
+wait 0.3
+key C-c
+wait 1.5
+relaunch
+wait 2
+type words before any prompt
+wait 1.5
+signal SIGTERM
+wait 1
+relaunch
+wait 2
+snap fresh

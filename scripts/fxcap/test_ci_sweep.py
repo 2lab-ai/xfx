@@ -80,7 +80,9 @@ LEDGER = textwrap.dedent(
 )
 
 
-class CiSweep(unittest.TestCase):
+class Case(unittest.TestCase):
+    """A scratch repository of scenarios and the driver run over it."""
+
     def setUp(self):
         self.d = test_sweep.scratch()
         self.repo = os.path.join(self.d, "repo")
@@ -173,6 +175,8 @@ class CiSweep(unittest.TestCase):
         with open(os.path.join(out, "result.json")) as f:
             return json.load(f)
 
+
+class CiSweep(Case):
     def test_a_regression_fails_and_everything_else_is_reported(self):
         self.change()
         r, out = self.run_ci("--base", self.base, "--base-xfx", self.bins["base"])
@@ -462,6 +466,126 @@ def step(workflow, job, name):
     raise AssertionError("%s has no step %r" % (job, name))
 
 
+# A capture.sh that draws what the binary it is handed prints for a snap: the
+# fakes below are scripts that answer `<scenario> <label>`, so an fx of
+# another release and an xfx of another commit each have a form of their own.
+FORM_CAPTURE = r"""#!/usr/bin/env bash
+set -euo pipefail
+which=$1 scenario=$2 size=$3 out=$4
+mkdir -p "$out"
+if [[ $scenario == inventory ]]; then
+  cp "$FAKE_INV/help.txt" "$out/fx-inventory-$size-help-00.txt"
+  cp "$FAKE_INV/slash.txt" "$out/fx-inventory-$size-slash-00.txt"
+  exit 0
+fi
+bin=$FX_BIN
+[[ $which == fx ]] || bin=$XFX_BIN
+for label in $(sed -n 's/^snap //p' "$FXCAP_SCENARIOS/$scenario.cap"); do
+  printf '%s\nfooter\n' "$("$bin" "$scenario" "$label")" > "$out/$which-$scenario-$size-$label.ansi"
+done
+"""
+
+
+class PinMoves(Case):
+    """The per-change sweep over a change of pin: both xfx builds against the
+    fx the head names, with the head's ledger, whatever the base knew."""
+
+    def setUp(self):
+        super().setUp()
+        self.write(self.capture, FORM_CAPTURE)
+        for name in os.listdir(self.scen):
+            os.remove(os.path.join(self.scen, name))
+        # `screen/a` and `screen/b` have another form in the new fx, `still/a`
+        # the same one in both.
+        self.write(os.path.join(self.scen, "screen.cap"), "snap a\nsnap b\n")
+        self.write(os.path.join(self.scen, "still.cap"), "snap a\n")
+        self.write(self.core, "screen\nstill\n")
+        self.fx = {}
+        for release, form in (("old", "OLD"), ("new", "NEW")):
+            self.fx[release] = self.binary("fx-" + release, {"screen a": form, "screen b": form, "still a": "SAME"})
+        # The ledger is in the repository, as the real one is.
+        self.ledger = os.path.join(self.repo, "ledger.toml")
+        self.pins("old")
+        self.commit("the old pin")
+        self.base = self.git("rev-parse", "HEAD").strip()
+
+    def binary(self, name, forms):
+        path = os.path.join(self.d, "bin", name)
+        cases = "".join("  '%s') echo '%s' ;;\n" % kv for kv in forms.items())
+        self.write(path, "#!/bin/sh\ncase \"$1 $2\" in\n%sesac\n" % cases)
+        os.chmod(path, 0o755)
+        return path
+
+    def pins(self, *releases):
+        self.write(
+            self.ledger,
+            "".join('[[pin]]\nname = "%s"\nversion = "9"\nsha256 = "%s"\n\n' % (r, sha_of(self.fx[r])) for r in releases),
+        )
+
+    def judge(self, base, head, pin="new", fx=None):
+        """(exit code, {pair: its row}, the result, the report) of the head
+        build against the base build, each a `{"screen a": form, ...}`."""
+        out = os.path.join(self.d, "out-%d" % len(os.listdir(self.d)))
+        r, _ = self.run_ci(
+            "--base", self.base, "--base-xfx", self.binary("base", base), "--xfx", self.binary("head", head),
+            "--pin", pin, "--fx", self.fx[fx or pin], out=out,
+        )
+        if r.returncode == 2:
+            return 2, {}, None, r.stderr
+        res = self.result(out)
+        return r.returncode, {(p["scenario"], p["label"]): p for p in res["pairs"]}, res, test_sweep.slurp(os.path.join(out, "report.md"))
+
+    OLD = {"screen a": "OLD", "screen b": "OLD", "still a": "SAME"}
+
+    def test_the_change_that_moves_the_pin_blames_no_screen_it_did_not_touch(self):
+        # The base's ledger does not name the new pin, and the base passed
+        # `screen` on the old one. Both builds draw the old form still.
+        self.pins("old", "new")
+        self.commit("the new pin")
+        code, pairs, res, report = self.judge(self.OLD, self.OLD)
+        self.assertEqual(code, 0, report)
+        self.assertEqual((res["pin"], res["fx_sha256"]), ("new", sha_of(self.fx["new"])))
+        for label in ("a", "b"):
+            row = pairs[("screen", label)]
+            self.assertEqual((row["head"], row["base"], row["new"], row["regression"]), ("unresolved-defect", "unresolved-defect", False, False))
+        self.assertEqual(pairs[("still", "a")]["head"], "identical")
+
+    def test_a_screen_the_same_change_breaks_is_still_a_regression(self):
+        self.pins("old", "new")
+        self.commit("the new pin")
+        code, pairs, res, report = self.judge(self.OLD, dict(self.OLD, **{"still a": "BROKEN"}))
+        self.assertEqual((code, res["regressions"]), (1, 1), report)
+        self.assertTrue(pairs[("still", "a")]["regression"])
+        self.assertFalse(pairs[("screen", "a")]["regression"])
+
+    def test_a_later_change_to_the_new_form_is_an_improvement(self):
+        self.pins("old", "new")
+        self.commit("the new pin")
+        self.base = self.git("rev-parse", "HEAD").strip()
+        head = dict(self.OLD, **{"screen a": "NEW"})
+        code, pairs, res, report = self.judge(self.OLD, head)
+        self.assertEqual((code, res["regressions"], res["improved"]), (0, 0, 1), report)
+        row = pairs[("screen", "a")]
+        self.assertEqual((row["head"], row["base"], row["improved"], row["regression"]), ("identical", "unresolved-defect", True, False))
+        self.assertFalse(pairs[("screen", "b")]["improved"], "neither build passes it")
+        self.assertIn("1 improved", report)
+        # On the old pin the same change reads as a regression: the pin moves first.
+        code, pairs, res, report = self.judge(self.OLD, head, pin="old")
+        self.assertEqual((code, res["regressions"], res["improved"]), (1, 1, 0), report)
+        self.assertTrue(pairs[("screen", "a")]["regression"])
+        # And a change back from the new form is a regression on the new one.
+        code, pairs, res, report = self.judge(head, self.OLD)
+        self.assertEqual((code, res["regressions"]), (1, 1), report)
+
+    def test_the_old_pins_name_with_the_new_binary_is_refused(self):
+        self.pins("old", "new")
+        self.commit("the new pin")
+        for pin, fx in (("old", "new"), ("new", "old")):
+            code, _, _, err = self.judge(self.OLD, self.OLD, pin=pin, fx=fx)
+            self.assertEqual(code, 2, err)
+            self.assertIn("refusing to run", err)
+
+
 class Workflows(unittest.TestCase):
     """What the sweep's workflows may and may not do: no secret, no write
     token, no trigger that runs a fork's change with this repository's
@@ -494,7 +618,7 @@ class Workflows(unittest.TestCase):
         # onto the PATH and the one that installs tmux, before the sweep.
         names = [st.get("name") for st in load_workflow(WORKFLOWS[0])["jobs"]["sweep"]["steps"]]
         here = names.index("The capture harness's own tests")
-        self.assertLess(names.index("Fetch fx v0.0.20 and bun, each checked by sha256"), here)
+        self.assertLess(names.index("Fetch fx v0.0.21 and bun, each checked by sha256"), here)
         self.assertLess(names.index("Install tmux"), here)
         self.assertLess(here, names.index("Sweep the changed scenarios and the core set"))
         self.assertEqual(step(load_workflow(WORKFLOWS[0]), "sweep", "The capture harness's own tests")["run"].strip(), "./scripts/fxcap/test-capture.sh")
@@ -733,12 +857,12 @@ class CiFetch(unittest.TestCase):
 
     def test_a_tarball_off_its_pin_is_refused_before_it_is_read(self):
         r, dest = self.fetch(fx_tar_sha="0" * 64)
-        self.refused(r, dest, "the fx v0.0.20 tarball has sha256")
+        self.refused(r, dest, "the fx v0.0.21 tarball has sha256")
         self.assertEqual(os.listdir(os.path.join(dest, "fx")), [], "tar never ran")
 
     def test_an_executable_off_its_pin_is_refused(self):
         r, dest = self.fetch(fx_sha="0" * 64)
-        self.refused(r, dest, "the fx v0.0.20 executable has sha256")
+        self.refused(r, dest, "the fx v0.0.21 executable has sha256")
 
     def test_a_symlinked_member_is_refused(self):
         fx = self.tarball("fx", "", symlink=True, out="fx-link.tar.gz")
@@ -761,19 +885,19 @@ class CiFetch(unittest.TestCase):
 
     def test_the_scripts_fx_pin_is_the_ledgers(self):
         led = test_sweep.ledgermod.load(test_sweep.LEDGER, test_sweep.REPO)
-        pin = next(p for p in led["pins"] if p["name"] == "v0.0.20")
-        self.assertEqual(pin["sha256"], "76a259490ded4102280618a0b710cfc16224197c29ca22c68afc24f070a8201c")
-        self.assertEqual(pin["version"], "0.0.20")
-        tar_sha = "b0a2a869349ddbbefd6d1002e2a80f14ee89ab9e9d4c310a400fbd6a23260b65"
+        pin = next(p for p in led["pins"] if p["name"] == "v0.0.21")
+        self.assertEqual(pin["sha256"], "1e1110a90e22f8314dd547f3178cb7bcd554682ed69fdc6ea89e45c8c2547760")
+        self.assertEqual(pin["version"], "0.0.21")
+        tar_sha = "a1f799cb78d43198de20aa1eca492fdbcc9a291dbfa24b2a183a2f80fa81d3eb"
         self.assertIn(tar_sha, pin["note"])
-        self.assertIn("1da8221cafc4df7893d5afd78ede6b93f1413837", pin["note"])
+        self.assertIn("1790ba8e60805e815050114481c3110f260ab7d0", pin["note"])
         # Check the arguments the entry point actually passes to the fetcher.
         args = subprocess.check_output(
             ["bash", "-c", 'source "$1"; fetch_tools() { printf "%s\\n" "$@"; }; main dest', "test", CI_FETCH],
             text=True,
         ).splitlines()
         self.assertEqual(args[1:4], [
-            "https://github.com/vercel-labs/fx/releases/download/v0.0.20/fx-macos-aarch64.tar.gz",
+            "https://github.com/vercel-labs/fx/releases/download/v0.0.21/fx-macos-aarch64.tar.gz",
             tar_sha, pin["sha256"],
         ])
         for path in WORKFLOWS:

@@ -8,18 +8,18 @@
 # catalog before the first `/model`. fx asks again at the second `/model`,
 # xfx at launch only, and no binary asks between the two, so this line gives
 # each ask what the unloaded runs gave it. The first `/model` waits for the
-# launch's ask to be answered -- its menu says `Models 0` and `Loading
-# models…` until then, and lists the one-model catalog from then on, open or
+# launch's ask to be answered -- its menu says `Loading models…` until then,
+# and lists the one-model catalog from then on, open or
 # not -- so that ask is answered before the `models2` line in every run, in
 # order rather than by a margin of seconds (LAUNCH-SETTLE, opus r2 SHOULD 2).
 models h1-models-one.json
 wait 4
 type /model
 key Enter
-until shown Models 1  [All]
+until shown fake/model-a
 wait 2
 snap before
-expect before Models 1  [All]
+expect before fake/model-a
 key Escape
 wait 6
 models2 h1-models-two.json
