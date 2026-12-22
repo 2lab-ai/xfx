@@ -809,8 +809,13 @@ impl UiEvent {
                         ApprovalSubject::Call(argument) => {
                             ApprovalSubject::Call(inert_owned(argument))
                         }
-                        ApprovalSubject::Command { command, cwd } => ApprovalSubject::Command {
+                        ApprovalSubject::Command {
+                            command,
+                            shell,
+                            cwd,
+                        } => ApprovalSubject::Command {
                             command: super::approval_view::command_text(&command),
+                            shell: shell.map(inert_owned),
                             cwd: inert_owned(cwd),
                         },
                     },
@@ -1400,8 +1405,13 @@ pub(crate) struct SpeedChange {
 /// band says `queued 1` for as long as it is there.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TurnWork {
-    /// Only an explicitly typed goal command enters this path.
-    Goal(crate::goal::Action),
+    /// Only an explicitly typed goal command enters this path. What a task
+    /// holds goes with it, as an [`Self::Attached`] prompt's does.
+    Goal {
+        action: crate::goal::Action,
+        images: Vec<crate::image::Image>,
+        skills: Vec<crate::skills::Binding>,
+    },
     /// Run a turn on this prompt.
     Submit(String),
     /// Run a turn on this prompt and the images its `[Image #N]` name, in the
@@ -2662,6 +2672,7 @@ mod tests {
                     }),
                     subject: ApprovalSubject::Command {
                         command: "\x1b[2Jrm".into(),
+                        shell: Some("\x1b[2Jsh".into()),
                         cwd: "\x1b]0;.\x07".into(),
                     },
                 },
@@ -2732,6 +2743,7 @@ mod tests {
                     // character a terminal obeys.
                     subject: ApprovalSubject::Command {
                         command: "\\x1b[2Jrm".into(),
+                        shell: Some(" [2Jsh".into()),
                         cwd: " ]0;. ".into(),
                     },
                 },
@@ -2921,6 +2933,7 @@ mod tests {
         };
         let UiEvent::Approval(command) = asked(ApprovalSubject::Command {
             command: "a\x1b[2Jb\r".into(),
+            shell: None,
             cwd: ".".into(),
         }) else {
             panic!("an approval stayed an approval");

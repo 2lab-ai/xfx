@@ -29,6 +29,31 @@ This release hardens the terminal agent runtime and completes the security/toolc
 
 ## [Unreleased]
 
+### Added
+
+- `/goal` and `xfx goal` keep working on a task until the model closes it, needs
+  input or stops making progress, and say which it was.
+
+### Changed
+
+- A turn has no step limit unless `max_agent_steps` or `XFX_MAX_AGENT_STEPS`
+  sets one. The default was 25. A goal run from the command line stops after 200
+  steps when neither is set.
+- A command that needs a shell runs in `/bin/bash` in every mode, or in
+  `/bin/sh` where there is no `/bin/bash`. It ran in `/bin/sh`, which on many
+  Linux systems has no arrays, `[[ ]]` or `source`. An "always" or a
+  `/permissions remember allow` you gave such a command before this is asked
+  about again, once; a remembered deny still holds. An allow rule in your
+  settings or from `/allowlist` is about a command's text, so it applies to
+  that command in Bash without a new question.
+
+### Security
+
+- An allow rule with a wildcard no longer admits a command with `$(`, `${` or a
+  backtick after a `[` inside single quotes: Bash 4 and later can run what it
+  names, as in `printf -v 'a[$(cmd)]' x`. A rule that is exactly the command
+  still admits it.
+
 ## [0.2.0] - 2026-11-11
 
 The full-screen release. On a terminal, a bare `xfx` now opens a full-screen

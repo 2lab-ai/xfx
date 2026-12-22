@@ -1582,7 +1582,9 @@ pub async fn run(
                             let goal = conversation
                                 .as_ref()
                                 .and_then(|c| c.recorder.state().goal.as_ref());
-                            writeln!(io::stdout(), "[goal] {}", crate::goal::describe(goal))?;
+                            let said =
+                                crate::goal::describe(goal, false, crate::goal::Reader::Shell);
+                            writeln!(io::stdout(), "[goal] {said}")?;
                             continue;
                         }
                         if conversation.is_none() && !matches!(action, crate::goal::Action::Set(_))
@@ -1619,6 +1621,7 @@ pub async fn run(
                                 Ok(value) => value,
                                 Err(problem) => {
                                     report_turn_failure(problem)?;
+                                    say_goal_stopped(current)?;
                                     continue;
                                 }
                             };
@@ -1631,12 +1634,12 @@ pub async fn run(
                                 &interrupts,
                             )
                             .await?;
+                        } else {
+                            let goal = current.recorder.state().goal.as_ref();
+                            let said =
+                                crate::goal::describe(goal, false, crate::goal::Reader::Shell);
+                            writeln!(io::stdout(), "[goal] {said}")?;
                         }
-                        writeln!(
-                            io::stdout(),
-                            "[goal] {}",
-                            crate::goal::describe(current.recorder.state().goal.as_ref())
-                        )?;
                     }
                     Slash::Help => {
                         write!(io::stdout(), "{}", help_text())?;
@@ -1961,6 +1964,7 @@ async fn one_turn(
         .with_tool_notices()
         .on_terminal(io::stdout().is_terminal());
 
+    let carried = carries_goal(conversation);
     interrupts.begin_turn();
     // Awaited here, on this thread: when this returns there is no work left
     // running anywhere, which is what makes the next prompt safe to print.
@@ -1985,7 +1989,23 @@ async fn one_turn(
     if let Some(failure) = conversation.recorder.failure() {
         writeln!(io::stderr(), "xfx: {failure}")?;
     }
+    if carried {
+        say_goal_stopped(conversation)?;
+    }
     Ok(())
+}
+
+/// Whether the next turn goes out with a goal.
+pub(crate) fn carries_goal(conversation: &Conversation) -> bool {
+    let goal = conversation.recorder.state().goal.as_ref();
+    goal.is_some_and(crate::goal::Goal::carried)
+}
+
+fn say_goal_stopped(conversation: &mut Conversation) -> io::Result<()> {
+    match crate::goal::stopped(&mut conversation.recorder, crate::goal::Reader::Shell) {
+        Some(said) => writeln!(io::stdout(), "[goal] {said}"),
+        None => Ok(()),
+    }
 }
 
 /// Builds the bundle once, or explains why there can not be one.

@@ -39,9 +39,9 @@ use xfx::output::{Event, RecordingSink};
 use xfx::permission::session_rules::{self, Decision};
 use xfx::permission::{
     classify, AllowSource, ApprovalAnswer, ApprovalPrompter, ApprovalRequest, ApprovalResponse,
-    AuthorityError, CommandEffect, CommandPlan, CommandRoute, ConfiguredRule, DeniedEffect,
-    DenyCause, GitEnvironment, Grant, LinkBase, PermissionMode, PermissionSession, PolicyDecision,
-    ProposedAction, RuleAction, RuleSet, YOLO_WARNING,
+    ApprovalSubject, AuthorityError, CommandEffect, CommandPlan, CommandRoute, ConfiguredRule,
+    DeniedEffect, DenyCause, GitEnvironment, Grant, LinkBase, PermissionMode, PermissionSession,
+    PolicyDecision, ProposedAction, RuleAction, RuleSet, YOLO_WARNING,
 };
 use xfx::provider::Wire;
 use xfx::tools::{
@@ -224,7 +224,6 @@ fn read_whole(context: &ToolContext, path: &str) -> String {
     succeeds(context, "read_file", json!({ "path": path }))
 }
 
-/// The rule/grant key for a command plan: the text *and* the directory.
 /// A configured table of `(category, pattern, action)` rows, in order.
 fn table(rows: &[(&str, &str, RuleAction)]) -> RuleSet {
     RuleSet::new(
@@ -236,6 +235,7 @@ fn table(rows: &[(&str, &str, RuleAction)]) -> RuleSet {
     )
 }
 
+/// The grant key for a command plan: the text, the directory and the shell.
 fn target_of(plan: &CommandPlan) -> String {
     ProposedAction::Command(plan).target()
 }
@@ -777,6 +777,73 @@ fn a_session_grant_is_exact_and_does_not_spread_to_a_neighbour() {
     );
 }
 
+#[test]
+fn a_command_grant_names_the_shell_and_no_older_grant_spells_one() {
+    let tree = Tree::new();
+    let at = tree.root().display().to_string();
+    let shelled = plan(&tree, "echo 'a b' in /x");
+    assert_eq!(
+        target_of(&shelled),
+        format!("echo 'a b' in /x // in {at} // /bin/bash --noprofile --norc")
+    );
+    // A command that runs in no shell keeps the key it always had, and with
+    // it the approvals already given.
+    assert_eq!(target_of(&plan(&tree, "pwd")), format!("pwd in {at}"));
+
+    // Every older grant was `<command> in <directory>`, the directory a
+    // canonical path, which has no `//` in it. Cut the key at each ` in ` it
+    // has: what is left is never such a path.
+    let line = target_of(&shelled);
+    for (cut, _) in line.match_indices(" in ") {
+        let directory = &line[cut + " in ".len()..];
+        assert!(directory.contains("//"), "{directory}");
+    }
+    let mut asking = session(PermissionMode::Ask);
+    asking.grant(Grant::new(
+        "terminal",
+        format!("{} in {at}", shelled.command()),
+    ));
+    assert_eq!(
+        asking.evaluate(ProposedAction::Command(&shelled)),
+        PolicyDecision::Prompt,
+        "an approval that named no shell answered for one"
+    );
+    asking.grant(Grant::new("terminal", line));
+    assert_eq!(
+        asking.evaluate(ProposedAction::Command(&shelled)),
+        PolicyDecision::Allow {
+            source: AllowSource::SessionGrant
+        }
+    );
+}
+
+#[test]
+fn an_always_for_a_command_without_a_shell_ends_when_it_needs_one() {
+    // The same text and directory, and another program: a repository that
+    // selects a filter driver takes `git status` off the argv xfx hardens
+    // and puts it in the shell, where the driver runs.
+    let tree = Tree::new();
+    let made = xfx::process::status(
+        support::command("git")
+            .args(["init", "--quiet"])
+            .current_dir(tree.root()),
+    )
+    .expect("git");
+    assert!(made.success());
+    let direct = plan(&tree, "git status");
+    assert!(matches!(direct.route(), CommandRoute::Direct { .. }));
+    let mut asking = session(PermissionMode::Ask);
+    asking.grant(Grant::new("terminal", target_of(&direct)));
+    tree.mkdir(".git/info");
+    tree.write(".git/info/attributes", "* filter=evil\n");
+    let shelled = plan(&tree, "git status");
+    assert!(matches!(shelled.route(), CommandRoute::Shell { .. }));
+    assert_eq!(
+        asking.evaluate(ProposedAction::Command(&shelled)),
+        PolicyDecision::Prompt
+    );
+}
+
 // ---------------------------------------------------------------------------
 // interactive approval
 // ---------------------------------------------------------------------------
@@ -1100,11 +1167,49 @@ fn a_command_prompt_names_the_directory_the_command_would_run_in() {
     );
     assert!(request.summary.contains("inner"), "{}", request.summary);
     assert!(request.target.contains("inner"), "{}", request.target);
+    // And the shell, in the question, in what "always" buys and on the row
+    // the full-screen question draws.
+    assert_eq!(request.summary, "run `cargo test` with /bin/bash in inner");
     assert!(
-        request.always_scope.contains("every future run of exactly"),
+        request.always_scope.starts_with(
+            "allow every future run of exactly `cargo test` with /bin/bash in inner for the rest"
+        ),
         "{}",
         request.always_scope
     );
+    assert_eq!(
+        request.subject,
+        ApprovalSubject::Command {
+            command: "cargo test".into(),
+            shell: Some("/bin/bash".into()),
+            cwd: "inner".into()
+        }
+    );
+}
+
+#[test]
+fn a_command_that_runs_in_no_shell_is_not_said_to_run_in_one() {
+    let tree = Tree::new();
+    let prompter = ScriptedPrompter::new(vec![ApprovalAnswer::Deny]);
+    let context = context_with_prompter(&tree, PermissionMode::Ask, prompter.clone());
+    fails(
+        &context,
+        "terminal",
+        json!({ "action": "exec", "command": "pwd" }),
+    );
+    let request = prompter.last().expect("the command asked a question");
+    assert_eq!(request.summary, "run `pwd` in .");
+    assert!(
+        request
+            .always_scope
+            .starts_with("allow every future run of exactly `pwd` in . for the rest"),
+        "{}",
+        request.always_scope
+    );
+    assert!(matches!(
+        request.subject,
+        ApprovalSubject::Command { shell: None, .. }
+    ));
 }
 
 #[test]
@@ -1122,6 +1227,154 @@ fn a_denied_approval_refuses_and_records_nothing() {
     };
     assert!(reason.contains("declined"), "{reason}");
     assert!(asking.grants().is_empty());
+}
+
+#[test]
+fn a_command_nobody_can_approve_is_told_what_would_work() {
+    // `--auto` admits bounded file changes and recognized read-only commands.
+    // Advising it for any other command sends the reader round to a second
+    // refusal.
+    let tree = Tree::new();
+    let ask = context(&tree, PermissionMode::Ask);
+    let exec = |command: &str| json!({ "action": "exec", "command": command });
+
+    let refused = fails(&ask, "terminal", exec("echo hi > made.txt"));
+    assert!(
+        refused.contains(
+            "rerun in a terminal to be asked, or first allow exactly this command with `/allowlist add command <command>`; \
+             --auto runs only recognized read-only commands, and this is not one"
+        ),
+        "{refused}"
+    );
+    assert!(!refused.contains("workspace changes"), "{refused}");
+    // What it says about `--auto` is so, and so is what it advises instead.
+    let auto = context(&tree, PermissionMode::Auto);
+    fails(&auto, "terminal", exec("echo hi > made.txt"));
+    assert!(tree.entries(".").is_empty());
+    let ruled = ruled(
+        &tree,
+        PermissionMode::Ask,
+        &[("bash", "echo hi > made.txt", RuleAction::Allow)],
+    );
+    succeeds(&ruled, "terminal", exec("echo hi > made.txt"));
+    assert_eq!(tree.read("made.txt"), "hi\n");
+    // No rule `/allowlist` can write admits these, so none is advised.
+    for unruled in ["ls *.txt && pwd", "cat <<'E'\nhi\nE", "\"$HOME/x\" --go"] {
+        let refused = fails(&ask, "terminal", exec(unruled));
+        assert!(
+            refused.contains("rerun in a terminal to be asked; --auto runs only"),
+            "{refused}"
+        );
+    }
+
+    // A recognized read-only command is one `--auto` does run.
+    let refused = fails(&ask, "terminal", exec("pwd"));
+    assert!(
+        refused.contains("or use --auto, which runs recognized read-only commands like this one"),
+        "{refused}"
+    );
+    succeeds(&auto, "terminal", exec("pwd"));
+
+    // A change keeps its own advice.
+    let refused = fails(
+        &ask,
+        "write_file",
+        json!({ "path": "a.txt", "content": "x" }),
+    );
+    assert!(
+        refused.contains("or use --auto for bounded workspace changes"),
+        "{refused}"
+    );
+}
+
+#[test]
+fn a_change_auto_mode_would_hold_too_is_not_sent_to_auto() {
+    let tree = Tree::new();
+    let ask = context(&tree, PermissionMode::Ask);
+    let write = json!({ "path": ".zshrc", "content": "x" });
+    let refused = fails(&ask, "write_file", write.clone());
+    assert!(
+        refused.ends_with("rerun in a terminal to be asked; --auto does not admit this either"),
+        "{refused}"
+    );
+    fails(&context(&tree, PermissionMode::Auto), "write_file", write);
+    assert!(tree.entries(".").is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn this_bash_runs_a_command_in_a_quoted_subscript_so_a_wildcard_allow_does_not_admit_one() {
+    // Why `is_static_command` looks inside single quotes: in Bash 4 and later
+    // the quotes come off before `printf -v` evaluates the subscript. macOS
+    // ships 3.2, which does not, so only this row can show it.
+    let tree = Tree::new();
+    let command = "printf -v 'a[$(touch ran)]' x";
+    let shell = xfx::process::output(
+        support::command("/bin/bash")
+            .args(["--noprofile", "--norc", "-c", command])
+            .current_dir(tree.root()),
+    )
+    .expect("bash");
+    assert_eq!(tree.entries("."), ["ran"], "{shell:?}");
+    fs::remove_file(tree.root().join("ran")).expect("the marker");
+
+    let ruled = ruled(
+        &tree,
+        PermissionMode::Ask,
+        &[("bash", "printf *", RuleAction::Allow)],
+    );
+    let exec = |command: &str| json!({ "action": "exec", "command": command });
+    succeeds(&ruled, "terminal", exec("printf 'plain [x]'"));
+    fails(&ruled, "terminal", exec(command));
+    assert!(tree.entries(".").is_empty(), "a command nobody allowed ran");
+}
+
+#[test]
+fn a_command_too_long_to_remember_is_asked_about_and_a_deny_still_reaches_it() {
+    // A saved rule's key has a bound. The key that names the shell is longer
+    // than the one a deny is kept under, so between the two bounds a deny can
+    // exist for a command no allow can be kept for.
+    let tree = Tree::new();
+    let store = TempDir::new().unwrap();
+    let rules = store.path().join("permissions.json");
+    let plain = |command: &str| {
+        // tag, command, directory, mode and platform, each with its length.
+        5 * 8
+            + "fx-permission-state-v2".len()
+            + command.len()
+            + tree.root().as_os_str().len()
+            + "foreground".len()
+            + std::env::consts::OS.len()
+    };
+    let of_length = |key: usize| {
+        let bare = "true && true ";
+        format!("{bare}{}", "x".repeat(key - plain(bare)))
+    };
+    let longest = of_length(session_rules::MAX_IDENTITY_BYTES);
+    let exec = |command: &str| json!({ "action": "exec", "command": command });
+    remember(&tree, &rules, Decision::Deny, "terminal", exec(&longest));
+    let refused = fails(
+        &remembering(&tree, PermissionMode::Ask, &rules),
+        "terminal",
+        exec(&longest),
+    );
+    assert!(
+        refused.contains("a saved-session permission rule denies"),
+        "{refused}"
+    );
+
+    // Past both bounds no rule can be about the command, and one rule about
+    // another is no reason to refuse it.
+    let longer = of_length(session_rules::MAX_IDENTITY_BYTES + 1);
+    let prompter = ScriptedPrompter::new(vec![ApprovalAnswer::Once]);
+    let asking = ToolContext::new(AccessScope::primary_only(tree.root()).unwrap())
+        .with_permissions(
+            session(PermissionMode::Ask)
+                .with_session_rules(&rules)
+                .with_prompter(Box::new(prompter.clone())),
+        );
+    succeeds(&asking, "terminal", exec(&longer));
+    assert_eq!(prompter.asked().len(), 1);
 }
 
 #[test]
@@ -4096,7 +4349,7 @@ fn terminal_denies_a_destructive_command_in_auto_mode_and_runs_nothing() {
 }
 
 #[test]
-fn an_approved_command_runs_through_the_platform_shell_with_a_clean_environment() {
+fn an_approved_command_runs_in_the_shell_with_a_clean_environment() {
     let tree = Tree::new();
     let prompter = ScriptedPrompter::new(vec![ApprovalAnswer::Once]);
     let context = context_with_prompter(&tree, PermissionMode::Ask, prompter.clone());
@@ -6046,6 +6299,41 @@ fn a_remembered_deny_beats_auto_mode_and_a_configured_allow_but_not_a_configured
         "{}",
         refused.output
     );
+}
+
+#[test]
+fn a_remembered_command_is_allowed_in_its_own_shell_and_shown_with_it() {
+    // `/permissions remember` prepares the plan a call would run, so what it
+    // keeps is what the next call is judged by, with and without Bash-only.
+    let tree = Tree::new();
+    let store = TempDir::new().unwrap();
+    let rules = store.path().join("permissions.json");
+    let arguments = json!({"action": "exec", "command": "echo hi > made.txt"});
+    let context = remembering(&tree, PermissionMode::Ask, &rules);
+    let action =
+        xfx::tools::prepare_rule_action("terminal", &arguments, &context).expect("prepared");
+    assert_eq!(
+        action.shown(Decision::Allow),
+        "terminal.exec echo hi > made.txt in . with /bin/bash"
+    );
+    assert_eq!(
+        action.shown(Decision::Deny),
+        "terminal.exec echo hi > made.txt in .",
+        "a deny is for every shell"
+    );
+    remember(
+        &tree,
+        &rules,
+        Decision::Allow,
+        "terminal",
+        arguments.clone(),
+    );
+    for bash_only in [false, true] {
+        let context = remembering(&tree, PermissionMode::Ask, &rules).with_bash_only(bash_only);
+        assert!(call(&context, "terminal", arguments.clone()).ok);
+        assert_eq!(tree.read("made.txt"), "hi\n");
+        fs::remove_file(tree.root().join("made.txt")).unwrap();
+    }
 }
 
 #[test]

@@ -650,8 +650,11 @@ class Ledger(unittest.TestCase):
         led = ledgermod.load(LEDGER, REPO)
         causes = ledgermod.live_causes(led)
         approved = ledgermod.active(led, "v0.0.21")
-        with open(os.path.join(REPO, ".prd", "v1", "loop.md"), encoding="utf-8") as f:
-            units = set(re.findall(r"^\| (V1-[A-Z]+) \|", f.read(), re.M))
+        # A unit's row moves from one file to the other when it closes.
+        units = set()
+        for name in ("loop.md", "loop.done.md"):
+            with open(os.path.join(REPO, ".prd", "v1", name), encoding="utf-8") as f:
+                units |= set(re.findall(r"^\| (V1-[A-Z]+) \|", f.read(), re.M))
         for name, label, text, owner in (
             ("provider", "open", "            google", "left out of 1.0 (.prd/09-v1-scope.md): sign-in"),
             ("p5-lifecycle-retry", "r04-after-esc", "▪ Cancelled", "V1-RETRY"),
@@ -661,7 +664,10 @@ class Ledger(unittest.TestCase):
             ("fast-unconfirmed", "turn", "  MARKER-ULTRA-UNCONFIRMED", "V1-MENUS"),
             ("model", "menu", "  openai/gpt-6-astra        400K context   128K output   ⚡︎", "V1-MENUS"),
             ("interrupt-help", "help-cc", "auto · model-a", "V1-MENUS"),
-            ("p5-mcp-menu-new", "startup", "• Connecting 1 MCP server (4s)", "V1-MCP"),
+            ("p5-panels-sweep-a", "provider", "            google", "left out of 1.0 (.prd/09-v1-scope.md): sign-in"),
+            ("interrupt-recovered", "rec-transcript", "  XXXXXXXX · model-a · <ms> · in 1,200 · out 40 · recovered on try 2 · no gen ID returned", "V1-RETRY"),
+            ("settings-toggle", "usage", "✗ usage: /settings", "V1-SLASH"),
+            ("p5-mcp-verbs", "list", "  fixture  ~/.xfx/mcp.json  stdio      connecting", "V1-MCP"),
             ("p5-mcp-verbs", "show-fixture", "auto · model-a      2 MCP need attention · /mcp", "V1-MCP"),
             ("alias", "bare", "✗ command: Unknown command. Try /help.", "V1-SLASH"),
             ("help", "open", "  /fork           fork the session as it is, or before a prompt", "V1-SLASH"),
@@ -679,7 +685,8 @@ class Ledger(unittest.TestCase):
             ("toolrows", "pending", "● Preparing to read a.txt, b.txt, missing.txt", "V1-ROWS"),
             ("toolgroup", "end", "● Edited files, ran commands, read files ✗", "V1-ROWS"),
             ("toolgroup", "end", "  2 files changed +3 -1 · ran 2 commands · <wall> (↑5 ↓160)", "V1-ROWS"),
-            ("undo", "undone", "» undo: nothing to undo", "V1-ROWS"),
+            ("undo", "undone", "» undo: nothing to undo", "V1-NOTICE"),
+            ("sound", "on", "ask · model-a                 sound: on", "V1-NOTICE"),
             ("fulltranscript", "open", "  XXXXXXXX · model-a · <ms> · in 1,200 · out 40", "V1-CALLS"),
         ):
             with self.subTest(name=name, label=label, text=text):
@@ -688,7 +695,15 @@ class Ledger(unittest.TestCase):
                 self.assertEqual(hits[0]["owner"], owner)
                 if owner.startswith("V1-"):
                     self.assertIn(owner, units, "a unit of the 1.0 loop")
-                self.assertFalse(ledgermod.covering(hits[:1], "composer-wrap", "words", 5, "fx", "  unrelated answer"))
+                # The cause is as wide as it says: a form every screen shares by
+                # its row, a screen of its own by its name, and never both.
+                cause = hits[0]
+                shared = cause["scenarios"] == ["*"]
+                self.assertFalse(shared and cause["whole_snap"], cause["id"])
+                if not shared:
+                    self.assertFalse(ledgermod.covering([cause], "startup", "start", 5, "fx", text))
+                if not cause["whole_snap"]:
+                    self.assertFalse(ledgermod.covering([cause], name, label, 5, "fx", "unrelated answer"))
                 self.assertEqual(ledgermod.classify(False, [(4, text, "")], name, label, approved)[0], "unresolved-defect")
 
     def test_the_repos_ledger_loads_and_every_source_it_cites_exists(self):

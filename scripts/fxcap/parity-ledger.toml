@@ -317,20 +317,6 @@ expires = "date:2026-12-04"
 source = ["docs/parity.md:115", "UPSTREAM.md:92-94"]
 
 [[divergence]]
-id = "status-panel-step-limit"
-class = "unsafe-to-copy"
-pins = ["v0.0.16"]
-scenarios = ["*"]
-snaps = ["*"]
-fx_row = '^  Step limit {8}unlimited$'
-xfx_row = '^  Step limit {8}25$'
-reason = "xfx compiles in a bound of 25 steps a turn where fx compiles in unbounded; configuring 0 still says `unlimited` (UPSTREAM.md deviation 1)."
-owner = "user decision default step limit"
-resolution = "the bounded default is written as lasting, or the user takes fx's"
-expires = "date:2026-12-04"
-source = ["UPSTREAM.md:83-87", "docs/parity.md:115"]
-
-[[divergence]]
 id = "saved-write-rule-applied"
 class = "unsafe-to-copy"
 pins = ["v0.0.16"]
@@ -698,7 +684,7 @@ id = "v21-menu-closes-on-ctrl-c"
 kind = "unit"
 owner = "V1-MENUS"
 scenarios = ["interrupt-help", "p5-effort-fork-effort-ctrlc"]
-snaps = ["*"]
+snaps = ["help-cc", "help-cc-expired", "ctrlc", "ctrlc-later"]
 whole_snap = true
 why = "Ctrl+C closes an open menu, gives the draft back and arms no exit. xfx keeps the menu and puts the exit hint in place of its key help."
 
@@ -708,11 +694,12 @@ kind = "unit"
 owner = "V1-MENUS"
 scenarios = ["p5-effort-fork-effort-menu"]
 snaps = ["*"]
-whole_snap = true
-why = "The /effort menu filters its levels by the text typed over it, and a level the model does not have is answered in the footer. xfx answers it in the transcript, so the rows under it move."
+fx_row = '^Effort \d+  '
+xfx_row = '^Effort \d+  '
+why = "The /effort menu filters its levels by the text typed over it, as other menus do. xfx's menu does not take the text."
 
 [[cause]]
-id = "v21-menu-provider-key"
+id = "menu-provider-key"
 kind = "unit"
 owner = "V1-MENUS"
 scenarios = ["*"]
@@ -732,21 +719,21 @@ xfx_row = '^  \S+ .* (?:Fast|Ultrafast) mode$'
 why = "The /model menu's speed column is one mark, yellow where the model offers Ultrafast, and `Fast` for a model that always runs fast (model_menu_presentation.zig speedFacts@1790ba8e6). xfx writes v0.0.20's words."
 
 [[cause]]
-id = "v21-footer-of-a-choice"
+id = "footer-of-a-model-being-chosen"
 kind = "unit"
 owner = "V1-MENUS"
 scenarios = ["model*", "p5-input-model*", "p5-ctrlo-model"]
 snaps = ["*"]
 fx_row = '^(?:auto|ask|full access) · [^⚡]*$'
 xfx_row = '^(?:auto|ask|full access) · .* · ⚡︎$'
-why = "While a model is being chosen fx's footer names it without the speed mark. xfx adds the mark of the speed that model would run at."
+why = "While a model is being chosen fx's footer names it without the speed mark. xfx adds the mark of the speed that model would run at. v0.0.20 drew the same footer as v0.0.21."
 
 [[cause]]
 id = "v21-enter-only"
 kind = "unit"
 owner = "V1-QUESTION"
 scenarios = ["p5-rule-confirm-keys", "p5-approval-ctrl-j"]
-snaps = ["*"]
+snaps = ["ctrl-j-cancel", "ctrl-j", "kitty-ctrl-j", "edit-*-ctrl-j", "write-*", "cmd-ask", "cmd2-ask", "end"]
 whole_snap = true
 why = "Only Enter answers a question, an approval or a rule's confirmation (fx c7bd101f67): Ctrl+J does nothing there. xfx takes Ctrl+J as Enter, so the prompt is closed and the rows under it are other ones."
 
@@ -811,15 +798,6 @@ snaps = ["*"]
 fx_row = '^[*»] ultrafast: (?:requested:? (?:on|off)|This model does not come with an Ultrafast mode\.)$|^✗ usage: /ultrafast \[on\|off\|status\]$|^  (?:MARKER-ULTRA-UNCONFIRMED|Ultrafast was requested, but Gateway did not confirm it was served; this response may have used a standard or|lower tier\.)$'
 xfx_row = '^! ultrafast: Ultra mode is unavailable for this model and may increase cost\.$|^\* ultrafast: requested:? (?:on|off)$|^  (?:MARKER-ULTRA-UNCONFIRMED|Ultrafast was requested, but Gateway did not confirm it was served; this response may have used a standard or|lower tier\.)$'
 why = "The unconfirmed-tier notice follows the answer in fx and precedes it in xfx. Alignment can move the answer marker alone. The unsupported-model replies also differ (delta-v0.0.20.md:95)."
-
-[[cause]]
-id = "p6-mcp-connecting"
-kind = "unit"
-owner = "V1-MCP"
-scenarios = ["h1-mcphttp*", "p5-input-mcp", "p5-mcp-*", "p5-page-keys-mcp"]
-snaps = ["*"]
-fx_row = '^[• ] Connecting [1-9]\d* MCP servers? \(\d+s\)$'
-why = "fx displays the number of servers still connecting and the elapsed time (src/core/wait/wait.zig:60-64, src/core/output/activity_status.zig:160@1da8221ca). No startup or status row is suppressed."
 
 [[cause]]
 id = "p6-retired-slash"
@@ -1104,10 +1082,10 @@ owner = "unowned (decision needed? C8 runs commands in the login shell but keeps
 scenarios = ["*"]
 snaps = ["*"]
 fx_row = '\$ # shell\.run profile=user shell=\S+$|^\s*│?\s*(?:action: run|yield_time_ms: \d+)$|echo started; sleep 5\b|^ {22}• bash → @x?fx-terminal-env:\S+::.+$'
-xfx_row = '\$ # terminal\.exec cwd=\S+$|echo started; sleep 130\b|^ {22}• terminal → .+ in \S+$'
-xfx = ["src/tui/approval_view.rs:685", "src/permission/slash.rs:466"]
+xfx_row = '\$ # terminal\.exec(?: shell=\S+)? cwd=\S+$|echo started; sleep 130\b|^ {22}• terminal → .+ in \S+(?: // .+)?$'
+xfx = ["src/tui/approval_view.rs:693", "src/permission/slash.rs:467"]
 fx = ["src/core/execution/command_environment.zig:128@c1db9191", "src/core/output/output_contracts.zig:1700@c1db9191"]
-why = "fx's command tool is `shell` (`action: run`, per-call `timeout_ms`, run in the user's shell profile), xfx's `terminal` (`action: exec`, `cwd`, one fixed ceiling): the review header, Ctrl-O's argument rows, the timeout scenario's command (docs/parity.md:160) and a bare /permissions panel's command grant (fx's `bash → @fx-terminal-env:<profile>::<command>`, xfx's `terminal → <command> in <dir>`) are each tool's."
+why = "fx's command tool is `shell` (`action: run`, per-call `timeout_ms`, run in the user's shell profile), xfx's `terminal` (`action: exec`, `cwd`, one fixed ceiling, run in `/bin/bash` with no profile): the review header, Ctrl-O's argument rows, the timeout scenario's command (docs/parity.md:160) and a bare /permissions panel's command grant (fx's `bash → @fx-terminal-env:<profile>::<command>`, xfx's `terminal → <command> in <dir>`, or `<command> // in <dir> // /bin/bash …` for one that needs a shell) are each tool's."
 
 [[cause]]
 id = "session-record"
@@ -1600,9 +1578,19 @@ xfx_row = '\\u\{|TAIL|END$|^  ─ fam'
 why = "xfx names a character a terminal draws wider than its count (`\\u{261d}`), so its rows wrap elsewhere. It was approved for v0.0.16 as behaviour that cannot be copied safely, and an approval does not carry to a new pin."
 
 [[cause]]
+id = "v21-status-note"
+kind = "unit"
+owner = "V1-NOTICE"
+scenarios = ["*"]
+snaps = ["*"]
+fx_row = '^(?:auto|ask|full access) · .* (?:fast|ultrafast|sound|statusline|effort|permissions|theme): \S'
+xfx_row = '^\* (?:fast|ultrafast|sound|statusline|effort|permissions|theme): '
+why = "A changed setting is answered at the right of the status line as `topic: value` and goes after 5 s, 8 s when it is a refusal (src/core/output/status_note.zig:16-18@1790ba8e6). xfx writes a notice into the transcript, so every row under it stands lower."
+
+[[cause]]
 id = "v21-notice-mark"
 kind = "unit"
-owner = "V1-ROWS"
+owner = "V1-NOTICE"
 scenarios = ["*"]
 snaps = ["*"]
 fx_row = '^[»!✗✓i⊘] '
