@@ -13792,13 +13792,15 @@ fn compact_with_no_credential_is_not_started_and_asks_nobody() {
 #[test]
 fn a_turn_that_reaches_the_compaction_point_is_compacted_before_it_is_sent() {
     // Upstream's automatic trigger (`orchestrator.zig:7306-7322`): the request
-    // the turn opens with is measured against 80% of the model's usable input,
-    // known from the catalog read at launch, and compacted first when it
-    // reaches it. A 16K window keeping 4K for output is 12K usable and
-    // compacts at 9.6K. The first turn reads a small file; the provider
-    // counts its answering request at the point, and the second turn's
-    // request -- that one and a little more -- is measured by that count
-    // (`calibrateProviderRequest`, `prompt_context.zig:153-171`).
+    // the turn opens with is measured against the model's usable input, known
+    // from the catalog read at launch, and compacted first when its
+    // conversation fills 80% of what the instructions and tools leave of it
+    // (`due`, `window.zig:128-141` at v0.0.21). A 16K window keeping 4K for
+    // output is 12K usable. The first turn reads a file; the provider counts
+    // its answering request at 10.6K, of which the instructions and tools are
+    // about 4K, and the second turn's request -- that one and a little more --
+    // is measured by that count (`calibrateProviderRequest`,
+    // `prompt_context.zig:153-171`): 6.6K of conversation in the 8K left.
     use support::fake_gateway::{finish, sse_body, tool_call, Reply};
     let gateway = FakeGateway::start(vec![
         Reply::Sse(sse_body(&[
@@ -13809,13 +13811,13 @@ fn a_turn_that_reaches_the_compaction_point_is_compacted_before_it_is_sent() {
             ),
             finish("tool-calls"),
         ])),
-        counted("MARKER-ONE", 9_600),
+        counted("MARKER-ONE", 10_600),
         uncounted(NOTES),
         uncounted("MARKER-TWO"),
     ])
     .with_catalog(small_window());
     let sandbox = Sandbox::new();
-    std::fs::write(sandbox.workspace.join("big.txt"), lines_of_evidence(20))
+    std::fs::write(sandbox.workspace.join("big.txt"), lines_of_evidence(100))
         .expect("write the fixture");
     let pty = Pty::open();
     pty.resize(40, 120);
@@ -13874,8 +13876,9 @@ fn a_turn_whose_tool_result_reaches_the_compaction_point_is_compacted_before_its
     // (`orchestrator.zig:7286-7322`): the second turn opens under the point,
     // its read takes the next request past it, and the turns before it are
     // compacted between the read and that request. 16K window, 4K output:
-    // 12K usable, compacting at 9.6K; the tool schemas are about 3K. The
-    // first answer carries no count, so the estimate alone measures.
+    // 12K usable, of which the instructions and tools are about 4K, so the
+    // conversation compacts at about 6.6K. The first answer carries no count,
+    // so the estimate alone measures.
     use support::fake_gateway::{content_only, finish, sse_body, tool_call, Reply};
     let line = "evidence ".repeat(25);
     let lines = |count: usize| -> String { (0..count).map(|_| format!("{line}\n")).collect() };
@@ -14019,13 +14022,233 @@ fn a_turn_whose_tool_result_reaches_the_compaction_point_is_compacted_before_its
 }
 
 /// A catalog that gives the sandbox's model a 16K window keeping 4K for
-/// output: 12K usable, the automatic point at 9.6K.
+/// output: 12K usable. The automatic point is 80% of what the instructions
+/// and tools leave of it (`Size::due`).
 fn small_window() -> Value {
     serde_json::json!({"object": "list", "data": [
         {"id": "zai/glm-5.2", "type": "language", "owned_by": "zai",
          "released": 1_700_000_000, "tags": ["tool-use"],
          "context_window": 16_000, "max_tokens": 4_000},
     ]})
+}
+
+/// A TUI on `daemon`, whose `m-1` has a window of `max_context`, with the
+/// context meter on.
+fn metered_llmux(
+    sandbox: &Sandbox,
+    replies: Vec<String>,
+    max_context: u64,
+) -> (support::fake_llmux::FakeLlmux, Command) {
+    use support::fake_llmux::{described_catalog, CatalogModel, FakeLlmux};
+    let daemon = FakeLlmux::start(
+        replies
+            .into_iter()
+            .map(support::fake_gateway::Reply::Sse)
+            .collect(),
+    )
+    .with_catalog(described_catalog(&[CatalogModel {
+        id: "m-1",
+        aliases: &[],
+        efforts: &[],
+        max_context: Some(max_context),
+    }]));
+    let mut command = sandbox.command_with_llmux(&daemon);
+    command.env("XFX_TUI", "1");
+    command.env_remove("TMUX");
+    let settings = std::fs::read_to_string(sandbox.settings_path()).expect("the profile");
+    let mut settings: Value = serde_json::from_str(&settings).expect("a document");
+    settings["statusLine"] = serde_json::json!({ "context": true });
+    std::fs::write(sandbox.settings_path(), settings.to_string()).expect("the profile");
+    (daemon, command)
+}
+
+/// A saved llmux session of one turn, whose log says its prompt was
+/// `input_tokens: 0`: every one a build before the count was read from
+/// `message_delta` wrote for a GPT model.
+fn session_recorded_at_nought(sandbox: &Sandbox, reply: &str) -> String {
+    use xfx::session::{NewSession, SessionEvent, SessionId, SessionStore, TurnConclusion};
+    let store = SessionStore::open(&sandbox.home.join(".xfx")).expect("open the store");
+    let id = SessionId::parse("recorded-at-nought").expect("an id");
+    let mut session = store
+        .create(
+            id.clone(),
+            NewSession {
+                origin_workspace_root: sandbox.workspace.clone(),
+                workspace_root: sandbox.workspace.clone(),
+                model: "m-1".to_string(),
+                permission_mode: xfx::config::PermissionMode::Auto,
+                provider: Some(xfx::provider::ProviderId::Llmux),
+            },
+        )
+        .expect("create");
+    for event in [
+        SessionEvent::UserMessage {
+            text: "the first question".to_string(),
+        },
+        SessionEvent::AssistantMessage {
+            text: reply.to_string(),
+            tool_calls: Vec::new(),
+            raw_content: Vec::new(),
+            responses_state: Vec::new(),
+            wire: None,
+            model: None,
+        },
+        SessionEvent::UsageRecorded {
+            input_tokens: Some(0),
+            output_tokens: Some(5),
+            turn_output_tokens: Some(5),
+        },
+        SessionEvent::TurnConcluded {
+            outcome: TurnConclusion::Final {
+                finish_reason: "stop".to_string(),
+                steps: 1,
+            },
+        },
+    ] {
+        store.append(&mut session, event).expect("append");
+    }
+    store.publish(&mut session).expect("publish");
+    id.as_str().to_string()
+}
+
+#[test]
+fn a_gpt_turn_through_llmux_is_on_the_meter_in_the_log_and_in_the_sessions_total() {
+    // 1_200 fresh, 10_000 read from the cache and 1_145 written to it, named
+    // only when the message closes: 12_345 of a 200K window. The session it
+    // resumes recorded a nought, which measured nothing and hides nothing.
+    use support::fake_llmux::gpt_answer;
+    let sandbox = Sandbox::new();
+    let (_daemon, mut command) = metered_llmux(
+        &sandbox,
+        vec![gpt_answer("MARKER-COUNTED", (1_200, 10_000, 1_145))],
+        200_000,
+    );
+    let id = session_recorded_at_nought(&sandbox, "MARKER-BEFORE");
+    command.arg("--resume").arg(&id);
+    let pty = Pty::open();
+    pty.resize(24, 120);
+    let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
+    session.wait_for(READY);
+    session.wait_for("MARKER-BEFORE");
+    session.type_bytes(b"count this\r");
+    session.wait_for("MARKER-COUNTED");
+    wait_for_conclusions(&sandbox, 2);
+    on_screen(&session, (24, 120), &["m-1 \u{b7} 12k/200k 6%"], &[]);
+    session.type_bytes(b"/quit\r");
+    assert_eq!(session.wait_exit().code(), Some(0));
+
+    let counts: Vec<Value> = session_frames(&sandbox)
+        .into_iter()
+        .filter(|frame| frame["event"]["kind"] == "usage_recorded")
+        .map(|frame| frame["event"]["input_tokens"].clone())
+        .collect();
+    assert_eq!(counts, [Value::from(0), Value::from(12_345)]);
+    let shown = xfx::process::output(sandbox.command().args(["session", "--json"]).arg(&id))
+        .expect("xfx session");
+    let shown: Value = serde_json::from_slice(&shown.stdout).expect("a document");
+    assert_eq!(shown["total_input_tokens"], 12_345);
+}
+
+#[test]
+fn llmuxs_count_of_a_gpt_turn_says_when_the_next_request_is_compacted() {
+    // By the estimate the conversation is about 10K of a 16K window; the
+    // daemon counts the resumed turn at 15K. That count is what the next
+    // request is measured by (`calibrateProviderRequest`,
+    // `prompt_context.zig:153-171`), so the turns before it are compacted,
+    // where a nought in its place left the estimate alone and sent them all.
+    use support::fake_llmux::gpt_answer;
+    let sandbox = Sandbox::new();
+    let (daemon, mut command) = metered_llmux(
+        &sandbox,
+        vec![
+            gpt_answer("MARKER-COUNTED", (15_000, 0, 0)),
+            gpt_answer("MARKER-AFTER", (9_000, 0, 0)),
+        ],
+        16_000,
+    );
+    let id = session_recorded_at_nought(&sandbox, &lines_of_evidence(100));
+    command.arg("--resume").arg(&id);
+    let pty = Pty::open();
+    pty.resize(24, 120);
+    let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
+    session.wait_for(READY);
+    session.type_bytes(b"count this\r");
+    session.wait_for("MARKER-COUNTED");
+    wait_for_conclusions(&sandbox, 2);
+    assert!(checkpoints(&sandbox).is_empty(), "the estimate was past it");
+    session.type_bytes(b"and go on\r");
+    session.wait_for("MARKER-AFTER");
+    wait_for_checkpoints(&sandbox, 1);
+    let sent = daemon.message_requests();
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert!(!sent[0].body.contains("<compacted_conversation>"));
+    assert!(sent[1].body.contains("<compacted_conversation>"));
+    session.type_bytes(b"/quit\r");
+    assert_eq!(session.wait_exit().code(), Some(0));
+}
+
+#[test]
+fn long_instructions_do_not_compact_every_turn_and_the_window_is_still_never_passed() {
+    // 12K usable, of which the project's instructions and the tools take
+    // about 10K. That is past 80% of the whole on its own, so measured whole
+    // every turn compacted a conversation of a few words. Measured as `due`
+    // measures it (`window.zig:128-141` at v0.0.21) the conversation may fill
+    // 80% of the 2K left; a read that takes it past that is compacted before
+    // the next step, while the request still fits.
+    let gateway = FakeGateway::start(vec![
+        uncounted("MARKER-ONE"),
+        uncounted("MARKER-TWO"),
+        uncounted("MARKER-THREE"),
+        read_reply("read-1", "big.txt"),
+        uncounted(NOTES),
+        uncounted("MARKER-FOUR"),
+        uncounted("MARKER-FIVE"),
+        uncounted("MARKER-SIX"),
+    ])
+    .with_catalog(small_window());
+    let sandbox = Sandbox::new();
+    std::fs::write(sandbox.workspace.join("AGENTS.md"), lines_of_evidence(120))
+        .expect("write the instructions");
+    std::fs::write(sandbox.workspace.join("big.txt"), lines_of_evidence(40))
+        .expect("write the fixture");
+    let pty = Pty::open();
+    pty.resize(40, 120);
+    let mut session =
+        Session::spawn_without_taking_the_terminal(&pty, tui_with(&sandbox, &gateway));
+    session.wait_for(READY);
+    for (turn, (asked, answered)) in [
+        ("one", "MARKER-ONE"),
+        ("two", "MARKER-TWO"),
+        ("three", "MARKER-THREE"),
+        ("read it", "MARKER-FOUR"),
+        ("five", "MARKER-FIVE"),
+        ("six", "MARKER-SIX"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        session.type_bytes(format!("{asked}\r").as_bytes());
+        session.wait_for(answered);
+        wait_for_conclusions(&sandbox, turn + 1);
+        assert_eq!(
+            checkpoints(&sandbox).len(),
+            usize::from(turn >= 3),
+            "after {asked:?}"
+        );
+    }
+    let sizes: Vec<usize> = gateway
+        .requests()
+        .iter()
+        .map(|request| xfx::agent::compact::text_tokens(&request.body))
+        .collect();
+    assert_eq!(sizes.len(), 8, "{sizes:?}");
+    assert!(
+        sizes[0] > 9_600,
+        "the instructions alone are not past the point: {sizes:?}"
+    );
+    assert!(sizes.iter().all(|size| *size <= 12_000), "{sizes:?}");
+    session.type_bytes(b"/quit\r");
+    assert_eq!(session.wait_exit().code(), Some(0));
 }
 
 /// `count` lines of words, about 57 tokens each by the estimate.
