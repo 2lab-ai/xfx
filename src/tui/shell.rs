@@ -63761,7 +63761,8 @@ mod tests {
         // Behind an image, too: neither it nor the words are lost.
         let mut pictured = attaching();
         pictured.route_bytes(b"/image shot.png\r");
-        pictured.route_bytes(format!(" /goal {}", "y".repeat(17_000)).as_bytes());
+        pictured.route_bytes(b" /goal ");
+        pictured.route_bytes(format!("\x1b[200~{}\x1b[201~", "y".repeat(17_000)).as_bytes());
         let typed = pictured.editor.text().to_string();
         pictured.route_bytes(b"\r");
         assert_eq!(pictured.editor.text(), typed);
