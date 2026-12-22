@@ -1303,16 +1303,15 @@ impl CommandPlan {
         }
     }
 
-    /// The words that start that shell, up to the command itself: what an
-    /// approval of this plan is kept under, beside the command and its
-    /// directory ([`super::ProposedAction::target`]).
+    /// That shell and the options it is started with: what an approval of this
+    /// plan is kept under, beside the command and its directory
+    /// ([`super::ProposedAction::target`]).
     pub(crate) fn shell_line(&self) -> Option<String> {
         match &self.route {
             CommandRoute::Direct { .. } => None,
             CommandRoute::Shell { options, .. } => {
                 let mut words = vec![self.shell()?.into_owned()];
                 words.extend(options.iter().map(|option| option.to_string()));
-                words.push("-c".to_string());
                 Some(words.join(" "))
             }
         }

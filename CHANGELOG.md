@@ -35,7 +35,16 @@ This release hardens the terminal agent runtime and completes the security/toolc
   `/bin/sh` where there is no `/bin/bash`. It ran in `/bin/sh`, which on many
   Linux systems has no arrays, `[[ ]]` or `source`. An "always" or a
   `/permissions remember allow` you gave such a command before this is asked
-  about again, once; a remembered deny still holds.
+  about again, once; a remembered deny still holds. An allow rule in your
+  settings or from `/allowlist` is about a command's text, so it applies to
+  that command in Bash without a new question.
+
+### Security
+
+- An allow rule with a wildcard no longer admits a command with a `$` or a
+  backtick after a `[` inside single quotes: Bash 4 and later can run what it
+  names, as in `printf -v 'a[$(cmd)]' x`. A rule that is exactly the command
+  still admits it.
 
 ## [0.2.0] - 2026-11-11
 

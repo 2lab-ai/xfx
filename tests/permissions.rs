@@ -784,23 +784,25 @@ fn a_command_grant_names_the_shell_and_no_older_grant_spells_one() {
     let shelled = plan(&tree, "echo 'a b' in /x");
     assert_eq!(
         target_of(&shelled),
-        format!(r"/bin/bash --noprofile --norc -c 'echo '\''a b'\'' in /x' in {at}/")
+        format!("echo 'a b' in /x // in {at} // /bin/bash --noprofile --norc")
     );
     // A command that runs in no shell keeps the key it always had, and with
     // it the approvals already given.
     assert_eq!(target_of(&plan(&tree, "pwd")), format!("pwd in {at}"));
 
     // Every older grant was `<command> in <directory>`, the directory a
-    // canonical path. This is the nearest one: a command that spells the
-    // whole key, run in the same directory.
+    // canonical path, which has no `//` in it. Cut the key at each ` in ` it
+    // has: what is left is never such a path.
     let line = target_of(&shelled);
+    for (cut, _) in line.match_indices(" in ") {
+        let directory = &line[cut + " in ".len()..];
+        assert!(directory.contains("//"), "{directory}");
+    }
     let mut asking = session(PermissionMode::Ask);
     asking.grant(Grant::new(
         "terminal",
         format!("{} in {at}", shelled.command()),
     ));
-    asking.grant(Grant::new("terminal", line.trim_end_matches('/')));
-    assert_eq!(asking.grants().len(), 2);
     assert_eq!(
         asking.evaluate(ProposedAction::Command(&shelled)),
         PolicyDecision::Prompt,
@@ -1283,6 +1285,96 @@ fn a_command_nobody_can_approve_is_told_what_would_work() {
         refused.contains("or use --auto for bounded workspace changes"),
         "{refused}"
     );
+}
+
+#[test]
+fn a_change_auto_mode_would_hold_too_is_not_sent_to_auto() {
+    let tree = Tree::new();
+    let ask = context(&tree, PermissionMode::Ask);
+    let write = json!({ "path": ".zshrc", "content": "x" });
+    let refused = fails(&ask, "write_file", write.clone());
+    assert!(
+        refused.ends_with("rerun in a terminal to be asked; --auto does not admit this either"),
+        "{refused}"
+    );
+    fails(&context(&tree, PermissionMode::Auto), "write_file", write);
+    assert!(tree.entries(".").is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn this_bash_runs_a_command_in_a_quoted_subscript_so_a_wildcard_allow_does_not_admit_one() {
+    // Why `is_static_command` looks inside single quotes: in Bash 4 and later
+    // the quotes come off before `printf -v` evaluates the subscript. macOS
+    // ships 3.2, which does not, so only this row can show it.
+    let tree = Tree::new();
+    let command = "printf -v 'a[$(touch ran)]' x";
+    let shell = xfx::process::output(
+        support::command("/bin/bash")
+            .args(["--noprofile", "--norc", "-c", command])
+            .current_dir(tree.root()),
+    )
+    .expect("bash");
+    assert_eq!(tree.entries("."), ["ran"], "{shell:?}");
+    fs::remove_file(tree.root().join("ran")).expect("the marker");
+
+    let ruled = ruled(
+        &tree,
+        PermissionMode::Ask,
+        &[("bash", "printf *", RuleAction::Allow)],
+    );
+    let exec = |command: &str| json!({ "action": "exec", "command": command });
+    succeeds(&ruled, "terminal", exec("printf 'plain [x]'"));
+    fails(&ruled, "terminal", exec(command));
+    assert!(tree.entries(".").is_empty(), "a command nobody allowed ran");
+}
+
+#[test]
+fn a_command_too_long_to_remember_is_asked_about_and_a_deny_still_reaches_it() {
+    // A saved rule's key has a bound. The key that names the shell is longer
+    // than the one a deny is kept under, so between the two bounds a deny can
+    // exist for a command no allow can be kept for.
+    let tree = Tree::new();
+    let store = TempDir::new().unwrap();
+    let rules = store.path().join("permissions.json");
+    let plain = |command: &str| {
+        // tag, command, directory, mode and platform, each with its length.
+        5 * 8
+            + "fx-permission-state-v2".len()
+            + command.len()
+            + tree.root().as_os_str().len()
+            + "foreground".len()
+            + std::env::consts::OS.len()
+    };
+    let of_length = |key: usize| {
+        let bare = "true && true ";
+        format!("{bare}{}", "x".repeat(key - plain(bare)))
+    };
+    let longest = of_length(session_rules::MAX_IDENTITY_BYTES);
+    let exec = |command: &str| json!({ "action": "exec", "command": command });
+    remember(&tree, &rules, Decision::Deny, "terminal", exec(&longest));
+    let refused = fails(
+        &remembering(&tree, PermissionMode::Ask, &rules),
+        "terminal",
+        exec(&longest),
+    );
+    assert!(
+        refused.contains("a saved-session permission rule denies"),
+        "{refused}"
+    );
+
+    // Past both bounds no rule can be about the command, and one rule about
+    // another is no reason to refuse it.
+    let longer = of_length(session_rules::MAX_IDENTITY_BYTES + 1);
+    let prompter = ScriptedPrompter::new(vec![ApprovalAnswer::Once]);
+    let asking = ToolContext::new(AccessScope::primary_only(tree.root()).unwrap())
+        .with_permissions(
+            session(PermissionMode::Ask)
+                .with_session_rules(&rules)
+                .with_prompter(Box::new(prompter.clone())),
+        );
+    succeeds(&asking, "terminal", exec(&longer));
+    assert_eq!(prompter.asked().len(), 1);
 }
 
 #[test]

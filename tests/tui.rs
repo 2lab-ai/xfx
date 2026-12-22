@@ -1072,7 +1072,7 @@ fn quitting_a_bash_only_session_names_the_command_that_continues_it_bash_only() 
     let sandbox = Sandbox::new();
     let quit = |arguments: &[&str], marker: &str, conclusions: usize| {
         let pty = Pty::open();
-        pty.resize(24, 100);
+        pty.resize(40, 120);
         let mut command = tui_with(&sandbox, &gateway);
         command.args(arguments);
         let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
@@ -1086,6 +1086,13 @@ fn quitting_a_bash_only_session_names_the_command_that_continues_it_bash_only() 
             session.type_bytes(b"\x0f");
             session.wait_for("tools: 1 advertised (terminal)");
             session.type_bytes(b"\x0f");
+        } else {
+            // A fork names the session it left the same way.
+            open_the_fork_menu(&session);
+            session.type_bytes(b"\r");
+            session.wait_for("original session xfx --bash-only --resume ");
+            // The fork's prompt is back in the composer.
+            session.type_bytes(b"\x15");
         }
         session.type_bytes(b"/quit\r");
         assert_eq!(session.wait_exit().code(), Some(0));
@@ -1100,7 +1107,6 @@ fn quitting_a_bash_only_session_names_the_command_that_continues_it_bash_only() 
     quit(&["--bash-only", "--resume", &id], "MARKER-SECOND", 2);
     let tools = gateway.requests()[1].json()["tools"].clone();
     assert_eq!(tools.as_array().map(Vec::len), Some(1), "{tools}");
-    assert_eq!(sandbox.session_ids(), [id]);
 }
 
 #[test]

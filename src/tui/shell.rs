@@ -200,15 +200,9 @@ fn welcome_line_of(build: crate::BuildInfo, palette: Palette) -> String {
 /// screen, and on the next one, two columns in, when it does not -- all of it
 /// in the dim grey, ended by a reset and a line feed. `xfx` where upstream says
 /// `fx`, because the command has to be one this binary answers: a bare
-/// `xfx --resume <id>` is the TUI on that session (`crate::cli`) -- and one
-/// that has to say `--bash-only` for a session that was, because the mode is
-/// the launch's and no session records it.
+/// `xfx --resume <id>` is the TUI on that session (`crate::cli`).
 pub(crate) fn resume_handoff(id: &str, bash_only: bool, columns: u16, palette: Palette) -> String {
-    let command = if bash_only {
-        format!("xfx --bash-only --resume {id}")
-    } else {
-        format!("{RESUME_COMMAND} {id}")
-    };
+    let command = resume_command(id, bash_only);
     let one_row = RESUME_LABEL.len() + 1 + command.len();
     let separator = if one_row <= usize::from(columns) {
         " "
@@ -220,6 +214,16 @@ pub(crate) fn resume_handoff(id: &str, bash_only: bool, columns: u16, palette: P
         palette.dim(),
         palette.reset()
     )
+}
+
+/// The command that opens the session `id` as this one is run. A Bash-only one
+/// says so: the mode is the launch's, and no session records it.
+fn resume_command(id: &str, bash_only: bool) -> String {
+    if bash_only {
+        format!("xfx --bash-only --resume {id}")
+    } else {
+        format!("{RESUME_COMMAND} {id}")
+    }
 }
 
 /// Upstream's label for that line (`render.zig:801`).
@@ -774,6 +778,8 @@ pub(crate) struct StagedDocument {
 
 /// The UI's state: what the band shows, and what it owes the screen.
 pub(crate) struct Shell {
+    /// Whether this launch offers the model `terminal` alone (`--bash-only`).
+    bash_only: bool,
     pub(crate) geometry: Geometry,
     /// The screen's size as the terminal last reported it.
     ///
@@ -2595,6 +2601,7 @@ impl Shell {
             Box::new(|_| Err(std::io::Error::other("a test shell fetches nothing"))),
         );
         let mut shell = Self {
+            bash_only: config.bash_only,
             // Under a document of no rows: the launch pushed the shell's output
             // into scrollback, so the screen this session opens on is empty.
             geometry: geometry.floated(0),
@@ -3815,13 +3822,13 @@ impl Shell {
     /// The full transcript's record of the session a fresh launch assembled,
     /// as upstream writes one for a fresh session and none for a resumed one
     /// (`writeSessionAssemblyNotice`, `app_bootstrap_runtime.zig:640-642`).
-    /// The document is not given it (`visibility = .full_only`). A `bash_only`
+    /// The document is not given it (`visibility = .full_only`). A Bash-only
     /// session offers the model one tool, and the record names that one.
-    pub(crate) fn session_assembled(&mut self, bash_only: bool) {
+    pub(crate) fn session_assembled(&mut self) {
         self.full.full_detail(full_transcript::session_record(
             self.provider.label(),
             &self.model,
-            if bash_only {
+            if self.bash_only {
                 &["terminal"]
             } else {
                 crate::tools::ADVERTISED_TOOLS
@@ -3914,7 +3921,7 @@ impl Shell {
     /// under `session forked` whose body is the fork's title, then **a plain
     /// line**, no glyph and no colour, so the command in it copies whole:
     /// `original session xfx --resume <id>`, this product's own resume
-    /// spelling. The title is the window's from here on, as [`Self::resumed`]
+    /// spelling ([`resume_command`]). The title is the window's from here on, as [`Self::resumed`]
     /// makes a resumed one's.
     ///
     /// `source` is the id the runtime forked from, its own conversation's;
@@ -3929,7 +3936,8 @@ impl Shell {
             .unwrap_or_else(|| UNTITLED_SESSION.to_string());
         self.announce(notice::Notice::neutral("session forked", body));
         if let Ok(source) = crate::session::SessionId::parse(source) {
-            let line = format!("original session xfx --resume {source}");
+            let command = resume_command(source.as_str(), self.bash_only);
+            let line = format!("original session {command}");
             // An entry of the record, as upstream's raw line is one of its transcript's
             // (`appendRaw`, a `raw_bytes` entry, `resume_projection.zig:106-128@481104fd`).
             let mode = self.palette.mode;
@@ -11289,8 +11297,8 @@ impl Shell {
     /// ([`resume_handoff`]), in this session's palette and at the width the
     /// terminal last reported -- upstream measures it against its own layout's
     /// columns (`resumeHandoffColumns`, `main.zig:918-920`).
-    pub(crate) fn resume_handoff(&self, id: &crate::session::SessionId, bash_only: bool) -> String {
-        resume_handoff(id.as_str(), bash_only, self.screen.1, self.palette)
+    pub(crate) fn resume_handoff(&self, id: &crate::session::SessionId) -> String {
+        resume_handoff(id.as_str(), self.bash_only, self.screen.1, self.palette)
     }
 
     /// Ends the session, keeping the first reason it was given.
@@ -34165,7 +34173,7 @@ mod tests {
         let shell = shell(24, 40);
         let id = crate::session::SessionId::parse("1759800000000-0123456789abcdef").expect("an id");
         assert_eq!(
-            shell.resume_handoff(&id, false),
+            shell.resume_handoff(&id),
             format!("\u{1b}[38;5;245mContinue session with:\n  xfx --resume {id}\u{1b}[0m\n")
         );
     }
@@ -51554,7 +51562,7 @@ mod tests {
         // the document.
         let mut shell = shell(40, 120);
         let before = shell.written();
-        shell.session_assembled(false);
+        shell.session_assembled();
         assert_eq!(shell.written(), before, "the document was given the record");
         shell.route_bytes(b"\x0f");
         let screen = full_screen(&shell);

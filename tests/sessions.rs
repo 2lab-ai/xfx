@@ -2787,6 +2787,36 @@ fn an_approval_saved_before_the_shell_was_named_is_asked_about_again_and_a_deny_
 }
 
 #[test]
+fn a_secret_in_an_approved_command_can_be_masked_in_what_xfx_session_prints() {
+    // The listing is a grant's own key, as text and as JSON. What reads it for
+    // a secret meets the command as the model typed it, in no other quoting.
+    let sandbox = Sandbox::new();
+    let gateway = FakeGateway::start(vec![Reply::Sse(content_only(&["first"]))]);
+    let url = gateway.chat_url();
+    let first = sandbox.run(&["ask", "first turn"], &gateway_env(&url, TEST_KEY));
+    assert_eq!(first.code, Some(0), "{}", first.stderr);
+    let session_id = sandbox.saved_ids().into_iter().next().expect("one session");
+    let plan = xfx::permission::CommandPlan::prepare(
+        "PGPASSWORD='hunter2 and more' psql && true",
+        &AccessScope::primary_only(&sandbox.workspace).expect("a root"),
+        None,
+        &xfx::tools::ToolLimits::default(),
+    )
+    .expect("a plan");
+    let target = xfx::permission::ProposedAction::Command(&plan).target();
+    seed_grant(&sandbox, &session_id, "terminal", &target);
+    for format in [&[][..], &["--json"]] {
+        let mut args = vec!["session", "--id", &session_id];
+        args.extend(format);
+        let shown = sandbox.run(&args, &[]).stdout;
+        assert!(shown.contains("hunter2 and more"), "{shown}");
+        let masked = xfx::trace::mask_secrets(&shown);
+        assert!(!masked.contains("hunter2"), "{masked}");
+        assert!(!masked.contains("and more"), "{masked}");
+    }
+}
+
+#[test]
 fn a_standing_mutation_grant_does_not_follow_an_exact_id_into_another_workspace() {
     // The defect: the grant key was the *display* path, which is
     // workspace-relative. `--resume-id` may be run from anywhere and rebinds the

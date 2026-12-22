@@ -346,11 +346,11 @@ impl<'a> ProposedAction<'a> {
         use super::session_rules::{field, os_bytes, target_os, KeyKind, RuleKey};
         match self {
             Self::Command(plan) => {
-                let key = RuleKey::command(plan.command(), plan.cwd(), target_os())?;
-                match plan.shell_line() {
+                let key = RuleKey::command(plan.command(), plan.cwd(), target_os());
+                Some(match plan.shell_line() {
                     Some(shell) => key.in_shell(&shell),
-                    None => Some(key),
-                }
+                    None => key,
+                })
             }
             Self::Read(plan) => {
                 let mut canonical = Vec::new();
@@ -455,19 +455,23 @@ impl<'a> ProposedAction<'a> {
     /// [`Self::always_scope`] -- keeps the friendly relative path, because that
     /// is the name the user and the model both use.
     ///
-    /// **A command that runs in a shell is named by the line that starts it**
-    /// -- the shell, its options, and the command quoted as the one word it is
-    /// -- because the same text is a different program in another shell. The
-    /// route is not a function of the text and the directory: which shell this
-    /// machine has, and whether the repository leaves a `git` to run without
-    /// one, can both change under a grant that outlives the process.
+    /// **A command that runs in a shell is named with it**,
+    /// `<command> // in <directory> // <shell>`, because the same text is a
+    /// different program in another shell. The route is not a function of the
+    /// text and the directory: which shell this machine has, and whether the
+    /// repository leaves a `git` to run without one, can both change under a
+    /// grant that outlives the process. The command stands as the model typed
+    /// it: a grant is shown, and searched for the secrets in it
+    /// (`crate::trace::mask_secrets`), by readers that would have to undo any
+    /// quoting put on it here.
     ///
     /// The older key was `<command> in <directory>` whatever ran it, and a
     /// grant still in that form is about a command that runs in **no** shell,
     /// whose key it still is; one given for `/bin/sh` matches nothing, and the
-    /// person is asked again. The slash after the directory holds that for
-    /// every string: an older key ends in a canonical path, which never ends
-    /// in one, so no command text and no directory name spells this key.
+    /// person is asked again. `//` holds that for every string: an older key
+    /// ends in ` in ` and a canonical path, which never has one, and after
+    /// every ` in ` of this key there is one. Nor do two commands share a key:
+    /// the last `//` before the shell's is where the directory begins.
     ///
     /// The environment is the one part of the plan not named: it is a function
     /// of the process's own.
@@ -476,8 +480,8 @@ impl<'a> ProposedAction<'a> {
             Self::Mutation(plan) => plan.target().to_string_lossy().into_owned(),
             Self::Command(plan) => match plan.shell_line() {
                 Some(shell) => format!(
-                    "{shell} '{}' in {}/",
-                    plan.command().replace('\'', r"'\''"),
+                    "{} // in {} // {shell}",
+                    plan.command(),
                     plan.cwd().display()
                 ),
                 None => format!("{} in {}", plan.command(), plan.cwd().display()),
@@ -1595,23 +1599,26 @@ impl PermissionSession {
                     "a configured permission rule asks before `{tool}` on `{target}`, and this run has no approval channel; rerun in a terminal, or change the rule"
                 )
             } else {
-                // Only what works for this action: `--auto` admits a command
-                // by its structure alone ([`ProposedAction::auto_admission`]).
-                let instead = match action {
-                    ProposedAction::Command(plan) => match plan.effect() {
-                        CommandEffect::DirectReadOnly { .. } => {
-                            "rerun in a terminal, or use --auto, which runs recognized read-only commands like this one"
-                        }
-                        CommandEffect::Denied(_)
-                            if super::allowlist::admits_exactly(plan.command()) =>
-                        {
-                            "rerun in a terminal to be asked, or first allow exactly this command with `/allowlist add command <command>`; --auto runs only recognized read-only commands, and this is not one"
-                        }
-                        CommandEffect::Denied(_) => {
-                            "rerun in a terminal to be asked; --auto runs only recognized read-only commands, and this is not one"
-                        }
-                    },
-                    _ => "rerun in a terminal, or use --auto for bounded workspace changes",
+                // Only what works for this action: what `--auto` would do is
+                // asked of the check it would make.
+                let instead = match (action, action.auto_admission()) {
+                    (ProposedAction::Command(_), Ok(())) => {
+                        "rerun in a terminal, or use --auto, which runs recognized read-only commands like this one"
+                    }
+                    (ProposedAction::Command(plan), Err(_))
+                        if super::allowlist::admits_exactly(plan.command()) =>
+                    {
+                        "rerun in a terminal to be asked, or first allow exactly this command with `/allowlist add command <command>`; --auto runs only recognized read-only commands, and this is not one"
+                    }
+                    (ProposedAction::Command(_), Err(_)) => {
+                        "rerun in a terminal to be asked; --auto runs only recognized read-only commands, and this is not one"
+                    }
+                    (_, Ok(())) => {
+                        "rerun in a terminal, or use --auto for bounded workspace changes"
+                    }
+                    (_, Err(_)) => {
+                        "rerun in a terminal to be asked; --auto does not admit this either"
+                    }
                 };
                 format!(
                     "`ask` mode needs an interactive approval for `{tool}` on `{target}`, and this run has no approval channel; {instead}"

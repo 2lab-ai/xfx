@@ -91,29 +91,54 @@ pub struct RuleKey {
 impl RuleKey {
     /// A key, or `None` when the bytes are empty or longer than a key may be.
     pub fn new(kind: KeyKind, canonical: Vec<u8>) -> Option<Self> {
-        (!canonical.is_empty() && canonical.len() <= MAX_IDENTITY_BYTES)
-            .then_some(Self { kind, canonical })
+        Some(Self { kind, canonical }).filter(Self::fits)
+    }
+
+    /// Whether a rule can be kept under this key.
+    pub fn fits(&self) -> bool {
+        !self.canonical.is_empty() && self.canonical.len() <= MAX_IDENTITY_BYTES
     }
 
     /// A command's key (`commandKeyV2`, `:197-215`): the command, the
     /// directory it runs in, how it runs, and the platform.
-    pub fn command(command: &str, cwd: &Path, target_os: &str) -> Option<Self> {
+    ///
+    /// However long it is: a key past [`Self::fits`] is one no rule is kept
+    /// under, so it matches none, and the command is asked about.
+    pub fn command(command: &str, cwd: &Path, target_os: &str) -> Self {
         let mut canonical = Vec::new();
-        field(&mut canonical, b"fx-permission-state-v2");
+        field(&mut canonical, COMMAND);
         field(&mut canonical, command.as_bytes());
         field(&mut canonical, &os_bytes(cwd.as_os_str()));
         field(&mut canonical, b"foreground");
         field(&mut canonical, target_os.as_bytes());
-        Self::new(KeyKind::Command, canonical)
+        Self {
+            kind: KeyKind::Command,
+            canonical,
+        }
     }
 
-    /// This command's key, run by `shell` -- the words that start it.
-    pub fn in_shell(&self, shell: &str) -> Option<Self> {
+    /// This command's key, run by `shell` and the options it is started with.
+    pub fn in_shell(&self, shell: &str) -> Self {
         let mut canonical = Vec::new();
         field(&mut canonical, IN_SHELL);
         field(&mut canonical, shell.as_bytes());
         canonical.extend_from_slice(&self.canonical);
-        Self::new(self.kind, canonical)
+        Self {
+            kind: self.kind,
+            canonical,
+        }
+    }
+
+    /// The key a rule that decides `decision` about this action is kept under:
+    /// an allow's names the shell, a deny's is for all of them.
+    pub fn kept_for(&self, decision: Decision) -> Self {
+        match decision {
+            Decision::Allow => self.clone(),
+            Decision::Deny => Self {
+                kind: self.kind,
+                canonical: self.action().to_vec(),
+            },
+        }
     }
 
     /// What the action is whatever shell runs it: the key [`Self::in_shell`]
@@ -133,6 +158,9 @@ impl RuleKey {
         self.kind == other.kind && self.action() == other.action()
     }
 }
+
+/// What a command's key begins with (`commandKeyV2`, `:192`).
+const COMMAND: &[u8] = b"fx-permission-state-v2";
 
 /// What the key of a command in a named shell begins with. xfx's own: upstream
 /// keys a captured command without its shell (`commandStateIdentity`,
@@ -201,6 +229,42 @@ pub struct Rule {
     pub display: String,
     pub decision: Decision,
     pub generation: u64,
+}
+
+impl Rule {
+    /// `<id> <decision> <display>`, as every listing says a rule -- and, of an
+    /// allow that no longer decides anything, that.
+    pub fn listed(&self) -> String {
+        let note = if self.decides_nothing() {
+            " (names no shell, so it decides nothing now: remember it again)"
+        } else {
+            ""
+        };
+        format!(
+            "{} {} {}{note}",
+            self.id,
+            self.decision.label(),
+            self.display
+        )
+    }
+
+    /// Whether this is an allow kept before the shell was named, for a command
+    /// that needs one. Read off the command's own text: a `git` that only its
+    /// repository puts in a shell is not one.
+    fn decides_nothing(&self) -> bool {
+        self.decision == Decision::Allow
+            && self.key.kind == KeyKind::Command
+            && split_field(&self.key.canonical)
+                .filter(|(tag, _)| *tag == COMMAND)
+                .and_then(|(_, rest)| split_field(rest))
+                .and_then(|(command, _)| std::str::from_utf8(command).ok())
+                .is_some_and(|command| {
+                    matches!(
+                        super::command::classify(command),
+                        super::command::CommandEffect::Denied(_)
+                    )
+                })
+    }
 }
 
 /// A session's whole store (`State`, `:70-82`).
@@ -343,20 +407,10 @@ impl State {
                 decision,
                 expected,
             } => {
-                if display.is_empty()
-                    || display.len() > MAX_DISPLAY_BYTES
-                    || key.canonical.is_empty()
-                    || key.canonical.len() > MAX_IDENTITY_BYTES
-                {
+                let kept = key.kept_for(*decision);
+                if display.is_empty() || display.len() > MAX_DISPLAY_BYTES || !kept.fits() {
                     return Applied::Invalid;
                 }
-                let kept = match decision {
-                    Decision::Allow => key.clone(),
-                    Decision::Deny => RuleKey {
-                        kind: key.kind,
-                        canonical: key.action().to_vec(),
-                    },
-                };
                 let mut next = self.clone();
                 if let Some(replaced) = self.rule_for_action(key) {
                     if *expected != Some(replaced.generation) {
@@ -1246,7 +1300,7 @@ mod tests {
 
     #[test]
     fn a_command_key_is_the_command_its_directory_and_the_platform() {
-        let one = RuleKey::command("ls", Path::new("/w"), "macos").unwrap();
+        let one = RuleKey::command("ls", Path::new("/w"), "macos");
         let mut expected = Vec::new();
         for part in [
             &b"fx-permission-state-v2"[..],
@@ -1259,22 +1313,16 @@ mod tests {
             expected.extend_from_slice(part);
         }
         assert_eq!(one.canonical, expected);
-        assert_ne!(
-            one,
-            RuleKey::command("ls", Path::new("/w/sub"), "macos").unwrap()
-        );
-        assert_ne!(
-            one,
-            RuleKey::command("ls ", Path::new("/w"), "macos").unwrap()
-        );
+        assert_ne!(one, RuleKey::command("ls", Path::new("/w/sub"), "macos"));
+        assert_ne!(one, RuleKey::command("ls ", Path::new("/w"), "macos"));
         assert_eq!(short_hex(b"x").len(), 16);
     }
 
     #[test]
     fn an_allow_is_for_the_shell_it_names_and_a_deny_for_every_shell() {
-        let plain = RuleKey::command("make", Path::new("/w"), "linux").unwrap();
-        let bash = plain.in_shell("/bin/bash -c").unwrap();
-        let sh = plain.in_shell("/bin/sh -c").unwrap();
+        let plain = RuleKey::command("make", Path::new("/w"), "linux");
+        let bash = plain.in_shell("/bin/bash");
+        let sh = plain.in_shell("/bin/sh");
         let put = |state: &State, key: &RuleKey, decision, expected| {
             applied(state.apply(&Event::Set {
                 key: key.clone(),
@@ -1306,17 +1354,17 @@ mod tests {
         assert_eq!(older.decide(&plain), Verdict::Allow);
 
         // Another command is another action, in any shell.
-        let other = RuleKey::command("make", Path::new("/w/sub"), "linux").unwrap();
+        let other = RuleKey::command("make", Path::new("/w/sub"), "linux");
         assert_eq!(
-            denied.decide(&other.in_shell("/bin/bash -c").unwrap()),
+            denied.decide(&other.in_shell("/bin/bash")),
             Verdict::Unresolved
         );
     }
 
     #[test]
     fn a_command_has_one_rule_whichever_shells_the_ones_before_it_named() {
-        let plain = RuleKey::command("make", Path::new("/w"), "linux").unwrap();
-        let bash = plain.in_shell("/bin/bash -c").unwrap();
+        let plain = RuleKey::command("make", Path::new("/w"), "linux");
+        let bash = plain.in_shell("/bin/bash");
         let set = |decision, expected| Event::Set {
             key: bash.clone(),
             display: "make".into(),

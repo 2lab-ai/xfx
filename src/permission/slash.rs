@@ -108,12 +108,8 @@ pub fn saved_rules_body(state: &State) -> String {
     }
     let mut body = format!("saved-session permission rules ({}):", state.rules.len());
     for rule in &state.rules {
-        body.push_str(&format!(
-            "\n{} {} {}",
-            rule.id,
-            rule.decision.label(),
-            rule.display
-        ));
+        body.push('\n');
+        body.push_str(&rule.listed());
     }
     body
 }
@@ -219,7 +215,14 @@ pub fn manage_with(
         } => {
             let prepared = serde_json::from_str::<serde_json::Value>(arguments)
                 .map_err(|err| err.to_string())
-                .and_then(|arguments| prepare(tool, &arguments));
+                .and_then(|arguments| prepare(tool, &arguments))
+                .and_then(|action| {
+                    if action.key.kept_for(*decision).fits() {
+                        Ok(action)
+                    } else {
+                        Err("the action is too long to keep a rule about".to_string())
+                    }
+                });
             match prepared {
                 Ok(action) => {
                     let existing = state.rule_for_action(&action.key);
@@ -598,6 +601,49 @@ mod tests {
         assert_eq!(
             saved_rules_body(&state),
             "saved-session permission rules (1):\n1 deny write_file b.txt preimage=absent after=a1fce4363854ff88"
+        );
+    }
+
+    #[test]
+    fn an_old_allow_that_decides_nothing_says_so_in_the_list() {
+        use crate::permission::session_rules::{KeyKind, Rule, RuleKey};
+        // As a build before the shell was named kept them.
+        let kept = |id: u64, command: &str, decision| {
+            let mut canonical = Vec::new();
+            for part in [
+                "fx-permission-state-v2",
+                command,
+                "/w",
+                "foreground",
+                "linux",
+            ] {
+                canonical.extend_from_slice(&(part.len() as u64).to_be_bytes());
+                canonical.extend_from_slice(part.as_bytes());
+            }
+            Rule {
+                id,
+                key: RuleKey::new(KeyKind::Command, canonical).unwrap(),
+                display: format!("terminal.exec {command} in ."),
+                decision,
+                generation: id,
+            }
+        };
+        let state = State {
+            next_generation: 4,
+            rules: vec![
+                kept(1, "make all", Decision::Allow),
+                // It runs in no shell, and the rule is still about it.
+                kept(2, "git status", Decision::Allow),
+                // A deny is for every shell.
+                kept(3, "make clean", Decision::Deny),
+            ],
+        };
+        assert_eq!(
+            saved_rules_body(&state),
+            "saved-session permission rules (3):\n\
+             1 allow terminal.exec make all in . (names no shell, so it decides nothing now: remember it again)\n\
+             2 allow terminal.exec git status in .\n\
+             3 deny terminal.exec make clean in ."
         );
     }
 

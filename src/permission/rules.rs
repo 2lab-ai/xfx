@@ -387,6 +387,9 @@ fn contains_wildcard(pattern: &str) -> bool {
 /// with nothing before the first word or after the last, and no leading
 /// assignment. `allow_wildcards` admits `*` and `?` outside quotes, for the
 /// pattern side.
+///
+/// Past upstream, a command is refused one word its quotes do not make inert:
+/// [`subscript_expands`].
 fn is_static_command(command: impl AsRef<[u8]>, allow_wildcards: bool) -> bool {
     let bytes = command.as_ref();
     if bytes.is_empty() {
@@ -397,12 +400,16 @@ fn is_static_command(command: impl AsRef<[u8]>, allow_wildcards: bool) -> bool {
     }
     let mut index = 0;
     let mut in_word = false;
+    // The word so far, its quotes off, as the program it is given to reads it.
+    let mut word = Vec::new();
+    let admits = |word: &[u8]| allow_wildcards || !subscript_expands(word);
     while index < bytes.len() {
         let byte = bytes[index];
         if byte == b' ' || byte == b'\t' {
-            if !in_word {
+            if !in_word || !admits(&word) {
                 return false;
             }
+            word.clear();
             while index < bytes.len() && (bytes[index] == b' ' || bytes[index] == b'\t') {
                 index += 1;
             }
@@ -424,6 +431,7 @@ fn is_static_command(command: impl AsRef<[u8]>, allow_wildcards: bool) -> bool {
             if literal.iter().any(|&b| b == 0 || b == b'\r' || b == b'\n') {
                 return false;
             }
+            word.extend_from_slice(literal);
             in_word = true;
             index = start + offset + 1;
             continue;
@@ -431,10 +439,21 @@ fn is_static_command(command: impl AsRef<[u8]>, allow_wildcards: bool) -> bool {
         if !is_static_unquoted_byte(byte) && !(allow_wildcards && (byte == b'*' || byte == b'?')) {
             return false;
         }
+        word.push(byte);
         in_word = true;
         index += 1;
     }
-    in_word
+    in_word && admits(&word)
+}
+
+/// Whether `word` holds a `$` or a backtick after a `[`: an array subscript
+/// Bash 4 and later expands when a builtin is given it as a variable's name,
+/// command substitution included, single quotes or not -- `printf -v
+/// 'a[$(cmd)]' x`, and `test -v`, `read` and `unset` the same.
+fn subscript_expands(word: &[u8]) -> bool {
+    word.iter()
+        .position(|&byte| byte == b'[')
+        .is_some_and(|at| word[at..].iter().any(|byte| b"$`".contains(byte)))
 }
 
 /// `firstWordIsAssignment` (`permissions.zig:1676-1686`).
@@ -804,6 +823,42 @@ mod tests {
         ] {
             assert_eq!(rules.decide(BASH, None, dynamic), None, "{dynamic:?}");
         }
+    }
+
+    #[test]
+    fn a_wildcard_allow_does_not_admit_a_quoted_subscript_that_bash_would_expand() {
+        // Quotes do not make an array subscript inert: from Bash 4 a builtin
+        // given `'a[$(cmd)]'` as a variable's name runs the command. Upstream's
+        // grammar takes every quoted literal.
+        let rules = set(&[("bash", "*", Allow)]);
+        for expands in [
+            "printf -v 'a[$(touch x)]' y",
+            "printf -v 'a[`touch x`]' y",
+            "test -v 'a[$(touch x)]'",
+            "read 'a[$(touch x)]'",
+            "unset 'a[${x}]'",
+            // The quotes come off before the builtin sees the word.
+            "printf -v 'a['$(touch x)']' y",
+            "printf -v 'a[''$(touch x)]' y",
+            "printf -v 'a['b'$(touch x)]' y",
+        ] {
+            assert_eq!(rules.decide(BASH, None, expands), None, "{expands}");
+        }
+        for inert in [
+            "grep '[0-9]*' notes.txt",
+            "printf '%s' 'cost: $5'",
+            "printf '$(date) [x]'",
+            "printf '[x]' '$HOME'",
+        ] {
+            assert_eq!(rules.decide(BASH, None, inert), Some(Allow), "{inert}");
+        }
+        // A rule that is the command itself is the person's own words.
+        let exact = "printf -v 'a[$(touch x)]' y";
+        let rules = set(&[("bash", exact, Allow)]);
+        assert_eq!(rules.decide(BASH, None, exact), Some(Allow));
+        // A deny keeps catching more.
+        let rules = set(&[("bash", "printf *", Deny)]);
+        assert_eq!(rules.decide(BASH, None, exact), Some(Deny));
     }
 
     #[test]
