@@ -1508,6 +1508,9 @@ pub(crate) struct Shell {
     /// ([`statusline::McpStatus`]): rebuilt from the runtime by
     /// [`Self::settle_band`], cleared by a prompt sent ([`Self::send`]).
     mcp_status: statusline::McpStatus,
+    /// What a setting just changed is now, at the right of the status line for
+    /// a few seconds ([`super::status_note`]).
+    status_note: Option<super::status_note::StatusNote>,
     /// A `/permissions remember` or `revoke` waiting to be confirmed
     /// ([`super::rule_confirm`]). It owns the focus and the composer's rows,
     /// as a question does, and outranks everything but a question.
@@ -2268,14 +2271,13 @@ enum Mark {
     /// The turn is over: whatever of its group is still running was stopped
     /// with it, and the group is closed.
     TurnOver,
-    /// A change said once its save has answered -- `/fast`, `/ultrafast`,
-    /// `/sound`: what the save came to -- a layer above the profile, or the
-    /// failure -- and then `then`, the change itself, as upstream persists
-    /// before it announces (`applyFastMode`, `session_commands.zig:781-797`;
-    /// `handleNotificationsCommand`, `app_commands.zig:4014-4027`). Until the
-    /// write answers ([`Shell::saves_said`]) it holds everything behind it,
-    /// the stream included, so the order said is the order given.
-    Saving { save: Held, then: notice::Notice },
+    /// The place of what a save has to say -- `/fast`, `/ultrafast`, `/sound`:
+    /// a layer above the profile, or the failure. Upstream saves on the thread
+    /// that ran the command, so its report is above everything after it: until
+    /// the write answers ([`Shell::saves_said`]) this holds everything behind
+    /// it, the stream included. The change itself is in the status line
+    /// ([`Shell::note`]).
+    Saving(Held),
 }
 
 /// One thing a stop's turn read, held for that turn's end ([`Shell::late`]).
@@ -2765,6 +2767,7 @@ impl Shell {
             mcp_menu: None,
             mcp_enter: McpEnters::default(),
             mcp_status: statusline::McpStatus::default(),
+            status_note: None,
             rule_confirm: None,
             workspace_identity: {
                 // Read now only when it is on: a session that never shows the
@@ -3124,8 +3127,30 @@ impl Shell {
     /// so is the row: what the question's keys do (`approval_ui.zig:20-25`).
     /// A notice the question owes the user still wins the row for as long as
     /// it stands, because it is about the keystroke just pressed.
+    ///
+    /// The note a changed setting left stands beside the keys too, unless an
+    /// Escape cue is up ([`super::status_note::StatusNote::beside`]).
     fn hint_or_key_help(&self) -> String {
-        match self.slot() {
+        let (cols, palette) = (self.geometry.cols, self.palette);
+        let Some(keys) = self.key_help() else {
+            let row = self.painted(palette.statusline(), self.hint_row());
+            return match &self.status_note {
+                Some(note) if self.exit_armed => note.beside_whole(row, cols, palette),
+                _ => row,
+            };
+        };
+        match &self.status_note {
+            Some(note) if !self.escape_armed && !self.interrupt_armed => {
+                let asked = matches!(self.slot(), Some(Slot::Question(_) | Slot::Rule(_)));
+                note.beside(keys, cols, asked || self.exit_armed, palette)
+            }
+            _ => keys,
+        }
+    }
+
+    /// The keys of what is up in place of the hint, or `None` for the hint.
+    fn key_help(&self) -> Option<String> {
+        Some(match self.slot() {
             Some(Slot::Question(panel)) if self.notice.is_none() => {
                 panel.hint(self.geometry.cols, &self.palette)
             }
@@ -3231,8 +3256,8 @@ impl Shell {
                 self.palette.dim(),
                 skills_menu::key_help(self.geometry.cols).to_string(),
             ),
-            _ => self.painted(self.palette.statusline(), self.hint_row()),
-        }
+            _ => return None,
+        })
     }
 
     /// A rule across the whole screen, in the divider's colour.
@@ -3316,6 +3341,21 @@ impl Shell {
         // ([`Self::warning_shown`]). An armed cue outranks the warning
         // (`dangerStatusText` is empty while one is, `:580`).
         let cue_style = self.palette.dim().to_string();
+        let note = self
+            .status_note
+            .as_ref()
+            .map(|note| (note.fitted(self.geometry.cols), note.colour(self.palette)))
+            .filter(|(text, _)| !text.is_empty());
+        let right = if self.escape_armed {
+            Some((ESCAPE_ARMED, cue_style.as_str()))
+        } else if let Some(warning) = self.warning_shown() {
+            Some((warning, self.palette.danger()))
+        } else if let Some((text, colour)) = &note {
+            Some((text.as_str(), *colour))
+        } else {
+            self.mcp_status_shown()
+                .map(|text| (text, cue_style.as_str()))
+        };
         let (model, effort, speed) = self.hinted_model();
         let mut hint = Hint {
             missing_credential: self.missing_credential,
@@ -3348,20 +3388,13 @@ impl Shell {
             // session, and a warning that moved left and right with the
             // queue's depth would be one the eye has to look for.
             //
-            // Last, in the same dim grey as the cues, what the status line
-            // says about MCP: `right_text`'s last fallback
-            // (`input_presentation.zig:548-550@481104fd`), blank while a
+            // Then the note a changed setting left, and last, in the same dim
+            // grey as the cues, what the status line says about MCP:
+            // `right_text`'s last fallback
+            // (`input_presentation.zig:616-632@1790ba8e6`), blank while a
             // question is up.
-            right: self
-                .escape_armed
-                .then_some(ESCAPE_ARMED)
-                .or_else(|| self.warning_shown())
-                .or_else(|| self.mcp_status_shown()),
-            right_style: if self.escape_armed || self.warning_shown().is_none() {
-                cue_style.as_str()
-            } else {
-                self.palette.danger()
-            },
+            right: right.map(|(text, _)| text),
+            right_style: right.map_or("", |(_, style)| style),
             close: self.palette.reset(),
             accent: (self.palette.activity(), self.palette.statusline()),
         };
@@ -5689,7 +5722,7 @@ impl Shell {
                 changes,
             } => self.full.tool_finished(id, *ok, detail, *outcome, *changes),
             Mark::TurnOver => self.full.turn_over(),
-            Mark::Notice(_) | Mark::EndOfLine | Mark::Operational(_) | Mark::Saving { .. } => {}
+            Mark::Notice(_) | Mark::EndOfLine | Mark::Operational(_) | Mark::Saving(_) => {}
         }
     }
 
@@ -9020,7 +9053,7 @@ impl Shell {
         let waiting = self
             .marks
             .iter()
-            .any(|(_, mark)| matches!(mark, Mark::Saving { save: held, .. } if *held == save));
+            .any(|(_, mark)| matches!(mark, Mark::Saving(held) if *held == save));
         if waiting {
             self.saves_said.insert(save, said);
         }
@@ -9044,7 +9077,7 @@ impl Shell {
     fn wait_for_saves(&mut self) {
         const LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
         while let Some(save) = self.marks.iter().find_map(|(_, mark)| match mark {
-            Mark::Saving { save, .. } if !self.saves_said.contains_key(save) => Some(*save),
+            Mark::Saving(save) if !self.saves_said.contains_key(save) => Some(*save),
             _ => None,
         }) {
             let answered = match save {
@@ -9087,7 +9120,7 @@ impl Shell {
         self.run_due_marks();
         let rest = std::mem::take(&mut self.marks);
         for (_, mark) in rest {
-            if matches!(mark, Mark::Saving { .. }) {
+            if matches!(mark, Mark::Saving(_)) {
                 self.run_mark(mark);
             }
         }
@@ -9155,7 +9188,7 @@ impl Shell {
             )),
         }
         if announce {
-            self.announce(notice::Notice::neutral(
+            self.note(notice::Notice::neutral(
                 interactive::STATUSLINE_TOPIC,
                 interactive::statusline_state(item, on),
             ));
@@ -10781,10 +10814,7 @@ impl Shell {
     /// A speed save always waits in the queue: its write has not answered by
     /// the time it is marked ([`Mark::Saving`]).
     fn mark(&mut self, mark: Mark) {
-        if self.pacer.pending() == 0
-            && self.marks.is_empty()
-            && !matches!(mark, Mark::Saving { .. })
-        {
+        if self.pacer.pending() == 0 && self.marks.is_empty() && !matches!(mark, Mark::Saving(_)) {
             self.run_mark(mark);
             return;
         }
@@ -10793,14 +10823,14 @@ impl Shell {
 
     /// Whether `mark` is a speed save whose write has not answered yet.
     fn waiting(&self, mark: &Mark) -> bool {
-        matches!(mark, Mark::Saving { save, .. } if !self.saves_said.contains_key(save))
+        matches!(mark, Mark::Saving(save) if !self.saves_said.contains_key(save))
     }
 
     /// Whether anything is held behind a speed save still being written.
     fn held_by_save(&self) -> bool {
         self.marks
             .iter()
-            .any(|(_, mark)| matches!(mark, Mark::Saving { .. }))
+            .any(|(_, mark)| matches!(mark, Mark::Saving(_)))
     }
 
     /// Releases what this moment of the clock is worth, and runs whatever that
@@ -10923,12 +10953,11 @@ impl Shell {
 
     /// One of them.
     fn run_mark(&mut self, mark: Mark) {
-        // A speed save that has answered: what it came to, then the change.
-        if let Mark::Saving { save, then } = mark {
+        // A save that has answered: what it had to say, if anything.
+        if let Mark::Saving(save) = mark {
             if let Some(said) = self.saves_said.remove(&save).flatten() {
                 self.run_mark(Mark::Notice(said));
             }
-            self.run_mark(Mark::Notice(then));
             return;
         }
         let running = std::mem::replace(&mut self.running_mark, true);
@@ -10991,7 +11020,7 @@ impl Shell {
                 self.abandoned.clear();
             }
             // Run by [`Self::run_mark`] itself.
-            Mark::Saving { .. } => {}
+            Mark::Saving(_) => {}
         }
     }
 
@@ -11539,7 +11568,16 @@ impl Shell {
         self.settle_mcp();
         self.settle_mcp_menu(now);
         self.settle_mcp_args(now);
+        if self.status_note.as_mut().is_some_and(|note| note.over(now)) {
+            self.status_note = None;
+            self.render.request(Reason::Footer);
+        }
         if self.mcp_status.refresh(now, self.work.mcp()) {
+            // The newer of the two has the row (`statusNoteText`,
+            // `app_render_runtime.zig:339-346@1790ba8e6`).
+            if !self.mcp_status.text().is_empty() {
+                self.status_note = None;
+            }
             self.render.request(Reason::Footer);
         }
         // And what the Gateway said to a `/credits`.
@@ -15687,12 +15725,12 @@ impl CommandHandlers for Shell {
             },
             Request::Select(mode) => {
                 if self.choose_mode(Change::Mode(mode), mode) {
-                    self.announce(permissions::selected(mode));
+                    self.note(permissions::selected(mode));
                 }
             }
             Request::Reset => {
                 if self.choose_mode(Change::Reset, PermissionMode::Ask) {
-                    self.announce(permissions::reset());
+                    self.note(permissions::reset());
                 }
             }
             Request::Usage => self.announce(permissions::usage()),
@@ -16163,23 +16201,14 @@ impl CommandHandlers for Shell {
         };
         let level = request.level(self.sound.notifications());
         let (changed, started) = self.sound.set(level);
-        let announcement = notice::Notice::neutral(crate::sound::TOPIC, level.label());
         match started {
-            // Upstream saves, reports a failure, then says the level
-            // (`handleNotificationsCommand`, `app_commands.zig:4014-4027`):
-            // the level is held until the writer has answered.
-            Ok(id) => self.mark(Mark::Saving {
-                save: Held::Sound(id),
-                then: announcement,
-            }),
-            Err(reason) => {
-                self.announce(notice::Notice::error(
-                    crate::sound::TOPIC,
-                    crate::sound::not_saved(changed, &reason),
-                ));
-                self.announce(announcement);
-            }
+            Ok(id) => self.mark(Mark::Saving(Held::Sound(id))),
+            Err(reason) => self.announce(notice::Notice::error(
+                crate::sound::TOPIC,
+                crate::sound::not_saved(changed, &reason),
+            )),
         }
+        self.note(notice::Notice::neutral(crate::sound::TOPIC, level.label()));
     }
 }
 
@@ -16361,7 +16390,7 @@ impl Shell {
             } else {
                 format!("{model} has no levels to choose from")
             };
-            self.write_notice(&notice::Notice::neutral(settings::EFFORT_TOPIC, body));
+            self.note(notice::Notice::neutral(settings::EFFORT_TOPIC, body));
             return;
         };
         if argument.is_empty() {
@@ -16403,7 +16432,7 @@ impl Shell {
             ),
             None => format!("levels for {model}: {levels}"),
         };
-        self.write_notice(&notice::Notice::neutral(settings::EFFORT_TOPIC, body));
+        self.note(notice::Notice::neutral(settings::EFFORT_TOPIC, body));
     }
 
     /// Opens `/model`'s menu over the rows in hand, or asks for them.
@@ -16712,11 +16741,9 @@ impl Shell {
     /// Decides one speed command now, or holds it until the catalog that
     /// decides it has been read ([`Self::held_speed`]).
     ///
-    /// **Decided here, on the band**, where the catalog rows and the
-    /// announcement are, so it is in force and saved the moment it is given,
-    /// as upstream's is -- a turn streaming or not -- and said as soon as the
-    /// save has answered, after what the save came to, as upstream persists
-    /// before it announces ([`Self::announce_saved`]); the runtime is handed
+    /// **Decided here, on the band**, where the catalog rows are, so it is in
+    /// force, saved and said the moment it is given, as upstream's is -- a turn
+    /// streaming or not ([`Self::save_speed`], [`Self::note`]); the runtime is handed
     /// the switches as they are to be ([`TurnControl::Speed`]) and applies
     /// them before the next turn. Only the commands a row decides wait for one: Fast on and
     /// Ultra on. Off needs no row, and neither does what was asked for -- but
@@ -16761,17 +16788,20 @@ impl Shell {
                 } else {
                     "requested: off"
                 };
-                self.announce(notice::Notice::neutral("ultrafast", asked));
+                self.note(notice::Notice::neutral("ultrafast", asked));
                 return;
             }
         };
         let Some(after) = after else {
-            self.announce(match command {
-                SpeedCommand::Fast => notice::Notice::neutral("fast", NO_FAST_MODE),
+            // Upstream answers the one in the status line and the other in the
+            // transcript (`fastChangeAllowed`, `writeUltrafastOnRefused`,
+            // `session_commands.zig:923-990@1790ba8e6`).
+            match command {
+                SpeedCommand::Fast => self.note(notice::Notice::neutral("fast", NO_FAST_MODE)),
                 SpeedCommand::Ultra(_) | SpeedCommand::Status => {
-                    notice::Notice::warning("ultrafast", NO_ULTRA_MODE)
+                    self.announce(notice::Notice::warning("ultrafast", NO_ULTRA_MODE));
                 }
-            });
+            }
             return;
         };
         self.settings = after;
@@ -16788,17 +16818,14 @@ impl Shell {
                 },
             ),
         };
-        self.announce_saved(
-            super::speed_save::Order {
-                provider: self.provider,
-                model: self.model.clone(),
-                fast: self.settings.fast,
-                ultrafast: self.settings.ultrafast,
-                topic,
-            },
-            notice::Notice::neutral(topic, said),
-        );
-        self.render.request(Reason::Footer);
+        self.save_speed(super::speed_save::Order {
+            provider: self.provider,
+            model: self.model.clone(),
+            fast: self.settings.fast,
+            ultrafast: self.settings.ultrafast,
+            topic,
+        });
+        self.note(notice::Notice::neutral(topic, said));
         self.work.control(TurnControl::Speed(SpeedChange {
             fast: self.settings.fast,
             ultrafast: self.settings.ultrafast,
@@ -16820,25 +16847,22 @@ impl Shell {
         self.speed_saves.deliver(id, said);
     }
 
-    /// Saves a speed change and says it the way upstream does: the save
-    /// first -- its report, when it has one -- then `announcement`
-    /// (`applyFastMode`, `session_commands.zig:781-797`; `applyUltrafastMode`,
-    /// `:839-859`). The write is the writer thread's ([`super::speed_save`]);
-    /// until it answers the announcement holds its place, and everything
-    /// after it waits behind it ([`Mark::Saving`]). With no settings file
-    /// there is nothing to wait for.
-    fn announce_saved(&mut self, order: super::speed_save::Order, announcement: notice::Notice) {
+    /// Saves a speed change on the writer's thread ([`super::speed_save`]),
+    /// with the place of its report held ([`Mark::Saving`]). With no settings
+    /// file there is nothing to wait for.
+    fn save_speed(&mut self, order: super::speed_save::Order) {
         match self.speed_saves.start(order) {
-            super::speed_save::Started::Writing(id) => self.mark(Mark::Saving {
-                save: Held::Speed(id),
-                then: announcement,
-            }),
-            super::speed_save::Started::Nowhere => self.announce(announcement),
-            super::speed_save::Started::Failed(failure) => {
-                self.announce(failure);
-                self.announce(announcement);
-            }
+            super::speed_save::Started::Writing(id) => self.mark(Mark::Saving(Held::Speed(id))),
+            super::speed_save::Started::Nowhere => {}
+            super::speed_save::Started::Failed(failure) => self.announce(failure),
         }
+    }
+
+    /// Answers a changed setting in the status line for a few seconds, in place
+    /// of what it says now, and nowhere else ([`super::status_note`]).
+    fn note(&mut self, notice: notice::Notice) {
+        self.status_note = Some(super::status_note::StatusNote::of(&notice));
+        self.render.request(Reason::Footer);
     }
 
     /// The colour Ultra's `⚡︎` is said in, as the launch read the terminal
@@ -18586,6 +18610,12 @@ mod tests {
     /// <body>`, and the blank row under it ([`Shell::write_notice`]).
     fn said(notice: notice::Notice) -> Vec<String> {
         vec![notice.text(), String::new()]
+    }
+
+    /// What the status line's note says, taken off: `None` when no setting has
+    /// been answered since the last look.
+    fn noted(shell: &mut Shell) -> Option<String> {
+        shell.status_note.take().map(|note| note.text().to_string())
     }
 
     /// What a cancelled turn leaves in [`Fixture::document`] on a screen that
@@ -30606,9 +30636,10 @@ mod tests {
                     entries: Vec::new(),
                 });
                 assert_eq!(
-                    shell.document().first().map(String::as_str),
-                    Some("» fast: This model does not come with a fast mode."),
+                    noted(&mut shell).as_deref(),
+                    Some("fast: This model does not come with a fast mode."),
                 );
+                assert!(shell.document().is_empty());
                 assert!(!shell.leaving(), "{name} ended the session");
             } else if *name == "/mcp" {
                 // A bare `/mcp` is upstream's menu (`cap/fx-mcp-empty-40x120-menu`),
@@ -30730,11 +30761,13 @@ mod tests {
                 assert!(shell.owes_handoff(), "{name} owed the screen nothing");
                 assert!(!shell.leaving(), "{name} ended the session");
             } else {
-                // Every other one a neutral answer: a notice, glyph first.
+                // Every other one a neutral answer: a notice, glyph first, or
+                // a note in the status line.
                 assert!(
-                    document
-                        .first()
-                        .is_some_and(|row| row.starts_with("» ") || row.starts_with("\u{2717} ")),
+                    noted(&mut shell).is_some()
+                        || document.first().is_some_and(
+                            |row| row.starts_with("» ") || row.starts_with("\u{2717} ")
+                        ),
                     "{name} did not answer with a notice: {document:?}"
                 );
                 assert!(!shell.leaving(), "{name} ended the session");
@@ -31215,10 +31248,10 @@ mod tests {
     }
 
     #[test]
-    fn sound_toggles_and_sets_and_answers_with_upstreams_notice() {
+    fn sound_toggles_and_sets_and_answers_in_the_status_line() {
         // `fx-sound-40x120-{bare,on,off,bare2}.txt` from a session started
-        // off: `» sound: on`, `on`, `off`, and a bare toggle from off is `on`
-        // again -- every one a neutral notice, no echo, nothing saved said.
+        // off: `sound: on`, `on`, `off`, and a bare toggle from off is `on`
+        // again -- no echo, nothing saved said, nothing in the document.
         let (_home, path) = profile();
         let mut shell = sounding(24, false, Some(path.clone()));
         for (line, level) in [
@@ -31231,13 +31264,13 @@ mod tests {
         ] {
             shell.route_bytes(line.as_bytes());
             shell.route_bytes(b"\r");
-            // Said once saved, as upstream saves before it answers: the exit's
-            // view waits for the write.
             assert_eq!(
-                shell.released(),
-                said(notice::Notice::neutral("sound", level)),
+                noted(&mut shell),
+                Some(format!("sound: {level}")),
                 "{line:?}"
             );
+            // The exit's view waits for the write.
+            assert!(shell.released().is_empty(), "{line:?}");
             assert_eq!(
                 shell.sound.notifications(),
                 crate::config::Notifications::both(level == "on"),
@@ -31284,12 +31317,9 @@ mod tests {
     }
 
     #[test]
-    fn a_save_that_failed_says_so_before_the_level() {
+    fn a_save_that_failed_is_a_notice_and_the_level_a_note() {
         // `reportUserSettingsFailure` (`session_commands.zig:110-133`): an
-        // error under `sound`, saying the switch is in force anyway -- and
-        // before the level, as upstream saves before it answers
-        // (`handleNotificationsCommand`, `app_commands.zig:4014-4027`). The
-        // save is on its own thread, so the level waits for it.
+        // error under `sound`, saying the switch is in force anyway.
         let (home, path) = profile();
         crate::profile_home::made(path.parent().expect("a profile"));
         std::fs::write(&path, "{ not json").expect("seed");
@@ -31304,7 +31334,7 @@ mod tests {
             "{failed}"
         );
         assert!(failed.contains("not valid JSON"), "{failed}");
-        assert!(failed.ends_with("» sound: on"), "{failed}");
+        assert_eq!(noted(&mut shell).as_deref(), Some("sound: on"));
         assert_eq!(std::fs::read(&path).expect("read"), b"{ not json");
         // The switch is in force all the same.
         assert_eq!(
@@ -31315,20 +31345,17 @@ mod tests {
     }
 
     #[test]
-    fn a_save_with_nowhere_to_go_is_said_before_the_level() {
-        // The one failure known before the level is said, so it is said in
-        // upstream's order. A shell a test built has no settings file.
+    fn a_save_with_nowhere_to_go_is_said_at_once() {
+        // A shell a test built has no settings file.
         let mut shell = shell(24, 80);
         let before = shell.sound.notifications();
         shell.route_bytes(b"/sound\r");
         let level = if before.turn_end { "off" } else { "on" };
-        let said_rows = shell.document();
+        assert_eq!(noted(&mut shell), Some(format!("sound: {level}")));
         assert_eq!(
-            joined(&said_rows),
-            format!(
-                "\u{2717} sound: active for this process but not saved to user settings \
-                 (no home directory is set) » sound: {level}"
-            )
+            joined(&shell.document()),
+            "\u{2717} sound: active for this process but not saved to user settings (no home \
+             directory is set)"
         );
     }
 
@@ -33206,46 +33233,44 @@ mod tests {
             (
                 "auto",
                 PermissionMode::Auto,
-                "» permissions: mode set to auto",
+                "permissions: mode set to auto",
                 "auto · ",
             ),
             (
                 "full-access",
                 PermissionMode::Yolo,
-                "! permissions: mode set to full access",
+                "permissions: mode set to full access",
                 "full access · ",
             ),
             (
                 "ask",
                 PermissionMode::Ask,
-                "» permissions: mode set to ask",
+                "permissions: mode set to ask",
                 "ask · ",
             ),
             (
                 "yolo",
                 PermissionMode::Yolo,
-                "! permissions: mode set to full access",
+                "permissions: mode set to full access",
                 "full access · ",
             ),
             (
                 "Full Access",
                 PermissionMode::Yolo,
-                "! permissions: mode set to full access",
+                "permissions: mode set to full access",
                 "full access · ",
             ),
             (
                 "AUTO",
                 PermissionMode::Auto,
-                "» permissions: mode set to auto",
+                "permissions: mode set to auto",
                 "auto · ",
             ),
         ] {
             shell.route_bytes(format!("/permissions {typed}\r").as_bytes());
-            assert_eq!(
-                shell.document(),
-                vec![said.to_string(), String::new()],
-                "{typed}"
-            );
+            assert!(shell.document().is_empty(), "{typed}");
+            assert!(shell.hint().ends_with(said), "{typed}: {:?}", shell.hint());
+            assert_eq!(noted(&mut shell).as_deref(), Some(said), "{typed}");
             assert_eq!(
                 changes_sent(&mut changes),
                 vec![Change::Mode(mode)],
@@ -33260,29 +33285,93 @@ mod tests {
     }
 
     #[test]
-    fn the_full_access_notice_is_upstreams_warning_tone() {
-        // v0.0.21: `ESC[1m ESC[38;5;252m! ESC[0m ESC[38;5;252mpermissions:
-        // ESC[38;5;250m mode set to full access`.
-        let (mut shell, _changes) = permissions_shell(PermissionMode::Auto, true);
-        shell.route_bytes(b"/permissions full-access\r");
-        // The transcript closes each run it writes; what reaches the screen
-        // is the label grey over the glyph, bold, and the topic, then the
-        // body's.
-        let painted: Vec<String> = shell
-            .take_pending()
-            .into_iter()
-            .flat_map(|append| append.rows)
-            .map(|row| row.replace(PALETTE.reset(), ""))
-            .collect();
+    fn a_changed_setting_is_at_the_right_of_the_status_line_and_goes() {
+        // `fx-allowlist-remember-40x120` and `fx-model-marks-40x120` of
+        // v0.0.21: `auto · model-a` at the left, the note flush right in the
+        // dim grey, gone after five seconds; a warning is in `red_style` and
+        // stays eight (`composeHintRow`, `status_note.zig:14-16@1790ba8e6`).
+        let (mut shell, _changes) = permissions_shell(PermissionMode::Ask, true);
+        let start = Instant::now();
+        let after = |ms| start + Duration::from_millis(ms);
+        shell.route_bytes(b"/permissions auto\r");
+        shell.settle_band(start);
+        let row = shell.hint_or_key_help();
         assert!(
-            painted.iter().any(|row| row
-                == &format!(
-                    "{label}{BOLD}! {label}permissions:{body} mode set to full access",
-                    label = PALETTE.notice_label(),
-                    body = PALETTE.notice()
-                )),
-            "{painted:?}"
+            row.ends_with(&format!(
+                " {}permissions: mode set to auto{}",
+                PALETTE.dim(),
+                PALETTE.reset()
+            )),
+            "{row:?}"
         );
+        assert_eq!(super::super::wrap::width(&row), shell.geometry.cols);
+        assert!(visible_text(&row).contains("auto \u{b7} "), "{row:?}");
+        shell.settle_band(after(4_999));
+        assert!(shell.hint_row().contains("mode set to auto"));
+        let _ = shell.render.begin();
+        shell.settle_band(after(5_000));
+        assert!(!shell.hint_row().contains("mode set to auto"));
+        assert!(shell.render.owed(), "no frame took it away");
+
+        shell.route_bytes(b"/permissions full-access\r");
+        shell.settle_band(after(6_000));
+        let row = shell.hint_or_key_help();
+        assert!(
+            row.ends_with(&format!(
+                " {}permissions: mode set to full access{}",
+                PALETTE.danger(),
+                PALETTE.reset()
+            )),
+            "{row:?}"
+        );
+        shell.settle_band(after(13_999));
+        assert!(shell.hint_row().contains("mode set to full access"));
+        shell.settle_band(after(14_000));
+        assert!(!shell.hint_row().contains("mode set to full access"));
+        assert!(shell.document().is_empty(), "the document holds a setting");
+    }
+
+    #[test]
+    fn a_cue_and_the_full_access_warning_come_before_the_note_and_mcp_after_it() {
+        // The order of the right side (`composeHintRow`,
+        // `input_presentation.zig:606-676@1790ba8e6`).
+        let (mut shell, _changes) = permissions_shell(PermissionMode::Ask, true);
+        shell.route_bytes(b"/permissions auto\r");
+        shell.shell.mcp_status = statusline::McpStatus::showing("MCP: 1 server failed");
+        assert!(shell.hint_row().contains("mode set to auto"));
+        assert!(!shell.hint_row().contains("MCP"), "{}", shell.hint_row());
+        shell.shell.escape_armed = true;
+        assert!(!shell.hint_row().contains("mode set to auto"));
+        assert!(shell.hint_row().contains(ESCAPE_ARMED));
+        shell.shell.escape_armed = false;
+        // The cue of a Ctrl+C that would leave keeps the left, and the note
+        // goes beside it.
+        shell.shell.exit_armed = true;
+        let row = visible_text(&shell.hint_or_key_help());
+        assert!(row.starts_with(EXIT_ARMED), "{row:?}");
+        assert!(row.ends_with(" permissions: mode set to auto"), "{row:?}");
+        // One never warned sees the warning first; the note waits its turn.
+        let (mut shell, _changes) = permissions_shell(PermissionMode::Ask, false);
+        shell.route_bytes(b"/permissions full-access\r");
+        let start = Instant::now();
+        shell.settle_band(start);
+        assert!(shell.hint_row().contains(permissions::WARNING));
+        shell.settle_band(start + permissions::WARNING_VISIBLE);
+        assert!(shell.hint_row().ends_with("mode set to full access"));
+    }
+
+    #[test]
+    fn a_setting_changed_in_a_menu_is_answered_beside_the_menus_keys() {
+        // `addStatusNote` (`input_presentation.zig:806-830@1790ba8e6`).
+        let (_home, path) = profile();
+        let mut shell = sounding(40, false, Some(path));
+        shell.route_bytes(b"/settings\r");
+        let keys = visible_text(&shell.hint_or_key_help());
+        down(&mut shell, 11);
+        shell.route_bytes(RIGHT);
+        let row = visible_text(&shell.hint_or_key_help());
+        assert!(row.starts_with(keys.trim_end()), "{row:?}");
+        assert!(row.ends_with("    sound: on"), "{row:?}");
     }
 
     #[test]
@@ -33291,12 +33380,10 @@ mod tests {
         let (mut shell, mut changes) = permissions_shell(PermissionMode::Yolo, true);
         shell.route_bytes(b"/permissions reset\r");
         assert_eq!(
-            shell.document(),
-            vec![
-                "» permissions: permissions reset to ask, session grants cleared".to_string(),
-                String::new(),
-            ]
+            noted(&mut shell).as_deref(),
+            Some("permissions: permissions reset to ask, session grants cleared")
         );
+        assert!(shell.document().is_empty());
         assert_eq!(changes_sent(&mut changes), vec![Change::Reset]);
         assert!(shell.hint().contains("ask · "), "{:?}", shell.hint());
         shell.route_bytes(b"/permissions RESET\r");
@@ -38318,12 +38405,10 @@ mod tests {
         let _ = shell.document();
         shell.route_bytes(b"/fast\r");
         assert_eq!(
-            shell.document(),
-            said(notice::Notice::neutral(
-                "fast",
-                "This model does not come with a fast mode."
-            ))
+            noted(&mut shell).as_deref(),
+            Some("fast: This model does not come with a fast mode.")
         );
+        assert!(shell.document().is_empty());
         assert!(shell.controlled().is_none(), "nothing changed");
         shell.route_bytes(b"/fast on\r");
         assert_eq!(
@@ -38333,15 +38418,16 @@ mod tests {
                 "Unknown command. Try /help."
             ))
         );
+        for line in ["/ultrafast\r", "/ultrafast status\r"] {
+            shell.route_bytes(line.as_bytes());
+            assert_eq!(
+                noted(&mut shell).as_deref(),
+                Some("ultrafast: requested: off"),
+                "{line:?}"
+            );
+            assert!(shell.document().is_empty(), "{line:?}");
+        }
         for (line, answer) in [
-            (
-                "/ultrafast\r",
-                notice::Notice::neutral("ultrafast", "requested: off"),
-            ),
-            (
-                "/ultrafast status\r",
-                notice::Notice::neutral("ultrafast", "requested: off"),
-            ),
             (
                 "/ultrafast on\r",
                 notice::Notice::warning(
@@ -38360,9 +38446,10 @@ mod tests {
         }
         shell.route_bytes(b"/ultrafast off\r");
         assert_eq!(
-            shell.document(),
-            said(notice::Notice::neutral("ultrafast", "requested off"))
+            noted(&mut shell).as_deref(),
+            Some("ultrafast: requested off")
         );
+        assert!(shell.document().is_empty());
         assert!(!speed_change(&mut shell).ultrafast);
 
         // Opus offers Fast: on in the row's grey, then off.
@@ -38370,10 +38457,8 @@ mod tests {
         let _ = change(&mut shell);
         let _ = shell.document();
         shell.route_bytes(b"/fast\r");
-        assert_eq!(
-            shell.document(),
-            said(notice::Notice::neutral("fast", "on"))
-        );
+        assert_eq!(noted(&mut shell).as_deref(), Some("fast: on"));
+        assert!(shell.document().is_empty());
         assert_eq!(
             speed_change(&mut shell),
             SpeedChange {
@@ -38389,10 +38474,8 @@ mod tests {
             shell.hint()
         );
         shell.route_bytes(b"/fast\r");
-        assert_eq!(
-            shell.document(),
-            said(notice::Notice::neutral("fast", "off"))
-        );
+        assert_eq!(noted(&mut shell).as_deref(), Some("fast: off"));
+        assert!(shell.document().is_empty());
         assert!(!speed_change(&mut shell).fast);
         assert!(shell.hint().ends_with("opus 5"), "{}", shell.hint());
 
@@ -38402,9 +38485,10 @@ mod tests {
         let _ = shell.document();
         shell.route_bytes(b"/ultrafast on\r");
         assert_eq!(
-            shell.document(),
-            said(notice::Notice::neutral("ultrafast", "requested on"))
+            noted(&mut shell).as_deref(),
+            Some("ultrafast: requested on")
         );
+        assert!(shell.document().is_empty());
         assert!(speed_change(&mut shell).ultrafast);
         assert!(
             shell.hint().ends_with(&ultra_marker()),
@@ -38413,10 +38497,12 @@ mod tests {
         );
         shell.route_bytes(b"/ultrafast\r");
         assert_eq!(
-            shell.document(),
-            said(notice::Notice::neutral("ultrafast", "requested: on"))
+            noted(&mut shell).as_deref(),
+            Some("ultrafast: requested: on")
         );
+        assert!(shell.document().is_empty());
         shell.route_bytes(b"/fast\r");
+        assert_eq!(noted(&mut shell).as_deref(), Some("fast: on"));
         let made = speed_change(&mut shell);
         assert!(made.fast && !made.ultrafast, "Fast turns Ultra off");
         assert!(
@@ -38442,20 +38528,21 @@ mod tests {
     }
 
     #[test]
-    fn a_speed_change_is_said_once_saved_with_the_saves_report_above_it_and_what_followed_behind() {
-        // Upstream persists, then announces (`applyFastMode`,
-        // `session_commands.zig:781-797`): under a layer above the profile its
-        // `saved ... higher-precedence model=...` is the line above `» fast:
-        // on`. The write is the writer thread's, so the band says nothing until
-        // it answers -- and what was typed after it waits behind it, the
-        // usage line written straight away elsewhere included.
+    fn a_speed_saves_report_is_written_above_what_was_typed_after_the_change() {
+        // Upstream persists on the thread that ran the command, so what the
+        // save has to say -- under a layer above the profile, `saved ...
+        // higher-precedence model=...` -- is above everything typed after it.
+        // The write is the writer thread's here, so what was typed after it
+        // waits behind it, the usage line written straight away elsewhere
+        // included. The change itself is in the status line at once.
         let mut shell = speed_shell();
         shell.shell.speed_saves = super::super::speed_save::Saves::by_hand();
         shell.shell.use_model("anthropic/claude-opus-5");
         let _ = change(&mut shell);
         let _ = shell.document();
         shell.route_bytes(b"/fast\r");
-        assert!(shell.document().is_empty(), "said before it was saved");
+        assert_eq!(noted(&mut shell).as_deref(), Some("fast: on"));
+        assert!(shell.document().is_empty(), "the document has the change");
         // In force at once, as upstream's is: the runtime has it and the
         // footer shows it.
         assert!(speed_change(&mut shell).fast);
@@ -38489,28 +38576,22 @@ mod tests {
         shell.shell.speed_saves.deliver(1, Some(shadow.clone()));
         shell.settle_band(Instant::now());
         let mut expected = said(shadow);
-        expected.extend(said(notice::Notice::neutral("fast", "on")));
-        expected.extend(said(notice::Notice::neutral("ultrafast", "requested: off")));
         expected.extend(said(notice::Notice::error(
             "",
             "usage: /ultrafast [on|off|status]",
         )));
         assert_eq!(shell.document(), expected);
-        // A save with nothing to report is the change alone; with nowhere to
-        // save to, it is said at once.
+        // A save with nothing to report writes nothing, and nor does one with
+        // nowhere to save to.
         shell.route_bytes(b"/fast\r");
         shell.shell.speed_saves.deliver(2, None);
         shell.settle_band(Instant::now());
-        assert_eq!(
-            shell.document(),
-            said(notice::Notice::neutral("fast", "off"))
-        );
+        assert_eq!(noted(&mut shell).as_deref(), Some("fast: off"));
+        assert!(shell.document().is_empty());
         shell.shell.speed_saves = super::super::speed_save::Saves::new(None, Default::default());
         shell.route_bytes(b"/fast\r");
-        assert_eq!(
-            shell.document(),
-            said(notice::Notice::neutral("fast", "on"))
-        );
+        assert_eq!(noted(&mut shell).as_deref(), Some("fast: on"));
+        assert!(shell.document().is_empty());
     }
 
     #[test]
@@ -38541,29 +38622,32 @@ mod tests {
         let paced = shell.paced(start, 2_000).join("\n");
         assert!(paced.contains("MARKER-BEFORE"), "{paced}");
         assert!(!paced.contains("MARKER-AFTER"), "{paced}");
-        assert!(!paced.contains("fast: on"), "{paced}");
-        shell.shell.speed_saves.deliver(1, None);
+        let failed = notice::Notice::error("fast", "active for this process but not saved");
+        shell.shell.speed_saves.deliver(1, Some(failed));
         let rest = shell
             .paced(start + Duration::from_millis(2_000), 2_000)
             .join("\n");
-        let (on, after) = (
-            rest.find("fast: on").unwrap_or_else(|| panic!("{rest}")),
+        let (report, after) = (
+            rest.find("not saved").unwrap_or_else(|| panic!("{rest}")),
             rest.find("MARKER-AFTER")
                 .unwrap_or_else(|| panic!("{rest}")),
         );
-        assert!(on < after, "{rest}");
+        assert!(report < after, "{rest}");
     }
 
     #[test]
     fn a_reset_typed_behind_a_save_in_flight_waits_for_it_and_keeps_what_it_said_for_the_old_screen(
     ) {
-        // `/fast`, `/sound` and `/clear` typed ahead: upstream saved and said
-        // each before the reset ran, so both lines are on the screen the
-        // reset hands to scrollback. Here the reset waits for the real
-        // writers, writes what they held, and those rows are the old screen's
+        // `/fast`, `/sound` and `/clear` typed ahead over a profile that
+        // cannot be written: upstream saved each before the reset ran, so what
+        // both saves had to say is on the screen the reset hands to
+        // scrollback. Here the reset waits for the real writers, writes what
+        // they said, and those rows are the old screen's
         // ([`Shell::departing`]): they land first, and the handoff waits for
         // them.
         let (_home, path) = profile();
+        crate::profile_home::made(path.parent().expect("a profile"));
+        std::fs::write(&path, "{ not json").expect("seed");
         let mut shell = speed_shell();
         shell.shell.speed_saves =
             super::super::speed_save::Saves::new(Some(path.clone()), Default::default());
@@ -38577,14 +38661,9 @@ mod tests {
         // Typed ahead, read in one burst.
         shell.route_bytes(b"/fast\r/sound\r/clear\r");
         let old_screen = joined(&shell.document());
-        assert!(
-            old_screen.contains("» fast: on") && old_screen.contains("» sound: on"),
-            "{old_screen}"
-        );
-        assert!(
-            old_screen.find("» fast: on") < old_screen.find("» sound: on"),
-            "{old_screen}"
-        );
+        let fast = old_screen.find("\u{2717} fast: active for this process but not saved");
+        let sound = old_screen.find("\u{2717} sound: active for this process but not saved");
+        assert!(fast.is_some() && fast < sound, "{old_screen}");
         assert!(shell.owes_handoff(), "the handoff waited for nothing");
         shell.shell.handed_off();
         let fresh = joined(&shell.document());
@@ -38592,21 +38671,13 @@ mod tests {
             !fresh.contains("fast:") && !fresh.contains("sound:"),
             "{fresh}"
         );
-        // Both were written, in the order given.
-        saved_as(
-            &path,
-            serde_json::json!({"models": {"gateway": "anthropic/claude-opus-5"},
-                               "provider": "gateway", "fast_mode": true,
-                               "ultrafast_mode": false, "fast_mode_model_bound": true,
-                               "notifications": {"turn_end": true, "attention_required": true}}),
-        );
     }
 
     #[test]
     fn a_resume_says_a_held_save_above_the_replay_and_a_wipe_erases_it_with_the_screen() {
-        // Upstream's `» fast: on` is on the screen before a resume replays
-        // onto it -- and gone with the rest when the picker's resume resets
-        // the terminal (`requestTerminalReset`).
+        // What a save had to say is on the screen before a resume replays onto
+        // it -- and gone with the rest when the picker's resume resets the
+        // terminal (`requestTerminalReset`).
         for wipe in [false, true] {
             let mut shell = speed_shell();
             shell.shell.speed_saves = super::super::speed_save::Saves::by_hand();
@@ -38614,10 +38685,11 @@ mod tests {
             let _ = change(&mut shell);
             let _ = shell.document();
             shell.route_bytes(b"/fast\r");
-            shell.shell.speed_saves.deliver(1, None);
+            let failed = notice::Notice::error("fast", "active for this process but not saved");
+            shell.shell.speed_saves.deliver(1, Some(failed));
             shell.hydrate(replay(Some("a title"), Vec::new()), wipe);
             let shown = joined(&shell.document());
-            assert_eq!(shown.contains("» fast: on"), !wipe, "wipe={wipe}: {shown}");
+            assert_eq!(shown.contains("not saved"), !wipe, "wipe={wipe}: {shown}");
         }
     }
 
@@ -38629,12 +38701,10 @@ mod tests {
         let _ = change(&mut shell);
         let _ = shell.document();
         shell.route_bytes(b"/fast\r");
-        shell.shell.speed_saves.deliver(1, None);
+        let failed = notice::Notice::error("fast", "active for this process but not saved");
+        shell.shell.speed_saves.deliver(1, Some(failed.clone()));
         // Answered but not yet taken: the exit takes it.
-        assert_eq!(
-            shell.released(),
-            said(notice::Notice::neutral("fast", "on"))
-        );
+        assert_eq!(shell.released(), said(failed));
     }
 
     #[test]
@@ -38656,9 +38726,7 @@ mod tests {
             provider: ProviderId::Gateway,
             entries: vec![row],
         });
-        let mut both = said(notice::Notice::neutral("fast", "on"));
-        both.extend(said(notice::Notice::neutral("fast", "off")));
-        assert_eq!(shell.document(), both, "a toggle twice is on, then off");
+        assert_eq!(noted(&mut shell).as_deref(), Some("fast: off"));
         assert!(speed_change(&mut shell).fast);
         assert!(!speed_change(&mut shell).fast);
         // One held when the provider changes is about a model that is gone.
@@ -47421,10 +47489,8 @@ mod tests {
         shell.route_bytes(b"o");
         assert_eq!(menu(&shell), table(9, &["on", "off"]));
         shell.route_bytes(b"\r");
-        assert_eq!(
-            shell.released(),
-            said(notice::Notice::neutral("sound", "on"))
-        );
+        assert_eq!(noted(&mut shell).as_deref(), Some("sound: on"));
+        assert!(shell.released().is_empty());
         shell.route_bytes(b"/sound ma\r");
         assert_eq!(
             shell.document(),
@@ -47432,22 +47498,16 @@ mod tests {
         );
         // The match ignores case; the parser does not, and is not asked.
         shell.route_bytes(b"/sound OFF\r");
-        assert_eq!(
-            shell.released(),
-            said(notice::Notice::neutral("sound", "off"))
-        );
+        assert_eq!(noted(&mut shell).as_deref(), Some("sound: off"));
+        assert!(shell.released().is_empty());
         // An empty argument runs the marked `on` -- from on too, where the
         // parser alone toggles to off.
         shell.route_bytes(b"/sound \r");
-        assert_eq!(
-            shell.released(),
-            said(notice::Notice::neutral("sound", "on"))
-        );
+        assert_eq!(noted(&mut shell).as_deref(), Some("sound: on"));
+        assert!(shell.released().is_empty());
         shell.route_bytes(b"/sound \r");
-        assert_eq!(
-            shell.released(),
-            said(notice::Notice::neutral("sound", "on"))
-        );
+        assert_eq!(noted(&mut shell).as_deref(), Some("sound: on"));
+        assert!(shell.released().is_empty());
     }
 
     #[test]
@@ -48702,19 +48762,19 @@ mod tests {
         }
     }
 
-    /// The two notices the argument form says about `item` being `on`.
-    fn flipped(item: &str, on: bool) -> Vec<String> {
-        [
+    /// What the argument form says about `item` being `on`: the notice of its
+    /// save, and the note.
+    #[track_caller]
+    fn flipped(shell: &mut Fixture, item: &str, on: bool) {
+        assert_eq!(
+            shell.document(),
             said(notice::Notice::neutral(
                 "statusline",
                 interactive::STATUSLINE_SAVED,
-            )),
-            said(notice::Notice::neutral(
-                "statusline",
-                format!("{item}: {}", if on { "on" } else { "off" }),
-            )),
-        ]
-        .concat()
+            ))
+        );
+        let state = if on { "on" } else { "off" };
+        assert_eq!(noted(shell), Some(format!("statusline: {item}: {state}")));
     }
 
     #[test]
@@ -48814,7 +48874,7 @@ mod tests {
         let root = tempfile::tempdir().expect("a root");
         let mut shell = shell_at_home(root.path(), 40, 120);
         shell.route_bytes(b"/statusline context\r");
-        assert_eq!(shell.document(), flipped("context", true));
+        flipped(&mut shell, "context", true);
         assert!(shell.statusline.context);
         assert_eq!(
             profile_at(root.path()),
@@ -48828,7 +48888,7 @@ mod tests {
 
         // Again, and it is off, kept off, and gone from the row.
         shell.route_bytes(b"/statusline context\r");
-        assert_eq!(shell.document(), flipped("context", false));
+        flipped(&mut shell, "context", false);
         assert!(!shell.statusline.context);
         assert!(profile_at(root.path()).contains("\"context\": false"));
         assert_eq!(shell.hint(), IDLE_HINT);
@@ -48874,13 +48934,16 @@ mod tests {
 
         let workspace = shell.workspace.to_string_lossy().into_owned();
         shell.route_bytes(b"/statusline session\r");
+        let _ = noted(&mut shell);
         assert_eq!(shell.hint(), format!("{IDLE_HINT} \u{b7} say the marker"));
         shell.route_bytes(b"/statusline workspace\r");
+        let _ = noted(&mut shell);
         assert_eq!(
             shell.hint(),
             format!("{IDLE_HINT} \u{b7} say the marker \u{b7} {workspace}")
         );
         shell.route_bytes(b"/statusline context\r");
+        let _ = noted(&mut shell);
         assert_eq!(
             shell.hint(),
             format!("{IDLE_HINT} \u{b7} say the marker \u{b7} 1k \u{b7} {workspace}")
@@ -48984,7 +49047,11 @@ mod tests {
         shell.route_bytes(b"/statusline context\r");
         let document = shell.document();
         assert!(not_saved(&document), "{document:?}");
-        assert_eq!(document[2], "» statusline: context: on", "{document:?}");
+        assert_eq!(document.len(), 2, "{document:?}");
+        assert_eq!(
+            noted(&mut shell).as_deref(),
+            Some("statusline: context: on")
+        );
         assert!(shell.statusline.context);
 
         shell.route_bytes(b"/statusline\r");
@@ -55123,7 +55190,7 @@ mod tests {
         let root = tempfile::tempdir().expect("a root");
         let mut shell = with_settings(root.path());
         shell.route_bytes(RIGHT);
-        assert_eq!(shell.document(), flipped("context", true));
+        flipped(&mut shell, "context", true);
         assert!(shell.statusline.context);
         assert!(shell.settings_menu.is_some(), "a change closed the menu");
         assert_eq!(
@@ -55137,12 +55204,12 @@ mod tests {
         );
         // Left wraps back to off, and says so the same way.
         shell.route_bytes(LEFT);
-        assert_eq!(shell.document(), flipped("context", false));
+        flipped(&mut shell, "context", false);
         assert!(!shell.statusline.context);
         // The workspace segment shows on the hint row at once.
         down(&mut shell, 2);
         shell.route_bytes(RIGHT);
-        assert_eq!(shell.document(), flipped("workspace", true));
+        flipped(&mut shell, "workspace", true);
         escape(&mut shell);
         assert!(
             shell
@@ -55163,6 +55230,10 @@ mod tests {
         shell.route_bytes(RIGHT);
         typed.route_bytes(b"/permissions full-access\r");
         assert_eq!(shell.mode, PermissionMode::Yolo);
+        assert_eq!(
+            noted(&mut shell).as_deref(),
+            Some("permissions: mode set to full access")
+        );
         assert_eq!(shell.document(), typed.document());
         assert_eq!(changes_sent(&mut changes), changes_sent(&mut typed_changes));
         assert!(settings_text(&shell)[11].ends_with("ask  auto  full access"));
@@ -55186,10 +55257,8 @@ mod tests {
         shell.route_bytes(b"/settings\r");
         down(&mut shell, 11);
         shell.route_bytes(RIGHT);
-        assert_eq!(
-            shell.released(),
-            said(notice::Notice::neutral("sound", "on"))
-        );
+        assert_eq!(noted(&mut shell).as_deref(), Some("sound: on"));
+        assert!(shell.released().is_empty());
         assert_eq!(
             shell.sound.notifications(),
             crate::config::Notifications::both(true)
@@ -55259,8 +55328,8 @@ mod tests {
         menu(shell).iter().map(|row| visible_text(row)).collect()
     }
 
-    fn effort_said(body: &str) -> Vec<String> {
-        said(notice::Notice::neutral(settings::EFFORT_TOPIC, body))
+    fn effort_said(body: &str) -> Option<String> {
+        Some(format!("effort: {body}"))
     }
 
     #[test]
@@ -55430,7 +55499,8 @@ mod tests {
         ] {
             pasted(&mut shell, line);
             shell.route_bytes(b"\r");
-            assert_eq!(shell.document(), effort_said(body), "{line:?}");
+            assert_eq!(noted(&mut shell), effort_said(body), "{line:?}");
+            assert!(shell.document().is_empty(), "{line:?}");
             assert_eq!(shell.controlled(), None, "{line:?} changed something");
             assert_eq!(shell.settings.effort, Effort::Named("high".to_string()));
         }
@@ -55476,7 +55546,7 @@ mod tests {
         for line in [&b"/effort\r"[..], b"/effort high\r"] {
             shell.route_bytes(line);
             assert_eq!(
-                shell.document(),
+                noted(&mut shell),
                 effort_said("fake/model-a has no levels to choose from")
             );
             assert!(shell.effort_menu.is_none());
@@ -55485,7 +55555,7 @@ mod tests {
         shell.model = "acme/unlisted".to_string();
         shell.route_bytes(b"/effort\r");
         assert_eq!(
-            shell.document(),
+            noted(&mut shell),
             effort_said("acme/unlisted has no levels to choose from")
         );
 
@@ -55494,7 +55564,7 @@ mod tests {
         let _ = loading.document();
         loading.route_bytes(b"/effort\r");
         assert_eq!(
-            loading.document(),
+            noted(&mut loading),
             effort_said(
                 "levels for openai/gpt-6-astra are still loading; try /effort again in a moment"
             )
@@ -55518,7 +55588,7 @@ mod tests {
         let _ = loading.document();
         loading.route_bytes(b"/effort\r");
         assert_eq!(
-            loading.document(),
+            noted(&mut loading),
             effort_said("openai/gpt-6-astra has no levels to choose from")
         );
         assert!(profile_at(root.path()).is_empty());
@@ -55735,9 +55805,8 @@ mod tests {
         assert_eq!(effort_text(&shell)[0], "Effort 2  odd ]0;x  model");
         escape(&mut shell);
         shell.route_bytes(b"/effort nope\r");
-        let document = shell.document();
         assert_eq!(
-            document,
+            noted(&mut shell),
             effort_said("nope is not available for odd ]0;x  model; levels: default, low")
         );
         // And the announcement of a level applied, from the menu and from the
@@ -55904,7 +55973,7 @@ mod tests {
         assert!(menu(&shell).is_empty(), "{:?}", menu(&shell));
         shell.route_bytes(b"\r");
         assert_eq!(
-            shell.document(),
+            noted(&mut shell),
             effort_said("fake/model-a has no levels to choose from")
         );
         shell.route_bytes(b"/effort\t");

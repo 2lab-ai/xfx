@@ -4818,11 +4818,11 @@ mod tests {
 
     #[test]
     fn a_reset_hands_to_scrollback_what_a_held_speed_save_said_before_it() {
-        // Upstream saves on the command's own thread and then says `» fast:
-        // on` (`applyFastMode`, `session_commands.zig:781-797`), so a `/clear`
-        // typed after `/fast` hands a screen that already holds it. Here the
-        // write is the band's writer's; the reset waits for it, writes what it
-        // held, and hands the old screen off only once those rows have
+        // Upstream saves on the command's own thread (`applyFastMode`,
+        // `session_commands.zig:781-797`), so a `/clear` typed after `/fast`
+        // hands off a screen that already holds what the save had to say. Here
+        // the write is the band's writer's; the reset waits for it, writes what
+        // it said, and hands the old screen off only once those rows have
         // landed -- the handoff's scroll carries them.
         let mut shell = floating();
         let mut band = Band::new();
@@ -4859,14 +4859,12 @@ mod tests {
         // The first frame lands the old screen's last rows and hands off
         // nothing yet.
         let landed = committed(&mut shell, &mut band);
-        let shadow_at = landed
-            .find("higher-precedence model=process_override")
-            .unwrap_or_else(|| panic!("the save's line was dropped: {landed:?}"));
-        // The notice's words are painted piece by piece.
-        let on_at = landed
-            .find("fast:\u{1b}[0m\u{1b}[38;5;250m on\u{1b}[0m")
-            .unwrap_or_else(|| panic!("the change was dropped: {landed:?}"));
-        assert!(shadow_at < on_at, "{landed:?}");
+        assert!(
+            landed.contains("higher-precedence model=process_override"),
+            "the save's line was dropped: {landed:?}"
+        );
+        // The change itself is in the status line.
+        assert!(landed.contains("\u{1b}[38;5;245mfast: on"), "{landed:?}");
         let welcome = super::super::shell::welcome_line(shell.palette());
         assert!(!landed.contains(&welcome), "{landed:?}");
         assert!(shell.owes_handoff());
@@ -4883,7 +4881,7 @@ mod tests {
             .find(&format!("\u{1b}[1;1H{welcome}"))
             .unwrap_or_else(|| panic!("no welcome line: {handed:?}"));
         assert!(scroll_at < welcome_at, "{handed:?}");
-        assert!(!handed.contains("fast:"), "written again: {handed:?}");
+        assert!(!handed.contains("saved to"), "written again: {handed:?}");
     }
 
     #[test]

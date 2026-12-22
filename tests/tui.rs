@@ -11760,7 +11760,8 @@ fn slash_sound_saves_both_switches_and_moves_what_the_next_turn_rings() {
     // Upstream's `/sound` through the real binary (`app_commands.zig:3974-4029`,
     // `hooks/notifications.zig:222-240`): started off by the environment, as
     // fx's harness starts it, a turn ends in silence; `/sound` says
-    // `» sound: on`, saves both switches, and the next turn's end rings the
+    // `sound: on` at the right of the status line (v0.0.21's
+    // `status_note.zig`), saves both switches, and the next turn's end rings the
     // terminal bell once; `/sound off` saves both off, and the turn after it is
     // silent again.
     let gateway = FakeGateway::start(vec![
@@ -11779,7 +11780,7 @@ fn slash_sound_saves_both_switches_and_moves_what_the_next_turn_rings() {
     session.type_bytes(b"first\r");
     session.wait_for("QUIET-ONE");
     session.type_bytes(b"/sound\r");
-    on_screen(&session, (24, 80), &["» sound: on"], &[]);
+    on_screen(&session, (24, 80), &["  sound: on"], &["» sound:"]);
     let on = serde_json::json!({"notifications": {"turn_end": true, "attention_required": true}});
     session.wait_until("both switches saved on", |_| {
         sandbox.settings() == Some(on.clone())
@@ -11790,7 +11791,7 @@ fn slash_sound_saves_both_switches_and_moves_what_the_next_turn_rings() {
         text.contains("LOUD-TWO") && bells(text) >= 1
     });
     session.type_bytes(b"/sound off\r");
-    on_screen(&session, (24, 80), &["» sound: off"], &[]);
+    on_screen(&session, (24, 80), &["  sound: off"], &["» sound:"]);
     let off =
         serde_json::json!({"notifications": {"turn_end": false, "attention_required": false}});
     session.wait_until("both switches saved off", |_| {
@@ -11805,14 +11806,12 @@ fn slash_sound_saves_both_switches_and_moves_what_the_next_turn_rings() {
     assert_eq!(session.wait_exit().code(), Some(0));
 
     // Read once the writer is gone, so an absence is an absence: one bell, and
-    // it is between `» sound: on` and `» sound: off`. Found by their labels,
-    // which are a colour run of their own on the wire and are said nowhere
-    // else in this session.
+    // it is between `sound: on` and `sound: off`, which are said nowhere else
+    // in this session.
     let text = session.settled_text();
-    let notices: Vec<usize> = text.match_indices("sound:").map(|(at, _)| at).collect();
-    let [on_at, off_at] = notices[..] else {
-        panic!("not exactly the two notices: {notices:?}");
-    };
+    let first = |said: &str| text.find(said).unwrap_or_else(|| panic!("no {said:?}"));
+    let (on_at, off_at) = (first("sound: on"), first("sound: off"));
+    assert!(on_at < off_at, "{on_at} {off_at}");
     assert_eq!(bells(&text[..on_at]), 0, "the turn before `/sound` rang");
     assert_eq!(
         bells(&text[on_at..off_at]),
@@ -12077,10 +12076,10 @@ fn the_speed_column_and_the_switches_ride_as_upstreams_provider_options() {
         &session,
         (40, 120),
         &[
-            "» fast: on",
+            "  fast: on",
             "auto \u{b7} gpt-6-astra \u{b7} \u{26a1}\u{fe0e}",
         ],
-        &[],
+        &["» fast:"],
     );
     session.type_bytes(b"say more\r");
     session.wait_for("MARKER-B-FAST-ANSWERED");
@@ -12165,7 +12164,7 @@ fn a_save_that_fails_is_said_once_for_fast_and_for_effort() {
     }
     std::fs::write(sandbox.settings_path(), "{").expect("break the profile");
     session.type_bytes(b"/fast\r");
-    on_screen(&session, (40, 120), &["» fast: on"], &[]);
+    on_screen(&session, (40, 120), &["  fast: on"], &["» fast:"]);
     session.type_bytes(b"/effort high\r");
     on_screen(
         &session,
