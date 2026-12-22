@@ -139,6 +139,9 @@ pub struct AnthropicReader {
     text: String,
     blocks: Vec<TrackedBlock>,
     tool_calls: Vec<ToolCall>,
+    /// The first call that closed on arguments nobody can read, until the stop
+    /// reason says whether the output limit cut it ([`Self::finish`]).
+    unreadable: Option<SseError>,
     /// Bytes counted against [`MAX_COMPLETION_BYTES`]: text plus tool arguments.
     accumulated: usize,
     finish_reason: Option<FinishReason>,
@@ -217,6 +220,7 @@ impl AnthropicReader {
             text: String::new(),
             blocks: Vec::new(),
             tool_calls: Vec::new(),
+            unreadable: None,
             accumulated: 0,
             finish_reason: None,
             prompt: PromptCounts::default(),
@@ -278,9 +282,29 @@ impl AnthropicReader {
             self.consume_line(&line, &mut discard)?;
         }
 
-        // An open `tool_use` block at end of stream was never closed, so its
-        // arguments are half a JSON document xfx must not guess at.
-        self.refuse_open_tool_block("the stream ended while it was still open")?;
+        if self.finish_reason == Some(FinishReason::Length) {
+            // The limit cut a call wherever it had got to, so one whose
+            // arguments cannot be read is named and never run.
+            for tracked in &self.blocks {
+                let Block::ToolUse { id, name, .. } = &tracked.block else {
+                    continue;
+                };
+                if !self.tool_calls.iter().any(|call| call.id == *id) {
+                    self.tool_calls.push(ToolCall {
+                        id: id.clone(),
+                        name: name.clone(),
+                        input: Value::Null,
+                    });
+                }
+            }
+        } else {
+            if let Some(err) = self.unreadable {
+                return Err(err);
+            }
+            // An open `tool_use` block at end of stream was never closed, so its
+            // arguments are half a JSON document xfx must not guess at.
+            self.refuse_open_tool_block("the stream ended while it was still open")?;
+        }
         if self.finish_reason == Some(FinishReason::ToolCalls) && self.tool_calls.is_empty() {
             return Err(SseError::InvalidToolCall {
                 detail: "the daemon stopped to call a tool and named none".to_string(),
@@ -612,9 +636,16 @@ impl AnthropicReader {
         let parsed = if arguments.trim().is_empty() {
             Value::Object(Map::new())
         } else {
-            serde_json::from_str(&arguments).map_err(|err| SseError::InvalidToolCall {
-                detail: format!("tool call `{id}` streamed unusable input: {err}"),
-            })?
+            match serde_json::from_str(&arguments) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    self.unreadable
+                        .get_or_insert_with(|| SseError::InvalidToolCall {
+                            detail: format!("tool call `{id}` streamed unusable input: {err}"),
+                        });
+                    return Ok(());
+                }
+            }
         };
         if let Block::ToolUse { input, .. } = &mut self.blocks[position].block {
             *input = parsed.clone();
@@ -678,7 +709,9 @@ impl AnthropicReader {
 fn parse_stop_reason(raw: &str) -> Option<FinishReason> {
     match raw {
         "end_turn" | "stop_sequence" => Some(FinishReason::Stop),
-        "max_tokens" => Some(FinishReason::Length),
+        // The second is a current Claude model whose window, and not the ceiling
+        // it was asked for, is what ran out.
+        "max_tokens" | "model_context_window_exceeded" => Some(FinishReason::Length),
         "tool_use" => Some(FinishReason::ToolCalls),
         "refusal" => Some(FinishReason::ContentFilter),
         _ => None,

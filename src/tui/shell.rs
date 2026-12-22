@@ -4623,6 +4623,15 @@ impl Shell {
                     self.late.push(Late::Operational(text));
                 }
             }
+            // Under the last line of the answer it is about, which the
+            // presenter lets go of first. Not after a cancel, whose own line
+            // says why the answer ends there.
+            UiEvent::CutShort => {
+                if !self.cancelling {
+                    self.mark(Mark::EndOfLine);
+                    self.announce(notice::Notice::warning("", crate::output::CUT_SHORT));
+                }
+            }
             // A request failed and the turn will try it again. Not after a
             // cancel: the turn that is retrying is the one the user stopped.
             UiEvent::Retrying {
@@ -16996,6 +17005,7 @@ impl Shell {
             | UiEvent::Retrying { .. }
             | UiEvent::Recovered { .. }
             | UiEvent::Steered { .. }
+            | UiEvent::CutShort
             | UiEvent::Usage { .. }
             | UiEvent::Output(_) => true,
             // A question the cancelled turn asked before it heard about the
@@ -29410,6 +29420,37 @@ mod tests {
             format!("{:?}", shell.exit_code()),
             format!("{:?}", ExitCode::SUCCESS),
             "a Ctrl-D exit is a finished session, not an interrupted one"
+        );
+    }
+
+    #[test]
+    fn an_answer_cut_at_the_output_limit_says_so_under_its_last_unfinished_line() {
+        // `fx-cut-40x120-text`, fx v0.0.21: the answer's words, then the
+        // warning, then the summary.
+        let cut_short = "The response hit the provider's length limit and may be incomplete.";
+        let mut shell = running("say something");
+        shell.apply(UiEvent::Delta("MARKER-WHOLE\n\nMARKER-HA".to_string()));
+        shell.apply(UiEvent::CutShort);
+        shell.apply(UiEvent::TurnEnded { failure: None });
+        let shown = shell.released();
+        let at = |needle: &str| {
+            shown
+                .iter()
+                .position(|row| row.contains(needle))
+                .unwrap_or_else(|| panic!("{needle} not shown: {shown:?}"))
+        };
+        assert!(at("MARKER-WHOLE") < at("MARKER-HA"), "{shown:?}");
+        assert!(at("MARKER-HA") < at(cut_short), "{shown:?}");
+        assert!(at(cut_short) < at("0s"), "{shown:?}");
+        // An answer the user stopped ends where they stopped it.
+        let mut stopped = running("again");
+        stopped.route_bytes(&[0x03]);
+        stopped.apply(UiEvent::CutShort);
+        stopped.apply(UiEvent::TurnEnded { failure: None });
+        let shown = stopped.released();
+        assert!(
+            !shown.iter().any(|row| row.contains(cut_short)),
+            "{shown:?}"
         );
     }
 
