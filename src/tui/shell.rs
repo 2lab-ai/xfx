@@ -10874,7 +10874,9 @@ impl Shell {
                 // goes -- and gone with the next half when this one is cut too.
                 self.half = Half::Unwritten;
                 let said = format!("{}\n", crate::output::RESTARTED);
-                self.full.presented(&markdown::Event::Text(said.clone()));
+                // The record holds the half, which seldom ends its line.
+                self.full
+                    .presented(&markdown::Event::Text(format!("\n\n{said}\n")));
                 self.write_prose(&said);
                 self.close_prose();
             }

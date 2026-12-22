@@ -211,6 +211,8 @@ struct Screen {
     lines: Vec<Vec<String>>,
     row: usize,
     col: usize,
+    /// The primary buffer and its cursor while the alternate one is up.
+    primary: Option<(Vec<Vec<String>>, usize, usize)>,
 }
 
 impl Screen {
@@ -221,6 +223,7 @@ impl Screen {
             lines: vec![vec![" ".to_string(); cols]; rows],
             row: 0,
             col: 0,
+            primary: None,
         };
         let mut rest = text;
         while !rest.is_empty() {
@@ -398,6 +401,19 @@ impl Screen {
             return;
         };
         let params = &body[..body.len() - final_byte.len_utf8()];
+        // The alternate buffer: what the primary one said comes back with it.
+        if body == "?1049h" && self.primary.is_none() {
+            let blank = vec![vec![" ".to_string(); self.cols]; self.lines.len()];
+            let lines = std::mem::replace(&mut self.lines, blank);
+            self.primary = Some((lines, self.row, self.col));
+            return;
+        }
+        if body == "?1049l" {
+            if let Some((lines, row, col)) = self.primary.take() {
+                (self.lines, self.row, self.col) = (lines, row, col);
+            }
+            return;
+        }
         if params.starts_with(['?', '>', '<', '=']) {
             // A private mode or a keyboard-protocol request: no cell moves.
             return;
@@ -8517,6 +8533,24 @@ fn a_request_that_fails_goes_again_until_it_is_answered_and_the_screen_says_so()
     assert!(
         frame.contains("recovery: Gateway error \u{b7} retrying in 1s (try 2)"),
         "{frame:?}"
+    );
+    // The answer's two halves are apart there too, as on the screen.
+    let shown = Screen::of(SIZE.0, SIZE.1, &text);
+    let half = shown.find("MARKER-HALF").expect("the half");
+    let rows = |from: usize, count: usize| -> Vec<String> {
+        (from..from + count)
+            .map(|row| shown.row_text(row))
+            .collect()
+    };
+    assert_eq!(
+        rows(half, 5),
+        [
+            "  MARKER-HALF",
+            "",
+            "  \u{21bb} Restarted the answer",
+            "",
+            "  MARKER-WHOLE"
+        ]
     );
     // Closed before the next keys, so they reach the composer as keys rather
     // than an Escape that prefixes them.
