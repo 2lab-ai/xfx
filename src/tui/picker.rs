@@ -55,7 +55,7 @@ const INDENT: &str = "  ";
 const KEY_HELP: [&str; 5] = [
     "\u{2191}\u{2193} navigate     enter use     esc close",
     "\u{2191}\u{2193} navigate  enter use  esc close",
-    "\u{2191}\u{2193} move  enter  esc",
+    "\u{2191}\u{2193} move  enter use  esc",
     "enter use  esc close",
     "enter esc",
 ];
@@ -555,15 +555,20 @@ impl Picker {
     }
 }
 
-/// What the hint row says while a menu is up, on a screen `cols` wide.
-///
-/// The widest of [`KEY_HELP`] that fits, and the narrowest when none does.
+/// What the hint row says while the menu is up, on a screen `cols` wide.
 pub(crate) fn key_help(cols: u16) -> &'static str {
-    KEY_HELP
+    keys_that_fit(&KEY_HELP, cols)
+}
+
+/// The widest of `variants` that fits a screen `cols` wide, and the last when
+/// none does (`widestFittingHint`, `input_presentation.zig:951` v0.0.21).
+pub(super) fn keys_that_fit(variants: &[&'static str], cols: u16) -> &'static str {
+    variants
         .iter()
         .copied()
         .find(|candidate| cells(candidate) <= usize::from(cols))
-        .unwrap_or(KEY_HELP[KEY_HELP.len() - 1])
+        .or(variants.last().copied())
+        .unwrap_or_default()
 }
 
 /// The rows a screen `terminal_rows` tall gives the menu under a composer
@@ -576,10 +581,15 @@ pub(crate) fn key_help(cols: u16) -> &'static str {
 /// gets one row, because a completion can always show fewer matches -- it
 /// never has to be refused.
 fn row_budget(terminal_rows: u16, input_extra: u16) -> u16 {
+    room(terminal_rows, input_extra).min(MOST_COMMAND_ROWS + HEADER_ROWS)
+}
+
+/// The same before the most rows a menu takes, for one that has its own most.
+pub(super) fn room(terminal_rows: u16, input_extra: u16) -> u16 {
     terminal_rows
         .saturating_sub(FIXED_ROWS.saturating_add(input_extra))
         .saturating_sub(MINIMUM_TRANSCRIPT_ROWS)
-        .clamp(1, MOST_COMMAND_ROWS + HEADER_ROWS)
+        .max(1)
 }
 
 /// Where a mark at `current` lands after a move of `delta` over `count` rows

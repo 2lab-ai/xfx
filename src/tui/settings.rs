@@ -130,6 +130,14 @@ const KEY_HELP: [&str; 5] = [
     "tab category  \u{2190}\u{2192} change  esc",
     "tab \u{2190}\u{2192} esc",
 ];
+/// The same while the list of models is open: Tab is its provider tab's.
+const MODELS_HELP: [&str; 5] = [
+    "\u{2191}\u{2193} navigate     tab provider     \u{2190}\u{2192} change     esc close",
+    "\u{2191}\u{2193} navigate  tab provider  \u{2190}\u{2192} change  esc close",
+    "\u{2191}\u{2193} move  tab provider  \u{2190}\u{2192} change  esc",
+    "tab provider  \u{2190}\u{2192} change  esc",
+    "tab \u{2190}\u{2192} esc",
+];
 
 /// The topic a `Slash menu categories` change is announced under: upstream's
 /// label for it (`persistUserPreferences(app, "slash menu categories", ...)`,
@@ -505,9 +513,6 @@ pub(crate) enum SettingsAction {
     /// Enter: the list under the `Model` row -- or, with it open, the marked
     /// model -- and nothing on any other row.
     Open,
-    /// Close it and empty the search (`cancelSettingsMenu`, `:3292-3294`).
-    /// Escape.
-    Close,
 }
 
 impl SettingsAction {
@@ -526,7 +531,6 @@ impl SettingsAction {
             Action::Left => Some(Self::Previous),
             Action::Right => Some(Self::Next),
             Action::Submit => Some(Self::Open),
-            Action::Escape => Some(Self::Close),
             _ => None,
         }
     }
@@ -853,7 +857,10 @@ impl SettingsMenu {
             return rows;
         }
         if layout.header {
-            rows.push(self.header(items.len(), cols, palette));
+            rows.push(match snapshot.models {
+                Some(menu) => self.models_header(items.len(), menu, cols, palette),
+                None => self.header(items.len(), cols, palette),
+            });
             rows.push(String::new());
         }
         if items.is_empty() {
@@ -911,6 +918,24 @@ impl SettingsMenu {
             super::frame::clip(&format!("[{}]", self.category.label()), cols),
             palette.reset()
         )
+    }
+
+    /// The header while the list of models is open: Tab changes its provider
+    /// tab, so that tab stands where the categories were
+    /// (`composeModelListHeader`, `settings_menu_presentation.zig` v0.0.21).
+    fn models_header(&self, count: usize, menu: &ModelMenu, cols: u16, palette: Palette) -> String {
+        let row = format!(
+            "{bright}Settings {count}{reset}{GAP}{tab}{GAP}{dim}models{GAP}{reset}{bright}< {provider} >{reset}",
+            bright = palette.subtitle(),
+            dim = palette.dim(),
+            reset = palette.reset(),
+            tab = painted_tab(self.category, true, palette),
+            provider = menu.tab_label(),
+        );
+        if cells(&row) <= usize::from(cols) {
+            return row;
+        }
+        format!("{}{}", super::frame::clip(&row, cols), palette.reset())
     }
 }
 
@@ -1088,15 +1113,11 @@ fn row_budget(terminal_rows: u16, input_extra: u16) -> u16 {
         .clamp(1, MOST_ROWS)
 }
 
-/// What the hint row says while the menu is up, on a screen `cols` wide.
-///
-/// The widest of [`KEY_HELP`] that fits, and the narrowest when none does.
-pub(crate) fn key_help(cols: u16) -> &'static str {
-    KEY_HELP
-        .iter()
-        .copied()
-        .find(|candidate| cells(candidate) <= usize::from(cols))
-        .unwrap_or(KEY_HELP[KEY_HELP.len() - 1])
+/// What the hint row says while the menu is up, on a screen `cols` wide, and
+/// with the Model row's list open or not.
+pub(crate) fn key_help(models_open: bool, cols: u16) -> &'static str {
+    let variants = if models_open { &MODELS_HELP } else { &KEY_HELP };
+    super::picker::keys_that_fit(variants, cols)
 }
 
 #[cfg(test)]

@@ -70,7 +70,7 @@ const CURRENT: &str = "current";
 const KEY_HELP: [&str; 5] = [
     "\u{2191}\u{2193} navigate     enter use     esc close",
     "\u{2191}\u{2193} navigate  enter use  esc close",
-    "\u{2191}\u{2193} move  enter  esc",
+    "\u{2191}\u{2193} move  enter use  esc",
     "enter use  esc close",
     "enter esc",
 ];
@@ -93,8 +93,6 @@ pub(crate) enum EffortAction {
     /// Apply the marked level (`submitEffortMenuSelection`,
     /// `app_input_runtime.zig:2876-2884`). Enter.
     Use,
-    /// Close it (`cancelEffortMenu`, `:2869-2873`). Escape.
-    Close,
 }
 
 impl EffortAction {
@@ -110,7 +108,6 @@ impl EffortAction {
             Action::PageUp => Some(Self::Page(false)),
             Action::PageDown => Some(Self::Page(true)),
             Action::Submit => Some(Self::Use),
-            Action::Escape => Some(Self::Close),
             _ => None,
         }
     }
@@ -301,7 +298,7 @@ impl EffortMenu {
         if indices.is_empty() && !self.query.is_empty() {
             let row = usize::from(layout.first_item_row).min(rows.len().saturating_sub(1));
             rows[row] = super::frame::clip(
-                &format!("{}no matching levels{}", palette.dim(), palette.reset()),
+                &format!("{}No levels found.{}", palette.dim(), palette.reset()),
                 cols,
             )
             .to_string();
@@ -350,7 +347,7 @@ impl EffortMenu {
     /// `Effort N` and the model (`composeHeaderRow`, `:90-106`).
     fn header(&self, cols: u16, palette: Palette) -> String {
         let width = usize::from(cols);
-        let title = format!("Effort {}", self.options.len());
+        let title = format!("Effort {}", self.filtered_indices().len());
         let mut row = format!(
             "{}{}{}",
             palette.subtitle(),
@@ -367,11 +364,12 @@ impl EffortMenu {
         row
     }
 
-    /// The widest level's label, in cells (`labelColumnWidth`, `:108-112`).
+    /// The widest listed level's label, in cells (`labelColumnWidth`,
+    /// `:108-112`).
     fn widest_label(&self) -> usize {
-        self.options
-            .iter()
-            .map(|option| cells(option.display()))
+        self.levels()
+            .into_iter()
+            .map(cells)
             .max()
             .unwrap_or(0)
     }
@@ -470,14 +468,9 @@ fn row_budget(terminal_rows: u16, input_extra: u16) -> u16 {
         .clamp(1, MOST_ROWS)
 }
 
-/// What the hint row says while the menu is up, on a screen `cols` wide: the
-/// widest of [`KEY_HELP`] that fits, and the narrowest when none does.
+/// What the hint row says while the menu is up, on a screen `cols` wide.
 pub(crate) fn key_help(cols: u16) -> &'static str {
-    KEY_HELP
-        .iter()
-        .copied()
-        .find(|candidate| cells(candidate) <= usize::from(cols))
-        .unwrap_or(KEY_HELP[KEY_HELP.len() - 1])
+    super::picker::keys_that_fit(&KEY_HELP, cols)
 }
 
 #[cfg(test)]
@@ -741,7 +734,7 @@ mod tests {
         assert_eq!(EffortAction::of(Action::Up), Some(EffortAction::Up));
         assert_eq!(EffortAction::of(Action::ControlJ), Some(EffortAction::Down));
         assert_eq!(EffortAction::of(Action::Submit), Some(EffortAction::Use));
-        assert_eq!(EffortAction::of(Action::Escape), Some(EffortAction::Close));
+        assert_eq!(EffortAction::of(Action::Escape), None);
         assert_eq!(EffortAction::of(Action::Tab), None);
         assert_eq!(EffortAction::of(Action::Backspace), None);
     }

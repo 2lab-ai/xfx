@@ -34,6 +34,8 @@ const KEY_HELP: [&str; 5] = [
     "enter esc",
 ];
 
+const TAB_HELP: [&str; 3] = ["tab source     esc close", "tab source  esc", "tab  esc"];
+
 /// How the menu was opened, which is what the composer means to it
 /// (`SkillMenuOrigin`, `skill_runtime.zig:240-254`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -265,6 +267,28 @@ impl SkillsMenu {
         self.on_tab().count()
     }
 
+    /// Whether Tab goes to `filter`'s tab: `All` always, a source's when it has
+    /// a skill (`skillMenuSourceFilterAvailable`).
+    fn offers(&self, filter: Filter) -> bool {
+        self.items.iter().any(|skill| filter.admits(skill.source)) || filter == Filter::All
+    }
+
+    /// What the hint row says while the menu is up, on a screen `cols` wide:
+    /// only keys that do something, as `/model`'s.
+    pub(crate) fn key_help(&self, cols: u16) -> &'static str {
+        use super::model_menu::{CLOSE_HELP, USE_HELP};
+        let elsewhere = FILTERS
+            .iter()
+            .any(|filter| *filter != self.filter && self.offers(*filter));
+        let variants: &[&str] = match (self.count() > 0, elsewhere) {
+            (true, true) => &KEY_HELP,
+            (true, false) => &USE_HELP,
+            (false, true) => &TAB_HELP,
+            (false, false) => &CLOSE_HELP,
+        };
+        super::picker::keys_that_fit(variants, cols)
+    }
+
     fn on_tab(&self) -> impl Iterator<Item = &Skill> {
         self.matches
             .iter()
@@ -296,12 +320,7 @@ impl SkillsMenu {
         for step in 1..FILTERS.len() {
             let offset = if forward { step } else { FILTERS.len() - step };
             let candidate = FILTERS[(at + offset) % FILTERS.len()];
-            if candidate == Filter::All
-                || self
-                    .items
-                    .iter()
-                    .any(|skill| candidate.admits(skill.source))
-            {
+            if self.offers(candidate) {
                 self.filter = candidate;
                 self.selected = 0;
                 self.window_start = 0;
@@ -380,15 +399,6 @@ fn row_budget(terminal_rows: u16, input_extra: u16) -> u16 {
         .saturating_sub(FIXED_ROWS.saturating_add(input_extra))
         .saturating_sub(MINIMUM_TRANSCRIPT_ROWS)
         .clamp(1, MOST_ROWS)
-}
-
-/// What the hint row says while the menu is up, on a screen `cols` wide.
-pub(crate) fn key_help(cols: u16) -> &'static str {
-    KEY_HELP
-        .iter()
-        .copied()
-        .find(|candidate| cells(candidate) <= usize::from(cols))
-        .unwrap_or(KEY_HELP[KEY_HELP.len() - 1])
 }
 
 #[cfg(test)]

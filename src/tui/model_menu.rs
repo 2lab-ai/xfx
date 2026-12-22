@@ -6,6 +6,7 @@
 
 use crate::provider::model::{CatalogEntry, CatalogRetry};
 
+use super::hint::SPEED_MARKER;
 use super::menu_frame;
 use super::model_search;
 use super::picker::{cells, edge_start, ellipsized, pad_to};
@@ -47,8 +48,9 @@ const GROUP_ROWS: usize = 3;
 const ELLIPSIS: &str = "\u{2026}";
 
 /// What the hint row says while the menu is up, widest first
-/// (`composeCatalogMenuHintRow`'s `provider_variants`,
-/// `src/ui/footer/input_presentation.zig:827-833`).
+/// (`composeCatalogMenuHintRow`, `src/ui/footer/input_presentation.zig:1042`
+/// v0.0.21): with models to use and a provider to change to, and with neither
+/// or one of the two. It names only keys that do something.
 const KEY_HELP: [&str; 5] = [
     "\u{2191}\u{2193} navigate     tab provider     enter use     esc close",
     "\u{2191}\u{2193} navigate  tab provider  enter use  esc close",
@@ -56,6 +58,17 @@ const KEY_HELP: [&str; 5] = [
     "enter use  esc close",
     "enter esc",
 ];
+const TAB_HELP: [&str; 3] = ["tab provider     esc close", "tab provider  esc", "tab  esc"];
+/// Models to use and one provider: the slash menu's keys, for `/skills` too.
+pub(super) const USE_HELP: [&str; 5] = [
+    "\u{2191}\u{2193} navigate     enter use     esc close",
+    "\u{2191}\u{2193} navigate  enter use  esc close",
+    "\u{2191}\u{2193} move  enter  esc",
+    "enter use  esc close",
+    "enter esc",
+];
+/// Nothing to use and nothing to change to.
+pub(super) const CLOSE_HELP: [&str; 2] = ["esc close", "esc"];
 
 /// What one keystroke means to the menu.
 ///
@@ -80,9 +93,6 @@ pub(crate) enum ModelAction {
     /// Use the marked model (`submitModelMenuSelection`,
     /// `app_input_runtime.zig:2766-2785`). Enter.
     Use,
-    /// Close it and empty the search (`cancelModelMenu`, `:3296-3298`).
-    /// Escape.
-    Close,
 }
 
 impl ModelAction {
@@ -100,7 +110,6 @@ impl ModelAction {
             Action::Tab => Some(Self::NextVendor),
             Action::BackTab => Some(Self::PreviousVendor),
             Action::Submit => Some(Self::Use),
-            Action::Escape => Some(Self::Close),
             _ => None,
         }
     }
@@ -178,24 +187,27 @@ struct Item {
     /// the id's first `/`, or nothing (`modelProvider`,
     /// `model_cache_runtime.zig:1148-1152@481104fd`).
     tab: Vendor,
-    /// Preformatted ASCII cells, measured once when the catalog arrives.
+    /// Preformatted cells, measured once when the catalog arrives.
     facts: [String; 4],
+    /// Whether its speed mark is Ultra's yellow.
+    ultra: bool,
 }
 
 impl Item {
     fn of(entry: &CatalogEntry) -> Self {
         let vendor = entry.id.split_once('/').map_or("", |(vendor, _)| vendor);
+        // `Fast` for a model that always runs fast, then the footer's mark for
+        // a speed it offers, yellow when that includes Ultrafast
+        // (`speedFacts`, `model_menu_presentation.zig:458` v0.0.21).
         let mut speeds = Vec::new();
         if crate::provider::effort::intrinsic_fast(&entry.id) {
             speeds.push("Fast");
         }
-        if entry.facts.fast && !entry.facts.token_pass {
-            speeds.push("Fast mode");
-        }
-        if entry.facts.ultrafast {
-            speeds.push("Ultrafast mode");
+        if entry.facts.ultrafast || (entry.facts.fast && !entry.facts.token_pass) {
+            speeds.push(SPEED_MARKER);
         }
         Self {
+            ultra: entry.facts.ultrafast,
             tab: Vendor::of(vendor),
             id: entry.id.clone(),
             facts: [
@@ -213,7 +225,7 @@ impl Item {
                     .max_output
                     .map(|n| token_fact(n, "output"))
                     .unwrap_or_default(),
-                speeds.join(", "),
+                speeds.join(" "),
             ],
         }
     }
@@ -270,7 +282,7 @@ impl FactColumns {
         {
             longest = longest.max(cells(&item.id));
             for (slot, value) in widths.iter_mut().zip(&item.facts) {
-                *slot = (*slot).max(value.len());
+                *slot = (*slot).max(cells(value));
             }
         }
         if headings {
@@ -295,7 +307,7 @@ impl FactColumns {
         None
     }
 
-    fn append(self, row: &mut String, item: &Item) {
+    fn append(self, row: &mut String, item: &Item, style: &str, ultra: &str) {
         let mut start = self.start;
         for (width, value) in self.widths.into_iter().zip(&item.facts) {
             if width == 0 {
@@ -304,8 +316,16 @@ impl FactColumns {
             if !value.is_empty() {
                 // The two numeric columns are right aligned.
                 let numeric = value.as_bytes()[0].is_ascii_digit();
-                pad_to(row, start + if numeric { width - value.len() } else { 0 });
-                row.push_str(value);
+                pad_to(row, start + if numeric { width - cells(value) } else { 0 });
+                match value.strip_suffix(SPEED_MARKER) {
+                    Some(fast) if item.ultra => {
+                        row.push_str(fast);
+                        row.push_str(ultra);
+                        row.push_str(SPEED_MARKER);
+                        row.push_str(style);
+                    }
+                    _ => row.push_str(value),
+                }
             }
             start += width + FACT_GAP;
         }
@@ -664,7 +684,14 @@ impl ModelMenu {
         u16::try_from(visible.max(1)).unwrap_or(u16::MAX)
     }
 
-    pub(crate) fn rows(&self, cols: u16, max_rows: u16, palette: Palette) -> Vec<String> {
+    /// `ultra` is the colour of the mark of a model that offers Ultrafast.
+    pub(crate) fn rows(
+        &self,
+        cols: u16,
+        max_rows: u16,
+        palette: Palette,
+        ultra: &str,
+    ) -> Vec<String> {
         let reserved = self.reserved(max_rows);
         let mut rows = vec![String::new(); usize::from(reserved)];
         if reserved == 0 || cols == 0 {
@@ -737,10 +764,37 @@ impl ModelMenu {
                 line
             };
             if let Some(item) = items.get(index) {
-                *row = item_row(item, index == layout.selected, columns, cols, palette);
+                *row = item_row(
+                    item,
+                    index == layout.selected,
+                    columns,
+                    cols,
+                    palette,
+                    ultra,
+                );
             }
         }
         rows
+    }
+
+    /// The provider tab that is up, as its name.
+    pub(super) fn tab_label(&self) -> &'static str {
+        self.tab.label()
+    }
+
+    /// What the hint row says while the menu is up, on a screen `cols` wide.
+    pub(crate) fn key_help(&self, cols: u16) -> &'static str {
+        let ready = self.load == Load::Ready;
+        let variants: &[&str] = match (
+            ready && !self.items().is_empty(),
+            ready && self.tabs().len() > 1,
+        ) {
+            (true, true) => &KEY_HELP,
+            (true, false) => &USE_HELP,
+            (false, true) => &TAB_HELP,
+            (false, false) => &CLOSE_HELP,
+        };
+        super::picker::keys_that_fit(variants, cols)
     }
 
     fn state_text(&self) -> &'static str {
@@ -760,19 +814,21 @@ fn item_row(
     columns: Option<FactColumns>,
     cols: u16,
     palette: Palette,
+    ultra: &str,
 ) -> String {
     let width = usize::from(cols);
     let indent = if width <= INDENT { 0 } else { INDENT };
     let id_budget = columns.map_or(width, |column| column.start - FACT_GAP) - indent;
     let mut row = " ".repeat(indent);
-    row.push_str(if marked {
+    let style = if marked {
         palette.subtitle()
     } else {
         palette.dim()
-    });
+    };
+    row.push_str(style);
     row.push_str(&middle_ellipsized(&item.id, id_budget));
     if let Some(columns) = columns {
-        columns.append(&mut row, item);
+        columns.append(&mut row, item, style, ultra);
     }
     row.push_str(palette.reset());
     row
@@ -814,16 +870,6 @@ fn row_budget(terminal_rows: u16, input_extra: u16) -> u16 {
         .clamp(1, MOST_ROWS)
 }
 
-/// What the hint row says while the menu is up, on a screen `cols` wide: the
-/// widest of [`KEY_HELP`] that fits, and the narrowest when none does.
-pub(crate) fn key_help(cols: u16) -> &'static str {
-    KEY_HELP
-        .iter()
-        .copied()
-        .find(|candidate| cells(candidate) <= usize::from(cols))
-        .unwrap_or(KEY_HELP[KEY_HELP.len() - 1])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -841,6 +887,9 @@ mod tests {
     const DIM: &str = "\u{1b}[38;5;245m";
 
     const RESET: &str = "\u{1b}[0m";
+
+    /// The colour of Ultra's mark.
+    const YELLOW: &str = super::super::theme::ULTRA_TRUECOLOR;
 
     const NOTE: &str = "Note: Gateway catalog is authenticated with an API key";
     const PAINTED_NOTE: &str = "  Note: Gateway catalog is authenticated with an API key";
@@ -881,7 +930,7 @@ mod tests {
     }
 
     fn shown(menu: &ModelMenu, cols: u16, rows: u16) -> Vec<String> {
-        menu.rows(cols, menu.height(rows, 0), PALETTE)
+        menu.rows(cols, menu.height(rows, 0), PALETTE, YELLOW)
             .iter()
             .map(|row| plain(row))
             .collect()
@@ -969,7 +1018,7 @@ mod tests {
 
     #[test]
     fn the_rows_are_painted_in_upstreams_two_greys() {
-        let rows = open().rows(120, 8, PALETTE);
+        let rows = open().rows(120, 8, PALETTE, YELLOW);
         assert_eq!(
             rows[0],
             format!("{DIM}models{RESET}   {BRIGHT}< All >{RESET}")
@@ -1196,7 +1245,10 @@ mod tests {
             for rows in 1..45 {
                 let height = menu.height(rows, 0);
                 assert!(height >= 1, "{rows}");
-                assert_eq!(menu.rows(120, height, PALETTE).len(), usize::from(height));
+                assert_eq!(
+                    menu.rows(120, height, PALETTE, YELLOW).len(),
+                    usize::from(height)
+                );
             }
         }
         assert_eq!(row_budget(40, 0), 24);
@@ -1228,7 +1280,7 @@ mod tests {
             Some(ModelAction::PreviousVendor)
         );
         assert_eq!(ModelAction::of(Action::Submit), Some(ModelAction::Use));
-        assert_eq!(ModelAction::of(Action::Escape), Some(ModelAction::Close));
+        assert_eq!(ModelAction::of(Action::Escape), None);
         assert_eq!(ModelAction::of(Action::Left), None);
         assert_eq!(ModelAction::of(Action::Backspace), None);
         // `C-k` and `C-j` are the same two moves; Alt-Enter is not.

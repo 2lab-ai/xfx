@@ -75,18 +75,17 @@ const PREFIX_WIDTH: usize = "usage: ".len();
 const MIN_LEFT: usize = 12;
 
 /// What the hint row says, widest first, for each kind of screen
-/// (`composeCompactCommandMenuHintRow`'s `.usage` lists,
-/// `input_presentation.zig:794-813`).
-const MESSAGE_HELP: [&str; 3] = ["esc close", "esc close", "esc"];
+/// (`composeUsageMenuHintRow`, `input_presentation.zig:1008` v0.0.21).
+const MESSAGE_HELP: [&str; 2] = ["esc close", "esc"];
 const DETAIL_HELP: [&str; 3] = [
-    "\u{2191}\u{2193} next model     esc back     r refresh",
-    "\u{2191}\u{2193} model  esc back  r refresh",
-    "\u{2191}\u{2193}  esc  r",
+    "\u{2191}\u{2193} next model     esc back     ctrl+r refresh",
+    "\u{2191}\u{2193} model  esc back  ctrl+r",
+    "\u{2191}\u{2193}  esc  ctrl+r",
 ];
 const TABLE_HELP: [&str; 3] = [
-    "\u{2191}\u{2193} model     enter detail     tab period     r refresh     esc close",
-    "\u{2191}\u{2193} model  enter detail  tab period  r refresh  esc",
-    "\u{2191}\u{2193}  enter  tab  r  esc",
+    "\u{2191}\u{2193} navigate     tab period     enter detail     ctrl+r refresh     esc close",
+    "\u{2191}\u{2193} move  tab period  enter detail  ctrl+r  esc",
+    "\u{2191}\u{2193}  enter  tab  ctrl+r  esc",
 ];
 
 /// What one keystroke means to the dashboard.
@@ -99,39 +98,33 @@ pub(crate) enum MenuAction {
     /// Up and Ctrl-K, and Down and Ctrl-J with `true`: the model above or
     /// below, stopping at the ends (`moveModel`, `usage_menu.zig:63-77`).
     Move(bool),
+    /// A page of them, `true` for down.
+    Page(bool),
     /// Enter: the selected model's detail screen.
     Detail,
-    /// `r`: fetch now, unless a fetch is in flight.
-    Reload,
-    /// Escape: back to the tables, or close.
-    Close,
 }
 
 impl MenuAction {
-    /// What a decoded keystroke means here, and `None` for every one the
-    /// dashboard swallows without meaning anything by it.
+    /// What a decoded keystroke means here, and `None` for every one that goes
+    /// on to the composer, whose text is the search.
     ///
     /// Shift-Tab reaches here as the permission-mode cycle's key and is the
-    /// dashboard's while it is up (`toggle_permission_mode`,
-    /// `app_input_runtime.zig:2241-2244`); Ctrl-J and Ctrl-K are bytes 10 and
-    /// 11 (`:1204-1211`); Left and Right step the period both ways, wrapping
-    /// (`:2228-2239`).
-    pub(crate) fn of_action(action: Action) -> Option<Self> {
+    /// dashboard's while it is up. Left and Right step the period only while
+    /// nothing is `typed`: over a search they move its caret
+    /// (`sidewaysComposerMenu`, `app_input_runtime.zig` v0.0.21).
+    pub(crate) fn of_action(action: Action, typed: bool) -> Option<Self> {
         match action {
-            Action::Tab | Action::Right => Some(Self::Next),
-            Action::BackTab | Action::Left => Some(Self::Previous),
+            Action::Tab => Some(Self::Next),
+            Action::BackTab => Some(Self::Previous),
+            Action::Right if !typed => Some(Self::Next),
+            Action::Left if !typed => Some(Self::Previous),
             Action::Up | Action::ControlK => Some(Self::Move(false)),
             Action::Down | Action::ControlJ => Some(Self::Move(true)),
+            Action::PageUp => Some(Self::Page(false)),
+            Action::PageDown => Some(Self::Page(true)),
             Action::Submit => Some(Self::Detail),
-            Action::Escape => Some(Self::Close),
             _ => None,
         }
-    }
-
-    /// What a typed character means here: `r` or `R`, and nothing else
-    /// (`app_input_runtime.zig:1200-1203`).
-    pub(crate) fn of_text(character: char) -> Option<Self> {
-        matches!(character, 'r' | 'R').then_some(Self::Reload)
     }
 }
 
@@ -299,6 +292,11 @@ impl Screen {
         std::mem::replace(&mut self.detail, false)
     }
 
+    /// Whether the detail screen is up.
+    pub(crate) fn on_detail(&self) -> bool {
+        self.detail
+    }
+
     fn listed(&self) -> Vec<&ModelRow> {
         self.filtered_models()
     }
@@ -350,14 +348,14 @@ impl Screen {
         self.table_rows() + models.min(MAX_MODEL_ROWS) + usize::from(models > MAX_MODEL_ROWS)
     }
 
-    /// The rows the band gives it on a screen `rows` tall: what it wants, and
-    /// never more than the screen less three
-    /// (`compact_command_menu_presentation.zig:41-46`). At least one.
-    pub(crate) fn height(&self, rows: u16) -> u16 {
+    /// The rows the band gives it on a screen `rows` tall whose composer is
+    /// `input_extra` rows taller than one: what it wants, and never more than
+    /// the other menus get (`inlinePickerRowBudgetCapped`,
+    /// `picker_presentation.zig:907` v0.0.21).
+    pub(crate) fn height(&self, rows: u16, input_extra: u16) -> u16 {
         u16::try_from(self.desired_rows())
             .unwrap_or(u16::MAX)
-            .min(rows.saturating_sub(3))
-            .max(1)
+            .min(super::picker::room(rows, input_extra))
     }
 
     /// How many model rows fit in `visible` rows, keeping one for the `N more`
@@ -451,20 +449,16 @@ impl Screen {
             .unwrap_or(0)
     }
 
-    /// What the hint row says on a screen `cols` wide: the widest of this
-    /// screen's list that fits, else its narrowest.
+    /// What the hint row says on a screen `cols` wide.
     pub(crate) fn key_help(&self, cols: u16) -> &'static str {
-        let list = if self.message_only() {
+        let variants: &[&str] = if self.message_only() {
             &MESSAGE_HELP
         } else if self.detail {
             &DETAIL_HELP
         } else {
             &TABLE_HELP
         };
-        list.iter()
-            .copied()
-            .find(|candidate| cells(candidate) <= usize::from(cols))
-            .unwrap_or(list[list.len() - 1])
+        super::picker::keys_that_fit(variants, cols)
     }
 
     fn compose(&self, line: Line, paint: &Paint) -> String {
@@ -576,7 +570,7 @@ impl Screen {
         match self.snapshot.status {
             Status::Unavailable(reason) => unavailable_message(reason),
             Status::Fetching => "fetching usage from AI Gateway",
-            Status::Failed(_) => "(press r to retry)",
+            Status::Failed(_) => "(press ctrl+r to retry)",
             Status::Ready => "no usage yet",
         }
     }

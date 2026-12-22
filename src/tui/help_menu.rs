@@ -122,8 +122,6 @@ pub(crate) enum HelpAction {
     /// Run or complete what is chosen (`submitHelpMenuSelection`,
     /// `app_input_runtime.zig:2732-2762`). Enter.
     Open,
-    /// Close it and empty the search (`cancelHelpMenu`, `:3260-3262`). Escape.
-    Close,
 }
 
 impl HelpAction {
@@ -141,7 +139,6 @@ impl HelpAction {
             Action::Tab => Some(Self::NextCategory),
             Action::BackTab => Some(Self::PreviousCategory),
             Action::Submit => Some(Self::Open),
-            Action::Escape => Some(Self::Close),
             _ => None,
         }
     }
@@ -537,15 +534,9 @@ pub(super) fn row_budget(terminal_rows: u16, input_extra: u16) -> u16 {
         .clamp(1, MOST_ROWS)
 }
 
-/// What the hint row says while the catalog is up, on a screen `cols` wide.
-///
-/// The widest of [`KEY_HELP`] that fits, and the narrowest when none does.
+/// What the hint row says while the menu is up, on a screen `cols` wide.
 pub(crate) fn key_help(cols: u16) -> &'static str {
-    KEY_HELP
-        .iter()
-        .copied()
-        .find(|candidate| cells(candidate) <= usize::from(cols))
-        .unwrap_or(KEY_HELP[KEY_HELP.len() - 1])
+    super::picker::keys_that_fit(&KEY_HELP, cols)
 }
 
 /// Whether the composer, as it stands, already names a command -- its own name
@@ -1063,7 +1054,7 @@ mod tests {
             Some(HelpAction::PreviousCategory)
         );
         assert_eq!(HelpAction::of(Action::Submit), Some(HelpAction::Open));
-        assert_eq!(HelpAction::of(Action::Escape), Some(HelpAction::Close));
+        assert_eq!(HelpAction::of(Action::Escape), None);
         for typing in [
             Action::Backspace,
             Action::KillToStart,
