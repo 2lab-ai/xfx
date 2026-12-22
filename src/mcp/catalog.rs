@@ -267,33 +267,59 @@ struct Document {
     stable_key: String,
 }
 
-/// The query's distinct alphanumeric tokens, case-insensitively
-/// (`prepare`, `lexical_relevance.zig:48-71`).
+/// Whether `c` is part of a word: an ASCII letter or digit, or anything past
+/// ASCII but the spaces and punctuation of Latin-1, General Punctuation and the
+/// CJK and full-width blocks (`charAt` and `isSeparator`, `vercel-labs/fx@v0.0.21
+/// src/core/shared/lexical_relevance.zig:124-161`).
+fn in_word(c: char) -> bool {
+    if c.is_ascii() {
+        return c.is_ascii_alphanumeric();
+    }
+    !matches!(c,
+        '\u{80}'..='\u{bf}' | '\u{d7}' | '\u{f7}'
+        | '\u{2000}'..='\u{206f}'
+        | '\u{3000}'..='\u{303f}'
+        | '\u{fe10}'..='\u{fe1f}' | '\u{fe30}'..='\u{fe6f}'
+        | '\u{ff01}'..='\u{ff0f}' | '\u{ff1a}'..='\u{ff20}'
+        | '\u{ff3b}'..='\u{ff40}' | '\u{ff5b}'..='\u{ff65}')
+}
+
+fn words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c| !in_word(c)).filter(|word| !word.is_empty())
+}
+
+/// The query's distinct words, ASCII case aside (`prepare`,
+/// `lexical_relevance.zig:41-68@v0.0.21`). A run of a script written without
+/// spaces is one word, as upstream's is: nothing here knows where a Japanese
+/// word ends.
 fn tokens(query: &str) -> Vec<&str> {
     let mut tokens: Vec<&str> = Vec::new();
-    for token in query.split(|c: char| !c.is_ascii_alphanumeric()) {
-        if token.is_empty() || tokens.iter().any(|seen| seen.eq_ignore_ascii_case(token)) {
-            continue;
+    for token in words(query) {
+        if !tokens.iter().any(|seen| seen.eq_ignore_ascii_case(token)) {
+            tokens.push(token);
         }
-        tokens.push(token);
     }
     tokens
 }
 
-/// Occurrences of `token` in `text` as a whole alphanumeric token
-/// (`termFrequency`, `capability_retrieval.zig:381-394`).
+/// Occurrences of the word `token` in `text`, ASCII case aside
+/// (`wordFrequency` and `joins`, `lexical_relevance.zig:84-112@v0.0.21`). Only
+/// an ASCII letter or digit on both sides of an edge joins the two: `log` is
+/// not in `changelog`, and a word of a script written without spaces, or with
+/// endings on its words, is in the longer run that holds it.
 fn term_frequency(text: &str, token: &str) -> usize {
     let (text, token) = (text.as_bytes(), token.as_bytes());
-    if token.is_empty() || token.len() > text.len() {
+    let joins = |left: u8, right: u8| left.is_ascii_alphanumeric() && right.is_ascii_alphanumeric();
+    let (Some(&first), Some(&last)) = (token.first(), token.last()) else {
         return 0;
-    }
+    };
     let mut count = 0;
     let mut start = 0;
     while start + token.len() <= text.len() {
         let end = start + token.len();
         let whole = text[start..end].eq_ignore_ascii_case(token)
-            && (start == 0 || !text[start - 1].is_ascii_alphanumeric())
-            && (end == text.len() || !text[end].is_ascii_alphanumeric());
+            && (start == 0 || !joins(text[start - 1], first))
+            && (end == text.len() || !joins(last, text[end]));
         if whole {
             count += 1;
             start = end;
@@ -305,9 +331,7 @@ fn term_frequency(text: &str, token: &str) -> usize {
 }
 
 fn token_count(text: &str) -> usize {
-    text.split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|token| !token.is_empty())
-        .count()
+    words(text).count()
 }
 
 fn is_identity_byte(byte: u8) -> bool {
@@ -563,6 +587,7 @@ fn rank(query: &str, documents: &[Document], server_scoped: bool) -> Vec<usize> 
             || contains_identity(query, &[document.primary[0].as_str()]);
         let mut primary_hits = 0usize;
         let mut secondary_hits = 0usize;
+        let mut held = false;
         let mut score = 0.0;
         for (position, token) in query_tokens.iter().enumerate() {
             let ptf = primary_tf(document, token);
@@ -583,15 +608,18 @@ fn rank(query: &str, documents: &[Document], server_scoped: bool) -> Vec<usize> 
             if ptf == 0 && stf == 0 {
                 continue;
             }
+            held = true;
             let idf = (1.0 + (n as f64 - df as f64 + 0.5) / (df as f64 + 0.5)).ln();
             score += idf
                 * (PRIMARY_WEIGHT * bm25(ptf, primary_len(document), primary_average)
                     + bm25(stf, secondary_len(document), secondary_average));
         }
         let inventory = query.is_empty();
-        let clear = exact
-            || (query_tokens.len() == 1 && primary_hits > 0)
-            || primary_hits + secondary_hits >= 2;
+        // One word is the whole of what was asked for, so it is enough
+        // wherever it is; one of several is not (`clearMatch`,
+        // `capability_retrieval.zig:476-491@v0.0.21`).
+        let clear =
+            exact || (query_tokens.len() == 1 && held) || primary_hits + secondary_hits >= 2;
         if inventory || clear {
             ranked.push((index, exact, score, primary_hits));
         }
@@ -933,6 +961,78 @@ mod tests {
         assert_eq!(issues.first(), Some(&1), "{issues:?}");
         assert_eq!(rank("list_issues", &documents, false), [2]);
         assert!(rank("weather forecast", &documents, false).is_empty());
+    }
+
+    #[test]
+    fn a_search_finds_words_of_any_script() {
+        let documents = [
+            document("shop", "order_history", "고객의 주문 내역을 조회합니다."),
+            document("shop", "cancel_order", "주문을 취소합니다."),
+            document("mail", "send_note", "Slack チャンネルに通知を送信します。"),
+            document("mail", "find_mail", "受信箱のメールを検索します。"),
+            document("desk", "open_ticket", "Создаёт заявку для клиента."),
+            document("desk", "book_room", "Fait une réservation d'hôtel."),
+            document("files", "to_page", "문서를 PDF변환합니다."),
+        ];
+        for (query, found) in [
+            // One word, inside the longer run a description writes it in.
+            ("조회", &[0][..]),
+            ("주문", &[1, 0]),
+            ("通知", &[2]),
+            ("заявку", &[4]),
+            ("réservation", &[5]),
+            // Up against a word of another script, on either side.
+            ("변환", &[6]),
+            ("pdf", &[6]),
+            // Two, apart by a space or punctuation of any script.
+            ("주문 내역", &[0]),
+            ("주문·취소", &[1]),
+            ("メール\u{3000}検索", &[3]),
+            ("「通知」、送信。", &[2]),
+            ("клиента «заявку»", &[4]),
+            // Two scripts in one query.
+            ("Slack 通知", &[2]),
+            ("reservation hôtel", &[]),
+            // One word of two is no clear match here either.
+            ("날씨 조회", &[]),
+            // Nothing cuts a run up: a sentence written without spaces is one
+            // word, and a word with another ending is another word.
+            ("受信箱からメールを検索する", &[]),
+            ("내역 조회해줘", &[]),
+        ] {
+            assert_eq!(rank(query, &documents, false), found, "{query}");
+        }
+    }
+
+    #[test]
+    fn one_word_finds_a_tool_by_its_description_after_the_tools_named_by_it() {
+        let documents = [
+            document("files", "convert", "Turn one page into a PDF."),
+            document("files", "count", "Count the pdfs of a folder."),
+            document("files", "pdf_merge", "Join files into one."),
+        ];
+        // Whole words only, and a short or common one is enough alone.
+        assert_eq!(rank("pdf", &documents, false), [2, 0]);
+        assert_eq!(rank("folder", &documents, false), [1]);
+        assert_eq!(rank("one", &documents, false), [2, 0]);
+        assert_eq!(rank("fold", &documents, false), [0usize; 0]);
+        // Among others it is not.
+        assert_eq!(rank("folder weather", &documents, false), [0usize; 0]);
+    }
+
+    #[test]
+    fn an_exact_name_comes_first_whatever_script_is_around_it() {
+        let documents = [
+            document("shop", "order_history", "고객의 주문 내역을 조회합니다."),
+            document("shop", "cancel_order", "주문을 취소합니다."),
+        ];
+        for query in [
+            "cancel_order로 주문 내역을 조회",
+            "주문 내역을 조회(cancel_order)",
+        ] {
+            assert_eq!(rank(query, &documents, false), [1, 0], "{query}");
+        }
+        assert_eq!(rank("주문 내역을 조회", &documents, false), [0]);
     }
 
     #[test]
