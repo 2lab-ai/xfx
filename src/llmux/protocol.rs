@@ -50,19 +50,36 @@ use crate::gateway::tool_call_ids::Projection;
 /// as written, so xfx has to name a number, and it is compiled in because
 /// nothing in an invocation chooses one.
 ///
-/// What is actually established about 8192 is narrower than "every Claude
-/// model": it is within the output ceiling of the sixteen entries the live llmux
-/// catalog served when this was measured. xfx does not read a model's ceiling
-/// and cannot, because the catalog does not publish one -- so a model whose
-/// ceiling is lower would answer 400, and that surfaces as a
-/// [`crate::gateway::ProviderError::Status`] naming the daemon and quoting its
-/// body rather than as anything silent.
+/// The catalog publishes no model's ceiling, so this is a number most of them
+/// take rather than one read from it: the GPT and Grok models a live llmux
+/// served accepted it (measured 2026-12-22), and current Claude models document
+/// 128,000. A model whose ceiling is lower refuses the request, and is asked for
+/// [`FALLBACK_MAX_TOKENS`] instead ([`super::LlmuxProvider`]).
 ///
 /// A completion that *reaches* the ceiling is a different case and is not a
 /// failure: it stops with `max_tokens`, which the decoder reports as
 /// [`crate::gateway::protocol::FinishReason::Length`] rather than as a normal
-/// stop. Truncation is visible, in other words, instead of silent.
-pub const MAX_TOKENS: u32 = 8192;
+/// stop, and the turn says so.
+pub const MAX_TOKENS: u32 = 64_000;
+
+/// The ceiling a model that refused [`MAX_TOKENS`] is asked for: within that of
+/// every entry the live catalog served when it was measured (2026-08-22).
+pub const FALLBACK_MAX_TOKENS: u32 = 8_192;
+
+/// The share of a model's context window its answer may take.
+///
+/// A provider holds the prompt and the answer to one window, so what is asked
+/// for is room the prompt cannot have (`crate::agent::compact::Size::of`). A
+/// quarter leaves every window from 256,000 tokens up the whole
+/// [`MAX_TOKENS`], a 200,000 one 50,000, and a small one most of itself.
+const WINDOW_SHARE: u64 = 4;
+
+/// The ceiling to ask of a model whose catalog row gives it `window`: the
+/// whole [`MAX_TOKENS`] when nothing does.
+pub fn ceiling(window: Option<u64>) -> u32 {
+    let share = window.map_or(u64::MAX, |window| (window / WINDOW_SHARE).max(1));
+    u32::try_from(share).map_or(MAX_TOKENS, |share| share.min(MAX_TOKENS))
+}
 
 /// Validates the prompt and renders the exact request body.
 ///
@@ -180,7 +197,10 @@ impl Serialize for WireRequest<'_> {
 
         let mut map = serializer.serialize_map(None)?;
         map.serialize_entry("model", &self.0.model)?;
-        map.serialize_entry("max_tokens", &MAX_TOKENS)?;
+        map.serialize_entry(
+            "max_tokens",
+            &self.1.max_output_tokens.unwrap_or(MAX_TOKENS),
+        )?;
         map.serialize_entry("stream", &true)?;
         if let Some(system) = &system {
             map.serialize_entry("system", system)?;

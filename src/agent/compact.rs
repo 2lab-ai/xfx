@@ -2802,6 +2802,10 @@ pub struct Caller<'a> {
     /// The reasoning efforts a model accepts, low to high, as its catalog row
     /// lists them; empty when unknown.
     pub efforts: &'a dyn Fn(&str) -> Vec<String>,
+    /// The most tokens a reply is asked to stay under, as the conversation's
+    /// own requests ask ([`RequestOptions::max_output_tokens`]): the notes
+    /// request is planned into the same usable input ([`Size::usable`]).
+    pub max_output_tokens: Option<u32>,
     /// Whether a notes request completed or was lost, whatever becomes of
     /// the compaction ([`Spent`]).
     pub spent: &'a Spent,
@@ -2914,6 +2918,7 @@ async fn ask(
     // Fast or Ultra.
     caller.provider.set_options(RequestOptions {
         reasoning: lowest_effort(&(caller.efforts)(model)),
+        max_output_tokens: caller.max_output_tokens,
         ..RequestOptions::default()
     });
     let request = CompletionRequest {
@@ -3458,6 +3463,7 @@ mod tests {
             model: "anthropic/claude-opus-5",
             fallback,
             efforts: &efforts,
+            max_output_tokens: Some(50_000),
             spent,
             conversation: None,
         }
@@ -3899,6 +3905,8 @@ mod tests {
         // The conversation's model at its lowest effort (`model.zig:138`).
         assert_eq!(request.model, "anthropic/claude-opus-5");
         assert_eq!(options.reasoning.as_deref(), Some("low"));
+        // And the conversation's own limit: the plan left room for no more.
+        assert_eq!(options.max_output_tokens, Some(50_000));
         // fx's notes request (`receipts/w4`, the `compact` scenario's request
         // 5), with xfx's answers to the two parts of it
         // that depend on saved records.

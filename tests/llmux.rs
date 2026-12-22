@@ -82,7 +82,7 @@ fn a_request_carries_the_model_a_token_ceiling_and_a_stream_flag() {
 
     let parsed: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(parsed["model"], "fable");
-    assert_eq!(parsed["max_tokens"], json!(protocol::MAX_TOKENS));
+    assert_eq!(parsed["max_tokens"], json!(64_000));
     assert_eq!(parsed["stream"], json!(true));
     assert_eq!(
         parsed["messages"],
@@ -627,6 +627,68 @@ fn an_unparsable_streamed_input_is_rejected_rather_than_guessed() {
         }
         other => panic!("expected an invalid tool call, got {other:?}"),
     }
+}
+
+#[test]
+fn a_call_the_output_limit_cut_is_named_and_carries_no_arguments() {
+    let opened = anthropic_event(
+        "content_block_start",
+        json!({
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": { "type": "tool_use", "id": "toolu_1", "name": "write_file" },
+        }),
+    );
+    for (how, blocks) in [
+        (
+            "closed on half a document",
+            anthropic_tool_block(0, "toolu_1", "write_file", &["{\"path\":\"a.md\",\"con"]),
+        ),
+        // What llmux writes for a GPT call the limit stopped before its first
+        // argument (`2lab-ai/llmux@152db987 src/provider/responses.rs:1048-1080`).
+        (
+            "llmux's own mark",
+            anthropic_tool_block(0, "toolu_1", "write_file", &["{"]),
+        ),
+        ("never closed", opened),
+    ] {
+        let completion = decode(&format!("{blocks}{}", anthropic_stop("max_tokens", 1, 1)))
+            .0
+            .unwrap_or_else(|err| panic!("{how}: {err}"));
+        assert_eq!(completion.finish_reason, FinishReason::Length, "{how}");
+        assert_eq!(
+            completion.tool_calls,
+            [ToolCall {
+                id: "toolu_1".to_string(),
+                name: "write_file".to_string(),
+                input: Value::Null,
+            }],
+            "{how}"
+        );
+        // The block goes back to the provider, which takes only an object.
+        assert_eq!(completion.raw_content[0]["input"], json!({}), "{how}");
+
+        // The same bytes under any other stop are a broken call, not a cut one.
+        for stop in [anthropic_stop("tool_use", 1, 1), String::new()] {
+            assert!(
+                matches!(
+                    decode(&format!("{blocks}{stop}")).0,
+                    Err(SseError::InvalidToolCall { .. })
+                ),
+                "{how}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_window_that_ran_out_is_the_same_cut_as_a_ceiling_that_did() {
+    // A current Claude model takes a ceiling larger than the room its window
+    // has left, and says this when the room is what ran out.
+    let completion = decode(&anthropic_stop("model_context_window_exceeded", 1, 1))
+        .0
+        .expect("a known stop");
+    assert_eq!(completion.finish_reason, FinishReason::Length);
 }
 
 #[test]
@@ -1317,6 +1379,77 @@ async fn a_non_success_status_carries_the_bounded_body_and_its_replay_verdict() 
         !err.is_replayable(),
         "a rejected request must not be resent"
     );
+}
+
+/// What Anthropic answers a model whose output ceiling is lower.
+const CEILING_REFUSED: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"max_tokens: 64000 > 32000, which is the maximum allowed number of output tokens for claude-opus-4-1"}}"#;
+
+/// The `max_tokens` of every request the daemon was sent, in order.
+fn ceilings(daemon: &FakeLlmux) -> Vec<u64> {
+    daemon
+        .message_requests()
+        .iter()
+        .map(|request| request.json()["max_tokens"].as_u64().expect("a ceiling"))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_refused_ceiling_is_asked_for_lower_once_and_remembered_for_that_model() {
+    let answer = || Reply::Sse(anthropic_answer(&["ok"]));
+    let daemon = FakeLlmux::start(vec![
+        Reply::Status(400, CEILING_REFUSED.to_string()),
+        answer(),
+        answer(),
+        answer(),
+    ]);
+    let provider = provider_for(&daemon, CancelToken::new());
+    let other = CompletionRequest {
+        model: "gpt-x".to_string(),
+        ..user_request("hi")
+    };
+    for request in [&user_request("hi"), &user_request("again"), &other] {
+        let completion = provider
+            .stream(request, &mut Collected::default())
+            .await
+            .expect("answered");
+        assert_eq!(completion.text, "ok");
+    }
+    // Refused, sent again, then straight at the lower one -- and the model
+    // nobody refused is still asked for the long answer.
+    assert_eq!(ceilings(&daemon), [64_000, 8_192, 8_192, 64_000]);
+}
+
+#[tokio::test]
+async fn only_a_refusal_of_the_ceiling_is_sent_again_and_only_once() {
+    let refused = || Reply::Status(400, CEILING_REFUSED.to_string());
+    for (why, script, expected) in [
+        (
+            "refused twice",
+            vec![refused(), refused()],
+            vec![64_000, 8_192],
+        ),
+        (
+            "refused for something else",
+            vec![Reply::Status(
+                400,
+                "messages.0: unexpected role".to_string(),
+            )],
+            vec![64_000],
+        ),
+        (
+            "not a refused request",
+            vec![Reply::Status(429, CEILING_REFUSED.to_string())],
+            vec![64_000],
+        ),
+    ] {
+        let daemon = FakeLlmux::start(script);
+        let err = stream_once(&daemon, &user_request("hi"))
+            .await
+            .0
+            .expect_err("nothing answered");
+        assert!(matches!(err, ProviderError::Status { .. }), "{why}: {err}");
+        assert_eq!(ceilings(&daemon), expected, "{why}");
+    }
 }
 
 #[tokio::test]
@@ -3056,4 +3189,189 @@ fn switching_to_the_gateway_and_back_keeps_each_providers_model() {
     let run = sandbox.run(&["ask", "--json", "--no-save", "hello"], &[]);
     assert_eq!(run.code, Some(0), "stderr={:?}", run.stderr);
     assert_eq!(daemon.only_message_request().json()["model"], "fable");
+}
+
+// ---------------------------------------------------------------------------
+// an answer cut at its output limit
+// ---------------------------------------------------------------------------
+
+/// The one line every surface says it in.
+const CUT_SHORT: &str = "The response hit the provider's length limit and may be incomplete.";
+
+/// A reply of `blocks` that stopped at its output limit.
+fn cut_reply(blocks: &str) -> Reply {
+    Reply::Sse(format!(
+        "{}{blocks}{}{}",
+        anthropic_start("claude-fake", 3),
+        anthropic_stop("max_tokens", 3, 64_000),
+        anthropic_event("message_stop", json!({ "type": "message_stop" }))
+    ))
+}
+
+/// The results the last request carries: which call, whether it failed, and
+/// what it said.
+fn results_sent(daemon: &FakeLlmux) -> Vec<(String, bool, String)> {
+    let request = daemon.message_requests().last().expect("a request").json();
+    request["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .filter_map(|message| message["content"].as_array())
+        .flatten()
+        .filter(|block| block["type"] == "tool_result")
+        .map(|block| {
+            (
+                block["tool_use_id"].as_str().expect("an id").to_string(),
+                block["is_error"] == json!(true),
+                block["content"].as_str().expect("text").to_string(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_call_the_limit_cut_is_told_to_the_model_as_failed_and_the_whole_one_before_it_runs() {
+    let blocks = format!(
+        "{}{}",
+        anthropic_tool_block(
+            0,
+            "toolu_1",
+            "write_file",
+            &["{\"path\":\"one.txt\",\"content\":\"one\"}"]
+        ),
+        anthropic_tool_block(
+            1,
+            "toolu_2",
+            "write_file",
+            &["{\"path\":\"two.txt\",\"content\":\"tw"]
+        ),
+    );
+    let daemon = FakeLlmux::start(vec![
+        cut_reply(&blocks),
+        Reply::Sse(anthropic_answer(&["Smaller steps then."])),
+        Reply::Sse(anthropic_answer(&["Still here."])),
+    ]);
+    let sandbox = Sandbox::new();
+    sandbox.select_llmux(&daemon);
+
+    let run = sandbox.run(&["ask", "--json", "--yolo", "write both"], &[]);
+    assert_eq!(run.code, Some(0), "{:?} {:?}", run.stdout, run.stderr);
+    assert_eq!(
+        std::fs::read_to_string(sandbox.workspace.join("one.txt")).expect("the whole call ran"),
+        "one"
+    );
+    assert!(!sandbox.workspace.join("two.txt").exists());
+
+    let results = results_sent(&daemon);
+    assert_eq!(results.len(), 2, "{results:?}");
+    assert!(!results[0].1, "{results:?}");
+    let (id, failed, said) = &results[1];
+    assert_eq!((id.as_str(), *failed), ("toolu_2", true));
+    assert!(
+        said.contains("output limit") && said.contains("smaller steps"),
+        "{said}"
+    );
+    // The turn ended on an answer of its own, so it was not cut short.
+    let events = run.events();
+    assert!(events.last().expect("a final")["finish_reason"].is_null());
+
+    // Every call the log holds has its result, so the next prompt goes out.
+    let next = sandbox.run(&["ask", "--json", "--resume", "last", "go on"], &[]);
+    assert_eq!(next.code, Some(0), "{:?} {:?}", next.stdout, next.stderr);
+    assert_eq!(results_sent(&daemon), results);
+}
+
+#[test]
+fn the_last_call_of_a_cut_reply_never_runs_however_whole_it_reads() {
+    // A call opened and cut before its first argument closes as `{}`, and a
+    // daemon may close a longer one, so neither says it was finished.
+    for input in ["", "{\"path\":\"one.txt\",\"content\":\"one\"}"] {
+        let daemon = FakeLlmux::start(vec![
+            cut_reply(&anthropic_tool_block(0, "toolu_1", "write_file", &[input])),
+            Reply::Sse(anthropic_answer(&["ok"])),
+        ]);
+        let sandbox = Sandbox::new();
+        sandbox.select_llmux(&daemon);
+        let run = sandbox.run(&["ask", "--json", "--yolo", "--no-save", "write"], &[]);
+        assert_eq!(run.code, Some(0), "{:?} {:?}", run.stdout, run.stderr);
+        assert!(!sandbox.workspace.join("one.txt").exists(), "{input:?} ran");
+        assert!(results_sent(&daemon)[0].2.contains("output limit"));
+    }
+}
+
+#[test]
+fn a_third_cut_reply_in_a_row_ends_the_turn_and_says_why() {
+    let cut = |id: &str| {
+        cut_reply(&format!(
+            "{}{}",
+            anthropic_text_block(0, &["Writing it."]),
+            anthropic_tool_block(1, id, "write_file", &["{\"path\":\"a"])
+        ))
+    };
+    let read = |id: &str| Reply::Sse(anthropic_tool_answer(id, "list_files", "{}"));
+    // A reply that finishes starts the count again.
+    let daemon = FakeLlmux::start(vec![
+        cut("toolu_1"),
+        cut("toolu_2"),
+        read("toolu_3"),
+        cut("toolu_4"),
+        cut("toolu_5"),
+        cut("toolu_6"),
+    ]);
+    let sandbox = Sandbox::new();
+    sandbox.select_llmux(&daemon);
+    let run = sandbox.run(&["ask", "--yolo", "write it"], &[]);
+    assert_eq!(run.code, Some(1), "{:?} {:?}", run.stdout, run.stderr);
+    assert_eq!(daemon.message_requests().len(), 6);
+    assert!(
+        run.stderr.contains("output limit 3 times in a row") && run.stderr.contains("write_file"),
+        "{:?}",
+        run.stderr
+    );
+    // What the last reply said before the cut was shown, so the log has it.
+    let log = sandbox.run(&["session", "last"], &[]).stdout;
+    assert_eq!(log.matches("Writing it.").count(), 5, "{log}");
+}
+
+#[test]
+fn an_answer_cut_at_the_limit_says_so_beside_the_text_and_in_the_json() {
+    let cut = || cut_reply(&anthropic_text_block(0, &["The first half"]));
+    let whole = || Reply::Sse(anthropic_answer(&["All of it"]));
+    let daemon = FakeLlmux::start(vec![cut(), cut(), whole(), whole()]);
+    let sandbox = Sandbox::new();
+    sandbox.select_llmux(&daemon);
+    let ask = |json: bool| {
+        let mut args = vec!["ask", "--no-save"];
+        if json {
+            args.push("--json");
+        }
+        args.push("tell me");
+        let run = sandbox.run(&args, &[]);
+        assert_eq!(run.code, Some(0), "{:?}", run.stderr);
+        run
+    };
+
+    let text = ask(false);
+    assert_eq!(
+        text.stdout, "The first half\n",
+        "stdout is the answer alone"
+    );
+    assert_eq!(text.stderr, format!("{CUT_SHORT}\n"));
+    let events = ask(true).events();
+    assert_eq!(
+        events.last(),
+        Some(&json!({"kind": "final", "output": "The first half", "finish_reason": "length"}))
+    );
+
+    // One that finished says nothing, and its `final` is what it always was.
+    let text = ask(false);
+    assert_eq!(
+        (text.stdout.as_str(), text.stderr.as_str()),
+        ("All of it\n", "")
+    );
+    let events = ask(true).events();
+    assert_eq!(
+        events.last(),
+        Some(&json!({"kind": "final", "output": "All of it"}))
+    );
 }

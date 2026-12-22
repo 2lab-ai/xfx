@@ -539,6 +539,60 @@ fn a_direct_input_outranks_a_streamed_one_for_the_same_call() {
 }
 
 #[test]
+fn a_call_the_output_limit_cut_is_named_however_the_gateway_leaves_it() {
+    let half = "{\"path\":\"a.md\",\"con";
+    let started = json!({ "type": "tool-input-start", "id": "c2", "toolName": "write_file" });
+    let typed = json!({ "type": "tool-input-delta", "id": "c2", "delta": half });
+    for (how, left) in [
+        ("started and never called", None),
+        (
+            "called with half its input",
+            Some(tool_call("c2", "write_file", json!(half))),
+        ),
+        (
+            "called with what it streamed",
+            Some(json!({ "type": "tool-call", "toolCallId": "c2" })),
+        ),
+    ] {
+        let events = |reason: &str| {
+            let mut events = vec![
+                tool_call("c1", "read_file", json!({ "path": "a.md" })),
+                started.clone(),
+                typed.clone(),
+            ];
+            events.extend(left.clone());
+            events.push(finish(reason));
+            sse_body(&events)
+        };
+        let completion = decode_byte_by_byte(&events("length"))
+            .0
+            .unwrap_or_else(|err| panic!("{how}: {err}"));
+        assert_eq!(completion.finish_reason, FinishReason::Length, "{how}");
+        let calls: Vec<(&str, &str, bool)> = completion
+            .tool_calls
+            .iter()
+            .map(|call| (call.id.as_str(), call.name.as_str(), call.input.is_object()))
+            .collect();
+        assert_eq!(
+            calls,
+            [("c1", "read_file", true), ("c2", "write_file", false)],
+            "{how}"
+        );
+    }
+    // Under any other stop, arguments that do not read are a broken call.
+    let body = sse_body(&[
+        started,
+        typed,
+        json!({ "type": "tool-call", "toolCallId": "c2" }),
+        finish("tool-calls"),
+    ]);
+    assert!(matches!(
+        decode_byte_by_byte(&body).0,
+        Err(SseError::InvalidToolCall { .. })
+    ));
+}
+
+#[test]
 fn a_duplicate_tool_call_id_in_one_stream_is_rejected() {
     let body = sse_body(&[
         tool_call("c1", "read_file", json!({})),
@@ -1111,7 +1165,13 @@ async fn a_content_only_turn_emits_ordered_deltas_then_exactly_one_final() {
     assert_eq!(outcome.steps, 1);
     assert_eq!(provider.attempts(), 1);
     match &sink.events()[2] {
-        Event::Final { output } => assert_eq!(output, "Hello"),
+        Event::Final {
+            output,
+            finish_reason,
+        } => {
+            assert_eq!(output, "Hello");
+            assert_eq!(*finish_reason, None, "nothing was cut");
+        }
         other => panic!("expected a final event, got {other:?}"),
     }
 }

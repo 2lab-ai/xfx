@@ -1282,10 +1282,23 @@ pub enum Event {
     /// (`TextSink` clips and flattens; `JsonlSink` escapes by serializing).
     ToolFeedback { call_id: String, text: String },
     /// The turn completed. Emitted exactly once on a successful turn.
-    Final { output: String },
+    Final {
+        output: String,
+        /// `length` when the answer stopped at the output limit, so its end is
+        /// missing. Left out for one that finished: a consumer of `ask --json`
+        /// reads the line it always has, and a cut answer is the one it must
+        /// not take for whole.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        finish_reason: Option<&'static str>,
+    },
     /// The turn failed. Emitted exactly once instead of `Final`.
     Error { message: String },
 }
+
+/// What a turn that ended on an answer cut at its output limit says, once and
+/// on every surface (`emitProviderLengthNotice`, `assistant_stream.zig:1080-1083`
+/// at v0.0.21).
+pub const CUT_SHORT: &str = "The response hit the provider's length limit and may be incomplete.";
 
 /// Where turn events go.
 ///
@@ -1643,7 +1656,13 @@ impl<W: Write, D: Write> EventSink for TextSink<W, D> {
             // written, so repeating it would duplicate the answer. Upstream
             // likewise emits only a closing newline
             // (`vercel-labs/fx@580a0c5d src/core/agent/runtime/orchestrator.zig:4654`).
-            Event::Final { .. } => self.end_line(),
+            Event::Final {
+                finish_reason: None,
+                ..
+            } => self.end_line(),
+            // On the diagnostic stream: whoever captures the answer captures
+            // the answer alone.
+            Event::Final { .. } => self.notice(CUT_SHORT),
             Event::ToolStart { tool, .. } => {
                 if !self.tool_notices {
                     return Ok(());
@@ -2389,6 +2408,7 @@ mod tests {
             },
             Event::Final {
                 output: "hi".to_string(),
+                finish_reason: None,
             },
         ]);
         let lines: Vec<&str> = rendered.lines().collect();
@@ -2507,6 +2527,7 @@ mod tests {
             },
             Event::Final {
                 output: "one two".to_string(),
+                finish_reason: None,
             },
         ]);
         assert_eq!(stdout, "one two\n");
@@ -2536,6 +2557,7 @@ mod tests {
             },
             Event::Final {
                 output: String::new(),
+                finish_reason: None,
             },
         ]);
         assert_eq!(stdout, "", "the amendment was written into the answer");
@@ -2606,6 +2628,7 @@ mod tests {
             },
             Event::Final {
                 output: "reading done".to_string(),
+                finish_reason: None,
             },
         ]);
         // The answer is unchanged except for the newline the notice forced, so
@@ -2679,6 +2702,7 @@ mod tests {
             },
             Event::Final {
                 output: "done\n".to_string(),
+                finish_reason: None,
             },
         ]);
         assert_eq!(stdout, "done\n");

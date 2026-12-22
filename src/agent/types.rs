@@ -231,6 +231,10 @@ pub struct TurnOutcome {
     pub finish_reason: FinishReason,
 }
 
+/// The replies cut at the output limit, one after another, that end a turn
+/// (`max_notes_in_a_row`, `output_limit.zig:15-17` at v0.0.21).
+pub const MAX_CUT_REPLIES: u32 = 3;
+
 /// Why a turn did not complete.
 ///
 /// The `Display` text is what the user sees in the `error` event, so each
@@ -248,8 +252,8 @@ pub enum TurnError {
     /// Two tool calls in one step claimed the same identifier, so their results
     /// could not be told apart.
     DuplicateToolCallId { call_id: String },
-    /// The model hit its output limit while writing a tool call, so the
-    /// arguments may be cut short. They are not run.
+    /// The model hit its output limit while writing a tool call in
+    /// [`MAX_CUT_REPLIES`] replies in a row, though it was told each time.
     ToolCallTruncated { tool: String },
     /// A tool was authorized and then the world it was authorized against
     /// changed before it could run.
@@ -301,8 +305,9 @@ impl fmt::Display for TurnError {
             ),
             Self::ToolCallTruncated { tool } => write!(
                 f,
-                "the model reached its output limit while calling `{tool}`, so the arguments may \
-                 be incomplete and were not run"
+                "the model reached its output limit {MAX_CUT_REPLIES} times in a row before its \
+                 call to `{tool}` was complete, so its calls were not run; continue with a \
+                 follow-up prompt if needed"
             ),
             Self::ToolAuthorityRevoked { tool, detail } => write!(
                 f,

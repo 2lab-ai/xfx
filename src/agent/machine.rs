@@ -46,6 +46,7 @@
 //! *additional* message instead of silently editing something the model has
 //! already read.
 
+use std::borrow::Cow;
 use std::io;
 use std::path::PathBuf;
 use std::task::Poll;
@@ -67,8 +68,15 @@ use crate::workspace::ProjectContext;
 
 use super::types::{
     NoJournal, StepCheck, StepCompaction, StepCompactor, TurnError, TurnJournal, TurnOutcome,
-    TurnRequest,
+    TurnRequest, MAX_CUT_REPLIES,
 };
+
+/// What the model is told of a call its output limit cut: the first line, which
+/// a person watching reads too, says what happened, and the rest how to go on
+/// (`output_limit_smaller_steps`, `orchestrator.zig:253-254` at v0.0.21).
+const CUT_CALL: &str = "the reply reached its output limit before this call was complete, so xfx \
+     did not run it\nContinue the task in smaller steps: at most one or two edits per reply, and \
+     split a large file or change across several calls.";
 
 /// The first backoff, doubled per failed attempt when the server names no delay.
 ///
@@ -875,6 +883,8 @@ impl TurnMachine {
         let terminal = match &result {
             Ok(outcome) => Event::Final {
                 output: outcome.output.clone(),
+                finish_reason: (outcome.finish_reason == FinishReason::Length)
+                    .then(|| outcome.finish_reason.label()),
             },
             Err(err) => Event::Error {
                 message: err.to_string(),
@@ -907,6 +917,8 @@ impl TurnMachine {
         let mut rebuilt = start == Start::Rebuilt;
         // The first request was measured before the turn opened.
         let mut checked = start == Start::Checked;
+        // Replies in a row that stopped at the output limit.
+        let mut cut_replies = 0;
         loop {
             if self.request.cancel.is_cancelled() {
                 return Err(TurnError::Cancelled);
@@ -1016,6 +1028,10 @@ impl TurnMachine {
             rebuilt = false;
             self.steps += 1;
             self.output.push_str(&completion.text);
+            cut_replies = match completion.finish_reason {
+                FinishReason::Length => cut_replies + 1,
+                _ => 0,
+            };
 
             // A provider failure is terminal whatever else the completion
             // carried; running tools it named would be acting on a step the
@@ -1102,13 +1118,15 @@ impl TurnMachine {
                 };
             }
 
-            // The model ran out of room mid-call, so the arguments it sent may
-            // be a prefix of what it meant. Running a truncated path is worse
-            // than failing (`orchestrator.zig:4581-4586`).
-            if completion.finish_reason == FinishReason::Length {
-                return Err(TurnError::ToolCallTruncated {
-                    tool: completion.tool_calls[0].name.clone(),
-                });
+            // The model ran out of room mid-call. It is told so in place of the
+            // call's result and goes on ([`Completion::settle_cut_calls`]),
+            // until it has done it once too often: then nothing of the reply
+            // runs, and what it said is the turn's last step (`decide`,
+            // `output_limit.zig:56-67` at v0.0.21).
+            if let (MAX_CUT_REPLIES.., Some(cut)) = (cut_replies, completion.tool_calls.last()) {
+                let tool = cut.name.clone();
+                self.partial = completion.text;
+                return Err(TurnError::ToolCallTruncated { tool });
             }
 
             // A steer sent while the calls run waits for their results
@@ -1201,6 +1219,12 @@ impl TurnMachine {
         journal: &mut dyn TurnJournal,
     ) -> Result<(), TurnError> {
         let registry = Registry::builtin();
+        let mut settled = Cow::Borrowed(completion);
+        let cut = match completion.finish_reason {
+            FinishReason::Length => settled.to_mut().settle_cut_calls(),
+            _ => Vec::new(),
+        };
+        let completion = settled.as_ref();
 
         // A result correlates to a call by id, so two calls sharing one id
         // cannot both be answered. Ids already in the prompt count too: the
@@ -1302,6 +1326,7 @@ impl TurnMachine {
             // error is still mapped rather than unwrapped, because a panic in a
             // turn would lose the terminal event the caller is owed.
             let result = match spec {
+                _ if cut.contains(&call.id) => crate::tools::ToolResult::failure(CUT_CALL),
                 Some(_) => registry
                     .execute(call, &self.request.tools)
                     .map_err(|err| TurnError::ToolCallUnsupported { tool: err.name })?,

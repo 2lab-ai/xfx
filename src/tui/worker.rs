@@ -2746,7 +2746,9 @@ impl Runtime {
         let entry = self.selector.entry(self.selector.model());
         let mut size = Size::of(
             self.context_window(),
-            entry.and_then(|entry| entry.facts.max_output),
+            self.output_ceiling()
+                .map(u64::from)
+                .or_else(|| entry.and_then(|entry| entry.facts.max_output)),
             compact::DEFAULT_PERCENT,
         );
         size.fixed = Some(self.fixed_tokens.load(Ordering::Relaxed)).filter(|fixed| *fixed > 0);
@@ -2769,6 +2771,16 @@ impl Runtime {
                     .then(|| crate::provider::model::gateway_context_window(self.model()))
                     .flatten()
             })
+    }
+
+    /// The most output this session's requests ask for, where xfx names it: on
+    /// llmux, whose catalog publishes no model's ceiling and whose wire takes
+    /// no request without one ([`crate::llmux::protocol::ceiling`]). The same
+    /// number is the room [`Self::compaction_size`] keeps for the answer, so a
+    /// request the size lets through fits the window with its answer.
+    fn output_ceiling(&self) -> Option<u32> {
+        (self.config.provider == ProviderId::Llmux)
+            .then(|| crate::llmux::protocol::ceiling(self.context_window()))
     }
 
     /// The provider's count of the conversation's last measured request, while
@@ -3066,9 +3078,9 @@ impl Runtime {
             reasoning: self.settings.effort.for_request(entry),
             fast: !ultrafast && self.settings.fast && entry.is_some_and(|entry| entry.facts.fast),
             ultrafast,
-            // A turn's answer is never capped; only a title's is
-            // (`crate::tui::titles::options`).
-            max_output_tokens: None,
+            // On the Gateway a turn's answer is never capped; only a title's
+            // is (`crate::tui::titles::options`).
+            max_output_tokens: self.output_ceiling(),
         })
     }
 
@@ -4231,6 +4243,7 @@ async fn compact_conversation(
             model: &model,
             fallback: state.config.provider == ProviderId::Gateway,
             efforts: &efforts,
+            max_output_tokens: state.output_ceiling(),
             spent: &spent,
             // Between turns there is no request to follow
             // (`app_agent_runtime.zig:1112-1129`).
@@ -4910,8 +4923,7 @@ impl crate::agent::StepCompactor for TurnCompactor {
             }
             return Ok(None);
         }
-        // Upstream's line, field for field (`orchestrator.zig:7323-7339`). xfx's
-        // requests ask for no output limit.
+        // Upstream's line, field for field (`orchestrator.zig:7323-7339`).
         let has_images = check.request.images.is_some();
         compaction_trace::info(
             context,
@@ -4920,7 +4932,7 @@ impl crate::agent::StepCompactor for TurnCompactor {
                 "decision=compact overflow={} request_bytes={} estimated_tokens={estimated} \
                  text_tokens={} has_images={has_images} image_baseline={} \
                  prior_input_tokens={} usable_tokens={} compact_at_tokens={} \
-                 compact_at_percent={} max_output_tokens=null",
+                 compact_at_percent={} max_output_tokens={}",
                 check.overflow,
                 check.request.bytes,
                 check.request.text_tokens,
@@ -4928,7 +4940,8 @@ impl crate::agent::StepCompactor for TurnCompactor {
                 compaction_trace::any(applicable.map(|calibration| calibration.exact)),
                 compaction_trace::any(size.usable),
                 compaction_trace::any(size.compact_at),
-                compact::DEFAULT_PERCENT
+                compact::DEFAULT_PERCENT,
+                compaction_trace::any(self.options.max_output_tokens)
             ),
         );
         let planned = match check.journal.state() {
@@ -5001,6 +5014,7 @@ impl crate::agent::StepCompactor for TurnCompactor {
                 model: &self.model,
                 fallback: self.fallback,
                 efforts: &efforts,
+                max_output_tokens: self.options.max_output_tokens,
                 spent: &self.spent,
                 // After a refusal the conversation no longer fits
                 // (`orchestrator.zig:7390-7393`).
@@ -13289,6 +13303,46 @@ mod tests {
             state.request_options(),
             Err(ULTRAFAST_UNAVAILABLE.to_string())
         );
+    }
+
+    #[test]
+    fn what_a_llmux_request_asks_for_and_what_its_prompt_may_use_share_one_window() {
+        let (_home, _workspace, mut state) = recording();
+        state.config.provider = ProviderId::Llmux;
+        let mut planned = |window: Option<u64>| {
+            let row = crate::provider::model::CatalogEntry {
+                id: state.model().to_string(),
+                aliases: Vec::new(),
+                name: None,
+                efforts: Vec::new(),
+                max_context: window,
+                facts: crate::provider::model::ModelFacts::default(),
+            };
+            state
+                .selector
+                .set_catalog_for_test(CatalogState::Loaded(vec![row]));
+            let options = state.request_options().expect("no Ultra");
+            (options.max_output_tokens, state.compaction_size().usable)
+        };
+        for (window, asked) in [
+            (1_000_000, 64_000),
+            (256_000, 64_000),
+            (200_000, 50_000),
+            (32_000, 8_000),
+            (12_000, 3_000),
+        ] {
+            assert_eq!(
+                planned(Some(window)),
+                (Some(asked), Some(window as usize - asked as usize)),
+                "a {window} window"
+            );
+        }
+        // A window nobody published: the whole ceiling, and no room to plan.
+        assert_eq!(planned(None), (Some(64_000), None));
+        // The Gateway is asked for nothing, as before.
+        state.config.provider = ProviderId::Gateway;
+        let options = state.request_options().expect("no Ultra");
+        assert_eq!(options.max_output_tokens, None);
     }
 
     #[test]
