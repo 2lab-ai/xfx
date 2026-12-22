@@ -8502,8 +8502,8 @@ fn a_request_that_fails_goes_again_until_it_is_answered_and_the_screen_says_so()
     on_screen(
         &session,
         SIZE,
-        &["\u{21bb} Restarted the answer", "MARKER-WHOLE"],
-        &["MARKER-HALF", "retrying"],
+        &["MARKER-WHOLE"],
+        &["MARKER-HALF", "Restarted the answer", "retrying"],
     );
     wait_for_conclusions(&sandbox, 1);
 

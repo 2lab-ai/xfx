@@ -2369,7 +2369,7 @@ fn commit_document(
     while let Some(landed) = shell.emit_document_front(|append| {
         // Finished rows go only while the screen holds every one of them.
         if append.takes_back() && u32::try_from(append.release).is_ok_and(|rows| rows > document) {
-            return Landed::All;
+            return Landed::Kept;
         }
         let before = geometry.floated(document);
         let reached = document.saturating_add(u32::try_from(append.scroll).unwrap_or(u32::MAX));
@@ -4722,17 +4722,17 @@ mod tests {
             .position(|row| row.contains("question"))
             .unwrap_or_else(|| panic!("no card: {screen:#?}"));
         assert_eq!(
-            shown[card + 1..card + 5],
-            ["", "  \u{21bb} Restarted the answer", "", "  WHOLE answer"],
+            shown[card + 1..card + 3],
+            ["", "  WHOLE answer"],
             "{screen:#?}"
         );
         assert!(
             !shown.iter().any(|row| row.contains("half row")),
             "{screen:#?}"
         );
-        assert_eq!(shown[card + 5], "", "{screen:#?}");
+        assert_eq!(shown[card + 3], "", "{screen:#?}");
         assert!(
-            shown[card + 6].contains("0s"),
+            shown[card + 4].contains("0s"),
             "rows stand between the answer and its summary: {screen:#?}"
         );
     }

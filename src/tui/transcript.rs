@@ -333,6 +333,9 @@ fn kinds_of(kind: DocumentRow, count: usize) -> Vec<DocumentRow> {
 #[derive(Debug)]
 pub(crate) enum Landed<E> {
     All,
+    /// Finished rows were to go ([`Append::takes_back`]) and the screen no
+    /// longer holds them all: none was touched, and the operation is done.
+    Kept,
     None(E),
     Prefix(E),
 }
@@ -541,6 +544,9 @@ enum Op {
     Anchor,
     /// It is ([`Transcript::queue_take_back`]).
     TakeBack,
+    /// A line of the answer's own, and a blank row under it, when what was to
+    /// be taken back stayed ([`Transcript::kept`]).
+    IfKept(String),
     /// Lines from here on are rows of this kind ([`Transcript::queue_kind`]).
     /// Queued only at a line boundary, like a gutter.
     Kind(DocumentRow),
@@ -649,6 +655,8 @@ pub(crate) struct Transcript {
     /// terminal took; `None` when nothing says, before the first and once the
     /// screen has changed width, which re-wrapped them.
     since_anchor: Option<usize>,
+    /// Whether the rows the last [`Op::TakeBack`] was for are still there.
+    kept: bool,
     /// Whether a block is open once **everything queued** has landed -- the
     /// enqueue-side projection of [`Self::block`], for the reason
     /// [`Self::open`] is one.
@@ -750,6 +758,7 @@ impl Transcript {
             block: false,
             block_frozen: 0,
             since_anchor: None,
+            kept: false,
             block_open: false,
             staged: None,
             kept_rows: RefCell::default(),
@@ -901,21 +910,21 @@ impl Transcript {
         self.queue.push_back(Op::Anchor);
     }
 
-    /// Queues taking back every row written since the last anchor, and says
-    /// that it asks for something.
+    /// Queues taking back every row written since the last anchor, and
+    /// `or_say`, a line indented as an answer's is, for when they stay.
     ///
     /// **The one write that reaches a finished row**, and it is held to what a
     /// block that shrinks is: the rows are the document's last, they are
     /// written blank where they are, and the band moves up over them. Rows that
     /// have left the screen are the terminal's for good, so when one of these
     /// has, all of them stay ([`Append::takes_back`]).
-    pub(crate) fn queue_take_back(&mut self) -> bool {
+    pub(crate) fn queue_take_back(&mut self, or_say: String) {
         if self.open {
             self.queue_end_line();
         }
         self.queue.push_back(Op::TakeBack);
+        self.queue.push_back(Op::IfKept(or_say));
         self.blank = true;
-        true
     }
 
     /// Queues the open block as it now stands, and says whether it asks for
@@ -1125,6 +1134,11 @@ impl Transcript {
                 self.commit(prepared);
                 Some(Ok(()))
             }
+            Landed::Kept => {
+                self.commit(prepared);
+                self.kept = true;
+                Some(Ok(()))
+            }
             // Nothing reached the terminal, so nothing here may move: the
             // operation is still owed and the candidate built for a screen that
             // refused it is simply dropped.
@@ -1164,6 +1178,18 @@ impl Transcript {
                 Some(self.unchanged(Append {
                     rows: vec![String::new(); gone],
                     release: gone,
+                    ..Append::nothing()
+                }))
+            }
+            Op::IfKept(_) if !self.kept => Some(self.unchanged(Append::nothing())),
+            Op::IfKept(line) => {
+                // Indented as [`Gutter::Indent`] is.
+                let line = format!("  {line}");
+                let rows = vec![ellipsized(&line, self.cols), String::new()];
+                Some(self.unchanged(Append {
+                    scroll: rows.len(),
+                    kinds: kinds_of(self.kind, rows.len()),
+                    rows,
                     ..Append::nothing()
                 }))
             }
@@ -1403,6 +1429,10 @@ impl Transcript {
     /// Adopts a candidate the terminal took, and drops the operation it came
     /// from.
     fn commit(&mut self, prepared: Prepared) {
+        if matches!(self.queue.front(), Some(Op::TakeBack)) {
+            // Nobody knows how many they are now, so none went.
+            self.kept = self.since_anchor.is_none();
+        }
         self.since_anchor = match self.queue.front() {
             Some(Op::Anchor | Op::TakeBack) => Some(0),
             // A block that shrank gave rows back.

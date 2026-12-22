@@ -10900,18 +10900,22 @@ impl Shell {
             Edge::Cut => {}
             Edge::Restarts => {
                 let last = self.half == Half::Last;
-                if last && self.transcript.queue_take_back() {
-                    self.owed();
-                }
-                // Under the half answer when it stays, in its place when it
-                // goes -- and gone with the next half when this one is cut too.
                 self.half = Half::Unwritten;
                 let said = format!("{}\n", crate::output::RESTARTED);
                 // The record holds the half, which seldom ends its line.
                 self.full
                     .presented(&markdown::Event::Text(format!("\n\n{said}\n")));
-                self.write_prose(&said);
-                self.close_prose();
+                if last {
+                    // The whole answer stands in the place of the half and
+                    // needs no word -- unless the half could not be taken
+                    // away, which only the write itself knows.
+                    self.transcript
+                        .queue_take_back(crate::output::RESTARTED.to_string());
+                    self.owed();
+                } else {
+                    self.write_prose(&said);
+                    self.close_prose();
+                }
             }
         }
     }
@@ -30164,21 +30168,18 @@ mod tests {
     }
 
     #[test]
-    fn a_half_answer_is_replaced_by_the_whole_one_under_a_line_that_says_so() {
+    fn a_half_answer_is_replaced_by_the_whole_one_and_nothing_else_is_said() {
+        // As fx v0.0.21 shows it (`retry-resend`, `answered`): the record has
+        // the half and the line, and the document the answer alone.
         let document = restarted("half an ans", |_| {});
         assert!(
-            !document.iter().any(|row| row.contains("half an ans")),
+            !document
+                .iter()
+                .any(|row| row.contains("half an ans") || row.contains("Restarted")),
             "{document:?}"
         );
-        let line = document
-            .iter()
-            .position(|row| row == "  \u{21bb} Restarted the answer")
-            .unwrap_or_else(|| panic!("nothing says the answer started over: {document:?}"));
-        assert_eq!(
-            document[line + 1..line + 3],
-            ["", "  WHOLE"],
-            "{document:?}"
-        );
+        // In the half's own place, so nothing stands where it was.
+        assert_eq!(document[..2], ["  WHOLE", ""], "{document:?}");
     }
 
     #[test]
@@ -30223,15 +30224,7 @@ mod tests {
             .map(|row| row.trim())
             .filter(|row| row.contains("answer") || row.contains("half") || row.contains("again"))
             .collect();
-        assert_eq!(
-            shown,
-            [
-                "FIRST answer",
-                "\u{21bb} Restarted the answer",
-                "SECOND answer"
-            ],
-            "{document:?}"
-        );
+        assert_eq!(shown, ["FIRST answer", "SECOND answer"], "{document:?}");
     }
 
     #[test]
