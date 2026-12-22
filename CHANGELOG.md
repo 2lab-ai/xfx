@@ -35,6 +35,13 @@ This release hardens the terminal agent runtime and completes the security/toolc
   input or stops making progress, and say which it was.
 - A read or an edit of a file that is not there names up to five close names in
   the same folder.
+- The model is told how to work and where: xfx's own short instructions, then the
+  folder, platform, date, git branch, permission mode and model as they are now.
+- `~/.xfx/AGENTS.md` holds your standing instructions for every project. Only it
+  or the conversation can ask for a commit, a push or a pull request; a project's
+  file cannot. xfx reads it when nobody else can write to it, and never makes it.
+- `/status` and `xfx status` say how large the instructions are, and why your own
+  file was left out when it was.
 
 ### Fixed
 

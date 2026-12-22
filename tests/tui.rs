@@ -13495,6 +13495,7 @@ fn compact_replaces_the_older_turn_in_every_later_request_and_a_resume_keeps_it(
     script.push(Reply::Sse(content_only(&[NOTES])));
     script.push(Reply::Sse(content_only(&["MARKER-THREE"])));
     script.push(Reply::Sse(content_only(&["MARKER-FOUR"])));
+    script.push(Reply::Sse(content_only(&["MARKER-FIVE"])));
     let gateway = FakeGateway::start(script);
     let sandbox = Sandbox::new();
     support::sandbox::with_notes(&sandbox);
@@ -13637,6 +13638,23 @@ fn compact_replaces_the_older_turn_in_every_later_request_and_a_resume_keeps_it(
     );
     assert_eq!(checkpoints(&sandbox).len(), 1);
     wait_for_conclusions(&sandbox, 4);
+
+    // xfx's own text and the context block are ahead of the conversation in
+    // every one of its requests: the first, the compacted, the resumed, and
+    // the one that starts over.
+    second.type_bytes(b"/clear\r");
+    second.type_bytes(b"fifth question\r");
+    second.wait_for("MARKER-FIVE");
+    let requests = gateway.requests();
+    assert_eq!(user_messages(&requests[6].json()), ["fifth question"]);
+    for at in [0, 1, 2, 4, 5, 6] {
+        let told = system_messages(&requests[at].json());
+        // The MCP servers' block stands between them.
+        assert_eq!(told.len(), 3, "request {at}: {told:#?}");
+        assert!(told[0].starts_with("You are xfx, "), "{}", told[0]);
+        assert!(told[2].starts_with("<xfx-context>\n"), "{}", told[2]);
+    }
+    wait_for_conclusions(&sandbox, 5);
     second.type_bytes(b"/quit\r");
     assert_eq!(second.wait_exit().code(), Some(0));
 }
@@ -14055,8 +14073,8 @@ fn a_turn_whose_tool_result_reaches_the_compaction_point_is_compacted_before_its
     // (`orchestrator.zig:7286-7322`): the second turn opens under the point,
     // its read takes the next request past it, and the turns before it are
     // compacted between the read and that request. 16K window, 4K output:
-    // 12K usable, of which the instructions and tools are about 4K, so the
-    // conversation compacts at about 6.6K. The first answer carries no count,
+    // 12K usable, of which the instructions and tools are about 4.5K, so the
+    // conversation compacts at about 6K. The first answer carries no count,
     // so the estimate alone measures.
     use support::fake_gateway::{content_only, finish, sse_body, tool_call, Reply};
     let line = "evidence ".repeat(25);
@@ -14370,8 +14388,8 @@ fn llmuxs_count_of_a_gpt_turn_says_when_the_next_request_is_compacted() {
 
 #[test]
 fn long_instructions_do_not_compact_every_turn_and_the_window_is_still_never_passed() {
-    // 12K usable, of which the project's instructions and the tools take
-    // about 10K. That is past 80% of the whole on its own, so measured whole
+    // 12K usable, of which the instructions -- the project's and xfx's own --
+    // and the tools take about 10K. That is past 80% of the whole on its own, so measured whole
     // every turn compacted a conversation of a few words. Measured as `due`
     // measures it (`window.zig:128-141` at v0.0.21) the conversation may fill
     // 80% of the 2K left; a read that takes it past that is compacted before
@@ -14388,7 +14406,7 @@ fn long_instructions_do_not_compact_every_turn_and_the_window_is_still_never_pas
     ])
     .with_catalog(small_window());
     let sandbox = Sandbox::new();
-    std::fs::write(sandbox.workspace.join("AGENTS.md"), lines_of_evidence(120))
+    std::fs::write(sandbox.workspace.join("AGENTS.md"), lines_of_evidence(107))
         .expect("write the instructions");
     std::fs::write(sandbox.workspace.join("big.txt"), lines_of_evidence(40))
         .expect("write the fixture");
@@ -14559,13 +14577,14 @@ F1 (T3): MARKER-HANDOFF-77 the files are evidence\n";
         Reply::Sse(content_only(&["MARKER-ANSWER"])),
         Reply::Sse(content_only(&["MARKER-NEXT"])),
     ])
-    // A thousand tokens more than `small_window`: the TUI's requests carry
-    // the three MCP meta-tools (about 800 tokens by the estimate), and the
-    // notes must still fit after the conversation they follow.
+    // 1,700 tokens more than `small_window`: the TUI's requests carry the
+    // three MCP meta-tools (about 800 tokens by the estimate) and xfx's own
+    // text with the context block (about 700), and the notes must still fit
+    // after the conversation they follow.
     .with_catalog(serde_json::json!({"object": "list", "data": [
         {"id": "zai/glm-5.2", "type": "language", "owned_by": "zai",
          "released": 1_700_000_000, "tags": ["tool-use"],
-         "context_window": 17_000, "max_tokens": 4_000},
+         "context_window": 17_700, "max_tokens": 4_000},
     ]}));
     let sandbox = Sandbox::new();
     // 49 lines each: the third read takes the request past the point and
