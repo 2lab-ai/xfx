@@ -441,7 +441,7 @@ pub struct Screen<'a> {
     pub outstanding: usize,
     /// What the document was given, in its order.
     pub timeline: &'a [Entry],
-    /// The `* network:` records, one per provider request a turn settled.
+    /// The `» network:` records, one per provider request a turn settled.
     pub network: &'a [Entry],
 }
 
@@ -1108,7 +1108,7 @@ fn session_title(out: &mut String, title: &TitleTrace) {
 }
 
 /// `## Network Calls` (`writeNetworkCallsSummary`, `app_commands.zig:3005-3126`):
-/// the full transcript's `* network:` records, one line each.
+/// the full transcript's `» network:` records, one line each.
 fn network_calls(out: &mut String, records: &[Entry]) {
     out.push_str("\n## Network Calls\n");
     if records.is_empty() {
@@ -3595,7 +3595,7 @@ pub(crate) mod tests {
                 NOW + 3,
                 "semantic notice",
                 &[
-                    "* network: provider: gateway \u{b7} model: m \u{b7} 5ms",
+                    "» network: provider: gateway \u{b7} model: m \u{b7} 5ms",
                     "  finish: stop",
                 ],
                 false,
@@ -3649,7 +3649,7 @@ pub(crate) mod tests {
              m \u{b7} 9ms failed: unauthorized",
             "- notice [2026-10-07T03:12:45.125Z] \u{2717} command: Unknown command. Try /help.",
             "calls=2 ok=1 refused=1",
-            "[2026-10-07T03:12:45.126Z] * network: provider: gateway \u{b7} model: m \u{b7} \
+            "[2026-10-07T03:12:45.126Z] » network: provider: gateway \u{b7} model: m \u{b7} \
              5ms finish: stop",
             "ansi stripped; only obvious secrets masked",
             "[2026-10-07T03:12:45.123Z] user",

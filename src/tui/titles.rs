@@ -747,7 +747,7 @@ impl TitleDesk {
     /// `## Network Calls` lists them beside the turns' (`writeNetworkCallsSummary`,
     /// `app_commands.zig:3005-3030`, over the ring every model call is recorded
     /// in -- the title's among them, `session_title_generation.zig:161` through
-    /// `gateway_step.zig:144`): each as the turns' `* network:` record reads,
+    /// `gateway_step.zig:144`): each as the turns' `» network:` record reads,
     /// under the moment it started. Never in the full transcript: upstream's
     /// title call reports no event (`ignoreEvent`, `:181`).
     pub(crate) fn calls(&self) -> Vec<crate::trace::Entry> {
@@ -1369,7 +1369,7 @@ mod tests {
     fn a_question_records_its_request_as_a_turns_network_record_would() {
         // Upstream's ring records the title's model call with the turns'
         // (`gateway_step.zig:72`, `:144`), so `/trace` lists it: here as the
-        // turns' `* network:` record reads (`network_record`).
+        // turns' `» network:` record reads (`network_record`).
         let (_, refused, _) = asked_and_recorded(
             "HTTP/1.1 500 Internal Server Error\r\ncontent-length: 4\r\nconnection: close\r\n\r\nbusy"
                 .to_string(),
@@ -1429,7 +1429,7 @@ mod tests {
         assert_eq!(
             calls[0].rows,
             [
-                "⚠ network: provider: gateway \u{b7} model: openai/gpt-5.6-luna \u{b7} 12ms",
+                "! network: provider: gateway \u{b7} model: openai/gpt-5.6-luna \u{b7} 12ms",
                 "  failed: server_error"
             ]
         );

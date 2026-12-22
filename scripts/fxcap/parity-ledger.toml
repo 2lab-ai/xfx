@@ -169,8 +169,8 @@ source = ["docs/parity.md:107", ".prd/tui-phase6/research/transcript-tables-and-
 
 [[normalization]]
 id = "network-ms"
-fx = '^(\* network: .* · )\d+ms$|^(  (?:<date> )?X{8} · [\w./:-]+(?: via [^·\n]+)? · )(?:\d+\.\d s|\d+m \d+s|\d+h \d+m)(?= · (?:in \d|out \d|recovered on try \d|no gen ID returned|gen_))'
-xfx = '^(\* network: .* · )\d+ms$|^(  (?:<date> )?X{8} · [\w./:-]+(?: via [^·\n]+)? · )(?:\d+\.\d s|\d+m \d+s|\d+h \d+m)(?= · (?:in \d|out \d|recovered on try \d|no gen ID returned|gen_))'
+fx = '^([*»] network: .* · )\d+ms$|^(  (?:<date> )?X{8} · [\w./:-]+(?: via [^·\n]+)? · )(?:\d+\.\d s|\d+m \d+s|\d+h \d+m)(?= · (?:in \d|out \d|recovered on try \d|no gen ID returned|gen_))'
+xfx = '^([*»] network: .* · )\d+ms$|^(  (?:<date> )?X{8} · [\w./:-]+(?: via [^·\n]+)? · )(?:\d+\.\d s|\d+m \d+s|\d+h \d+m)(?= · (?:in \d|out \d|recovered on try \d|no gen ID returned|gen_))'
 replace = '\1\2<ms>'
 why = "A network record's last field is how long that run's request took against the fake gateway. Ctrl+O shows a settled model call after its clock (full_transcript_metadata.zig:41-48,104-121@1da8221ca). Only its duration varies. Keep model, route, tokens, attempt, generation ID and outcome."
 source = [".prd/tui-phase4/receipts/f5/README.md:38", ".prd/tui-phase6/research/transcript-tables-and-questions.md:61-64"]
@@ -224,8 +224,8 @@ class = "user-decision"
 pins = ["c1db919"]
 scenarios = ["provider*"]
 snaps = ["*"]
-fx_row = '^\s+(?:codex|grok)(?: · current)?$|^\s+(?:oauth|api-key)(?: · current)?$|Codex subscription|Codex needs a subscription login|^\* auth: Switched credential to |\bgpt-5\.6-sol\b|^auto · grok-4\.7$|^┃ /provider co(?:dex)?$'
-xfx_row = '^\s+llmux(?: · current)?$|\bllmux\b|^\* provider: Already using Vercel AI Gateway\.$|^(?:run `xfx setup` · )?auto · model-a\b|^┃ /provider ll(?:mux)?$'
+fx_row = '^\s+(?:codex|grok)(?: · current)?$|^\s+(?:oauth|api-key)(?: · current)?$|Codex subscription|Codex needs a subscription login|^[*»] auth: Switched credential to |\bgpt-5\.6-sol\b|^auto · grok-4\.7$|^┃ /provider co(?:dex)?$'
+xfx_row = '^\s+llmux(?: · current)?$|\bllmux\b|^[*»] provider: Already using Vercel AI Gateway\.$|^(?:run `xfx setup` · )?auto · model-a\b|^┃ /provider ll(?:mux)?$'
 reason = "fx's Codex and Grok subscription providers and the Gateway's credential column (OAuth or API key) are the gated sign-in. The provider scenarios switch fx to Codex (or start it on Grok) where they switch xfx to llmux, its stand-in, and type each product's provider: so the picker's rows after the first, the query, the switch notices, the refusal for a missing credential, the footer's model and window and the Return on the Gateway (fx's credential column, xfx's `Already using`) are each the sign-in's. The first row's label is not: see the cause `provider-label`."
 owner = "user decision Codex/Grok sign-in (#88)"
 resolution = "#88 answered: Codex and Grok providers and the credential column built, or refused for good"
@@ -610,7 +610,7 @@ owner = "V1-FORK"
 scenarios = ["p5-effort-fork-fork*", "p5-ctrlo-fork"]
 snaps = ["*"]
 fx_row = '^Fork \d+  |^ +\d+  \S|^ +Fork at this exact point$|^» session forked: |^Resume the original session with:$|^xfx --resume <session-id>$'
-xfx_row = '^Fork \d+  |^\* session forked: |^original session xfx --resume '
+xfx_row = '^Fork \d+  |^[*»] session forked: |^original session xfx --resume '
 why = "The menu numbers its prompts and ends with a row for the end of the session, and the notice of a fork and the line that names the original session have another form."
 
 [[cause]]
@@ -629,7 +629,7 @@ owner = "V1-FORK"
 scenarios = ["rename", "rename-midturn", "titles-rename"]
 snaps = ["*"]
 fx_row = '^» session: (?:nothing to name yet: |naming the session |renamed to )'
-xfx_row = '^✗ usage: /rename <title>$|^\* session: renamed to '
+xfx_row = '^✗ usage: /rename <title>$|^[*»] session: renamed to '
 why = "What /rename answers with no title, and the mark of its notice."
 
 [[cause]]
@@ -666,8 +666,38 @@ owner = "V1-COPY"
 scenarios = ["*"]
 snaps = ["*"]
 fx_row = ' (?:Copied to clipboard\.|No assistant reply to copy\.|Copy target not found\. .*)$'
-xfx_row = '^\* clipboard: '
+xfx_row = '^[*»] clipboard: '
 why = "fx says what /copy did at the right of the footer for a moment. xfx writes a notice into the transcript."
+
+[[cause]]
+id = "v21-plain-note"
+kind = "unit"
+owner = "unowned (V1-NOTICE moved the changed settings; these answers are left)"
+scenarios = ["*"]
+snaps = ["*"]
+fx_row = ' {4}(?:no pending images|cleared pending images|reading clipboard|failed to paste clipboard image: \S+|That edit exceeds the .* limit and was not applied\.|Input that arrived right after the paste was ignored\.|nothing to fork yet|\S+ is (?:un)?available (?:until|once) .*)$'
+xfx_row = '^[*»!✗] (?:images: (?:no pending images|cleared pending images|failed to paste clipboard image: )|input: |session: (?:nothing to fork yet|\S+ is (?:un)?available ))'
+why = "fx says some other answers at the right of the status line too, without a topic (`showOn`, src/core/output/status_note.zig:89@1790ba8e6). xfx writes a notice into the transcript, so every row under it stands lower."
+
+[[cause]]
+id = "v21-image-limit"
+kind = "decision"
+owner = "xfx shrinks no picture (docs/parity.md `/image`)"
+scenarios = ["image"]
+snaps = ["*"]
+fx_row = '^✗ images: Image #\d+ \(\S+\) is \S+ MiB, more than a model takes|^  copy, so xfx did not attach it\. Attach a smaller copy\.$'
+xfx_row = '^✗ images: Image #\d+ \(\S+\) is \S+ MiB, more than the 20 MiB xfx reads|^  copy\.$'
+why = "fx shrinks a picture up to 64 MiB and says why it could not (src/core/images/image_attachments.zig:387@1790ba8e6). xfx shrinks none, so its sentence names its own 20 MiB limit."
+
+[[cause]]
+id = "v21-hint-cut"
+kind = "unit"
+owner = "unowned (the status line's own segments)"
+scenarios = ["p5-effort-fork-effort-menu"]
+snaps = ["level-bogus"]
+fx_row = '… effort: '
+xfx_row = ' effort: '
+why = "Beside a long note fx cuts the model line where the room ends (`appendHintCut`, src/ui/footer/input_presentation.zig:861@1790ba8e6). xfx leaves out the whole segment that does not fit."
 
 [[cause]]
 id = "v21-command-words"
@@ -744,7 +774,7 @@ owner = "left out of 1.0 (.prd/09-v1-scope.md): xfx keeps its own skill folders"
 scenarios = ["skills", "skills-*", "p5-slash-*", "p5-mode-case-full"]
 snaps = ["*"]
 fx_row = '^» skills: fx reads skills from |^  fx managed install root: '
-xfx_row = '^\* skills: xfx workspace roots |^  xfx managed install root: |^  compatibility roots '
+xfx_row = '^[*»] skills: xfx workspace roots |^  xfx managed install root: |^  compatibility roots '
 why = "fx reads skills from .fx/skills and .agents/skills and no longer from a bare skills/ or another tool's folder, and says so in /skills path. The fixtures keep each product's skills in its own folder, .fx/skills and .xfx/skills, so every other row is still compared."
 
 [[cause]]
@@ -754,7 +784,7 @@ owner = "V1-MCP"
 scenarios = ["*"]
 snaps = ["*"]
 fx_row = " (?:\\S+ waiting for approval|\\S+ needs attention|\\d+ MCP need attention) · /mcp$|^» mcp: "
-xfx_row = " \\S+ is waiting for approval · /mcp$|^\\* mcp: "
+xfx_row = " \\S+ is waiting for approval · /mcp$|^[*»] mcp: "
 why = "The footer names one server that waits or failed and counts them from two on. xfx has an older sentence."
 
 # Phase 6 evidence precedes historical causes, including K-recover's
@@ -796,7 +826,7 @@ owner = "V1-MENUS"
 scenarios = ["fast-astra", "fast-opus", "fast-unconfirmed", "fast-unsup", "p5-panels-sweep-a"]
 snaps = ["*"]
 fx_row = '^[*»] ultrafast: (?:requested:? (?:on|off)|This model does not come with an Ultrafast mode\.)$|^✗ usage: /ultrafast \[on\|off\|status\]$|^  (?:MARKER-ULTRA-UNCONFIRMED|Ultrafast was requested, but Gateway did not confirm it was served; this response may have used a standard or|lower tier\.)$'
-xfx_row = '^! ultrafast: Ultra mode is unavailable for this model and may increase cost\.$|^\* ultrafast: requested:? (?:on|off)$|^  (?:MARKER-ULTRA-UNCONFIRMED|Ultrafast was requested, but Gateway did not confirm it was served; this response may have used a standard or|lower tier\.)$'
+xfx_row = '^! ultrafast: Ultra mode is unavailable for this model and may increase cost\.$|^[*»] ultrafast: requested:? (?:on|off)$|^  (?:MARKER-ULTRA-UNCONFIRMED|Ultrafast was requested, but Gateway did not confirm it was served; this response may have used a standard or|lower tier\.)$'
 why = "The unconfirmed-tier notice follows the answer in fx and precedes it in xfx. Alignment can move the answer marker alone. The unsupported-model replies also differ (delta-v0.0.20.md:95)."
 
 [[cause]]
@@ -806,7 +836,7 @@ owner = "V1-SLASH"
 scenarios = ["alias", "p5-panels-slash", "p5-panels-sweep-a", "provider", "p5-effort-fork-slash-rank"]
 snaps = ["*"]
 fx_row = '^✗ command: /setup was removed; use /provider$|^✗ command: Unknown command\. Try /help\.$|^┃ /alias build(?: zig build)?$|^  ANSWER-(?:ONE|TWO)\.$'
-xfx_row = '^\* aliases: Aliases are not yet configurable\.$|^  /alias +show alias availability'
+xfx_row = '^[*»] aliases: Aliases are not yet configurable\.$|^  /alias +show alias availability'
 why = "The alias is absent from the fx menu, a bare /alias is unknown, and /setup points to /provider. Alias forms with arguments are prompts on the pinned fx."
 
 [[cause]]
@@ -816,17 +846,17 @@ owner = "V1-SLASH"
 scenarios = ["settings", "settings-scrollback", "settings-toggle"]
 snaps = ["ss-query", "toggle", "off", "usage", "row", "row-off"]
 fx_row = '^✗ usage: /settings$|^ *No settings found[.]$|^Settings 0  '
-xfx_row = '^✗ usage: /settings \[startup-scrollback \[on\|off\]\]$|^\* settings: startup_scrollback: (?:on|off) \(applies on next launch\)$|^  Startup scrollback +off  on$'
+xfx_row = '^✗ usage: /settings \[startup-scrollback \[on\|off\]\]$|^[*»] settings: startup_scrollback: (?:on|off) \(applies on next launch\)$|^  Startup scrollback +off  on$'
 why = "fx refuses the retired setting with bare usage. The xfx menu still supports it. C5-3 owns retirement of the stored key."
 
 [[cause]]
 id = "p6-persistent-scope"
 kind = "unit"
 owner = "V1-SLASH"
-scenarios = ["allowlist", "allowlist2", "allowlist3", "p5-slash-arg-skills", "settings-toggle", "statusline-turn"]
+scenarios = ["allowlist", "allowlist2", "allowlist3", "p5-slash-arg-skills", "settings-toggle", "statusline", "statusline-turn"]
 snaps = ["*"]
 fx_row = '^[*»] (?:collapse tool calls|statusline): saved to global settings \(scope=global\)$|^[*»] allowlist: (?:.*\(scope=(?:workspace|global)\)|(?:workspace|global) persistent allow rules:)|^  global rules are shadowed by workspace settings$'
-xfx_row = '^\* (?:collapse tool calls|statusline): saved to user settings \(scope=user\)$|^\* allowlist: .*\(scope=(?:user|local)\)|^✗ usage: /allowlist \[view '
+xfx_row = '^[*»] (?:collapse tool calls|statusline): saved to user settings \(scope=user\)$|^[*»] allowlist: .*\(scope=(?:user|local)\)|^✗ usage: /allowlist \[view '
 why = "fx accepts workspace and global scopes in place of local and user. Keep each reply and all side effects for comparison."
 
 
@@ -1292,7 +1322,7 @@ owner = "unowned"
 scenarios = ["*"]
 snaps = ["*"]
 fx_row = '^[*»] stats: ansi_bytes=\d+,'
-xfx_row = '^\* stats: ansi_bytes=\d+,'
+xfx_row = '^[*»] stats: ansi_bytes=\d+,'
 xfx = ["src/tui/shell.rs:1863"]
 fx = ["src/core/app/app_commands.zig:1014@c1db9191"]
 why = "`/stats` counts each product's own bytes to the terminal (fx 3499, xfx 2675 for the same screen): equal only if the two wrote the same bytes."
@@ -1578,29 +1608,9 @@ xfx_row = '\\u\{|TAIL|END$|^  ─ fam'
 why = "xfx names a character a terminal draws wider than its count (`\\u{261d}`), so its rows wrap elsewhere. It was approved for v0.0.16 as behaviour that cannot be copied safely, and an approval does not carry to a new pin."
 
 [[cause]]
-id = "v21-status-note"
-kind = "unit"
-owner = "V1-NOTICE"
-scenarios = ["*"]
-snaps = ["*"]
-fx_row = '^(?:auto|ask|full access) · .* (?:fast|ultrafast|sound|statusline|effort|permissions|theme): \S'
-xfx_row = '^\* (?:fast|ultrafast|sound|statusline|effort|permissions|theme): '
-why = "A changed setting is answered at the right of the status line as `topic: value` and goes after 5 s, 8 s when it is a refusal (src/core/output/status_note.zig:16-18@1790ba8e6). xfx writes a notice into the transcript, so every row under it stands lower."
-
-[[cause]]
-id = "v21-notice-mark"
-kind = "unit"
-owner = "V1-NOTICE"
-scenarios = ["*"]
-snaps = ["*"]
-fx_row = '^[»!✗✓i⊘] '
-xfx_row = '^[*⚠!✗✓i⊘] '
-why = "A notice leads with a bold mark in its tone's colour, `»` where it was `*` and `!` where it was `⚠`, and its topic follows in the same colour at normal weight (src/core/shared/types.zig:81-90@1790ba8e6). xfx draws v0.0.20's marks and a bold topic."
-
-[[cause]]
 id = "status-panel-instructions"
 kind = "decision"
-owner = "user decision /status Instructions row: keep it as a lasting difference or drop it"
+owner = "kept (docs/parity.md `/status`): nothing else says what the instructions cost in every request"
 scenarios = ["*"]
 snaps = ["*"]
 xfx_row = '^  Instructions {6}~\d+ tokens'

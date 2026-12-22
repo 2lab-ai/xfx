@@ -335,17 +335,22 @@ impl Paste {
     /// still `#N`.
     #[cfg(test)]
     pub(crate) fn finish(&mut self, draft: usize, retained: usize) -> Pasted {
-        self.finish_with(draft, retained, |_| false)
+        self.finish_with(draft, retained, false, |_| false)
     }
 
     /// [`Self::finish`], with `paths` asked of the text first: a paste it
     /// answers yes for is [`Pasted::Paths`], ahead of the collapse and of its
     /// number, as upstream asks `hasImagePathToken` before
     /// `shouldUsePlaceholder` (`input_paste_runtime.zig:370-377`).
+    ///
+    /// `after_space`: the paste lands right after the space a badge owns, which
+    /// stands for its first one, so everything here is judged without it. A
+    /// paste of that space alone is handed back as it is.
     pub(crate) fn finish_with(
         &mut self,
         draft: usize,
         retained: usize,
+        after_space: bool,
         paths: impl FnOnce(&str) -> bool,
     ) -> Pasted {
         let bytes = match self.capture.take_text(PasteOwner::Composer) {
@@ -354,7 +359,10 @@ impl Paste {
         };
         // Lossy rather than strict: a paste in an encoding this session does
         // not read must not be lost whole to one bad byte.
-        let text = transcript::normalize(&String::from_utf8_lossy(&bytes));
+        let mut text = transcript::normalize(&String::from_utf8_lossy(&bytes));
+        if after_space && text.len() > 1 && text.starts_with(' ') {
+            text.remove(0);
+        }
         if paths(&text) {
             return Pasted::Paths(text);
         }
@@ -552,7 +560,7 @@ mod tests {
             state.byte(*byte);
         }
         assert_eq!(
-            state.finish_with(0, 0, |text| text.ends_with(".png")),
+            state.finish_with(0, 0, false, |text| text.ends_with(".png")),
             Pasted::Paths(long.clone())
         );
         state.begin();

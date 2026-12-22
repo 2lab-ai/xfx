@@ -96,6 +96,10 @@ pub(crate) enum EntityKind {
         /// [`crate::image::token`] of its id: what [`Entities::expand`] puts
         /// where the badge stands.
         token: Arc<str>,
+        /// Whether the space right after the badge is one xfx put there
+        /// (`owns_trailing_separator`, `entity_spans.zig:16-22@1790ba8e6`):
+        /// it stands for the person's own first space and goes with the badge.
+        spaced: bool,
     },
     /// A skill the `$` menu bound (`SkillTokenSpan`, `vercel-labs/fx@c1db9191
     /// src/core/input/registered_entities.zig:12-19`): its name stands in the
@@ -185,6 +189,18 @@ impl Span {
 
     fn is_paste(&self) -> bool {
         matches!(self.kind, EntityKind::Paste { .. })
+    }
+
+    /// Whether the space after this badge is its own ([`EntityKind::Image`]).
+    pub(crate) fn spaced(&self) -> bool {
+        matches!(self.kind, EntityKind::Image { spaced: true, .. })
+    }
+
+    /// From here on the space after this badge, if any, is the person's.
+    pub(crate) fn give_up_space(&mut self) {
+        if let EntityKind::Image { spaced, .. } = &mut self.kind {
+            *spaced = false;
+        }
     }
 }
 
@@ -349,6 +365,9 @@ impl Entities {
             if span.start >= at {
                 span.start = span.start.saturating_add(len);
                 span.end = span.end.saturating_add(len);
+            } else if span.end == at {
+                // Between a badge and its space (`insertSplitsSeparator`).
+                span.give_up_space();
             }
         }
         // **Only when the list changed.** Moving spans changes neither their
@@ -394,6 +413,9 @@ impl Entities {
             if span.start >= end {
                 span.start = span.start.saturating_sub(taken);
                 span.end = span.end.saturating_sub(taken);
+            } else if span.end == start && taken > 0 {
+                // The badge's space went (`deleteTakesSeparator`).
+                span.give_up_space();
             }
         }
         // The index is rebuilt only when a block really went, for the reason
@@ -409,17 +431,41 @@ impl Entities {
     /// `None` is "there is no unit here", which is every ordinary keystroke:
     /// the caller then moves by grapheme as it always did.
     pub(crate) fn step_over(&self, from: usize, direction: Direction) -> Option<usize> {
-        match direction {
-            Direction::Backward => self
-                .spans
-                .iter()
-                .find(|span| span.start < from && from <= span.end)
-                .map(|span| span.start),
-            Direction::Forward => self
-                .spans
-                .iter()
-                .find(|span| span.start <= from && from < span.end)
-                .map(|span| span.end),
+        self.unit(from, direction).map(|span| match direction {
+            Direction::Backward => span.start,
+            Direction::Forward => span.end,
+        })
+    }
+
+    /// The unit [`Self::step_over`] steps over.
+    pub(crate) fn unit(&self, from: usize, direction: Direction) -> Option<&Span> {
+        self.spans.iter().find(|span| match direction {
+            Direction::Backward => span.start < from && from <= span.end,
+            Direction::Forward => span.start <= from && from < span.end,
+        })
+    }
+
+    /// The badge whose own space ends at `at` (`imageWithSeparatorEndingAt`,
+    /// `registered_entities.zig:606-617@1790ba8e6`).
+    pub(crate) fn spaced_before(&self, at: usize) -> Option<&Span> {
+        self.spans
+            .iter()
+            .find(|span| span.end + 1 == at && span.spaced())
+    }
+
+    /// Leaves each badge its space only where `there` still finds one.
+    pub(crate) fn keep_spaces(&mut self, there: impl Fn(usize) -> bool) {
+        for span in &mut self.spans {
+            if span.spaced() && !there(span.end) {
+                span.give_up_space();
+            }
+        }
+    }
+
+    /// Makes that space the person's: it is typed now, so the next is a second.
+    pub(crate) fn claim_space(&mut self, at: usize) {
+        if let Some(span) = self.spans.iter_mut().find(|span| span.end + 1 == at) {
+            span.give_up_space();
         }
     }
 
@@ -504,9 +550,10 @@ impl Entities {
         self.spans
             .iter()
             .map(|span| match &span.kind {
-                EntityKind::Image { image, .. } => {
-                    EntitySnapshot::image(span.start, span.end, Arc::clone(image))
-                }
+                EntityKind::Image { image, spaced, .. } => EntitySnapshot {
+                    spaced: *spaced,
+                    ..EntitySnapshot::image(span.start, span.end, Arc::clone(image))
+                },
                 EntityKind::Skill { .. } => EntitySnapshot {
                     skill: Some(span.kind.clone()),
                     ..EntitySnapshot::new(span.start, span.end, Arc::clone(span.text()), 1)
@@ -532,6 +579,7 @@ impl Entities {
                 (Some(image), _) => EntityKind::Image {
                     token: Arc::clone(snapshot.text()),
                     image: Arc::clone(image),
+                    spaced: snapshot.spaced,
                 },
                 (None, Some(skill)) => skill.clone(),
                 (None, None) => EntityKind::Paste {
@@ -628,6 +676,7 @@ impl Entities {
                     kind: EntityKind::Image {
                         token: Arc::from(crate::image::token(id)),
                         image: Arc::new(renamed),
+                        spaced: span.spaced(),
                     },
                 });
                 continue;
@@ -703,6 +752,8 @@ pub(crate) struct EntitySnapshot {
     /// summary: its bytes by reference, the same ones the prompt that sent it
     /// carried, so a recall brings the image back under a fresh number.
     image: Option<Arc<crate::image::Image>>,
+    /// Whether the space after that badge is its own.
+    spaced: bool,
     /// The skill token, when the run is one: a recall binds the same
     /// directory again, as upstream's history keeps a token's span
     /// (`composer_history.zig:110-125`).
@@ -717,6 +768,7 @@ impl EntitySnapshot {
             text,
             lines,
             image: None,
+            spaced: false,
             skill: None,
         }
     }
@@ -729,6 +781,7 @@ impl EntitySnapshot {
             text: Arc::from(crate::image::token(image.id)),
             lines: 1,
             image: Some(image),
+            spaced: false,
             skill: None,
         }
     }

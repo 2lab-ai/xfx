@@ -10,7 +10,7 @@ fn words(line: &str) -> Vec<String> {
 }
 
 /// What `/mcp <line>` said: each notice, `!` before a warning and `*` before
-/// a neutral one, as the transcript marks them.
+/// a neutral one.
 fn said(runtime: &Arc<McpRuntime>, line: &str) -> Vec<String> {
     handle(runtime, line);
     runtime
