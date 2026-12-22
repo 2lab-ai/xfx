@@ -1306,7 +1306,7 @@ impl TurnMachine {
                     .execute(call, &self.request.tools)
                     .map_err(|err| TurnError::ToolCallUnsupported { tool: err.name })?,
                 None => crate::tools::mcp::call(call, &self.request.tools)
-                    .clipped(self.request.tools.limits().max_output_bytes),
+                    .clipped(&call.name, self.request.tools.limits().max_output_bytes),
             };
 
             events

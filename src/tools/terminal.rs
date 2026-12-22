@@ -36,7 +36,7 @@
 
 use std::io::Read;
 use std::process::{Child, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -45,6 +45,7 @@ use serde_json::Value;
 use crate::gateway::CancelToken;
 use crate::permission::{CommandPlan, CommandRoute, Decided, PolicyDecision, ProposedAction};
 
+use super::head_tail::HeadTail;
 use super::spec::{
     nonblank, object, optional_string, required_string, Activity, InputSchema,
     Outcome as CallOutcome, PermissionKind, Presentation, Property, PropertyKind, ToolContext,
@@ -237,7 +238,9 @@ fn execute_terminal(input: &ToolInput, context: &ToolContext) -> ToolResult {
         .expect("a command authority carries a command plan");
 
     match run(plan, context) {
-        Ok(outcome) => outcome.into_result(plan).with_feedback(feedback),
+        Ok(outcome) => outcome
+            .into_result(plan, context.limits().max_output_bytes)
+            .with_feedback(feedback),
         Err(reason) => ToolResult::failure(format!("terminal could not run the command: {reason}"))
             .with_feedback(feedback),
     }
@@ -304,11 +307,22 @@ struct Outcome {
 }
 
 impl Outcome {
-    fn into_result(self, plan: &CommandPlan) -> ToolResult {
-        let streams = self.streams();
+    /// The command's result in at most `max` bytes. Each stream is given half
+    /// of what the frame leaves, and one that its escaping makes longer than
+    /// that keeps less of its two ends, so the registry's own cut
+    /// ([`ToolResult::clipped`]) never falls inside the frame.
+    fn into_result(self, plan: &CommandPlan, max: usize) -> ToolResult {
         let mut out = String::new();
         out.push_str(&format!("<command>{}</command>\n", framed(plan.command())));
         out.push_str(&format!("<cwd>{}</cwd>\n", framed(plan.display_cwd())));
+        // Twice what is written so far: a timeout's sentence says the command
+        // again.
+        let room = max.saturating_sub(2 * out.len() + FRAME_ROOM) / 2;
+        let streams = format!(
+            "<stdout>\n{}</stdout>\n<stderr>\n{}</stderr>\n",
+            self.stdout.render(room),
+            self.stderr.render(room)
+        );
         match self.ending {
             Ending::Exited(code) => out.push_str(&format!("<exit_code>{code}</exit_code>\n")),
             Ending::Signalled(signal) => out.push_str(&format!("<signal>{signal}</signal>\n")),
@@ -360,7 +374,7 @@ impl Outcome {
                 return result.presenting(out);
             }
         }
-        out.push_str(&self.streams());
+        out.push_str(&streams);
 
         let (detail, outcome) = match self.ending {
             Ending::Exited(code) => (
@@ -381,21 +395,15 @@ impl Outcome {
         // would be the screen claiming a success the command did not have.
         ToolResult::success(out, detail).ending(outcome)
     }
-
-    fn streams(&self) -> String {
-        format!(
-            "<stdout>\n{}</stdout>\n<stderr>\n{}</stderr>\n",
-            self.stdout.render(),
-            self.stderr.render()
-        )
-    }
 }
+
+/// What a result's tags, its status and xfx's own sentences about it take
+/// beside the command and its streams.
+const FRAME_ROOM: usize = 1024;
 
 /// One captured stream, bounded in bytes and in how long xfx waited for it.
 struct Captured {
-    bytes: Vec<u8>,
-    /// How many bytes were produced past the bound.
-    dropped: usize,
+    text: HeadTail,
     /// Whether the stream was still open when xfx stopped waiting.
     stalled: bool,
 }
@@ -428,29 +436,37 @@ fn framed(text: &str) -> String {
 }
 
 impl Captured {
-    /// The stream as the model sees it: the child's own bytes, escaped, then
-    /// xfx's notices about what it did not capture.
+    /// The stream as the model sees it, in at most `max` bytes: the child's
+    /// own bytes, escaped, then xfx's notice about an end it did not see.
     ///
-    /// The notices are appended after the escaping rather than passed through
-    /// it, so they stay xfx's words -- and they contain no tag of their own, so
+    /// A stream past its bound is its two ends, with fx's line between them
+    /// saying how many of the command's bytes are in neither
+    /// (`writePreviewEnvelope`, `vercel-labs/fx@v0.0.21
+    /// src/core/execution/command_runner.zig:3307-3345`). That line and the
+    /// notice are written after the escaping rather than passed through it, so
+    /// they stay xfx's words -- and they contain no tag of their own, so
     /// nothing about them is ambiguous.
-    fn render(&self) -> String {
-        let mut out = framed(&String::from_utf8_lossy(&self.bytes));
-        if !out.is_empty() && !out.ends_with('\n') {
-            out.push('\n');
-        }
-        if self.dropped > 0 {
-            out.push_str(&format!(
-                "... [truncated; {} more bytes were not captured]\n",
-                self.dropped
-            ));
-        }
-        if self.stalled {
-            out.push_str(
-                "... [stream still open; a process outlived the command and xfx stopped waiting]\n",
-            );
-        }
-        out
+    fn render(self, max: usize) -> String {
+        let push = |out: &mut String, text: &str| {
+            out.push_str(&framed(text));
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+        };
+        self.text.fitted(max, |kept| {
+            let mut out = String::new();
+            push(&mut out, &kept.head);
+            if kept.omitted > 0 {
+                out.push_str(&format!("[... {} bytes truncated ...]\n", kept.omitted));
+                push(&mut out, &kept.tail);
+            }
+            if self.stalled {
+                out.push_str(
+                    "... [stream still open; a process outlived the command and xfx stopped waiting]\n",
+                );
+            }
+            out
+        })
     }
 }
 
@@ -1343,8 +1359,7 @@ fn ended(status: std::process::ExitStatus) -> Ending {
 
 /// A stream being read on its own thread, up to a byte bound and a deadline.
 struct Drain {
-    state: Arc<Mutex<Vec<u8>>>,
-    dropped: Arc<AtomicUsize>,
+    state: Arc<Mutex<HeadTail>>,
     finished: Arc<AtomicBool>,
     /// True when there was no stream to read at all.
     absent: bool,
@@ -1365,65 +1380,52 @@ impl Drain {
             }
         }
         let stalled = !self.absent && !self.finished.load(Ordering::Acquire);
-        let bytes = std::mem::take(
+        // What it goes on writing to holds nothing.
+        let text = std::mem::replace(
             &mut *self
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            HeadTail::new(0),
         );
-        Captured {
-            bytes,
-            dropped: self.dropped.load(Ordering::Relaxed),
-            stalled,
-        }
+        Captured { text, stalled }
     }
 }
 
-/// Reads `source` on a thread, keeping at most `limit` bytes and counting the
-/// rest.
+/// Reads `source` on a thread, keeping at most `limit` bytes of its two ends
+/// and counting the rest.
 ///
 /// Reading continues past the bound rather than stopping: a child whose pipe
 /// fills up blocks forever, which would turn "too much output" into "hangs until
-/// the timeout". The bytes past the bound are counted and discarded.
+/// the timeout" -- and what a command prints last is what it was run for.
 fn drain<R: Read + Send + 'static>(source: Option<R>, limit: usize) -> Drain {
-    let state = Arc::new(Mutex::new(Vec::new()));
-    let dropped = Arc::new(AtomicUsize::new(0));
+    let state = Arc::new(Mutex::new(HeadTail::new(limit)));
     let finished = Arc::new(AtomicBool::new(false));
     let Some(mut source) = source else {
         return Drain {
             state,
-            dropped,
             finished,
             absent: true,
         };
     };
 
     let thread_state = Arc::clone(&state);
-    let thread_dropped = Arc::clone(&dropped);
     let thread_finished = Arc::clone(&finished);
     std::thread::spawn(move || {
         let mut buffer = [0u8; 8 * 1024];
         loop {
             match source.read(&mut buffer) {
                 Ok(0) | Err(_) => break,
-                Ok(read) => {
-                    let mut kept = thread_state
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    let room = limit.saturating_sub(kept.len());
-                    let take = room.min(read);
-                    kept.extend_from_slice(&buffer[..take]);
-                    if read > take {
-                        thread_dropped.fetch_add(read - take, Ordering::Relaxed);
-                    }
-                }
+                Ok(read) => thread_state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(&buffer[..read]),
             }
         }
         thread_finished.store(true, Ordering::Release);
     });
     Drain {
         state,
-        dropped,
         finished,
         absent: false,
     }
@@ -1489,47 +1491,59 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_bounded_stream_says_how_much_it_dropped() {
-        let captured = Captured {
-            bytes: b"kept".to_vec(),
-            dropped: 7,
-            stalled: false,
-        };
-        let rendered = captured.render();
-        assert!(rendered.starts_with("kept\n"), "{rendered}");
-        assert!(
-            rendered.contains("... [truncated; 7 more bytes were not captured]"),
-            "{rendered}"
-        );
+    /// A stream `text` came from, read to its end under `limit`.
+    fn captured(text: &str, limit: usize) -> Captured {
+        let source = std::io::Cursor::new(text.as_bytes().to_vec());
+        drain(Some(source), limit).collect(Instant::now() + Duration::from_secs(60))
+    }
 
-        let complete = Captured {
-            bytes: b"all\n".to_vec(),
-            dropped: 0,
-            stalled: false,
-        };
-        assert_eq!(complete.render(), "all\n");
+    #[test]
+    fn a_stream_past_its_bound_is_its_two_ends_and_what_is_in_neither() {
+        // The end a cut leaves starts at a line, an eighth of the bound after
+        // the last bytes held: 8 of 64 here.
+        let printed = "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten\n";
+        assert_eq!(
+            captured(printed, 32).render(usize::MAX),
+            "one\ntwo\nthree\nfo\n[... 24 bytes truncated ...]\nnine\nten\n"
+        );
+        assert_eq!(captured(printed, 64).render(usize::MAX), printed);
 
         // A stream xfx stopped waiting for says so, so "no more output" is
         // distinguishable from "output xfx never saw".
         let stalled = Captured {
-            bytes: b"partial\n".to_vec(),
-            dropped: 0,
             stalled: true,
+            ..captured("partial\n", 64)
         };
-        assert!(
-            stalled.render().contains("stream still open"),
-            "{stalled:?}",
-            stalled = stalled.render()
+        assert_eq!(
+            stalled.render(usize::MAX),
+            "partial\n... [stream still open; a process outlived the command and xfx stopped waiting]\n"
         );
         // Silence stays silent, so "no output" is distinguishable from "output
         // xfx chose not to show".
-        let empty = Captured {
-            bytes: Vec::new(),
-            dropped: 0,
-            stalled: false,
-        };
-        assert_eq!(empty.render(), "");
+        assert_eq!(captured("", 64).render(usize::MAX), "");
+    }
+
+    #[test]
+    fn a_stream_its_escaping_makes_longer_keeps_both_ends_and_an_honest_count() {
+        // Every `&` is five bytes once escaped. The room is for the escaped
+        // text; the count is of the command's own bytes.
+        let printed = format!("first\n{}last\n", "&&&&&&&&&\n".repeat(6000));
+        let room = 100_000;
+        let shown = captured(&printed, 64 * 1024).render(room);
+        assert!(shown.len() <= room, "{}", shown.len());
+        assert!(shown.len() > room * 3 / 4, "{}", shown.len());
+        let (head, rest) = shown.split_once("[... ").expect("a gap line");
+        let (omitted, tail) = rest.split_once(" bytes truncated ...]\n").expect("its end");
+        assert!(head.starts_with("first\n&amp;"));
+        assert!(tail.ends_with("&amp;\nlast\n"));
+        let kept = (head.to_string() + tail).replace("&amp;", "&").len();
+        let omitted: usize = omitted.parse().expect("a count");
+        // The gap line starts a line of its own, which may cost a break.
+        assert!(
+            (0..=1).contains(&(kept + omitted - printed.len())),
+            "{kept} + {omitted} of {}",
+            printed.len()
+        );
     }
 
     #[test]
@@ -1576,8 +1590,9 @@ mod tests {
             started.elapsed()
         );
         assert!(captured.stalled, "an open stream must be reported as open");
-        assert!(captured.bytes.len() <= 16, "{}", captured.bytes.len());
-        assert!(captured.render().contains("stream still open"));
+        let shown = captured.render(usize::MAX);
+        assert!(shown.starts_with("..."), "{shown}");
+        assert!(shown.contains("stream still open"), "{shown}");
     }
 
     /// A scripted `ask`: the answers `settle` will get, in order, and a count

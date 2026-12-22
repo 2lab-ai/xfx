@@ -2596,6 +2596,118 @@ fn seed_grant(sandbox: &Sandbox, session_id: &str, tool: &str, target: &str) {
     store.publish(&mut session).expect("publish");
 }
 
+/// The text of the last tool result in a Gateway request body.
+fn last_tool_output(body: &Value) -> String {
+    body["prompt"]
+        .as_array()
+        .expect("a prompt array")
+        .iter()
+        .filter_map(|message| message["content"].as_array())
+        .flatten()
+        .filter(|part| part["type"] == "tool-result")
+        .map(|part| part["output"]["value"].as_str().expect("text").to_string())
+        .next_back()
+        .expect("a tool result in the request")
+}
+
+#[test]
+fn a_long_commands_last_lines_and_exit_code_reach_the_next_request_and_a_resumed_one() {
+    // 40,000 lines are 428,894 bytes: the errors a build ends on come last, on
+    // either stream, and are what the model asked for.
+    for (error, stream) in [
+        ("echo ERROR at the end >&2", "stderr"),
+        ("echo ERROR at the end", "stdout"),
+    ] {
+        let sandbox = Sandbox::new();
+        let command = format!("for i in $(seq 1 40000); do echo line $i; done; {error}; exit 3");
+        let first = FakeGateway::start(vec![
+            Reply::Sse(sse_body(&[
+                tool_call(
+                    "c1",
+                    "terminal",
+                    json!({ "action": "exec", "command": command }),
+                ),
+                finish("tool-calls"),
+            ])),
+            Reply::Sse(content_only(&["it failed"])),
+        ]);
+        let url = first.chat_url();
+        let run = sandbox.run(
+            &["ask", "--yolo", "--json", "build it"],
+            &gateway_env(&url, TEST_KEY),
+        );
+        assert_eq!(run.code, Some(0), "stderr={:?}", run.stderr);
+        let told = last_tool_output(&first.requests()[1].json());
+        assert!(told.contains("<exit_code>3</exit_code>"), "{stream}");
+        let (_, streams) = told.split_once("<stdout>\n").expect("stdout");
+        let (stdout, stderr) = streams
+            .split_once("</stdout>\n<stderr>\n")
+            .expect("both streams, each in its own frame");
+        let error = "ERROR at the end\n";
+        if stream == "stderr" {
+            assert!(stdout.ends_with("line 39999\nline 40000\n"), "{stream}");
+            assert_eq!(stderr, format!("{error}</stderr>\n"));
+        } else {
+            assert!(
+                stdout.ends_with(&format!("line 40000\n{error}")),
+                "{stream}"
+            );
+            assert_eq!(stderr, "</stderr>\n");
+        }
+        // The start too, and between the two a line that counts what is gone:
+        // what is shown and what the line says is missing are the whole.
+        assert!(stdout.starts_with("line 1\nline 2\n"), "{stream}");
+        let (head, rest) = stdout.split_once("[... ").expect("a gap line");
+        let (omitted, tail) = rest
+            .split_once(" bytes truncated ...]\n")
+            .expect("the gap line's end");
+        let omitted: usize = omitted.parse().expect("a count");
+        let printed = (1..=40_000)
+            .map(|line| format!("line {line}\n"))
+            .collect::<String>()
+            + if stream == "stdout" { error } else { "" };
+        let tail_at = printed.len() - tail.len();
+        assert_eq!(&printed[tail_at..], tail, "{stream}");
+        // A line the cut left unfinished is ended before the gap line.
+        let head = match printed.starts_with(head) {
+            true => head,
+            false => head.strip_suffix('\n').expect("an ended line"),
+        };
+        assert!(printed.starts_with(head), "{stream}");
+        assert_eq!(head.len() + omitted + tail.len(), printed.len(), "{stream}");
+        assert!(head.len() + tail.len() <= 64 * 1024, "{stream}");
+        assert!(head.len() + tail.len() > 48 * 1024, "{stream}");
+        // `ask --json` says how the command ended.
+        let result = run
+            .stdout
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).expect("JSONL"))
+            .find(|event| event["kind"] == "tool_result")
+            .expect("a tool_result event");
+        assert!(
+            result["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.ends_with("(exit 3)")),
+            "{result}"
+        );
+        drop(first);
+
+        // The log is all a later process has.
+        let second = FakeGateway::start(vec![Reply::Sse(content_only(&["the last line"]))]);
+        let url = second.chat_url();
+        let run = sandbox.run(
+            &["ask", "--resume", "last", "what was the error?"],
+            &gateway_env(&url, TEST_KEY),
+        );
+        assert_eq!(run.code, Some(0), "stderr={:?}", run.stderr);
+        assert_eq!(
+            last_tool_output(&second.only_request().json()),
+            told,
+            "{stream}: a resumed session reads the result the turn sent"
+        );
+    }
+}
+
 /// One turn whose only step is `write_file` on `path`, then an answer.
 fn write_file_turn(path: &str) -> Vec<Reply> {
     vec![
