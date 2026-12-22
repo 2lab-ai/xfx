@@ -284,6 +284,18 @@ impl Editor {
         ))
     }
 
+    /// [`Self::insert_with_entities`] in front of everything, the caret staying
+    /// where it was in the text that was there. `false` when it does not fit.
+    pub(crate) fn put_before(&mut self, text: &str, entities: &[Span]) -> bool {
+        let caret = self.cursor;
+        self.anchor = None;
+        self.cursor = 0;
+        let fits = self.insert_with_entities(text, entities).is_some();
+        let before = if fits { text.len() } else { 0 };
+        self.cursor = boundary_at_or_after(&self.text, before + caret);
+        fits
+    }
+
     /// Whether [`Self::insert`] would take `len` bytes at the caret now --
     /// something to insert, and room for it once the selection it replaces is
     /// gone -- asked without inserting, as upstream asks `canInsert` before it
@@ -1299,6 +1311,16 @@ pub(crate) struct Lent {
     text: String,
     entities: Entities,
     caret: usize,
+}
+
+impl Lent {
+    pub(crate) fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub(crate) fn entities(&self) -> &Entities {
+        &self.entities
+    }
 }
 
 /// Which way [`Editor::move_by_row`] is going.
