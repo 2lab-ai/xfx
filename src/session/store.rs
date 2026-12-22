@@ -766,13 +766,15 @@ impl HistoryTurn {
     /// src/core/agent/runtime/orchestrator.zig`). A turn the person stopped was
     /// asked and is not one.
     pub fn answered_nothing(&self) -> bool {
-        let failed = matches!(
-            self.outcome,
+        let failed = match &self.outcome {
             Some(TurnConclusion::Interrupted {
-                terminal_reason: Some(super::TerminalReason::Failed),
-                ..
-            })
-        );
+                terminal_reason, ..
+            }) => *terminal_reason == Some(super::TerminalReason::Failed),
+            Some(TurnConclusion::Final { finish_reason, .. }) => {
+                finish_reason == crate::agent::machine::COMPACTION_ENDED
+            }
+            None => false,
+        };
         let wrote = self.timing.output_tokens.is_some_and(|tokens| tokens > 0);
         failed
             && !wrote
@@ -1023,7 +1025,8 @@ impl DurableState {
     /// to what a checkpoint that cut inside it left -- its first user
     /// message, its images, and its steps from the first one the checkpoint
     /// does not cover (`split`'s `retained_history`,
-    /// `vercel-labs/fx@c1db9191 src/core/compactor/window.zig:286-290`).
+    /// `vercel-labs/fx@c1db9191 src/core/compactor/window.zig:286-290`). Not one
+    /// that answered nothing ([`HistoryTurn::answered_nothing`]).
     pub fn retained_turns(&self) -> Vec<std::borrow::Cow<'_, HistoryTurn>> {
         let covered_steps = self
             .checkpoint
@@ -1039,6 +1042,7 @@ impl DurableState {
                     std::borrow::Cow::Borrowed(turn)
                 }
             })
+            .filter(|turn| !turn.answered_nothing())
             .collect()
     }
 
@@ -1132,7 +1136,7 @@ impl DurableState {
             )));
         }
         let mut copies = Vec::new();
-        for turn in turns.iter().filter(|turn| !turn.answered_nothing()) {
+        for turn in turns {
             out.extend(turn_messages(
                 turn.as_ref(),
                 &active,

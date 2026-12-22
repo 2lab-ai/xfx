@@ -4540,6 +4540,7 @@ fn kinds(sink: &RecordingSink) -> Vec<&'static str> {
         .iter()
         .map(|event| match event {
             Event::AssistantDelta { .. } => "assistant_delta",
+            Event::AssistantRestarted { .. } => "assistant_restarted",
             Event::ToolStart { .. } => "tool_start",
             Event::ToolResult { .. } => "tool_result",
             Event::ToolFeedback { .. } => "tool_feedback",
