@@ -77,7 +77,7 @@ use namespace::Location;
 
 /// Shared by every mutating tool: what a path may be, and what it may not.
 const PATH_DESCRIPTION: &str = "Path to change, relative to the workspace root or absolute inside an authorized root. \
-In full access, absolute, ~/ and ../ paths anywhere else open too; a change to xfx's own settings or MCP servers always asks the user. \
+In full access, absolute, ~/ and ../ paths anywhere else open too; a change to xfx's own settings, its MCP servers or ~/.xfx/AGENTS.md always asks the user. \
 A file that is a symbolic link is refused rather than written through. \
 Outside full access, `..` components are refused.";
 
@@ -946,7 +946,7 @@ fn take_back(context: &ToolContext, change: &TrackedChange) -> Result<(), String
         .ok_or_else(|| "the recorded path is not text".to_string())?;
     // Wherever the change was made: a mode left since does not keep the person
     // from taking it back. The journal holds only what a tool was let change,
-    // so a profile's settings on it are ones the person said yes to.
+    // so a file of the profile on it is one the person said yes to.
     let reach = crate::workspace::Reach {
         home: change.path.parent().and_then(std::path::Path::parent),
         anywhere: true,
@@ -1222,12 +1222,12 @@ mod namespace {
         // Before policy, in every mode: the file tools do not rewrite the
         // metadata that decides what xfx and git are allowed to do. This is
         // structural rather than a rule, so no mode, rule, or standing approval
-        // can reach past it. The two files the person is asked about instead,
-        // in every mode, are the profile's own settings and MCP servers
-        // (`crate::permission::MutationPlan::control_file`).
+        // can reach past it. The three files the person is asked about
+        // instead, in every mode, are the profile's own settings, MCP servers
+        // and `AGENTS.md` (`crate::permission::MutationPlan::control_file`).
         let asked_about = reach
             .home
-            .is_some_and(|home| crate::permission::is_profile_settings(&full, home));
+            .is_some_and(|home| crate::permission::is_profile_file(&full, home));
         let judged = if asked_about {
             relative.len().saturating_sub(2)
         } else {

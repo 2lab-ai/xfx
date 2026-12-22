@@ -70,7 +70,7 @@ pub use authority::{
 };
 pub use command::{classify, CommandEffect, DeniedEffect};
 pub use gitconfig::GitEnvironment;
-pub(crate) use links::{is_profile_settings, ControlFiles};
+pub(crate) use links::{is_profile_file, ControlFiles};
 pub use links::{Base as LinkBase, LinkCheck};
 pub use policy::{
     AllowSource, ApprovalAnswer, ApprovalPrompter, ApprovalRequest, ApprovalResponse,

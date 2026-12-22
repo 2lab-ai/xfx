@@ -133,9 +133,9 @@ Read this before using `--auto` or `--yolo` on a repository you care about.
   rules, and the question below about xfx's own files. It prints a warning to
   stderr every time. Use it in a container you are willing to lose.
 - **Changing xfx's own control files asks you, every time and in every mode**:
-  `~/.xfx/settings.json`, `~/.xfx/mcp.json`, what a saved session was allowed,
-  and any project's `.xfx.json` and `.mcp.json`, by whatever name the path
-  reaches them -- `..`, another case, a symbolic or a hard link. No rule and no
+  `~/.xfx/settings.json`, `~/.xfx/mcp.json`, your own `~/.xfx/AGENTS.md`, what a
+  saved session was allowed, and any project's `.xfx.json` and `.mcp.json`, by
+  whatever name the path reaches them -- `..`, another case, a symbolic or a hard link. No rule and no
   "always" answers for you, and with nobody to ask the change is refused. An MCP
   call that names one of them asks too. **This does not cover commands**: one
   that xfx runs, in `yolo` or because you allowed it, can write any file you can,
@@ -160,8 +160,8 @@ Read this before using `--auto` or `--yolo` on a repository you care about.
   session's recall, as upstream keeps `~/.fx/history.jsonl`. `/settings`'
   `Prompt history` off keeps nothing there from then on; lines already kept
   stay until you delete the file.
-- **The file tools never write `.git` or `.xfx`**, your profile's `settings.json`
-  and `mcp.json` aside, which ask. Refused structurally, before any permission
+- **The file tools never write `.git` or `.xfx`**, your profile's `settings.json`,
+  `mcp.json` and `AGENTS.md` aside, which ask. Refused structurally, before any permission
   check and in every mode including `--yolo`, because a `.git/config` entry
   decides what the commands xfx may then run will execute.
 

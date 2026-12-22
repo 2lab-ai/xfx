@@ -1344,7 +1344,7 @@ fn permissions_check(mode: PermissionMode) -> DoctorCheck {
             CheckStatus::Warn,
             // xfx's own check (fx's doctor has none); its word is the lines' beside it.
             format!(
-                "mode=full access: no permission check runs but the file tools' two: your deny rules, and a question before a change to xfx's own settings or MCP servers; sandbox={sandbox}"
+                "mode=full access: no permission check runs but the file tools' two: your deny rules, and a question before a change to xfx's own settings, its MCP servers or your ~/.xfx/AGENTS.md; sandbox={sandbox}"
             ),
         ),
     }

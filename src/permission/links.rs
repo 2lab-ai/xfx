@@ -186,17 +186,20 @@ impl Base {
     }
 }
 
-/// What of the profile only the person changes, and what each holds. The
-/// sessions are a folder: a session's `permissions.json` and the "always"
-/// answers in its log.
+/// What of the profile only the person changes, and what each holds: their
+/// `AGENTS.md` is their own word to the model, which can allow a push. The
+/// sessions, last, are a folder: a session's `permissions.json` and the
+/// "always" answers in its log.
 const PROFILE_CONTROL_FILES: &[(&str, &str)] = &[
     (
         "settings.json",
         "holds xfx's permission mode, rules and approvals",
     ),
     ("mcp.json", "names the MCP servers xfx starts"),
-    ("sessions", "holds what each saved session was allowed"),
+    ("AGENTS.md", "holds the user's own instructions"),
+    (SESSIONS, "holds what each saved session was allowed"),
 ];
+const SESSIONS: &str = "sessions";
 
 /// The same, of a project: in any folder, since any folder can be the
 /// workspace of a later run (`control_file_targets.zig:78-80@v0.0.21`).
@@ -273,6 +276,21 @@ impl ControlFiles {
         if let Some(because) = project_control_file(target) {
             return Some(because);
         }
+        // By its place, whatever is there: what the file tools let past the
+        // `.xfx` on its path is always asked about.
+        if let Some(home) = self
+            .homes
+            .iter()
+            .filter_map(|profile| profile.parent())
+            .find(|home| is_profile_file(target, home))
+        {
+            return Some(format!(
+                "`{}` is one of xfx's own files",
+                home.join(crate::config::PROFILE_DIR_NAME)
+                    .join(target.file_name()?)
+                    .display()
+            ));
+        }
         let unchecked = |why: &str| {
             format!("xfx could not check whether this is one of its own permission files ({why})")
         };
@@ -347,7 +365,10 @@ impl ControlFiles {
                     _ => false,
                 };
                 if let Some(folder) = self.homes.iter().find(|folder| same(folder)) {
-                    return Some(format!("`{}` holds xfx's own settings", folder.display()));
+                    return Some(format!(
+                        "`{}` holds xfx's own settings and the user's instructions",
+                        folder.display()
+                    ));
                 }
                 if let Some(because) = self.holding(&real) {
                     return Some(because);
@@ -358,10 +379,11 @@ impl ControlFiles {
     }
 }
 
-/// Whether `target` is `home`'s own `.xfx/settings.json` or `.xfx/mcp.json`
-/// by its place: the two files under `.xfx` a file tool may change once the
-/// person has said yes. Nothing else there is one, and no other `.xfx` is.
-pub(crate) fn is_profile_settings(target: &Path, home: &Path) -> bool {
+/// Whether `target` is `home`'s own `.xfx/settings.json`, `.xfx/mcp.json` or
+/// `.xfx/AGENTS.md` by its place: the files under `.xfx` a file tool may change
+/// once the person has said yes. Nothing else there is one, and no other
+/// `.xfx` is.
+pub(crate) fn is_profile_file(target: &Path, home: &Path) -> bool {
     let folded = |path: Option<&Path>| {
         path.and_then(Path::file_name)
             .map(|name| fold(&name.to_string_lossy()))
@@ -369,7 +391,10 @@ pub(crate) fn is_profile_settings(target: &Path, home: &Path) -> bool {
     };
     let profile = target.parent();
     let object = |path: &Path| std::fs::metadata(path).map(|found| Identity::of(&found));
-    matches!(folded(Some(target)).as_str(), "settings.json" | "mcp.json")
+    let name = folded(Some(target));
+    PROFILE_CONTROL_FILES
+        .iter()
+        .any(|(file, _)| *file != SESSIONS && fold(file) == name)
         && folded(profile) == crate::config::PROFILE_DIR_NAME
         && profile
             .and_then(Path::parent)
@@ -399,10 +424,14 @@ fn named_as_profile(path: &Path) -> Option<String> {
         .iter()
         .rposition(|name| name == crate::config::PROFILE_DIR_NAME)?;
     let below = names.get(at + 1);
-    let held = below.is_none_or(|name| PROFILE_CONTROL_FILES.iter().any(|(file, _)| name == file));
+    let held = below.is_none_or(|name| {
+        PROFILE_CONTROL_FILES
+            .iter()
+            .any(|(file, _)| *name == fold(file))
+    });
     held.then(|| {
         format!(
-            "`{}` holds xfx's own settings",
+            "`{}` holds xfx's own settings and the user's instructions",
             crate::config::PROFILE_DIR_NAME
         )
     })

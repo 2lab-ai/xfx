@@ -39,7 +39,7 @@ use super::command::CommandEffect;
 /// which is the file tools' alone and nothing a command cannot walk around.
 pub const YOLO_WARNING: &str =
     "xfx: yolo mode is on -- tool calls run with no permission check, no approval prompt, and no sandbox. \
-     Two things hold, for the file tools and not for a command: your deny rules, and a question before a change to xfx's own settings or MCP servers.";
+     Two things hold, for the file tools and not for a command: your deny rules, and a question before a change to xfx's own settings, its MCP servers or your ~/.xfx/AGENTS.md.";
 
 // ---------------------------------------------------------------------------
 // rules and grants
