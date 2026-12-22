@@ -3340,10 +3340,16 @@ fn edit_history_undo_and_yank_on_a_real_terminal() {
     // (`runtime.zig:3018,3025`). What that does **not** prove is that a
     // particular terminal emits them for that chord, which is a claim about
     // terminals rather than about xfx and is not made here.
+    // A provider that answers: a prompt that could not be sent would come back
+    // to the composer this test submits it from.
+    let gateway = FakeGateway::start(vec![support::fake_gateway::Reply::Sse(
+        support::fake_gateway::content_only(&["MARKER-ANSWERED"]),
+    )]);
     let sandbox = Sandbox::new();
     let pty = Pty::open();
     pty.resize(24, 80);
-    let mut session = Session::spawn_without_taking_the_terminal(&pty, tui(&sandbox));
+    let mut session =
+        Session::spawn_without_taking_the_terminal(&pty, tui_with(&sandbox, &gateway));
     session.wait_for(READY);
 
     let composer = |text: &str| {
@@ -3614,9 +3620,12 @@ fn the_composer_stops_growing_at_half_the_content_area() {
         );
     }
 
-    // Submitting is what empties a draft this tall -- a kill takes one line --
-    // and an empty composer is what Ctrl-D leaves from.
+    // Submitting is what puts a draft this tall in the document. With nothing
+    // to authenticate with it could not be sent, so it is back in the composer
+    // and Ctrl-C clears it: an empty composer is what Ctrl-D leaves from.
     session.type_bytes(&[0x0d]);
+    session.wait_for("state=error");
+    session.type_bytes(&[0x03]);
     session.type_bytes(&[0x04]);
     assert_eq!(session.wait_exit().code(), Some(0));
 
@@ -11205,6 +11214,7 @@ fn a_session_resumed_onto_a_provider_with_nothing_to_authenticate_with_says_so_a
     second.wait_for(missing);
     second.type_bytes(b"third question\r");
     second.wait_for_count(missing, 2);
+    clear_what_came_back(&second, (24, 120), "third question");
     second.type_bytes(&[0x04]);
     assert_eq!(second.wait_exit().code(), Some(0));
     // The warning's topic, and the hint row's lead for a session with
@@ -12999,6 +13009,7 @@ fn a_model_the_catalog_does_not_vouch_for_is_refused_before_any_request() {
         // The catalog read at launch was what decided it, and the answer
         // stays on the screen.
         assert_eq!(gateway.catalog_requests().len(), 1);
+        clear_what_came_back(&session, (40, 120), "[Image 2] what is in this image?");
         session.type_bytes(&[0x04]);
         assert_eq!(session.wait_exit().code(), Some(0));
         assert!(!session.text().contains("UNREACHABLE"));
@@ -13059,6 +13070,7 @@ fn a_session_holding_an_image_is_refused_on_a_model_nobody_vouches_for_even_with
         &[],
     );
     assert_eq!(second.request_count(), 0, "a request was sent");
+    clear_what_came_back(&again, (40, 120), "just words this time");
     again.type_bytes(&[0x04]);
     assert_eq!(again.wait_exit().code(), Some(0));
 }
@@ -13155,6 +13167,7 @@ fn llmux_is_sent_anthropics_image_block_and_its_refusal_is_reported_as_it_said_i
     session.type_bytes(b"again\r");
     session.wait_for("the llmux daemon returned HTTP 400");
     session.wait_for("invalid_request_error");
+    clear_what_came_back(&session, (40, 120), "again");
     session.type_bytes(&[0x04]);
     assert_eq!(session.wait_exit().code(), Some(0));
 }
@@ -14844,6 +14857,7 @@ fn a_prompt_still_too_large_after_a_compaction_is_not_sent_and_ends_in_upstreams
     // Only the first turn's request went; the first turn was compacted.
     assert_eq!(gateway.request_count(), 1);
     assert_eq!(checkpoints(&sandbox).len(), 1);
+    clear_what_came_back(&session, (40, 120), "[Pasted text #2, 1 line]");
     session.type_bytes(b"/quit\r");
     assert_eq!(session.wait_exit().code(), Some(0));
 }
@@ -14958,6 +14972,7 @@ fn an_automatic_compaction_that_fails_leaves_no_turn_and_a_resume_shows_nothing_
             .any(|frame| frame["event"]["text"] == "second question"),
         "the turn the compaction failed for was recorded"
     );
+    clear_what_came_back(&session, (40, 120), "second question");
     session.type_bytes(b"/quit\r");
     assert_eq!(session.wait_exit().code(), Some(0));
 
@@ -16533,4 +16548,296 @@ fn a_paste_with_enter_behind_its_marker_on_page_ten_of_twenty_is_kept_and_answer
         })
         .collect();
     assert_eq!(document, serde_json::Value::Array(expected));
+}
+
+/// Waits for the prompt a failed turn gave back to stand in the composer, and
+/// clears it (`.prd/08-v1.md`, "Draft contract").
+fn clear_what_came_back(session: &Session, size: (usize, usize), prompt: &str) {
+    on_screen(session, size, &[&format!("\u{2503} {prompt}")], &[]);
+    session.type_bytes(&[0x15]);
+}
+
+/// The composer's text that was not sent, kept over a crash, a quit and a
+/// change of session (`.prd/08-v1.md`, "Draft contract").
+mod unsent_text {
+    use super::*;
+
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use std::time::Duration;
+    use support::fake_gateway::{content_only, Reply};
+
+    const SIZE: (usize, usize) = (24, 80);
+
+    /// Every draft the profile keeps: its file and its text.
+    fn drafts(sandbox: &Sandbox) -> Vec<(PathBuf, String)> {
+        ["drafts", "sessions"]
+            .iter()
+            .flat_map(|kind| {
+                std::fs::read_dir(sandbox.home.join(".xfx").join(kind))
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+            })
+            .map(|folder| folder.path().join("draft.json"))
+            .filter_map(|path| {
+                let bytes = std::fs::read(&path).ok()?;
+                let kept: Value = serde_json::from_slice(&bytes).expect("a whole draft file");
+                Some((path, kept["content"].as_str()?.to_string()))
+            })
+            .collect()
+    }
+
+    /// Waits until the profile keeps exactly `texts`, and names their files.
+    fn kept(sandbox: &Sandbox, texts: &[&str]) -> Vec<PathBuf> {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let found = drafts(sandbox);
+            if found
+                .iter()
+                .map(|(_, text)| text.as_str())
+                .eq(texts.iter().copied())
+            {
+                return found.into_iter().map(|(path, _)| path).collect();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the kept drafts never became {texts:?}: {found:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn open(command: Command) -> (Pty, Session) {
+        let pty = Pty::open();
+        pty.resize(SIZE.0 as u16, SIZE.1 as u16);
+        let session = Session::spawn_without_taking_the_terminal(&pty, command);
+        session.wait_for(READY);
+        (pty, session)
+    }
+
+    fn killed(mut session: Session) {
+        session.signal(Signal::KILL);
+        let _ = session.wait_exit();
+    }
+
+    #[test]
+    fn text_typed_before_the_first_prompt_comes_back_after_a_kill_and_one_window_keeps_it() {
+        let gateway = FakeGateway::start(vec![Reply::Sse(content_only(&["MARKER-SENT"]))]);
+        let sandbox = Sandbox::new();
+        let (_pty, first) = open(tui_with(&sandbox, &gateway));
+        assert!(
+            !sandbox.home.join(".xfx/drafts").exists(),
+            "a launch that keeps nothing made a folder"
+        );
+        first.type_bytes(b"half a thought");
+        let file = kept(&sandbox, &["half a thought"]).remove(0);
+        for (path, mode) in [
+            (file.as_path(), 0o600),
+            (file.parent().unwrap(), 0o700),
+            (sandbox.home.join(".xfx/drafts").as_path(), 0o700),
+        ] {
+            let metadata = std::fs::symlink_metadata(path).unwrap();
+            assert_eq!(metadata.permissions().mode() & 0o777, mode, "{path:?}");
+        }
+
+        // A second window in the same folder is not shown it, and neither
+        // writes over it nor -- cleared, and gone the ordinary way, which
+        // waits for its last write -- removes it.
+        first.type_bytes(b" more");
+        kept(&sandbox, &["half a thought more"]);
+        let (_other_pty, mut second) = open(tui_with(&sandbox, &gateway));
+        second.type_bytes(b"other words");
+        on_screen(&second, SIZE, &["other words"], &["half a thought"]);
+        second.type_bytes(&[0x03]);
+        second.type_bytes(b"/quit\r");
+        assert_eq!(second.wait_exit().code(), Some(0));
+        kept(&sandbox, &["half a thought more"]);
+
+        killed(first);
+        let (_pty, mut back) = open(tui_with(&sandbox, &gateway));
+        on_screen(&back, SIZE, &["\u{2503} half a thought more"], &[]);
+        assert_eq!(gateway.request_count(), 0, "a kept draft was sent");
+        back.type_bytes(b"\r");
+        back.wait_for("MARKER-SENT");
+        assert_eq!(
+            user_messages(&gateway.only_request().json()),
+            ["half a thought more"]
+        );
+        kept(&sandbox, &[]);
+        wait_for_conclusions(&sandbox, 1);
+        back.type_bytes(b"/quit\r");
+        assert_eq!(back.wait_exit().code(), Some(0));
+        kept(&sandbox, &[]);
+    }
+
+    #[test]
+    fn each_session_keeps_its_own_unsent_text_and_a_new_one_starts_empty() {
+        let gateway = FakeGateway::start(vec![
+            Reply::Sse(content_only(&["MARKER-ONE"])),
+            Reply::Sse(content_only(&["MARKER-TWO"])),
+        ]);
+        let sandbox = Sandbox::new();
+        let (_pty, first) = open(tui_with(&sandbox, &gateway));
+        first.type_bytes(b"first question\r");
+        first.wait_for("MARKER-ONE");
+        wait_for_conclusions(&sandbox, 1);
+        first.type_bytes(b"left in one");
+        let one = kept(&sandbox, &["left in one"]).remove(0);
+        assert!(one.starts_with(sandbox.sessions_dir()), "{one:?}");
+        killed(first);
+
+        // A launch without the session starts empty, and what it says goes to
+        // a session of its own.
+        let (_pty, second) = open(tui_with(&sandbox, &gateway));
+        second.type_bytes(b"second question\r");
+        second.wait_for("MARKER-TWO");
+        wait_for_conclusions(&sandbox, 2);
+        assert_eq!(
+            user_messages(&gateway.requests()[1].json()),
+            ["second question"],
+            "another session's unsent text went with the prompt"
+        );
+        // Into the first session from inside: its text is there, and is the
+        // first session's still.
+        second.type_bytes(b"/resume\r");
+        on_screen(&second, SIZE, &["Sessions 1", "first question"], &[]);
+        second.type_bytes(b"\r");
+        on_screen(&second, SIZE, &["\u{2503} left in one"], &[]);
+        assert_eq!(kept(&sandbox, &["left in one"]), std::slice::from_ref(&one));
+        second.type_bytes(b" and on");
+        assert_eq!(kept(&sandbox, &["left in one and on"]), [one]);
+        // Cleared, it is gone, and `/new` starts with an empty composer.
+        second.type_bytes(&[0x03]);
+        kept(&sandbox, &[]);
+        second.type_bytes(b"/new\r");
+        second.type_bytes(b"in the new one");
+        on_screen(
+            &second,
+            SIZE,
+            &["\u{2503} in the new one"],
+            &["left in one"],
+        );
+        let file = kept(&sandbox, &["in the new one"]).remove(0);
+        assert!(!file.starts_with(sandbox.sessions_dir()), "{file:?}");
+        killed(second);
+    }
+
+    #[test]
+    fn a_pasted_block_is_kept_whole_and_an_image_badge_is_not_kept() {
+        let gateway = FakeGateway::start(Vec::new());
+        let sandbox = Sandbox::new();
+        std::fs::write(sandbox.workspace.join("shot.png"), SHOT_PNG).expect("shot.png");
+        let (_pty, first) = open(tui_with(&sandbox, &gateway));
+        first.type_bytes(b"/image shot.png\r");
+        on_screen(&first, SIZE, &["\u{2503} [Image 1]"], &[]);
+        let block: String = (1..=200)
+            .map(|line| format!("\trow {line} of it\n"))
+            .collect();
+        first.type_bytes(b" read ");
+        first.type_bytes(format!("\x1b[200~{block}\x1b[201~").as_bytes());
+        on_screen(&first, SIZE, &["[Pasted text #1"], &[]);
+        first.type_bytes(b" now");
+        let whole = format!("read {block} now");
+        kept(&sandbox, &[&whole]);
+        killed(first);
+
+        let (_pty, back) = open(tui_with(&sandbox, &gateway));
+        on_screen(&back, SIZE, &["row 200 of it", " now"], &["[Image 1]"]);
+        kept(&sandbox, &[&whole]);
+        killed(back);
+    }
+
+    #[test]
+    fn a_draft_file_that_is_not_safe_is_not_shown_and_is_said_once() {
+        let gateway = FakeGateway::start(Vec::new());
+        let sandbox = Sandbox::new();
+        let (_pty, first) = open(tui_with(&sandbox, &gateway));
+        first.type_bytes(b"to find the file");
+        let file = kept(&sandbox, &["to find the file"]).remove(0);
+        killed(first);
+        let elsewhere = sandbox.home.join("elsewhere.json");
+        std::fs::rename(&file, &elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &file).unwrap();
+
+        let (_pty, second) = open(tui_with(&sandbox, &gateway));
+        on_screen(
+            &second,
+            SIZE,
+            &["draft: unsent text was not brought back: its file is a symbolic link"],
+            &["to find the file"],
+        );
+        second.type_bytes(b"typed after");
+        on_screen(&second, SIZE, &["\u{2503} typed after"], &[]);
+        kept(&sandbox, &["typed after"]);
+        assert!(
+            std::fs::read_to_string(&elsewhere)
+                .unwrap()
+                .contains("to find the file"),
+            "a write went through the link"
+        );
+        let text = second.text();
+        let screen = Screen::painted(&text, SIZE.0, SIZE.1).expect("a painted screen");
+        assert_eq!(
+            (1..=SIZE.0)
+                .filter(|row| screen.row_text(*row).contains("draft:"))
+                .count(),
+            1,
+            "said more than once"
+        );
+        killed(second);
+    }
+
+    #[test]
+    fn a_prompt_that_could_not_be_sent_comes_back_with_its_image_and_enter_sends_it_again() {
+        let gateway = FakeGateway::start(vec![
+            Reply::Status(400, r#"{"error":{"message":"not now"}}"#.to_string()),
+            Reply::Sse(content_only(&["MARKER-AGAIN"])),
+        ])
+        .with_catalog(catalog_tagging(&["tool-use", "vision", "file-input"]));
+        let sandbox = Sandbox::new();
+        std::fs::write(sandbox.workspace.join("shot.png"), SHOT_PNG).expect("shot.png");
+        let mut command = tui_with(&sandbox, &gateway);
+        command.env("XFX_MODEL", "fake/model-a");
+        let (_pty, mut session) = open(command);
+        session.type_bytes(b"/image shot.png\r");
+        on_screen(&session, SIZE, &["\u{2503} [Image 1]"], &[]);
+        session.type_bytes(b" what is this?\r");
+        wait_for_conclusions(&sandbox, 1);
+        on_screen(
+            &session,
+            SIZE,
+            &["not now", "\u{2503} [Image 2] what is this?"],
+            &[],
+        );
+        session.type_bytes(b"\r");
+        session.wait_for("MARKER-AGAIN");
+        let again = gateway.requests()[1].json().to_string();
+        assert!(again.contains("what is this?"), "{again}");
+        assert!(
+            again.contains("[Image #2]"),
+            "the image was not sent again: {again}"
+        );
+        wait_for_conclusions(&sandbox, 2);
+        session.type_bytes(b"/quit\r");
+        assert_eq!(session.wait_exit().code(), Some(0));
+    }
+
+    /// The disk the drafts are kept on never answers: the keys still reach
+    /// the screen, and the exit does not wait for good.
+    #[cfg(feature = "fault-injection")]
+    #[test]
+    fn a_draft_disk_that_never_answers_holds_neither_a_key_nor_the_exit() {
+        let sandbox = Sandbox::new();
+        let mut command = tui(&sandbox);
+        command.env("XFX_TUI_FAULT", "draft-disk");
+        let (_pty, mut session) = open(command);
+        session.type_bytes(b"typed at once");
+        on_screen(&session, SIZE, &["\u{2503} typed at once"], &[]);
+        session.type_bytes(b" and on");
+        on_screen(&session, SIZE, &["\u{2503} typed at once and on"], &[]);
+        assert!(drafts(&sandbox).is_empty(), "the disk answered");
+        session.type_bytes(&[0x03, 0x03]);
+        assert_eq!(session.wait_exit().code(), Some(130));
+    }
 }

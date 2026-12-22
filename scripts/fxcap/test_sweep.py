@@ -685,8 +685,8 @@ class Ledger(unittest.TestCase):
             ("toolrows", "pending", "● Preparing to read a.txt, b.txt, missing.txt", "V1-ROWS"),
             ("toolgroup", "end", "● Edited files, ran commands, read files ✗", "V1-ROWS"),
             ("toolgroup", "end", "  2 files changed +3 -1 · ran 2 commands · <wall> (↑5 ↓160)", "V1-ROWS"),
-            ("undo", "undone", "» undo: nothing to undo", "V1-NOTICE"),
-            ("sound", "on", "ask · model-a                 sound: on", "V1-NOTICE"),
+            ("image", "images-empty", "auto · model-a                 no pending images",
+             "unowned (V1-NOTICE moved the changed settings; these answers are left)"),
             ("fulltranscript", "open", "  XXXXXXXX · model-a · <ms> · in 1,200 · out 40", "V1-CALLS"),
         ):
             with self.subTest(name=name, label=label, text=text):

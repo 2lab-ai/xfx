@@ -415,33 +415,12 @@ struct SettingsLock {
 impl SettingsLock {
     #[cfg(unix)]
     fn acquire(dir: &Path, deadline: std::time::Duration) -> io::Result<Self> {
-        use rustix::fs::{flock, FlockOperation};
-        use std::os::unix::fs::OpenOptionsExt;
-        let file = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(PRIVATE_MODE)
-            // A link planted where the lock goes is refused rather than
-            // followed to a file somebody else chose.
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(dir.join(SETTINGS_LOCK_FILE))?;
-        let started = std::time::Instant::now();
-        loop {
-            match flock(&file, FlockOperation::NonBlockingLockExclusive) {
-                Ok(()) => return Ok(Self { _file: file }),
-                Err(rustix::io::Errno::WOULDBLOCK) if started.elapsed() < deadline => {
-                    std::thread::sleep(SETTINGS_LOCK_RETRY.min(deadline));
-                }
-                Err(rustix::io::Errno::WOULDBLOCK) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::WouldBlock,
-                        "another process is writing the settings file (settings.lock is held)",
-                    ));
-                }
-                Err(err) => return Err(io::Error::from(err)),
-            }
+        match lock_private(&dir.join(SETTINGS_LOCK_FILE), deadline) {
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "another process is writing the settings file (settings.lock is held)",
+            )),
+            taken => Ok(Self { _file: taken? }),
         }
     }
 
@@ -450,6 +429,30 @@ impl SettingsLock {
     fn acquire(dir: &Path, deadline: std::time::Duration) -> io::Result<Self> {
         let _ = (dir, deadline);
         Ok(Self {})
+    }
+}
+
+/// Takes the lock file at `path`, made owner-only when it is not there, and
+/// holds it until the file it answers closes. One another process still holds
+/// at `deadline` is `WouldBlock`, and one that is not this user's alone is
+/// refused ([`crate::profile_home::open_private`]): whoever else can open it
+/// can hold it.
+#[cfg(unix)]
+pub(crate) fn lock_private(path: &Path, deadline: std::time::Duration) -> io::Result<fs::File> {
+    use rustix::fs::{flock, FlockOperation};
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    let file = crate::profile_home::open_private(path, options.mode(PRIVATE_MODE))?;
+    let started = std::time::Instant::now();
+    loop {
+        match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => return Ok(file),
+            Err(rustix::io::Errno::WOULDBLOCK) if started.elapsed() < deadline => {
+                std::thread::sleep(SETTINGS_LOCK_RETRY.min(deadline));
+            }
+            Err(err) => return Err(io::Error::from(err)),
+        }
     }
 }
 
@@ -648,15 +651,16 @@ pub fn read_existing(path: &Path) -> io::Result<Map<String, Value>> {
 /// This process's id **and** a fresh nonce, which is the session store's shape.
 /// The pid alone is not unique: two writes from this same process share it, so
 /// the second wrote through a file the first was still filling.
-fn stage_path(dir: &Path) -> PathBuf {
+fn stage_path(dir: &Path, path: &Path) -> PathBuf {
     // Taken by characters rather than sliced by byte index. `new_identifier`
     // returns lowercase hex today, so the two agree -- but a byte slice that is
     // only correct because of what another module happens to return is a panic
     // waiting for that module to change, in the one code path whose job is not
     // to destroy a settings file.
     let nonce: String = crate::session::new_identifier().chars().take(16).collect();
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
     dir.join(format!(
-        "settings.json.{}.{nonce}{}",
+        "{name}.{}.{nonce}{}",
         std::process::id(),
         crate::session::STAGE_SUFFIX
     ))
@@ -718,7 +722,7 @@ const PRIVATE_MODE: u32 = 0o600;
 /// profile is theirs and not this module's to tighten on the way past.
 fn replace_private_file_at(dir: &Path, path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
     let staged = StagedFile {
-        path: stage_path(dir),
+        path: stage_path(dir, path),
         committed: false,
     };
     {
@@ -1272,18 +1276,11 @@ mod tests {
         // itself, on a shared home -- from writing between this one's read and
         // its rename. `flock` is per open file description, so a second open in
         // this process stands in for another process exactly.
-        use rustix::fs::{flock, FlockOperation};
         let dir = crate::profile_home::temp_home();
         let path = dir.path().join("settings.json");
         fs::write(&path, "{}\n").expect("seed");
-        let held = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(dir.path().join("settings.lock"))
-            .expect("open the lock");
-        flock(&held, FlockOperation::NonBlockingLockExclusive).expect("hold the lock");
+        let held = lock_private(&dir.path().join("settings.lock"), std::time::Duration::ZERO)
+            .expect("hold the lock");
 
         let writer = {
             let path = path.clone();
@@ -1304,18 +1301,29 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_settings_lock_others_can_open_is_refused_and_nothing_is_written() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::profile_home::temp_home();
+        let lock = dir.path().join("settings.lock");
+        fs::write(&lock, "").expect("a lock");
+        fs::set_permissions(&lock, fs::Permissions::from_mode(0o666)).expect("open to others");
+        let path = dir.path().join("settings.json");
+        let err = write_preference(&path, &["effort"], json!("low")).expect_err("an open lock");
+        assert!(
+            err.to_string().contains("is not private (mode 600)"),
+            "{err}"
+        );
+        assert!(!path.exists());
+        fs::set_permissions(&lock, fs::Permissions::from_mode(0o600)).expect("private");
+        write_preference(&path, &["effort"], json!("low")).expect("written");
+    }
+
+    #[test]
     fn a_lock_held_past_the_deadline_is_a_failure_rather_than_a_wait_for_ever() {
-        use rustix::fs::{flock, FlockOperation};
         let dir = crate::profile_home::temp_home();
         let path = dir.path().join("settings.json");
-        let held = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(dir.path().join("settings.lock"))
-            .expect("open the lock");
-        flock(&held, FlockOperation::NonBlockingLockExclusive).expect("hold the lock");
+        let _held = lock_private(&dir.path().join("settings.lock"), std::time::Duration::ZERO)
+            .expect("hold the lock");
         let err = write_preferences_within(
             &path,
             &[(&["effort"], json!("low"))],

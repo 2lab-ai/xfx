@@ -505,7 +505,7 @@ fn hold(
         term_program.as_deref(),
     ));
     open(&mut shell, config, replay, goal);
-    let code = event_loop::run(
+    let ran = event_loop::run(
         &mut shell,
         band,
         &event_loop::Launch {
@@ -516,7 +516,10 @@ fn hold(
         },
         &mut worker,
         &mut events,
-    )?;
+    );
+    // However the session ended: the last words typed are kept.
+    shell.keep_last_draft();
+    let code = ran?;
     // The session's MCP servers stop with it, each by its own process group
     // ([`crate::mcp::McpRuntime::shutdown`]): a server that ignores the end of
     // its input is not left running after the person has gone.
@@ -548,13 +551,13 @@ fn open(
             if let Some(goal) = goal {
                 shell.apply(bridge::UiEvent::Notice(goal).made_inert());
             }
-            shell.restore_private_draft();
         }
         None => {
             shell.welcome();
             shell.session_assembled();
         }
     }
+    shell.keep_drafts_in(config.profile_dir.as_deref());
     // Fresh or resumed, as upstream's launch says them either way
     // (`app_bootstrap_runtime.zig:666-687`).
     shell.config_issues(config);
@@ -806,6 +809,7 @@ mod copy;
 mod credits_ask;
 mod deliver;
 mod diagnostic;
+mod drafts;
 mod drawn_wider;
 mod edit_history;
 mod editor;
