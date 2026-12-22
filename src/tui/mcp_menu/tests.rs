@@ -228,6 +228,43 @@ fn a_servers_screen_says_what_was_left_out_and_a_missing_command_keeps_its_words
 }
 
 #[test]
+fn a_tool_filter_never_puts_the_selection_on_a_choice() {
+    // `src/core/mcp_host/menu_selection.zig@v0.0.21`: only Up or Down does,
+    // so no Enter asks about a choice that only the search selected.
+    let mut menu = three();
+    menu.press(Key::Down);
+    menu.press(Key::Enter);
+    let quiet = "\u{2191}\u{2193} navigate     esc back";
+    menu.set_filter("zz");
+    assert_eq!(menu.key_help(120), quiet);
+    menu.press(Key::Down);
+    assert_eq!(menu.press(Key::Enter), Effect::None);
+    assert_eq!(menu.screen(), Screen::Server, "Enter asked to remove it");
+    // A read keeps it so.
+    menu.take_filtered(vec![ready("fixture"), pending("proj")], 0, "zz");
+    assert_eq!(menu.key_help(120), quiet);
+    // One more choice leaves the tool selected, not the choice in its place.
+    menu.set_filter("ech");
+    let mut held = ready("fixture");
+    held.source = Source::Workspace;
+    held.admission = Some(Admission::Pending);
+    menu.take_filtered(vec![held], 0, "ech");
+    let rows = drawn(&menu, 120);
+    assert!(
+        rows.last().unwrap().starts_with("\u{203a} echo"),
+        "{rows:?}"
+    );
+    assert_eq!(menu.key_help(120), quiet);
+    // Up is the person's, and takes a choice; a filter cleared, the first.
+    menu.set_filter("zz");
+    menu.press(Key::Up);
+    assert!(menu.key_help(120).contains("enter run"));
+    menu.set_filter("zzz");
+    menu.set_filter("");
+    assert!(menu.key_help(120).contains("enter run"));
+}
+
+#[test]
 fn no_servers_points_to_add_and_its_hint_only_closes() {
     // `fx-p5-mcp-empty-40x120-menu.txt`, rows 5-7 and 9.
     let mut menu = McpMenu::open(Vec::new(), 0, Instant::now());
@@ -350,13 +387,10 @@ fn a_servers_screen_is_its_facts_its_choices_with_their_commands_and_its_tools()
     assert_eq!(menu.press(Key::Enter), Effect::None);
     assert_eq!(menu.screen(), Screen::Server);
     // A filter keeps tools by name or description; none left says so, and
-    // the selection goes back to the first choice.
+    // nothing is selected (`-server-fixture-nomatch`).
     menu.set_filter("zzz");
     let rows = drawn(&menu, 120);
-    assert_eq!(
-        rows[6],
-        "\u{203a} Remove        /mcp remove --global fixture"
-    );
+    assert_eq!(rows[6], "  Remove        /mcp remove --global fixture");
     assert_eq!(rows[8], "  no matching tools.");
     assert_eq!(rows.len(), 9);
     menu.set_filter("LEGACY");
@@ -421,7 +455,7 @@ fn remove_asks_on_its_own_row_and_only_yes_runs_it() {
         "\u{2190}\u{2192} choose     enter confirm     esc cancel"
     );
     let answers = |menu: &McpMenu| {
-        let row = &menu.rows(120, 8, PALETTE)[5];
+        let row = &menu.rows(120, 9, PALETTE)[6];
         (
             row.contains("\u{1b}[1;38;5;255myes"),
             row.contains("\u{1b}[1;38;5;255mno"),

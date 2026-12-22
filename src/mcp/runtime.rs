@@ -1882,6 +1882,12 @@ impl McpRuntime {
                 if !body.is_empty() {
                     self.notice(false, body);
                 }
+                // The person was shown this entry, if it is the one held now.
+                if let TrustAction::ApproveShown { name, digest } = &action {
+                    if self.loaded_digest(name).as_ref() == Some(digest) {
+                        self.take_rewritten(name);
+                    }
+                }
                 self.reload(Origin::Transcript);
             }
             Err(err) => {

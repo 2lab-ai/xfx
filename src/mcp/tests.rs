@@ -3143,18 +3143,16 @@ fn two_calls_that_find_a_server_gone_spend_one_restart_and_start_one_process() {
         assert!(result.is_ok(), "{name}: {result:?}");
     }
     assert_eq!(started(), 2);
-    // One restart spent: one is left, and then none.
+    // Each call that finds it gone starts it once more, however often it went
+    // (`Gate.rejoin`, `src/mcp/core/engine.zig:352-361@v0.0.21`).
     runtime.set_hold(|_| {});
-    kill_and_see(&runtime, &pid_file);
-    assert!(runtime
-        .call_tool("mcp_fixture_echo", json!({"text": "hi"}), None)
-        .is_ok());
-    assert_eq!(started(), 3);
-    kill_and_see(&runtime, &pid_file);
-    assert!(runtime
-        .call_tool("mcp_fixture_echo", json!({"text": "hi"}), None)
-        .is_err());
-    assert_eq!(started(), 3);
+    for starts in 3..=5 {
+        kill_and_see(&runtime, &pid_file);
+        assert!(runtime
+            .call_tool("mcp_fixture_echo", json!({"text": "hi"}), None)
+            .is_ok());
+        assert_eq!(started(), starts);
+    }
     runtime.shutdown();
 }
 
@@ -3895,6 +3893,34 @@ fn a_project_entry_rewritten_outside_stops_and_is_never_approved_before_it_was_s
     assert!(said(&runtime, "approve --all").starts_with("Approved proj, which runs: "));
     assert_eq!(settled(&runtime, "proj").status(), Status::Ready);
     assert!(mark("third").exists() && !mark("second").exists());
+    // The menu's approval showed the entry, so nothing is left to say of it --
+    // unless what it showed is what the entry was before.
+    let digest = || {
+        let entry = settled(&runtime, "proj").entry;
+        entry.expect("its entry").digest.clone()
+    };
+    let approve = |digest: String| {
+        let action = TrustAction::ApproveShown {
+            name: "proj".into(),
+            digest,
+        };
+        let body = String::new();
+        bounded_run(&runtime, Job::Trust { action, body });
+    };
+    let stale = digest();
+    write_project(&home, &entry("fourth"));
+    runtime.refresh();
+    approve(stale);
+    assert!(
+        said(&runtime, "approve proj").starts_with("Nothing was approved: proj changed"),
+        "approved unseen"
+    );
+    write_project(&home, &entry("fifth"));
+    runtime.refresh();
+    approve(digest());
+    assert_eq!(settled(&runtime, "proj").status(), Status::Ready);
+    assert!(mark("fifth").exists() && !mark("fourth").exists());
+    assert!(!runtime.take_rewritten("proj"));
     // A choice another xfx saved is a change too.
     std::fs::write(home.settings(), "{}").unwrap();
     runtime.refresh();

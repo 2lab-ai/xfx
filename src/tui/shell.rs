@@ -3306,8 +3306,24 @@ impl Shell {
         // A Ctrl-C that would leave outranks everything the row says, a
         // refusal included (`composeHintRow`, `input_presentation.zig:501`):
         // the refusal was about a keystroke, and this is about the next one.
+        // What MCP needs stays in its place beside it where both fit
+        // (`right_text`, `:607-621@v0.0.21`).
         if self.exit_armed {
-            return EXIT_ARMED.to_string();
+            let cells = |text: &str| usize::from(super::wrap::width(text));
+            let beside = |text: &&str| {
+                !self.escape_armed
+                    && cells(EXIT_ARMED) + cells(text) < usize::from(self.geometry.cols)
+            };
+            return match self.mcp_status_shown().filter(beside) {
+                Some(text) => format!(
+                    "{EXIT_ARMED}{close}{:pad$}{}{text}{close}",
+                    "",
+                    self.palette.dim(),
+                    close = self.palette.reset(),
+                    pad = usize::from(self.geometry.cols) - cells(EXIT_ARMED) - cells(text),
+                ),
+                None => EXIT_ARMED.to_string(),
+            };
         }
         let session_title = self
             .session_title
@@ -20600,8 +20616,26 @@ mod tests {
         // beside an auth or refusal hint).
         shell.notice = Some(QUEUE_REJECTED);
         assert!(shell.band_rows().last().expect("a hint row").contains(text));
-        // Nothing to say is nothing on the right.
         shell.notice = None;
+        // Nor does the first Ctrl-C (`-ctrl-c`), but on a row too narrow for
+        // both, which keeps the warning.
+        shell.exit_armed = true;
+        let row = shell.band_rows().last().cloned().expect("a hint row");
+        assert!(row.contains(EXIT_ARMED), "{row:?}");
+        assert!(
+            row.ends_with(&format!("{}{text}{}", PALETTE.dim(), PALETTE.reset())),
+            "{row:?}"
+        );
+        assert_eq!(
+            super::super::wrap::width(&unpainted(&row.replace(PALETTE.statusline(), ""))),
+            120
+        );
+        shell.geometry.cols = 60;
+        let row = shell.band_rows().last().cloned().expect("a hint row");
+        assert!(row.contains(EXIT_ARMED) && !row.contains(text), "{row:?}");
+        shell.geometry.cols = 120;
+        shell.exit_armed = false;
+        // Nothing to say is nothing on the right.
         shell.mcp_status = statusline::McpStatus::default();
         let row = shell.band_rows().last().cloned().expect("a hint row");
         assert!(!row.contains("/mcp"), "{row:?}");

@@ -453,6 +453,19 @@ struct Layout {
     choices: usize,
     gap: usize,
     tools: usize,
+    /// Whether a filter for its tools is typed.
+    filtering: bool,
+}
+
+/// The selection on a server's screen (`src/core/mcp_host/menu_selection.zig
+/// @v0.0.21`). It keeps whether it is on a choice or a tool, so what loads or
+/// changes under it never turns a tool into a choice, and while a filter is
+/// typed only Up or Down puts it on a choice: Enter never asks about one that
+/// only the search selected. Past the last tool, it selects nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Place {
+    Choice(usize),
+    Tool(usize),
 }
 
 impl Layout {
@@ -460,8 +473,52 @@ impl Layout {
         self.lead + self.choices + self.gap + self.tools
     }
 
-    fn selectable(self) -> usize {
-        self.choices + self.tools
+    /// Where a filter that changed puts the selection: on the first tool it
+    /// keeps, or on nothing while it keeps none; without one, on the first
+    /// choice.
+    fn first(self) -> Place {
+        if self.filtering {
+            Place::Tool(0)
+        } else {
+            self.fit(Place::Choice(0))
+        }
+    }
+
+    /// `place` inside what the screen has now.
+    fn fit(self, place: Place) -> Place {
+        match place {
+            Place::Choice(at) if self.choices > 0 => Place::Choice(at.min(self.choices - 1)),
+            Place::Tool(at) if self.tools > 0 => Place::Tool(at.min(self.tools - 1)),
+            Place::Tool(_) if !self.filtering && self.choices > 0 => {
+                Place::Choice(self.choices - 1)
+            }
+            _ => Place::Tool(0),
+        }
+    }
+
+    fn up(self, place: Place) -> Place {
+        match place {
+            Place::Tool(0) if self.choices > 0 => Place::Choice(self.choices - 1),
+            Place::Tool(at) => Place::Tool(at.saturating_sub(1)),
+            Place::Choice(at) => Place::Choice(at.saturating_sub(1)),
+        }
+    }
+
+    fn down(self, place: Place) -> Place {
+        match place {
+            Place::Choice(at) if at + 1 < self.choices => Place::Choice(at + 1),
+            Place::Choice(_) if self.tools > 0 => Place::Tool(0),
+            Place::Tool(at) if at + 1 < self.tools => Place::Tool(at + 1),
+            _ => place,
+        }
+    }
+
+    /// `place` counted from the first choice on.
+    fn cursor(self, place: Place) -> usize {
+        match self.fit(place) {
+            Place::Choice(at) => at,
+            Place::Tool(at) => self.choices + at,
+        }
     }
 
     /// The line the `cursor`th selectable item is on.
@@ -482,7 +539,7 @@ impl Layout {
             return 0;
         }
         let shown = window.saturating_sub(1).max(1);
-        let at = self.line(cursor);
+        let at = self.line(cursor).min(self.lines() - 1);
         let mut top = top.min(self.lines() - shown);
         if at < top {
             top = at;
@@ -514,8 +571,10 @@ pub(crate) struct McpMenu {
     screen: Screen,
     /// The selected server, kept by name so a reload doesn't move it.
     selected: String,
-    /// On a server's screen: its choices, then its tools.
-    cursor: usize,
+    /// On a server's screen: which of its choices or tools.
+    place: Place,
+    /// Whether a filter for that server's tools is typed.
+    filtering: bool,
     top: usize,
     /// On a question asked on its row: "no" is chosen instead of "yes".
     answer_no: bool,
@@ -553,7 +612,8 @@ impl McpMenu {
         Self {
             screen: Screen::List,
             selected: String::new(),
-            cursor: 0,
+            place: Place::Choice(0),
+            filtering: false,
             top: 0,
             answer_no: false,
             question: None,
@@ -631,17 +691,14 @@ impl McpMenu {
         } else if let Tools::Ready(tools) = &self.tools {
             self.tool_hits = tool_rows(tools, filter);
         }
+        self.filtering = self.screen != Screen::List && !filter.is_empty();
         if !changed || self.screen != Screen::Server {
             return;
         }
         let Some(layout) = self.layout() else {
             return;
         };
-        self.cursor = if !filter.is_empty() && layout.tools > 0 {
-            layout.choices
-        } else {
-            0
-        };
+        self.place = layout.first();
         self.top = 0;
         self.keep_visible(layout);
     }
@@ -795,6 +852,7 @@ impl McpMenu {
             // A blank, then the heading or the reason there are no tools.
             gap: 2,
             tools: self.tool_count(),
+            filtering: self.filtering,
         })
     }
 
@@ -809,17 +867,14 @@ impl McpMenu {
             self.back_to_list();
             return;
         };
-        self.cursor = if layout.selectable() > 0 {
-            self.cursor.min(layout.selectable() - 1)
-        } else {
-            0
-        };
+        self.place = layout.fit(self.place);
         self.keep_visible(layout);
     }
 
     fn back_to_list(&mut self) {
         self.screen = Screen::List;
-        self.cursor = 0;
+        self.place = Place::Choice(0);
+        self.filtering = false;
         self.top = 0;
         self.answer_no = false;
         self.stop_tools();
@@ -867,7 +922,7 @@ impl McpMenu {
             self.tool_hits.clear();
         }
         if let Some(layout) = self.layout() {
-            self.cursor = self.cursor.min(layout.selectable().saturating_sub(1));
+            self.place = layout.fit(self.place);
             self.keep_visible(layout);
         }
     }
@@ -897,7 +952,8 @@ impl McpMenu {
                         let name = rows[at].name.clone();
                         self.select(&name);
                         self.screen = Screen::Server;
-                        self.cursor = 0;
+                        self.place = Place::Choice(0);
+                        self.filtering = false;
                         self.top = 0;
                         self.stop_tools();
                         self.loaded_as = self.open_row().map(Row::loaded_as);
@@ -913,19 +969,20 @@ impl McpMenu {
                     self.settle();
                     return Effect::None;
                 };
+                // A key acts on what is drawn selected.
+                self.place = layout.fit(self.place);
                 match key {
-                    Key::Up => self.cursor = self.cursor.saturating_sub(1),
-                    Key::Down => {
-                        if self.cursor + 1 < layout.selectable() {
-                            self.cursor += 1;
-                        }
-                    }
+                    Key::Up => self.place = layout.up(self.place),
+                    Key::Down => self.place = layout.down(self.place),
                     Key::Left | Key::Right => {}
                     Key::Enter => {
                         let Some(row) = self.open_row() else {
                             return Effect::None;
                         };
-                        let Some(&choice) = row.choices().get(self.cursor) else {
+                        let Place::Choice(at) = self.place else {
+                            return Effect::None;
+                        };
+                        let Some(&choice) = row.choices().get(at) else {
                             return Effect::None;
                         };
                         self.question = Some((row.name.clone(), row.file()));
@@ -1045,7 +1102,7 @@ impl McpMenu {
     }
 
     fn keep_visible(&mut self, layout: Layout) {
-        self.top = layout.top(self.top, self.cursor, SERVER_WINDOW);
+        self.top = layout.top(self.top, layout.cursor(self.place), SERVER_WINDOW);
     }
 
     // -----------------------------------------------------------------------
@@ -1205,7 +1262,7 @@ impl McpMenu {
         ];
         // A filter typed since the last key can leave fewer items than the
         // selection's place; draw it on the last one left.
-        let cursor = self.cursor.min(layout.selectable().saturating_sub(1));
+        let cursor = layout.cursor(self.place);
         // A panel of the title alone shows no line (opus-X): composing them
         // anyway marked a question drawn that `rows` then cut away.
         let window = count.saturating_sub(TITLE_ROWS);
@@ -1498,10 +1555,10 @@ impl McpMenu {
             "\u{2190}\u{2192} choose  enter  esc",
             "\u{2190}\u{2192} enter esc",
         ];
-        let server = || match self.open_row() {
+        let server = || match self.layout().map(|layout| layout.fit(self.place)) {
             None => &["esc back"][..],
-            Some(row) if self.cursor >= row.choices().len() => &ON_TOOL[..],
-            Some(_) => &SERVER[..],
+            Some(Place::Tool(_)) => &ON_TOOL[..],
+            Some(Place::Choice(_)) => &SERVER[..],
         };
         let variants: &[&str] = match self.screen {
             Screen::List if self.server_hits.is_empty() => &EMPTY,

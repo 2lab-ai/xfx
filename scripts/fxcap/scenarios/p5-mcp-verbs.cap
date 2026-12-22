@@ -23,10 +23,9 @@ wait 4
 # starting, up to 10 s (statusline.rs MCP_STARTUP_QUIET,
 # menu.zig:443@481104fd), and `remote` (127.0.0.1:9) keeps retrying, so
 # here it is the full 10 s. The snap is the text once it is up, not a
-# second count 2 s past the 10 (FLAKE-HINT4). fx v0.0.21 names `proj` alone
-# until `remote` has failed, and counts both from then on.
-fx: until shown 2 MCP need attention · /mcp
-xfx: until shown proj waiting for approval
+# second count 2 s past the 10 (FLAKE-HINT4). Both name `proj` alone until
+# `remote` has failed, and count the two from then on.
+until shown 2 MCP need attention · /mcp
 snap show-fixture
 type /mcp show remote
 key Enter

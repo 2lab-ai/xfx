@@ -389,8 +389,10 @@ fn a_project_server_the_model_rewrites_after_approval_waits_to_be_approved_again
     press(&session, ENTER);
     answer(&session, from, "Approve proj for this project? It runs:");
     // Approved and up: its tools load on its screen.
-    session.wait_for("Tools 1");
+    session.wait_for("Echo text");
     close_the_menu(&mut session);
+    session.type_bytes(b"/mcp add web http://127.0.0.1:9/mcp\r");
+    session.wait_for("Added web to ~/.xfx/mcp.json.");
 
     session.type_bytes(b"tidy the MCP config\r");
     session.wait_for("MARKER-MCP-REWRITTEN");
@@ -400,10 +402,8 @@ fn a_project_server_the_model_rewrites_after_approval_waits_to_be_approved_again
             .contains("exec /bin/sh"),
         "the model's write did not land"
     );
-    // fx v0.0.16 reloads after add, remove, approve and reject, and has no
-    // `/mcp reload`: an add is the reload that reads the model's rewrite.
-    session.type_bytes(b"/mcp add web http://127.0.0.1:9/mcp\r");
-    session.wait_for("Added web to ~/.xfx/mcp.json.");
+    // Opening the menu reads the model's rewrite (`refreshHost`,
+    // `app_mcp_runtime.zig:201-256@v0.0.21`): no verb reloads it.
     session.type_bytes(b"/mcp\r");
     session.wait_for_count("Needs attention", 2);
     session.wait_until("proj waiting again", |text| {
