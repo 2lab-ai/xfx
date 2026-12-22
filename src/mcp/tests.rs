@@ -2075,7 +2075,7 @@ fn a_failed_server_whose_config_is_the_same_stays_failed_across_a_reload() {
 
 #[test]
 fn a_config_that_cannot_be_read_again_is_one_warning_and_the_servers_stay() {
-    // `collectMcpHostFacts`, `src/core/app/app_commands.zig:340-345@481104fd`.
+    // `pushReloadFailure`, `src/core/app/app_mcp_runtime.zig:368-371@v0.0.21`.
     let home = Home::new();
     config::add_profile_server(&home.profile(), fixture_server("fixture")).expect("saved");
     let runtime = home.runtime();
@@ -2095,7 +2095,7 @@ fn a_config_that_cannot_be_read_again_is_one_warning_and_the_servers_stay() {
             .collect::<Vec<_>>(),
         [(
             true,
-            "The MCP config changed, but xfx couldn't load it again. Your current servers are still active.".to_string()
+            "The MCP config changed, but xfx couldn't load it: ~/.xfx/mcp.json isn't valid JSON. Your current servers are still active.".to_string()
         )]
     );
     assert_eq!(settled(&runtime, "fixture").status(), Status::Ready);
@@ -3552,13 +3552,24 @@ fn a_server_whose_command_is_missing_is_said_at_once_and_started_by_the_call_tha
         ServerConfig::local("bare", "xfx-no-such-program", &[]),
     )
     .expect("saved");
+    let text = home.dir.path().join("text");
+    std::fs::write(&text, "no program").unwrap();
+    config::add_profile_server(
+        &home.profile(),
+        ServerConfig::local("text", &text.to_string_lossy(), &[]),
+    )
+    .expect("saved");
     let runtime = home.runtime();
     runtime.set_retry(NEVER_AGAIN);
     runtime.start_and_wait(WAIT);
-    for name in ["gone", "bare"] {
+    for (name, why) in [
+        ("gone", "its command was not found"),
+        ("bare", "its command was not found"),
+        ("text", "its command could not be run (permission denied)"),
+    ] {
         let view = settled(&runtime, name);
         assert_eq!(view.status(), Status::Failed);
-        assert_eq!(view.failure.as_deref(), Some("command not found"));
+        assert_eq!(view.failure.as_deref(), Some(why));
         assert!(view.command_missing, "{view:?}");
     }
     let listed = said(&runtime, "list");
@@ -3775,7 +3786,12 @@ fn a_change_made_outside_is_in_force_at_the_next_look_and_a_broken_file_is_said_
     runtime.start_and_wait(WAIT);
     assert_eq!(settled(&runtime, "kept").status(), Status::Ready);
     let pid = pid_in(&log);
-    let loads = || runtime.generation();
+    // How many loads there were, once none is under way: a change is in force
+    // before what it dropped has stopped.
+    let loads = || {
+        runtime.wait_reloaded(WAIT);
+        runtime.generation()
+    };
     let first = loads();
     runtime.refresh();
     assert_eq!(loads(), first, "nothing changed, and it loaded again");
@@ -3803,7 +3819,10 @@ fn a_change_made_outside_is_in_force_at_the_next_look_and_a_broken_file_is_said_
     // `list` and `show` look too.
     config::remove_profile_server(&home.profile(), "late").expect("removed");
     let listed = said(&runtime, "list");
-    assert!(listed.contains("kept") && !listed.contains("late"), "{listed}");
+    assert!(
+        listed.contains("kept") && !listed.contains("late"),
+        "{listed}"
+    );
     assert!(running(pid));
     // Settings that say nothing of these servers are not a change.
     let before = loads();
@@ -3842,18 +3861,29 @@ fn a_project_entry_rewritten_outside_stops_and_is_never_approved_before_it_was_s
     assert_eq!(view.admission, Some(config::Admission::Pending), "{view:?}");
     let deadline = Instant::now() + WAIT;
     while running(pid) || group_left(pid) {
-        assert!(Instant::now() < deadline, "the old process outlived its entry");
+        assert!(
+            Instant::now() < deadline,
+            "the old process outlived its entry"
+        );
         std::thread::sleep(Duration::from_millis(5));
     }
     // The first answer says what it is now and approves nothing; the second
     // is about what was said.
     for line in ["approve proj", "approve --all"] {
-        write_project(&home, &entry(if line.ends_with("all") { "third" } else { "second" }));
+        write_project(
+            &home,
+            &entry(if line.ends_with("all") {
+                "third"
+            } else {
+                "second"
+            }),
+        );
         runtime.refresh();
         let refused = said(&runtime, line);
         assert!(
-            refused.starts_with("Nothing was approved: proj changed in .mcp.json while xfx was running.")
-                && refused.contains("proj, which runs: /bin/sh -c "),
+            refused.starts_with(
+                "Nothing was approved: proj changed in .mcp.json while xfx was running."
+            ) && refused.contains("proj, which runs: /bin/sh -c "),
             "{refused}"
         );
         assert_eq!(

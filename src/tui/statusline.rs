@@ -612,9 +612,7 @@ impl McpStatus {
             let said = |name: &str| self.seen.as_ref().is_some_and(|seen| seen.contains(name));
             let missing: Vec<ServerView> = views
                 .iter()
-                .filter(|view| {
-                    view.command_missing && !self.dismiss_requested && !said(&view.name)
-                })
+                .filter(|view| view.command_missing && !self.dismiss_requested && !said(&view.name))
                 .cloned()
                 .collect();
             return mcp_status_line(&missing, 0);
@@ -1216,7 +1214,10 @@ mod tests {
             "gone command not found \u{b7} /mcp"
         );
         // One that keeps failing holds nothing back, and waits for the rest.
-        assert_eq!(status.line(&[failing.clone(), slow.clone()], at_once, 0), "");
+        assert_eq!(
+            status.line(&[failing.clone(), slow.clone()], at_once, 0),
+            ""
+        );
         assert_eq!(
             status.line(std::slice::from_ref(&failing), at_once, 0),
             "bad keeps failing \u{b7} /mcp"

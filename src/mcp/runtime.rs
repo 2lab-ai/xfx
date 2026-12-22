@@ -615,7 +615,7 @@ impl Server {
             listed: live.listed,
             dropped: live.dropped,
             command_missing: connection == Connection::Failed
-                && live.cause == Some(McpError::Named(COMMAND_MISSING)),
+                && live.cause.as_ref().is_some_and(no_program),
             keeps_failing: matches!(connection, Connection::Connecting | Connection::Retrying)
                 && live.cause.is_some()
                 && !live.ready_once,
@@ -1208,6 +1208,12 @@ impl McpRuntime {
     #[cfg(test)]
     pub(crate) fn start_and_wait(self: &Arc<Self>, wait: Duration) {
         self.start();
+        self.wait_reloaded(wait);
+    }
+
+    /// Until the first load is done and no other is under way or asked for.
+    #[cfg(test)]
+    pub(crate) fn wait_reloaded(&self, wait: Duration) {
         let deadline = Instant::now() + wait;
         loop {
             {
@@ -1220,7 +1226,7 @@ impl McpRuntime {
             }
             assert!(
                 Instant::now() < deadline,
-                "the startup reload did not finish within {wait:?}"
+                "a reload did not finish within {wait:?}"
             );
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -2516,8 +2522,14 @@ fn wait_out(deadline: Instant, cancel: &CancelToken) -> Result<(), McpError> {
     }
 }
 
-/// The error of a start whose command names no program xfx can run.
-const COMMAND_MISSING: &str = "McpCommandNotFound";
+/// Whether `error` is of a start whose command names no program xfx can run:
+/// it is not there, or this user may not run it.
+fn no_program(error: &McpError) -> bool {
+    matches!(
+        error,
+        McpError::Named("McpCommandNotFound" | "McpCommandNotRunnable")
+    )
+}
 
 /// Whether a server that failed of `error` is the person's to mend: a sign-in,
 /// a transport xfx does not connect, a variable a header needs that is not
@@ -2539,7 +2551,7 @@ fn held(error: &McpError) -> bool {
 /// changed: not one that is held, nor one whose command is not there -- which
 /// a call tries again all the same, since the person may have installed it.
 fn worth_retrying(error: &McpError) -> bool {
-    !held(error) && *error != McpError::Named(COMMAND_MISSING)
+    !held(error) && !no_program(error)
 }
 
 /// One failed attempt: the error, for what is decided by it, and how a
@@ -2587,8 +2599,13 @@ fn failure_words(step: Step, error: &McpError, exit: Option<Exit>, stderr: Optio
             .to_string(),
         (Step::Initialize, _) => era::Failure::InitializeFailed.words().to_string(),
         (Step::Initialized, _) => "it never answered xfx's initialized notification".to_string(),
-        // `command_missing_words`, `src/core/mcp_host/status_words.zig@v0.0.21`.
-        (Step::Start, McpError::Named(COMMAND_MISSING)) => "command not found".to_string(),
+        // `src/core/mcp_host/runtime.zig:4683-4684@v0.0.21`.
+        (Step::Start, McpError::Named("McpCommandNotFound")) => {
+            "its command was not found".to_string()
+        }
+        (Step::Start, McpError::Named("McpCommandNotRunnable")) => {
+            "its command could not be run (permission denied)".to_string()
+        }
         (Step::Start | Step::Discover | Step::Detect | Step::Tools, error) => error.to_string(),
     };
     match exit {

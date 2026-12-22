@@ -1106,8 +1106,8 @@ fn a_reload_over_choices_that_stop_loading_retires_only_the_workspace_server() {
         )
     };
     let header = "* NAME  SOURCE           TRANSPORT  STATUS";
-    let p_row = "p     ~/.xfx/mcp.json  stdio      ready, 1 tool";
-    let s_row = "s     .mcp.json        stdio      ready, 1 tool";
+    let p_row = "p     ~/.xfx/mcp.json  stdio      ready \u{b7} 1 tool";
+    let s_row = "s     .mcp.json        stdio      ready \u{b7} 1 tool";
     let both = [format!("{header}\n{p_row}\n{s_row}")];
 
     // Approved: both run.
@@ -1322,7 +1322,7 @@ fn list_show_login_and_logout_over_a_stdio_a_remote_and_a_project_server() {
         said(&runtime, "list"),
         [
             "* NAME     SOURCE           TRANSPORT  STATUS\n\
-             fixture  ~/.xfx/mcp.json  stdio      ready, 1 tool\n\
+             fixture  ~/.xfx/mcp.json  stdio      ready \u{b7} 1 tool\n\
              remote   ~/.xfx/mcp.json  http       disabled\n\
              proj     .mcp.json        stdio      waiting for approval",
             note,
@@ -1332,7 +1332,7 @@ fn list_show_login_and_logout_over_a_stdio_a_remote_and_a_project_server() {
         said(&runtime, "show fixture"),
         [
             format!(
-                "* fixture\n  status     ready, 1 tool\n  version    2025-06-18\n  transport  stdio\n  command    /bin/sh {}\n  source     ~/.xfx/mcp.json\n  tools      1\n    echo  Echo text back through the test fixture",
+                "* fixture\n  status     ready \u{b7} 1 tool\n  version    2025-06-18\n  transport  stdio\n  command    /bin/sh {}\n  source     ~/.xfx/mcp.json\n  tools      1\n    echo  Echo text back through the test fixture",
                 fixture()
             ),
             note.to_string(),

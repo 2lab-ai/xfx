@@ -64,7 +64,7 @@ fn system_texts(body: &Value) -> Vec<String> {
 fn wait_until_ready_in_the_menu(session: &mut Session) {
     session.type_bytes(b"/mcp\r");
     session.wait_for("MCP servers");
-    session.wait_for("ready, 1 tool");
+    session.wait_for("ready · 1 tool");
     close_the_menu(session);
 }
 

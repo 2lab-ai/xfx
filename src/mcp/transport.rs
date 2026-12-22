@@ -440,11 +440,9 @@ impl StdioTransport {
             builder.process_group(0);
         }
         let mut child = crate::process::spawn(&mut builder).map_err(|err| {
-            // Not there, or not a program this user may run: no wait mends it.
             McpError::Named(match err.kind() {
-                ErrorKind::NotFound | ErrorKind::PermissionDenied | ErrorKind::NotADirectory => {
-                    "McpCommandNotFound"
-                }
+                ErrorKind::NotFound | ErrorKind::NotADirectory => "McpCommandNotFound",
+                ErrorKind::PermissionDenied => "McpCommandNotRunnable",
                 _ => "McpSpawnFailed",
             })
         })?;
