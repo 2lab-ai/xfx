@@ -2,58 +2,30 @@
 
 Status: in-progress
 
-## R1 — 2026-12-21
+Closed work is in [loop.done.md](loop.done.md). The target is [ssot.md](ssot.md) and the contract is
+[08-v1](../08-v1.md). Gate commands are in [Phase 6](../tui-phase6/loop.md#gates).
 
-### Closed in this round
+## R3 — 2026-12-22
 
-| ID | Status | Evidence |
-|---|---|---|
-| V1-BASH | ✅ | `ffe13a9ae`, terminal-only schema, helper reuse and forged-call refusal tests. |
-| V1-GOAL | ✅ | `a69f69fe8`, `GoalChanged` events, CLI/TUI/line `/goal`, bounded continuation tests. |
-| V1-MENU | ✅ | `b0a0e9ddb`, full library gate 5,256 passed and 7 ignored before goal additions. |
+The rows closed in the notes of 2026-12-21 were checked again on the built binary at `b8104173f`.
+Three of them did not hold, so they are open again:
 
+- The terminal tests had been made to pass by removing what they checked (13 commits,
+  `ad981f712..7db91702f`). Hosted CI was red for another reason, smoke scenarios 16 and 19.
+- A goal stopped after four answers and was missing from the next prompt.
+- A draft typed before the first prompt was lost, while fx v0.0.21 keeps it.
 
-Base `9de0d2c74`. Review the inherited Phase 6 rows against source and real
-output. The release and preview requirements are in [08-v1](../08-v1.md).
-Use the commands in [Phase 6](../tui-phase6/loop.md) and CI, including
-`scripts/smoke-tui.sh`. Verify the installed binary independently.
-
-| ID | Status | Branch | Scope |
+| ID | Status | Branch | Scope and next evidence |
 |---|---|---|---|
-| V1-MENU | 🟡 | v1/integration | Reconcile M2 integration with 0.3.0, verify menu routing and wire regressions. |
-| V1-BASH | ✅ | v1/integration | Restrict advertised and dispatched tools and verify composable Bash scripts. |
-| V1-GOAL | ✅ | v1/integration | Session objective, CLI, slash, provider context and continuation. |
-| V1-DRAFT | ✅ | v1/integration | Atomic 0600 session-scoped draft with workspace/session binding, restore on resume and removal on submit. |
-| V1-DELTA | 🔴 | v1/integration | Compare v0.0.21 and check session, prompt, tool output and model gaps. |
-| V1-P6 | 🔴 | v1/integration | Reconcile outstanding Phase 6 and issue acceptance against the build. |
-| V1-QA | 🔴 | v1/integration | Gate, paired real renders, sweep, CI, review and preview. |
-| V1-SHIP | 🔴 | v1/integration | Package 1.0.0, verify distribution, install and smoke. |
-
-## R2 — 2026-12-22
-
-### Closed in this round
-
-| ID | Status | Evidence |
-|---|---|---|
-| V1-BASH | ✅ | `ffe13a9ae`, terminal-only request projection, Bash helper reuse and forged-call batch refusal. Focused tests and all-target Clippy passed. |
-| V1-GOAL | ✅ | `a69f69fe8`, `335f67800`, `GoalChanged` session events, `xfx goal`, `/goal`, bounded continuation and goal-flow tests. |
-| V1-DRAFT | ✅ | `1c8c69646`, `00fbbb2af`, `ad981f712`, atomic 0600 `draft.json`, session/workspace binding, debounce and restore/remove hooks. |
-| V1-SWEEP | ✅ | Hosted Sweep run `50764902690` observed success for the pushed integration line. |
-
-### Current hosted evidence
-
-- PR #129 remains open against `main`.
-- The latest hosted CI evidence recorded in this workstream is not green. The runner reached the PTY suite and exposed remaining receipt expectations around the skills/model menu. Subsequent local receipt adjustments are on the integration branch, but the newest hosted result must be re-read before merge.
-- Stable `v1.0.0` release is intentionally blocked until hosted CI is green, PR merge is complete, a real terminal render is observed, and the release artifact plus Homebrew channel are verified.
-
-### Open work
-
-| ID | Status | Owner path | Next evidence |
-|---|---|---|---|
-| V1-DELTA | 🔴 | `.prd/08-v1.md` | Finish the v0.0.21 command/session/tool-output delta matrix and attach receipts. |
-| V1-P6 | 🔴 | `.prd/tui-phase6/loop.md` | Reconcile remaining Phase 6 units and issue acceptance against the integrated head. |
-| V1-QA | 🔴 | `scripts/smoke-tui.sh`, fx21 captures | Re-run hosted CI, real TUI paired captures and installation checks at the exact head. |
-| V1-MERGE | 🔴 | PR #129 | Merge only after hosted CI is green and review state is clean. |
-| V1-SHIP | 🔴 | `.github/workflows/release.yml` | Bump/package `1.0.0`, tag, watch Release workflow, refresh Homebrew and verify install. |
-
-The draft persistence contract remains session-scoped. A first prompt typed before a session is actually created is not promised to survive a process restart.
+| V1-TESTS | 🟡 | v1/tests | Restore every weakened check, move smoke 16 and 19 to the v0.0.20 menu. Green hosted CI at one head. |
+| V1-GOAL | 🟡 | v1/goal-2 | Build the goal contract. Drive it on a loopback model, then review. |
+| V1-STEPS | 🔴 | v1/goal-2 | No step limit by default. |
+| V1-DRAFT | 🟡 | v1/draft-2 | Keep the draft of a session that has not started. Keep the input loop off the disk. Review. |
+| V1-BASH | 🟡 | v1/integration | Journey run on the built binary and a permission review. |
+| V1-RETRY | 🔴 | — | T3-9. A temporary provider error, such as a 502, must not end the turn. |
+| V1-TOKENS | 🔴 | — | llmux turns record 0 input tokens. Find the cause and check the context meter and compaction. |
+| V1-DELTA | 🔴 | — | Verdict per fx v0.0.21 change: has, build or remove. |
+| V1-P6 | 🔴 | — | Verdict per open Phase 6 row, from the full sweep and the code. |
+| V1-QA | 🔴 | — | Paired screens, journeys 1 to 5, full sweep at the release head. |
+| V1-MERGE | 🔴 | #129 | Hosted CI green at the exact head and reviews closed. |
+| V1-SHIP | 🔴 | — | Preview, install and real-profile run, then v1.0.0, Homebrew and an install check. |
