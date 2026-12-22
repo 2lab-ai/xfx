@@ -218,6 +218,22 @@ pub(crate) fn was_named(written: &str, name: &str) -> bool {
     numbered && name[..name.len().min(room)] == *kept
 }
 
+/// Whether the tool of `server` that is called `alias` now could have been
+/// called `written`: by its plain name, by one an older xfx cut or numbered, or
+/// by its hashed one, which it has while another server could spell the plain
+/// one.
+pub(crate) fn once_named(written: &str, server: &str, alias: &str) -> bool {
+    let plain = permission_name(alias);
+    let was_hashed = || {
+        plain
+            .strip_prefix(&format!("{PREFIX}{server}_"))
+            .is_some_and(|tool| {
+                hashed(&plain, &format!("{}:{server}{tool}", server.len())) == written
+            })
+    };
+    written == plain || was_named(written, &plain) || was_hashed()
+}
+
 /// `tagsFor` (`tool_names.zig:146-183`).
 pub fn tags(server: &str, tool: &str) -> Vec<String> {
     let mut tags: Vec<String> = vec!["mcp".to_string()];

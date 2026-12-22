@@ -30,6 +30,12 @@
 //! said never to run is refused whatever would run it, so a deny is kept
 //! under the key without the shell -- upstream's, which an older xfx reads
 //! too. A command has one rule, whichever key it is under ([`State::apply`]).
+//!
+//! **An MCP call's deny follows its tool.** The key holds the name the model
+//! calls the tool by, and that changes when a server whose tools could have the
+//! same name comes or goes. A deny is of that server's call with those
+//! arguments under any name the tool may have had; an allow is of the name it
+//! was given under, and one given later than such a deny stands.
 
 use std::fs;
 use std::io::{self, Read, Write};
@@ -153,6 +159,28 @@ impl RuleKey {
         }
     }
 
+    /// Whether the two are one call of one server's tool, this one under
+    /// another name the tool may have had
+    /// ([`once_named`](crate::mcp::names::once_named)).
+    fn same_call_renamed(&self, now: &Self) -> bool {
+        let parts = |key: &Self| {
+            let (tag, rest) = split_field(&key.canonical)?;
+            let (server, rest) = split_field(rest)?;
+            let (alias, arguments) = split_field(rest)?;
+            let text = |bytes: &[u8]| std::str::from_utf8(bytes).ok().map(str::to_string);
+            (tag == MCP_CALL).then_some((text(server)?, text(alias)?, arguments.to_vec()))
+        };
+        self.kind == now.kind
+            && parts(self).zip(parts(now)).is_some_and(
+                |((server, was, with), (on, alias, arguments))| {
+                    server == on
+                        && with == arguments
+                        && was != alias
+                        && crate::mcp::names::once_named(&was, &server, &alias)
+                },
+            )
+    }
+
     /// Whether the two are one action, in whatever shells.
     fn same_action(&self, other: &Self) -> bool {
         self.kind == other.kind && self.action() == other.action()
@@ -161,6 +189,10 @@ impl RuleKey {
 
 /// What a command's key begins with (`commandKeyV2`, `:192`).
 const COMMAND: &[u8] = b"fx-permission-state-v2";
+
+/// What an MCP call's key begins with (`ProposedAction::state_key`): then the
+/// server, the tool's name and the arguments.
+const MCP_CALL: &[u8] = b"xfx-permission-state-mcp-v1";
 
 /// What the key of a command in a named shell begins with. xfx's own: upstream
 /// keys a captured command without its shell (`commandStateIdentity`,
@@ -376,11 +408,19 @@ impl State {
     }
 
     /// What the store says about `key` (`decide`, `:568-574`): a deny of its
-    /// action in any shell, else an allow of exactly it.
+    /// action in any shell, else an allow of exactly it, unless a later deny is
+    /// of the same MCP call under another name.
     pub fn decide(&self, key: &RuleKey) -> Verdict {
+        let renamed = self
+            .rules
+            .iter()
+            .filter(|rule| rule.decision == Decision::Deny && rule.key.same_call_renamed(key))
+            .map(|rule| rule.generation)
+            .max();
         match self.rule_for_action(key) {
             Some(rule) if rule.decision == Decision::Deny => Verdict::Deny,
-            Some(rule) if &rule.key == key => Verdict::Allow,
+            Some(rule) if &rule.key == key && Some(rule.generation) > renamed => Verdict::Allow,
+            _ if renamed.is_some() => Verdict::Deny,
             _ => Verdict::Unresolved,
         }
     }
@@ -967,6 +1007,70 @@ mod tests {
         match result {
             Applied::Applied(state) => state,
             other => panic!("not applied: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_deny_of_an_mcp_call_follows_its_tool_to_another_name_and_an_allow_does_not() {
+        use crate::mcp::names::ToolNames;
+        use crate::permission::{McpCallPlan, ProposedAction};
+        let call = |server: &str, alias: &str, arguments: &str| {
+            let plan = McpCallPlan {
+                alias: alias.to_string(),
+                server: server.to_string(),
+                arguments: arguments.to_string(),
+                key: arguments.to_string(),
+            };
+            ProposedAction::Mcp(&plan).state_key().expect("a key")
+        };
+        let given = |servers: &[&str], server: &str, tool: &str| {
+            let servers: Vec<String> = servers.iter().map(|name| name.to_string()).collect();
+            let mut names = ToolNames::new(&[]);
+            names.name(&servers, server, tool).expect("a name")
+        };
+        let remember = |state: &State, key: &RuleKey, decision: Decision| {
+            applied(state.apply(&Event::Set {
+                key: key.clone(),
+                display: "shown".into(),
+                decision,
+                expected: None,
+            }))
+        };
+        let args = r#"{"text":"hi"}"#;
+        let alone = given(&["a"], "a", "b_c");
+        let beside = given(&["a", "a_b"], "a", "b_c");
+        assert_eq!(alone, "mcp_a_b_c");
+        assert_ne!(alone, beside);
+        // The name it had, the name it has: before a server that could spell
+        // it came, after that server went, and as an older xfx numbered it.
+        for (had, has) in [
+            (alone.as_str(), beside.as_str()),
+            (beside.as_str(), alone.as_str()),
+            ("mcp_a_b_c_2", beside.as_str()),
+            ("mcp_a_b_c_2", alone.as_str()),
+        ] {
+            let (then, now) = (call("a", had, args), call("a", has, args));
+            let denied = remember(&State::default(), &then, Decision::Deny);
+            assert_eq!(denied.decide(&then), Verdict::Deny);
+            assert_eq!(denied.decide(&now), Verdict::Deny, "{had} is {has} now");
+            // About that call of that server's tool, and no other.
+            for other in [
+                call("a", has, r#"{"text":"ho"}"#),
+                call("a_b", has, args),
+                call("a", &given(&["a"], "a", "b_d"), args),
+            ] {
+                assert_eq!(denied.decide(&other), Verdict::Unresolved, "{had}");
+            }
+            // An allow is for the name it was given under.
+            let allowed = remember(&State::default(), &then, Decision::Allow);
+            assert_eq!(allowed.decide(&now), Verdict::Unresolved, "{had}");
+            // Of the two the later answer stands, once it is about this name.
+            let answered = remember(&denied, &now, Decision::Allow);
+            assert_eq!(answered.decide(&now), Verdict::Allow);
+            let allowed = remember(&State::default(), &now, Decision::Allow);
+            assert_eq!(allowed.decide(&now), Verdict::Allow);
+            let then_denied = remember(&allowed, &then, Decision::Deny);
+            assert_eq!(then_denied.decide(&now), Verdict::Deny);
         }
     }
 
