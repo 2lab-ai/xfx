@@ -490,6 +490,27 @@ mod tests {
     }
 
     #[test]
+    fn a_draft_found_by_a_folder_opened_late_stands_once_before_each_later_edit() {
+        let home = Home::new();
+        home.make(ID);
+        work(&mut Desk::default(), moved(home.session(ID), "kept there"));
+        chmod(&home.folder(ID), 0o755);
+        let id = SessionId::parse(ID).expect("an id");
+        let mut drafts = Drafts::new(Some((home.profile(), home.0.path().to_path_buf())));
+        let mut hand = |text: &str| {
+            drafts.hand(Some(&id), text.to_string());
+            assert!(drafts.wait(Instant::now() + Duration::from_secs(30)));
+        };
+        hand("typed");
+        chmod(&home.folder(ID), 0o700);
+        for text in ["typed", "typed more", "typed more still"] {
+            hand(text);
+            assert_eq!(home.drafts(), only("sessions", &join("kept there", text)));
+        }
+        assert_eq!(drafts.take_offered().as_deref(), Some("kept there"));
+    }
+
+    #[test]
     fn text_that_goes_back_where_it_still_is_belongs_there_again() {
         let home = Home::new();
         let mut desk = Desk::default();
