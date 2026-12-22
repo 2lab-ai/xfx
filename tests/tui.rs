@@ -7361,6 +7361,7 @@ fn an_unreadable_provider_sends_the_key_nowhere_beside_the_turn_it_refuses() {
 
     session.type_bytes(b"hello there\r");
     on_screen(&session, (40, 120), &["provider=rejected"], &[]);
+    clear_what_came_back(&session, (40, 120), "hello there");
     session.type_bytes(b"/credits\r");
     on_screen(&session, (40, 120), &["credits: "], &[]);
 
