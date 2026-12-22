@@ -4517,6 +4517,11 @@ impl Shell {
             return;
         }
         self.full_transcript_sees(&event);
+        // The model has the prompt: whatever ends the turn now, sending it
+        // again would do its work again.
+        if matches!(event, UiEvent::Delta(_) | UiEvent::ToolStart { .. }) {
+            self.turn_prompt = None;
+        }
         match event {
             // A turn is running, which is what the row above the divider is
             // about. The clock is not read here: the *label* is this event's
@@ -64129,6 +64134,22 @@ mod tests {
         let (again, images) = sent_with_images(&mut shell);
         assert_eq!(again, prompt.replace("[Image #1]", "[Image #2]"));
         assert_eq!(images, [2]);
+    }
+
+    #[test]
+    fn a_prompt_whose_turn_ran_a_tool_does_not_come_back_though_no_output_was_counted() {
+        // A provider may report nought written for a step that called a tool:
+        // sent again, the prompt would run the tool again.
+        let mut shell = shell(24, 80);
+        turn_running(&mut shell, b"ask something\r");
+        shell.apply(tool_start("c1", "terminal", serde_json::json!({})));
+        shell.apply(UiEvent::Output(Progress::Settled(0)));
+        assert_eq!(shell.tally.output(), 0);
+        shell.apply(UiEvent::TurnEnded {
+            failure: Some("no route to the provider".to_string()),
+        });
+        shell.settle_band(Instant::now());
+        assert_eq!(shell.editor.text(), "");
     }
 
     #[test]

@@ -16607,7 +16607,7 @@ mod unsent_text {
         on_screen(&second, SIZE, &["Sessions 1", "first question"], &[]);
         second.type_bytes(b"\r");
         on_screen(&second, SIZE, &["\u{2503} left in one"], &[]);
-        assert_eq!(kept(&sandbox, &["left in one"]), [one.clone()]);
+        assert_eq!(kept(&sandbox, &["left in one"]), std::slice::from_ref(&one));
         second.type_bytes(b" and on");
         assert_eq!(kept(&sandbox, &["left in one and on"]), [one]);
         // Cleared, it is gone, and `/new` starts with an empty composer.
