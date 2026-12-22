@@ -3,10 +3,10 @@
 //! The decision is split in two on purpose:
 //!
 //! - [`PermissionSession::evaluate`] is a pure function of the mode, the
-//!   configured rules, the session grants, and the *structure of the prepared
-//!   action*. It reads no file, runs no process, and asks no human. It can
-//!   therefore be tested exhaustively, and it cannot change the thing it is
-//!   judging.
+//!   configured rules, the session grants, whether there is anybody to ask, and
+//!   the *structure of the prepared action*. It reads no file, runs no process,
+//!   and asks no human. It can therefore be tested exhaustively, and it cannot
+//!   change the thing it is judging.
 //! - [`PermissionSession::decide_with_feedback`] adds the only side effect a decision is
 //!   allowed to have: asking the user, and remembering an answer of "always".
 //!
@@ -15,8 +15,8 @@
 //! question nobody can be asked is no. `auto` admits by itself only actions whose
 //! structure already proves they are bounded and recoverable; it asks about the
 //! rest as `ask` does, and with nobody to ask refuses it
-//! ([`DenyCause::NotAutoAdmissible`]). `yolo` skips the whole thing and says so out loud
-//! (`vercel-labs/fx@580a0c5d src/core/permissions/permission_gate.zig:72-107`).
+//! ([`DenyCause::NotAutoAdmissible`]). `yolo` skips the whole thing and says so
+//! out loud (`vercel-labs/fx@580a0c5d src/core/permissions/permission_gate.zig:72-107`).
 
 use std::fmt;
 use std::io::{self, IsTerminal, Write};

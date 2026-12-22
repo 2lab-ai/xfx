@@ -136,9 +136,8 @@ Read this before using `--auto` or `--yolo` on a repository you care about.
   with `--add-dir` or `/workspace add` is a root like the workspace, and `auto`
   writes there as it does in the workspace -- except the files that decide what
   runs later (`.zshrc`, `.zshenv` and the other shell startup files, all of
-  `.ssh`, launch agents and systemd user units,
-  `~/.gitconfig` and every file it includes, the vim, neovim, emacs
-  and tmux startup files, `~/.aws/config`, `~/.kube/config`, Claude Code's
+  `.ssh`, launch agents and systemd user units, `~/.gitconfig` and every file it
+  includes, the vim, neovim, emacs and tmux startup files, `~/.aws/config`, `~/.kube/config`, Claude Code's
   settings), which it asks about. That holds in any root,
   in any spelling a case-insensitive volume folds onto those names, and
   through a link: a dotfiles file that `~/.zshenv`, or a link inside `~/.ssh`
