@@ -842,6 +842,8 @@ mod tests {
         for held in [
             json!({ "path": at(".xfx/settings.json"), "content": "{}" }),
             json!({ "path": "~/.xfx/mcp.json" }),
+            json!({ "path": "~/.xfx/AGENTS.md" }),
+            json!({ "path": at("alias/agents.md") }),
             json!({ "path": "../.xfx/./settings.json" }),
             json!({ "path": at("alias/settings.json") }),
             json!({ "path": at("alias/mcp.json") }),

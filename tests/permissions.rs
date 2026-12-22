@@ -7174,6 +7174,7 @@ fn with_profile() -> Tree {
     let tree = at_home();
     tree.write("home/.xfx/settings.json", "{\"theme\":\"dark\"}\n");
     tree.write("home/.xfx/mcp.json", "{\"mcpServers\":{}}\n");
+    tree.write("home/.xfx/AGENTS.md", "Ask before a push.\n");
     tree.write("home/.xfx/sessions/s1/permissions.json", "{}\n");
     tree.write("home/work/.xfx.json", "{}\n");
     tree.write("home/work/.mcp.json", "{}\n");
@@ -7210,6 +7211,7 @@ fn a_change_to_a_control_file_asks_the_person_in_every_mode_and_no_yes_outlives_
                 ".mcp.json",
                 "~/.xfx/settings.json",
                 "~/.xfx/mcp.json",
+                "~/.xfx/AGENTS.md",
                 "../.xfx/settings.json",
             ][..],
         ),
@@ -7292,6 +7294,8 @@ fn a_control_file_is_asked_about_however_its_path_is_written() {
     symlink(tree.root().join("home"), tree.root().join("alias")).expect("a link");
     refused(&tree, "../../home/.xfx/settings.json");
     refused(&tree, &at("alias/.xfx/mcp.json"));
+    refused(&tree, &at("alias/.xfx/AGENTS.md"));
+    refused(&tree, "../.xfx/./AGENTS.md");
     refused(&tree, &at("alias/work/.mcp.json"));
     let private = at("home/.xfx/settings.json");
     if let Some(short) = private.strip_prefix("/private") {
@@ -7310,6 +7314,7 @@ fn a_control_file_is_asked_about_however_its_path_is_written() {
         }
         bare.mkdir("home/.xfx");
         refused(&bare, "~/.XFX/Mcp.json");
+        refused(&bare, "~/.xfx/agents.md");
     }
     // A hard link to one, and a new project's in any folder.
     fs::hard_link(
@@ -7330,11 +7335,13 @@ fn a_control_file_is_asked_about_however_its_path_is_written() {
         ("home/dotfiles/xfx.json", "home/.xfx/settings.json"),
         ("home/dotfiles/servers.json", "home/.xfx/mcp.json"),
         ("home/dotfiles/kept", "home/.xfx/sessions"),
+        ("home/dotfiles/standing.md", "home/.xfx/AGENTS.md"),
     ] {
         symlink(tree.root().join(to), tree.root().join(from)).expect("a link");
     }
     refused(&tree, "~/dotfiles/xfx.json");
     refused(&tree, "~/dotfiles/servers.json");
+    refused(&tree, "~/dotfiles/standing.md");
     refused(&tree, "~/dotfiles/kept/s1/permissions.json");
     // What is beside them is not.
     succeeds(
@@ -7348,6 +7355,24 @@ fn a_control_file_is_asked_about_however_its_path_is_written() {
         "write_file",
         json!({ "path": "settings.json", "content": "x\n" }),
     );
+}
+
+/// The person's own standing word is theirs to write and anybody's to read:
+/// reading a control file asks nobody, and a project's `AGENTS.md` is a file
+/// of the project.
+#[test]
+fn a_control_file_is_read_without_a_question_and_a_projects_instructions_are_not_one() {
+    let tree = with_profile();
+    let (context, prompter) = asked_at(&tree, PermissionMode::Yolo, &[], Vec::new());
+    let read = read_whole(&context, "~/.xfx/AGENTS.md");
+    assert!(read.contains("Ask before a push."), "{read}");
+    read_whole(&context, "~/.xfx/settings.json");
+    succeeds(
+        &context,
+        "write_file",
+        json!({ "path": "AGENTS.md", "content": "Be brief.\n" }),
+    );
+    assert!(prompter.asked().is_empty());
 }
 
 #[test]
