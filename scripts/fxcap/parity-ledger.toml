@@ -876,7 +876,7 @@ owner = "unowned (edit_file on a file that is not UTF-8, which xfx refuses: docs
 scenarios = ["p5-transcript-diffbad"]
 snaps = ["*"]
 whole_snap = true
-xfx = ["src/tools/mutate.rs:437-442", "src/tools/read.rs:1162"]
+xfx = ["src/tools/mutate.rs:443-448", "src/tools/read.rs:1167"]
 fx = ["src/tools/filesystem/edit_file.zig:1-275@c1db9191"]
 why = "fx v0.0.16 edits a file that is not UTF-8 and shows its stray bytes as `\\xNN` in the diff (9db199e4, `dupeValidUtf8`, `text_utils.zig:444-460@481104fd`); xfx refuses it (`edit_file cannot edit <path>: it is not UTF-8 text`), and its read before, `binary or non-utf8 file omitted`, is no read in full, so the read proof refuses first: `└ Failed bad.txt: edit_file will not replace ...` against fx's `└ Edited bad.txt +1 / -1`, a failed call's argument rows on Ctrl-O against fx's diff, and the rows under them shifted. T-U6 recorded it (docs/parity.md:158; .prd/tui-phase5/receipts/transcript-receipts/README.md, `refused`) with no ledger entry; named at train 2 so its sweep attributes every row, as subagent-tool names a deferred tool's."
 

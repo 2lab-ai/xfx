@@ -423,10 +423,16 @@ pub(crate) fn prepare_edit_file(
         .map_err(ToolResult::failure)?;
     let preimage = read_preimage(&located, "edit_file", context).map_err(ToolResult::failure)?;
     let TargetState::Present { bytes, .. } = &preimage else {
-        return Err(ToolResult::failure(format!(
+        let said = format!(
             "edit_file cannot edit a file that does not exist: no such path: `{}`",
             input.path
-        )));
+        );
+        return Err(super::read::missing(
+            "edit_file",
+            said,
+            &input.path,
+            context,
+        ));
     };
     if proof == Proof::Required {
         if let Some(reason) = read_proof_missing("edit_file", context, &located, &preimage) {
