@@ -7,26 +7,6 @@ worth stating out loud: **a version number here never encodes closeness to
 upstream `fx`.** What is and is not implemented lives in
 [`docs/parity.md`](docs/parity.md) and nowhere else.
 
-## [0.3.0] - 2026-12-21
-
-This release hardens the terminal agent runtime and completes the security/toolchain foundation of Phase 6.
-
-### Added
-
-- Rust 1.100.1 is pinned across all release and sweep workflows.
-- fx v0.0.20 is the parity oracle for the Phase 6 comparison harness.
-- Terminal redaction, permission admission, Gateway authority checks and stamped session indexing are included.
-- Input editing and bracketed-paste quarantine are hardened.
-
-### Fixed
-
-- Strict compile-time environment evidence covers relocated Cargo artifacts, including build scripts and binary entry points.
-- Split credentials, terminal controls, inherited descriptors and missing file-picker parents are handled safely.
-
-### Security
-
-- Tool denials remain fail-closed and sensitive values are bounded and cleared before display or reuse.
-
 ## [Unreleased]
 
 ### Added
@@ -65,6 +45,26 @@ This release hardens the terminal agent runtime and completes the security/toolc
   backtick after a `[` inside single quotes: Bash 4 and later can run what it
   names, as in `printf -v 'a[$(cmd)]' x`. A rule that is exactly the command
   still admits it.
+
+## [0.3.0] - 2026-12-21
+
+This release hardens the terminal agent runtime and completes the security/toolchain foundation of Phase 6.
+
+### Added
+
+- Rust 1.100.1 is pinned across all release and sweep workflows.
+- fx v0.0.20 is the parity oracle for the Phase 6 comparison harness.
+- Terminal redaction, permission admission, Gateway authority checks and stamped session indexing are included.
+- Input editing and bracketed-paste quarantine are hardened.
+
+### Fixed
+
+- Strict compile-time environment evidence covers relocated Cargo artifacts, including build scripts and binary entry points.
+- Split credentials, terminal controls, inherited descriptors and missing file-picker parents are handled safely.
+
+### Security
+
+- Tool denials remain fail-closed and sensitive values are bounded and cleared before display or reuse.
 
 ## [0.2.0] - 2026-11-11
 
