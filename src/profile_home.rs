@@ -270,6 +270,70 @@ fn ensure_levels(profile: &Path, dir: &Path, kind: Kind) -> io::Result<()> {
     Ok(())
 }
 
+/// Whether `dir` is there, with every level from `profile` down to it held to
+/// [`ensure`]'s rule for private state and **nothing made**: a level that is
+/// missing answers `false`, and one that is not fit is refused.
+pub fn check(profile: &Path, dir: &Path) -> io::Result<bool> {
+    let below = dir.strip_prefix(profile).map_err(|_| outside(dir))?;
+    let mut level = profile.to_path_buf();
+    let mut names = below.components();
+    loop {
+        refuse_unfit(&level)?;
+        if !level.is_dir() {
+            return Ok(false);
+        }
+        match names.next() {
+            None => return Ok(true),
+            Some(Component::Normal(name)) => level.push(name),
+            Some(_) => return Err(outside(dir)),
+        }
+    }
+}
+
+/// Opens the file at `path`, and answers it only when it is this user's alone:
+/// neither through a link nor waiting on a pipe, a regular file of this
+/// account's, mode `0600`, with no second name. Any other is `InvalidData`, in
+/// words for a person. What is asked is the file that was opened, never the
+/// name again.
+pub fn open_private(path: &Path, options: &mut fs::OpenOptions) -> io::Result<fs::File> {
+    let refused = |why: &str| {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("its file {why}: {}", path.display()),
+        ))
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = match options.open(path) {
+        #[cfg(unix)]
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+            return refused("is a symbolic link");
+        }
+        opened => opened?,
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return refused("is not a regular file");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.uid() != rustix::process::geteuid().as_raw() {
+            return refused("is another account's");
+        }
+        if metadata.mode() & 0o7777 != 0o600 {
+            return refused("is not private (mode 600)");
+        }
+        if metadata.nlink() != 1 {
+            return refused("has a second name");
+        }
+    }
+    Ok(file)
+}
+
 /// `Err` with the [`Refused`] for a directory at `path` that [`problem`]
 /// finds unfit; `Ok` for a fit one.
 fn refuse_unfit(path: &Path) -> io::Result<()> {
