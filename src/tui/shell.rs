@@ -12635,11 +12635,8 @@ impl Shell {
     /// upstream's composer does when the admission fails
     /// (`input_submit_runtime.zig:872-874`).
     fn restore_draft(&mut self, before: DraftBefore) {
-        let DraftBefore { text, spans, next } = before;
-        let mut entities = Entities::new();
-        for span in spans {
-            entities.register(span);
-        }
+        let entities = before.entities();
+        let DraftBefore { text, next, .. } = before;
         self.edit_history.boundary();
         if self.editor.set_text(&text, entities) {
             self.images_next = next;
@@ -14733,7 +14730,6 @@ impl Shell {
         // What the card's badges link to: the files these images were read
         // from, as the composer's badges did.
         let links = badge_links(images.iter().map(|image| (image.id, image.path.as_path())));
-        let asked = goal.is_none();
         // As it came back: its card stands where it was first sent.
         let again = self.came_back == Some(self.draft_revision) && self.not_sent_prompt().is_some();
         let work = if let Some(action) = goal {
@@ -14773,9 +14769,9 @@ impl Shell {
                 // on its hint row. The row above the divider is about the turn
                 // the runtime is *running*, so it waits for the runtime to say
                 // that this one is (`UiEvent::TurnStarted`).
-                let unsent = asked.then(|| {
-                    HistoryEntry::new(text.to_string(), self.editor.entities().snapshots())
-                });
+                // The composer's words, not `text`: a goal that goes on is
+                // sent xfx's own.
+                let unsent = self.draft_before().line();
                 self.take_draft();
                 self.edited(None);
                 let mut estimate = Estimator::default();
@@ -14808,7 +14804,7 @@ impl Shell {
                     card,
                     shown: waits,
                     queued_at_once: behind,
-                    sent: unsent,
+                    sent: Some(unsent),
                 });
                 if waits {
                     self.refit();
@@ -15251,6 +15247,10 @@ impl Shell {
             };
         if !sent {
             self.restore_draft(typed);
+        } else if let Some(waiting) = self.prompts.back_mut() {
+            // What would come back is the line, its command with it: the task
+            // alone would go out as a prompt.
+            waiting.sent = Some(typed.line());
         }
         sent
     }
@@ -15337,20 +15337,6 @@ impl Shell {
     }
 }
 
-/// Whether the line gives a goal its task, which goes out as a prompt -- or
-/// would, were it not one that is refused.
-fn starts_goal(submitted: &Submitted) -> bool {
-    use crate::goal::Action;
-    let Submitted::Command {
-        command: interactive::Slash::Goal,
-        argument,
-    } = submitted
-    else {
-        return false;
-    };
-    matches!(Action::parse(argument), Ok(Action::Set(_)) | Err(_))
-}
-
 /// `text` as a draft file keeps it: each paste written out, each skill token
 /// the `$name` it is sent as, and no image -- its badge goes, and the blank
 /// that set it off.
@@ -15373,6 +15359,20 @@ fn kept_text(text: &str, entities: &Entities) -> String {
     out
 }
 
+/// Whether the line gives a goal its task, which goes out as a prompt -- or
+/// would, were it not one that is refused.
+fn starts_goal(submitted: &Submitted) -> bool {
+    use crate::goal::Action;
+    let Submitted::Command {
+        command: interactive::Slash::Goal,
+        argument,
+    } = submitted
+    else {
+        return false;
+    };
+    matches!(Action::parse(argument), Ok(Action::Set(_)) | Err(_))
+}
+
 /// What [`Shell::attach_typed`] did to a prompt's draft.
 enum Typed {
     /// Nothing: no path in it loaded, or it holds none.
@@ -15389,6 +15389,21 @@ struct DraftBefore {
     text: String,
     spans: Vec<Span>,
     next: u32,
+}
+
+impl DraftBefore {
+    fn entities(&self) -> Entities {
+        let mut entities = Entities::new();
+        for span in &self.spans {
+            entities.register(span.clone());
+        }
+        entities
+    }
+
+    /// It as a line the composer can be given again.
+    fn line(&self) -> HistoryEntry {
+        HistoryEntry::new(self.text.clone(), self.entities().snapshots())
+    }
 }
 
 /// Where the path after a pasted `/image ` or `/img ` begins, or `None` when
@@ -64826,25 +64841,16 @@ mod tests {
     }
 
     #[test]
-    fn a_goal_that_never_left_is_said_and_asks_nothing() {
-        // `/goal resume` is its way on, and the composer never held a prompt.
+    fn a_goal_that_never_left_is_sent_again_as_the_goal_it_was() {
         let mut shell = shell(24, 80);
         shell.route_bytes(b"/goal write it\r");
-        let _ = shell.picks_up();
-        shell.start_turn();
-        shell.apply(UiEvent::NotSent {
-            cause: "no key".to_string(),
-        });
-        shell.apply(UiEvent::TurnEnded {
-            failure: Some("no key".to_string()),
-        });
-        shell.settle_band(Instant::now());
-        assert!(shell.retry.is_none());
-        let said = shell.released();
-        assert!(
-            said.iter().any(|row| row.contains("Not sent: no key")),
-            "{said:?}"
-        );
+        for _ in 0..2 {
+            assert!(matches!(shell.picks_up(), TurnWork::Goal { .. }));
+            shell.start_turn();
+            never_left(&mut shell);
+            assert_eq!(shell.own_draft_kept(), "/goal write it");
+            shell.route_bytes(b"\r");
+        }
     }
 
     #[test]
@@ -64902,6 +64908,69 @@ mod tests {
         });
         shell.settle_band(Instant::now());
         assert_eq!(shell.editor.text(), "");
+    }
+
+    #[test]
+    fn a_goal_that_did_not_get_through_comes_back_as_it_was_typed_and_goes_out_again() {
+        for (typed, back) in [
+            ("/goal write the report", "/goal write the report"),
+            ("/goal set resume", "/goal set resume"),
+            // As typed: the path, not the badge it was sent as.
+            (
+                "/goal describe shot.png please",
+                "/goal describe shot.png please",
+            ),
+            // Its own words go to the model, and never to the composer.
+            ("/goal resume", "/goal resume"),
+            (
+                "/image shot.png\r /goal what is it?",
+                "[Image 2] /goal what is it?",
+            ),
+        ] {
+            let mut shell = attaching();
+            shell.route_bytes(typed.as_bytes());
+            shell.route_bytes(b"\r");
+            let TurnWork::Goal { action, .. } = shell.picks_up() else {
+                panic!("{typed}: not a goal");
+            };
+            assert!(shell.editor.is_empty(), "{typed}");
+            shell.start_turn();
+            shell.apply(UiEvent::TurnEnded {
+                failure: Some("no route to the provider".to_string()),
+            });
+            shell.settle_band(Instant::now());
+            assert_eq!(shell.editor.text(), back, "{typed}");
+            shell.work.give_back();
+            shell.route_bytes(b"\r");
+            let TurnWork::Goal { action: again, .. } = shell.picks_up() else {
+                panic!("{typed}: not a goal again");
+            };
+            let task = |action: &crate::goal::Action| match action {
+                crate::goal::Action::Set(task) => task.replace("#2]", "#1]"),
+                other => format!("{other:?}"),
+            };
+            assert_eq!(task(&again), task(&action), "{typed}");
+        }
+    }
+
+    #[test]
+    fn a_goals_follow_up_never_comes_back_to_the_composer() {
+        // A goal that has gone on: its turn was answered, and then failed on
+        // xfx's own follow-up.
+        let mut answered = shell(24, 80);
+        turn_running(&mut answered, b"/goal write the report\r");
+        answered.apply(UiEvent::Delta("a first answer".to_string()));
+        // And a turn nobody's line started.
+        let mut unasked = shell(24, 80);
+        unasked.apply(UiEvent::TurnStarted { submission: 7 });
+        for shell in [&mut answered, &mut unasked] {
+            shell.apply(UiEvent::TurnEnded {
+                failure: Some("no route to the provider".to_string()),
+            });
+            shell.settle_band(Instant::now());
+            assert_eq!(shell.editor.text(), "");
+            assert!(shell.given_back.is_empty());
+        }
     }
 
     #[test]

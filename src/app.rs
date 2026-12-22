@@ -259,6 +259,8 @@ async fn run_streams(
         Command::Goal {
             action,
             resume,
+            add_dirs,
+            mode,
             json,
             bash_only,
         } => {
@@ -274,8 +276,8 @@ async fn run_streams(
                     prompt: task.to_string(),
                     json,
                     no_save: false,
-                    add_dirs: Vec::new(),
-                    mode: None,
+                    add_dirs,
+                    mode,
                     resume: selector,
                     goal: Some(action),
                 };

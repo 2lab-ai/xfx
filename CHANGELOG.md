@@ -7,32 +7,27 @@ worth stating out loud: **a version number here never encodes closeness to
 upstream `fx`.** What is and is not implemented lives in
 [`docs/parity.md`](docs/parity.md) and nowhere else.
 
-## [0.3.0] - 2026-12-21
-
-This release hardens the terminal agent runtime and completes the security/toolchain foundation of Phase 6.
-
-### Added
-
-- Rust 1.100.1 is pinned across all release and sweep workflows.
-- fx v0.0.20 is the parity oracle for the Phase 6 comparison harness.
-- Terminal redaction, permission admission, Gateway authority checks and stamped session indexing are included.
-- Input editing and bracketed-paste quarantine are hardened.
-
-### Fixed
-
-- Strict compile-time environment evidence covers relocated Cargo artifacts, including build scripts and binary entry points.
-- Split credentials, terminal controls, inherited descriptors and missing file-picker parents are handled safely.
-
-### Security
-
-- Tool denials remain fail-closed and sensitive values are bounded and cleared before display or reuse.
-
 ## [Unreleased]
 
 ### Added
 
 - `/goal` and `xfx goal` keep working on a task until the model closes it, needs
-  input or stops making progress, and say which it was.
+  input or stops making progress, and say which it was. `xfx goal` takes the
+  permission flags of `xfx ask`: `--auto`, `--full-access`, `--yolo`, `--add-dir`.
+- Text you typed and did not send comes back after a crash, a quit or a move to
+  another session. It is kept in a private file until it is sent or cleared.
+- A read or an edit of a file that is not there names up to five close names in
+  the same folder.
+
+### Fixed
+
+- A long answer from llmux stopped at 8,192 tokens with no word of it. xfx asks
+  for up to 64,000, says when an answer was cut, and never runs a cut tool call.
+- A long tool result keeps its end as well as its start, so the last error line
+  and the exit code reach the model, the log and Ctrl+O.
+- The context meter and automatic compaction use llmux's real token counts. They
+  read about zero before.
+- A search for an MCP tool finds words that are not English.
 
 ### Changed
 
@@ -53,6 +48,26 @@ This release hardens the terminal agent runtime and completes the security/toolc
   backtick after a `[` inside single quotes: Bash 4 and later can run what it
   names, as in `printf -v 'a[$(cmd)]' x`. A rule that is exactly the command
   still admits it.
+
+## [0.3.0] - 2026-12-21
+
+This release hardens the terminal agent runtime and completes the security/toolchain foundation of Phase 6.
+
+### Added
+
+- Rust 1.100.1 is pinned across all release and sweep workflows.
+- fx v0.0.20 is the parity oracle for the Phase 6 comparison harness.
+- Terminal redaction, permission admission, Gateway authority checks and stamped session indexing are included.
+- Input editing and bracketed-paste quarantine are hardened.
+
+### Fixed
+
+- Strict compile-time environment evidence covers relocated Cargo artifacts, including build scripts and binary entry points.
+- Split credentials, terminal controls, inherited descriptors and missing file-picker parents are handled safely.
+
+### Security
+
+- Tool denials remain fail-closed and sensitive values are bounded and cleared before display or reuse.
 
 ## [0.2.0] - 2026-11-11
 

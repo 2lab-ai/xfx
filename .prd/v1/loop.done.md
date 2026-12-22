@@ -29,3 +29,29 @@ goal, Bash-only mode and drafts are open again in R3, because the built binary d
 ### Round section
 
 First units of the slice that #129 carries. Each was reviewed on its own branch and driven on a loopback model before it joined.
+
+## R4 — closed units, first slice, second half
+
+### Closed rows
+
+| ID | Status | Scope | Verification Evidence | Last Measured |
+|---|---|---|---|---|
+| V1-GOAL | ✅ | [Goal contract](../08-v1.md#goal-contract) with no step limit by default | `7f355fde0`, `437bd3af2`. Six end-to-end tests failed on the old code: 8 requests instead of 13, 25 steps instead of 200, 43 requests for a model that repeats itself. Driven on a loopback model outside and inside a real terminal: done, needs input, no progress, stopped, resumed. A review found that a pasted goal was kept as its placeholder and that a fork took up a goal again; both fixed with tests. | 2026-12-22 |
+| V1-BASH | ✅ | Bash-only mode, one shell for every command, grants that name it | `5552de757`, `1d699dd20`, `d82c50e11`. Helper written and used again, a forged call refused before the batch ran, no terminal means refusal, nothing of the environment reached the child. Two security reviews. Their findings on masking in `/trace` and on quoted subscripts are fixed, 155 permission tests passed. | 2026-12-22 |
+| V1-FIND | ✅ | Close names beside a missing file, tool search in any script | `ce9bc4279`. Hidden, ignored, linked, outside and denied files are never named. Two deliberate breaks turned the tests red. Review: one point refuted from the code, one sentence of the ledger corrected. | 2026-12-22 |
+
+### Round section
+
+These three close the slice that #129 carries. The hosted result at its head is recorded with V1-MERGE.
+
+## R5 — closed units, second slice
+
+### Closed rows
+
+| ID | Status | Scope | Verification Evidence | Last Measured |
+|---|---|---|---|---|
+| V1-DRAFT | ✅ | [Draft contract](../08-v1.md#draft-contract): unsent text over a crash, a quit and a session move | `44de8a102`, `6cfc302a9`, `c76c6052f`. Driven on the built binary: `kill -9`, hang-up, a second window, `/new`, `/resume`, a link, a wrong mode, bad JSON, a pipe. A disk that never answers held no key: median 2.4 ms, longest 20 ms. Two security reviews. One found that text was lost when the new session's folder could not be opened, which is fixed. Its later point about a text saved twice did not reproduce, and the test that shows it stays. | 2026-12-23 |
+
+### Round section
+
+First unit of the slice after #129.
