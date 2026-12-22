@@ -32580,8 +32580,8 @@ mod tests {
                 == "» config: user: invalid_value; key=permission; `sure` is not a permission action; use allow, ask or deny"),
             "{screen:#?}"
         );
-        // In full access, which consults no table, it says the table is not
-        // applied rather than that every tool is refused.
+        // In full access it says that it goes on without the table rather than
+        // that every tool is refused.
         std::fs::write(
             &settings,
             r#"{"permission_mode":"yolo","permission":{"bash":"sure"}}"#,
@@ -32607,7 +32607,7 @@ mod tests {
         let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(
             said.contains(
-                "! permissions: full access consults no table, so it is not applied; every other mode refuses every tool: a permission table did not read"
+                "! permissions: full access goes on without it; every other mode refuses every tool: a permission table did not read"
             ),
             "{said}"
         );

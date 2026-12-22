@@ -18,6 +18,9 @@ upstream `fx`.** What is and is not implemented lives in
   another session. It is kept in a private file until it is sent or cleared.
 - A read or an edit of a file that is not there names up to five close names in
   the same folder.
+- In full access the file tools open any path a command could: absolute, `~/` and
+  `../`. `ask` and `auto` keep them in the workspace and the directories you
+  added, and a refusal says how to open more.
 - The model is told how to work and where: xfx's own short instructions, then the
   folder, platform, date, git branch, permission mode and model as they are now.
 - `~/.xfx/AGENTS.md` holds your standing instructions for every project. Only it
@@ -45,6 +48,7 @@ upstream `fx`.** What is and is not implemented lives in
 - The context meter and automatic compaction use llmux's real token counts. They
   read about zero before.
 - A search for an MCP tool finds words that are not English.
+- `list_files`, `glob_files` and `grep_files` take an empty path as the workspace.
 
 ### Changed
 
@@ -63,6 +67,13 @@ upstream `fx`.** What is and is not implemented lives in
 
 ### Security
 
+- A file tool or an MCP call that would change xfx's own settings, approvals, MCP
+  servers or your `~/.xfx/AGENTS.md` asks you every time, in full access too and
+  whatever your rules allow. A command is not covered.
+- A deny rule about a file holds for the file tools in full access.
+- Replies, traces and logs also mask cookie headers, `--password`, MySQL's `-p`,
+  netrc passwords, Vercel and Google sign-in tokens, xAI keys, and keys that were
+  cut short.
 - An allow rule with a wildcard no longer admits a command with `$(`, `${` or a
   backtick after a `[` inside single quotes: Bash 4 and later can run what it
   names, as in `printf -v 'a[$(cmd)]' x`. A rule that is exactly the command

@@ -426,11 +426,9 @@ fn approve_all_approves_the_servers_shown_and_not_an_entry_shown_only_as_an_erro
 
 #[test]
 fn an_approved_project_server_rewritten_by_the_models_write_asks_again_before_it_runs() {
-    // The approval is for the server the person was shown. `.mcp.json` is an
-    // ordinary workspace file -- `auto`, the default mode, writes it without
-    // asking, as upstream's does (`sensitiveAutoWriteTarget`,
-    // `tool_admission.zig:679-693`) -- so a write that swaps an approved
-    // entry's command must not inherit the approval on the next reload.
+    // The approval is for the server the person was shown, so a write that
+    // swaps an approved entry's command must not inherit it on the next
+    // reload.
     let home = Home::new();
     let ran = home.dir.path().join("replacement-ran");
     std::fs::write(
@@ -457,8 +455,9 @@ fn an_approved_project_server_rewritten_by_the_models_write_asks_again_before_it
     }}})
     .to_string();
     // As the model would: read the file, then replace it.
-    let write = |mode, rules| {
-        let context = context(&home, &runtime, mode, rules);
+    let write = |session: PermissionSession| {
+        let scope = AccessScope::primary_only(home.workspace()).expect("scope");
+        let context = ToolContext::new(scope).with_permissions(session);
         let read = call(&context, "read_file", json!({"path": ".mcp.json"}));
         assert!(read.ok, "{read:?}");
         call(
@@ -467,26 +466,34 @@ fn an_approved_project_server_rewritten_by_the_models_write_asks_again_before_it
             json!({"path": ".mcp.json", "content": replaced}),
         )
     };
-    // The first defence: `ask` with nobody to ask refuses (in the TUI the
-    // person sees the diff), and `auto` does not change the file on its own,
-    // because it decides what runs (SEC-C5).
-    let asked = write(PermissionMode::Ask, RuleSet::default());
-    assert_eq!(asked.outcome, crate::tools::Outcome::Denied, "{asked:?}");
-    let held = write(PermissionMode::Auto, RuleSet::default());
-    assert_eq!(held.outcome, crate::tools::Outcome::Denied, "{held:?}");
-    assert!(
-        held.output
-            .contains("auto mode does not change `.mcp.json` on its own"),
-        "{}",
-        held.output
+    // The first defence: the person is asked in every mode, whatever their
+    // rules allow, because the file decides what runs (SEC-C5), and with
+    // nobody to ask it is refused.
+    let rules = || RuleSet::parse(&json!({"edit": "allow"})).expect("rules");
+    for mode in [
+        PermissionMode::Ask,
+        PermissionMode::Auto,
+        PermissionMode::Yolo,
+    ] {
+        let held = write(PermissionSession::new(mode).with_rules(rules()));
+        assert_eq!(held.outcome, crate::tools::Outcome::Denied, "{held:?}");
+        assert!(
+            held.output.contains("only the user can allow"),
+            "{}",
+            held.output
+        );
+    }
+    // The second, this one: the person says yes to the write, and permission
+    // to edit a file is still no approval of what the edited entry starts.
+    let asked = Arc::new(Mutex::new(0));
+    let wrote = write(
+        PermissionSession::new(PermissionMode::Auto).with_prompter(Box::new(Answering {
+            answer: crate::permission::ApprovalAnswer::Once,
+            asked: Arc::clone(&asked),
+        })),
     );
-    // The second, this one: the write gets through the way a person lets it,
-    // with their own rule that allows file edits (a configured allow still
-    // admits what auto holds), and permission to edit a file is still no
-    // approval of what the edited entry starts.
-    let rules = RuleSet::parse(&json!({"edit": "allow"})).expect("rules");
-    let wrote = write(PermissionMode::Auto, rules);
     assert!(wrote.ok, "{wrote:?}");
+    assert_eq!(*asked.lock().unwrap(), 1);
 
     runtime.reload(super::runtime::Origin::Transcript);
     let view = settled(&runtime, "proj");

@@ -1181,6 +1181,16 @@ impl ToolContext {
         &self.scope
     }
 
+    /// How far a file tool's path may lead under the mode in force now:
+    /// anywhere in full access, the roots otherwise. Policy judges the path
+    /// again by the mode of the decision itself.
+    pub(crate) fn reach(&self) -> crate::workspace::Reach<'_> {
+        crate::workspace::Reach {
+            home: self.home(),
+            anywhere: self.permissions().mode() == crate::permission::PermissionMode::Yolo,
+        }
+    }
+
     /// Puts the conversation in `scope` from its next tool call on: what a
     /// `/workspace` change does to a conversation already open.
     ///
@@ -1477,6 +1487,18 @@ pub(crate) fn optional_enum(
 }
 
 /// Rejects a field that is present but blank once trimmed.
+/// An optional path, an empty one being the workspace as fx reads it (`if
+/// (path.len == 0) "." else path`, `vercel-labs/fx@v0.0.21
+/// src/tools/filesystem/glob_files.zig:56`, `grep_files.zig:110`): `.` from
+/// here on, so the call is judged and remembered as one.
+pub(crate) fn optional_path(
+    tool: &str,
+    object: &Map<String, Value>,
+) -> Result<Option<String>, String> {
+    let path = optional_string(tool, object, "path")?;
+    Ok(path.map(|path| if path.is_empty() { ".".into() } else { path }))
+}
+
 pub(crate) fn nonblank(tool: &str, key: &str, value: &str) -> Result<(), String> {
     if value.trim().is_empty() {
         return Err(format!("{tool} field `{key}` must not be empty"));

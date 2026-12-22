@@ -223,11 +223,21 @@ pub(crate) enum Kind {
     Read,
     /// Anything else -- today `create_folder` -- in upstream's generic words.
     Other,
+    /// A review of a change to one of xfx's own control files, whose every
+    /// yes is to that change alone.
+    ControlFile,
+    /// Any other call that names one.
+    ControlCall,
 }
 
 impl Kind {
     pub(crate) fn of(request: &ApprovalRequest) -> Self {
+        let alone = request
+            .always_scope
+            .starts_with(crate::permission::policy::THIS_CHANGE_ALONE);
         match request.tool {
+            "edit_file" | "write_file" if alone => Self::ControlFile,
+            _ if alone => Self::ControlCall,
             "edit_file" => Self::Edit,
             "write_file" => Self::Write,
             "terminal" => Self::Command,
@@ -239,7 +249,7 @@ impl Kind {
 
     /// Whether this question is a review of a file's contents.
     pub(crate) fn reviews_a_file(self) -> bool {
-        matches!(self, Self::Edit | Self::Write)
+        matches!(self, Self::Edit | Self::Write | Self::ControlFile)
     }
 
     /// What the right of the header calls it (`approval_ui.zig:626-633`,
@@ -249,7 +259,8 @@ impl Kind {
             Self::Edit => "Edit",
             Self::Write => "Write",
             Self::Command => "Command",
-            Self::Read | Self::Other => "Tool",
+            Self::ControlFile => "xfx settings",
+            Self::Read | Self::Other | Self::ControlCall => "Tool",
         }
     }
 }
@@ -264,12 +275,14 @@ impl Kind {
 /// and every other question's are upstream's exactly (`:1966-1972`).
 pub(crate) fn label(kind: Kind, index: usize) -> &'static str {
     match (kind, index) {
-        (Kind::Edit | Kind::Write, 0) => "Apply once",
+        (Kind::Edit | Kind::Write | Kind::ControlFile, 0) => "Apply once",
         (Kind::Edit, 1) => "Apply + allow future edits to this file for this session",
         (Kind::Write, 1) => "Apply + allow future writes to this file for this session",
-        (Kind::Edit | Kind::Write, _) => "Don't apply",
+        (Kind::ControlFile, 1) => "Apply once; xfx asks again about the next change",
+        (Kind::Edit | Kind::Write | Kind::ControlFile, _) => "Don't apply",
         (_, 0) => "1. Yes",
         (Kind::Command, 1) => "2. Yes, and don't ask again for this exact command",
+        (Kind::ControlCall, 1) => "2. Yes, and ask again about the next one",
         (_, 1) => "2. Yes, and don't ask again for this request",
         (_, _) => "3. No",
     }
@@ -637,7 +650,7 @@ pub(crate) fn subject_rows(
     let budget = cols.saturating_sub(INSET as u16).max(1);
     let inset = " ".repeat(INSET);
     match kind {
-        Kind::Edit | Kind::Write => {
+        Kind::Edit | Kind::Write | Kind::ControlFile => {
             let path = match &request.subject {
                 ApprovalSubject::Path(path) => named(path),
                 ApprovalSubject::Command { .. } | ApprovalSubject::Call(_) => {
@@ -737,7 +750,7 @@ pub(crate) fn subject_rows(
             );
             rows
         }
-        Kind::Other => {
+        Kind::Other | Kind::ControlCall => {
             let path = match &request.subject {
                 ApprovalSubject::Path(path) | ApprovalSubject::Call(path) => path.as_str(),
                 ApprovalSubject::Command { command, .. } => command.as_str(),
@@ -2024,6 +2037,21 @@ mod tests {
             always_scope: scope.into(),
             diff: None,
             subject,
+        }
+    }
+
+    #[test]
+    fn a_question_about_a_control_file_offers_no_answer_it_would_not_keep() {
+        let scope = format!("{}: because", crate::permission::policy::THIS_CHANGE_ALONE);
+        for (tool, subject) in [
+            ("write_file", ApprovalSubject::Path(".mcp.json".into())),
+            ("edit_file", ApprovalSubject::Path(".mcp.json".into())),
+            ("mcp", ApprovalSubject::Path("mcp_files_write {}".into())),
+        ] {
+            let kind = Kind::of(&asked(tool, subject.clone(), &scope));
+            assert!(label(kind, 1).contains("again about the next"), "{tool}");
+            let kind = Kind::of(&asked(tool, subject, "allow every future call"));
+            assert!(!label(kind, 1).contains("again about the next"), "{tool}");
         }
     }
 

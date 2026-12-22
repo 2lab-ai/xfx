@@ -175,6 +175,8 @@ fn tail_start(tail: &[u8]) -> usize {
         // Nothing this long is a secret: a quote or a key block nobody closed.
         .or_else(|| lines.next())
         .unwrap_or(2 * before);
+    // Nor before a secret that what is left out names.
+    let start = sanitize::past_fields(&text, start);
     // Not inside a character, or a colour whose letter would then stand
     // against the word after it.
     let inside = |at: &usize| {
@@ -399,7 +401,12 @@ mod tests {
                 true,
             ),
             one("https://deploy:", body(7, 32), "@example.com/x", true),
-            one("{\"password\": \"", body(8, 40), "\"}", false),
+            one("{\"password\": \"", body(8, 40), "\"}", true),
+            one("psql --password ", body(11, 40), " -h db", true),
+            one("mysql -u root -p", body(12, 40), " app", true),
+            one("\nmachine h login a password ", body(13, 40), "", true),
+            one("Cookie: sid=", body(14, 40), "; b=2", true),
+            one("", format!("vck_{}", body(15, 48)), "", true),
             one("Authorization: Bearer ", body(9, 64), "", false),
             one(
                 "\u{1b}[31m",

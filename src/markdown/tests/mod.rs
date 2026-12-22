@@ -144,7 +144,7 @@ fn newlines(bytes: &[u8]) -> usize {
 /// runs slower on a slower or busier core, which is why
 /// [`assert_renders_in_linear_time`] compares two sizes instead of holding
 /// one to a fixed budget.
-fn thread_cpu_time() -> std::time::Duration {
+pub(crate) fn thread_cpu_time() -> std::time::Duration {
     let mut now = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
