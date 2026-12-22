@@ -727,21 +727,17 @@ mod tests {
         // and takes upstream's `settings.lock` beside the file
         // (`settings_store.zig:491`). `flock` is per open file description, so
         // a second open here stands in for another process.
-        use rustix::fs::{flock, FlockOperation};
         let fixture = Fixture::new();
         let prepared = prepare(&fixture.config(), &fixture.env(), ProviderId::Gateway, None)
             .await
             .expect("prepare");
         let dir = fixture.settings().parent().expect("a parent").to_path_buf();
         crate::profile_home::made(&dir);
-        let held = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(dir.join("settings.lock"))
-            .expect("open the lock");
-        flock(&held, FlockOperation::NonBlockingLockExclusive).expect("hold the lock");
+        let held = crate::provider::profile::lock_private(
+            &dir.join("settings.lock"),
+            std::time::Duration::ZERO,
+        )
+        .expect("hold the lock");
         let writer = std::thread::spawn(move || {
             let mut prepared = prepared;
             commit(&mut prepared).map(|()| prepared.document)
