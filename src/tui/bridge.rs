@@ -335,6 +335,7 @@ pub(crate) enum UiEvent {
     /// (`gateway::protocol::Usage::input_tokens` is an `Option`), and an absent
     /// number must stay absent: a meter that showed nought per cent for a turn
     /// nobody measured would be reporting a measurement that was never taken.
+    /// It leaves the meter at the last count there was.
     /// What the turn wrote is not here: that is every request's, and arrives
     /// as each one ends ([`Self::Output`]).
     Usage { input: Option<u64> },

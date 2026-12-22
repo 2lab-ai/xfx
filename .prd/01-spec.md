@@ -26,9 +26,8 @@ Keep xfx's identity and attribution. Copy neither upstream source nor branding.
   choose where a prompt is sent. Preserve one-use approvals, fail-closed execution, session
   compatibility and truthful help. An OS sandbox, direct subscription sign-in, self-updates,
   live credentials in tests and a new stable release are outside this change.
-- [TARGET] Close the [Phase 6 units](tui-phase6/ssot.md) against fx v0.0.20. The [sweep](tui-phase6/receipts/repin-v0.0.20/README.md)
-  uses that pin from #108 onward. Keep prior gaps visible and decide gated features separately.
-  The target stays fixed until the [program's pin rules](07-fx-parity-program.md) permit a change.
+- [TARGET] Build [the 1.0 scope](09-v1-scope.md). Changed surfaces follow fx v0.0.21. The
+  full v0.0.21 sweep taken by V1-REPIN is the floor below which no screen may fall.
 
 ### Build identity
 

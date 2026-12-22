@@ -409,9 +409,17 @@ fn a_project_server_the_model_rewrites_after_approval_waits_to_be_approved_again
     session.wait_until("proj waiting again", |text| {
         unescaped(text).contains("proj                    waiting for approval    project")
     });
-    // v0.0.20 lists attention rows before working rows, so move back to proj.
+    // fx v0.0.20 lists what needs the user first, under its heading, and opens
+    // on that row (`viewOf`, `menu.zig`): drawn whole (Ctrl-L), proj is above
+    // web, and Enter with no arrow before it opens proj.
     let shown = session.text().len();
-    press(&session, b"[A");
+    session.type_bytes(b"\x0c");
+    session.wait_until("proj listed first, under the heading", |text| {
+        unescaped(&text[shown..]).contains(
+            "MCP servers  Needs attention  proj                    waiting for approval    project  web ",
+        )
+    });
+    let shown = session.text().len();
     press(&session, ENTER);
     press(&session, ENTER);
     session.wait_until("the approval of the rewritten entry", |text| {
