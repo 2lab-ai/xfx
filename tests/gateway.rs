@@ -33,8 +33,8 @@ use xfx::output::{Event, RecordingSink};
 use xfx::provider::Wire;
 
 use support::fake_gateway::{
-    content_only, finish, finish_with_usage, sse_body, sse_body_without_done, text_delta,
-    tool_call, FakeGateway, Reply,
+    content_only, conversation, finish, finish_with_usage, sse_body, sse_body_without_done,
+    text_delta, tool_call, FakeGateway, Reply,
 };
 
 /// A test secret that must never appear on stdout or stderr.
@@ -1191,8 +1191,12 @@ async fn the_turn_sends_the_user_prompt_and_the_configured_model() {
     let seen = provider.seen.borrow();
     let request = seen.first().expect("one request");
     assert_eq!(request.model, "vendor/model");
-    assert_eq!(request.messages.len(), 1);
-    assert_eq!(request.messages[0].role, Role::User);
+    let said: Vec<&Message> = request
+        .messages
+        .iter()
+        .filter(|message| message.role != Role::System)
+        .collect();
+    assert_eq!(said, [&Message::user("read the file")]);
     // What the turn advertises is the registry's contract; see
     // `tests/tool_loop.rs`.
     assert_eq!(request.tool_choice, ToolChoice::Auto);
@@ -1839,12 +1843,14 @@ fn ask_sends_exactly_the_documented_request_body() {
         request.body
     );
     let body = request.json();
+    // What xfx says ahead of the conversation is `tests/sessions.rs`'s; the
+    // prompt is one user message after it.
     assert_eq!(
-        body["prompt"],
-        json!([{
+        conversation(&body),
+        [&json!({
             "role": "user",
             "content": [{ "type": "text", "text": "explain this code" }],
-        }])
+        })]
     );
     // The advertised schemas are the tool registry's contract, asserted in
     // `tests/tool_loop.rs`; here the point is that `tools` is what the registry
@@ -2683,7 +2689,7 @@ fn ask_treats_a_leading_dash_prompt_after_a_separator_as_text() {
     );
     assert_eq!(run.code, Some(0), "stderr={:?}", run.stderr);
     assert_eq!(
-        gateway.only_request().json()["prompt"][0]["content"][0]["text"],
+        conversation(&gateway.only_request().json())[0]["content"][0]["text"],
         "--not-a-flag"
     );
 }

@@ -6444,6 +6444,7 @@ async fn one_turn(
             .expect("the conversation was just opened")
             .tools
             .scope(),
+        state.config.home(),
     );
     // The skills this workspace has now -- one added in another window is in
     // this prompt's catalog -- and the ones the prompt or its `$` tokens name,

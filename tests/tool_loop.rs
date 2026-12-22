@@ -49,7 +49,7 @@ use xfx::tools::{Registry, ToolContext, ToolLimits, ToolResult, ADVERTISED_TOOLS
 use xfx::workspace::{AccessScope, PathError, ProjectContext};
 
 use support::fake_gateway::{
-    content_only, finish, sse_body, text_delta, tool_call, FakeGateway, Reply,
+    content_only, conversation, finish, sse_body, text_delta, tool_call, FakeGateway, Reply,
 };
 
 /// A test secret that must never appear on stdout or stderr.
@@ -1815,10 +1815,9 @@ async fn one_tool_call_becomes_one_execution_and_one_correlated_result() {
 
     // Request 2 carries the user message, exactly one assistant tool call, and
     // exactly one correlated tool result.
-    let prompt = &requests[1].messages;
-    assert_eq!(prompt.len(), 3);
     let body: Value = serde_json::from_str(&requests[1].body().expect("serializable")).unwrap();
-    let wire = body["prompt"].as_array().unwrap();
+    let wire = conversation(&body);
+    assert_eq!(wire.len(), 3);
     assert_eq!(wire[1]["role"], "assistant");
     let assistant_calls: Vec<&Value> = wire[1]["content"]
         .as_array()
@@ -1879,7 +1878,7 @@ async fn two_calls_in_one_step_each_run_once_and_answer_in_provider_order() {
 
     let requests = provider.requests();
     let body: Value = serde_json::from_str(&requests[1].body().expect("serializable")).unwrap();
-    let wire = body["prompt"].as_array().unwrap();
+    let wire = conversation(&body);
     // user, assistant(2 calls), tool(b), tool(a): results follow the order the
     // provider named the calls in.
     assert_eq!(wire.len(), 4);
@@ -1979,7 +1978,7 @@ async fn malformed_arguments_are_answered_with_a_failed_result_and_the_turn_cont
     let requests = provider.requests();
     assert_eq!(requests.len(), 2);
     let body: Value = serde_json::from_str(&requests[1].body().unwrap()).unwrap();
-    let value = body["prompt"][2]["content"][0]["output"]["value"]
+    let value = conversation(&body)[2]["content"][0]["output"]["value"]
         .as_str()
         .unwrap();
     assert!(value.contains("read_file"), "{value}");
@@ -2553,7 +2552,7 @@ async fn feedback_reaches_the_prompt_after_the_result_it_was_about() {
     .await
     .expect("the turn completes");
 
-    let prompt = &provider.requests()[1].messages;
+    let prompt = &said(&provider.requests()[1].messages);
     assert_eq!(
         roles(prompt),
         [Role::User, Role::Assistant, Role::Tool, Role::User],
@@ -2598,7 +2597,7 @@ async fn a_multi_call_batch_puts_every_result_before_every_sentence() {
     let tree = Tree::new();
     let (requests, events) = amended_batch(&tree).await;
 
-    let prompt = &requests[1].messages;
+    let prompt = &said(&requests[1].messages);
     assert_eq!(
         roles(prompt),
         [
@@ -2691,7 +2690,7 @@ async fn a_resumed_session_replays_the_same_order_with_no_orphan_calls() {
 
     // Message for message, the prompt the turn actually sent -- results then
     // sentences, in call order, with no orphan call and no orphan sentence.
-    let live = &requests[1].messages;
+    let live = said(&requests[1].messages);
     assert_eq!(
         &replay.messages[..live.len()],
         live.as_slice(),
@@ -3015,7 +3014,7 @@ async fn an_output_limit_does_not_clip_a_sentence_into_the_result() {
         .await
         .expect("the turn completes");
 
-        let prompt = provider.requests()[1].messages.clone();
+        let prompt = said(&provider.requests()[1].messages);
         outputs.push(tool_output(&prompt[2]).to_string());
         if feedback.is_some() {
             amended_prompt = prompt;
@@ -3518,6 +3517,16 @@ async fn steered_turn(
     (provider.inner.requests(), journal, sink.events().to_vec())
 }
 
+/// The conversation of a request, without what xfx says ahead of it
+/// (`tests/sessions.rs`).
+fn said(messages: &[Message]) -> Vec<Message> {
+    messages
+        .iter()
+        .filter(|message| message.role != Role::System)
+        .cloned()
+        .collect()
+}
+
 /// Each message as `role: text`, results by their call, for a case about the
 /// order the model is told things in.
 fn told(messages: &[Message]) -> Vec<String> {
@@ -3553,7 +3562,7 @@ async fn a_steer_cuts_a_tool_free_answer_and_the_turn_goes_on_with_it() {
         steered_turn(&tree, vec![final_step("steered answer.")], 0, true).await;
     assert_eq!(requests.len(), 2);
     assert_eq!(
-        told(&requests[1].messages),
+        told(&said(&requests[1].messages)),
         [
             "user: go".to_string(),
             "assistant: PARTIAL ".to_string(),
@@ -3607,7 +3616,7 @@ async fn a_steer_sent_while_a_tool_runs_is_told_after_its_results() {
     .await;
     assert_eq!(requests.len(), 2);
     assert_eq!(
-        told(&requests[1].messages),
+        told(&said(&requests[1].messages)),
         [
             "user: go".to_string(),
             "assistant: call c1".to_string(),
@@ -3637,7 +3646,7 @@ async fn a_steer_that_arrives_with_the_answer_is_told_after_it_and_the_turn_goes
     .await;
     assert_eq!(requests.len(), 2);
     assert_eq!(
-        told(&requests[1].messages),
+        told(&said(&requests[1].messages)),
         [
             "user: go".to_string(),
             "assistant: first answer.".to_string(),
@@ -3746,7 +3755,7 @@ async fn a_call_the_previous_answer_already_granted_carries_no_second_sentence()
         [("c1".to_string(), "keep it short".to_string())],
         "a sentence outlived the call it was typed at"
     );
-    let prompt = &provider.requests()[1].messages;
+    let prompt = &said(&provider.requests()[1].messages);
     assert_eq!(
         roles(prompt),
         [
@@ -3920,7 +3929,7 @@ fn ask_reads_a_workspace_file_and_reports_the_call_between_the_deltas() {
     let requests = gateway.requests();
     assert_eq!(requests.len(), 2);
     let second = requests[1].json();
-    let wire = second["prompt"].as_array().unwrap();
+    let wire = conversation(&second);
     assert_eq!(wire.len(), 3);
     assert_eq!(wire[2]["content"][0]["toolCallId"], "c1");
     let value = wire[2]["content"][0]["output"]["value"].as_str().unwrap();
@@ -3995,7 +4004,7 @@ fn ask_reads_a_file_from_an_explicitly_added_directory() {
     assert_eq!(run.code, Some(0), "stderr={:?}", run.stderr);
     assert_eq!(run.events()[1]["ok"], json!(true));
     let second = gateway.requests()[1].json();
-    let value = second["prompt"][2]["content"][0]["output"]["value"]
+    let value = conversation(&second)[2]["content"][0]["output"]["value"]
         .as_str()
         .unwrap();
     assert!(value.contains("shared knowledge"), "{value}");
@@ -4039,7 +4048,7 @@ fn ask_reads_from_a_directory_workspace_add_saved_and_skips_one_that_is_gone() {
     assert_eq!(run.code, Some(0), "stderr={:?}", run.stderr);
     assert_eq!(run.events()[1]["ok"], json!(true), "{:?}", run.events());
     let second = gateway.requests()[1].json();
-    let value = second["prompt"][2]["content"][0]["output"]["value"]
+    let value = conversation(&second)[2]["content"][0]["output"]["value"]
         .as_str()
         .unwrap();
     assert!(value.contains("saved root knowledge"), "{value}");

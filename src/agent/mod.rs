@@ -8,6 +8,7 @@
 
 pub mod compact;
 pub mod compaction_trace;
+pub(crate) mod instructions;
 pub mod machine;
 pub mod steering;
 pub mod tokens;

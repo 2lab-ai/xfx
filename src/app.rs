@@ -614,7 +614,7 @@ async fn run_ask(
     // Project instructions, read now rather than restored: they are a fact about
     // the working tree as it is, and a resumed session must not carry a stale
     // copy that outranks the file on disk.
-    let context = ProjectContext::discover(&scope);
+    let context = ProjectContext::discover(&scope, config.home());
     if let Some(recorder) = opened.recorder.as_mut() {
         recorder.commit(SessionEvent::ProjectContextRecorded {
             sources: context
