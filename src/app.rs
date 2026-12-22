@@ -1325,7 +1325,7 @@ fn permissions_check(mode: PermissionMode) -> DoctorCheck {
                 ),
                 None => (
                     CheckStatus::Warn,
-                    "mode=ask, but this run has no terminal to ask on, so every change and command will be refused; use --auto for bounded workspace changes".to_string(),
+                    "mode=ask, but this run has no terminal to ask on, so a change or a command that no rule of yours allows will be refused; --auto runs bounded workspace changes and recognized read-only commands".to_string(),
                 ),
             };
             DoctorCheck::new("permissions", status, detail)

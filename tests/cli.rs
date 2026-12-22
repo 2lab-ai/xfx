@@ -614,6 +614,24 @@ fn doctor_check(sandbox: &Sandbox, name: &str) -> (String, String) {
 }
 
 #[test]
+fn doctor_says_what_ask_mode_refuses_with_nobody_to_ask() {
+    // A rule of the person's own decides before the mode does, so not every
+    // change and command is refused.
+    let sandbox = Sandbox::new();
+    sandbox.write_user_settings(
+        r#"{"permission_mode":"ask","permission":{"bash":{"make *":"allow"}}}"#,
+    );
+    let (status, detail) = doctor_check(&sandbox, "permissions");
+    assert_eq!(status, "warn", "{detail}");
+    assert_eq!(
+        detail,
+        "mode=ask, but this run has no terminal to ask on, so a change or a command that no rule \
+         of yours allows will be refused; --auto runs bounded workspace changes and recognized \
+         read-only commands"
+    );
+}
+
+#[test]
 fn doctor_reports_an_empty_session_store_as_nothing_wrong() {
     let sandbox = Sandbox::new();
     let (status, detail) = doctor_check(&sandbox, "sessions");
