@@ -845,7 +845,7 @@ impl SecretValues {
     }
 }
 
-pub(super) fn mask(text: &str) -> Cow<'_, str> {
+pub(crate) fn mask(text: &str) -> Cow<'_, str> {
     let mut values = SecretValues::default();
     let masked = mask_values(text, &mut values);
     if (!values.values.is_empty() || values.overflow) && text.contains('\n') {
@@ -867,7 +867,7 @@ pub(super) fn reply(raw: &str) -> String {
 /// How much of a provider fragment is already unambiguous. A key or URL may
 /// start in one event and acquire its value, '@' or closing quote in the
 /// next. Do not emit a possibly secret prefix and try to erase it later.
-fn ready(text: &str) -> usize {
+pub(crate) fn ready(text: &str) -> usize {
     let bytes = text.as_bytes();
     let mut at = 0;
     while at < text.len() {

@@ -92,6 +92,7 @@ use crate::gateway::{DeltaSink, Provider, ProviderError};
 use crate::markdown;
 use crate::permission::ApprovalDiff;
 use crate::session::{SessionEvent, TurnStep};
+use crate::tools::head_tail::HeadTail;
 use crate::tools::{Activity, LineChanges, Outcome, Registry, Shown};
 
 use super::approval_view::{Line as ReviewLine, Review};
@@ -125,14 +126,13 @@ const FIRST_ENTRY: usize = 2;
 /// (`transcript/runtime.zig:6876`, `full_transcript_wheel_rows`).
 const ARROW_ROWS: usize = 3;
 
-/// How much of one call's result this screen keeps.
+/// How much of one text of a call's result this screen keeps: all the
+/// registry lets a result be (`ToolLimits::max_output_bytes`), so what the
+/// log holds is what is shown. Only a log no such registry wrote holds more.
 ///
-/// The session's log keeps all of it (a tool result is capped at 256 KiB by
-/// the registry); this is the UI thread's copy, which it wraps again on every
-/// resize. Upstream pages a large result out of its result store instead; a
-/// screen that shows the head of one and says how much more there is says the
-/// same thing without a second store.
-const RESULT_BYTES: usize = 64 * 1024;
+/// This is the UI thread's copy, which it wraps again on every resize.
+/// Upstream pages a large result out of its result store instead.
+const RESULT_BYTES: usize = 256 * 1024;
 
 /// What a header names an entry as (`full_transcript_metadata.zig:3-25`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -655,10 +655,7 @@ fn arguments(tool: &str, input: &Value) -> Vec<Argument> {
 fn result(tool: &str, output: &str) -> Detail {
     if tool == "terminal" {
         if let Some((output, status)) = command_result(output) {
-            return Detail::Command {
-                output: bounded(&output),
-                status,
-            };
+            return Detail::Command { output, status };
         }
     }
     Detail::Result(bounded(&content_for_display(output)))
@@ -666,7 +663,7 @@ fn result(tool: &str, output: &str) -> Detail {
 
 /// A command's output out of the frame `terminal` reports it in
 /// (`crate::tools::terminal`'s `Outcome::into_result`): the streams with the
-/// tool's escaping undone, each read as fx's decoder reads it
+/// tool's escaping undone, each bounded and then read as fx's decoder reads it
 /// ([`command_stream`]), stdout before stderr, and the status when it was
 /// not a clean exit -- upstream's `exit code N` and `signal N` rows
 /// (`appendCommandProcessPresentation`, `:6765-6795`). Its tabs are kept, as
@@ -698,7 +695,7 @@ fn command_result(output: &str) -> Option<(String, Option<String>)> {
     let (stderr, _) = rest.split_once("</stderr>")?;
     let mut text = String::new();
     for stream in [stdout, stderr] {
-        text.push_str(&command_stream(&unframed(stream)));
+        text.push_str(&command_stream(&bounded(&unframed(stream))));
     }
     let text = text.strip_suffix('\n').unwrap_or(&text).to_string();
     Some((text, status))
@@ -925,21 +922,18 @@ fn content_for_display(output: &str) -> String {
     wrap::expand_tabs(unwrapped).into_owned()
 }
 
-/// At most [`RESULT_BYTES`] of `text`, cut on a character boundary, and a
-/// line saying how much more the log holds when it was cut.
+/// `text`, or the two ends of one longer than [`RESULT_BYTES`] and a line
+/// between them saying how much more the log holds.
 fn bounded(text: &str) -> String {
     if text.len() <= RESULT_BYTES {
         return text.to_string();
     }
-    let mut end = RESULT_BYTES;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!(
-        "{}\n\u{2026} {} more bytes are in the session's log",
-        &text[..end],
-        text.len() - end
-    )
+    HeadTail::of(text.as_bytes(), RESULT_BYTES).fitted(RESULT_BYTES, |kept| {
+        format!(
+            "{}\n\u{2026} {} more bytes are in the session's log\n{}",
+            kept.head, kept.omitted, kept.tail
+        )
+    })
 }
 
 /// The session's journal, with what this screen needs of it handed to the UI
@@ -5771,6 +5765,57 @@ mod tests {
     }
 
     #[test]
+    fn a_long_commands_end_and_its_errors_are_on_the_screen() {
+        // What `terminal` reports of a command that printed past its bound on
+        // both streams: 64 KiB of each, the gap said, the end last.
+        let stream = |name: &str| {
+            let half = format!("{name} a line\n").repeat(3000);
+            format!("{half}[... 363358 bytes truncated ...]\n{half}{name} the last line\n")
+        };
+        let (stdout, stderr) = (stream("out"), stream("err"));
+        assert!(stdout.len() > 64 * 1024, "{}", stdout.len());
+        let framed = format!(
+            "<command>make</command>\n<cwd>.</cwd>\n<exit_code>2</exit_code>\n<stdout>\n{stdout}</stdout>\n<stderr>\n{stderr}</stderr>\n"
+        );
+        assert_eq!(
+            result("terminal", &framed),
+            Detail::Command {
+                output: format!("{stdout}{stderr}").trim_end().to_string(),
+                status: Some("exit code 2".into()),
+            }
+        );
+        // And one whose every byte is spelled as four: what the screen adds in
+        // spelling a stream takes nothing of it away.
+        let zeros = "\0".repeat(28 * 1024);
+        let framed = format!(
+            "<command>x</command>\n<cwd>.</cwd>\n<exit_code>0</exit_code>\n<stdout>\n{zeros}\n[... 934464 bytes truncated ...]\n{zeros}\n</stdout>\n<stderr>\n{zeros}\nthe last line\n</stderr>\n"
+        );
+        let Detail::Command { output, .. } = result("terminal", &framed) else {
+            panic!("not a command");
+        };
+        assert!(output.contains("\n[... 934464 bytes truncated ...]\n"));
+        assert!(output.ends_with("\\x00\nthe last line"));
+    }
+
+    #[test]
+    fn a_sequence_the_cut_would_split_does_not_take_the_end_off_the_screen() {
+        // A title or a link with no end is read as the rest of the stream.
+        let link = "\u{1b}]8;;file:/a/b\u{1b}\\b\u{1b}]8;;\u{1b}\\ \u{1b}[38;5;12mc\u{1b}[0m";
+        for at in 2048 - link.len()..=2048 {
+            let printed = format!("{}{link}{}the end\n", ".".repeat(at), " .".repeat(4000));
+            let cut = HeadTail::of(printed.as_bytes(), 4096).fitted(usize::MAX, |kept| {
+                format!(
+                    "{}\n[... {} bytes truncated ...]\n{}",
+                    kept.head, kept.omitted, kept.tail
+                )
+            });
+            let shown = command_stream(&cut);
+            assert!(shown.contains("\n[... "), "{at}: {shown:?}");
+            assert!(shown.ends_with(" . .the end\n"), "{at}: {shown:?}");
+        }
+    }
+
+    #[test]
     fn a_files_lines_lose_their_envelope_and_their_tabs_become_four_cells() {
         assert_eq!(
             result(
@@ -5791,16 +5836,29 @@ mod tests {
     }
 
     #[test]
-    fn a_long_result_keeps_its_head_and_says_how_much_more_the_log_holds() {
-        let long = "é".repeat(RESULT_BYTES);
+    fn a_result_longer_than_any_tool_returns_keeps_both_ends_and_says_what_the_log_holds() {
+        // The screen's bound is the registry's: nothing a tool returned is cut
+        // a second time.
+        assert_eq!(
+            RESULT_BYTES,
+            crate::tools::ToolLimits::default().max_output_bytes
+        );
+        let whole = "\u{e9}".repeat(RESULT_BYTES / 2);
+        assert_eq!(result("glob_files", &whole), Detail::Result(whole));
+        let long = format!("{}the end", "\u{e9}".repeat(RESULT_BYTES));
         let Detail::Result(kept) = result("glob_files", &long) else {
             panic!("not a result");
         };
-        assert!(kept.len() < RESULT_BYTES + 64);
-        assert!(kept.ends_with(&format!(
-            "\u{2026} {} more bytes are in the session's log",
-            long.len() - RESULT_BYTES
-        )));
+        assert!(kept.len() <= RESULT_BYTES, "{}", kept.len());
+        let (head, rest) = kept.split_once("\n\u{2026} ").expect("the line");
+        let (more, tail) = rest
+            .split_once(" more bytes are in the session's log\n")
+            .expect("the line's end");
+        assert!(long.starts_with(head) && tail.ends_with("\u{e9}the end"));
+        assert_eq!(
+            head.len() + more.parse::<usize>().unwrap() + tail.len(),
+            long.len()
+        );
     }
 
     #[test]
@@ -6063,31 +6121,31 @@ mod tests {
     }
 
     #[test]
-    fn a_spelled_token_may_be_cut_and_every_piece_of_it_is_inert_ascii() {
-        // No spelling is kept whole. A command's C1 control is spelled by
-        // `command_stream` before the result is bounded, so the bound can cut
-        // `\u{009b}` to `\u{`; what is left is three printable characters.
-        let raw = format!("{}\u{9b}", "a".repeat(RESULT_BYTES - 3));
+    fn a_bound_cuts_no_spelling_and_a_row_that_does_leaves_inert_ascii() {
+        // Each text is bounded as the log holds it and spelled after, so the
+        // bound's cuts fall between its own characters and sequences, and
+        // what is on either side of the line it leaves is spelled whole.
+        let spelled_whole = |text: &str, spelling: &str| {
+            let (head, rest) = text.split_once("\n\u{2026} ").expect("the bound's line");
+            let (_, tail) = rest.split_once(" log\n").expect("the line's end");
+            for side in [head, tail] {
+                assert!(side.len() > 4 * spelling.len());
+                assert_eq!(side.replace(spelling, ""), "", "{spelling}");
+            }
+        };
+        let raw = "\u{9b}".repeat(RESULT_BYTES / 2 + 8);
         let framed = format!(
-            "<command>x</command>\n<cwd>.</cwd>\n<exit_code>0</exit_code>\n<stdout>\n{raw}\n</stdout>\n<stderr>\n</stderr>\n"
+            "<command>x</command>\n<cwd>.</cwd>\n<exit_code>0</exit_code>\n<stdout>\n{raw}</stdout>\n<stderr>\n</stderr>\n"
         );
         let Detail::Command { output, .. } = result("terminal", &framed).made_inert() else {
             panic!("not a command");
         };
-        let (kept, more) = output.split_once('\n').expect("the bound's line");
-        assert_eq!(kept.len(), RESULT_BYTES);
-        assert!(kept.ends_with("a\\u{"), "{:?}", &kept[kept.len() - 8..]);
-        assert!(kept.chars().all(|c| c.is_ascii_graphic()));
-        assert_eq!(more, "\u{2026} 5 more bytes are in the session's log");
-        // A result is bounded first and spelled after, so its cut falls on
-        // the file's own characters: an `ESC` cut from its `[2J` is `\x1b`.
-        let raw = format!("{}\u{1b}[2J", "a".repeat(RESULT_BYTES - 1));
+        spelled_whole(&output, "\\u{009b}");
+        let raw = "\u{1b}[2J".repeat(RESULT_BYTES / 4 + 8);
         let Detail::Result(text) = result("read_file", &raw).made_inert() else {
             panic!("not a result");
         };
-        let (kept, _) = text.split_once('\n').expect("the bound's line");
-        assert!(kept.ends_with("a\\x1b"), "{:?}", &kept[kept.len() - 8..]);
-        assert!(!text.contains('\u{1b}'));
+        spelled_whole(&text, "\\x1b[2J");
         // And a row can break inside a spelling: each piece is ASCII, and
         // the rows read back to it.
         for (rows, width) in [

@@ -15,6 +15,7 @@
 //!   [`UnadvertisedTool`] rather than inventing a result, and the turn ends
 //!   rather than continuing on a false premise.
 
+pub(crate) mod head_tail;
 pub mod mcp;
 pub mod mutate;
 pub mod question;
@@ -338,7 +339,7 @@ impl Registry {
             let session = context.permissions();
             denied_by_name(spec.name(), session.mode(), &session.rules())
         };
-        let mut result = if denied {
+        let result = if denied {
             ToolResult::refused(
                 spec.name(),
                 &format!(
@@ -354,13 +355,7 @@ impl Registry {
         // A backstop, not the bound. Each executor caps its own output; this
         // guarantees the property for all of them in one place, and says so
         // rather than truncating quietly.
-        if let Some(clipped) = spec::clip(&result.output, context.limits().max_output_bytes) {
-            result.output = format!(
-                "{clipped}\n... [tool output truncated at {} bytes]",
-                context.limits().max_output_bytes
-            );
-        }
-        Ok(result)
+        Ok(result.clipped(spec.name(), context.limits().max_output_bytes))
     }
 }
 
@@ -1041,7 +1036,7 @@ mod tests {
     }
 
     #[test]
-    fn an_oversized_output_is_truncated_with_a_sentence_that_says_so() {
+    fn an_oversized_output_keeps_both_ends_and_a_sentence_that_says_so() {
         // `list_files` bounds its entry *count*, not its byte count, so a
         // directory of long names is exactly the case the registry's backstop
         // exists for.
@@ -1053,7 +1048,7 @@ mod tests {
         let context = ToolContext::with_limits(
             scope,
             ToolLimits {
-                max_output_bytes: 60,
+                max_output_bytes: 240,
                 ..ToolLimits::default()
             },
         );
@@ -1068,18 +1063,15 @@ mod tests {
             )
             .expect("list_files is advertised");
         assert!(result.ok);
-        assert!(
-            result
-                .output
-                .contains("[tool output truncated at 60 bytes]"),
-            "{}",
-            result.output
-        );
-        // The kept prefix is bounded; only the sentence that explains it is not.
-        let (kept, _) = result
+        let (head, rest) = result
             .output
-            .split_once("\n... [tool output truncated")
-            .expect("the sentinel is on its own line");
-        assert!(kept.len() <= 60, "{}", kept.len());
+            .split_once("\n... [tool result truncated for list_files: omitted ")
+            .expect("the sentence is on its own line");
+        let (_, tail) = rest
+            .split_once(" bytes; cap is 240 bytes]\n")
+            .expect("and ends its line");
+        assert!(head.contains("entry-00.txt"), "{}", result.output);
+        assert!(tail.contains("entry-19.txt"), "{}", result.output);
+        assert!(result.output.len() <= 240, "{}", result.output.len());
     }
 }
