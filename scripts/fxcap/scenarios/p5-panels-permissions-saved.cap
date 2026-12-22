@@ -9,7 +9,7 @@ xfx: gateway p5-panels-perm-turn-xfx.json
 wait 2
 type /permissions ask
 key Enter
-wait 1
+wait 8
 type run a command
 key Enter
 wait 3

@@ -3,29 +3,30 @@
 //! Upstream says everything that is not an answer, a card or a tool as a
 //! **semantic notice**: a tone, a topic and a body (`types.zig:39-42`,
 //! `c1db919`), rendered as `<glyph> <topic>: <body>` with the glyph keyed by the
-//! tone (`types.zig:49-58`) and an empty topic dropping the `topic:` label
-//! (`transcript_blocks.zig:1765-1771`). `/version` is `* version: 0.0.13`, a
-//! command nobody has is `✗ command: Unknown command. Try /help.`
-//! (`app_commands.zig:2153-2169`).
+//! tone (`types.zig:77-91@1790ba8e6`) and an empty topic dropping the `topic:`
+//! label (`transcript_blocks.zig:3540-3545@1790ba8e6`). `/version` is
+//! `» version: 0.0.21`, a command nobody has is
+//! `✗ command: Unknown command. Try /help.` (`app_commands.zig:2153-2169`).
 //!
 //! This module is the **value**. Where it is written -- one blank row above
 //! and below, the glyph as the first row's gutter and two columns in front of
 //! every row after it -- is `super::shell`'s (`write_notice`) and
 //! `super::transcript`'s ([`super::transcript::Gutter::Head`]), and what colour
-//! each part is painted in is [`Tone::label`]'s. The value carries no colour and
-//! no layout, so the same notice reads the same at any width and in either
+//! each part is painted in is [`Tone::mark`]'s and [`Tone::label`]'s. The value
+//! carries no colour and no layout, so the same notice reads the same at any width and in either
 //! palette, and a test can say what a notice *is* without saying how wide the
 //! screen was.
 
 use super::theme::Palette;
 
 /// What kind of thing a notice says, which is what decides its glyph and the
-/// colour of its label (`types.zig:49-58`, `app_render_runtime.zig:530-534`).
+/// colour of its label (`types.zig:77-91`, `app_render_runtime.zig:889-900`,
+/// `1790ba8e6`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Tone {
     /// A fact: `/version`, a model in force, a setting that changed.
     Neutral,
-    /// Something worth reading that is not a result: upstream's bold label.
+    /// Something worth reading that is not a result.
     #[cfg_attr(not(test), allow(dead_code))]
     Information,
     /// Something the user asked for that happened.
@@ -39,39 +40,45 @@ pub(crate) enum Tone {
 }
 
 impl Tone {
-    /// The status glyph that leads the notice (`src/core/shared/types.zig:70-78@1da8221ca`).
+    /// The status glyph that leads the notice
+    /// (`src/core/shared/types.zig:77-91@1790ba8e6`).
     ///
     /// Upstream's choice, and its reason is upstream's: tool activity owns `●`,
-    /// so a notice uses a git-style status mark that can never be read as one,
-    /// and the neutral `*` avoids the middot the footer already separates
-    /// with. Every one of them is a single cell, which is what lets the glyph
+    /// so a notice uses a mark that can never be read as one, and the neutral
+    /// `»` is one nothing else on the screen is drawn with. The activity row
+    /// and the retry row keep their own `⚠` ([`super::retry`]), as upstream's
+    /// do. Every one of them is a single cell, which is what lets the glyph
     /// and the space after it be the line's two-column gutter.
     pub(crate) fn glyph(self) -> &'static str {
         match self {
-            Tone::Neutral => "*",
+            Tone::Neutral => "\u{bb}",
             Tone::Information => "i",
             Tone::Success => "\u{2713}",
-            Tone::Warning => "⚠",
+            Tone::Warning => "!",
             Tone::Error => "\u{2717}",
             Tone::Cancelled => "\u{2298}",
         }
     }
 
-    /// What the glyph and the topic are painted in (`noticeLabelStyle`,
-    /// `transcript_blocks.zig:1707-1716`, wired at
-    /// `app_render_runtime.zig:530-534`).
+    /// What the topic and its colon are painted in: the tone's colour at the
+    /// normal weight (`noticeGlyphStyle`, `notice_label_weight`,
+    /// `transcript_blocks.zig:3323-3341@1790ba8e6`, wired at
+    /// `app_render_runtime.zig:889-900`).
     ///
-    /// The body is always the notice grey ([`Palette::notice`]); only the label
-    /// says the tone. A neutral notice's label is the body's own grey, so
-    /// `* version: 0.0.13` is one run of one colour, which is what the capture
-    /// shows (`ESC[38;5;250m* version: 0.0.13`).
+    /// The body is always the notice grey ([`Palette::notice`]); only the mark
+    /// and the topic say the tone.
     pub(crate) fn label(self, palette: Palette) -> &'static str {
         match self {
-            Tone::Neutral => palette.notice(),
-            Tone::Information => palette.notice_heading(),
+            Tone::Neutral | Tone::Information => palette.notice_topic(),
             Tone::Success | Tone::Warning | Tone::Error => palette.notice_label(),
             Tone::Cancelled => palette.dim(),
         }
+    }
+
+    /// What the glyph is painted in: the topic's colour, always bold
+    /// (`notice_glyph_bold`, `transcript_blocks.zig:3341,3455@1790ba8e6`).
+    pub(crate) fn mark(self, palette: Palette) -> String {
+        format!("{}{}", self.label(palette), palette.bold())
     }
 }
 
@@ -164,12 +171,12 @@ mod tests {
 
     #[test]
     fn every_tone_leads_with_upstreams_glyph() {
-        // `src/core/shared/types.zig:70-78@1da8221ca`.
+        // `src/core/shared/types.zig:81-90@1790ba8e6`.
         for (tone, glyph) in [
-            (Tone::Neutral, "*"),
+            (Tone::Neutral, "\u{bb}"),
             (Tone::Information, "i"),
             (Tone::Success, "\u{2713}"),
-            (Tone::Warning, "⚠"),
+            (Tone::Warning, "!"),
             (Tone::Error, "\u{2717}"),
             (Tone::Cancelled, "\u{2298}"),
         ] {
@@ -184,7 +191,7 @@ mod tests {
     fn the_shape_is_glyph_topic_colon_body_and_an_empty_topic_drops_the_label() {
         assert_eq!(
             Notice::neutral("version", "0.1.0").text(),
-            "* version: 0.1.0"
+            "\u{bb} version: 0.1.0"
         );
         assert_eq!(
             Notice::error("command", "Unknown command. Try /help.").text(),
@@ -197,32 +204,40 @@ mod tests {
         );
         assert_eq!(
             Notice::neutral("status", "model=a\nhistory_turns=0\n").text(),
-            "* status: model=a\n  history_turns=0"
+            "\u{bb} status: model=a\n  history_turns=0"
         );
     }
 
     #[test]
-    fn each_label_is_painted_in_upstreams_style_for_its_tone_in_both_palettes() {
-        // `app_render_runtime.zig:530-534` against `theme.zig:82-97` (dark) and
-        // `:125-140` (light): information is `system_notice_label_style`, the
-        // three outcomes are `red/green/warning_style`, cancelled is
-        // `dim_style`, and neutral is `system_notice_text_style`.
+    fn the_mark_is_bold_and_the_topic_is_the_same_colour_at_normal_weight() {
+        // `noticeGlyphStyle` (`transcript_blocks.zig:3323-3341@1790ba8e6`)
+        // wired at `app_render_runtime.zig:889-900` to `theme.zig:127-132`
+        // (dark) and `:171-176` (light): neutral and information are the label
+        // slot, the three outcomes are `green/warning/red_style`, cancelled is
+        // `dim_style`. The real v0.0.21 on a dark screen paints
+        // `ESC[1m ESC[38;5;252m! ESC[0m ESC[38;5;252mmcp:ESC[38;5;250m ...`.
         let dark = Palette { mode: Mode::Dark };
         let light = Palette { mode: Mode::Light };
         for (tone, on_dark, on_light) in [
-            (Tone::Neutral, "\u{1b}[38;5;250m", "\u{1b}[38;5;241m"),
-            (
-                Tone::Information,
-                "\u{1b}[1;38;5;252m",
-                "\u{1b}[1;38;5;238m",
-            ),
-            (Tone::Success, "\u{1b}[38;5;252m", "\u{1b}[38;5;238m"),
-            (Tone::Warning, "\u{1b}[38;5;252m", "\u{1b}[38;5;238m"),
-            (Tone::Error, "\u{1b}[38;5;252m", "\u{1b}[38;5;238m"),
-            (Tone::Cancelled, "\u{1b}[38;5;245m", "\u{1b}[38;5;247m"),
+            (Tone::Neutral, 255, 235),
+            (Tone::Information, 255, 235),
+            (Tone::Success, 252, 238),
+            (Tone::Warning, 252, 238),
+            (Tone::Error, 252, 238),
+            (Tone::Cancelled, 245, 247),
         ] {
-            assert_eq!(tone.label(dark), on_dark, "{tone:?} on dark");
-            assert_eq!(tone.label(light), on_light, "{tone:?} on light");
+            for (palette, grey) in [(dark, on_dark), (light, on_light)] {
+                assert_eq!(
+                    tone.label(palette),
+                    format!("\u{1b}[38;5;{grey}m"),
+                    "{tone:?} topic"
+                );
+                assert_eq!(
+                    tone.mark(palette),
+                    format!("\u{1b}[38;5;{grey}m\u{1b}[1m"),
+                    "{tone:?} mark"
+                );
+            }
         }
     }
 

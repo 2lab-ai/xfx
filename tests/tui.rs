@@ -89,7 +89,7 @@ const SKILL_KEYS: &str = "\u{2191}\u{2193} navigate     tab source     enter use
 /// hanging indent, at a path's `/` as readily as at a space, and the path is
 /// the sandbox's -- under whatever `TMPDIR` is -- so its length is the
 /// environment's, not the test's. A one-row needle for it timed out every run
-/// once `TMPDIR` was long enough: `* undo: Restored <path>` came as 238 bytes
+/// once `TMPDIR` was long enough: `» undo: Restored <path>` came as 238 bytes
 /// on a 200-column screen, split after `det/` onto the next row. The claim is
 /// unchanged -- this notice, naming this file, landed -- and is checked over the
 /// rows a notice wraps onto, blanks aside ([`Screen::holds`]).
@@ -108,18 +108,18 @@ fn a_notice_wrapped_onto_the_row_under_it_is_held_and_another_notice_is_not() {
     // `notice_on_screen`'s oracle, on the rows the long-`TMPDIR` run wrote: a
     // notice split after a path's `/`, the rest under a two-space indent.
     let wire =
-        "\u{1b}[2;1H* undo: Restored /tmp/a-long/scratch/\u{1b}[3;1H  directory/workspace/a.txt";
+        "\u{1b}[2;1H» undo: Restored /tmp/a-long/scratch/\u{1b}[3;1H  directory/workspace/a.txt";
     let screen = Screen::of(5, 40, wire);
-    assert!(screen.holds("* undo: Restored /tmp/a-long/scratch/directory/workspace/a.txt"));
-    assert!(!screen.holds("* undo: Deleted /tmp/a-long/scratch/directory/workspace/a.txt"));
-    assert!(!screen.holds("* undo: Restored /tmp/a-long/scratch/directory/workspace/b.txt"));
+    assert!(screen.holds("» undo: Restored /tmp/a-long/scratch/directory/workspace/a.txt"));
+    assert!(!screen.holds("» undo: Deleted /tmp/a-long/scratch/directory/workspace/a.txt"));
+    assert!(!screen.holds("» undo: Restored /tmp/a-long/scratch/directory/workspace/b.txt"));
     // A wrap at a space drops the space: the break's blanks are not counted.
     let spaced = Screen::of(
         5,
         40,
-        "\u{1b}[2;1H* undo: Deleted /w/b.txt\u{1b}[3;1H  (was newly created)",
+        "\u{1b}[2;1H» undo: Deleted /w/b.txt\u{1b}[3;1H  (was newly created)",
     );
-    assert!(spaced.holds("* undo: Deleted /w/b.txt (was newly created)"));
+    assert!(spaced.holds("» undo: Deleted /w/b.txt (was newly created)"));
 }
 
 /// The text of every user message in a captured request body.
@@ -1545,7 +1545,7 @@ fn with_no_usable_home_the_session_runs_unsaved_and_writes_nothing() {
         on_screen(
             &session,
             size,
-            &["⚠ history: durable prompt history unavailable"],
+            &["! history: durable prompt history unavailable"],
             &[],
         );
         session.type_bytes(b"hello\r");
@@ -1561,7 +1561,7 @@ fn with_no_usable_home_the_session_runs_unsaved_and_writes_nothing() {
         on_screen(
             &session,
             size,
-            &["⚠ session: /fork needs a saved session"],
+            &["! session: /fork needs a saved session"],
             &[],
         );
         session.type_bytes(b"/status\r");
@@ -1673,7 +1673,7 @@ fn with_no_usable_home_an_attached_files_copy_never_lands_under_a_relative_tmpdi
     on_screen(
         &session,
         (30, 120),
-        &["* images: attached image: shot.png"],
+        &["» images: attached image: shot.png"],
         &[],
     );
     // While the session holds the copy: the shell removes its directory as
@@ -3724,7 +3724,7 @@ fn a_paste_whose_end_marker_shares_a_read_with_enter_is_kept_and_submits_nothing
         &session,
         (40, 120),
         &[
-            "⚠ input: Input that arrived right after the paste was ignored.",
+            "! input: Input that arrived right after the paste was ignored.",
             "\u{2503} priornew",
         ],
         &["Paste was not applied"],
@@ -4546,7 +4546,7 @@ fn hostile_paste_types_nothing(pause: std::time::Duration, before: &[usize]) {
             (40, 120),
             &[
                 "\u{2503} xz",
-                "⚠ input: Input that arrived right after the paste was ignored.",
+                "! input: Input that arrived right after the paste was ignored.",
             ],
             &["K0000"],
         );
@@ -4643,7 +4643,7 @@ fn an_enter_one_read_behind_a_paste_s_end_marker_is_behind_it_too() {
     on_screen(
         &session,
         (40, 120),
-        &["⚠ input: Input that arrived right after the paste was ignored."],
+        &["! input: Input that arrived right after the paste was ignored."],
         &[],
     );
     assert_eq!(
@@ -6371,7 +6371,7 @@ fn alias_is_offered_under_extensions_and_answers_every_form_with_upstreams_notic
     );
     session.type_bytes(b"\x15");
 
-    let said = "* aliases: Aliases are not yet configurable.";
+    let said = "» aliases: Aliases are not yet configurable.";
     for (line, times) in [
         (b"/alias\r".as_slice(), 1),
         (b"/alias build\r", 2),
@@ -6501,9 +6501,9 @@ fn a_slash_word_opens_a_menu_that_completes_without_taking_the_caret() {
     // A partial word and a Return runs the command the menu marked for it,
     // in that one Return (`input_submit_runtime.zig:1087-1089`).
     session.type_bytes(b"/vers\r");
-    // fx's version notice (`* version: <semver>`). Read off the screen: the
+    // fx's version notice (`» version: <semver>`). Read off the screen: the
     // label and the body are two colour runs on the wire.
-    let version = format!("* version: {}", env!("CARGO_PKG_VERSION"));
+    let version = format!("» version: {}", env!("CARGO_PKG_VERSION"));
     session.wait_until("the version notice", |text| {
         Screen::painted(text, 24, 80).is_some_and(|screen| screen.find(&version).is_some())
     });
@@ -6716,14 +6716,14 @@ fn undo_takes_back_the_newest_change_one_at_a_time_and_a_reset_leaves_the_rest()
     notice_on_screen(
         &session,
         (30, 200),
-        &[&format!("* undo: Restored {}", path.display())],
+        &[&format!("» undo: Restored {}", path.display())],
     );
     assert_eq!(std::fs::read_to_string(&file).expect("restored"), "one\n");
 
     session.type_bytes(b"/new\r");
     session.wait_for_count("Run /help for commands", 2);
     session.type_bytes(b"/undo\r");
-    on_screen(&session, (30, 200), &["* undo: Nothing to undo."], &[]);
+    on_screen(&session, (30, 200), &["» undo: Nothing to undo."], &[]);
     assert_eq!(
         std::fs::read_to_string(&file).expect("left alone"),
         "one\n",
@@ -6775,7 +6775,7 @@ fn an_undo_typed_while_a_turn_runs_takes_back_what_was_newest_then_once_the_turn
     // from being vacuous -- the runtime reads a control message within a
     // poll of its arrival, so an undo done at once would be done by now.
     std::thread::sleep(std::time::Duration::from_millis(500));
-    on_screen(&session, (30, 200), &["STILL-RUNNING"], &["* undo:"]);
+    on_screen(&session, (30, 200), &["STILL-RUNNING"], &["» undo:"]);
     assert!(file.exists(), "the undo ran under the running turn");
 
     session.type_bytes(&[0x03]);
@@ -6783,7 +6783,7 @@ fn an_undo_typed_while_a_turn_runs_takes_back_what_was_newest_then_once_the_turn
         &session,
         (30, 200),
         &[&format!(
-            "* undo: Deleted {} (was newly created)",
+            "» undo: Deleted {} (was newly created)",
             path.display()
         )],
     );
@@ -6881,7 +6881,7 @@ fn a_change_the_turn_makes_after_an_undo_is_typed_is_not_the_one_taken_back() {
         (30, 200),
         &[
             "ALL-DONE",
-            &format!("* undo: Deleted {} (was newly created)", first.display()),
+            &format!("» undo: Deleted {} (was newly created)", first.display()),
         ],
     );
     assert!(!first.exists(), "the change typed at was not taken back");
@@ -6898,7 +6898,7 @@ fn a_change_the_turn_makes_after_an_undo_is_typed_is_not_the_one_taken_back() {
         &session,
         (30, 200),
         &[&format!(
-            "* undo: Deleted {} (was newly created)",
+            "» undo: Deleted {} (was newly created)",
             second.display()
         )],
     );
@@ -6926,7 +6926,7 @@ fn an_undo_typed_before_the_turn_changed_the_same_file_again_takes_nothing_back(
         (30, 200),
         &[
             "ALL-DONE",
-            &format!("* undo: Could not undo {}", first.display()),
+            &format!("» undo: Could not undo {}", first.display()),
         ],
     );
     assert_eq!(
@@ -6937,7 +6937,7 @@ fn an_undo_typed_before_the_turn_changed_the_same_file_again_takes_nothing_back(
     notice_on_screen(
         &session,
         (30, 200),
-        &[&format!("* undo: Restored {}", first.display())],
+        &[&format!("» undo: Restored {}", first.display())],
     );
     assert_eq!(std::fs::read_to_string(&first).expect("restored"), "one\n");
 
@@ -7210,7 +7210,7 @@ fn usage_reads_the_gateways_report_only_while_open_and_draws_its_names_inert() {
     on_screen(
         &session,
         (40, 120),
-        &["* credits: balance=42.17", "  used=7.83", "  plan=pro"],
+        &["» credits: balance=42.17", "  used=7.83", "  plan=pro"],
         &[],
     );
     let credits = gateway.requests().pop().expect("the credits request");
@@ -7325,7 +7325,7 @@ fn credits_while_a_turn_runs_with_the_queue_full_is_answered_after_a_ctrl_c() {
     on_screen(
         &session,
         (40, 120),
-        &["* credits: balance=42.17"],
+        &["» credits: balance=42.17"],
         &["one prompt is already queued"],
     );
     let asked = gateway.requests();
@@ -8448,7 +8448,7 @@ fn a_request_the_turn_retried_leaves_upstreams_recovery_record_on_the_full_trans
     // The whole path, from the turn's retry to the Ctrl-O screen: upstream
     // records each retry it shows (`recordRouteRecoveryNotice`,
     // `vercel-labs/fx@c1db9191 src/core/app/app_worker_runtime.zig:92-133`)
-    // as a warning, `⚠ recovery:`, the label as it read when the retry was
+    // as a warning, `! recovery:`, the label as it read when the retry was
     // decided, then the facts -- and again as the next attempt starts, and a
     // `✓ recovery:` once one gets through. xfx's first backoff is 250 ms,
     // under a second, so there is no `in Ns` and no `retry delay:`
@@ -8481,7 +8481,7 @@ fn a_request_the_turn_retried_leaves_upstreams_recovery_record_on_the_full_trans
         without_colour(last_hidden_frame(&text).expect("the wait returns on a complete frame"));
     assert!(
         frame.contains(
-            "⚠ recovery: \u{26a0} Provider unavailable \u{b7} HTTP 500 \u{b7} server_error: \
+            "! recovery: \u{26a0} Provider unavailable \u{b7} HTTP 500 \u{b7} server_error: \
              upstream exploded \u{b7} retrying request"
         ),
         "{frame:?}"
@@ -10596,7 +10596,7 @@ fn switching_provider_sends_the_next_prompt_only_to_the_new_fixture() {
     );
 
     session.type_bytes(b"/setup llmux\r");
-    // The line the switch is *finished* on (`* provider: Switched to llmux
+    // The line the switch is *finished* on (`» provider: Switched to llmux
     // with …`): it is sent after the file was written and the configuration
     // re-read from it, so waiting for it is waiting for the reload rather than
     // for the write.
@@ -11771,7 +11771,8 @@ fn slash_sound_saves_both_switches_and_moves_what_the_next_turn_rings() {
     // Upstream's `/sound` through the real binary (`app_commands.zig:3974-4029`,
     // `hooks/notifications.zig:222-240`): started off by the environment, as
     // fx's harness starts it, a turn ends in silence; `/sound` says
-    // `* sound: on`, saves both switches, and the next turn's end rings the
+    // `sound: on` at the right of the status line (v0.0.21's
+    // `status_note.zig`), saves both switches, and the next turn's end rings the
     // terminal bell once; `/sound off` saves both off, and the turn after it is
     // silent again.
     let gateway = FakeGateway::start(vec![
@@ -11790,7 +11791,7 @@ fn slash_sound_saves_both_switches_and_moves_what_the_next_turn_rings() {
     session.type_bytes(b"first\r");
     session.wait_for("QUIET-ONE");
     session.type_bytes(b"/sound\r");
-    on_screen(&session, (24, 80), &["* sound: on"], &[]);
+    on_screen(&session, (24, 80), &["  sound: on"], &["» sound:"]);
     let on = serde_json::json!({"notifications": {"turn_end": true, "attention_required": true}});
     session.wait_until("both switches saved on", |_| {
         sandbox.settings() == Some(on.clone())
@@ -11801,7 +11802,7 @@ fn slash_sound_saves_both_switches_and_moves_what_the_next_turn_rings() {
         text.contains("LOUD-TWO") && bells(text) >= 1
     });
     session.type_bytes(b"/sound off\r");
-    on_screen(&session, (24, 80), &["* sound: off"], &[]);
+    on_screen(&session, (24, 80), &["  sound: off"], &["» sound:"]);
     let off =
         serde_json::json!({"notifications": {"turn_end": false, "attention_required": false}});
     session.wait_until("both switches saved off", |_| {
@@ -11816,14 +11817,12 @@ fn slash_sound_saves_both_switches_and_moves_what_the_next_turn_rings() {
     assert_eq!(session.wait_exit().code(), Some(0));
 
     // Read once the writer is gone, so an absence is an absence: one bell, and
-    // it is between `* sound: on` and `* sound: off`. Found by their labels,
-    // which are a colour run of their own on the wire and are said nowhere
-    // else in this session.
+    // it is between `sound: on` and `sound: off`, which are said nowhere else
+    // in this session.
     let text = session.settled_text();
-    let notices: Vec<usize> = text.match_indices("sound:").map(|(at, _)| at).collect();
-    let [on_at, off_at] = notices[..] else {
-        panic!("not exactly the two notices: {notices:?}");
-    };
+    let first = |said: &str| text.find(said).unwrap_or_else(|| panic!("no {said:?}"));
+    let (on_at, off_at) = (first("sound: on"), first("sound: off"));
+    assert!(on_at < off_at, "{on_at} {off_at}");
     assert_eq!(bells(&text[..on_at]), 0, "the turn before `/sound` rang");
     assert_eq!(
         bells(&text[on_at..off_at]),
@@ -12088,10 +12087,10 @@ fn the_speed_column_and_the_switches_ride_as_upstreams_provider_options() {
         &session,
         (40, 120),
         &[
-            "* fast: on",
+            "  fast: on",
             "auto \u{b7} gpt-6-astra \u{b7} \u{26a1}\u{fe0e}",
         ],
-        &[],
+        &["» fast:"],
     );
     session.type_bytes(b"say more\r");
     session.wait_for("MARKER-B-FAST-ANSWERED");
@@ -12176,12 +12175,12 @@ fn a_save_that_fails_is_said_once_for_fast_and_for_effort() {
     }
     std::fs::write(sandbox.settings_path(), "{").expect("break the profile");
     session.type_bytes(b"/fast\r");
-    on_screen(&session, (40, 120), &["* fast: on"], &[]);
+    on_screen(&session, (40, 120), &["  fast: on"], &["» fast:"]);
     session.type_bytes(b"/effort high\r");
     on_screen(
         &session,
         (40, 120),
-        &["* Reasoning effort set to high for openai/gpt-6-astra"],
+        &["» Reasoning effort set to high for openai/gpt-6-astra"],
         &[],
     );
     // The runtime takes both changes before the next turn, so the turn's
@@ -12568,7 +12567,7 @@ fn an_attached_image_is_a_file_part_on_the_gateway_and_rides_with_the_history_ev
     on_screen(
         &session,
         (40, 120),
-        &["* images: attached image: shot.png", "\u{2503} [Image 1]"],
+        &["» images: attached image: shot.png", "\u{2503} [Image 1]"],
         &[],
     );
     assert_eq!(gateway.request_count(), 0, "the attach reached the model");
@@ -13212,13 +13211,13 @@ fn paste_reads_the_clipboard_through_the_tool_on_the_path_and_badges_it() {
     on_screen(&session, (40, 120), &["\u{2503} [Image 1]"], &[]);
     // Ctrl-V is the same read, at the caret.
     session.type_bytes(&[0x16]);
-    on_screen(&session, (40, 120), &["\u{2503} [Image 1][Image 2]"], &[]);
+    on_screen(&session, (40, 120), &["\u{2503} [Image 1] [Image 2]"], &[]);
     session.type_bytes(b" /images\r");
     on_screen(
         &session,
         (40, 120),
         &[
-            "* images: 2 pending",
+            "» images: 2 pending",
             "   - image-1-3fd6e6be528c182d.bin (image/png)",
         ],
         &[],
@@ -13394,7 +13393,7 @@ fn slash_trace_writes_a_private_report_and_copies_the_file_rather_than_its_text(
         // model call, the title's among them (`writeNetworkCallsSummary`,
         // `app_commands.zig:3005-3030`; `gateway_step.zig:144`).
         "\n## Network Calls\ncalls=2 ok=2 refused=0\n".to_string(),
-        "] * network: provider: gateway \u{b7} model: openai/gpt-5.6-luna \u{b7} ".to_string(),
+        "] » network: provider: gateway \u{b7} model: openai/gpt-5.6-luna \u{b7} ".to_string(),
         // The fixture's title request answers with no text: the switch is on,
         // the session is shown under its prompt, and the question came back
         // empty (`writeSessionTitleSummary`, `app_commands.zig:2779-2816`).
@@ -15733,7 +15732,7 @@ fn a_dollar_token_sends_upstreams_catalog_and_the_skills_whole_instructions() {
         (40, 120),
         &[
             "\u{2503} demo run it",
-            "* 1 requested skill loaded",
+            "» 1 requested skill loaded",
             "\u{2514} Loaded skill demo",
             "Used the skill.",
         ],
@@ -15834,8 +15833,8 @@ fn slash_skills_lists_installs_from_a_local_directory_and_never_from_the_network
         &session,
         (40, 120),
         &[
-            "* skills: Installing from ./skill-src...",
-            "* skills: Installed: foo",
+            "» skills: Installing from ./skill-src...",
+            "» skills: Installed: foo",
         ],
         &[],
     );
@@ -15847,7 +15846,7 @@ fn slash_skills_lists_installs_from_a_local_directory_and_never_from_the_network
     on_screen(
         &session,
         (40, 120),
-        &["* skills: Failed to install. Check the source path or URL and try again."],
+        &["» skills: Failed to install. Check the source path or URL and try again."],
         &[],
     );
     // The installed skill is in the next search. By its whole name: a search
@@ -16532,7 +16531,7 @@ fn a_paste_with_enter_behind_its_marker_on_page_ten_of_twenty_is_kept_and_answer
         &session,
         (40, 120),
         &[
-            "⚠ input: Input that arrived right after the paste was ignored.",
+            "! input: Input that arrived right after the paste was ignored.",
             "3) keepnew",
             "Pick 10?",
             "Question 10 of 20",

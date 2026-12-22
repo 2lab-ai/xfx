@@ -15,5 +15,5 @@ snap all-on
 home all-on
 type say the marker
 key Enter
-wait 5
+wait 8
 snap after-turn
