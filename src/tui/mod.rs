@@ -870,6 +870,7 @@ mod signals;
 mod skills_menu;
 mod sound;
 mod speed_save;
+mod status_note;
 pub(crate) mod statusline;
 mod term;
 mod theme;

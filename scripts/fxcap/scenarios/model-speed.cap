@@ -50,6 +50,7 @@ type say more
 key Enter
 wait 2.5
 snap turn-fast
+wait 5
 paste /model anthropic/claude-opus-5 high ultrafast
 wait 0.6
 key Enter

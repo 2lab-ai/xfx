@@ -44,7 +44,7 @@ key Enter
 wait 1
 snap bare-after
 key Escape
-wait 0.5
+wait 5
 type /allowlist add command "git *"
 key Enter
 wait 1
