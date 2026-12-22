@@ -12137,18 +12137,12 @@ impl Shell {
             let (path, media_type, bytes) =
                 match image_paths::load(&self.workspace, self.home.as_deref(), &rules, &word) {
                     Ok(loaded) => loaded,
-                    Err(crate::image::AttachError::TooLarge) => {
-                        self.announce(notice::Notice::error(
-                            crate::image::TOPIC,
-                            crate::image::TOO_LARGE,
-                        ));
-                        continue;
-                    }
-                    Err(problem @ crate::image::AttachError::Denied(_)) => {
-                        self.announce(notice::Notice::error(
-                            crate::image::TOPIC,
-                            problem.to_string(),
-                        ));
+                    Err(
+                        problem @ (crate::image::AttachError::TooLarge { .. }
+                        | crate::image::AttachError::Denied(_)),
+                    ) => {
+                        let id = first.saturating_add(spans.len() as u32);
+                        self.announce(notice::Notice::error(crate::image::TOPIC, problem.said(id)));
                         continue;
                     }
                     Err(_) => continue,
@@ -12303,10 +12297,8 @@ impl Shell {
                 ),
                 Err(problem) if image_paths::passed_over_at_submit(&problem) => {}
                 Err(problem) => {
-                    self.announce(notice::Notice::error(
-                        crate::image::TOPIC,
-                        problem.to_string(),
-                    ));
+                    let id = self.images_next.saturating_add(found.len() as u32);
+                    self.announce(notice::Notice::error(crate::image::TOPIC, problem.said(id)));
                     return Typed::Refused;
                 }
             }
@@ -16052,7 +16044,7 @@ impl CommandHandlers for Shell {
         match crate::image::load(&self.workspace, self.home.as_deref(), &rules, argument) {
             Err(problem) => self.announce(notice::Notice::error(
                 crate::image::TOPIC,
-                problem.to_string(),
+                problem.said(self.images_next),
             )),
             Ok((path, media_type, bytes)) => {
                 // Room first, so an image with none makes no copy
@@ -52739,6 +52731,12 @@ mod tests {
         }
     }
 
+    /// What `huge.png` is told, whichever way it was named: the number it
+    /// would have had, its name, its size, the limit and what to do
+    /// (`writeTooLargeNotice`, `image_attachments.zig:384-405@1790ba8e6`).
+    const HUGE_REFUSED: &str = "Image #1 (huge.png) is 20.0 MiB, more than the 20 MiB xfx reads, \
+                                so xfx did not attach it. Attach a smaller copy.";
+
     /// The images the draft's badges attach, by number.
     fn attached_ids(shell: &Shell) -> Vec<u32> {
         shell
@@ -52768,7 +52766,7 @@ mod tests {
         for (line, body) in [
             (&b"/image nope.png\r"[..], "image file not found"),
             (b"/image notes.txt\r", "unsupported image type"),
-            (b"/image huge.png\r", "image exceeds the 20 MiB limit"),
+            (b"/image huge.png\r", HUGE_REFUSED),
             (b"/image pics\r", "failed to attach image: NotRegularFile"),
             (
                 b"/image ~nobody/x.png\r",
@@ -52778,8 +52776,8 @@ mod tests {
             let mut shell = attaching();
             shell.route_bytes(line);
             assert_eq!(
-                shell.document(),
-                said(notice::Notice::error("images", body)),
+                joined(&shell.document()),
+                notice::Notice::error("images", body).text(),
                 "{}",
                 String::from_utf8_lossy(line)
             );
@@ -52841,6 +52839,30 @@ mod tests {
             shell.route_bytes(line);
         }
         assert_eq!(attached_ids(&shell), [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn the_image_notices_spell_a_file_name_a_terminal_would_obey() {
+        // `the /image and /images notices draw a file name terminal-safe`,
+        // `image_commands.zig:706@1790ba8e6`.
+        let mut shell = attaching();
+        std::fs::write(
+            shell.workspace.join("shot\u{1b}[31m\u{7}.png"),
+            crate::image::fixture::SHOT_PNG,
+        )
+        .expect("a picture");
+        shell.image("shot\u{1b}[31m\u{7}.png");
+        shell.images("");
+        assert_eq!(
+            shell.document(),
+            [
+                "» images: attached image: shot\\x1b[31m\\x07.png",
+                "",
+                "» images: 1 pending",
+                "   - shot\\x1b[31m\\x07.png (image/png)",
+                "",
+            ]
+        );
     }
 
     #[test]
@@ -53184,11 +53206,8 @@ mod tests {
         shell.route_bytes(b"\x15");
         pasted(&mut shell, "huge.png");
         assert_eq!(
-            shell.document(),
-            said(notice::Notice::error(
-                "images",
-                "image exceeds the 20 MiB limit"
-            ))
+            joined(&shell.document()),
+            notice::Notice::error("images", HUGE_REFUSED).text()
         );
         assert_eq!(shell.editor.text(), "huge.png");
         assert!(attached_ids(&shell).is_empty());
@@ -53440,11 +53459,8 @@ mod tests {
         shell.document();
         shell.route_bytes(b"and huge.png\r");
         assert_eq!(
-            shell.document(),
-            said(notice::Notice::error(
-                "images",
-                "image exceeds the 20 MiB limit"
-            ))
+            joined(&shell.document()),
+            notice::Notice::error("images", HUGE_REFUSED).text()
         );
         assert!(shell.sent.try_recv().is_err(), "the prompt was sent");
         assert_eq!(shell.editor.text(), "and huge.png");
