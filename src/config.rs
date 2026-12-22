@@ -35,13 +35,11 @@ mod layer_json;
 /// (`vercel-labs/fx@580a0c5d src/builtins/gateway.zig:40`).
 pub const DEFAULT_MODEL: &str = "zai/glm-5.2";
 
-/// The compiled ceiling on model steps within one turn.
-///
-/// Upstream compiles in `0`, meaning unbounded
-/// (`vercel-labs/fx@580a0c5d src/core/config/agent_steps.zig:3`). xfx deliberately
-/// ships a bound instead; `0` remains the explicit unbounded opt-out so the
-/// configured semantics still match upstream.
-pub const DEFAULT_MAX_AGENT_STEPS: u32 = 25;
+/// The compiled ceiling on model steps within one turn: none, as upstream's
+/// (`default_agent_step_limit`, `vercel-labs/fx@580a0c5d
+/// src/core/config/agent_steps.zig:3`). A bound ends long work in the middle,
+/// so only the user sets one.
+pub const DEFAULT_MAX_AGENT_STEPS: u32 = 0;
 
 /// The largest settings file xfx will read, matching upstream's 64 KiB ceiling
 /// (`vercel-labs/fx@580a0c5d src/core/config/config_runtime.zig:17`).

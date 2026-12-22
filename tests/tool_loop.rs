@@ -4753,7 +4753,8 @@ fn goal_runs_to_an_explicit_stop_and_stays_with_its_session() {
     let run = sandbox.run(&["goal", "--bash-only", "--json", task], &env);
     run.assert_no_secret();
     assert_eq!(run.code, Some(0), "{} {}", run.stderr, run.stdout);
-    assert!(run.stdout.contains("Verified"), "{}", run.stdout);
+    // JSON is a record of the answer: the marker stays in it.
+    assert!(run.stdout.contains("[goal:complete]"), "{}", run.stdout);
     let requests = gateway.requests();
     assert_eq!(requests.len(), 2);
     for request in &requests {
@@ -4783,7 +4784,7 @@ fn goal_runs_to_an_explicit_stop_and_stays_with_its_session() {
     let resumed = sandbox.run(&["goal", "--resume", id, "resume"], &env);
     assert_eq!(
         resumed.code,
-        Some(0),
+        Some(1),
         "{} {}",
         resumed.stderr,
         resumed.stdout
@@ -4796,25 +4797,105 @@ fn goal_runs_to_an_explicit_stop_and_stays_with_its_session() {
     assert!(status(&["goal", "--resume", id, "--json"])["goal"].is_null());
 }
 
-#[test]
-fn goal_budget_stops_repeated_interim_answers() {
+/// A reply that reads the workspace's `notes.txt`.
+fn reads(call_id: &str) -> Reply {
+    read_file_reply(call_id, "notes.txt")
+}
+
+/// A reply whose call no other step makes.
+fn works(step: usize) -> Reply {
+    Reply::Sse(sse_body(&[
+        tool_call(
+            &format!("w{step}"),
+            "read_file",
+            json!({ "path": "notes.txt", "start_line": step + 1 }),
+        ),
+        finish("tool-calls"),
+    ]))
+}
+
+fn says(text: &str) -> Reply {
+    Reply::Sse(content_only(&[text]))
+}
+
+/// A sandbox with a file to read -- whose text is the marker, so that every
+/// read puts it in tool output -- and the model a goal is asked of.
+fn goal_sandbox(replies: Vec<Reply>) -> (Sandbox, FakeGateway, String) {
     let sandbox = Sandbox::new();
-    let gateway = FakeGateway::start(
-        (0..4)
-            .map(|_| Reply::Sse(content_only(&["progress"])))
-            .collect(),
-    );
-    let run = sandbox.run(
-        &["goal", "--json", "run to the limit"],
-        &[
-            ("AI_GATEWAY_API_KEY", TEST_KEY),
-            ("XFX_GATEWAY_URL", &gateway.chat_url()),
-        ],
-    );
-    assert_eq!(gateway.requests().len(), 4, "{} {}", run.stderr, run.stdout);
+    sandbox.write("notes.txt", "[goal:complete]\n[goal:complete]\n");
+    let gateway = FakeGateway::start(replies);
+    let url = gateway.chat_url();
+    (sandbox, gateway, url)
+}
+
+fn goal_env<'a>(url: &'a str, limit: Option<&'a str>) -> Vec<(&'a str, &'a str)> {
+    let mut env = vec![("AI_GATEWAY_API_KEY", TEST_KEY), ("XFX_GATEWAY_URL", url)];
+    env.extend(limit.map(|limit| ("XFX_MAX_AGENT_STEPS", limit)));
+    env
+}
+
+fn goal_status(sandbox: &Sandbox) -> Value {
     let show = sandbox.run(&["goal", "--json"], &[]);
-    let record: Value = serde_json::from_str(&show.stdout).unwrap();
-    assert_eq!(record["goal"]["status"], "budget");
+    let record: Value = serde_json::from_str(&show.stdout).expect("one document");
+    record["goal"]["status"].clone()
+}
+
+/// Runs `xfx goal` against `replies` and answers how many requests it made,
+/// what the goal was left at, and the run.
+fn goal_run(replies: Vec<Reply>, limit: Option<&str>) -> (usize, Value, Run) {
+    let (sandbox, gateway, url) = goal_sandbox(replies);
+    let run = sandbox.run(&["goal", "write the report"], &goal_env(&url, limit));
+    run.assert_no_secret();
+    (gateway.requests().len(), goal_status(&sandbox), run)
+}
+
+#[test]
+fn a_goal_works_until_the_model_closes_it_however_many_follow_ups_that_takes() {
+    // Six steps of work with an interim answer after each: six follow-ups in
+    // all, and never one that brought nothing new.
+    let mut replies: Vec<Reply> = (0..6)
+        .flat_map(|step| [works(step), says("still working")])
+        .collect();
+    replies.push(Reply::Sse(content_only(&[
+        "The report is written.\n[go",
+        "al:comp",
+        "lete]",
+    ])));
+    let (asked, status, run) = goal_run(replies, None);
+    assert_eq!(asked, 13, "{} {}", run.stderr, run.stdout);
+    assert_eq!(status, "complete");
+    assert_eq!(run.code, Some(0), "{} {}", run.stderr, run.stdout);
+    assert!(
+        run.stdout.ends_with("The report is written.\n"),
+        "{:?}",
+        run.stdout
+    );
+    assert!(!run.stdout.contains("[goal:"), "{:?}", run.stdout);
+    assert!(!run.stdout.contains("Continue working"), "{:?}", run.stdout);
+    assert!(
+        run.stderr.contains("goal: reported complete"),
+        "{:?}",
+        run.stderr
+    );
+}
+
+#[test]
+fn a_goal_that_only_talks_stops_says_so_and_the_next_prompt_still_carries_it() {
+    let mut replies: Vec<Reply> = (0..4).map(|_| says("progress")).collect();
+    replies.push(says("Done now\n[goal:complete]"));
+    replies.push(says("an ordinary answer"));
+    let (sandbox, gateway, url) = goal_sandbox(replies);
+    let env = goal_env(&url, None);
+    let run = sandbox.run(&["goal", "--json", "run to the limit"], &env);
+    assert_eq!(gateway.requests().len(), 4, "{} {}", run.stderr, run.stdout);
+    assert_eq!(run.code, Some(1), "{} {}", run.stderr, run.stdout);
+    assert_eq!(goal_status(&sandbox), "no_progress");
+    assert!(
+        run.stderr
+            .contains("goal: no progress in 3 follow-ups \u{b7} xfx goal resume to go on"),
+        "{:?}",
+        run.stderr
+    );
     assert_eq!(
         run.events()
             .iter()
@@ -4824,4 +4905,203 @@ fn goal_budget_stops_repeated_interim_answers() {
         "{}",
         run.stdout
     );
+
+    // The follow-ups are xfx's words, on no surface the person's; the session
+    // still sends them again as they were sent.
+    let shown = sandbox.run(&["session", "last"], &[]);
+    for role in ["role=steer", "role=user text=Continue"] {
+        assert!(!shown.stdout.contains(role), "{role}: {}", shown.stdout);
+    }
+    let listed = sandbox.run(&["sessions"], &[]);
+    assert!(
+        listed.stdout.contains("run to the limit"),
+        "{}",
+        listed.stdout
+    );
+    assert!(!listed.stdout.contains("Continue"), "{}", listed.stdout);
+
+    let next = sandbox.run(&["ask", "--resume", "last", "what next"], &env);
+    assert_eq!(next.code, Some(0), "{} {}", next.stderr, next.stdout);
+    let carried = gateway.requests()[4].json().to_string();
+    assert!(carried.contains("Active user goal"), "{carried}");
+    assert_eq!(
+        carried
+            .matches("Continue working on the active goal")
+            .count(),
+        3,
+        "the follow-ups are not replayed as they were sent: {carried}"
+    );
+    assert_eq!(goal_status(&sandbox), "complete");
+    assert_eq!(next.stdout, "Done now\n");
+
+    // A goal that is complete stays out of the prompt after it.
+    let after = sandbox.run(&["ask", "--resume", "last", "thanks"], &env);
+    assert_eq!(after.code, Some(0), "{} {}", after.stderr, after.stdout);
+    let plain = gateway.requests()[5].json().to_string();
+    assert!(!plain.contains("Active user goal"), "{plain}");
+    assert!(!after.stderr.contains("goal:"), "{:?}", after.stderr);
+}
+
+#[test]
+fn a_goal_whose_model_repeats_one_call_for_ever_ends() {
+    // More replies than a run may take: a run that never stopped would take
+    // every one of them.
+    let replies = (0..40).map(|step| reads(&format!("c{step}"))).collect();
+    let (asked, status, run) = goal_run(replies, Some("0"));
+    assert_eq!(asked, 4, "{} {}", run.stderr, run.stdout);
+    assert_eq!(status, "no_progress");
+    assert_eq!(run.code, Some(1), "{} {}", run.stderr, run.stdout);
+    assert!(
+        run.stderr
+            .contains("goal: no progress in 3 follow-ups \u{b7} xfx goal resume to go on"),
+        "{:?}",
+        run.stderr
+    );
+}
+
+#[test]
+fn a_goal_nobody_watches_stops_at_two_hundred_steps_unless_the_user_set_a_limit() {
+    let busy = |steps: usize| -> Vec<Reply> {
+        let mut replies: Vec<Reply> = (0..steps).map(works).collect();
+        replies.push(says("Finished\n[goal:complete]"));
+        replies
+    };
+    let (asked, status, run) = goal_run(busy(205), None);
+    assert_eq!((asked, status), (200, json!("budget")), "{}", run.stderr);
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert!(
+        run.stderr
+            .contains("goal: stopped at the step limit \u{b7} xfx goal resume to go on"),
+        "{}",
+        run.stderr
+    );
+    // An explicit value is the user's, and 0 is no limit at all.
+    let (asked, status, run) = goal_run(busy(205), Some("0"));
+    assert_eq!((asked, status), (206, json!("complete")), "{}", run.stderr);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+}
+
+#[test]
+fn a_goal_that_is_blocked_failed_or_at_the_users_step_limit_exits_one_and_says_which() {
+    let (asked, status, run) = goal_run(vec![says("Which format?\n[goal:blocked]")], None);
+    assert_eq!((asked, status), (1, json!("blocked")));
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert_eq!(run.stdout, "Which format?\n");
+    assert!(run.stderr.contains("goal: needs input"), "{}", run.stderr);
+
+    // The user's own limit, met between two follow-ups and in a tool loop.
+    for replies in [
+        vec![says("one"), says("two"), says("three")],
+        vec![works(0), works(1), works(2)],
+    ] {
+        let (asked, status, run) = goal_run(replies, Some("2"));
+        assert_eq!((asked, status), (2, json!("budget")));
+        assert_eq!(run.code, Some(1), "{}", run.stderr);
+        assert!(
+            run.stderr
+                .contains("goal: stopped at the step limit \u{b7} xfx goal resume to go on"),
+            "{}",
+            run.stderr
+        );
+    }
+
+    let refused = Reply::Status(400, "bad request".to_string());
+    let (_, status, run) = goal_run(vec![refused], None);
+    assert_eq!(status, "failed");
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert!(
+        run.stderr
+            .contains("goal: stopped by an error \u{b7} xfx goal resume to go on"),
+        "{}",
+        run.stderr
+    );
+}
+
+#[test]
+fn a_goal_reads_active_while_its_process_runs_and_interrupted_once_it_is_gone() {
+    let stream = sse_body(&[text_delta("a", "Working on it")]);
+    let (sandbox, gateway, url) = goal_sandbox(vec![Reply::SseThenHang(vec![stream])]);
+    let mut command = support::command(env!("CARGO_BIN_EXE_xfx"));
+    command.current_dir(&sandbox.workspace);
+    support::sandbox::clear_env(&mut command);
+    command
+        .env("HOME", &sandbox.home)
+        .envs(goal_env(&url, None))
+        .args(["goal", "write the report"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let mut running = xfx::process::spawn(&mut command).expect("spawn xfx");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while gateway.requests().is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the goal never asked its model"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let said = |sandbox: &Sandbox| sandbox.run(&["goal"], &[]).stdout;
+    let (while_it_ran, status) = (said(&sandbox), goal_status(&sandbox));
+    running.kill().expect("kill xfx");
+    running.wait().expect("reap xfx");
+    assert_eq!(while_it_ran, "active \u{b7} write the report\n");
+    assert_eq!(status, "active");
+    assert_eq!(
+        said(&sandbox),
+        "interrupted \u{b7} write the report \u{b7} xfx goal resume to go on\n"
+    );
+    assert_eq!(goal_status(&sandbox), "interrupted");
+}
+
+#[test]
+fn a_goals_way_on_names_the_session_the_user_named() {
+    let (sandbox, _gateway, url) = goal_sandbox(vec![
+        says("Which format?\n[goal:blocked]"),
+        says("one"),
+        says("two"),
+    ]);
+    let env = goal_env(&url, Some("2"));
+    let first = sandbox.run(&["goal", "write the report"], &env);
+    assert!(
+        first
+            .stderr
+            .contains("xfx ask --resume last <reply> to go on"),
+        "{}",
+        first.stderr
+    );
+    let show = sandbox.run(&["goal", "--json"], &[]);
+    let record: Value = serde_json::from_str(&show.stdout).expect("one document");
+    let id = record["session_id"].as_str().expect("an id");
+    let show = sandbox.run(&["goal", "--resume", id], &[]);
+    assert_eq!(
+        show.stdout,
+        format!(
+            "needs input \u{b7} write the report \u{b7} xfx ask --resume {id} <reply> to go on\n"
+        )
+    );
+    // Whichever command carried it.
+    let answered = sandbox.run(&["ask", "--resume-id", id, "a PDF"], &env);
+    assert!(
+        answered.stderr.contains(&format!(
+            "goal: stopped at the step limit \u{b7} xfx goal --resume {id} resume to go on"
+        )),
+        "{}",
+        answered.stderr
+    );
+}
+
+#[test]
+fn the_goal_help_names_every_way_a_run_ends_with_one() {
+    let sandbox = Sandbox::new();
+    let help = sandbox.run(&["goal", "--help"], &[]).stdout;
+    let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    for end in [
+        "needs input",
+        "interrupted",
+        "failed",
+        "step limit",
+        "no progress in three follow-ups",
+        "200 steps",
+    ] {
+        assert!(help.contains(end), "{end}: {help}");
+    }
 }

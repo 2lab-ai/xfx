@@ -1400,8 +1400,13 @@ pub(crate) struct SpeedChange {
 /// band says `queued 1` for as long as it is there.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TurnWork {
-    /// Only an explicitly typed goal command enters this path.
-    Goal(crate::goal::Action),
+    /// Only an explicitly typed goal command enters this path. What a task
+    /// holds goes with it, as an [`Self::Attached`] prompt's does.
+    Goal {
+        action: crate::goal::Action,
+        images: Vec<crate::image::Image>,
+        skills: Vec<crate::skills::Binding>,
+    },
     /// Run a turn on this prompt.
     Submit(String),
     /// Run a turn on this prompt and the images its `[Image #N]` name, in the

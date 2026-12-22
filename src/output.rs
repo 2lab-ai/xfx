@@ -26,7 +26,7 @@ use serde::Serialize;
 use crate::config::{Credential, ProviderRejection, RuntimeConfig};
 use crate::provider::resolve_credential_for;
 use crate::provider::ProviderId;
-use crate::session::{SessionDetail, SessionList, TurnStep};
+use crate::session::{SessionDetail, SessionList, SteerSource, TurnStep};
 use crate::tools::{LineChanges, Outcome, Shown};
 
 /// The help text shown when no credential is configured.
@@ -918,6 +918,8 @@ pub enum SessionStepRow {
         /// What they typed, clipped like every other recorded text.
         text: String,
     },
+    /// xfx's own request to go on with a goal (`crate::goal`).
+    FollowUp { text: String },
 }
 
 /// One recorded turn, bounded for display.
@@ -1021,8 +1023,13 @@ impl SessionDetailSnapshot {
                             call_id: clip_text(&one_line(call_id)),
                             text: clip_text(text),
                         },
-                        TurnStep::Steered { text } => SessionStepRow::Steer {
-                            text: clip_text(text),
+                        TurnStep::Steered { text, source } => match source {
+                            SteerSource::User => SessionStepRow::Steer {
+                                text: clip_text(text),
+                            },
+                            SteerSource::Goal => SessionStepRow::FollowUp {
+                                text: clip_text(text),
+                            },
                         },
                     })
                     .collect(),
@@ -1127,6 +1134,10 @@ impl SessionDetailSnapshot {
                     // The person's own row, as a prompt is.
                     SessionStepRow::Steer { text } => out.push_str(&format!(
                         "[turn] index={index} role=steer text={}\n",
+                        one_line(text)
+                    )),
+                    SessionStepRow::FollowUp { text } => out.push_str(&format!(
+                        "[turn] index={index} role=follow_up text={}\n",
                         one_line(text)
                     )),
                 }
@@ -1360,6 +1371,14 @@ pub trait EventSink {
     fn output_tokens(&mut self, progress: crate::agent::tokens::Progress) {
         let _ = progress;
     }
+
+    /// The marker that closed a goal's answer (`crate::goal::closing`), as the
+    /// model wrote it. It is said to xfx and not to the reader, so a sink
+    /// shows nothing of it; the JSONL stream is a record and writes it.
+    fn goal_marker(&mut self, text: &str) -> io::Result<()> {
+        let _ = text;
+        Ok(())
+    }
 }
 
 /// Emits one newline-terminated JSON object per event.
@@ -1462,6 +1481,12 @@ impl<W: Write> EventSink for JsonlSink<W> {
         self.writer.write_all(line.as_bytes())?;
         self.writer.write_all(b"\n")?;
         self.writer.flush()
+    }
+
+    fn goal_marker(&mut self, text: &str) -> io::Result<()> {
+        self.emit(&Event::AssistantDelta {
+            text: text.to_string(),
+        })
     }
 }
 
@@ -2109,6 +2134,7 @@ mod tests {
         crate::session::HistoryTurn {
             user: user.to_string(),
             images: Vec::new(),
+            goal: false,
             steps,
             outcome: Some(crate::session::TurnConclusion::Final {
                 finish_reason: "stop".to_string(),

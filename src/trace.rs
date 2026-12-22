@@ -50,7 +50,7 @@ use std::path::{Path, PathBuf};
 use crate::clipboard::{Clipboard, Stop};
 use crate::config::RuntimeConfig;
 use crate::output::StatusSnapshot;
-use crate::session::{DurableState, TurnConclusion, TurnStep};
+use crate::session::{DurableState, SteerSource, TurnConclusion, TurnStep};
 
 /// What `/trace` says when the clipboard holds the report
 /// (`app_commands.zig:84`).
@@ -994,7 +994,14 @@ impl Report<'_> {
                         block(out, &format!("feedback id={call_id}"), text);
                     }
                     // A prompt the person sent into the turn while it ran.
-                    TurnStep::Steered { text } => block(out, "steer", text),
+                    TurnStep::Steered { text, source } => block(
+                        out,
+                        match source {
+                            SteerSource::User => "steer",
+                            SteerSource::Goal => "goal follow-up",
+                        },
+                        text,
+                    ),
                 }
             }
         }

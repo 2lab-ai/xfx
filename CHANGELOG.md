@@ -29,6 +29,17 @@ This release hardens the terminal agent runtime and completes the security/toolc
 
 ## [Unreleased]
 
+### Added
+
+- `/goal` and `xfx goal` keep working on a task until the model closes it, needs
+  input or stops making progress, and say which it was.
+
+### Changed
+
+- A turn has no step limit unless `max_agent_steps` or `XFX_MAX_AGENT_STEPS`
+  sets one. The default was 25. A goal run from the command line stops after 200
+  steps when neither is set.
+
 ## [0.2.0] - 2026-11-11
 
 The full-screen release. On a terminal, a bare `xfx` now opens a full-screen

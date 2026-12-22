@@ -464,7 +464,12 @@ enum RawCommand {
         #[arg(trailing_var_arg = true, num_args = 1..)]
         prompt: Vec<String>,
     },
-    /// Read, set, or clear the durable user goal.
+    /// Read, set, or clear the durable user goal
+    ///
+    /// Exits 0 when the goal is complete, and 1 when it needs input, was
+    /// interrupted, failed, reached the step limit or made no progress in three
+    /// follow-ups. The step limit is 200 steps unless max_agent_steps or
+    /// XFX_MAX_AGENT_STEPS is set; 0 is no limit.
     Goal {
         /// Forget the objective of the selected session
         #[arg(long, conflicts_with = "text")]
