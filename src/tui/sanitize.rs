@@ -1232,6 +1232,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_key_cut_short_is_masked_by_either_mark() {
+        for mark in ["...", "\u{2026}"] {
+            for key in ["sk-proj-Wq7x2Lm", "ghp_Zt81kQvN", "Bearer Wq7x2Lm9"] {
+                let shown = mask(&format!("the key is {key}{mark} as it was")).into_owned();
+                let hidden = key.strip_prefix("Bearer ").unwrap_or(key);
+                assert!(!shown.contains(hidden), "{shown}");
+                assert!(shown.ends_with(" as it was"), "{shown}");
+            }
+        }
+    }
+
+    #[test]
     fn labels_guarantee_printable_controls_and_prose_keeps_emoji() {
         for n in (0..=31)
             .chain(127..=159)
