@@ -270,6 +270,26 @@ fn ensure_levels(profile: &Path, dir: &Path, kind: Kind) -> io::Result<()> {
     Ok(())
 }
 
+/// Whether `dir` is there, with every level from `profile` down to it held to
+/// [`ensure`]'s rule for private state and **nothing made**: a level that is
+/// missing answers `false`, and one that is not fit is refused.
+pub fn check(profile: &Path, dir: &Path) -> io::Result<bool> {
+    let below = dir.strip_prefix(profile).map_err(|_| outside(dir))?;
+    let mut level = profile.to_path_buf();
+    let mut names = below.components();
+    loop {
+        refuse_unfit(&level)?;
+        if !level.is_dir() {
+            return Ok(false);
+        }
+        match names.next() {
+            None => return Ok(true),
+            Some(Component::Normal(name)) => level.push(name),
+            Some(_) => return Err(outside(dir)),
+        }
+    }
+}
+
 /// `Err` with the [`Refused`] for a directory at `path` that [`problem`]
 /// finds unfit; `Ok` for a fit one.
 fn refuse_unfit(path: &Path) -> io::Result<()> {

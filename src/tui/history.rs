@@ -211,6 +211,11 @@ impl History {
         self.cursor.is_some()
     }
 
+    /// What the composer held when the walk under way began.
+    pub(crate) fn set_aside(&self) -> Option<&HistoryEntry> {
+        self.cursor.and(self.draft.as_ref())
+    }
+
     pub(crate) fn leave(&mut self) {
         self.cursor = None;
         self.draft = None;
