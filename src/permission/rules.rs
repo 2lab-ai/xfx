@@ -374,7 +374,10 @@ fn rule_target_matches(
     if !is_static_command(pattern.as_bytes(), true) || !is_static_command(candidate, false) {
         return false;
     }
-    static_command_wildcard_match(pattern.as_bytes(), candidate)
+    // The command itself is the person's own words, whatever is in its quotes.
+    pattern.as_bytes() == candidate
+        || (!expands_a_subscript(candidate)
+            && static_command_wildcard_match(pattern.as_bytes(), candidate))
 }
 
 /// `containsWildcard` (`permissions.zig:1632-1635`).
@@ -387,9 +390,6 @@ fn contains_wildcard(pattern: &str) -> bool {
 /// with nothing before the first word or after the last, and no leading
 /// assignment. `allow_wildcards` admits `*` and `?` outside quotes, for the
 /// pattern side.
-///
-/// Past upstream, a command is refused one word its quotes do not make inert:
-/// [`subscript_expands`].
 fn is_static_command(command: impl AsRef<[u8]>, allow_wildcards: bool) -> bool {
     let bytes = command.as_ref();
     if bytes.is_empty() {
@@ -400,16 +400,12 @@ fn is_static_command(command: impl AsRef<[u8]>, allow_wildcards: bool) -> bool {
     }
     let mut index = 0;
     let mut in_word = false;
-    // The word so far, its quotes off, as the program it is given to reads it.
-    let mut word = Vec::new();
-    let admits = |word: &[u8]| allow_wildcards || !subscript_expands(word);
     while index < bytes.len() {
         let byte = bytes[index];
         if byte == b' ' || byte == b'\t' {
-            if !in_word || !admits(&word) {
+            if !in_word {
                 return false;
             }
-            word.clear();
             while index < bytes.len() && (bytes[index] == b' ' || bytes[index] == b'\t') {
                 index += 1;
             }
@@ -431,7 +427,6 @@ fn is_static_command(command: impl AsRef<[u8]>, allow_wildcards: bool) -> bool {
             if literal.iter().any(|&b| b == 0 || b == b'\r' || b == b'\n') {
                 return false;
             }
-            word.extend_from_slice(literal);
             in_word = true;
             index = start + offset + 1;
             continue;
@@ -439,21 +434,37 @@ fn is_static_command(command: impl AsRef<[u8]>, allow_wildcards: bool) -> bool {
         if !is_static_unquoted_byte(byte) && !(allow_wildcards && (byte == b'*' || byte == b'?')) {
             return false;
         }
-        word.push(byte);
         in_word = true;
         index += 1;
     }
-    in_word && admits(&word)
+    in_word
 }
 
-/// Whether `word` holds a `$` or a backtick after a `[`: an array subscript
-/// Bash 4 and later expands when a builtin is given it as a variable's name,
-/// command substitution included, single quotes or not -- `printf -v
-/// 'a[$(cmd)]' x`, and `test -v`, `read` and `unset` the same.
-fn subscript_expands(word: &[u8]) -> bool {
-    word.iter()
-        .position(|&byte| byte == b'[')
-        .is_some_and(|at| word[at..].iter().any(|byte| b"$`".contains(byte)))
+/// Whether a word of a static command holds a command or a parameter to expand
+/// after a `[`: an array subscript Bash 4 and later expands when a builtin is
+/// given it as a variable's name, single quotes or not -- `printf -v
+/// 'a[$(cmd)]' x`, and `test -v`, `read` and `unset` the same. Upstream's
+/// grammar takes every quoted literal for inert.
+fn expands_a_subscript(command: &[u8]) -> bool {
+    let mut quoted = false;
+    let mut subscript = false;
+    let mut dollar = false;
+    for &byte in command {
+        match byte {
+            // The quotes come off before the builtin sees the word.
+            b'\'' => {
+                quoted = !quoted;
+                continue;
+            }
+            b' ' | b'\t' if !quoted => subscript = false,
+            b'[' => subscript = true,
+            b'`' if subscript => return true,
+            b'(' | b'{' if subscript && dollar => return true,
+            _ => {}
+        }
+        dollar = byte == b'$';
+    }
+    false
 }
 
 /// `firstWordIsAssignment` (`permissions.zig:1676-1686`).
@@ -849,13 +860,27 @@ mod tests {
             "printf '%s' 'cost: $5'",
             "printf '$(date) [x]'",
             "printf '[x]' '$HOME'",
+            "printf '[x]' '$(date)'",
+            // Expressions a search is given every day.
+            "rg '[0-9]+$' src",
+            "grep '^[a-z]*$' notes.txt",
         ] {
             assert_eq!(rules.decide(BASH, None, inert), Some(Allow), "{inert}");
         }
-        // A rule that is the command itself is the person's own words.
+        // A rule that is the command itself is the person's own words, also
+        // when its quotes hold what would be a wildcard outside them.
+        for exact in [
+            "printf -v 'a[$(touch x)]' y",
+            "printf -v 'a[$(ls *)]' y",
+            "rg '^[a-z]*$' src",
+        ] {
+            let rules = set(&[("bash", exact, Allow)]);
+            assert_eq!(rules.decide(BASH, None, exact), Some(Allow), "{exact}");
+        }
+        // Outside them it is one: the shell would put file names in its place.
+        let rules = set(&[("bash", "git add *", Allow)]);
+        assert_eq!(rules.decide(BASH, None, "git add *"), None);
         let exact = "printf -v 'a[$(touch x)]' y";
-        let rules = set(&[("bash", exact, Allow)]);
-        assert_eq!(rules.decide(BASH, None, exact), Some(Allow));
         // A deny keeps catching more.
         let rules = set(&[("bash", "printf *", Deny)]);
         assert_eq!(rules.decide(BASH, None, exact), Some(Deny));

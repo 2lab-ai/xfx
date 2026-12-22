@@ -49,7 +49,7 @@ This release hardens the terminal agent runtime and completes the security/toolc
 
 ### Security
 
-- An allow rule with a wildcard no longer admits a command with a `$` or a
+- An allow rule with a wildcard no longer admits a command with `$(`, `${` or a
   backtick after a `[` inside single quotes: Bash 4 and later can run what it
   names, as in `printf -v 'a[$(cmd)]' x`. A rule that is exactly the command
   still admits it.
