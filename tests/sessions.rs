@@ -1801,12 +1801,12 @@ fn a_saved_turn_records_its_tokens_and_no_usage_ledger() {
     run.assert_no_secret();
 }
 
-/// Who said what in the one request `gateway` was sent.
+/// Who said what in the one request `gateway` was sent, xfx's own instructions
+/// left out.
 fn said_in(gateway: &FakeGateway) -> Vec<String> {
     let body = gateway.only_request().json();
-    let prompt = body["prompt"].as_array().expect("a prompt array");
-    prompt
-        .iter()
+    support::fake_gateway::conversation(&body)
+        .into_iter()
         .map(|message| {
             let words = match &message["content"] {
                 Value::Array(parts) => parts

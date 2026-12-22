@@ -3937,7 +3937,7 @@ mod tests {
         let asked = provider.asked.borrow();
         let models: Vec<&str> = asked.iter().map(|request| request.model.as_str()).collect();
         assert_eq!(models, ["m", "m", "m", "n"]);
-        assert_eq!(asked[2].messages, asked[3].messages, "another prompt went");
+        assert_eq!(words(&asked[2]), words(&asked[3]), "another prompt went");
         let turns = &log.recorder.state().turns;
         assert_eq!(turns.len(), 1, "the change of model began another turn");
         assert!(matches!(

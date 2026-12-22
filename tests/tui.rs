@@ -8550,7 +8550,7 @@ fn a_request_that_fails_goes_again_until_it_is_answered_and_the_screen_says_so()
 
 #[test]
 fn a_model_that_keeps_refusing_is_named_and_another_takes_the_same_prompt_over() {
-    use support::fake_gateway::{content_only, Reply};
+    use support::fake_gateway::{content_only, conversation, Reply};
     const SIZE: (usize, usize) = (40, 160);
     let refuses = || {
         Reply::Status(
@@ -8586,7 +8586,9 @@ fn a_model_that_keeps_refusing_is_named_and_another_takes_the_same_prompt_over()
     wait_for_conclusions(&sandbox, 1);
     let asked = gateway.requests();
     assert_eq!(asked[3].header("ai-language-model-id"), Some("other/model"));
-    assert_eq!(asked[2].json()["prompt"], asked[3].json()["prompt"]);
+    // xfx's own context block names the model, and nothing else moved.
+    let (refused, taken) = (asked[2].json(), asked[3].json());
+    assert_eq!(conversation(&refused), conversation(&taken));
 
     // One turn of the session, whose answer is the next one's history.
     session.type_bytes(b"and now\r");
