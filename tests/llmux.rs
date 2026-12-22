@@ -1420,6 +1420,27 @@ async fn a_refused_ceiling_is_asked_for_lower_once_and_remembered_for_that_model
 }
 
 #[tokio::test]
+async fn a_prompt_that_leaves_too_little_window_is_asked_for_less_and_the_model_is_not_capped() {
+    // About this prompt, where the refusal above is about the model: the next
+    // one may be short again.
+    let too_long = r#"{"type":"error","error":{"type":"invalid_request_error","message":"input length and `max_tokens` exceed context limit: 150000 + 64000 > 200000, decrease input length or `max_tokens` and try again"}}"#;
+    let answer = || Reply::Sse(anthropic_answer(&["ok"]));
+    let daemon = FakeLlmux::start(vec![
+        Reply::Status(400, too_long.to_string()),
+        answer(),
+        answer(),
+    ]);
+    let provider = provider_for(&daemon, CancelToken::new());
+    for prompt in ["a long one", "a short one"] {
+        provider
+            .stream(&user_request(prompt), &mut Collected::default())
+            .await
+            .expect("answered");
+    }
+    assert_eq!(ceilings(&daemon), [64_000, 8_192, 64_000]);
+}
+
+#[tokio::test]
 async fn only_a_refusal_of_the_ceiling_is_sent_again_and_only_once() {
     let refused = || Reply::Status(400, CEILING_REFUSED.to_string());
     for (why, script, expected) in [

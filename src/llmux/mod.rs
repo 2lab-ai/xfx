@@ -142,21 +142,38 @@ impl LlmuxProvider {
     }
 }
 
-/// Whether the provider refused a request for the length of answer it asked
-/// for. Anthropic names the field and the ceiling (`max_tokens: 64000 > 32000,
-/// which is the maximum allowed number of output tokens for ...`), or the field
-/// and the window, when the prompt leaves less than that.
-fn refused_the_ceiling(err: &ProviderError) -> bool {
+/// What a provider that refused the length of answer it was asked for refused
+/// it over.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Refused {
+    /// The model's own ceiling, which every request to it would pass:
+    /// `max_tokens: 64000 > 32000, which is the maximum allowed number of
+    /// output tokens for ...`.
+    Ceiling,
+    /// The window, which this prompt leaves too little of: `input length and
+    /// max_tokens exceed context limit: ...`.
+    Window,
+}
+
+/// Whether, and over what, `err` refuses the length of answer asked for.
+fn refused_length(err: &ProviderError) -> Option<Refused> {
     let ProviderError::Status {
         status: 400, body, ..
     } = err
     else {
-        return false;
+        return None;
     };
     let body = body.to_ascii_lowercase();
     ["max_tokens", "max_output_tokens", "output tokens"]
         .iter()
         .any(|name| body.contains(name))
+        .then(|| {
+            if body.contains("context") {
+                Refused::Window
+            } else {
+                Refused::Ceiling
+            }
+        })
 }
 
 /// A base URL with any trailing `/` removed, so joining a path cannot double it.
@@ -214,10 +231,13 @@ impl Provider for LlmuxProvider {
             let refused = status_error(response, SUBJECT, &self.cancel, "").await;
             // Sent once more with less, and only once: the second time there is
             // no less to ask for.
-            if ceiling <= protocol::FALLBACK_MAX_TOKENS || !refused_the_ceiling(&refused) {
+            let over = refused_length(&refused);
+            if ceiling <= protocol::FALLBACK_MAX_TOKENS || over.is_none() {
                 return Err(refused);
             }
-            capped().insert(request.model.clone());
+            if over == Some(Refused::Ceiling) {
+                capped().insert(request.model.clone());
+            }
             ceiling = protocol::FALLBACK_MAX_TOKENS;
         };
 
