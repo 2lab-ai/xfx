@@ -715,10 +715,17 @@ fn a_missing_file_outside_every_root_is_answered_with_no_name_and_one_in_an_adde
     let other = Tree::new();
     other.write("site_config.toml", "x\n");
     let missing = other.root().join("config.toml").display().to_string();
-    assert_eq!(
-        fails(&context(&tree), "read_file", json!({ "path": missing })),
-        format!("Path not found: {missing}")
-    );
+    // Outside, whether anything is there or not.
+    let there = other.root().join("site_config.toml").display().to_string();
+    for path in [&missing, &there] {
+        assert_eq!(
+            fails(&context(&tree), "read_file", json!({ "path": path })),
+            format!(
+                "Path is outside the workspace: {path}. To open it, {}",
+                xfx::workspace::OUTSIDE_HELP
+            )
+        );
+    }
     let added = context_with(&tree, &[other.root()]);
     assert_eq!(
         fails(&added, "read_file", json!({ "path": missing })),
@@ -860,7 +867,11 @@ fn read_file_refuses_in_upstreams_words() {
         ),
         (
             json!({ "path": outside_path }),
-            format!("Path is outside the workspace: {outside_path}"),
+            // Upstream's sentence, and what opens the path.
+            format!(
+                "Path is outside the workspace: {outside_path}. To open it, {}",
+                xfx::workspace::OUTSIDE_HELP
+            ),
         ),
         (
             json!(["path"]),
