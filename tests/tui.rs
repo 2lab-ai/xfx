@@ -7554,6 +7554,74 @@ fn ask_mode_asks_in_the_band_and_a_yes_lets_the_edit_through() {
     assert_eq!(session.wait_exit().code(), Some(0));
 }
 
+#[test]
+fn a_goal_in_the_default_mode_asks_about_the_tests_it_runs_and_ends_complete() {
+    use support::fake_gateway::{content_only, finish, sse_body, tool_call, Reply};
+    // It ended in `needs input` (2026-12-22): the default mode refused to run
+    // the tests although somebody sat at the terminal. Two calls of one step are
+    // two questions, and an "always" answers the next run of the same command.
+    let run = |id: &str, command: &str| {
+        tool_call(
+            id,
+            "terminal",
+            serde_json::json!({ "action": "exec", "command": command }),
+        )
+    };
+    let gateway = FakeGateway::start(vec![
+        Reply::Sse(sse_body(&[
+            run("c1", "sh tests.sh"),
+            run("c2", "touch second.txt"),
+            finish("tool-calls"),
+        ])),
+        Reply::Sse(sse_body(&[run("c3", "sh tests.sh"), finish("tool-calls")])),
+        Reply::Sse(content_only(&["MARKER-TESTED\n[goal:complete]"])),
+    ]);
+    let sandbox = Sandbox::new();
+    std::fs::write(sandbox.workspace.join("tests.sh"), "echo ran >> runs.txt\n")
+        .expect("the tests");
+    let runs = || std::fs::read_to_string(sandbox.workspace.join("runs.txt")).ok();
+    let pty = Pty::open();
+    pty.resize(40, 120);
+    let mut session =
+        Session::spawn_without_taking_the_terminal(&pty, tui_with(&sandbox, &gateway));
+    session.wait_for(READY);
+    session.type_bytes(b"/goal Fix the bug, add a test and run it\r");
+    on_screen(
+        &session,
+        (40, 120),
+        &[
+            "Would you like to run the following command?",
+            "Auto mode asks because it starts a shell or controls other processes.",
+            "    sh tests.sh",
+            "2. Yes, and don't ask again for this exact command",
+        ],
+        &[],
+    );
+    assert_eq!(runs(), None, "it ran before it was approved");
+    session.type_bytes(b"2");
+    on_screen(
+        &session,
+        (40, 120),
+        &[
+            "Auto mode asks because it changes the filesystem.",
+            "    touch second.txt",
+        ],
+        &["Auto mode asks because it starts a shell"],
+    );
+    session.type_bytes(b"1");
+    on_screen(
+        &session,
+        (40, 120),
+        &["MARKER-TESTED", "reported complete"],
+        &["Would you like to run"],
+    );
+    assert_eq!(runs().as_deref(), Some("ran\nran\n"));
+    assert!(sandbox.workspace.join("second.txt").exists());
+    assert_eq!(gateway.requests().len(), 3);
+    session.type_bytes(&[0x04]);
+    assert_eq!(session.wait_exit().code(), Some(0));
+}
+
 /// Writes `profile` as the sandbox's settings, in an owner-only profile
 /// directory, as xfx requires of one.
 fn with_profile(sandbox: &Sandbox, profile: &str) {

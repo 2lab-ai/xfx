@@ -5325,6 +5325,42 @@ fn ask_mode_without_a_terminal_refuses_the_edit_and_leaves_the_file_alone() {
 }
 
 #[test]
+fn auto_mode_without_a_terminal_refuses_the_command_and_still_ends_the_turn() {
+    let gateway = FakeGateway::start(vec![
+        Reply::Sse(sse_body(&[
+            tool_call(
+                "c1",
+                "terminal",
+                json!({ "action": "exec", "command": "touch marker" }),
+            ),
+            finish("tool-calls"),
+        ])),
+        Reply::Sse(sse_body(&[text_delta("a0", "refused"), finish("stop")])),
+    ]);
+    let sandbox = Sandbox::new();
+    let run = sandbox.run(
+        &["ask", "--json", "--no-save", "run", "it"],
+        &[
+            ("AI_GATEWAY_API_KEY", TEST_KEY),
+            ("XFX_GATEWAY_URL", &gateway.chat_url()),
+        ],
+    );
+    assert_eq!(run.code, Some(0), "stderr={:?}", run.stderr);
+    let events = run.events();
+    let refused = events
+        .iter()
+        .find(|event| event["kind"] == "tool_result")
+        .expect("a result");
+    assert_eq!(refused["ok"], json!(false));
+    let detail = refused["detail"].as_str().expect("a detail");
+    assert!(
+        detail.starts_with("terminal was not permitted: `touch marker` is not admitted in auto mode because it changes the filesystem; ask the user to approve it"),
+        "{detail}"
+    );
+    assert!(!sandbox.workspace.join("marker").exists());
+}
+
+#[test]
 fn an_interrupt_stops_a_running_command_and_ends_the_turn_as_cancelled() {
     // Cancellation existed in the types before this test and was unreachable
     // from the binary: nothing ever set the token. Here a real SIGINT reaches a

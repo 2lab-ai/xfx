@@ -2024,6 +2024,60 @@ fn a_command_cannot_paint_on_the_terminal_through_the_approval_question() {
     assert_eq!(session.quit().code(), Some(0));
 }
 
+#[test]
+fn auto_asks_on_a_terminal_in_the_line_shell_an_ask_and_a_goal() {
+    for args in [
+        &[][..],
+        &["ask", "--auto", "--no-save", "run it"][..],
+        &["goal", "run it"][..],
+    ] {
+        let gateway = FakeGateway::start(vec![
+            Reply::Sse(sse_body(&[
+                support::fake_gateway::tool_call(
+                    "exec-0",
+                    "terminal",
+                    serde_json::json!({ "action": "exec", "command": "touch marker" }),
+                ),
+                support::fake_gateway::finish("tool-calls"),
+            ])),
+            Reply::Sse(content_only(&["MARKER-DONE\n[goal:complete]"])),
+        ]);
+        let sandbox = Sandbox::new();
+        let pty = Pty::open();
+        let mut command = sandbox.command_with(&gateway);
+        command.args(args);
+        let mut session = if args.is_empty() {
+            let session = start(&sandbox, &pty, command);
+            session.type_line("run it");
+            session
+        } else {
+            Session::spawn(&pty, command)
+        };
+        let asked = session.wait_for("[n] no");
+        assert!(
+            last_question(&asked).contains(
+                "xfx wants to run `touch marker` with /bin/bash in .\r\n  \
+                 Auto mode asks because it changes the filesystem.\r\n  [y] yes, once"
+            ),
+            "{args:?}: {asked:?}"
+        );
+        let marker = sandbox.workspace.join("marker");
+        assert!(!marker.exists(), "{args:?}: it ran before it was approved");
+        session.type_line("y");
+        session.wait_for("MARKER-DONE");
+        let ended = if args.is_empty() {
+            session.quit()
+        } else {
+            session.wait_exit()
+        };
+        assert_eq!(ended.code(), Some(0), "{args:?}");
+        assert!(
+            marker.exists(),
+            "{args:?}: the approved command did not run"
+        );
+    }
+}
+
 /// What xfx writes immediately before every line-mode question: attributes
 /// off, then the scroll region reset with the cursor saved and restored
 /// around it (`DECSTBM` homes the cursor). Whatever another writer left in
