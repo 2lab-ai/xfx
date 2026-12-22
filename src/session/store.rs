@@ -455,8 +455,13 @@ pub enum TurnStep {
     /// to come with no call ahead of them.
     ToolFeedback { call_id: String, text: String },
     /// A prompt the person sent into the turn while it ran
-    /// ([`SessionEvent::Steered`]), in the words they typed.
-    Steered { text: String },
+    /// ([`SessionEvent::Steered`]), in the words they typed -- or xfx's own
+    /// words to go on with a goal, which only the model is told.
+    Steered {
+        text: String,
+        #[serde(default, skip_serializing_if = "super::event::SteerSource::is_user")]
+        source: super::event::SteerSource,
+    },
 }
 
 /// What the model is told after a turn that did not finish, before the next
@@ -730,6 +735,10 @@ pub struct HistoryTurn {
     /// The images the prompt carried, in the order they were attached.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<TurnImage>,
+    /// Whether the turn worked on the session's goal, so that the markers in
+    /// its answers are xfx's to read ([`Self::shown`]).
+    #[serde(skip)]
+    pub goal: bool,
     pub steps: Vec<TurnStep>,
     /// `None` for a turn whose conclusion never reached the log, which is what a
     /// crash mid-turn looks like.
@@ -746,6 +755,16 @@ pub struct HistoryTurn {
 }
 
 impl HistoryTurn {
+    /// `answer`, one of this turn's, as the person is shown it: in a turn
+    /// that worked on a goal, without the marker that closes it.
+    pub(crate) fn shown<'a>(&self, answer: &'a str) -> &'a str {
+        if self.goal {
+            crate::goal::closing(answer).0
+        } else {
+            answer
+        }
+    }
+
     /// Adds a step recorded in frame `seq`.
     fn push_step(&mut self, seq: u64, step: TurnStep) {
         self.steps.push(step);
@@ -761,6 +780,7 @@ impl HistoryTurn {
         HistoryTurn {
             user: self.user.clone(),
             images: self.images.clone(),
+            goal: self.goal,
             steps: self.steps[first..].to_vec(),
             outcome: self.outcome.clone(),
             timing: self.timing,
@@ -780,6 +800,7 @@ impl HistoryTurn {
         HistoryTurn {
             user: self.user.clone(),
             images: self.images.clone(),
+            goal: self.goal,
             steps: self.steps[..end].to_vec(),
             outcome: None,
             timing: self.timing,
@@ -1359,8 +1380,9 @@ pub fn turn_messages(
             // wrapper the model was given live (`fx-interrupt-steer-
             // 40x120-bodies/005-completion.json`: `user "what are you
             // doing"`). Delivered only after every result of its step,
-            // so it goes out with the group.
-            TurnStep::Steered { text } => {
+            // so it goes out with the group. A goal's follow-up goes as it was
+            // sent: it never had the wrapper.
+            TurnStep::Steered { text, .. } => {
                 pending.push(Message::user(text.clone()));
             }
         }
@@ -3600,6 +3622,11 @@ fn apply(state: &mut DurableState, envelope: &EventEnvelope) -> Result<(), Strin
         SessionEvent::UserMessage { text } => state.turns.push(HistoryTurn {
             user: text.clone(),
             images: Vec::new(),
+            // A turn sets the goal it carries active before it opens.
+            goal: state
+                .goal
+                .as_ref()
+                .is_some_and(|goal| goal.status == crate::goal::Status::Active),
             steps: Vec::new(),
             outcome: None,
             timing: TurnTiming {
@@ -3708,9 +3735,14 @@ fn apply(state: &mut DurableState, envelope: &EventEnvelope) -> Result<(), Strin
                 },
             );
         }
-        SessionEvent::Steered { text } => {
-            open_turn(state, "a steer", envelope.seq)?
-                .push_step(envelope.seq, TurnStep::Steered { text: text.clone() });
+        SessionEvent::Steered { text, source } => {
+            open_turn(state, "a steer", envelope.seq)?.push_step(
+                envelope.seq,
+                TurnStep::Steered {
+                    text: text.clone(),
+                    source: *source,
+                },
+            );
         }
         SessionEvent::PermissionGrantRecorded { tool, target } => {
             let grant = Grant::new(tool.clone(), target.clone());
@@ -7296,6 +7328,7 @@ mod tests {
         };
         let steered = |text: &str| SessionEvent::Steered {
             text: text.to_string(),
+            source: Default::default(),
         };
         // Frames: 2 the prompt; 3-4 a read; 5 a steer; 6-7 a read; 8 a steer
         // after the last; 9 the reply; 10 done.
@@ -7380,6 +7413,7 @@ mod tests {
         let turn = |user: &str, id: u32, seq: u64| HistoryTurn {
             user: user.to_string(),
             images: vec![image(id)],
+            goal: false,
             steps: vec![
                 step(true, ""),
                 TurnStep::ToolResult {

@@ -25,7 +25,9 @@
 //! of those -- upstream records no result for it, xfx's log does, marked.
 
 use crate::agent::TurnError;
-use crate::session::{DurableState, HistoryTurn, LineCounts, TerminalReason, ToolEnding, TurnStep};
+use crate::session::{
+    DurableState, HistoryTurn, LineCounts, SteerSource, TerminalReason, ToolEnding, TurnStep,
+};
 use crate::tools::question::{decode_answers, SavedAnswer, ASK_USER_QUESTION};
 use crate::tools::{LineChanges, Outcome, Registry, Shown};
 
@@ -235,8 +237,9 @@ fn turn(turn: &HistoryTurn) -> HydratedTurn {
                 if !tool_calls.is_empty() && came_back.is_empty() {
                     continue;
                 }
+                let text = turn.shown(text);
                 if !text.is_empty() {
-                    steps.push(HydratedStep::Text(text.clone()));
+                    steps.push(HydratedStep::Text(text.to_string()));
                 }
                 let asks = came_back
                     .iter()
@@ -309,7 +312,12 @@ fn turn(turn: &HistoryTurn) -> HydratedTurn {
             TurnStep::ToolFeedback { text, .. } => {
                 steps.push(HydratedStep::Feedback(text.clone()));
             }
-            TurnStep::Steered { text } => steps.push(HydratedStep::Steer(text.clone())),
+            TurnStep::Steered { text, source } => steps.push(match source {
+                SteerSource::User => HydratedStep::Steer(text.clone()),
+                // xfx's words, which no live screen showed: only the break
+                // between the two answers was.
+                SteerSource::Goal => HydratedStep::Text(crate::goal::BETWEEN_ANSWERS.to_string()),
+            }),
         }
     }
     // A start whose result the log does not hold where it should: written as
@@ -404,6 +412,7 @@ mod tests {
         HistoryTurn {
             user: user.to_string(),
             images: Vec::new(),
+            goal: false,
             steps,
             outcome: Some(TurnConclusion::Final {
                 finish_reason: "stop".to_string(),

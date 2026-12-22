@@ -303,20 +303,6 @@ expires = "date:2026-12-04"
 source = ["docs/parity.md:115", "UPSTREAM.md:92-94"]
 
 [[divergence]]
-id = "status-panel-step-limit"
-class = "unsafe-to-copy"
-pins = ["v0.0.16"]
-scenarios = ["*"]
-snaps = ["*"]
-fx_row = '^  Step limit {8}unlimited$'
-xfx_row = '^  Step limit {8}25$'
-reason = "xfx compiles in a bound of 25 steps a turn where fx compiles in unbounded; configuring 0 still says `unlimited` (UPSTREAM.md deviation 1)."
-owner = "user decision default step limit"
-resolution = "the bounded default is written as lasting, or the user takes fx's"
-expires = "date:2026-12-04"
-source = ["UPSTREAM.md:83-87", "docs/parity.md:115"]
-
-[[divergence]]
 id = "saved-write-rule-applied"
 class = "unsafe-to-copy"
 pins = ["v0.0.16"]

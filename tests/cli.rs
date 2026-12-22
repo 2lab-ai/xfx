@@ -1228,7 +1228,6 @@ fn an_environment_zero_selects_an_unbounded_step_limit() {
         config.max_agent_steps, 0,
         "explicit 0 must not fall back to the compiled default"
     );
-    assert_ne!(config.max_agent_steps, xfx::config::DEFAULT_MAX_AGENT_STEPS);
     assert_eq!(
         config.sources.max_agent_steps,
         SettingSource::ProcessOverride

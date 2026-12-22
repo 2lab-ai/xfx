@@ -297,7 +297,11 @@ async fn run_streams(
                     serde_json::json!({"session_id":id, "goal":goal})
                 )?;
             } else {
-                writeln!(stdout, "{}", crate::goal::describe(goal.as_ref()))?;
+                writeln!(
+                    stdout,
+                    "{}",
+                    crate::goal::describe(goal.as_ref(), crate::goal::Reader::CommandLine)
+                )?;
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -458,9 +462,9 @@ async fn ask(
 
     // The sink borrows both streams in text mode, so the whole turn happens in
     // here and anything that still has to be said afterwards comes back out.
-    let (code, warning) =
+    let (code, warnings) =
         run_ask(config, request, mode, stdout, stdout_is_terminal, stderr).await?;
-    if let Some(warning) = warning {
+    for warning in warnings {
         writeln!(stderr, "{warning}")?;
     }
     Ok(code)
@@ -474,8 +478,8 @@ async fn run_ask(
     stdout: &mut dyn Write,
     stdout_is_terminal: bool,
     stderr: &mut dyn Write,
-) -> Result<(ExitCode, Option<String>), AppError> {
-    let quiet = |code: Result<ExitCode, AppError>| code.map(|code| (code, None));
+) -> Result<(ExitCode, Vec<String>), AppError> {
+    let quiet = |code: Result<ExitCode, AppError>| code.map(|code| (code, Vec::new()));
 
     // The authority the turn's tools will run under, resolved before anything
     // else. A directory the user named but xfx cannot use is a mistake in the
@@ -672,12 +676,19 @@ async fn run_ask(
             return quiet(fail_turn(sink.as_mut(), problem));
         }
     }
+    let carried = opened.recorder.as_ref().is_some_and(|recorder| {
+        let goal = recorder.state().goal.as_ref();
+        goal.is_some_and(crate::goal::Goal::carried)
+    });
     let turn = TurnRequest {
         images: Vec::new(),
         model,
         prompt: request.prompt,
         history: opened.history,
-        max_steps: config.max_agent_steps,
+        max_steps: match config.sources.max_agent_steps {
+            SettingSource::CompiledDefault if carried => crate::goal::UNWATCHED_STEPS,
+            _ => config.max_agent_steps,
+        },
         max_attempts: DEFAULT_MAX_ATTEMPTS,
         cancel,
         // Cloned rather than moved: a context shares one permission ledger and
@@ -718,22 +729,33 @@ async fn run_ask(
     // the step itself is the recorder's
     // ([`SessionRecorder::record_new_grants`]) so that every front end takes
     // the same one.
-    let mut warning = None;
+    let mut warnings = Vec::new();
+    let mut finished = outcome.is_ok();
     if let Some(recorder) = opened.recorder.as_mut() {
         let granted = tools.permissions().grants().to_vec();
         recorder.record_new_grants(&granted);
+        if carried {
+            let stopped = crate::goal::stopped(recorder, crate::goal::Reader::CommandLine);
+            warnings.extend(stopped.map(|stopped| format!("goal: {stopped}")));
+        }
+        // `xfx goal` succeeds when its goal does, and `ask` when its turn does.
+        if request.goal.is_some() {
+            let goal = recorder.state().goal.as_ref();
+            finished &= goal.is_some_and(|goal| goal.status == crate::goal::Status::Complete);
+        }
         // A turn that could not be recorded is reported next to the answer
         // rather than instead of it: the answer did arrive, and saying the turn
         // failed would be a lie in the other direction.
-        warning = recorder.failure().map(|failure| format!("xfx: {failure}"));
+        warnings.extend(recorder.failure().map(|failure| format!("xfx: {failure}")));
     }
 
     Ok((
-        match outcome {
-            Ok(_) => ExitCode::SUCCESS,
-            Err(_) => ExitCode::from(TURN_FAILURE_EXIT_CODE),
+        if finished {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(TURN_FAILURE_EXIT_CODE)
         },
-        warning,
+        warnings,
     ))
 }
 
@@ -834,6 +856,10 @@ impl EventSink for CopyErrorNamed<'_> {
 
     fn output_tokens(&mut self, progress: crate::agent::tokens::Progress) {
         self.inner.output_tokens(progress);
+    }
+
+    fn goal_marker(&mut self, text: &str) -> io::Result<()> {
+        self.inner.goal_marker(text)
     }
 }
 

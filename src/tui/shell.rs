@@ -15313,7 +15313,7 @@ impl CommandHandlers for Shell {
         if action == crate::goal::Action::Show {
             self.announce(notice::Notice::neutral(
                 "goal",
-                crate::goal::describe(self.work.goal().as_ref()),
+                crate::goal::describe(self.work.goal().as_ref(), crate::goal::Reader::Shell),
             ));
             return;
         }
@@ -34205,6 +34205,70 @@ mod tests {
     }
 
     #[test]
+    fn a_goals_turn_reads_the_same_resumed_as_live_and_shows_no_word_of_xfxs_own() {
+        use crate::session::{SteerSource, TurnConclusion, TurnStep};
+        let answer = |text: &str| TurnStep::Assistant {
+            text: text.to_string(),
+            tool_calls: Vec::new(),
+            raw_content: Vec::new(),
+            responses_state: Vec::new(),
+            wire: None,
+            model: None,
+        };
+        let went_on = |source| TurnStep::Steered {
+            text: crate::goal::CONTINUE.to_string(),
+            source,
+        };
+        let mut live = shell(40, 120);
+        live.route_bytes(b"/goal write the report\r");
+        let _ = live.picks_up();
+        live.start_turn();
+        for text in [
+            "Half of it is written.",
+            crate::goal::BETWEEN_ANSWERS,
+            "Done.\n",
+        ] {
+            live.apply(UiEvent::Delta(text.to_string()));
+        }
+        live.apply(UiEvent::TurnEnded { failure: None });
+        let live = live.released();
+
+        let resumed = |source| {
+            let mut turn = logged_turn(
+                "write the report",
+                vec![
+                    answer("Half of it is written."),
+                    went_on(source),
+                    answer("Done.\n[goal:complete]"),
+                ],
+                TurnConclusion::Final {
+                    finish_reason: "stop".to_string(),
+                    steps: 2,
+                },
+            );
+            turn.goal = true;
+            let mut resumed = shell(40, 120);
+            resumed.hydrate(logged(vec![turn]), false);
+            resumed.released()
+        };
+        let shown = resumed(SteerSource::Goal);
+        let answers = |rows: &[String]| {
+            let from = rows.iter().position(|row| row.contains("Half of it"));
+            let to = rows.iter().position(|row| row.contains("Done."));
+            rows[from.expect("the first answer")..=to.expect("the second")].to_vec()
+        };
+        assert_eq!(answers(&shown), answers(&live), "{shown:?} {live:?}");
+        for row in shown.iter().chain(&live) {
+            assert!(!row.contains("Continue working"), "{row}");
+            assert!(!row.contains("[goal:"), "{row}");
+        }
+        // The same sentence from the person is a card of theirs.
+        assert!(resumed(SteerSource::User)
+            .iter()
+            .any(|row| row.contains("Continue working")));
+    }
+
+    #[test]
     fn a_resume_that_could_not_restore_the_sessions_model_says_so_once() {
         // The session's model was one xfx would not have written
         // (`worker::Resumption::replaces_model`), so the session continues on
@@ -34680,6 +34744,7 @@ mod tests {
         crate::session::HistoryTurn {
             user: user.to_string(),
             images: Vec::new(),
+            goal: false,
             steps,
             outcome: Some(outcome),
             timing: crate::session::TurnTiming::default(),

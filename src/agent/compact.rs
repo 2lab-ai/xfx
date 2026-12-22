@@ -62,7 +62,7 @@ use crate::session::checkpoint::{
     REPLACED_MARK,
 };
 use crate::session::store::TURN_ABORTED;
-use crate::session::{turn_messages, DurableState, HistoryTurn, SessionEvent};
+use crate::session::{turn_messages, DurableState, HistoryTurn, SessionEvent, SteerSource};
 
 /// The notes request's system message (`summarize.zig:159-162`).
 pub const SYSTEM_PROMPT: &str = "You write compaction notes on an AI coding assistant's work \
@@ -715,7 +715,7 @@ fn base_tokens(turn: &HistoryTurn) -> usize {
             continue;
         }
         if let crate::session::TurnStep::Assistant { text, .. }
-        | crate::session::TurnStep::Steered { text } = step
+        | crate::session::TurnStep::Steered { text, .. } = step
         {
             total = total.saturating_add(text_tokens(text));
         }
@@ -747,7 +747,7 @@ fn exchange_tokens(turn: &HistoryTurn, range: std::ops::Range<usize>) -> usize {
                 .saturating_add(text_tokens(output))
                 .saturating_add(8),
             crate::session::TurnStep::ToolFeedback { text, .. }
-            | crate::session::TurnStep::Steered { text } => text_tokens(text),
+            | crate::session::TurnStep::Steered { text, .. } => text_tokens(text),
         });
     }
     total
@@ -791,13 +791,13 @@ fn items_of(turn: &HistoryTurn) -> Vec<Item> {
     // copies read: what a request says of an image it cannot send is the
     // request's, and the turn's text is the result's own.
     let messages = turn_messages(turn, &Wire::VercelGateway, "", None);
-    // The person's steers, in the words they typed, as the turn's steps
-    // hold them.
-    let mut steers: Vec<&str> = turn
+    // The person's steers, in the words they typed, and xfx's own words to go
+    // on with a goal, in the order the turn's steps hold them.
+    let mut steers: Vec<(&str, SteerSource)> = turn
         .steps
         .iter()
         .filter_map(|step| match step {
-            crate::session::TurnStep::Steered { text } => Some(text.as_str()),
+            crate::session::TurnStep::Steered { text, source } => Some((text.as_str(), *source)),
             _ => None,
         })
         .collect();
@@ -810,9 +810,12 @@ fn items_of(turn: &HistoryTurn) -> Vec<Item> {
                 if text.is_empty() {
                     continue;
                 }
-                if let Some(at) = steers.iter().position(|steer| *steer == text) {
-                    steers.remove(at);
-                    items.push(Item::User(text));
+                if let Some(at) = steers.iter().position(|(steer, _)| *steer == text) {
+                    // A follow-up is dropped: every request of a goal's turn
+                    // says what it said, so there is nothing in it to keep.
+                    if steers.remove(at).1 == SteerSource::User {
+                        items.push(Item::User(text));
+                    }
                     continue;
                 }
                 // A user message inside a turn is never the user's prompt:
@@ -3287,6 +3290,7 @@ mod tests {
         HistoryTurn {
             user: user.to_string(),
             images: Vec::new(),
+            goal: false,
             steps: vec![TurnStep::Assistant {
                 text: reply.to_string(),
                 tool_calls: Vec::new(),
@@ -3311,6 +3315,7 @@ mod tests {
         HistoryTurn {
             user: "question one".to_string(),
             images: Vec::new(),
+            goal: false,
             steps: vec![
                 TurnStep::Assistant {
                     text: String::new(),
@@ -3593,6 +3598,7 @@ mod tests {
         HistoryTurn {
             user: user.to_string(),
             images: Vec::new(),
+            goal: false,
             steps,
             outcome: if reply.is_empty() { None } else { concluded() },
             timing: TurnTiming::default(),
@@ -4188,12 +4194,14 @@ these notes.";
             2,
             TurnStep::Steered {
                 text: "also this".to_string(),
+                source: Default::default(),
             },
         );
         turn.steps.insert(
             7,
             TurnStep::Steered {
                 text: "sum up".to_string(),
+                source: Default::default(),
             },
         );
         assert_eq!(exchanges(&turn), [0..2, 2..5, 5..8]);
@@ -4396,6 +4404,27 @@ these notes.";
             result: None,
         };
         assert_eq!(code_line(&lonely), "read_file a (no result)");
+    }
+
+    #[test]
+    fn a_goals_follow_up_is_no_user_message_though_the_same_words_typed_are() {
+        // Kept as the person's, it would stand in the compacted form once per
+        // follow-up as something they said.
+        let mut turn = said("write the report", "Done.", 2);
+        for source in [SteerSource::Goal, SteerSource::User, SteerSource::Goal] {
+            turn.steps.insert(
+                0,
+                TurnStep::Steered {
+                    text: crate::goal::CONTINUE.to_string(),
+                    source,
+                },
+            );
+        }
+        let user = Item::User(crate::goal::CONTINUE.to_string());
+        assert_eq!(
+            items_of(&turn),
+            [user, Item::Assistant("Done.".to_string())]
+        );
     }
 
     #[test]

@@ -57,10 +57,11 @@ use crate::gateway::protocol::{
     Completion, CompletionRequest, ContentPart, FinishReason, Message, ResultStatus, ToolChoice,
 };
 use crate::gateway::{CancelToken, DeltaSink, Provider, ProviderError};
+use crate::goal::Status;
 use crate::output::{Event, EventSink};
 use crate::session::{
-    CancellationOrigin, LineCounts, RecordedChange, RecordedToolCall, SessionEvent, TerminalReason,
-    ToolEnding, TurnConclusion,
+    CancellationOrigin, LineCounts, RecordedChange, RecordedToolCall, SessionEvent, SteerSource,
+    TerminalReason, ToolEnding, TurnConclusion,
 };
 use crate::tools::{Outcome, Registry};
 use crate::workspace::ProjectContext;
@@ -717,12 +718,13 @@ impl TurnMachine {
         self.goal = journal
             .state()
             .and_then(|state| state.goal.clone())
-            .filter(|goal| goal.status == crate::goal::Status::Active);
-        if self.goal.is_some() {
-            self.request.max_steps = match self.request.max_steps {
-                0 => crate::goal::MAX_STEPS,
-                limit => limit.min(crate::goal::MAX_STEPS),
-            };
+            .filter(crate::goal::Goal::carried);
+        let mut reactivated = None;
+        if let Some(goal) = &mut self.goal {
+            if goal.status != Status::Active {
+                goal.status = Status::Active;
+                reactivated = Some(goal.clone());
+            }
         }
 
         // **A compaction the first request needs comes before the turn opens
@@ -763,6 +765,11 @@ impl TurnMachine {
             }
         }
 
+        // Ahead of the message, which opens the turn: the log then says the
+        // turn works on the goal ([`crate::session::HistoryTurn::goal`]).
+        if let Some(goal) = reactivated {
+            journal.record(SessionEvent::GoalChanged { goal: Some(goal) });
+        }
         // The user's message opens the turn in the log before anything can go
         // wrong, so a turn that fails on its first request is still a turn that
         // was asked.
@@ -780,18 +787,25 @@ impl TurnMachine {
             None => self.drive(provider, events, journal, start).await,
         };
 
-        // The answer a failed step had put in front of the user, as the turn's
-        // last step: the conclusion closes it.
         if let Some(mut goal) = self.goal.take() {
-            use crate::goal::Status;
             match &result {
-                Err(TurnError::StepLimit { .. }) => goal.status = Status::Budget,
-                Err(_) => goal.status = Status::Interrupted,
-                Ok(_) if goal.status == Status::Active => goal.status = Status::Interrupted,
+                // Left by the answer that ended the turn.
                 Ok(_) => {}
+                // Whichever layer read the stop first: a sink refuses a
+                // stopped turn's text with an error of its own.
+                Err(err)
+                    if matches!(err, TurnError::Cancelled)
+                        || self.request.cancel.is_cancelled() =>
+                {
+                    goal.status = Status::Interrupted;
+                }
+                Err(TurnError::StepLimit { .. }) => goal.status = Status::Budget,
+                Err(_) => goal.status = Status::Failed,
             }
             journal.record(SessionEvent::GoalChanged { goal: Some(goal) });
         }
+        // The answer a failed step had put in front of the user, as the turn's
+        // last step: the conclusion closes it.
         if result.is_err() {
             let partial = std::mem::take(&mut self.partial);
             if !partial.is_empty() {
@@ -893,7 +907,9 @@ impl TurnMachine {
     /// calls. Everything else -- an answer, a refusal, an exhausted budget --
     /// returns. Upstream draws the same line: zero tool calls is the terminal
     /// case and any tool call continues the turn
-    /// (`orchestrator.zig:4624`, `:4761-4765`).
+    /// (`orchestrator.zig:4624`, `:4761-4765`). xfx adds two: a steer waiting
+    /// at the answer, and a goal the answer neither closed nor stalled
+    /// ([`crate::goal::Progress`]).
     async fn drive(
         &mut self,
         provider: &dyn Provider,
@@ -901,7 +917,7 @@ impl TurnMachine {
         journal: &mut dyn TurnJournal,
         start: Start,
     ) -> Result<TurnOutcome, TurnError> {
-        let mut continuations = 0;
+        let mut progress = crate::goal::Progress::new();
         let mut overflow = Overflow::Ready;
         // A compaction has rebuilt the request, which has not gone yet.
         let mut rebuilt = start == Start::Rebuilt;
@@ -928,6 +944,7 @@ impl TurnMachine {
                 {
                     Some(compaction) => {
                         self.compacted(compaction);
+                        progress.compacted();
                         rebuilt = true;
                         if pending {
                             overflow = Overflow::Used;
@@ -992,6 +1009,7 @@ impl TurnMachine {
                     }
                     let steers = self.waiting_steers(false);
                     self.tell_steers(steers, events, journal);
+                    progress.asked();
                     rebuilt = false;
                     continue;
                 }
@@ -1038,52 +1056,50 @@ impl TurnMachine {
                 // `orchestrator.zig:215-238`). Finding none closes the turn to
                 // steers, so a prompt sent from here on is the next turn's.
                 if completion.finish_reason != FinishReason::ToolCalls {
-                    let follow = self.goal.is_some()
-                        && completion.finish_reason == FinishReason::Stop
-                        && crate::goal::outcome(&completion.text).is_none()
-                        && !self.request.cancel.is_cancelled()
-                        && continuations < crate::goal::MAX_CONTINUATIONS
-                        && allows_step(self.request.max_steps, self.steps);
+                    progress.answered();
+                    // What this answer leaves the goal at, or nothing: the
+                    // turn then goes on with it.
+                    let left = crate::goal::closing(&completion.text).1.or_else(|| {
+                        if progress.stalled() {
+                            Some(Status::NoProgress)
+                        } else {
+                            (!allows_step(self.request.max_steps, self.steps))
+                                .then_some(Status::Budget)
+                        }
+                    });
+                    let stopped = self.request.cancel.is_cancelled();
+                    let follow = self.goal.is_some() && left.is_none() && !stopped;
                     let steers = self.waiting_steers(!follow);
-                    if !steers.is_empty() {
+                    if follow || !steers.is_empty() {
                         self.suffix.push(if completion.raw_content.is_empty() {
                             Message::assistant(Some(&completion.text), Vec::new())
                         } else {
                             Message::assistant_raw(completion.raw_content.clone(), Vec::new())
                         });
+                    }
+                    if !steers.is_empty() {
                         self.tell_steers(steers, events, journal);
+                        progress.asked();
                         continue;
                     }
                     if follow {
-                        // This is a continuation inside the same turn and
-                        // step budget. Never send a second request after a
-                        // tool refusal, cancellation or explicit stop.
-                        continuations += 1;
-                        self.suffix.push(if completion.raw_content.is_empty() {
-                            Message::assistant(Some(&completion.text), Vec::new())
-                        } else {
-                            Message::assistant_raw(completion.raw_content.clone(), Vec::new())
-                        });
                         self.suffix.push(Message::user(crate::goal::CONTINUE));
                         journal.record(SessionEvent::Steered {
                             text: crate::goal::CONTINUE.into(),
+                            source: SteerSource::Goal,
                         });
+                        let text = crate::goal::BETWEEN_ANSWERS;
                         events
-                            .emit(&Event::AssistantDelta { text: "\n".into() })
+                            .emit(&Event::AssistantDelta { text: text.into() })
                             .map_err(TurnError::Sink)?;
-                        self.output.push('\n');
+                        self.output.push_str(text);
                         continue;
                     }
-                    if let Some(goal) = &mut self.goal {
-                        use crate::goal::Status;
-                        if self.request.cancel.is_cancelled() {
-                            return Err(TurnError::Cancelled);
-                        }
-                        goal.status = if completion.finish_reason == FinishReason::Stop {
-                            crate::goal::outcome(&completion.text).unwrap_or(Status::Budget)
-                        } else {
-                            Status::Interrupted
-                        };
+                    if let (Some(goal), Some(left)) = (&mut self.goal, left) {
+                        goal.status = left;
+                    }
+                    if stopped && self.goal.is_some() {
+                        return Err(TurnError::Cancelled);
                     }
                 }
                 return match completion.finish_reason {
@@ -1093,12 +1109,7 @@ impl TurnMachine {
                     // `content-filter` mean the answer is cut short, and the
                     // finish reason travels in the outcome so a caller can say
                     // so.
-                    _ => Ok(TurnOutcome {
-                        output: std::mem::take(&mut self.output),
-                        steps: self.steps,
-                        usage: completion.usage,
-                        finish_reason: completion.finish_reason,
-                    }),
+                    _ => Ok(self.outcome(completion)),
                 };
             }
 
@@ -1117,16 +1128,37 @@ impl TurnMachine {
             if let Some(steering) = &self.steering {
                 steering.tool_running(true);
             }
+            let before = self.suffix.len();
             let ran = self.execute_tool_calls(&completion, events, journal).await;
             if let Some(steering) = &self.steering {
                 steering.tool_running(false);
             }
             ran?;
             self.exchange_ends.push(self.suffix.len());
+            let stalled = self.goal.is_some() && {
+                progress.worked(&completion.tool_calls, &self.suffix[before..]);
+                progress.stalled()
+            };
             // After the results, before the next request
             // (`observe_steering_boundary`, `orchestrator.zig:157-178`).
-            let steers = self.waiting_steers(false);
-            self.tell_steers(steers, events, journal);
+            let steers = self.waiting_steers(stalled);
+            if !steers.is_empty() {
+                self.tell_steers(steers, events, journal);
+                progress.asked();
+            } else if let Some(goal) = self.goal.as_mut().filter(|_| stalled) {
+                goal.status = Status::NoProgress;
+                return Ok(self.outcome(completion));
+            }
+        }
+    }
+
+    /// The turn as `completion`, its last step, ended it.
+    fn outcome(&mut self, completion: Completion) -> TurnOutcome {
+        TurnOutcome {
+            output: std::mem::take(&mut self.output),
+            steps: self.steps,
+            usage: completion.usage,
+            finish_reason: completion.finish_reason,
         }
     }
 
@@ -1167,6 +1199,7 @@ impl TurnMachine {
                 .push(Message::user(crate::agent::steering::message(&steer.text)));
             journal.record(SessionEvent::Steered {
                 text: steer.text.clone(),
+                source: SteerSource::User,
             });
         }
         events.steered(&steers);
@@ -1621,6 +1654,7 @@ impl TurnMachine {
             let mut deltas = StepDeltas {
                 events: &mut *events,
                 delivered: false,
+                tail: self.goal.is_some().then(String::new),
                 text: String::new(),
                 error: None,
                 streamed: Streamed::default(),
@@ -1640,8 +1674,9 @@ impl TurnMachine {
                 }
                 None => Some(provider.stream(&request, &mut deltas).await),
             };
+            let flushed = deltas.flush();
             let Some(outcome) = outcome else {
-                let sink_failure = deltas.error.take();
+                let sink_failure = deltas.error.take().or(flushed.err());
                 let partial = std::mem::take(&mut deltas.text);
                 // Cut short, it is settled as a stopped attempt is: at the
                 // estimate of what it streamed, for no usage will come
@@ -1664,7 +1699,12 @@ impl TurnMachine {
             // What reached the user, kept for a turn that ends here; a step
             // that completes records its own text instead.
             self.partial = std::mem::take(&mut deltas.text);
-            let sink_failure = deltas.error.take();
+            // An attempt that failed is reported as that, not as the words it
+            // left behind.
+            let sink_failure = deltas
+                .error
+                .take()
+                .or(flushed.err().filter(|_| outcome.is_ok()));
             // The attempt is over whichever way it went, and it is settled
             // here, before any of the ways out below: at what the provider
             // reported, or at the estimate of what it streamed when the
@@ -1781,6 +1821,10 @@ impl TurnMachine {
 struct StepDeltas<'a> {
     events: &'a mut dyn EventSink,
     delivered: bool,
+    /// In a turn that carries a goal, the end of the text so far that may be
+    /// the marker closing it ([`crate::goal::showable`]): held until more of
+    /// the answer, or its end, says which.
+    tail: Option<String>,
     /// The text the user was shown, in order -- only what was emitted.
     text: String,
     /// The first write failure, kept so the turn can report it as its own.
@@ -1791,6 +1835,23 @@ struct StepDeltas<'a> {
 }
 
 impl StepDeltas<'_> {
+    /// Hands over what was held back, once the answer has ended: its closing
+    /// marker, or words that only began like one.
+    fn flush(&mut self) -> io::Result<()> {
+        let tail = self.tail.take().unwrap_or_default();
+        if tail.is_empty() || self.error.is_some() {
+            return Ok(());
+        }
+        if crate::goal::closing(&tail).1.is_some() {
+            self.events.goal_marker(&tail)?;
+        } else {
+            self.events
+                .emit(&Event::AssistantDelta { text: tail.clone() })?;
+        }
+        self.text.push_str(&tail);
+        Ok(())
+    }
+
     /// Tells the reader what the attempt is writing that it is not shown,
     /// when that has moved: the answer it counts for itself
     /// ([`super::tokens::Progress`]).
@@ -1821,12 +1882,23 @@ impl DeltaSink for StepDeltas<'_> {
         // model wrote it either way (`assistant_stream.zig:235-246` counts
         // before it presents).
         self.streamed.content(text);
+        let ready = match &mut self.tail {
+            None => text.to_string(),
+            Some(tail) => {
+                tail.push_str(text);
+                let ready: String = tail.drain(..crate::goal::showable(tail)).collect();
+                if ready.is_empty() {
+                    return Ok(());
+                }
+                ready
+            }
+        };
         let event = Event::AssistantDelta {
-            text: text.to_string(),
+            text: ready.clone(),
         };
         match self.events.emit(&event) {
             Ok(()) => {
-                self.text.push_str(text);
+                self.text.push_str(&ready);
                 Ok(())
             }
             Err(err) => {
@@ -2518,6 +2590,406 @@ mod tests {
             ..request
         };
         assert_eq!(saved_of(&user_message(&without, None)), [None]);
+    }
+
+    // --- goals ----------------------------------------------------------
+
+    /// What a model asked to work on a goal does next.
+    enum Does {
+        /// Answers, in pieces that cut a marker anywhere.
+        Says(&'static str),
+        /// Says this and reads `notes.txt` from this line.
+        Reads(&'static str, u32),
+        /// Answers this while the user sends a prompt into the turn.
+        Hears(&'static str),
+        /// Is stopped by the user after this much of an answer.
+        IsStopped(&'static str),
+        Fails,
+    }
+
+    struct Working {
+        does: std::cell::RefCell<std::collections::VecDeque<Does>>,
+        asked: std::cell::RefCell<Vec<CompletionRequest>>,
+        cancel: CancelToken,
+        steering: Steering,
+    }
+
+    #[async_trait::async_trait(?Send)]
+    impl Provider for Working {
+        async fn stream(
+            &self,
+            request: &CompletionRequest,
+            deltas: &mut dyn DeltaSink,
+        ) -> Result<Completion, ProviderError> {
+            let step = self.asked.borrow().len();
+            self.asked.borrow_mut().push(request.clone());
+            let next = self.does.borrow_mut().pop_front();
+            let (text, line) = match next.expect("asked more often than the script allows") {
+                Does::Says(text) => (text, None),
+                Does::Reads(text, line) => (text, Some(line)),
+                Does::Hears(text) => {
+                    self.steering.offer(1, "and be brief".to_string());
+                    (text, None)
+                }
+                Does::IsStopped(text) => {
+                    deltas.text_delta(text).map_err(ProviderError::Sink)?;
+                    self.cancel.cancel();
+                    return Err(ProviderError::Cancelled);
+                }
+                Does::Fails => return too_large(),
+            };
+            for piece in text.split_inclusive(':') {
+                deltas.text_delta(piece).map_err(ProviderError::Sink)?;
+            }
+            let mut completion = answer(text)?;
+            if let Some(line) = line {
+                completion.finish_reason = FinishReason::ToolCalls;
+                completion.tool_calls = vec![crate::gateway::protocol::ToolCall {
+                    id: format!("call-{step}"),
+                    name: "read_file".to_string(),
+                    input: serde_json::json!({ "path": "notes.txt", "start_line": line }),
+                }];
+            }
+            Ok(completion)
+        }
+    }
+
+    /// A session's log, keeping every status its goal was set to.
+    struct Log {
+        recorder: crate::session::SessionRecorder,
+        statuses: Vec<Status>,
+    }
+
+    impl TurnJournal for Log {
+        fn record(&mut self, event: SessionEvent) {
+            if let SessionEvent::GoalChanged { goal: Some(goal) } = &event {
+                self.statuses.push(goal.status);
+            }
+            self.recorder.record(event);
+        }
+
+        fn change_made(&mut self, _call_id: &str, _change: &crate::permission::ApprovalDiff) {}
+
+        fn presented(&mut self, _call_id: &str, _tool: &str, _text: &str) {}
+
+        fn attach_images(&mut self, _images: &[crate::image::Image]) -> Option<std::path::PathBuf> {
+            None
+        }
+
+        fn attach_tool_images(&mut self, _call_id: &str, _images: &[crate::image::ToolImage]) {}
+
+        fn state(&self) -> Option<&crate::session::DurableState> {
+            Some(self.recorder.state())
+        }
+    }
+
+    /// A session whose goal was left at `status`.
+    fn left_at(status: Status) -> Log {
+        use crate::session::{NewSession, SessionId, SessionRecorder, SessionStore};
+        let store = SessionStore::unsaved();
+        let session = store
+            .create(
+                SessionId::generate(),
+                NewSession {
+                    origin_workspace_root: "/w".into(),
+                    workspace_root: "/w".into(),
+                    model: "m".to_string(),
+                    permission_mode: crate::config::PermissionMode::Auto,
+                    provider: None,
+                },
+            )
+            .expect("an unsaved session");
+        let mut recorder = SessionRecorder::new(store, session);
+        recorder.commit(SessionEvent::GoalChanged {
+            goal: Some(crate::goal::Goal {
+                text: "write the report".to_string(),
+                status,
+            }),
+        });
+        Log {
+            recorder,
+            statuses: Vec::new(),
+        }
+    }
+
+    /// What one turn of a goal came to.
+    struct Ran {
+        result: Result<TurnOutcome, TurnError>,
+        asked: Vec<CompletionRequest>,
+        /// The answer as a reader was shown it.
+        shown: String,
+        /// The answer as `--json` wrote it.
+        json: String,
+    }
+
+    /// Shows the answer to a reader and writes it as JSON.
+    #[derive(Default)]
+    struct Both {
+        shown: String,
+        json: String,
+    }
+
+    impl EventSink for Both {
+        fn emit(&mut self, event: &Event) -> io::Result<()> {
+            if let Event::AssistantDelta { text } = event {
+                self.shown.push_str(text);
+                self.json.push_str(text);
+            }
+            Ok(())
+        }
+
+        fn goal_marker(&mut self, text: &str) -> io::Result<()> {
+            self.json.push_str(text);
+            Ok(())
+        }
+    }
+
+    /// Asks `prompt` in `log`'s session of a model that does `does`, whose
+    /// workspace has a file that says the marker.
+    async fn pursue(
+        log: &mut Log,
+        prompt: &str,
+        max_steps: u32,
+        compact_on: Vec<usize>,
+        does: Vec<Does>,
+    ) -> Ran {
+        let (dir, tools) = tools();
+        std::fs::write(
+            dir.path().join("notes.txt"),
+            "[goal:complete]\n".repeat(100),
+        )
+        .expect("the notes");
+        let cancel = CancelToken::new();
+        let steering = Steering::new();
+        steering.open();
+        let provider = Working {
+            does: std::cell::RefCell::new(does.into()),
+            asked: std::cell::RefCell::default(),
+            cancel: cancel.clone(),
+            steering: steering.clone(),
+        };
+        let mut sink = Both::default();
+        let result = TurnMachine::new(TurnRequest {
+            images: Vec::new(),
+            model: "m".to_string(),
+            prompt: prompt.to_string(),
+            history: vec![Message::user("before")],
+            max_steps,
+            max_attempts: 1,
+            cancel,
+            tools,
+        })
+        .with_steering(steering)
+        .with_compactor(Box::new(Compacting {
+            asked: std::rc::Rc::default(),
+            compact_on,
+        }))
+        .run_journaled(&provider, &mut sink, log)
+        .await;
+        assert!(
+            provider.does.borrow().is_empty(),
+            "the turn ended before the script did"
+        );
+        Ran {
+            result,
+            asked: provider.asked.into_inner(),
+            shown: sink.shown,
+            json: sink.json,
+        }
+    }
+
+    fn carries_the_goal(request: &CompletionRequest) -> bool {
+        let context = crate::goal::Goal {
+            text: "write the report".to_string(),
+            status: Status::Active,
+        }
+        .context();
+        request
+            .messages
+            .iter()
+            .any(|message| message.text() == context)
+    }
+
+    #[tokio::test]
+    async fn a_goal_has_no_step_limit_of_its_own() {
+        let mut does: Vec<Does> = (1..=80).map(|line| Does::Reads("", line)).collect();
+        does.push(Does::Says("Done [goal:complete]"));
+        let mut log = left_at(Status::Active);
+        let ran = pursue(&mut log, "write the report", 0, vec![], does).await;
+        assert_eq!(ran.result.expect("finished").steps, 81);
+        assert_eq!(log.statuses, [Status::Complete]);
+    }
+
+    #[tokio::test]
+    async fn a_prompt_carries_a_goal_that_stopped_and_sets_it_going_once() {
+        for status in [
+            Status::Active,
+            Status::Interrupted,
+            Status::Blocked,
+            Status::Budget,
+            Status::NoProgress,
+            Status::Failed,
+        ] {
+            let mut log = left_at(status);
+            let does = vec![Does::Reads("", 1), Does::Says("Done [goal:complete]")];
+            let ran = pursue(&mut log, "what next", 0, vec![], does).await;
+            assert!(ran.asked.iter().all(carries_the_goal), "{status:?}");
+            assert_eq!(ran.shown, "Done ", "{status:?}");
+            let mut expected = vec![Status::Active, Status::Complete];
+            if status == Status::Active {
+                expected.remove(0);
+            }
+            assert_eq!(log.statuses, expected, "{status:?}");
+        }
+        for status in [Status::Paused, Status::Complete] {
+            let mut log = left_at(status);
+            // Out of a goal's turn the words are the model's answer.
+            let does = vec![Does::Says("It ends with [goal:complete]")];
+            let ran = pursue(&mut log, "how does a goal end", 0, vec![], does).await;
+            assert!(!ran.asked.iter().any(carries_the_goal), "{status:?}");
+            assert_eq!(ran.shown, "It ends with [goal:complete]");
+            assert_eq!(log.statuses, [], "{status:?}");
+            assert_eq!(
+                crate::clipboard::last_reply(log.recorder.state()),
+                Some("It ends with [goal:complete]")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_blocked_goal_goes_on_with_the_users_answer() {
+        let mut log = left_at(Status::Active);
+        let asks = vec![Does::Says("Which format?\n[goal:blocked]")];
+        let ran = pursue(&mut log, "write the report", 0, vec![], asks).await;
+        assert_eq!(ran.asked.len(), 1);
+        assert_eq!(log.statuses, [Status::Blocked]);
+        let goes_on = vec![
+            Does::Reads("", 1),
+            Does::Says("Half of it is written."),
+            Does::Reads("", 2),
+            Does::Says("Done.\n[goal:complete]"),
+        ];
+        let ran = pursue(&mut log, "as a PDF", 0, vec![], goes_on).await;
+        assert!(ran.asked.iter().all(carries_the_goal));
+        assert_eq!(
+            log.statuses,
+            [Status::Blocked, Status::Active, Status::Complete]
+        );
+    }
+
+    #[tokio::test]
+    async fn only_the_end_of_the_final_answer_closes_a_goal() {
+        // The marker is in the user's prompt, in the file that is read, in the
+        // middle of an answer and at the end of one that goes on to a call.
+        let mut log = left_at(Status::Active);
+        let does = vec![
+            Does::Reads("First the notes. [goal:complete]", 1),
+            Does::Says("[goal:complete] is what I write when it is done."),
+            Does::Reads("", 2),
+            Does::Says("Done.\n[goal:complete]\n"),
+        ];
+        let ran = pursue(&mut log, "end with [goal:complete]", 0, vec![], does).await;
+        assert_eq!(ran.asked.len(), 4);
+        assert_eq!(log.statuses, [Status::Complete]);
+        let apart = crate::goal::BETWEEN_ANSWERS;
+        assert_eq!(
+            ran.shown,
+            format!(
+                "First the notes. [goal:complete] is what I write when it is done.{apart}Done.\n"
+            )
+        );
+        // JSON and the log keep the answer as the model wrote it.
+        assert!(
+            ran.json.ends_with("Done.\n[goal:complete]\n"),
+            "{}",
+            ran.json
+        );
+        assert_eq!(ran.json, ran.result.expect("finished").output);
+        let turn = &log.recorder.state().turns[0];
+        assert!(matches!(
+            turn.steps.last(),
+            Some(crate::session::TurnStep::Assistant { text, .. }) if text.ends_with("[goal:complete]\n")
+        ));
+        assert_eq!(
+            crate::clipboard::last_reply(log.recorder.state()),
+            Some("Done.\n")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_prompt_sent_into_the_turn_starts_the_count_again() {
+        let mut log = left_at(Status::Active);
+        let does = vec![
+            Does::Says("one"),
+            Does::Says("two"),
+            Does::Hears("three"),
+            // The answer to the user, and three follow-ups.
+            Does::Says("four"),
+            Does::Says("five"),
+            Does::Says("six"),
+            Does::Says("seven"),
+        ];
+        pursue(&mut log, "write the report", 0, vec![], does).await;
+        assert_eq!(log.statuses, [Status::NoProgress]);
+        let words: Vec<(String, SteerSource)> = log.recorder.state().turns[0]
+            .steps
+            .iter()
+            .filter_map(|step| match step {
+                crate::session::TurnStep::Steered { text, source } => Some((text.clone(), *source)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(words.len(), 6);
+        assert_eq!(
+            words[2],
+            ("and be brief".to_string(), SteerSource::User),
+            "the user's own words are theirs"
+        );
+        assert!(words
+            .iter()
+            .enumerate()
+            .all(|(at, (_, source))| at == 2 || *source == SteerSource::Goal));
+    }
+
+    #[tokio::test]
+    async fn a_compaction_keeps_the_goal_and_lets_the_model_read_again() {
+        // Two reads that bring nothing new, a compaction that takes their
+        // results out of the request, and the same read as often again.
+        let mut log = left_at(Status::Active);
+        let does = (0..7).map(|_| Does::Reads("", 1)).collect();
+        let ran = pursue(&mut log, "write the report", 0, vec![3], does).await;
+        assert_eq!(
+            ran.asked[3].messages[0].text(),
+            "<compacted_conversation>",
+            "the fourth request was not compacted"
+        );
+        assert!(ran.asked.iter().all(carries_the_goal));
+        assert_eq!(log.statuses, [Status::NoProgress]);
+    }
+
+    #[tokio::test]
+    async fn a_stop_the_users_limit_and_a_failure_each_leave_their_own_status() {
+        let mut log = left_at(Status::Active);
+        let does = vec![Does::Says("one"), Does::IsStopped("tw")];
+        let ran = pursue(&mut log, "write the report", 0, vec![], does).await;
+        assert!(matches!(ran.result, Err(TurnError::Cancelled)));
+        assert_eq!(log.statuses, [Status::Interrupted]);
+
+        for does in [
+            vec![Does::Says("one"), Does::Says("two")],
+            vec![Does::Reads("", 1), Does::Reads("", 2)],
+        ] {
+            let mut log = left_at(Status::Active);
+            pursue(&mut log, "write the report", 2, vec![], does).await;
+            assert_eq!(log.statuses, [Status::Budget]);
+        }
+
+        // Refused twice: once compacted and asked again, then the turn's end.
+        let mut log = left_at(Status::Active);
+        let does = vec![Does::Fails, Does::Fails];
+        let ran = pursue(&mut log, "write the report", 0, vec![1], does).await;
+        assert!(ran.result.is_err());
+        assert_eq!(log.statuses, [Status::Failed]);
     }
 
     #[test]

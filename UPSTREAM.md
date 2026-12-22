@@ -84,11 +84,11 @@ in the comparison. See the [release research](.prd/tui-phase6/research/delta-v0.
 
 Each of these is a decision, not an omission.
 
-1. **Default agent step limit is bounded.** Upstream compiles in `0`, meaning
-   unbounded (`src/core/config/agent_steps.zig:3`). xfx compiles in `25`.
-   Configuring `0` still selects unbounded, so the configured semantics match;
-   only the shipped default differs. An unbounded default contradicts the
-   bounded-turn guarantee xfx's design makes.
+1. **The step limit of an unwatched goal.** xfx compiles in `0`, unbounded, as
+   upstream does (`src/core/config/agent_steps.zig:3`). Goals are xfx's own, and
+   one that runs from the command line, where nobody watches it, stops after 200
+   steps unless `max_agent_steps` or `XFX_MAX_AGENT_STEPS` says otherwise, `0`
+   included.
 2. **`sandbox` is always `none`.** Upstream reports `os` on macOS
    (`tests/e2e/cli.test.ts:572`). xfx does not confine commands in v0.1, so
    reporting a sandbox it does not have would be the most dangerous possible
