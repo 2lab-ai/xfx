@@ -94,6 +94,10 @@ const REQUEST_IDLE: Duration = Duration::from_secs(60);
 /// A notification the server sent, for whoever is watching it.
 pub type NotificationSink = Arc<dyn Fn(&str) + Send + Sync>;
 
+/// The arguments of a call that go out as headers too: the name each one's
+/// header ends in, and its text.
+pub type Mirrored = Vec<(String, String)>;
+
 /// One connection to one server.
 pub trait Transport: Send + Sync {
     /// Sends `method` with `params` and waits for its answer: the message's
@@ -134,6 +138,19 @@ pub trait Transport: Send + Sync {
             (Some(result), None) => Ok(result.to_string()),
             _ => answer_in(&text, era).and(Err(McpError::Named("McpInvalidResult"))),
         }
+    }
+    /// `tools/call` with `params`, for its `result`. Over HTTP to a 2026
+    /// server each of `mirrored` goes out as its `Mcp-Param-` header too; no
+    /// other connection sends any.
+    fn call(
+        &self,
+        params: Value,
+        mirrored: Mirrored,
+        timeout: Duration,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Value, McpError> {
+        drop(mirrored);
+        self.request("tools/call", params, timeout, cancel)
     }
     /// Sends a notification, which has no answer; given up on once `cancel`
     /// is set.
@@ -1427,8 +1444,9 @@ impl Drop for Place {
 /// What an HTTP message is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum JobKind {
-    /// A request or notification in the connection's era.
-    Operation,
+    /// A request or notification in the connection's era, and what a call
+    /// mirrors in its headers in the 2026 one.
+    Operation(Mirrored),
     /// A detection message: `server/discover` with the 2026 headers of its
     /// version, or `initialize` with none, its reply returned as it came.
     Detect(Meta),
@@ -1695,11 +1713,13 @@ impl HttpTransport {
     }
 }
 
-impl Transport for HttpTransport {
-    fn ask(
+impl HttpTransport {
+    /// [`Transport::ask`], with what the request mirrors in its headers.
+    fn ask_mirroring(
         &self,
         method: &str,
         params: Value,
+        mirrored: Mirrored,
         timeout: Duration,
         cancel: Option<&CancelToken>,
     ) -> Result<(String, WireEra), McpError> {
@@ -1710,7 +1730,7 @@ impl Transport for HttpTransport {
             .exchange(
                 request_frame(id, method, params),
                 Some(id),
-                JobKind::Operation,
+                JobKind::Operation(mirrored),
                 timeout,
                 cancel,
             )
@@ -1721,6 +1741,29 @@ impl Transport for HttpTransport {
             });
         self.note(&result);
         result
+    }
+}
+
+impl Transport for HttpTransport {
+    fn ask(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        cancel: Option<&CancelToken>,
+    ) -> Result<(String, WireEra), McpError> {
+        self.ask_mirroring(method, params, Mirrored::new(), timeout, cancel)
+    }
+
+    fn call(
+        &self,
+        params: Value,
+        mirrored: Mirrored,
+        timeout: Duration,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Value, McpError> {
+        let (text, era) = self.ask_mirroring("tools/call", params, mirrored, timeout, cancel)?;
+        answer_in(&text, era)
     }
 
     fn detect(
@@ -1792,7 +1835,7 @@ impl Transport for HttpTransport {
         self.exchange(
             notification_frame(method, params.or_else(|| Some(json!({})))),
             None,
-            JobKind::Operation,
+            JobKind::Operation(Mirrored::new()),
             NOTIFY_WAIT,
             cancel,
         )
@@ -2002,7 +2045,9 @@ fn header_value(value: &str) -> String {
 /// 640-760`, and `appendHeaders`, `:870-905`), with the headers of its era:
 /// a 2026 POST carries `Accept`, `MCP-Protocol-Version`, `Mcp-Method` and,
 /// for a tool call, `Mcp-Name`, and no session (`requestHeaders`,
-/// `http_headers.zig:289-307@481104fd`); `initialize` carries `Accept` only;
+/// `http_headers.zig:289-307@481104fd`), then an `Mcp-Param-*` for each
+/// argument the tool's schema annotates ([`super::listed::mirrored`]);
+/// `initialize` carries `Accept` only;
 /// a 2025 session's POST carries `Accept`, the agreed version -- whichever it
 /// is -- and the session id (`sessionHeaders`, `:257-273`). The configured
 /// headers follow.
@@ -2020,12 +2065,12 @@ async fn post(
         .get("method")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let modern = match kind {
-        JobKind::Detect(Meta::Modern(version)) => Some(*version),
-        JobKind::Detect(Meta::Legacy) => None,
-        JobKind::Operation => match era {
-            WireEra::Modern(version) => Some(version),
-            WireEra::Detecting | WireEra::Initializing | WireEra::Legacy(_) => None,
+    let (modern, mirrored) = match kind {
+        JobKind::Detect(Meta::Modern(version)) => (Some(*version), &[][..]),
+        JobKind::Detect(Meta::Legacy) => (None, &[][..]),
+        JobKind::Operation(mirrored) => match era {
+            WireEra::Modern(version) => (Some(version), &mirrored[..]),
+            WireEra::Detecting | WireEra::Initializing | WireEra::Legacy(_) => (None, &[][..]),
         },
     };
     let detecting = matches!(kind, JobKind::Detect(_));
@@ -2050,6 +2095,9 @@ async fn post(
             if let Some(name) = body.pointer("/params/name").and_then(Value::as_str) {
                 request = request.header("Mcp-Name", header_value(name));
             }
+        }
+        for (name, value) in mirrored {
+            request = request.header(format!("Mcp-Param-{name}"), header_value(value));
         }
     } else if let WireEra::Legacy(version) = era {
         if !detecting {

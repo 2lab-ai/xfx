@@ -1999,9 +1999,17 @@ impl McpRuntime {
             .tool_by_alias(alias)
             .ok_or(McpError::Named("McpToolNotFound"))?;
         let transport = self.transport(&server, cancel)?;
-        let result = transport.request(
-            "tools/call",
+        // By the list of this connection, which a try may just have read again
+        // (`store.current.find`, `src/mcp/server.zig:1272@v0.0.21`).
+        let mirrored = server
+            .known_tools()
+            .iter()
+            .find(|now| now.name == tool.name)
+            .map(|now| super::listed::mirrored(&now.input_schema, &arguments))
+            .unwrap_or_default();
+        let result = transport.call(
             json!({"name": tool.name, "arguments": arguments}),
+            mirrored,
             server.config.operation_timeout(),
             cancel,
         )?;

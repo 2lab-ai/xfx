@@ -191,7 +191,7 @@ impl ToolList {
             return Err(Drop::RepeatedName);
         }
         if modern {
-            headers(schema, Place::Schema(0), &mut Vec::new())?;
+            headers(schema, Place::Schema(0), &mut Vec::new(), &mut Vec::new())?;
         }
         Ok(McpTool {
             tags: super::names::tags(server, plain),
@@ -229,15 +229,50 @@ enum Place {
     Other,
 }
 
-/// Checks each `x-mcp-header` in `value`: an HTTP token, no two the same in
-/// any case, on a string, integer or boolean argument
-/// (`annotations`, `http_headers.zig:103-187@v0.0.21`).
-fn headers(value: &Value, place: Place, seen: &mut Vec<String>) -> Result<(), Drop> {
+/// One `x-mcp-header`: its name, and the `properties` down to the argument.
+struct Annotation {
+    name: String,
+    path: Vec<String>,
+}
+
+/// The arguments of a call that a 2026 HTTP server is sent as `Mcp-Param-*`
+/// headers too, each by the name `schema` gives it and as the body has it: a
+/// string's text, a number or a boolean as written. One that is absent, null,
+/// an object or an array has none (`paramHeaders`,
+/// `src/mcp/protocol/http_headers.zig:205-237@v0.0.21`).
+pub(super) fn mirrored(schema: &Value, arguments: &Value) -> Vec<(String, String)> {
+    let mut found = Vec::new();
+    // Checked when it was listed; a list from before the 2026 era was not.
+    if headers(schema, Place::Schema(0), &mut Vec::new(), &mut found).is_err() {
+        return Vec::new();
+    }
+    found
+        .into_iter()
+        .filter_map(|Annotation { name, path }| {
+            let value = path.iter().try_fold(arguments, |at, key| at.get(key))?;
+            match value {
+                Value::String(text) => Some((name, text.clone())),
+                Value::Number(_) | Value::Bool(_) => Some((name, value.to_string())),
+                Value::Null | Value::Array(_) | Value::Object(_) => None,
+            }
+        })
+        .collect()
+}
+
+/// Finds each `x-mcp-header` in `value`, which is `path` down its schema, and
+/// checks it: an HTTP token, no two the same in any case, on a string, integer
+/// or boolean argument (`annotations`, `http_headers.zig:103-187@v0.0.21`).
+fn headers(
+    value: &Value,
+    place: Place,
+    path: &mut Vec<String>,
+    found: &mut Vec<Annotation>,
+) -> Result<(), Drop> {
     let fields = match value {
         Value::Array(items) => {
             return items
                 .iter()
-                .try_for_each(|item| headers(item, Place::Other, seen))
+                .try_for_each(|item| headers(item, Place::Other, path, found))
         }
         Value::Object(fields) => fields,
         _ => return Ok(()),
@@ -246,20 +281,25 @@ fn headers(value: &Value, place: Place, seen: &mut Vec<String>) -> Result<(), Dr
         fields.get("x-mcp-header"),
         matches!(place, Place::Properties(_)),
     ) {
-        let name = name.as_str().unwrap_or_default().to_ascii_lowercase();
+        let name = name.as_str().unwrap_or_default();
         let kind = fields.get("type").and_then(Value::as_str);
         if !matches!(place, Place::Schema(1..))
             || !matches!(kind, Some("string" | "integer" | "boolean"))
             || name.is_empty()
             || !name.bytes().all(config::is_token_byte)
-            || seen.contains(&name)
+            || found
+                .iter()
+                .any(|other| other.name.eq_ignore_ascii_case(name))
         {
             return Err(Drop::BadHeader);
         }
-        if seen.len() == MAX_HEADERS {
+        if found.len() == MAX_HEADERS {
             return Err(Drop::OverLimit);
         }
-        seen.push(name);
+        found.push(Annotation {
+            name: name.to_string(),
+            path: path.clone(),
+        });
     }
     fields.iter().try_for_each(|(key, value)| {
         let inner = match place {
@@ -268,7 +308,13 @@ fn headers(value: &Value, place: Place, seen: &mut Vec<String>) -> Result<(), Dr
             Place::Properties(depth) => Place::Schema(depth + 1),
             _ => Place::Other,
         };
-        headers(value, inner, seen)
+        let Place::Schema(_) = inner else {
+            return headers(value, inner, path, found);
+        };
+        path.push(key.clone());
+        let checked = headers(value, inner, path, found);
+        path.pop();
+        checked
     })
 }
 
@@ -293,6 +339,54 @@ mod tests {
             r#"{"a":"#.repeat(depth),
             "0".to_string() + &"}".repeat(depth)
         )
+    }
+
+    #[test]
+    fn an_argument_is_mirrored_from_its_exact_place_and_as_the_body_has_it() {
+        // `mirrors annotated arguments at their exact paths`,
+        // `http_headers.zig:409-433@v0.0.21`.
+        let schema = json!({"type": "object", "properties": {
+            "Region": {"type": "string", "x-mcp-header": "Region"},
+            "n": {"type": "integer", "x-mcp-header": "N"},
+            "a": {"type": "object", "properties": {
+                "b": {"type": "object", "properties": {
+                    "c": {"type": "string", "x-mcp-header": "Deep"},
+                }},
+            }},
+        }});
+        let of = |arguments: Value| {
+            let mut found = mirrored(&schema, &arguments);
+            found.sort();
+            found
+                .into_iter()
+                .map(|(name, text)| format!("{name}={text}"))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            of(json!({"Region": "", "n": -7, "a": {"b": {"c": "x"}}})),
+            ["Deep=x", "N=-7", "Region="]
+        );
+        // Whatever kind of value the argument has: what the body holds.
+        assert_eq!(
+            of(json!({"Region": 1.5, "n": "text"})),
+            ["N=text", "Region=1.5"]
+        );
+        // Nothing at that place, or nothing a header can say.
+        for arguments in [
+            json!({}),
+            json!({"region": "x", "a": "b"}),
+            json!({"Region": null, "n": [1], "a": {"b": {"c": {"d": 1}}}}),
+            json!({"a": {"c": "x"}, "c": "x", "b": {"c": "x"}}),
+            json!("text"),
+        ] {
+            assert_eq!(of(arguments.clone()), Vec::<String>::new(), "{arguments}");
+        }
+        // A schema no 2026 list would have kept mirrors nothing.
+        let bad = json!({"type": "object", "properties": {
+            "a": {"type": "string", "x-mcp-header": "A"},
+            "b": {"type": "string", "x-mcp-header": "a"},
+        }});
+        assert_eq!(mirrored(&bad, &json!({"a": "x", "b": "y"})), []);
     }
 
     #[test]
