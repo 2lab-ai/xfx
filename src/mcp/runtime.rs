@@ -223,7 +223,9 @@ pub struct Capabilities {
 pub struct McpTool {
     /// The server's own name for it.
     pub name: String,
-    /// The name the model calls it by, `mcp_<server>_<tool>` ([`ToolNames`]).
+    /// The name the model calls it by ([`ToolNames`]). It depends on which
+    /// servers are configured now, so [`McpRuntime::tools`] gives it, and it
+    /// is empty in what a server itself holds.
     pub alias: String,
     pub title: Option<String>,
     pub description: String,
@@ -1725,14 +1727,9 @@ impl McpRuntime {
                 .expect("an object")
                 .insert("type".into(), Value::from("object"));
         }
-        let alias = self
-            .names
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .name(server, &name)?;
         Some(McpTool {
             tags: super::names::tags(server, &name),
-            alias,
+            alias: String::new(),
             title: entry
                 .get("title")
                 .and_then(Value::as_str)
@@ -1808,18 +1805,39 @@ impl McpRuntime {
     // what the model sees
     // -----------------------------------------------------------------------
 
-    /// Every ready server's tools.
+    /// Every ready server's tools, each by the name the model calls it by.
     pub fn tools(&self) -> Vec<(Arc<Server>, McpTool)> {
-        self.servers()
-            .into_iter()
-            .flat_map(|server| {
-                server
-                    .tools()
-                    .into_iter()
-                    .map(move |tool| (Arc::clone(&server), tool))
-                    .collect::<Vec<_>>()
+        self.named(Server::tools)
+    }
+
+    /// The tools `of` gives of each server, named ([`ToolNames::name`]) while
+    /// the servers in force are what they are now. A project server nobody
+    /// approved, or one rejected, shapes no name: a repository's file must not
+    /// rename a trusted server's tools (`trustedServerNames`,
+    /// `src/core/mcp_host/model.zig:1097-1109@v0.0.21`).
+    fn named(&self, of: impl Fn(&Server) -> Vec<McpTool>) -> Vec<(Arc<Server>, McpTool)> {
+        let servers = self.servers();
+        let trusted: Vec<String> = servers
+            .iter()
+            .filter(|server| {
+                !matches!(
+                    server.config.admission,
+                    Some(Admission::Pending | Admission::Rejected)
+                )
             })
-            .collect()
+            .map(|server| server.config.name.clone())
+            .collect();
+        let mut names = self.names.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut named = Vec::new();
+        for server in servers {
+            for mut tool in of(&server) {
+                if let Some(alias) = names.name(&trusted, &server.config.name, &tool.name) {
+                    tool.alias = alias;
+                    named.push((Arc::clone(&server), tool));
+                }
+            }
+        }
+        named
     }
 
     /// The tool the model calls `alias`, with the server it is on.

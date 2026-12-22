@@ -3352,3 +3352,95 @@ fn a_stop_ends_an_http_handshake_held_at_its_initialized_notification_or_its_too
         );
     }
 }
+
+/// A server that lists `tools`, the raw text of a `tools/list` result's array,
+/// and answers any call with its tool's name.
+fn listing_server(name: &str, tools: &str) -> ServerConfig {
+    ServerConfig::local(
+        name,
+        "/bin/sh",
+        &[
+            "-c".into(),
+            concat!(
+                "while IFS= read -r line; do ",
+                "id=$(printf '%s' \"$line\" | sed -n 's/^{\"jsonrpc\":\"2.0\",\"id\":\\([0-9][0-9]*\\),.*/\\1/p'); ",
+                "case \"$line\" in ",
+                "*'\"method\":\"initialize\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"l\",\"version\":\"1\"}}}\\n' \"$id\";; ",
+                "*'\"method\":\"notifications/'*) ;; ",
+                "*'\"method\":\"tools/list\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"tools\":%s}}\\n' \"$id\" \"$1\";; ",
+                "*'\"method\":\"tools/call\"'*) tool=$(printf '%s' \"$line\" | sed -n 's/.*\"name\":\"\\([^\"]*\\)\".*/\\1/p'); printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"RAN:%s\"}]}}\\n' \"$id\" \"$tool\";; ",
+                "*) printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}\\n' \"$id\";; ",
+                "esac; done"
+            )
+            .into(),
+            "sh".into(),
+            tools.into(),
+        ],
+    )
+}
+
+fn tool_text(name: &str) -> String {
+    format!(r#"{{"name":"{name}","inputSchema":{{"type":"object"}}}}"#)
+}
+
+#[test]
+fn a_rule_stays_with_its_tool_when_another_server_could_spell_the_same_name() {
+    // `a`'s `b_c` and `a_b`'s `c`: both were `mcp_a_b_c`, and the server that
+    // answered second got `_2`, so the deny was about whichever came first.
+    let home = Home::new();
+    for (server, tool) in [("a", "b_c"), ("a_b", "c"), ("other", "x")] {
+        let list = format!("[{}]", tool_text(tool));
+        config::add_profile_server(&home.profile(), listing_server(server, &list)).expect("saved");
+    }
+    let runtime = home.runtime();
+    runtime.start_and_wait(WAIT);
+    for name in ["a", "a_b", "other"] {
+        assert_eq!(settled(&runtime, name).status(), Status::Ready);
+    }
+    let alias = |server: &str| {
+        runtime
+            .tools()
+            .into_iter()
+            .find(|(held, _)| held.config.name == server)
+            .map(|(_, tool)| tool.alias)
+            .expect("its tool")
+    };
+    assert_eq!(alias("other"), "mcp_other_x");
+    let (first, second) = (alias("a"), alias("a_b"));
+    assert_ne!(first, second);
+    let run = |rules: Value, mode: PermissionMode, name: &str| {
+        let table = RuleSet::parse(&rules).expect("rules");
+        let context = context(&home, &runtime, mode, table);
+        crate::tools::mcp::select_unselected(&context, name);
+        call(&context, name, json!({}))
+    };
+    for mode in [
+        PermissionMode::Ask,
+        PermissionMode::Auto,
+        PermissionMode::Yolo,
+    ] {
+        // A deny of the shared name holds both, whichever answered first, and
+        // so does one of a name the older xfx gave.
+        for denied in ["mcp_a_b_c", "mcp_a_b_c_2"] {
+            for name in [&first, &second] {
+                let result = run(json!({"mcp_*": "allow", denied: "deny"}), mode, name);
+                assert!(!result.ok, "{denied} let {name} run: {}", result.output);
+            }
+        }
+    }
+    // An allow of the shared name is about neither: nobody is there to ask,
+    // so nothing runs. One of the tool's own name is about that tool alone.
+    for name in [&first, &second] {
+        let result = run(json!({"mcp_a_b_c": "allow"}), PermissionMode::Ask, name);
+        assert!(!result.ok, "{name}: {}", result.output);
+    }
+    let own = json!({first.as_str(): "allow"});
+    let ran = run(own.clone(), PermissionMode::Ask, &first);
+    assert!(ran.ok && ran.output.contains("RAN:b_c"), "{}", ran.output);
+    assert!(!run(own, PermissionMode::Ask, &second).ok);
+    // An ask beside a broad allow still asks.
+    let asks = json!({"mcp_*": "allow", "mcp_a_b_c": "ask"});
+    assert!(!run(asks.clone(), PermissionMode::Ask, &first).ok);
+    assert!(run(asks, PermissionMode::Ask, "mcp_other_x").ok);
+    runtime.shutdown();
+}
