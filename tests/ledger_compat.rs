@@ -414,10 +414,8 @@ fn the_ledger_builds_session_resumes_replays_and_appends_without_its_fields() {
     // prompt and every answer -- the rejected turn's too -- the cut turn
     // closed as a turn that ended early, then the new prompt.
     let body = gateway.requests()[0].json();
-    let sent: Vec<(String, String)> = body["prompt"]
-        .as_array()
-        .expect("a prompt array")
-        .iter()
+    let sent: Vec<(String, String)> = support::fake_gateway::conversation(&body)
+        .into_iter()
         .map(|message| {
             let text = match &message["content"] {
                 Value::String(text) => text.clone(),

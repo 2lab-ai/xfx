@@ -585,6 +585,16 @@ impl WorkHandle {
         self.status.read()
     }
 
+    /// The session the conversation is saved in, once it is: whose folder
+    /// keeps the composer's unsent text. The launch says a resumed one before
+    /// the runtime has published anything.
+    pub(crate) fn saved_session(&self) -> Option<SessionId> {
+        match &self.status.lock().status.session {
+            Some(ShellSession::Open { id, saved: true }) => SessionId::parse(id).ok(),
+            _ => None,
+        }
+    }
+
     /// What `/trace` reads of the runtime: the same snapshot, and the facts
     /// published beside it ([`TraceFacts`]). Never waits for the runtime.
     pub(crate) fn trace_facts(&self) -> (StatusSnapshot, TraceFacts) {
@@ -6419,6 +6429,7 @@ async fn one_turn(
             .expect("the conversation was just opened")
             .tools
             .scope(),
+        state.config.home(),
     );
     // The skills this workspace has now -- one added in another window is in
     // this prompt's catalog -- and the ones the prompt or its `$` tokens name,

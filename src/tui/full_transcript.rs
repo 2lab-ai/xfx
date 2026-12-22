@@ -68,8 +68,8 @@
 //!   `app_worker_runtime.zig:95-133`) has no counterpart: xfx's turn retries
 //!   without telling anything (`agent::machine`'s `wait_for_retry`).
 //! * The `* session:` record has no `system prompt:` or `skills:` line
-//!   ([`session_record`]): xfx assembles no system prompt at launch and has no
-//!   skill catalog.
+//!   ([`session_record`]): `/status` says how large the instructions are, and
+//!   xfx has no skill catalog at launch.
 //! * A change made before a resume has no diff: the log keeps what the model
 //!   was told, and the diff is handed to the screen alone
 //!   (`TurnJournal::change_made`), where upstream persists its file
@@ -182,10 +182,10 @@ const SESSION_TOOLS_SHOWN: usize = 8;
 /// The record of the session a fresh launch assembled
 /// (`writeSessionAssemblyBody`, `app_bootstrap_runtime.zig:61-111`).
 ///
-/// Only the lines xfx has a fact for. `system prompt:` is upstream's own
-/// prompt, which it omits when there is none, and xfx has none: its one
-/// system message is the workspace's `AGENTS.md`, read at each turn
-/// (`agent::machine`'s `with_context`), not assembled at launch. `skills:`
+/// Only the lines xfx has a fact for. `system prompt:` is the size of
+/// upstream's own text; what xfx says ahead of a conversation is read again at
+/// each turn (`crate::agent::instructions`), and `/status` says its size as it
+/// is, not as it was at launch. `skills:`
 /// counts upstream's skill catalog, and xfx has no catalog to count.
 /// `effort: auto` is upstream's word for an effort nobody chose -- what it
 /// writes for an app with no effort of its own (`:378-381`) -- and xfx sends

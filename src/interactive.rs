@@ -1274,9 +1274,11 @@ pub(crate) fn status_snapshot(
     conversation: Option<&Conversation>,
 ) -> StatusSnapshot {
     let facts = conversation.map(Conversation::facts).unwrap_or_default();
-    let mut snapshot = StatusSnapshot::new(config, crate::build_info(), facts);
-    snapshot.model = model.to_string();
-    snapshot
+    let config = RuntimeConfig {
+        model: model.to_string(),
+        ..config.clone()
+    };
+    StatusSnapshot::new(&config, crate::build_info(), facts)
 }
 
 /// Creates the session this shell records into, and the authority its tools run
@@ -1889,7 +1891,7 @@ async fn one_turn(
 ) -> io::Result<()> {
     // Project instructions are read now rather than remembered, so editing
     // `AGENTS.md` in another window takes effect on the next prompt.
-    let context = ProjectContext::discover(conversation.tools.scope());
+    let context = ProjectContext::discover(conversation.tools.scope(), config.home());
     conversation
         .recorder
         .commit(SessionEvent::ProjectContextRecorded {

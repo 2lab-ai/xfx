@@ -35,7 +35,9 @@
 //!
 //! | Slot | What it is | When it changes |
 //! |---|---|---|
-//! | static system/project | the project's instructions as of the turn's start | never, within a turn |
+//! | xfx's own text | how to work, the same for every session ([`super::instructions`]) | never |
+//! | static system/project | the user's and the project's instructions, the skills and the MCP servers as of the turn's start | never, within a turn |
+//! | context block | the folder, platform, date, branch, permission mode and model now | when one of them does |
 //! | transient overlay | instructions for a scope a tool call has just reached | grows before a target is admitted |
 //! | durable history | earlier turns, restored from a session | never, within a turn |
 //! | current user message | what was asked now | never |
@@ -44,7 +46,8 @@
 //! The order is load-bearing rather than cosmetic. The static prefix is never
 //! rewritten mid-turn, so a scope discovered at step three arrives as an
 //! *additional* message instead of silently editing something the model has
-//! already read.
+//! already read. The context block is the one part that says what is true now,
+//! so it stands after everything a provider's prompt cache should keep.
 
 use std::borrow::Cow;
 use std::io;
@@ -52,6 +55,7 @@ use std::path::PathBuf;
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
+use super::instructions::Context;
 use super::steering::Steering;
 use super::tokens::{self, Progress, Streamed};
 use crate::gateway::protocol::{
@@ -365,10 +369,15 @@ fn user_message(request: &TurnRequest, saved: Option<&std::path::Path>) -> Messa
 pub struct TurnMachine {
     request: TurnRequest,
     goal: Option<crate::goal::Goal>,
+    /// xfx's own text ([`super::instructions::base`]), which leads every
+    /// request of every turn: here rather than in what a caller adds, so a
+    /// resumed, compacted or cleared conversation cannot go without it.
+    base: String,
     /// The project's instructions, and the machinery to widen them when a tool
     /// call reaches a scope that has its own.
     context: ProjectContext,
-    /// The static system message: the project context as of the turn's start.
+    /// The static system message: the user's and the project's instructions as
+    /// of the turn's start.
     /// Empty when there is none.
     static_context: String,
     /// The configured MCP servers as they stood when the turn began
@@ -381,11 +390,12 @@ pub struct TurnMachine {
     /// its own message, so nothing already delivered is rewritten.
     overlay: Vec<String>,
     /// The skills catalog (`<available_skills>`), when there are skills: a
-    /// system message ahead of the project context, as upstream puts it in its
-    /// stable prefix ahead of the project rules (`crate::skills::catalog`).
+    /// system message after the instructions (`crate::skills::catalog`), where
+    /// upstream's stable prefix has it ahead of the project's rules. A skill is
+    /// added more often than a rule is changed.
     skills_catalog: String,
     /// The instructions of the skills this query named, whole: a system
-    /// message after the project context and before anything admitted mid-turn,
+    /// message after the context block and before anything admitted mid-turn,
     /// on every request of this turn and none after it -- upstream's
     /// per-request overlay (`crate::skills::invocation`).
     skills_explicit: String,
@@ -600,9 +610,11 @@ impl TurnMachine {
         let history = request.history.clone();
         let user = user_message(&request, None);
         let tools = Registry::builtin().advertisement_for(&request.tools);
+        let base = super::instructions::base(request.tools.bash_only() && !tools.is_empty());
         Self {
             request,
             goal: None,
+            base,
             context: ProjectContext::none(),
             static_context: String::new(),
             mcp_servers,
@@ -668,22 +680,24 @@ impl TurnMachine {
 
     /// The prompt as it currently stands, in wire order.
     pub fn messages(&self) -> Vec<Message> {
-        let mut messages = Vec::with_capacity(self.history.len() + self.suffix.len() + 5);
-        if !self.skills_catalog.is_empty() {
-            messages.push(Message::system(self.skills_catalog.clone()));
-        }
-        if !self.static_context.is_empty() {
-            messages.push(Message::system(self.static_context.clone()));
-        }
-        if !self.mcp_servers.is_empty() {
-            messages.push(Message::system(self.mcp_servers.clone()));
-        }
-        if !self.skills_explicit.is_empty() {
-            messages.push(Message::system(self.skills_explicit.clone()));
-        }
-        for overlay in &self.overlay {
-            messages.push(Message::system(overlay.clone()));
-        }
+        let mut messages = Vec::with_capacity(self.history.len() + self.suffix.len() + 8);
+        let tools = &self.request.tools;
+        let mode = tools.permissions().mode();
+        let now = Context::now(tools.scope().primary(), mode, &self.request.model).render();
+        let told = [
+            &self.base,
+            &self.static_context,
+            &self.skills_catalog,
+            &self.mcp_servers,
+            &now,
+            &self.skills_explicit,
+        ];
+        messages.extend(
+            told.into_iter()
+                .chain(&self.overlay)
+                .filter(|text| !text.is_empty())
+                .map(|text| Message::system(text.clone())),
+        );
         messages.extend(self.history.iter().cloned());
         if let Some(goal) = &self.goal {
             messages.push(Message::user(goal.context()));
@@ -2073,6 +2087,15 @@ mod tests {
         }
     }
 
+    /// What a request says after the instructions: the conversation's texts.
+    fn conversation(messages: &[Message]) -> Vec<String> {
+        messages
+            .iter()
+            .filter(|message| message.role != crate::gateway::protocol::Role::System)
+            .map(Message::text)
+            .collect()
+    }
+
     fn machine(tools: crate::tools::ToolContext) -> TurnMachine {
         TurnMachine::new(TurnRequest {
             images: Vec::new(),
@@ -2107,8 +2130,15 @@ mod tests {
         assert!(asked[0].2 && !asked[1].2, "{asked:?}");
         assert!(asked[1].0 < asked[0].0, "the rebuilt request is smaller");
         let sent = provider.asked.borrow();
-        assert_eq!(sent[0].messages[0].text(), "<compacted_conversation>");
-        assert_eq!(sent[0].messages[1].text(), "now");
+        assert_eq!(
+            conversation(&sent[0].messages),
+            ["<compacted_conversation>", "now"]
+        );
+        assert_eq!(
+            sent[0].messages[0].text(),
+            crate::agent::instructions::base(false),
+            "a compaction took xfx's own text"
+        );
         // A notes request is the turn's: it has a frame to write.
         assert!(turn.spent);
     }
@@ -2135,7 +2165,7 @@ mod tests {
         );
         assert_eq!(provider.asked.borrow().len(), 2);
         assert_eq!(
-            provider.asked.borrow()[1].messages[0].text(),
+            conversation(&provider.asked.borrow()[1].messages)[0],
             "<compacted_conversation>"
         );
     }
@@ -2369,7 +2399,7 @@ mod tests {
         assert!(asked[1].2 && !asked[2].2, "{asked:?}");
         let sent = provider.asked.borrow();
         assert_eq!(sent.len(), 1);
-        let texts: Vec<String> = sent[0].messages.iter().map(Message::text).collect();
+        let texts = conversation(&sent[0].messages);
         assert_eq!(texts[0], "<compacted_conversation>");
         assert_eq!(texts[1], "now");
         assert!(texts[2].contains("also this"), "{texts:?}");
@@ -2476,13 +2506,13 @@ mod tests {
             exchanges,
         };
         turn.compacted(compaction(1));
-        let texts: Vec<String> = turn.messages().iter().map(Message::text).collect();
+        let texts = conversation(&turn.messages());
         assert_eq!(texts[..3], ["<compacted_conversation>", "now", "also this"]);
-        assert_eq!(turn.messages().len(), 5);
+        assert_eq!(texts.len(), 5);
         turn.compacted(compaction(2));
-        assert_eq!(turn.messages().len(), 2);
+        assert_eq!(conversation(&turn.messages()).len(), 2);
         turn.compacted(compaction(0));
-        assert_eq!(turn.messages().len(), 7);
+        assert_eq!(conversation(&turn.messages()).len(), 7);
     }
 
     #[test]
@@ -2985,7 +3015,7 @@ mod tests {
         let does = (0..7).map(|_| Does::Reads("", 1)).collect();
         let ran = pursue(&mut log, "write the report", 0, vec![3], does).await;
         assert_eq!(
-            ran.asked[3].messages[0].text(),
+            conversation(&ran.asked[3].messages)[0],
             "<compacted_conversation>",
             "the fourth request was not compacted"
         );
@@ -3031,8 +3061,7 @@ mod tests {
             cancel: crate::gateway::CancelToken::new(),
             tools,
         });
-        assert_eq!(machine.messages().len(), 2);
-        assert_eq!(machine.messages()[1].text(), "now");
+        assert_eq!(conversation(&machine.messages()), ["before", "now"]);
         assert_eq!(machine.steps(), 0);
     }
 
@@ -3207,60 +3236,109 @@ mod tests {
     }
 
     #[test]
-    fn a_request_runs_static_then_overlay_then_history_then_user_then_suffix() {
+    fn a_request_runs_from_what_never_changes_to_what_was_just_said() {
         use crate::gateway::protocol::Role;
-        let (_dir, tools) = tools();
-        let mut machine = TurnMachine::new(TurnRequest {
-            images: Vec::new(),
-            model: "m".to_string(),
-            prompt: "now".to_string(),
-            history: vec![
-                Message::user("before"),
-                Message::assistant(Some("ok"), vec![]),
-            ],
-            max_steps: 4,
-            max_attempts: 1,
-            cancel: crate::gateway::CancelToken::new(),
-            tools,
-        });
-        machine.static_context = "STATIC".to_string();
+        let (dir, tools) = tools();
+        std::fs::create_dir(dir.path().join(".git")).expect(".git");
+        let head = dir.path().join(".git/HEAD");
+        std::fs::write(&head, "ref: refs/heads/one\n").expect("HEAD");
+        let mut machine = machine(tools);
+        machine.static_context = "RULES".to_string();
+        machine.skills_catalog = "SKILLS".to_string();
+        machine.mcp_servers = "SERVERS".to_string();
+        machine.skills_explicit = "NAMED SKILL".to_string();
         machine.overlay.push("OVERLAY".to_string());
         machine.suffix.push(Message::assistant(Some("mid"), vec![]));
 
-        let messages = machine.messages();
-        let roles: Vec<Role> = messages.iter().map(|message| message.role).collect();
-        assert_eq!(
-            roles,
+        let base = crate::agent::instructions::base(false);
+        let block = |messages: &[Message]| messages[4].text();
+        let first = machine.messages();
+        assert!(block(&first).contains("\ngit branch: one\n"), "{first:?}");
+        let expected = |block: String| {
             [
-                Role::System,
-                Role::System,
-                Role::User,
-                Role::Assistant,
-                Role::User,
-                Role::Assistant
+                (Role::System, base.clone()),
+                (Role::System, "RULES".to_string()),
+                (Role::System, "SKILLS".to_string()),
+                (Role::System, "SERVERS".to_string()),
+                (Role::System, block),
+                (Role::System, "NAMED SKILL".to_string()),
+                (Role::System, "OVERLAY".to_string()),
+                (Role::User, "before".to_string()),
+                (Role::Assistant, "BEFORE".to_string()),
+                (Role::User, "now".to_string()),
+                (Role::Assistant, "mid".to_string()),
             ]
+        };
+        let sent = |messages: &[Message]| -> Vec<(Role, String)> {
+            messages.iter().map(|m| (m.role, m.text())).collect()
+        };
+        assert_eq!(sent(&first), expected(block(&first)));
+
+        // The branch and the mode change while the turn runs: the next request
+        // says so in the block, and nothing before it moves by a byte.
+        std::fs::write(&head, "ref: refs/heads/two\n").expect("HEAD");
+        machine
+            .request
+            .tools
+            .permissions()
+            .set_mode(crate::permission::PermissionMode::Yolo);
+        let second = machine.messages();
+        assert!(
+            block(&second).contains("\ngit branch: two\n")
+                && block(&second).contains("\npermission mode: full access ("),
+            "{second:?}"
         );
-        assert_eq!(messages[0].text(), "STATIC");
-        assert_eq!(messages[1].text(), "OVERLAY");
-        assert_eq!(messages[4].text(), "now");
-        assert_eq!(messages[5].text(), "mid");
+        assert_eq!(sent(&second), expected(block(&second)));
     }
 
     #[test]
-    fn a_machine_without_project_context_sends_no_system_message() {
-        let (_dir, tools) = tools();
-        let machine = TurnMachine::new(TurnRequest {
-            images: Vec::new(),
-            model: "m".to_string(),
-            prompt: "now".to_string(),
-            history: Vec::new(),
-            max_steps: 1,
-            max_attempts: 1,
-            cancel: crate::gateway::CancelToken::new(),
-            tools,
-        })
-        .with_context(crate::workspace::ProjectContext::none());
-        assert_eq!(machine.messages().len(), 1);
+    fn a_request_with_nothing_to_add_still_says_what_xfx_is_and_where_it_works() {
+        let (dir, tools) = tools();
+        let machine = machine(tools).with_context(crate::workspace::ProjectContext::none());
+        let sent = machine.messages();
+        assert_eq!(sent[0].text(), crate::agent::instructions::base(false));
+        let folder = dir.path().canonicalize().expect("a folder");
+        assert!(
+            sent[1]
+                .text()
+                .contains(&format!("\nfolder: {}\n", folder.display())),
+            "{sent:?}"
+        );
+        assert_eq!(conversation(&sent[2..]), ["before", "BEFORE", "now"]);
+
+        // They are part of what compaction measures, on the side it cannot
+        // shrink: a request with no tools to count has at least their size,
+        // as the body spells them, in its fixed part.
+        let mut request = machine.completion_request();
+        request.tools.clear();
+        let said: usize = sent[..2]
+            .iter()
+            .map(|message| serde_json::to_string(&message.text()).expect("a string"))
+            .map(|text| crate::agent::compact::text_tokens(&text))
+            .sum();
+        let fixed = measure(&request).fixed.expect("built").text_tokens;
+        assert!(said > 500 && fixed >= said, "{fixed} of {said}");
+    }
+
+    #[test]
+    fn a_bash_only_turn_whose_one_tool_is_refused_is_not_told_it_has_it() {
+        use crate::permission::{
+            ConfiguredRule, PermissionMode, PermissionSession, RuleAction, RuleSet,
+        };
+        let (_dir, context) = tools();
+        let context = context.with_bash_only(true);
+        assert_eq!(
+            machine(context.clone()).messages()[0].text(),
+            crate::agent::instructions::base(true)
+        );
+        let denied =
+            context.with_permissions(PermissionSession::new(PermissionMode::Ask).with_rules(
+                RuleSet::new(vec![ConfiguredRule::new("shell", "*", RuleAction::Deny)]),
+            ));
+        assert_eq!(
+            machine(denied).messages()[0].text(),
+            crate::agent::instructions::base(false)
+        );
     }
 
     #[test]

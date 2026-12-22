@@ -1596,3 +1596,12 @@ snaps = ["*"]
 fx_row = '^[»!✗✓i⊘] '
 xfx_row = '^[*⚠!✗✓i⊘] '
 why = "A notice leads with a bold mark in its tone's colour, `»` where it was `*` and `!` where it was `⚠`, and its topic follows in the same colour at normal weight (src/core/shared/types.zig:81-90@1790ba8e6). xfx draws v0.0.20's marks and a bold topic."
+
+[[cause]]
+id = "status-panel-instructions"
+kind = "decision"
+owner = "user decision /status Instructions row: keep it as a lasting difference or drop it"
+scenarios = ["*"]
+snaps = ["*"]
+xfx_row = '^  Instructions {6}~\d+ tokens'
+why = "xfx's /status panel says how large the instructions ahead of the conversation are, which fx's has not (docs/parity.md, `/status`; .prd/08-v1.md, Base instructions). The row stands after Session grants, so the rows under it stand one lower."
