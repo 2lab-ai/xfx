@@ -1,4 +1,4 @@
 [
-  {"tool": {"name": "terminal", "input": {"action": "exec", "command": "echo started; sleep 130"}}},
+  {"tool": {"name": "terminal", "input": {"action": "exec", "command": "echo started; sleep 5", "yield_time_ms": 30000, "timeout_ms": 1000}}},
   {"delayMs": 100, "chunks": ["Done."]}
 ]

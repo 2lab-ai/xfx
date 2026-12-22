@@ -3608,29 +3608,35 @@ fn create_folder_refuses_a_path_whose_parent_is_a_file() {
 // terminal
 // ---------------------------------------------------------------------------
 
+/// The claim moved with `wait` and `stop`: a command can outlast its call, and
+/// there is still no terminal to type into, no screen to read and no lease.
 #[test]
-fn terminal_advertises_exec_and_no_durable_action() {
+fn terminal_advertises_three_actions_and_no_way_into_a_running_command() {
     let spec = Registry::builtin()
         .spec("terminal")
         .expect("terminal is advertised");
     let schema = spec.advertisement();
+    let properties = &schema["inputSchema"]["properties"];
     assert_eq!(
-        schema["inputSchema"]["properties"]["action"]["enum"],
-        json!(["exec"])
+        properties["action"]["enum"],
+        json!(["exec", "wait", "stop"])
+    );
+    let mut fields: Vec<&String> = properties.as_object().expect("fields").keys().collect();
+    fields.sort();
+    assert_eq!(
+        fields,
+        [
+            "action",
+            "command",
+            "cwd",
+            "force",
+            "session_id",
+            "timeout_ms",
+            "yield_time_ms"
+        ]
     );
     let rendered = schema.to_string();
-    for durable in [
-        "start",
-        "session_id",
-        "monitor",
-        "resize",
-        "signal",
-        "close",
-        "wait",
-        "screen",
-        "lease",
-        "background",
-    ] {
+    for durable in ["monitor", "resize", "signal", "screen", "lease"] {
         assert!(
             !rendered.contains(durable),
             "the terminal schema mentions the durable surface `{durable}`: {rendered}"
@@ -3791,19 +3797,13 @@ fn the_command_xfx_echoes_back_cannot_close_the_tag_it_is_quoted_in() {
 #[test]
 fn a_command_past_its_deadline_is_killed_at_once_and_the_screen_says_it_timed_out() {
     let tree = Tree::new();
-    let context = context_with_limits(
-        &tree,
-        PermissionMode::Yolo,
-        ToolLimits {
-            command_timeout_ms: 300,
-            ..ToolLimits::default()
-        },
-    );
+    let context = context(&tree, PermissionMode::Yolo);
     let started = Instant::now();
     let result = call(
         &context,
         "terminal",
-        json!({ "action": "exec", "command": "trap '' TERM; echo started; sleep 30 & wait" }),
+        json!({ "action": "exec", "command": "trap '' TERM; echo started; sleep 30 & wait",
+            "timeout_ms": 300 }),
     );
     // No grace: a command that ignores `SIGTERM` is gone as soon as one that
     // does not.
@@ -3827,19 +3827,12 @@ fn a_command_past_its_deadline_is_killed_at_once_and_the_screen_says_it_timed_ou
 #[test]
 fn terminal_kills_a_command_that_outruns_its_timeout() {
     let tree = Tree::new();
-    let context = context_with_limits(
-        &tree,
-        PermissionMode::Yolo,
-        ToolLimits {
-            command_timeout_ms: 200,
-            ..ToolLimits::default()
-        },
-    );
+    let context = context(&tree, PermissionMode::Yolo);
     let started = Instant::now();
     let refusal = fails(
         &context,
         "terminal",
-        json!({ "action": "exec", "command": "sleep 30" }),
+        json!({ "action": "exec", "command": "sleep 30", "timeout_ms": 200 }),
     );
     assert!(refusal.contains("timed out"), "{refusal}");
     assert!(
@@ -4113,19 +4106,12 @@ fn a_timeout_kills_the_whole_process_group_and_not_only_the_child() {
     // The shell forks, so killing the process xfx spawned leaves the two sleeps
     // alive and holding the pipe. Only a group kill ends them.
     let tree = Tree::new();
-    let context = context_with_limits(
-        &tree,
-        PermissionMode::Yolo,
-        ToolLimits {
-            command_timeout_ms: 200,
-            ..ToolLimits::default()
-        },
-    );
+    let context = context(&tree, PermissionMode::Yolo);
     let started = Instant::now();
     let refusal = fails(
         &context,
         "terminal",
-        json!({ "action": "exec", "command": "sleep 30 & sleep 30" }),
+        json!({ "action": "exec", "command": "sleep 30 & sleep 30", "timeout_ms": 200 }),
     );
     assert!(refusal.contains("timed out"), "{refusal}");
     // The discriminator. If only the forked shell had been killed, the two
@@ -4140,6 +4126,378 @@ fn a_timeout_kills_the_whole_process_group_and_not_only_the_child() {
         "the timeout took {:?}",
         started.elapsed()
     );
+}
+
+/// The id a result gave a command that was still running.
+fn session_id(output: &str) -> String {
+    let (_, rest) = output
+        .split_once("<session_id>")
+        .unwrap_or_else(|| panic!("no session id in {output}"));
+    rest.split_once("</session_id>").expect("its end").0.into()
+}
+
+/// One stream of a result, as the model reads it.
+fn stream<'o>(output: &'o str, name: &str) -> &'o str {
+    let (_, rest) = output
+        .split_once(&format!("<{name}>\n"))
+        .unwrap_or_else(|| panic!("no {name} in {output}"));
+    rest.split_once(&format!("</{name}>")).expect("its end").0
+}
+
+fn wait(context: &ToolContext, id: &str) -> xfx::tools::ToolResult {
+    call(
+        context,
+        "terminal",
+        json!({ "action": "wait", "session_id": id, "yield_time_ms": 60_000 }),
+    )
+}
+
+/// Whether `pid` runs, asked until it does not for ten seconds at most.
+fn is_gone(pid: &str) -> bool {
+    let pid = pid.trim().parse().expect("a pid");
+    let pid = rustix::process::Pid::from_raw(pid).expect("a pid");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while rustix::process::test_kill_process(pid).is_ok() {
+        if Instant::now() >= deadline {
+            let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    true
+}
+
+#[test]
+fn a_command_that_outlasts_its_call_goes_on_and_each_result_has_only_what_is_new() {
+    let tree = Tree::new();
+    let context = context(&tree, PermissionMode::Yolo);
+    // It goes on when the case says so, and not on a clock.
+    let started = Instant::now();
+    let first = succeeds(
+        &context,
+        "terminal",
+        json!({ "action": "exec", "yield_time_ms": 1500, "command":
+            "echo one; echo oops >&2; until [ -e go ]; do sleep 0.02; done; echo two; exit 3" }),
+    );
+    assert!(started.elapsed() >= Duration::from_millis(1500));
+    assert_eq!(stream(&first, "stdout"), "one\n", "{first}");
+    assert_eq!(stream(&first, "stderr"), "oops\n", "{first}");
+    assert!(first.contains("the command is still running"), "{first}");
+    assert!(!first.contains("<exit_code>"), "{first}");
+    let id = session_id(&first);
+
+    // Two looks at a quiet command are two answers: a goal counts the same
+    // answer to the same call as no progress.
+    let quiet = json!({ "action": "wait", "session_id": id, "yield_time_ms": 20 });
+    let looks = [(); 2].map(|()| succeeds(&context, "terminal", quiet.clone()));
+    assert_eq!(stream(&looks[0], "stdout"), "", "{looks:?}");
+    assert_ne!(looks[0], looks[1]);
+    assert_eq!(session_id(&looks[1]), id);
+
+    tree.write("go", "");
+    let last = wait(&context, &id);
+    assert!(last.ok, "{last:?}");
+    assert_eq!(stream(&last.output, "stdout"), "two\n", "{}", last.output);
+    assert_eq!(stream(&last.output, "stderr"), "", "{}", last.output);
+    assert!(
+        last.output.contains("<exit_code>3</exit_code>"),
+        "{}",
+        last.output
+    );
+    assert!(!last.output.contains("<session_id>"), "{}", last.output);
+
+    // Its end has been told, so there is nothing left to ask about.
+    let gone = wait(&context, &id);
+    assert!(!gone.ok, "{gone:?}");
+    assert!(
+        gone.output
+            .starts_with(&format!("terminal knows no running command `{id}`"))
+            && gone.output.ends_with("No command is running."),
+        "{}",
+        gone.output
+    );
+}
+
+#[test]
+fn a_command_that_ended_while_nobody_waited_is_told_whole_by_the_next_wait() {
+    let tree = Tree::new();
+    let context = context(&tree, PermissionMode::Yolo);
+    let first = succeeds(
+        &context,
+        "terminal",
+        json!({ "action": "exec", "command": "echo done; echo > ended", "yield_time_ms": 0 }),
+    );
+    let deadline = Instant::now() + START_PATIENCE;
+    while !tree.root().join("ended").exists() {
+        assert!(Instant::now() < deadline, "the command never ran");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let last = wait(&context, &session_id(&first)).output;
+    let printed = format!("{}{}", stream(&first, "stdout"), stream(&last, "stdout"));
+    assert_eq!(printed, "done\n");
+    assert!(last.contains("<exit_code>0</exit_code>"), "{last}");
+}
+
+#[test]
+fn what_a_running_command_prints_is_held_to_its_bound_between_looks() {
+    let tree = Tree::new();
+    let context = context_with_limits(
+        &tree,
+        PermissionMode::Yolo,
+        ToolLimits {
+            max_command_output_bytes: 4096,
+            ..ToolLimits::default()
+        },
+    );
+    let first = succeeds(
+        &context,
+        "terminal",
+        json!({ "action": "exec", "yield_time_ms": 0,
+            "command": "seq 1 40000; echo > printed; until [ -e go ]; do sleep 0.02; done; echo last" }),
+    );
+    let id = session_id(&first);
+    let deadline = Instant::now() + START_PATIENCE;
+    while !tree.root().join("printed").exists() {
+        assert!(Instant::now() < deadline, "the command never printed");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let look = succeeds(
+        &context,
+        "terminal",
+        json!({ "action": "wait", "session_id": id, "yield_time_ms": 200 }),
+    );
+    // Both ends, and what is between them counted.
+    assert!(look.contains(" bytes truncated ...]"), "{look}");
+    assert!(stream(&look, "stdout").ends_with("\n40000\n"), "{look}");
+    assert!(look.len() < 8192, "{} bytes", look.len());
+    tree.write("go", "");
+    let last = wait(&context, &id).output;
+    assert_eq!(stream(&last, "stdout"), "last\n", "{last}");
+}
+
+#[test]
+fn a_command_is_decided_once_and_a_wait_or_a_stop_never_asks() {
+    let tree = Tree::new();
+    let prompter = ScriptedPrompter::new(vec![ApprovalAnswer::Once]);
+    let context = context_with_prompter(&tree, PermissionMode::Ask, prompter.clone());
+    let started = succeeds(
+        &context,
+        "terminal",
+        json!({ "action": "exec", "command": "echo a; sleep 30", "yield_time_ms": 500 }),
+    );
+    let id = session_id(&started);
+    succeeds(
+        &context,
+        "terminal",
+        json!({ "action": "wait", "session_id": id, "yield_time_ms": 0 }),
+    );
+    let stopped = call(
+        &context,
+        "terminal",
+        json!({ "action": "stop", "session_id": id }),
+    );
+    assert!(stopped.ok, "{stopped:?}");
+    assert!(
+        stopped.output.contains("<signal>15</signal>"),
+        "{}",
+        stopped.output
+    );
+    assert_eq!(stopped.detail.as_ref(), "echo a; sleep 30 (stopped)");
+    assert_eq!(prompter.asked().len(), 1, "{:?}", prompter.asked());
+}
+
+#[test]
+fn a_stop_asks_first_and_force_does_not_and_both_take_the_whole_group() {
+    for (force, ending) in [
+        (false, "<exit_code>7</exit_code>"),
+        (true, "<signal>9</signal>"),
+    ] {
+        let tree = Tree::new();
+        let context = context(&tree, PermissionMode::Yolo);
+        let started = succeeds(
+            &context,
+            "terminal",
+            json!({ "action": "exec", "yield_time_ms": 0, "command":
+                "trap 'echo asked; exit 7' TERM; (trap '' TERM; sleep 30 & echo $! > other.pid; wait) & \
+                 until [ -s other.pid ]; do sleep 0.02; done; echo > ready; wait" }),
+        );
+        let deadline = Instant::now() + START_PATIENCE;
+        while !tree.root().join("ready").exists() {
+            assert!(Instant::now() < deadline, "the command never started");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let stopped = succeeds(
+            &context,
+            "terminal",
+            json!({ "action": "stop", "session_id": session_id(&started), "force": force }),
+        );
+        assert!(stopped.contains(ending), "force {force}: {stopped}");
+        let asked = if force { "" } else { "asked\n" };
+        assert_eq!(stream(&stopped, "stdout"), asked, "{stopped}");
+        let other = fs::read_to_string(tree.root().join("other.pid")).expect("a pid");
+        assert!(
+            is_gone(&other),
+            "force {force}: a process outlived the stop"
+        );
+    }
+}
+
+#[test]
+fn a_cancelled_wait_stops_the_command_it_waits_for_and_no_other() {
+    let tree = Tree::new();
+    let cancel = CancelToken::new();
+    let context = ToolContext::new(AccessScope::primary_only(tree.root()).expect("root"))
+        .with_permissions(session(PermissionMode::Yolo))
+        .with_cancel(cancel.clone());
+    let [waited, other] = ["waited", "other"].map(|name| {
+        let started = succeeds(
+            &context,
+            "terminal",
+            json!({ "action": "exec", "yield_time_ms": 0,
+                "command": format!("echo $$ > {name}.pid; sleep 30") }),
+        );
+        let file = tree.root().join(format!("{name}.pid"));
+        let deadline = Instant::now() + START_PATIENCE;
+        while fs::read_to_string(&file).unwrap_or_default().is_empty() {
+            assert!(Instant::now() < deadline, "the command never started");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        (
+            session_id(&started),
+            fs::read_to_string(&file).expect("a pid"),
+        )
+    });
+    let stopper = std::thread::spawn({
+        let cancel = cancel.clone();
+        move || {
+            std::thread::sleep(Duration::from_millis(200));
+            cancel.cancel();
+        }
+    });
+    let result = wait(&context, &waited.0);
+    stopper.join().expect("the stopper");
+    assert_eq!(result.output, "aborted by user");
+    assert!(is_gone(&waited.1), "the command went on");
+
+    // The next turn: the other one is still there to be waited for.
+    cancel.reset();
+    let look = succeeds(
+        &context,
+        "terminal",
+        json!({ "action": "wait", "session_id": other.0, "yield_time_ms": 0 }),
+    );
+    assert_eq!(session_id(&look), other.0);
+    assert!(!wait(&context, &waited.0).ok);
+    // And it ends with the conversation, which is this context.
+    drop(context);
+    assert!(is_gone(&other.1), "the command outlived its conversation");
+}
+
+#[test]
+fn an_id_from_another_session_is_refused_in_words_that_name_this_ones_commands() {
+    let tree = Tree::new();
+    let (here, there) = (
+        context(&tree, PermissionMode::Yolo),
+        context(&tree, PermissionMode::Yolo),
+    );
+    let [mine, theirs] = [&here, &there].map(|context| {
+        session_id(&succeeds(
+            context,
+            "terminal",
+            json!({ "action": "exec", "command": "sleep 30", "yield_time_ms": 0 }),
+        ))
+    });
+    assert_ne!(
+        mine, theirs,
+        "a resumed history must not name a new command"
+    );
+    for action in ["wait", "stop"] {
+        let refused = fails(
+            &here,
+            "terminal",
+            json!({ "action": action, "session_id": theirs }),
+        );
+        assert!(refused.contains("belongs to another session"), "{refused}");
+        assert!(
+            refused.ends_with(&format!("Commands of this session: {mine} `sleep 30`.")),
+            "{refused}"
+        );
+    }
+    let still = json!({ "action": "wait", "session_id": theirs, "yield_time_ms": 0 });
+    assert_eq!(session_id(&succeeds(&there, "terminal", still)), theirs);
+}
+
+#[test]
+fn a_deadline_is_kept_while_nobody_waits_and_there_is_none_unless_asked_for() {
+    let tree = Tree::new();
+    let context = context(&tree, PermissionMode::Yolo);
+    let started = succeeds(
+        &context,
+        "terminal",
+        json!({ "action": "exec", "command": "echo $$ > it.pid; echo up; sleep 30",
+            "yield_time_ms": 0, "timeout_ms": 1500 }),
+    );
+    let file = tree.root().join("it.pid");
+    let deadline = Instant::now() + START_PATIENCE;
+    while fs::read_to_string(&file).unwrap_or_default().is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        is_gone(&fs::read_to_string(&file).expect("a pid")),
+        "nobody asked, and it ran past its deadline"
+    );
+    let result = wait(&context, &session_id(&started));
+    assert!(!result.ok, "{result:?}");
+    assert!(
+        result
+            .output
+            .contains("ran longer than 1500 ms and was killed"),
+        "{}",
+        result.output
+    );
+}
+
+#[test]
+fn a_command_past_the_most_at_once_is_refused_before_anyone_is_asked() {
+    let tree = Tree::new();
+    let prompter = ScriptedPrompter::new(vec![ApprovalAnswer::Once; 16]);
+    let context = context_with_prompter(&tree, PermissionMode::Ask, prompter.clone());
+    let exec = json!({ "action": "exec", "command": "sleep 30", "yield_time_ms": 0 });
+    let ids: Vec<String> = (0..16)
+        .map(|_| session_id(&succeeds(&context, "terminal", exec.clone())))
+        .collect();
+    let refused = fails(&context, "terminal", exec.clone());
+    assert!(
+        refused.starts_with("terminal did not start the command: 16 commands are already running"),
+        "{refused}"
+    );
+    assert!(ids.iter().all(|id| refused.contains(id)), "{refused}");
+    assert_eq!(prompter.asked().len(), 16);
+    // One that ended makes room.
+    succeeds(
+        &context,
+        "terminal",
+        json!({ "action": "stop", "session_id": ids[0], "force": true }),
+    );
+    fails(&context, "terminal", exec);
+    assert_eq!(prompter.asked().len(), 17, "there is room, so it is asked");
+}
+
+#[test]
+fn what_a_command_left_in_the_background_ends_with_it() {
+    let tree = Tree::new();
+    let context = context(&tree, PermissionMode::Yolo);
+    for job in ["sleep 30", "nohup sleep 30"] {
+        let output = succeeds(
+            &context,
+            "terminal",
+            json!({ "action": "exec", "command":
+                format!("{job} > job.log 2>&1 < /dev/null & echo $! > job.pid") }),
+        );
+        assert!(output.contains("<exit_code>0</exit_code>"), "{output}");
+        let pid = fs::read_to_string(tree.root().join("job.pid")).expect("a pid");
+        assert!(is_gone(&pid), "`{job}` outlived its command");
+    }
 }
 
 /// Every process whose whole argv is `sleep <tag>`, with the process group it

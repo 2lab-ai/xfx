@@ -1529,6 +1529,8 @@ pub(crate) struct Shell {
     /// ([`statusline::McpStatus`]): rebuilt from the runtime by
     /// [`Self::settle_band`], cleared by a prompt sent ([`Self::send`]).
     mcp_status: statusline::McpStatus,
+    /// What it says of commands that go on after their call.
+    running_commands: super::running_commands::RunningCommands,
     /// What a setting just changed is now, at the right of the status line for
     /// a few seconds ([`super::status_note`]).
     status_note: Option<super::status_note::StatusNote>,
@@ -2823,6 +2825,7 @@ impl Shell {
             mcp_menu: None,
             mcp_enter: McpEnters::default(),
             mcp_status: statusline::McpStatus::default(),
+            running_commands: super::running_commands::RunningCommands::default(),
             status_note: None,
             rule_confirm: None,
             workspace_identity: {
@@ -3473,6 +3476,30 @@ impl Shell {
                 }
                 None => return INTERRUPT_ARMED_ALONE.to_string(),
             }
+        }
+        // Beside the whole row, or not at all; only the workspace gives way,
+        // which is cut to whatever room there is.
+        let beside = if self.interrupt_armed
+            || self.escape_armed
+            || self.warning_shown().is_some()
+            || self.modal()
+        {
+            None
+        } else {
+            let alone = Hint {
+                right: None,
+                workspace: None,
+                ..hint.clone()
+            };
+            let left = usize::from(super::wrap::width(&hint::row(&alone, cols)));
+            let room = usize::from(cols).saturating_sub(left + 1);
+            self.running_commands.beside(hint.right, room)
+        };
+        if let Some(beside) = &beside {
+            if hint.right.is_none() {
+                hint.right_style = cue_style.as_str();
+            }
+            hint.right = Some(beside);
         }
         hint::row(&hint, cols)
     }
@@ -11741,6 +11768,10 @@ impl Shell {
             if !self.mcp_status.text().is_empty() {
                 self.status_note = None;
             }
+            self.render.request(Reason::Footer);
+        }
+        let live = || self.work.running_commands();
+        if self.running_commands.refresh(now, live) {
             self.render.request(Reason::Footer);
         }
         // And what the Gateway said to a `/credits`.
