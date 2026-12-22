@@ -65265,4 +65265,121 @@ mod tests {
             assert_eq!(shell.editor.text(), back, "{delta:?} {stop}");
         }
     }
+
+    // -- leaving a menu -----------------------------------------------------
+
+    /// Every menu a command opens, whether it is up, and whether what is
+    /// typed over it is its search.
+    const LEFT_MENUS: [(&str, IsOpen, bool); 13] = [
+        ("/help", |shell| shell.help_menu.is_some(), true),
+        ("/settings", |shell| shell.settings_menu.is_some(), true),
+        ("/model", |shell| shell.model_menu.is_some(), true),
+        ("/resume", |shell| shell.sessions.is_some(), true),
+        ("/skills", |shell| shell.skills_menu.is_some(), true),
+        ("/effort", |shell| shell.effort_menu.is_some(), true),
+        ("/usage", |shell| shell.usage_menu.is_some(), true),
+        ("/mcp", |shell| shell.mcp_menu.is_some(), true),
+        ("/fork", |shell| shell.fork_menu.is_some(), false),
+        ("/status", |shell| shell.info_panel.is_some(), false),
+        ("/permissions", |shell| shell.info_panel.is_some(), false),
+        ("/statusline", |shell| shell.statusline_menu.is_some(), false),
+        ("/workspace", |shell| shell.workspace_menu.is_some(), false),
+    ];
+
+    /// `command` typed after a picture's badge, and its menu open.
+    fn over_a_picture(command: &str, open: IsOpen) -> Skilled {
+        let mut skilled = skilled();
+        let shell: &mut Fixture = &mut skilled;
+        std::fs::write(
+            shell.workspace.join("shot.png"),
+            crate::image::fixture::SHOT_PNG,
+        )
+        .expect("shot");
+        shell.apply(UiEvent::CatalogLoaded {
+            due: CatalogDue::at(catalog_now() + crate::provider::model::REFRESH_INTERVAL),
+            provider: ProviderId::Gateway,
+            entries: harness_rows(),
+        });
+        shell.model = "openai/gpt-6-astra".to_string();
+        shell.route_bytes(b"/image shot.png\r");
+        assert_eq!(attached_ids(shell), [1]);
+        shell.route_bytes(format!("{command}\r").as_bytes());
+        match command {
+            "/skills" => skills_landed(shell),
+            "/fork" => shell.apply(UiEvent::ForkPoints(ForkPoints::Points(three_points()))),
+            _ => {}
+        }
+        taken_up(shell);
+        assert!(open(shell), "{command} opened nothing");
+        shell.settle_band(Instant::now());
+        skilled
+    }
+
+    /// The composer holds the picture again, and nothing was sent or left.
+    fn picture_is_back(shell: &mut Fixture, what: &str) {
+        shell.settle_band(Instant::now());
+        assert_eq!(shell.editor.text(), "[Image 1] ", "{what}");
+        assert_eq!(attached_ids(shell), [1], "{what}");
+        assert!(!shell.leaving(), "{what}: xfx left");
+        assert!(!shell.exit_armed, "{what}: the next Ctrl-C leaves");
+        assert!(shell.sent.try_recv().is_err(), "{what}: something was sent");
+    }
+
+    #[test]
+    fn a_key_that_closes_a_menu_gives_the_pictures_back_and_never_leaves() {
+        for (command, open, _) in LEFT_MENUS {
+            for (key, name) in [(0x1b, "Escape"), (0x03, "Ctrl-C"), (0x04, "Ctrl-D")] {
+                let what = format!("{name} over {command}");
+                let mut skilled = over_a_picture(command, open);
+                if key == 0x1b {
+                    escape(&mut skilled);
+                } else {
+                    skilled.route_bytes(&[key]);
+                }
+                assert!(!open(&skilled), "{what}: the menu stayed");
+                picture_is_back(&mut skilled, &what);
+            }
+        }
+    }
+
+    #[test]
+    fn a_menus_search_starts_empty_and_goes_with_the_menu() {
+        for (command, open, searches) in LEFT_MENUS {
+            if !searches {
+                continue;
+            }
+            for (key, name) in [(0x1b, "Escape"), (0x03, "Ctrl-C"), (0x04, "Ctrl-D")] {
+                let what = format!("{name} over a search in {command}");
+                let mut skilled = over_a_picture(command, open);
+                assert_eq!(skilled.editor.text(), "", "{what}: it starts empty");
+                skilled.route_bytes(b"zz");
+                assert_eq!(skilled.editor.text(), "zz", "{what}: the composer is it");
+                if key == 0x1b {
+                    escape(&mut skilled);
+                } else {
+                    skilled.route_bytes(&[key]);
+                }
+                match (name, command) {
+                    // `/usage` gives its search up first (`exitUsageMenuIfActive`).
+                    ("Ctrl-C", "/usage") => {
+                        assert!(open(&skilled), "{what}");
+                        assert_eq!(skilled.editor.text(), "", "{what}");
+                        skilled.route_bytes(&[key]);
+                    }
+                    // Over a typed search Ctrl-D is the forward delete, but in
+                    // `/effort` (`ctrlDComposerMenu`).
+                    ("Ctrl-D", command) if command != "/effort" => {
+                        assert!(open(&skilled), "{what}");
+                        assert_eq!(skilled.editor.text(), "zz", "{what}");
+                        skilled.route_bytes(b"\x01\x04");
+                        assert_eq!(skilled.editor.text(), "z", "{what}");
+                        skilled.route_bytes(b"\x04\x04");
+                    }
+                    _ => {}
+                }
+                assert!(!open(&skilled), "{what}: the menu stayed");
+                picture_is_back(&mut skilled, &what);
+            }
+        }
+    }
 }

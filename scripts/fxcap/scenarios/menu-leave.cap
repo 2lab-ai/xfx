@@ -46,8 +46,7 @@ wait 0.8
 key C-c
 wait 0.5
 snap settings-cc
-type /model
-key Enter
+key C-p
 wait 1.5
 type gpt
 wait 0.4
@@ -55,6 +54,12 @@ snap model
 key Escape
 wait 0.5
 snap model-esc
+type /skills
+key Enter
+wait 1.5
+key C-c
+wait 0.5
+snap skills-cc
 type /resume
 key Enter
 wait 1
@@ -88,12 +93,6 @@ wait 1
 key C-d
 wait 0.5
 snap mcp-cd
-type /status
-key Enter
-wait 0.8
-key C-c
-wait 0.5
-snap status-cc
-key Escape
+key C-u
 wait 0.5
 snap end
