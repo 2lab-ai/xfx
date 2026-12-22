@@ -1752,15 +1752,20 @@ mod tests {
     #[test]
     fn the_hint_row_is_upstreams_widest_key_help_that_fits() {
         assert_eq!(
-            key_help(120),
+            key_help(false, 120),
             "\u{2191}\u{2193} navigate     tab category     \u{2190}\u{2192} change     esc close"
         );
         assert_eq!(
-            key_help(50),
+            key_help(false, 50),
             "\u{2191}\u{2193} navigate  tab category  \u{2190}\u{2192} change  esc close"
         );
-        assert_eq!(key_help(30), "tab category  \u{2190}\u{2192} change  esc");
-        assert_eq!(key_help(5), "tab \u{2190}\u{2192} esc");
+        assert_eq!(key_help(false, 30), "tab category  \u{2190}\u{2192} change  esc");
+        assert_eq!(key_help(false, 5), "tab \u{2190}\u{2192} esc");
+        // With the list of models open, Tab is its provider tab's.
+        assert_eq!(
+            key_help(true, 120),
+            "\u{2191}\u{2193} navigate     tab provider     \u{2190}\u{2192} change     esc close"
+        );
     }
 
     #[test]

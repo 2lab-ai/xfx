@@ -33,7 +33,6 @@
 //! character a terminal would obey.
 
 use super::input::Action;
-use super::picker::cells;
 use super::theme::Palette;
 
 /// The most rows one prompt is shown in (`max_message_layout_rows`,

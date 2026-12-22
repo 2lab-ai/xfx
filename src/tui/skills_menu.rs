@@ -8,7 +8,7 @@ use crate::skills::{Skill, Source};
 
 use super::fuzzy_match::{self, Field, Ranking};
 use super::menu_frame::{Frame, Layout};
-use super::picker::{cells, edge_start};
+use super::picker::edge_start;
 use super::theme::Palette;
 
 /// The most rows the menu is given: six skills under a header and a gap
@@ -465,9 +465,15 @@ mod tests {
         assert!(painted[2].starts_with(&format!("{}  demo", PALETTE.subtitle())));
         assert!(painted[3].starts_with(&format!("{}  release-notes", PALETTE.dim())));
         assert_eq!(
-            key_help(120),
+            menu.key_help(120),
             "\u{2191}\u{2193} navigate     tab source     enter use     esc close"
         );
+        // Only keys that do something, as `/model`'s (v0.0.21).
+        let mut menu = SkillsMenu::open(captured(), Origin::Command, None, "");
+        assert!(menu.sync("no-such-skill"));
+        assert_eq!(menu.key_help(120), "tab source     esc close");
+        let none = SkillsMenu::open(Vec::new(), Origin::Command, None, "");
+        assert_eq!(none.key_help(120), "esc close");
     }
 
     #[test]

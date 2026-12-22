@@ -975,8 +975,8 @@ mod tests {
         let at = |word: &str| rows.iter().position(|row| row.contains(word)).unwrap();
         assert!(at("Token Pass") < at("v/paid") && at("v/paid") < at("All Models"));
         assert!(at("All Models") < at("v/regular"));
-        assert!(rows[at("v/regular")].contains("Fast mode"));
-        assert!(!rows[at("v/paid")].contains("Fast mode"));
+        assert!(rows[at("v/regular")].contains(SPEED_MARKER));
+        assert!(!rows[at("v/paid")].contains(SPEED_MARKER));
         assert!(rows[at("v/standalone-fast")].ends_with("Fast"));
         menu.set_query("paid");
         let results = shown(&menu, 120, 40);
@@ -1006,8 +1006,8 @@ mod tests {
             [
                 "models   < All >",
                 "",
-                "  openai/gpt-6-astra        400K context   128K output   Fast mode, Ultrafast mode",
-                "  anthropic/claude-opus-5     1M context    64K output   Fast mode",
+                "  openai/gpt-6-astra        400K context   128K output   \u{26a1}\u{fe0e}",
+                "  anthropic/claude-opus-5     1M context    64K output   \u{26a1}\u{fe0e}",
                 "  fake/model-a",
                 "  xai/grok-4.7",
                 "",
@@ -1027,14 +1027,14 @@ mod tests {
         assert_eq!(
             rows[2],
             format!(
-                "  {BRIGHT}openai/gpt-6-astra        400K context   128K output   Fast mode, Ultrafast mode{RESET}"
+                "  {BRIGHT}openai/gpt-6-astra        400K context   128K output   {YELLOW}\u{26a1}\u{fe0e}{BRIGHT}{RESET}"
             )
         );
         // An unmarked id stays dim through the padding.
         assert_eq!(
             rows[3],
             format!(
-                "  {DIM}anthropic/claude-opus-5     1M context    64K output   Fast mode{RESET}"
+                "  {DIM}anthropic/claude-opus-5     1M context    64K output   \u{26a1}\u{fe0e}{RESET}"
             )
         );
         // A row with no facts is the dim id, closed.
@@ -1070,7 +1070,7 @@ mod tests {
             [
                 "models   < Anthropic >",
                 "",
-                "  anthropic/claude-opus-5   1M context   64K output   Fast mode",
+                "  anthropic/claude-opus-5   1M context   64K output   \u{26a1}\u{fe0e}",
             ]
         );
         menu.cycle(true);
@@ -1258,15 +1258,42 @@ mod tests {
 
     #[test]
     fn the_key_help_is_upstreams_and_fits_the_screen() {
+        let menu = open();
         assert_eq!(
-            key_help(120),
+            menu.key_help(120),
             "\u{2191}\u{2193} navigate     tab provider     enter use     esc close"
         );
         assert_eq!(
-            key_help(40),
+            menu.key_help(40),
             "\u{2191}\u{2193} move  tab provider  enter  esc"
         );
-        assert_eq!(key_help(3), "enter esc");
+        assert_eq!(menu.key_help(3), "enter esc");
+    }
+
+    #[test]
+    fn the_key_help_names_only_keys_that_do_something() {
+        // `composeCatalogMenuHintRow` v0.0.21: nothing to use, nothing to
+        // change to, or neither (`fx-model-empty-40x120-open`: `esc close`).
+        let mut nothing = open();
+        nothing.set_query("no-such-model");
+        assert_eq!(nothing.key_help(120), "tab provider     esc close");
+        assert_eq!(nothing.key_help(20), "tab provider  esc");
+        let one: Vec<CatalogEntry> = captured()
+            .into_iter()
+            .filter(|entry| entry.id.starts_with("anthropic/"))
+            .collect();
+        let mut alone = ModelMenu::ready(&one, None, "");
+        assert_eq!(
+            alone.key_help(120),
+            "\u{2191}\u{2193} navigate     enter use     esc close"
+        );
+        assert!(!alone.cycle(true), "Tab does nothing there");
+        alone.set_query("no-such-model");
+        assert_eq!(alone.key_help(120), "esc close");
+        let mut failed = ModelMenu::loading("");
+        assert_eq!(failed.key_help(120), "esc close");
+        failed.failed(None);
+        assert_eq!(failed.key_help(120), "esc close");
     }
 
     #[test]

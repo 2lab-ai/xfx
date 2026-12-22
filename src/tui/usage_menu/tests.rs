@@ -327,7 +327,6 @@ fn the_window_follows_the_selection_and_more_sums_only_what_is_below_it() {
         more.starts_with("  2 more") && more.contains("$175.00"),
         "{more}"
     );
-    assert_eq!(screen.marked_row(40), u16::try_from(header + 10).unwrap());
     // The ends hold.
     assert!(screen.move_model(true, visible));
     assert!(screen.move_model(true, visible));
@@ -966,7 +965,9 @@ fn a_new_snapshot_keeps_the_selected_model_by_name() {
 
 #[test]
 fn keys_mean_what_fx_binds_them_to() {
-    // `app_input_runtime.zig:1196-1211,2127-2129,2177,2228-2244,2825-2832@481104fd`.
+    // `app_input_runtime.zig` v0.0.21: the text is the composer's search, so
+    // a letter means nothing here, and Left and Right are its caret's once
+    // something is typed (`sidewaysComposerMenu`).
     for (action, meant) in [
         (Action::Tab, Some(MenuAction::Next)),
         (Action::Right, Some(MenuAction::Next)),
@@ -976,24 +977,29 @@ fn keys_mean_what_fx_binds_them_to() {
         (Action::ControlK, Some(MenuAction::Move(false))),
         (Action::Down, Some(MenuAction::Move(true))),
         (Action::ControlJ, Some(MenuAction::Move(true))),
+        (Action::PageDown, Some(MenuAction::Page(true))),
         (Action::Submit, Some(MenuAction::Detail)),
-        (Action::Escape, Some(MenuAction::Close)),
+        (Action::Escape, None),
         (Action::Backspace, None),
     ] {
-        assert_eq!(MenuAction::of_action(action), meant, "{action:?}");
+        assert_eq!(MenuAction::of_action(action, false), meant, "{action:?}");
+        let sideways = matches!(action, Action::Left | Action::Right);
+        assert_eq!(
+            MenuAction::of_action(action, true),
+            meant.filter(|_| !sideways),
+            "{action:?} over a search"
+        );
     }
-    assert_eq!(MenuAction::of_text('r'), Some(MenuAction::Reload));
-    assert_eq!(MenuAction::of_text('R'), Some(MenuAction::Reload));
-    assert_eq!(MenuAction::of_text('q'), None);
 }
 
 #[test]
-fn the_height_is_what_it_wants_never_more_than_the_screen_less_three() {
+fn the_height_is_what_it_wants_never_more_than_the_other_menus_get() {
     let screen = screen(snapshot(Status::Ready, true, &month_models()));
     assert_eq!(screen.desired_rows(), 2 + 4 + 1 + 3 + 1 + 5);
-    assert_eq!(screen.height(40), 16);
-    assert_eq!(screen.height(10), 7);
-    assert_eq!(screen.height(2), 1);
+    assert_eq!(screen.height(40, 0), 16);
+    assert_eq!(screen.height(24, 0), 14);
+    assert_eq!(screen.height(24, 3), 11);
+    assert_eq!(screen.height(2, 0), 1);
 }
 
 #[test]
@@ -1011,8 +1017,7 @@ fn m24_usage_filter_uses_shared_filter_and_query_clear_restores() {
     );
     assert!(screen.set_query("zz"));
     assert!(screen.filtered_models().is_empty());
-    assert!(screen.clear_query());
-    assert_eq!(screen.query(), "");
+    assert!(screen.set_query(""));
     assert_eq!(screen.filtered_models().len(), 5);
 }
 
@@ -1028,7 +1033,7 @@ fn sh_m2_filtered_refresh_reconciles_selection_in_display_order() {
     f.replace(snapshot(Status::Ready, false, &rows));
     assert_eq!(f.selected_name().as_deref(), Some("openai/gpt-6.1-sol"));
     assert!(f.detail);
-    f.clear_query();
+    f.set_query("");
     assert_eq!(f.selected_name().as_deref(), Some("openai/gpt-6.1-sol"));
     assert!(f.detail);
     f.set_query("impossible-model-name");

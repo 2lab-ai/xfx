@@ -178,11 +178,6 @@ impl EffortMenu {
         self.provider == provider && self.id == model
     }
 
-    /// Search query currently filtering the levels.
-    pub(crate) fn query(&self) -> &str {
-        &self.query
-    }
-
     /// Applies a shared fuzzy Filter to level labels. Clearing restores the
     /// pre-query selection when that level remains offered.
     pub(crate) fn set_query(&mut self, query: &str) -> bool {
@@ -748,7 +743,6 @@ mod tests {
         assert!(menu.levels().is_empty());
         assert!(menu.set_query(""));
         assert_eq!(menu.selected(), &Effort::Named("high".to_string()));
-        assert_eq!(menu.query(), "");
     }
 
     #[test]

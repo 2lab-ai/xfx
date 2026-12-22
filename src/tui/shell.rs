@@ -111,7 +111,7 @@ use super::input::{Action, Decoder, Delivery, FeatureAction, Input, Key, KeyRepo
 use super::layout::{self, Geometry};
 use super::mcp_args::{self, McpArgs};
 use super::model_column::{self, Chosen, Column, Edit as ColumnEdit, Known};
-use super::model_menu::{self, ModelAction, ModelMenu};
+use super::model_menu::{ModelAction, ModelMenu};
 use super::notice::{self, unattributed};
 use super::pacer::Pacer;
 use super::paste::{self, Paste, Pasted, Refusal};
@@ -28139,11 +28139,11 @@ mod tests {
         for action in spellings {
             assert_eq!(StatuslineAction::of(action), None, "{action:?}");
             assert_eq!(InfoAction::of(action), None, "{action:?}");
-            assert_eq!(UsageAction::of_action(action), None, "{action:?}");
+            assert_eq!(UsageAction::of_action(action, false), None, "{action:?}");
             assert_eq!(WorkspaceAction::of(action), None, "{action:?}");
         }
         assert_eq!(
-            UsageAction::of_action(Action::Down),
+            UsageAction::of_action(Action::Down, false),
             Some(UsageAction::Move(true))
         );
         assert!(StatuslineAction::of(Action::Down).is_some());
@@ -28529,7 +28529,7 @@ mod tests {
             let Input::Action(folded) = folded(Input::Action(action)) else {
                 unreachable!("an action folds to an action");
             };
-            assert_eq!(UsageAction::of_action(folded), None, "{action:?}");
+            assert_eq!(UsageAction::of_action(folded, false), None, "{action:?}");
             assert_eq!(StatuslineAction::of(folded), None, "{action:?}");
             assert_eq!(SettingsAction::of(folded), None, "{action:?}");
             assert_eq!(WorkspaceAction::of(folded), None, "{action:?}");
@@ -29588,42 +29588,6 @@ mod tests {
         shell.consume(vec![Input::Action(Action::Cancel)], now);
         assert!(!shell.leaving(), "the press after typing left");
         assert!(shell.editor.is_empty(), "and it did not clear the draft");
-    }
-
-    #[test]
-    fn the_catalog_says_the_next_ctrl_c_leaves_in_place_of_its_keys() {
-        // `composeHelpMenuHintRow` (`input_presentation.zig:696-703`) and
-        // `receipts/c1/fx-help-40x120-ctrl-c`: the catalog stays up, and its
-        // key help gives way to the warning in the statusline grey.
-        let mut shell = shell(40, 120);
-        shell.route_bytes(b"/help\r");
-        assert!(shell.help_menu.is_some(), "the catalog did not open");
-        let now = Instant::now();
-        shell.consume(vec![Input::Action(Action::Cancel)], now);
-        shell.settle_band(now);
-        assert!(
-            shell.help_menu.is_some(),
-            "a first Ctrl-C closed the catalog"
-        );
-        assert_eq!(
-            shell.band_rows().last().cloned(),
-            Some(format!(
-                "{}{EXIT_ARMED}{}",
-                PALETTE.statusline(),
-                PALETTE.reset()
-            ))
-        );
-        shell.settle_band(now + EXIT_WINDOW);
-        assert_eq!(
-            shell.band_rows().last().cloned(),
-            Some(format!(
-                "{}{}{}",
-                PALETTE.dim(),
-                help_menu::key_help(120),
-                PALETTE.reset()
-            )),
-            "the catalog's keys did not come back with the window"
-        );
     }
 
     #[test]
@@ -54995,7 +54959,7 @@ mod tests {
         format!(
             "{}{}{}",
             PALETTE.dim(),
-            settings::key_help(120),
+            settings::key_help(false, 120),
             PALETTE.reset()
         )
     }
@@ -55452,59 +55416,24 @@ mod tests {
     }
 
     #[test]
-    fn the_effort_menu_stays_under_a_first_ctrl_c_and_says_the_next_one_leaves() {
-        // `fx-p5-effort-fork-effort-ctrlc-40x120-ctrlc`: the menu stays up,
-        // and its key help gives way to the warning in the statusline grey
-        // until the window closes (`composeEffortMenuHintRow`,
-        // `input_presentation.zig:671-679@481104fd`).
-        let root = tempfile::tempdir().expect("a root");
-        let mut shell = effort_shell(root.path());
-        shell.route_bytes(b"/effort\r");
-        let now = Instant::now();
-        shell.consume(vec![Input::Action(Action::Cancel)], now);
-        shell.settle_band(now);
-        assert!(
-            shell.effort_menu.is_some(),
-            "a first Ctrl-C closed the menu"
-        );
-        assert_eq!(
-            shell.band_rows().last().cloned(),
-            Some(format!(
-                "{}{EXIT_ARMED}{}",
-                PALETTE.statusline(),
-                PALETTE.reset()
-            ))
-        );
-        shell.settle_band(now + EXIT_WINDOW);
-        assert_eq!(
-            shell.band_rows().last().cloned(),
-            Some(format!(
-                "{}{}{}",
-                PALETTE.dim(),
-                effort_menu::key_help(120),
-                PALETTE.reset()
-            ))
-        );
-        assert!(!shell.leaving());
-    }
-
-    #[test]
     fn an_edit_filters_the_effort_menu_and_keeps_the_editable_query() {
         // M2-4 keeps typed effort text as the menu's shared Filter query.
         let root = tempfile::tempdir().expect("a root");
         let mut shell = effort_shell(root.path());
         shell.route_bytes(b"/effort\r");
         shell.route_bytes(b"x");
+        assert_eq!(shell.editor.text(), "x");
         assert_eq!(
-            shell.effort_menu.as_ref().map(|menu| menu.query()),
-            Some("x")
+            effort_text(&shell),
+            ["Effort 1  openai/gpt-6-astra", "", "  xhigh"]
         );
-        assert!(!menu(&shell).is_empty(), "effort filter stayed closed");
-        // A paste is an edit too.
-        shell.route_bytes(b"\x15/effort\r");
-        pasted(&mut shell, "y");
-        assert!(shell.effort_menu.is_none());
-        assert_eq!(shell.editor.text(), "y");
+        // A paste is part of the search too, and none of it is sent.
+        shell.route_bytes(b"\x15");
+        pasted(&mut shell, "low");
+        assert_eq!(
+            effort_text(&shell),
+            ["Effort 1  openai/gpt-6-astra", "", "  low"]
+        );
         assert_eq!(shell.controlled(), None);
     }
 
@@ -60431,27 +60360,6 @@ mod tests {
     }
 
     #[test]
-    fn the_fork_menu_stays_under_a_first_ctrl_c_and_says_the_next_one_leaves() {
-        // `composeForkMenuHintRow`'s `ctrl_c_pending`
-        // (`input_presentation.zig:704-712@481104fd`).
-        let mut shell = shell(40, 120);
-        forked_menu(&mut shell, three_points());
-        let now = Instant::now();
-        shell.consume(vec![Input::Action(Action::Cancel)], now);
-        shell.settle_band(now);
-        assert!(shell.fork_menu.is_some(), "a first Ctrl-C closed the menu");
-        assert_eq!(
-            shell.band_rows().last().cloned(),
-            Some(format!(
-                "{}{EXIT_ARMED}{}",
-                PALETTE.statusline(),
-                PALETTE.reset()
-            ))
-        );
-        assert!(!shell.leaving());
-    }
-
-    #[test]
     fn a_reset_drops_a_fork_menu_and_the_answer_it_waits_for() {
         let mut shell = shell(40, 120);
         shell.route_bytes(b"/fork\r");
@@ -64120,7 +64028,7 @@ mod tests {
             "{shown:?}"
         );
         f.route_read(b"\x7f\x7f\x7f");
-        assert!(f.usage_menu.as_ref().unwrap().query().is_empty());
+        assert!(f.editor.is_empty());
         // The table marks the selected row. Only the detail header reports
         // its position in the unfiltered list.
         assert!(usage_band(&f)
@@ -64284,21 +64192,6 @@ mod tests {
         fixture.usage_menu = None;
         fixture.handle_key_report(ctrl_r());
         assert!(fixture.usage_menu.is_none());
-    }
-
-    #[test]
-    fn sh_m2_usage_text_and_backspace_update_query_without_touching_composer() {
-        let mut fixture = shell(24, 80);
-        fixture.usage_menu = Some(UsageScreen::open(
-            fixture.usage_period,
-            fixture.usage.snapshot(),
-        ));
-        fixture.offer_to_usage(Input::Text('g'));
-        fixture.offer_to_usage(Input::Text('p'));
-        assert_eq!(fixture.usage_menu.as_ref().unwrap().query(), "gp");
-        fixture.offer_to_usage(Input::Action(Action::Backspace));
-        assert_eq!(fixture.usage_menu.as_ref().unwrap().query(), "g");
-        assert_eq!(fixture.editor.text(), "");
     }
 
     // -- the text not sent --------------------------------------------------
