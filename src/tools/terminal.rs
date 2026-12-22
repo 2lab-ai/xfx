@@ -306,6 +306,12 @@ fn decode_terminal(input: &Value) -> Result<ToolInput, String> {
     }))
 }
 
+/// What a row says of a command nobody can name: upstream's words
+/// (captured on fx v0.0.21: `Failed session nobody`).
+pub(crate) fn unnamed(id: &str) -> String {
+    format!("session {id}")
+}
+
 /// The id of the running command a call to `spec` is about, when it is about
 /// one.
 pub(crate) fn asked_about(spec: &ToolSpec, input: &Value) -> Option<String> {

@@ -1,7 +1,6 @@
-# A command that runs past its deadline (D1 round 6): the row, Ctrl-O live,
-# and what the model was sent. fx's `shell` takes a per-call `timeout_ms`, so
-# its command is given one second; xfx's `terminal` has a fixed two-minute
-# ceiling, so its command runs past that.
+# A command that runs past the deadline its call gave it (D1 round 6): the
+# row, Ctrl-O live, and what the model was sent. The same command and the same
+# second on both.
 fx: gateway timeout-fx.json
 xfx: gateway timeout-xfx.json
 fx: env FX_PERMISSION_MODE=yolo
@@ -9,8 +8,7 @@ xfx: env XFX_PERMISSION_MODE=yolo
 wait 4
 type run the slow one
 key Enter
-fx: wait 4
-xfx: wait 125
+wait 4
 snap live
 key C-o
 wait 1.5

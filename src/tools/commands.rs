@@ -568,7 +568,7 @@ mod tests {
         let unknown = json!({ "action": "wait", "session_id": "cmd-0" });
         assert_eq!(
             context.shown(&TERMINAL, &unknown).target.as_deref(),
-            Some("cmd-0")
+            Some("session cmd-0")
         );
 
         running.stop(Stop::Kill);

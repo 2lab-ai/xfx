@@ -1246,7 +1246,8 @@ impl ToolContext {
     pub(crate) fn shown(&self, spec: &ToolSpec, input: &Value) -> Shown {
         let mut shown = spec.shown(input);
         if let Some(id) = super::terminal::asked_about(spec, input) {
-            shown.target = self.commands().command_of(&id).or(shown.target);
+            let command = self.commands().command_of(&id);
+            shown.target = Some(command.unwrap_or_else(|| super::terminal::unnamed(&id)));
         }
         shown
     }

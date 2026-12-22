@@ -256,14 +256,15 @@ fn turn(turn: &HistoryTurn) -> HydratedTurn {
                             let mut shown = spec.shown(&call.input);
                             // A call about a running command was shown by
                             // that command's name, which only its result has.
-                            if terminal::asked_about(spec, &call.input).is_some() {
+                            if let Some(id) = terminal::asked_about(spec, &call.input) {
                                 let named = turn.steps.iter().find_map(|step| match step {
                                     TurnStep::ToolResult {
                                         call_id, output, ..
                                     } if *call_id == call.id => terminal::command_in(output),
                                     _ => None,
                                 });
-                                shown.target = named.or(shown.target);
+                                let named = named.unwrap_or_else(|| terminal::unnamed(&id));
+                                shown.target = Some(named);
                             }
                             HydratedStep::ToolStart {
                                 id: call.id.clone(),
@@ -935,7 +936,7 @@ mod tests {
             [
                 ("Ran", Some("npm test && echo ok")),
                 ("Observed", Some("npm test && echo ok")),
-                ("Stopped", Some("cmd-2")),
+                ("Stopped", Some("session cmd-2")),
             ]
         );
         assert!(steps.iter().any(|step| matches!(
