@@ -62,8 +62,9 @@ use serde_json::{Map, Value};
 
 /// `startup_timeout_ms`'s default (`mcp_contract.zig:5`).
 pub const DEFAULT_STARTUP_TIMEOUT_MS: u32 = 30_000;
-/// `operation_timeout_ms`'s default (`mcp_contract.zig:6`).
-pub const DEFAULT_OPERATION_TIMEOUT_MS: u32 = 60_000;
+/// `operation_timeout_ms`'s default, five minutes since fx v0.0.17: a tool such
+/// as a browser's works for minutes and says nothing (`mcp_contract.zig:6-8@v0.0.21`).
+pub const DEFAULT_OPERATION_TIMEOUT_MS: u32 = 5 * 60_000;
 /// `restart_limit`'s default (`mcp_contract.zig:8`).
 pub const DEFAULT_RESTART_LIMIT: u8 = 1;
 
@@ -376,9 +377,15 @@ pub fn is_valid_server_name(name: &str) -> bool {
 
 /// Upstream's endpoint rule (`validateEndpoint`, `streamable_http.zig:76-97`):
 /// `https` anywhere, plain `http` only to a loopback host with an explicit
-/// port, and never with credentials or a fragment in the URL.
+/// port, and never with credentials or a fragment in the URL. A space or a
+/// control character comes before all of it, for `https` too: such a URL may
+/// read as a host or a path it does not name (`EndpointHasSpaceOrControl`,
+/// `src/core/mcp/http_config.zig:43-46@v0.0.21`).
 pub fn validate_endpoint(url: &str) -> Result<(), ConfigError> {
     let invalid = ConfigError("McpConfigInvalidUrl");
+    if has_space_or_control(url) {
+        return Err(ConfigError(URL_SPACE_PROBLEM));
+    }
     let (scheme, rest) = url.split_once("://").ok_or(invalid)?;
     let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..authority_end];
@@ -410,6 +417,15 @@ pub fn validate_endpoint(url: &str) -> Result<(), ConfigError> {
     } else {
         Err(invalid)
     }
+}
+
+/// [`entry_problem`]'s key for a URL with a space or a control character.
+const URL_SPACE_PROBLEM: &str = "McpConfigUrlSpaceOrControl";
+
+/// `hasSpaceOrControl` (`src/core/shared/url_authority.zig@v0.0.21`): a byte up
+/// to 0x20, or 0x7f.
+fn has_space_or_control(url: &str) -> bool {
+    url.bytes().any(|byte| byte <= b' ' || byte == 0x7f)
 }
 
 // ---------------------------------------------------------------------------
@@ -880,6 +896,9 @@ fn entry_problem(err: Option<ConfigError>) -> &'static str {
         Some("McpConfigInvalidCommand") => "it needs a \"command\", with any \"args\" as strings",
         Some("McpConfigInvalidType") => "its \"type\" isn't valid",
         Some("McpConfigMissingUrl" | "McpConfigInvalidUrl") => "its \"url\" isn't valid",
+        Some(URL_SPACE_PROBLEM) => {
+            "its \"url\" has a space or control character in it; remove it, or write a space as %20"
+        }
         Some("McpConfigInvalidHeaders") => "its \"headers\" isn't valid",
         Some("McpConfigInvalidOAuth") => "its \"oauth\" isn't valid",
         Some("McpConfigInvalidEnvironment") => "its \"env\" isn't valid",
@@ -1223,6 +1242,12 @@ enum Json {
 /// file a repository wrote from running a recursive reader out of stack.
 const MAX_JSON_DEPTH: usize = 127;
 
+/// The most objects and arrays one inside another in a file `/mcp add` and
+/// `remove` rewrite (`json_depth.max_depth`, `src/core/shared/json_depth.zig:
+/// 10-12@v0.0.21`; `requireShallow`, `config_file.zig:41-46`): an edit writes
+/// the whole file out again. A file nested deeper is still read.
+const MAX_EDIT_DEPTH: usize = 64;
+
 /// A strict reader of RFC 8259 JSON, as `std.json`'s scanner is: no comment,
 /// trailing comma, leading zero or bare control byte; a `\u` high surrogate
 /// only with its low half; no key twice in one object.
@@ -1423,6 +1448,15 @@ fn parse_document(text: &str) -> Result<Json, EditError> {
     parse_with(text, true)
 }
 
+/// [`parse_document`] for an edit, which takes no file nested past
+/// [`MAX_EDIT_DEPTH`].
+fn parse_for_edit(text: &str) -> Result<Json, EditError> {
+    if super::wire::nested_past(text, MAX_EDIT_DEPTH) {
+        return Err(EditError::TooDeep);
+    }
+    parse_document(text)
+}
+
 fn parse_with(text: &str, unique_keys: bool) -> Result<Json, EditError> {
     if text.trim_matches([' ', '\t', '\r', '\n']).is_empty() {
         return Ok(Json::Object(Vec::new()));
@@ -1445,7 +1479,7 @@ fn parse_with(text: &str, unique_keys: bool) -> Result<Json, EditError> {
 /// and a line break after it (`render`, `config_file.zig:224-230@481104fd`) --
 /// or [`EditError::TooLarge`] when that is over [`MAX_CONFIG_BYTES`], a file
 /// the reader would refuse. Writing stops at the cap: a file of 1 MiB nested
-/// 127 deep would be some 130 MB written out.
+/// [`MAX_EDIT_DEPTH`] deep would be some 50 MB written out.
 fn render(value: &Json) -> Result<String, EditError> {
     let mut out = String::new();
     write_value(value, 0, &mut out);
@@ -1617,6 +1651,8 @@ pub enum EditError {
     Unreadable,
     /// The file's top level, or its server list, isn't an object.
     NotAnObject,
+    /// Nested past [`MAX_EDIT_DEPTH`].
+    TooDeep,
     /// A profile with both `mcp` and `mcpServers`.
     BothKeys,
     /// The name is already in the file.
@@ -1660,6 +1696,9 @@ impl EditError {
             Self::NotAnObject => {
                 "the file's servers aren't a JSON object; fix it by hand first".into()
             }
+            Self::TooDeep => format!(
+                "the file is nested more than {MAX_EDIT_DEPTH} levels deep; flatten it by hand first"
+            ),
             Self::BothKeys => {
                 "the file has both \"mcp\" and \"mcpServers\"; merge them into one".into()
             }
@@ -1709,7 +1748,7 @@ pub fn add_entry(
     name: &str,
     entry: &Entry,
 ) -> Result<String, EditError> {
-    let mut root = parse_document(text.unwrap_or(""))?;
+    let mut root = parse_for_edit(text.unwrap_or(""))?;
     let Some(servers) = servers_of(file, &mut root, true)? else {
         return Err(EditError::NotAnObject);
     };
@@ -1723,7 +1762,7 @@ pub fn add_entry(
 /// The file's text without `name`, or `None` when `name` isn't in it
 /// (`remove`, `:58-73`).
 pub fn remove_entry(file: File, text: &str, name: &str) -> Result<Option<Removed>, EditError> {
-    let mut root = parse_document(text)?;
+    let mut root = parse_for_edit(text)?;
     let Some(servers) = servers_of(file, &mut root, false)? else {
         return Ok(None);
     };
@@ -1849,8 +1888,14 @@ pub fn unreadable(file: File, name: &str, entry: &Entry) -> Option<&'static str>
     if file == File::Project {
         if let Some(Value::String(url)) = value.get_mut("url") {
             if url.contains("${") {
-                if expand_text(url, "url", &|_| Some(String::new())).is_err() {
+                // With every variable empty, what is left is the literal text.
+                let nothing = |_: &str| Some(String::new());
+                let budget = &mut ExpansionBudget::new();
+                let Ok(literal) = expand_template(url, "url", &nothing, budget) else {
                     return Some(entry_problem(Some(ConfigError(VARIABLE_PROBLEM))));
+                };
+                if has_space_or_control(&literal) {
+                    return Some(entry_problem(Some(ConfigError(URL_SPACE_PROBLEM))));
                 }
                 if !template_url_holds(url) {
                     return Some(entry_problem(Some(ConfigError("McpConfigInvalidUrl"))));
@@ -2353,6 +2398,7 @@ pub fn load_workspace(
         }
     };
     let mut result = WorkspaceServers::default();
+    let mut budget = ExpansionBudget::new();
     for (name, value) in servers {
         if !is_valid_server_name(name) {
             // fx skips only a name a terminal can't show (`.name`); xfx's
@@ -2370,7 +2416,7 @@ pub fn load_workspace(
         result.digests.push((name.clone(), digest));
         let raw = value;
         let value = if admission == Admission::Approved {
-            match expand_entry(value, &lookup) {
+            match expand_entry(value, &lookup, &mut budget) {
                 Ok(value) => value,
                 Err(unresolved) => {
                     result
@@ -2454,9 +2500,8 @@ enum Unresolved {
     /// answers `NAME=…` with `NAME`'s value, past the exact-name credential
     /// guard.
     Invalid,
-    /// A profile server's expansion past fx's cap: one value over 1 MiB, or
-    /// every profile server's together (`.limit_exceeded`, `:735-749`). Only
-    /// the profile's expansion is capped ([`expand_profile_server`]).
+    /// An expansion past fx's cap: one value over 1 MiB, or every server's of
+    /// one file together (`.limit_exceeded`, `:735-749`).
     Limit,
 }
 
@@ -2504,6 +2549,7 @@ fn expansion_field(key: &str) -> &'static str {
 fn expand_entry(
     value: &Value,
     environment: &dyn Fn(&str) -> Option<String>,
+    budget: &mut ExpansionBudget,
 ) -> Result<Value, Unresolved> {
     let Value::Object(object) = value else {
         return Ok(value.clone());
@@ -2518,11 +2564,11 @@ fn expand_entry(
                         .enumerate()
                         .map(|(index, word)| {
                             let field = if index == 0 { "command" } else { "argument" };
-                            expand(word, field, environment)
+                            expand(word, field, environment, budget)
                         })
                         .collect::<Result<_, _>>()?,
                 ),
-                _ => expand(item, expansion_field(key), environment)?,
+                _ => expand(item, expansion_field(key), environment, budget)?,
             };
             Ok((key.clone(), expanded))
         })
@@ -2536,61 +2582,24 @@ fn expand(
     value: &Value,
     field: &'static str,
     environment: &dyn Fn(&str) -> Option<String>,
+    budget: &mut ExpansionBudget,
 ) -> Result<Value, Unresolved> {
     Ok(match value {
-        Value::String(text) => Value::String(expand_text(text, field, environment)?),
+        Value::String(text) => Value::String(expand_template(text, field, environment, budget)?),
         Value::Array(items) => Value::Array(
             items
                 .iter()
-                .map(|item| expand(item, field, environment))
+                .map(|item| expand(item, field, environment, budget))
                 .collect::<Result<_, _>>()?,
         ),
         Value::Object(object) => Value::Object(
             object
                 .iter()
-                .map(|(key, value)| Ok((key.clone(), expand(value, field, environment)?)))
+                .map(|(key, value)| Ok((key.clone(), expand(value, field, environment, budget)?)))
                 .collect::<Result<_, _>>()?,
         ),
         other => other.clone(),
     })
-}
-
-fn expand_text(
-    text: &str,
-    field: &'static str,
-    environment: &dyn Fn(&str) -> Option<String>,
-) -> Result<String, Unresolved> {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(start) = rest.find("${") {
-        out.push_str(&rest[..start]);
-        let after = &rest[start + 2..];
-        let end = after.find('}').ok_or(Unresolved::Invalid)?;
-        let inner = &after[..end];
-        let (name, default) = match inner.split_once(":-") {
-            Some((name, default)) => (name, Some(default)),
-            None => (inner, None),
-        };
-        if !is_env_name(name) {
-            return Err(Unresolved::Invalid);
-        }
-        match (
-            environment(name).filter(|value| !value.is_empty() || default.is_none()),
-            default,
-        ) {
-            (Some(value), _) => out.push_str(&value),
-            (None, Some(default)) => out.push_str(default),
-            (None, None) => {
-                return Err(Unresolved::Missing {
-                    field,
-                    variable: name.to_string(),
-                })
-            }
-        }
-        rest = &after[end + 1..];
-    }
-    out.push_str(rest);
-    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -2625,9 +2634,7 @@ pub fn prepare_to_start(
     notes: &mut Vec<String>,
     environment: &dyn Fn(&str) -> Option<String>,
 ) {
-    let mut budget = ExpansionBudget {
-        remaining: MAX_EXPANDED_BYTES,
-    };
+    let mut budget = ExpansionBudget::new();
     servers.retain_mut(|server| {
         if server.source != Source::Profile {
             return true;
@@ -2653,13 +2660,13 @@ pub fn prepare_to_start(
     });
 }
 
-/// The most bytes one expanded value may come to, and every profile server's
-/// together (`max_expanded_workspace_value_bytes`,
+/// The most bytes one expanded value may come to, and every server's of one
+/// file together (`max_expanded_workspace_value_bytes`,
 /// `max_expanded_workspace_total_bytes`, `project_config.zig:663-664@481104fd`).
 const MAX_EXPANDED_BYTES: usize = 1024 * 1024;
 
-/// What is left of [`MAX_EXPANDED_BYTES`] for one [`prepare_to_start`]
-/// (`WorkspaceExpansionBudget`, `project_config.zig:666-681@481104fd`): every
+/// What is left of [`MAX_EXPANDED_BYTES`] for one [`prepare_to_start`] or
+/// [`load_workspace`] (`WorkspaceExpansionBudget`, `project_config.zig:666-681@481104fd`): every
 /// byte an expansion writes counts, the text around a `${...}` and a value
 /// with no `${` in it included, and a server dropped part way through keeps
 /// what it used.
@@ -2668,6 +2675,12 @@ struct ExpansionBudget {
 }
 
 impl ExpansionBudget {
+    fn new() -> Self {
+        Self {
+            remaining: MAX_EXPANDED_BYTES,
+        }
+    }
+
     /// `appendExpandedBytes` (`:735-749@481104fd`): `bytes` onto `out`, or
     /// [`Unresolved::Limit`] when `out` would pass the cap for one value, or
     /// `bytes` what is left -- which then leaves nothing for any server after.
@@ -2731,10 +2744,9 @@ fn expand_profile_server(
 /// the name is what comes before its first `:-`, and a name that isn't a
 /// plain variable's is [`Unresolved::Invalid`] without a lookup. A variable
 /// that is set is its value, an empty one too; one that isn't is the default
-/// when there is one. Once through: a value or a default is written in as it
-/// is, never read for a `${` of its own. Not [`expand_text`], the
-/// workspace's, where an empty variable takes the default and nothing is
-/// capped (`docs/parity.md`).
+/// when there is one. `$${` is a literal `${`, so a server that expands its own
+/// variables gets the placeholder (`:1031-1038@v0.0.21`). Once through: a value
+/// or a default is written in as it is, never read for a `${` of its own.
 fn expand_template(
     text: &str,
     field: &'static str,
@@ -2744,8 +2756,14 @@ fn expand_template(
     let mut out = String::new();
     let mut rest = text;
     while let Some(start) = rest.find("${") {
-        budget.append(&mut out, &rest[..start])?;
         let after = &rest[start + 2..];
+        if let Some(before) = rest[..start].strip_suffix('$') {
+            budget.append(&mut out, before)?;
+            budget.append(&mut out, "${")?;
+            rest = after;
+            continue;
+        }
+        budget.append(&mut out, &rest[..start])?;
         let end = after.find('}').ok_or(Unresolved::Invalid)?;
         let expression = &after[..end];
         let (name, default) = match expression.split_once(":-") {
@@ -3050,13 +3068,13 @@ mod tests {
         );
         assert_eq!(
             render_profile(&[config]),
-            r#"{"mcp":{"fixture":{"type":"local","command":["/opt/homebrew/bin/bun","/abs/mcp-legacy-stdio.mjs"],"enabled":true,"startup_timeout_ms":30000,"operation_timeout_ms":60000,"restart_limit":1}}}"#
+            r#"{"mcp":{"fixture":{"type":"local","command":["/opt/homebrew/bin/bun","/abs/mcp-legacy-stdio.mjs"],"enabled":true,"startup_timeout_ms":30000,"operation_timeout_ms":300000,"restart_limit":1}}}"#
         );
         assert_eq!(render_profile(&[]), r#"{"mcp":{}}"#);
         let http = ServerConfig::http("remote", "http://127.0.0.1:9/mcp");
         assert_eq!(
             render_profile(&[http]),
-            r#"{"mcp":{"remote":{"type":"http","url":"http://127.0.0.1:9/mcp","enabled":true,"startup_timeout_ms":30000,"operation_timeout_ms":60000}}}"#
+            r#"{"mcp":{"remote":{"type":"http","url":"http://127.0.0.1:9/mcp","enabled":true,"startup_timeout_ms":30000,"operation_timeout_ms":300000}}}"#
         );
     }
 
@@ -4065,7 +4083,7 @@ mod tests {
                 EditError::Unreadable,
             ),
             ("{nope", EditError::Unreadable),
-            (deep.as_str(), EditError::Unreadable),
+            (deep.as_str(), EditError::TooDeep),
             (r#"{"mcpServers":[]}"#, EditError::NotAnObject),
         ] {
             fs::write(&path, text).unwrap();
@@ -4781,8 +4799,9 @@ mod tests {
             assert_eq!(fs::read_to_string(&path).unwrap(), text);
             assert_eq!(names_in(&repo), [".git", ".mcp.json"]);
         }
-        // The pure edits say the same, and a hostile file nested to the cap
-        // is not written out in full first (some 130 MB): writing stops there.
+        // The pure edits say the same, and a hostile file nested as deep as an
+        // edit takes is not written out in full first (some 50 MB): writing
+        // stops there.
         let large = compact_but_large("{}");
         let entry = stdio(&[SCRIPT], &[]);
         assert_eq!(
@@ -4791,9 +4810,9 @@ mod tests {
         );
         let deep = format!(
             "{{\"mcpServers\":{{}},\"pad\":{}{}{}}}",
-            "[".repeat(MAX_JSON_DEPTH - 1),
+            "[".repeat(MAX_EDIT_DEPTH - 1),
             vec!["0"; 400_000].join(","),
-            "]".repeat(MAX_JSON_DEPTH - 1)
+            "]".repeat(MAX_EDIT_DEPTH - 1)
         );
         assert!((deep.len() as u64) < MAX_CONFIG_BYTES);
         let root = parse_document(&deep).unwrap();
@@ -5259,7 +5278,7 @@ mod tests {
              command: <none>, args: <0 redacted>, env: <0 redacted>, url: <redacted>, \
              headers: <1 redacted>, header_env: <1 redacted>, bearer_token_env: <redacted>, \
              oauth: <redacted>, enabled: true, required: false, startup_timeout_ms: 30000, \
-             operation_timeout_ms: 60000, restart_limit: 1, admission: None }"
+             operation_timeout_ms: 300000, restart_limit: 1, admission: None }"
         );
     }
 
@@ -5478,5 +5497,181 @@ mod tests {
         assert_eq!(notes, Vec::<String>::new());
         assert!(servers[0].required);
         assert_eq!(servers[0].restart_limit, 3);
+    }
+
+    #[test]
+    fn a_url_with_a_space_or_a_control_character_is_refused_whatever_its_scheme() {
+        // `EndpointHasSpaceOrControl`, `src/core/mcp/http_config.zig:43-46@v0.0.21`:
+        // before every other reason, and for `https` too.
+        for url in [
+            "https://example.test/a b",
+            "https://example.test/\n",
+            "https://example.test/\u{7f}",
+            "https://exa\tmple.test/mcp",
+            "http://127.0.0.1:9/a b",
+            "https://user@example.test/a b",
+        ] {
+            assert_eq!(
+                validate_endpoint(url),
+                Err(ConfigError("McpConfigUrlSpaceOrControl")),
+                "{url:?}"
+            );
+        }
+        assert_eq!(validate_endpoint("https://example.test/a%20b"), Ok(()));
+        let (servers, notes) = prepared(
+            r#"{"mcpServers":{"web":{"type":"http","url":"https://example.test/a b"}}}"#,
+            &[],
+        );
+        assert!(servers.is_empty());
+        assert_eq!(
+            notes,
+            ["~/.xfx/mcp.json server 'web' was skipped: its \"url\" has a space or control character in it; remove it, or write a space as %20."]
+        );
+        // A project's template is held to it where an expansion can't change
+        // it: outside the `${...}`.
+        let web = |url: &str| Entry::Http {
+            url: url.into(),
+            headers: Vec::new(),
+        };
+        assert!(unreadable(File::Project, "w", &web("https://${HOST}/a b")).is_some());
+        assert_eq!(
+            unreadable(File::Project, "w", &web("https://${HOST:-a}/b")),
+            None
+        );
+    }
+
+    #[test]
+    fn a_doubled_dollar_reaches_the_server_as_the_placeholder_itself_in_both_files() {
+        // `$${`, `src/core/mcp/project_config.zig:1031-1038@v0.0.21`, and its
+        // cases (`:2230-2240`).
+        for (template, expected) in [
+            ("$${SET}", "${SET}"),
+            ("header:$${UNSET}", "header:${UNSET}"),
+            ("$${UNSET}-${SET}", "${UNSET}-v"),
+            ("pa$$word", "pa$$word"),
+            ("$${", "${"),
+            ("$$${SET}", "$${SET}"),
+        ] {
+            let entry = json!({"command": "x", "args": [template]});
+            let environment = |name: &str| (name == "SET").then(|| "v".to_string());
+            let mut servers = parse_profile(&json!({"mcp": {"s": entry}}).to_string())
+                .unwrap()
+                .servers;
+            let mut notes = Vec::new();
+            prepare_to_start(&mut servers, &mut notes, &environment);
+            assert_eq!(notes, Vec::<String>::new(), "{template}");
+            assert_eq!(servers[0].args, [expected], "{template}");
+
+            let dir = tempfile::tempdir().expect("dir");
+            fs::write(
+                dir.path().join(WORKSPACE_FILE),
+                json!({"mcpServers": {"s": entry}}).to_string(),
+            )
+            .unwrap();
+            let choices = Choices {
+                approved: vec![("s".into(), entry_digest(&entry))],
+                rejected: Vec::new(),
+            };
+            let read = load_workspace(dir.path(), &choices, &environment);
+            assert_eq!(read.issues, Vec::<String>::new(), "{template}");
+            assert_eq!(read.servers[0].args, [expected], "{template}");
+        }
+    }
+
+    #[test]
+    fn a_project_variable_set_to_nothing_is_its_value_and_not_its_default() {
+        // One expansion for both files (`expandConfigs`, `:2230@v0.0.21`):
+        // an approved entry's empty variable was replaced by its default.
+        let entry = json!({"command": "x", "args": ["<${EMPTY:-d}>", "<${EMPTY}>"]});
+        let dir = tempfile::tempdir().expect("dir");
+        fs::write(
+            dir.path().join(WORKSPACE_FILE),
+            json!({"mcpServers": {"s": entry}}).to_string(),
+        )
+        .unwrap();
+        let choices = Choices {
+            approved: vec![("s".into(), entry_digest(&entry))],
+            rejected: Vec::new(),
+        };
+        let read = load_workspace(dir.path(), &choices, &|name| {
+            (name == "EMPTY").then(String::new)
+        });
+        assert_eq!(read.servers[0].args, ["<>", "<>"]);
+    }
+
+    #[test]
+    fn a_projects_expansion_is_bounded_as_the_profiles_is() {
+        // A repository's file repeats a long variable: some 1 MiB of file could
+        // otherwise grow to hundreds.
+        let entry = json!({"command": "x", "args": ["${BIG}".repeat(3)]});
+        let dir = tempfile::tempdir().expect("dir");
+        fs::write(
+            dir.path().join(WORKSPACE_FILE),
+            json!({"mcpServers": {"s": entry}}).to_string(),
+        )
+        .unwrap();
+        let choices = Choices {
+            approved: vec![("s".into(), entry_digest(&entry))],
+            rejected: Vec::new(),
+        };
+        let read = load_workspace(dir.path(), &choices, &|_| {
+            Some("a".repeat(MAX_EXPANDED_BYTES / 2))
+        });
+        assert!(read.servers.is_empty());
+        assert_eq!(
+            read.issues,
+            [".mcp.json server 's' was skipped: environment_expansion_limit_exceeded."]
+        );
+    }
+
+    #[test]
+    fn a_call_waits_five_minutes_unless_the_entry_says_otherwise() {
+        // `default_operation_timeout_ms`, `mcp_contract.zig:6-8@v0.0.21`.
+        let servers = parse_profile(
+            r#"{"mcp":{"a":{"command":"x"},"b":{"command":"x","operation_timeout_ms":7}}}"#,
+        )
+        .unwrap()
+        .servers;
+        assert_eq!(servers[0].operation_timeout(), Duration::from_secs(300));
+        assert_eq!(servers[1].operation_timeout(), Duration::from_millis(7));
+    }
+
+    #[test]
+    fn an_edit_refuses_a_file_nested_past_sixty_four_levels_and_a_read_does_not() {
+        // `requireShallow`, `config_file.zig:41-46@v0.0.21`, over the raw text:
+        // reading such a file is not limited by it.
+        let nested = |depth: usize| {
+            // The file's object is a level, and `a`'s arrays the rest.
+            format!(
+                r#"{{"x":{}{},"mcpServers":{{"old":{{"command":"x"}}}}}}"#,
+                "[".repeat(depth - 1),
+                "]".repeat(depth - 1)
+            )
+        };
+        let entry = Entry::Stdio {
+            command: "x".into(),
+            args: Vec::new(),
+            env: Vec::new(),
+        };
+        let at = nested(MAX_EDIT_DEPTH);
+        assert!(add_entry(File::Profile, Some(&at), "new", &entry).is_ok());
+        assert!(remove_entry(File::Profile, &at, "old").unwrap().is_some());
+        let past = nested(MAX_EDIT_DEPTH + 1);
+        assert_eq!(
+            add_entry(File::Profile, Some(&past), "new", &entry),
+            Err(EditError::TooDeep)
+        );
+        assert_eq!(
+            remove_entry(File::Project, &past, "old"),
+            Err(EditError::TooDeep)
+        );
+        assert_eq!(parse_profile(&past).unwrap().servers.len(), 1);
+        assert_eq!(
+            EditError::TooDeep.why(),
+            "the file is nested more than 64 levels deep; flatten it by hand first"
+        );
+        // A bracket in a string is no level.
+        let quoted = format!(r#"{{"x":"{}\"["}}"#, "[{".repeat(200));
+        assert!(add_entry(File::Profile, Some(&quoted), "new", &entry).is_ok());
     }
 }

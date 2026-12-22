@@ -2605,7 +2605,7 @@ fn prompt_value(text: &str) -> String {
 /// One word of a command line as a POSIX shell would read it back: bare when
 /// nothing in it needs quoting; double-quoted when it holds a `${VAR}` or
 /// `${VAR:-default}` -- an approved entry's command and arguments have those
-/// expanded (`config::expand_text`), and a shell expands them in double
+/// expanded (`config::expand_template`), and a shell expands them in double
 /// quotes -- with every other `$`, `"`, `\` and `` ` `` escaped, since
 /// nothing else in it is (opus-B, `c4d252f5`'s single quotes said the
 /// opposite), and each control character outside the expansions written as
@@ -2650,7 +2650,7 @@ fn ansi_c(character: char, out: &mut String) {
 }
 
 /// `word` double-quoted, its expansions as they are and the rest escaped,
-/// when it holds an expansion `config::expand_text` would make; `None`
+/// when it holds an expansion `config::expand_template` would make; `None`
 /// otherwise.
 fn expanded_word(word: &str) -> Option<String> {
     let mut out = Pieces::default();
@@ -2996,7 +2996,7 @@ mod tests {
     #[test]
     fn a_word_xfx_expands_is_shown_as_a_shell_reads_an_expansion() {
         // opus-B SHOULD 4: an approved entry's `${VAR}` and `${VAR:-default}`
-        // are expanded in its command and arguments (`config::expand_text`),
+        // are expanded in its command and arguments (`config::expand_template`),
         // so the word is shown double-quoted -- read as a shell reads it, the
         // expansion expands -- with every other `$`, `"`, `\\` and `` ` ``
         // escaped, as nothing else in it is expanded.

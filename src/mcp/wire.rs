@@ -21,6 +21,29 @@
 /// (`p5-mcp-discover-stdio-depth`, `.prd/tui-phase5/receipts/mcp-discover/`).
 pub const MAX_DEPTH: usize = 2584;
 
+/// Whether `text` opens more than `max` objects and arrays one inside another
+/// (`exceedsDepth`, `src/core/shared/json_depth.zig:26-44@v0.0.21`): what is
+/// looked at before a text is built into a value, so one nested far past a
+/// limit costs no more than one nested just past it. A bracket in a string is
+/// none, and a closer too many is not counted; whether it is JSON at all is
+/// the parse's to say.
+pub(super) fn nested_past(text: &str, max: usize) -> bool {
+    let (mut depth, mut quoted, mut escaped) = (0usize, false, false);
+    for byte in text.bytes() {
+        match byte {
+            _ if escaped => escaped = false,
+            b'\\' if quoted => escaped = true,
+            b'"' => quoted = !quoted,
+            _ if quoted => {}
+            b'{' | b'[' if depth == max => return true,
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Why a message was refused (`DecodeError`, `wire.zig:82-98`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecodeError {
