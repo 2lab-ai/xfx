@@ -507,4 +507,57 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn looks_in_turn_give_the_whole_text_once_and_split_nothing() {
+        // Each look is a cut of its own, at a place the writer chose.
+        let as_shown = |text: &str| text.replace("\u{1b}[31m", "").replace("\u{1b}[0m", "");
+        for (written, bodies, _) in secrets() {
+            let text = format!("some words\n{written}\nwords after\n");
+            let step = written.len() / 60 + 1;
+            for at in (0..text.len()).step_by(step) {
+                let mut held = HeadTail::new(LIMIT);
+                held.push(&text.as_bytes()[..at]);
+                let (first, kept_back) = held.so_far();
+                held.push(&text.as_bytes()[at..]);
+                let first = first.fitted(LIMIT, |kept| kept.head.clone());
+                let rest = held.fitted(LIMIT, |kept| kept.head.clone());
+                assert_eq!(first.len() + kept_back, at);
+                assert_eq!(format!("{first}{rest}"), text, "looked at {at}");
+                for look in [&first, &rest] {
+                    let screen = sanitize::mask(&as_shown(look)).into_owned();
+                    for body in &bodies {
+                        assert_eq!(piece(&screen, body), None, "looked at {at}: {look:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_look_at_more_than_the_bound_counts_every_byte_and_the_next_starts_after_it() {
+        let limit = 4 * LIMIT;
+        for wide in ["", "\u{d55c}"] {
+            let mut held = HeadTail::new(limit);
+            let line = "a line of a log\n";
+            let text = format!("{}{wide}", line.repeat(limit / 8));
+            let (now, later) = text.as_bytes().split_at(text.len() - wide.len() / 2);
+            held.push(now);
+            let (first, kept_back) = held.so_far();
+            // The part of a character that had come by then.
+            assert_eq!(kept_back, wide.len() - later.len());
+            let kept = first.fitted(limit, |kept| {
+                assert_eq!(
+                    kept.head.len() + kept.omitted + kept.tail.len(),
+                    now.len() - kept_back
+                );
+                assert!(text.starts_with(&kept.head));
+                kept.tail.clone()
+            });
+            assert!(kept.ends_with(line), "{:?}", &kept[kept.len() - 40..]);
+            held.push(later);
+            held.push(b"next\n");
+            let next = held.fitted(limit, |kept| kept.head.clone());
+            assert_eq!(next, format!("{wide}next\n"));
+        }
+    }
 }

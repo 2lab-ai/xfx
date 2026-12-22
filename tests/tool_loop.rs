@@ -5048,7 +5048,8 @@ fn a_command_ends_with_xfx_even_when_none_of_xfxs_code_runs() {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
         let mut running = xfx::process::spawn(&mut command).expect("spawn xfx");
-        let strays = ["one.pid", "two.pid"].map(|file| Stray::written_to(&sandbox.workspace.join(file)));
+        let strays =
+            ["one.pid", "two.pid"].map(|file| Stray::written_to(&sandbox.workspace.join(file)));
         let xfx = rustix::process::Pid::from_raw(running.id() as i32).expect("a pid");
         rustix::process::kill_process(xfx, signal).expect("signal xfx");
         running.wait().expect("reap xfx");

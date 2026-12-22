@@ -765,6 +765,16 @@ async fn run_ask(
         warnings.extend(recorder.failure().map(|failure| format!("xfx: {failure}")));
     }
 
+    // What the answer left running ends with this process, which is not what
+    // its text may say.
+    warnings.extend(tools.commands().left_running().iter().map(|left| {
+        format!(
+            "xfx: still running after {}, ended with this run: {}",
+            crate::tui::running_commands::spoken(left.elapsed),
+            left.command
+        )
+    }));
+
     Ok((
         if finished {
             ExitCode::SUCCESS

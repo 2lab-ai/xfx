@@ -316,7 +316,9 @@ impl Drop for Commands {
 
 impl std::fmt::Debug for Commands {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("Commands").field(&self.entries().len()).finish()
+        f.debug_tuple("Commands")
+            .field(&self.entries().len())
+            .finish()
     }
 }
 
@@ -434,7 +436,11 @@ impl Running {
                 let held = self.open_after(DRAIN_GRACE);
                 let (stranded, status) = terminal::stop_group(&mut child, Some(&mut guard));
                 let ending = status.map_or(Ending::Exited(-1), terminal::ended);
-                let left = if held == [false; 2] { held } else { self.open_after(DRAIN_GRACE) };
+                let left = if held == [false; 2] {
+                    held
+                } else {
+                    self.open_after(DRAIN_GRACE)
+                };
                 break Ended {
                     ending,
                     stranded,
@@ -504,4 +510,124 @@ fn guard() -> io::Result<Child> {
         command.process_group(0);
     }
     crate::process::spawn(&mut command)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::permission::{PermissionMode, PermissionSession};
+    use crate::tools::terminal::TERMINAL;
+    use crate::tools::{ToolContext, ToolLimits};
+    use serde_json::json;
+
+    fn started(context: &ToolContext, command: &str) -> Arc<Running> {
+        let plan =
+            CommandPlan::prepare(command, context.scope(), None, context.limits()).expect("a plan");
+        let limit = ToolLimits::default().max_command_output_bytes;
+        context
+            .commands()
+            .start(&plan, limit, None)
+            .expect("a command")
+    }
+
+    fn context() -> (tempfile::TempDir, ToolContext) {
+        let dir = tempfile::tempdir().expect("a workspace");
+        let scope = crate::workspace::AccessScope::primary_only(dir.path()).expect("a root");
+        let context =
+            ToolContext::new(scope).with_permissions(PermissionSession::new(PermissionMode::Yolo));
+        (dir, context)
+    }
+
+    #[test]
+    fn what_goes_on_is_named_to_the_person_and_a_turns_end_says_each_once() {
+        let (_dir, context) = context();
+        let commands = context.commands();
+        // The name is safe to draw and holds no secret; the model's is whole.
+        let token = "ghp_0123456789abcdefghijABCDEFGHIJ012345";
+        let command = format!("sleep 30 # \u{1b}[2J {token}\necho second line");
+        let running = started(&context, &command);
+        assert_eq!(commands.live(), [], "its call still waits for it");
+        running.report();
+        let [live] = &commands.live()[..] else {
+            panic!("one goes on");
+        };
+        assert!(live.command.starts_with("sleep 30 # \\x1b[2J "), "{live:?}");
+        assert!(!live.command.contains(token), "{live:?}");
+        assert!(!live.command.contains("second"), "{live:?}");
+
+        assert_eq!(commands.left_running().len(), 1);
+        assert_eq!(commands.left_running(), [], "said once");
+        assert_eq!(commands.live().len(), 1, "and still shown");
+
+        // A call about it is shown by its command.
+        let wait = json!({ "action": "wait", "session_id": running.id() });
+        assert_eq!(
+            context.shown(&TERMINAL, &wait).target.as_deref(),
+            Some(command.as_str())
+        );
+        let unknown = json!({ "action": "wait", "session_id": "cmd-0" });
+        assert_eq!(
+            context.shown(&TERMINAL, &unknown).target.as_deref(),
+            Some("cmd-0")
+        );
+
+        running.stop(Stop::Kill);
+        running.wait_for_its_end();
+        assert_eq!(commands.live(), [], "ended, whoever reads how");
+        assert!(commands.find(running.id()).is_ok(), "its end is unread");
+    }
+
+    /// The end of xfx, as the guard sees it: its pipe closes and nothing else
+    /// happens. No code of ours signals anything here.
+    #[test]
+    fn the_guard_ends_its_group_when_the_pipe_closes_and_not_before() {
+        use std::os::unix::process::CommandExt;
+        let mut guard = guard().expect("a guard");
+        let mut command = crate::process::command("/bin/sh");
+        command
+            // It ignores what it can, and says when it does.
+            .args([
+                "-c",
+                "trap '' TERM HUP; echo ready; while :; do sleep 1; done",
+            ])
+            .env_clear()
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .process_group(guard.id() as i32);
+        let mut child = crate::process::spawn(&mut command).expect("a command");
+        let mut said = [0; 6];
+        io::Read::read_exact(&mut child.stdout.take().expect("its output"), &mut said)
+            .expect("it is ready");
+
+        // What a terminal or the command itself sends the group is not its end.
+        let group = rustix::process::Pid::from_raw(guard.id() as i32).expect("a group");
+        for signal in [rustix::process::Signal::TERM, rustix::process::Signal::HUP] {
+            rustix::process::kill_process_group(group, signal).expect("signal the group");
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(guard.try_wait().expect("a status").is_none(), "it is gone");
+        assert!(child.try_wait().expect("a status").is_none());
+
+        drop(guard.stdin.take());
+        let status = child.wait().expect("a status");
+        assert_eq!(terminal::ended(status), Ending::Signalled(libc::SIGKILL));
+        guard.wait().expect("a status");
+    }
+
+    #[test]
+    fn a_goal_counts_a_look_at_a_quiet_command_as_progress() {
+        // The same call with the same answer three times stops a goal, so two
+        // looks may not read the same (`crate::goal::Progress`).
+        let (_dir, context) = context();
+        let running = started(&context, "sleep 30");
+        let look = |report: Outcome| match report.ending {
+            Ending::Running { ms } => ms,
+            other => panic!("{other:?}"),
+        };
+        let first = look(running.report());
+        std::thread::sleep(Duration::from_millis(2));
+        assert!(look(running.report()) > first);
+        running.stop(Stop::Kill);
+        running.wait_for_its_end();
+    }
 }

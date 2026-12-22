@@ -313,7 +313,7 @@ fn lit(phase: u8) -> bool {
 /// Whole seconds. The phase this row is drawn from moves on every 50 ms, and a
 /// row is repainted whenever its **text** changes, so a finer clock would be a
 /// repaint of the band for a digit nobody reads at that speed.
-fn spoken(elapsed: Duration) -> String {
+pub(crate) fn spoken(elapsed: Duration) -> String {
     let seconds = elapsed.as_secs();
     let (hours, minutes, seconds) = (seconds / 3600, (seconds / 60) % 60, seconds % 60);
     if hours > 0 {

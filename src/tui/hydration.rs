@@ -872,6 +872,72 @@ mod tests {
     }
 
     #[test]
+    fn a_call_about_a_running_command_replays_under_the_commands_name() {
+        let framed = |status: &str| {
+            format!(
+                "<command>npm test &amp;&amp; echo ok</command>\n<cwd>.</cwd>\n{status}\
+                 <stdout>\n</stdout>\n<stderr>\n</stderr>\n"
+            )
+        };
+        let running = framed("<session_id>cmd-1</session_id>\n<running_ms>9</running_ms>\n");
+        let ended = framed("<exit_code>0</exit_code>\n");
+        let turn = concluded(
+            "test it",
+            vec![
+                asked(
+                    "",
+                    vec![
+                        call(
+                            "e",
+                            "terminal",
+                            json!({ "action": "exec", "command": "npm test && echo ok" }),
+                        ),
+                        call(
+                            "w",
+                            "terminal",
+                            json!({ "action": "wait", "session_id": "cmd-1" }),
+                        ),
+                        call(
+                            "x",
+                            "terminal",
+                            json!({ "action": "stop", "session_id": "cmd-2" }),
+                        ),
+                    ],
+                ),
+                answered_with("e", true, &running, Some(ToolEnding::Running)),
+                answered_with("w", true, &ended, Some(ToolEnding::Exited { code: 0 })),
+                answered_with("x", false, "terminal knows no running command", None),
+            ],
+            TurnTiming::default(),
+        );
+        let steps = super::turn(&turn).steps;
+        let rows: Vec<(&str, Option<&str>)> = steps
+            .iter()
+            .filter_map(|step| match step {
+                HydratedStep::ToolStart { shown, .. } => {
+                    Some((shown.presentation.done, shown.target.as_deref()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("Ran", Some("npm test && echo ok")),
+                ("Observed", Some("npm test && echo ok")),
+                ("Stopped", Some("cmd-2")),
+            ]
+        );
+        assert!(steps.iter().any(|step| matches!(
+            step,
+            HydratedStep::ToolResult {
+                outcome: Outcome::Running,
+                ..
+            }
+        )));
+    }
+
+    #[test]
     fn a_result_replays_with_the_outcome_and_the_lines_its_row_had() {
         let turn = concluded(
             "fix it",

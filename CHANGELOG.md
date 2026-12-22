@@ -14,11 +14,20 @@ upstream `fx`.** What is and is not implemented lives in
 - `/goal` and `xfx goal` keep working on a task until the model closes it, needs
   input or stops making progress, and say which it was. `xfx goal` takes the
   permission flags of `xfx ask`: `--auto`, `--full-access`, `--yolo`, `--add-dir`.
+- The model can let a command go on while it works, wait for it or stop it. That
+  runs a server beside its tests, or several `xfx ask` at once. The hint row
+  shows what is still running and for how long.
 - A read or an edit of a file that is not there names up to five close names in
   the same folder.
 
 ### Fixed
 
+- A command was killed after two minutes. It now runs until it ends, unless the
+  model set a deadline for it.
+- A command could go on after xfx: closing the pane or killing xfx left it
+  running. It now ends with xfx, however xfx ends, and `&` and `nohup` jobs end
+  with the command that started them. Only a process that moved to a session of
+  its own is left.
 - A long answer from llmux stopped at 8,192 tokens with no word of it. xfx asks
   for up to 64,000, says when an answer was cut, and never runs a cut tool call.
 - A long tool result keeps its end as well as its start, so the last error line

@@ -281,9 +281,7 @@ fn decode_terminal(input: &Value) -> Result<ToolInput, String> {
         ) && object.get(**name).and_then(Value::as_str) != Some("")
     };
     if let Some(field) = foreign.iter().find(given) {
-        return Err(format!(
-            "terminal action {action} does not take `{field}`"
-        ));
+        return Err(format!("terminal action {action} does not take `{field}`"));
     }
     let yield_ms = || {
         optional_integer("terminal", object, "yield_time_ms", 0)
@@ -311,7 +309,9 @@ fn decode_terminal(input: &Value) -> Result<ToolInput, String> {
 /// The id of the running command a call to `spec` is about, when it is about
 /// one.
 pub(crate) fn asked_about(spec: &ToolSpec, input: &Value) -> Option<String> {
-    let id = input.get("session_id").filter(|_| spec.name() == TERMINAL.name())?;
+    let id = input
+        .get("session_id")
+        .filter(|_| spec.name() == TERMINAL.name())?;
     id.as_str().map(str::to_string)
 }
 
@@ -1655,28 +1655,169 @@ mod tests {
     use std::rc::Rc;
 
     #[test]
-    fn the_only_action_the_decoder_accepts_is_exec() {
-        assert!(decode_terminal(&json!({ "action": "exec", "command": "pwd" })).is_ok());
-        for action in ["start", "read", "write", "close", "monitor"] {
-            let message =
-                decode_terminal(&json!({ "action": action, "command": "pwd" })).unwrap_err();
-            assert_eq!(message, "terminal field `action` must be one of exec");
+    fn the_decoder_takes_the_three_actions_and_no_other() {
+        let decoded = |input: Value| match decode_terminal(&input) {
+            Ok(ToolInput::Terminal(input)) => Ok(input),
+            Ok(other) => panic!("{other:?}"),
+            Err(refused) => Err(refused),
+        };
+        assert_eq!(
+            decoded(json!({ "action": "exec", "command": "pwd" })),
+            Ok(TerminalInput::Exec {
+                command: "pwd".into(),
+                cwd: None,
+                yield_ms: 30_000,
+                timeout_ms: None,
+            }),
+            "no deadline unless the call asks for one"
+        );
+        // Past the most a call may wait is the most, as upstream clamps it.
+        assert_eq!(
+            decoded(json!({ "action": "exec", "command": "pwd", "cwd": "src",
+                "yield_time_ms": 900_000, "timeout_ms": 5 })),
+            Ok(TerminalInput::Exec {
+                command: "pwd".into(),
+                cwd: Some("src".into()),
+                yield_ms: 300_000,
+                timeout_ms: Some(5),
+            })
+        );
+        // A model held to a strict schema sends every field, empty.
+        assert_eq!(
+            decoded(
+                json!({ "action": "wait", "session_id": "cmd-1", "yield_time_ms": 0,
+                "command": "", "cwd": null, "timeout_ms": null, "force": false })
+            ),
+            Ok(TerminalInput::Wait {
+                session_id: "cmd-1".into(),
+                yield_ms: 0
+            })
+        );
+        assert_eq!(
+            decoded(json!({ "action": "stop", "session_id": "cmd-1", "force": true })),
+            Ok(TerminalInput::Stop {
+                session_id: "cmd-1".into(),
+                force: true
+            })
+        );
+        for action in [
+            "start", "read", "write", "close", "monitor", "run", "interact",
+        ] {
+            assert_eq!(
+                decoded(json!({ "action": action, "command": "pwd" })),
+                Err("terminal field `action` must be one of exec, wait, stop".to_string())
+            );
         }
     }
 
     #[test]
-    fn the_schema_offers_exactly_one_action_and_no_durable_field() {
+    fn a_field_of_another_action_is_refused_and_not_dropped() {
+        for (input, field) in [
+            (
+                json!({ "action": "wait", "session_id": "c", "command": "ls" }),
+                "command",
+            ),
+            (
+                json!({ "action": "wait", "session_id": "c", "timeout_ms": 5 }),
+                "timeout_ms",
+            ),
+            (
+                json!({ "action": "stop", "session_id": "c", "command": "ls" }),
+                "command",
+            ),
+            (
+                json!({ "action": "exec", "command": "ls", "session_id": "c" }),
+                "session_id",
+            ),
+            (
+                json!({ "action": "exec", "command": "ls", "force": true }),
+                "force",
+            ),
+        ] {
+            let action = input["action"].as_str().unwrap();
+            assert_eq!(
+                decode_terminal(&input).unwrap_err(),
+                format!("terminal action {action} does not take `{field}`")
+            );
+        }
+        assert_eq!(
+            decode_terminal(&json!({ "action": "wait" })).unwrap_err(),
+            "terminal requires the string field `session_id`"
+        );
+        assert_eq!(
+            decode_terminal(&json!({ "action": "exec", "command": "ls", "timeout_ms": 0 }))
+                .unwrap_err(),
+            "terminal field `timeout_ms` must be a positive integer"
+        );
+    }
+
+    #[test]
+    fn the_schema_offers_the_three_actions_and_no_way_to_type_into_a_command() {
         let schema = TERMINAL.advertisement().to_string();
-        assert!(schema.contains("\"enum\":[\"exec\"]"), "{schema}");
-        for durable in [
-            "session_id",
+        assert!(
+            schema.contains("\"enum\":[\"exec\",\"wait\",\"stop\"]"),
+            "{schema}"
+        );
+        assert!(schema.contains("\"required\":[\"action\"]"), "{schema}");
+        for absent in [
             "return_when",
             "monitor",
             "lease",
             "dimensions",
+            "tty",
+            "chars",
         ] {
-            assert!(!schema.contains(durable), "{schema}");
+            assert!(!schema.contains(absent), "{absent}: {schema}");
         }
+        // Said in both modes, because the model cannot find out by trying.
+        for text in [TERMINAL_DESCRIPTION, BASH_ONLY_DESCRIPTION] {
+            for said in [
+                "wait",
+                "stop",
+                "session_id",
+                "no input",
+                "& and nohup jobs too",
+                "once, at exec",
+                "timeout_ms",
+            ] {
+                assert!(text.contains(said), "{said}: {text}");
+            }
+            assert!(!text.contains("time limit"), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_call_about_a_running_command_is_shown_with_upstreams_verbs() {
+        let verbs = |input| {
+            let shown = TERMINAL.shown(&input);
+            (
+                shown.presentation.running,
+                shown.presentation.done,
+                shown.target.unwrap_or_default(),
+            )
+        };
+        assert_eq!(
+            verbs(json!({ "action": "exec", "command": "make" })),
+            ("Running", "Ran", "make".to_string())
+        );
+        assert_eq!(
+            verbs(json!({ "action": "wait", "session_id": "cmd-1" })),
+            ("Waiting for", "Observed", "cmd-1".to_string())
+        );
+        assert_eq!(
+            verbs(json!({ "action": "stop", "session_id": "cmd-1" })),
+            ("Stopping", "Stopped", "cmd-1".to_string())
+        );
+    }
+
+    #[test]
+    fn the_command_a_result_is_about_is_read_out_of_its_frame() {
+        let framed = format!(
+            "<command>{}</command>\n<cwd>.</cwd>\n",
+            framed("a && b <c> &lt;")
+        );
+        assert_eq!(command_in(&framed).as_deref(), Some("a && b <c> &lt;"));
+        assert_eq!(command_in("terminal knows no running command"), None);
     }
 
     #[test]
@@ -1705,7 +1846,9 @@ mod tests {
     /// A stream `text` came from, read to its end under `limit`.
     fn captured(text: &str, limit: usize) -> Captured {
         let source = std::io::Cursor::new(text.as_bytes().to_vec());
-        drain(Some(source), limit).collect(Instant::now() + Duration::from_secs(60))
+        let drain = drain(Some(source), limit);
+        assert!(drain.closed_by(Instant::now() + Duration::from_secs(60)));
+        drain.rest(Open::No)
     }
 
     #[test]
@@ -1721,14 +1864,21 @@ mod tests {
 
         // A stream xfx stopped waiting for says so, so "no more output" is
         // distinguishable from "output xfx never saw".
-        let stalled = Captured {
-            stalled: true,
-            ..captured("partial\n", 64)
-        };
-        assert_eq!(
-            stalled.render(usize::MAX),
-            "partial\n... [stream still open; a process outlived the command and xfx stopped waiting]\n"
-        );
+        for (open, said) in [
+            (Open::Left, "xfx stopped waiting"),
+            (Open::Ended, "xfx ended it"),
+        ] {
+            let stalled = Captured {
+                open,
+                ..captured("partial\n", 64)
+            };
+            assert_eq!(
+                stalled.render(usize::MAX),
+                format!(
+                    "partial\n... [stream still open; a process outlived the command and {said}]\n"
+                )
+            );
+        }
         // Silence stays silent, so "no output" is distinguishable from "output
         // xfx chose not to show".
         assert_eq!(captured("", 64).render(usize::MAX), "");
@@ -1794,13 +1944,14 @@ mod tests {
         // whatever is holding the pipe lives.
         let drain = drain(Some(NeverCloses), 16);
         let started = Instant::now();
-        let captured = drain.collect(started + Duration::from_millis(200));
+        let closed = drain.closed_by(started + Duration::from_millis(200));
+        let captured = drain.rest(Open::of(true, !closed));
         assert!(
             started.elapsed() < Duration::from_secs(5),
             "the drain waited {:?}",
             started.elapsed()
         );
-        assert!(captured.stalled, "an open stream must be reported as open");
+        assert!(!closed, "an open stream must be reported as open");
         let shown = captured.render(usize::MAX);
         // What it read by then, however few reads a busy machine got done.
         let read = shown.lines().next().unwrap_or_default();
@@ -2305,7 +2456,7 @@ mod tests {
         );
         assert_eq!(live.len(), 2, "the shell and its sleep: {listed:?}");
 
-        assert_eq!(stop(&mut child), None);
+        assert_eq!(stop_group(&mut child, None).0, None);
         // What `stop` killed may take a while to say so on a loaded machine;
         // it may not stay live.
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -2347,7 +2498,7 @@ mod tests {
         assert_eq!(settled(group, &Killed::new()), Some(Stranded::Running));
 
         // And once it is gone, there is nothing to report.
-        assert_eq!(stop(&mut child), None);
+        assert_eq!(stop_group(&mut child, None).0, None);
         assert_eq!(settled(group, &Killed::new()), None);
     }
 
@@ -2401,8 +2552,11 @@ mod tests {
             CommandPlan::prepare(command, &scope, Some("gone"), &limits).expect("a plan")
         });
         std::fs::remove_dir(dir.path().join("gone")).expect("remove it");
-        let context = ToolContext::new(scope);
-        let failed = plans.map(|plan| run(&plan, &context).err().expect("nothing starts"));
+        let commands = crate::tools::commands::Commands::default();
+        let failed = plans.map(|plan| {
+            let started = commands.start(&plan, 64, None);
+            started.err().expect("nothing starts")
+        });
         assert!(
             failed[0].starts_with("could not start /bin/bash in gone: "),
             "{failed:?}"
@@ -2629,7 +2783,7 @@ mod tests {
             // under test does not depend on catching one.
             std::thread::sleep(Duration::from_millis(10));
 
-            stop(&mut child);
+            stop_group(&mut child, None);
 
             rounds += 1;
             // `Ok` is the strict reading: the group still holds a member that
@@ -2695,7 +2849,7 @@ mod tests {
                         let group =
                             rustix::process::Pid::from_raw(child.id() as i32).expect("a group");
                         std::thread::sleep(Duration::from_millis(10));
-                        let stranded = stop(&mut child);
+                        let (stranded, _) = stop_group(&mut child, None);
                         let outlived = outlived_its_kill(group);
                         if outlived {
                             escaped += 1;
@@ -2733,38 +2887,42 @@ mod tests {
         );
     }
 
-    /// The timeout ending gets the same sweep as the cancelled one, because
-    /// both go through `stop`.
-    ///
-    /// This does not claim the timeout path *cannot* enter the fork window: a
-    /// spawn returning is not the same instant as the shell finishing its
-    /// forks, and nothing here measures the gap between them. The claim worth
-    /// testing is the one that holds either way -- whichever reason xfx had for
-    /// killing the command, the group is left gone.
+    /// A command whose guard leads the group is swept as one that leads its
+    /// own, and the guard is collected with it.
     #[cfg(unix)]
     #[test]
-    fn a_timed_out_command_gets_the_same_sweep_as_a_cancelled_one() {
+    fn a_guarded_group_is_left_empty_with_nothing_to_collect() {
+        use std::os::unix::process::CommandExt;
+
         let _alone = one_group_test_at_a_time();
         let tag = tag_for(3);
         let _sweep = SweepTag(tag.clone());
-        let (mut child, marker) = a_shell_that_says_it_forked(&tag);
-        let group = rustix::process::Pid::from_raw(child.id() as i32).expect("a group");
-        // The group must have had something in it for "it was emptied" to mean
-        // anything, and the command itself is what says so.
+        let mut guard = crate::process::command("/bin/sh");
+        guard.args(["-c", "trap '' TERM; read -r _"]).env_clear();
+        guard.stdin(Stdio::piped()).process_group(0);
+        let mut guard = crate::process::spawn(&mut guard).expect("a guard");
+        let group = rustix::process::Pid::from_raw(guard.id() as i32).expect("a group");
+        let marker = marker_for(&tag);
+        let _ = std::fs::remove_file(&marker);
+        let mut command = crate::process::command("/bin/sh");
+        command.arg("-c").arg(format!(
+            "sleep {tag} & echo forked > {}; wait",
+            marker.display()
+        ));
+        command.env_clear().process_group(guard.id() as i32);
+        let mut child = crate::process::spawn(&mut command).expect("a command");
         wait_for_the_fork(&marker);
+        assert!(!has_exited(&mut child));
 
-        // A timeout that has already run out drives the timeout branch on the
-        // first poll.
-        let ending = supervise(&mut child, Duration::from_millis(0), &CancelToken::new());
-
-        assert!(
-            matches!(ending, Ending::TimedOut { stranded: None, .. }),
-            "{ending:?}"
-        );
+        terminate(&mut child, &guard);
+        assert!(has_exited(&mut child), "it takes a SIGTERM");
+        let (stranded, status) = stop_group(&mut child, Some(&mut guard));
+        assert_eq!(stranded, None);
+        assert_eq!(status.map(ended), Some(Ending::Signalled(libc::SIGTERM)));
         assert_eq!(
             rustix::process::test_kill_process_group(group),
             Err(rustix::io::Errno::SRCH),
-            "the timeout path left the command's process group behind"
+            "a zombie or a process is left in the group"
         );
     }
 }
