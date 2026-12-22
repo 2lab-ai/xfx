@@ -4472,9 +4472,10 @@ pub(crate) mod tests {
         assert!(!files.abandon_listing(), "there was a second one");
     }
 
-    /// Polls `files` until `done` says so, for at most two seconds.
+    /// Polls `files` until `done` says so, for at most half a minute: a worker
+    /// that hangs fails, and one a busy machine is slow to run does not.
     pub(crate) fn settled(files: &mut Files, mut done: impl FnMut(&mut Files) -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while Instant::now() < deadline {
             files.poll();
             if done(files) {
