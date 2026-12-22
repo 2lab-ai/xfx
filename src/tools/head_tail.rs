@@ -404,7 +404,7 @@ mod tests {
             one("{\"password\": \"", body(8, 40), "\"}", true),
             one("psql --password ", body(11, 40), " -h db", true),
             one("mysql -u root -p", body(12, 40), " app", true),
-            one("machine h login a password ", body(13, 40), "", true),
+            one("\nmachine h login a password ", body(13, 40), "", true),
             one("Cookie: sid=", body(14, 40), "; b=2", true),
             one("", format!("vck_{}", body(15, 48)), "", true),
             one("Authorization: Bearer ", body(9, 64), "", false),

@@ -338,7 +338,7 @@ impl ControlFiles {
                         "xfx checks at most {MAX_ARGUMENT_PATHS} of a call's arguments for its own permission files"
                     ));
                 }
-                let (real, _) = crate::workspace::path::real_parent(&path);
+                let real = crate::workspace::path::real_parent(&path);
                 let same = |folder: &PathBuf| match (
                     std::fs::metadata(folder),
                     std::fs::metadata(&real),

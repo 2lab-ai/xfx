@@ -231,19 +231,19 @@ pub(crate) fn folded(path: &Path) -> PathBuf {
 /// Where the absolute `path` leads, as the system resolves it, with its last
 /// name kept as written: every directory on the way real, its links and `..`
 /// followed. From the first one that cannot be opened on, the names stand as
-/// written, and why is said beside them.
-pub(crate) fn real_parent(path: &Path) -> (PathBuf, Option<std::io::Error>) {
+/// written.
+pub(crate) fn real_parent(path: &Path) -> PathBuf {
     let mut real = PathBuf::from("/");
-    let mut stopped = None;
+    let mut stopped = false;
     let mut components = path.components().peekable();
     while let Some(component) = components.next() {
         match component {
             Component::Normal(name) => {
                 real.push(name);
-                if stopped.is_none() && components.peek().is_some() {
+                if !stopped && components.peek().is_some() {
                     match std::fs::canonicalize(&real) {
                         Ok(there) => real = there,
-                        Err(err) => stopped = Some(err),
+                        Err(_) => stopped = true,
                     }
                 }
             }
@@ -253,7 +253,7 @@ pub(crate) fn real_parent(path: &Path) -> (PathBuf, Option<std::io::Error>) {
             _ => {}
         }
     }
-    (real, stopped)
+    real
 }
 
 /// Whether `path` is what Linux shows of this process, or a thread of it,
@@ -424,7 +424,7 @@ impl AccessScope {
             Err(PathError::NotFound { .. } | PathError::Unresolvable { .. })
                 if !reach.anywhere
                     && self
-                        .root_for(&real_parent(&self.anchored(&requested, reach.home)).0)
+                        .root_for(&real_parent(&self.anchored(&requested, reach.home)))
                         .is_none() =>
             {
                 Err(PathError::OutsideScope { requested })

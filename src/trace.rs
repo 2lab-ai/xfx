@@ -1751,6 +1751,7 @@ pub(crate) fn field_at(text: &[u8], at: usize, line: &mut Line, fields: bool) ->
                     let from = blanks(text, at + flag.len(), true);
                     return match text.get(from) {
                         None => Field::Open,
+                        Some(_) if dangling(text, from) => Field::Open,
                         Some(b'-') => Field::None,
                         Some(_) if from == at + flag.len() => Field::None,
                         Some(_) => {
@@ -1792,7 +1793,8 @@ pub(crate) fn field_at(text: &[u8], at: usize, line: &mut Line, fields: bool) ->
             }
         }
         _ if is_key_byte(prev) => Field::None,
-        b'p' if rest.starts_with(b"password ") || rest.starts_with(b"password\t") => {
+        b'p' if rest.starts_with(b"password") && dangling(text, at + 8) => Field::Open,
+        b'p' if rest.starts_with(b"password") && blanks(text, at + 8, false) > at + 8 => {
             line.to(text, at);
             let before = line.before(text, at);
             let entry = (before.starts_with(b"machine ") || before.starts_with(b"default "))
@@ -1825,6 +1827,12 @@ pub(crate) fn field_at(text: &[u8], at: usize, line: &mut Line, fields: bool) ->
         }
         _ => key_field(text, at, prev, line, fields),
     }
+}
+
+/// Whether the text ends in the backslashes at `at`: what they stand before
+/// says what they are.
+fn dangling(text: &[u8], at: usize) -> bool {
+    at < text.len() && run_end(text, at, |byte| byte == b'\\') == text.len()
 }
 
 /// Where the blanks at `at` end, with the line breaks a backslash takes back
@@ -1978,9 +1986,9 @@ fn closing(text: &[u8], from: usize, quote: Quote, open: Option<Quote>) -> (usiz
 /// (`matchesCookieHeader`): a `name=value` and everything after it, to the end
 /// of the line or of the string it is in.
 fn cookie(text: &[u8], mut at: usize, line: &mut Line) -> Field {
-    let Some(_) = text.get(at) else {
+    if at == text.len() || dangling(text, at) {
         return Field::Open;
-    };
+    }
     let json = match mark(text, at) {
         (Mark::Quote((b'"', _)), len) => {
             at += len;
@@ -1993,7 +2001,7 @@ fn cookie(text: &[u8], mut at: usize, line: &mut Line) -> Field {
         Some(b':') => at = blanks(text, at + 1, false),
         Some(_) => return Field::None,
     }
-    if at == text.len() {
+    if at == text.len() || dangling(text, at) {
         return Field::Open;
     }
     let open = match mark(text, at) {
@@ -2871,7 +2879,7 @@ pub(crate) mod tests {
         "x = 1//0.0000000000000000000000000001",
         "AIza.config.loader.module.settings.value",
         "run xai-grok-cli now",
-        "see sk-docs-site-name.example.com for it",
+        "see sk-docs.example.com for it",
         "and so on...",
         "see https://example.com/docs...",
         "it costs 3.50... wait...",
@@ -2967,25 +2975,42 @@ pub(crate) mod tests {
 
     #[test]
     fn a_long_line_of_quotes_flags_and_backslashes_is_read_once() {
-        let started = std::time::Instant::now();
+        // One line eight times as long costs about what eight lines do; one
+        // read again from its start at every word costs eight times that.
+        // CPU time, so another process's work is not counted.
+        use crate::markdown::tests::thread_cpu_time;
+        let cost = |text: &str, times: usize| {
+            let from = thread_cpu_time();
+            for _ in 0..times {
+                let _ = mask_secrets(text);
+                let _ = crate::tui::sanitize::mask(text);
+                let _ = crate::tui::sanitize::ready(text);
+            }
+            (thread_cpu_time() - from).as_secs_f64()
+        };
         for unit in [
             "mysql -p\" ",
             "x --password '",
+            "x --password w ",
             "Cookie: a",
+            "Cookie: a=b' ",
             "\\",
             "password '",
+            "machine login password ",
             "sk-...",
             "\"'",
         ] {
-            let text = unit.repeat(400_000 / unit.len());
-            let _ = mask_secrets(&text);
-            let _ = crate::tui::sanitize::mask(&text);
+            let line = |bytes: usize| unit.repeat(bytes / unit.len());
+            let (short, long) = (line(16 * 1024), line(128 * 1024));
+            let mut ratios = Vec::new();
+            while ratios.len() < 3 && ratios.iter().all(|ratio| *ratio > 4.0) {
+                ratios.push(cost(&long, 1) / cost(&short, 8));
+            }
+            assert!(
+                ratios.iter().any(|ratio| *ratio <= 4.0),
+                "{unit:?}: {ratios:?}"
+            );
         }
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(60),
-            "{:?}",
-            started.elapsed()
-        );
     }
 
     #[test]

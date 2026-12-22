@@ -1176,7 +1176,7 @@ impl ReplyStream {
             .rmatch_indices('\n')
             .find(|(at, _)| {
                 let line = &self.line[..*at];
-                (line.len() - line.trim_end_matches('\\').len()) % 2 == 0
+                (line.len() - line.trim_end_matches('\\').len()).is_multiple_of(2)
             })
             .map_or(0, |(at, _)| at + 1);
         let over = self.line.len().saturating_sub(MAX_LINE).max(from);

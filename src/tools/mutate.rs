@@ -1186,7 +1186,7 @@ mod namespace {
         let full = if inside && !climbs {
             written.clone()
         } else {
-            real_parent(&anchored).0
+            real_parent(&anchored)
         };
         if full == Path::new("/") {
             return Err(format!(
