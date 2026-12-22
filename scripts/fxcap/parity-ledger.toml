@@ -39,6 +39,12 @@ version = "0.0.20"
 sha256 = "76a259490ded4102280618a0b710cfc16224197c29ca22c68afc24f070a8201c"
 note = "vercel-labs/fx v0.0.20 (1da8221cafc4df7893d5afd78ede6b93f1413837), the fx entry of fx-macos-aarch64.tar.gz, whose sha256 is b0a2a869349ddbbefd6d1002e2a80f14ee89ab9e9d4c310a400fbd6a23260b65"
 
+[[pin]]
+name = "v0.0.21"
+version = "0.0.21"
+sha256 = "1e1110a90e22f8314dd547f3178cb7bcd554682ed69fdc6ea89e45c8c2547760"
+note = "vercel-labs/fx v0.0.21 (1790ba8e60805e815050114481c3110f260ab7d0), the fx entry of fx-macos-aarch64.tar.gz, whose sha256 is a1f799cb78d43198de20aa1eca492fdbcc9a291dbfa24b2a183a2f80fa81d3eb"
+
 # --- normalizations ---------------------------------------------------------
 
 [[normalization]]
@@ -82,14 +88,14 @@ fx = '(?<=fxcap\.)[A-Za-z0-9]{1,6}'
 xfx = '(?<=fxcap\.)[A-Za-z0-9]{1,6}'
 mask = "X"
 why = "capture.sh ran each binary in its own `mktemp -d .../fxcap.XXXXXX`, so a path on screen (/status's workspace, a picker's root) carried a different random suffix on each side. capture.sh writes the whole run directory as `<scratch>` (or `<work>`) since LOCAL-PATHS, wherever a frame wraps or colours it, and refuses a capture that keeps any of its name; since WORKSPACE-INDEX-AT-PLAN a sweep unit's two runs share one name of six digits (FXCAP_RUN). This rule reads the captures taken before either (`--rescore`). Masked to the same length, so nothing after it moves."
-source = ["scripts/fxcap/capture.sh:484-514", "scripts/fxcap/capture.sh:884"]
+source = ["scripts/fxcap/capture.sh:491-521", "scripts/fxcap/capture.sh:904"]
 
 [[normalization]]
 id = "capture-tmpdir"
 fx = '(<scratch(?::real)?_*>/|fxcap\.XXXXXX/)fxtmp(?=/)'
 replace = '\1xfxtmp'
 why = "capture.sh gives each binary a TMPDIR inside its run named for the binary, fx `$run/fxtmp`, xfx `$run/xfxtmp`, so where `/trace` says it wrote names the driver's directory, not the product's. On fx's side, after run-directory, and only right after the run directory: as capture.sh writes it now, `<scratch___>` filled to its width (`<scratch:real___>` resolved), as units wrote it by hand before LOCAL-PATHS, `<scratch>`, or as a capture from before LOCAL-PATHS holds it, masked to `fxcap.XXXXXX`. The run directory, `$TMPDIR/fxcap.XXXXXX`, is 13 columns or more, never narrower than `<scratch>`, so its short form `<s__>` is not read (resolved, it is narrower than `<scratch:real>` only where the TMPDIR resolves to `/`, and `<S__>` is not read either); nor is an `fxtmp` under another placeholder (`<work___>/fxtmp` is a name in the workspace), an escaped literal (`<!scratch__>`) or other text. And only the name itself with a directory under it, `fxtmp/`: `/` is the one follower the tracked captures hold (w2's and w3's `/trace` reports and pasted images), and any other character can be part of a name, so `fxtmp-old`, `fxtmp,backup`, `fxtmp backup`, `fxtmp\u00e9` or the bare `fxtmp` before a quote is compared: the rule fails toward comparing. capture.sh's `dir` refuses a name that is or extends a binary's TMPDIR, so no scenario makes such a sibling beside them. This is not roots.py's EDGE: an over-wide rewrite there fails toward privacy (a sibling written as a placeholder), an over-wide normalization here toward false parity (a sibling read as the TMPDIR), so the ledger reads only the demonstrated form."
-source = ["scripts/fxcap/capture.sh:368-370", "scripts/fxcap/capture.sh:421-425", "scripts/fxcap/capture.sh:1211", "scripts/fxcap/capture.sh:1226"]
+source = ["scripts/fxcap/capture.sh:372-374", "scripts/fxcap/capture.sh:428-432", "scripts/fxcap/capture.sh:1234", "scripts/fxcap/capture.sh:1249"]
 
 # Each run's own clock and its own ids. The two binaries run one after the
 # other, so what a clock or a random id reads is the run's, not the product's;
@@ -130,8 +136,8 @@ source = [".prd/tui-phase4/receipts/f3/README.md:101", ".prd/tui-phase4/receipts
 
 [[normalization]]
 id = "activity-pulse"
-fx = '^[• ](?= (?:Generating|Running|Thinking|Compacting(?: (?:100|[1-9]?\d)%)?) \(\d+s\))'
-xfx = '^[• ](?= (?:Generating|Running|Thinking|Compacting(?: (?:100|[1-9]?\d)%)?) \(\d+s\))'
+fx = '^[• ](?= (?:Generating|Running|Thinking|Working|Compacting(?: (?:100|[1-9]?\d)%)?) \(\d+s\))'
+xfx = '^[• ](?= (?:Generating|Running|Thinking|Working|Compacting(?: (?:100|[1-9]?\d)%)?) \(\d+s\))'
 replace = "~"
 attrs = "none"
 why = "The activity row's marker blinks (`•`, then a blank between pulses); a snap catches whichever phase its moment falls on. The marker cell only: the word, its clock and its counts are compared. The compaction percentage is part of the label and stays visible."
@@ -139,11 +145,19 @@ source = [".prd/tui-phase4/receipts/d1/README.md:259", ".prd/tui-phase4/receipts
 
 [[normalization]]
 id = "activity-clock"
-fx = '^(~ (?:Generating|Running|Thinking|Compacting(?: (?:100|[1-9]?\d)%)?) \()\d+s(\))'
-xfx = '^(~ (?:Generating|Running|Thinking|Compacting(?: (?:100|[1-9]?\d)%)?) \()\d+s(\))'
+fx = '^(~ (?:Generating|Running|Thinking|Working|Compacting(?: (?:100|[1-9]?\d)%)?) \()\d+s(\))'
+xfx = '^(~ (?:Generating|Running|Thinking|Working|Compacting(?: (?:100|[1-9]?\d)%)?) \()\d+s(\))'
 replace = '\1<s>\2'
-why = "The activity row's seconds count from when that run's turn started, so a snap taken at the same point of the script reads `3s` on one run and `4s` on the next. After activity-pulse (whose `~` it matches); the counts after it are compared. Only the seconds change, including after a compaction percentage."
+why = "The activity row's seconds count from when that run's turn started, so a snap taken at the same point of the script reads `3s` on one run and `4s` on the next. After activity-pulse (whose `~` it matches); the counts after it are compared. Only the seconds change, including after a compaction percentage. fx v0.0.21 says `Working` until the model answers (activity_status.zig:153@1790ba8e6)."
 source = [".prd/tui-phase4/receipts/d2c/README.md:91", ".prd/tui-phase6/research/transcript-tables-and-questions.md:98"]
+
+[[normalization]]
+id = "retry-countdown"
+fx = '^(⚠ .+ · retrying in )\d+s( \(try \d+\))$'
+xfx = '^(⚠ .+ · retrying in )\d+s( \(try \d+\))$'
+replace = '\1<s>\2'
+why = "The retry row counts down to the next try, so a snap reads `2s` or `1s` by the moment it was taken (recovery.zig:1022@1790ba8e6). The cause and the try number are compared, and the length of each wait is not a screen's to show."
+source = [".prd/08-v1.md:112-113"]
 
 [[normalization]]
 id = "trace-file-name"
@@ -163,11 +177,11 @@ source = [".prd/tui-phase4/receipts/f5/README.md:38", ".prd/tui-phase6/research/
 
 [[normalization]]
 id = "tmux-dead-pane"
-fx = '^(Pane is dead \(status \d+, ).*(\))$'
-xfx = '^(Pane is dead \(status \d+, ).*(\))$'
+fx = '^(Pane is dead \((?:status \d+|signal [a-z]+), ).*(\))$'
+xfx = '^(Pane is dead \((?:status \d+|signal [a-z]+), ).*(\))$'
 replace = '\1<tmux clock>\2'
-why = "tmux's own line under a pane whose program has exited (capture.sh `keep`) ends with tmux's clock; the exit status before it is compared."
-source = [".prd/tui-phase4/receipts/d1/README.md:151", ".prd/tui-phase4/receipts/p1/README.md:32", "scripts/fxcap/capture.sh:1423"]
+why = "tmux's own line under a pane whose program has exited (capture.sh `keep`) ends with tmux's clock; the exit status or the signal before it is compared."
+source = [".prd/tui-phase4/receipts/d1/README.md:151", ".prd/tui-phase4/receipts/p1/README.md:32", "scripts/fxcap/capture.sh:1446"]
 
 [[normalization]]
 id = "session-id"
@@ -562,13 +576,207 @@ source = ["src/tui/frame.rs:2765", "docs/parity.md:237"]
 # c1db919 sweep of 2026-11-03 (xfx 1a94cdff): the README of
 # .prd/tui-phase4/receipts/sweep/ has the table.
 
+# fx v0.0.21 (V1-REPIN). One entry per screen the release changed or added, by
+# the unit of .prd/v1/loop.md that builds it. The forms every screen shares --
+# the notice's mark, the tool rows, the Ctrl+O records -- stand after the older
+# causes, so a row an older cause explains keeps it.
+
+[[cause]]
+id = "v21-theme"
+kind = "unit"
+owner = "V1-THEME"
+scenarios = ["theme"]
+snaps = ["*"]
+whole_snap = true
+why = "/theme opens a picker, repaints the whole screen in the marked theme at each move, goes back on Escape and saves on Enter. xfx has no /theme: the name is an unknown command and, with an argument, a prompt."
+
+[[cause]]
+id = "v21-tool-row-forms"
+kind = "unit"
+owner = "V1-ROWS"
+scenarios = ["toolrows"]
+snaps = ["pending", "running", "end"]
+whole_snap = true
+why = "A call the model has named but not finished sending is a row at once (`Preparing to read a.txt, b.txt, missing.txt`), calls of one kind share a row, a failure is quoted in a few words, and the last line says what the turn changed. xfx draws no row until the answer ends, one row per call and a count of calls."
+
+[[cause]]
+id = "v21-partial-line"
+kind = "unit"
+owner = "V1-STREAM"
+scenarios = ["streaming"]
+snaps = ["mid"]
+whole_snap = true
+why = "fx draws the line being written with its formatting. xfx waits for the line's end, so the rows under it stand higher."
+
+[[cause]]
+id = "v21-fork-at-the-end"
+kind = "unit"
+owner = "V1-FORK"
+scenarios = ["fork-end"]
+snaps = ["*"]
+whole_snap = true
+why = "The /fork menu ends with `Fork at this exact point`, the marked row, which forks after the last turn and leaves the composer empty. xfx forks only before a prompt and puts that prompt in the composer, so the rows of the fork and of the turn after it are other ones."
+
+[[cause]]
+id = "v21-fork-words"
+kind = "unit"
+owner = "V1-FORK"
+scenarios = ["p5-effort-fork-fork*", "p5-ctrlo-fork"]
+snaps = ["*"]
+fx_row = '^Fork \d+  |^ +\d+  \S|^ +Fork at this exact point$|^» session forked: |^Resume the original session with:$|^xfx --resume <session-id>$'
+xfx_row = '^Fork \d+  |^\* session forked: |^original session xfx --resume '
+why = "The menu numbers its prompts and ends with a row for the end of the session, and the notice of a fork and the line that names the original session have another form."
+
+[[cause]]
+id = "v21-rename-writes-a-title"
+kind = "unit"
+owner = "V1-FORK"
+scenarios = ["rename-generate"]
+snaps = ["*"]
+whole_snap = true
+why = "/rename with no title writes one from the latest messages, or says there is nothing to name yet. xfx answers with its usage, one row where fx has two."
+
+[[cause]]
+id = "v21-rename-words"
+kind = "unit"
+owner = "V1-FORK"
+scenarios = ["rename", "rename-midturn", "titles-rename"]
+snaps = ["*"]
+fx_row = '^» session: (?:nothing to name yet: |naming the session |renamed to )'
+xfx_row = '^✗ usage: /rename <title>$|^\* session: renamed to '
+why = "What /rename answers with no title, and the mark of its notice."
+
+[[cause]]
+id = "v21-resend"
+kind = "unit"
+owner = "V1-RETRY"
+scenarios = ["retry-resend", "not-sent"]
+snaps = ["*"]
+whole_snap = true
+why = "A cut answer is sent again and replaced, a wait names its cause and its try and takes text sent meanwhile, and a prompt that never left asks what to do with it (recovery.zig:1022,1118@1790ba8e6). xfx ends the turn at the cut, retries a refused request three times without the try number, and drops an unsent prompt, so every later row of these screens moves."
+
+[[cause]]
+id = "v21-draft-kept"
+kind = "unit"
+owner = "V1-DRAFT"
+scenarios = ["draft-relaunch"]
+snaps = ["resumed", "sent", "fresh"]
+whole_snap = true
+why = "Unsent text is saved with the session and is in the composer again after a relaunch, with a session or before one. xfx starts with an empty composer, so Enter sends nothing and the rows under it move."
+
+[[cause]]
+id = "v21-copy-target"
+kind = "unit"
+owner = "V1-COPY"
+scenarios = ["copy-targets"]
+snaps = ["*"]
+whole_snap = true
+why = "/copy takes one paragraph, command, block or table of a reply by name, from a list or typed. xfx copies the whole reply and answers an argument as an unknown command."
+
+[[cause]]
+id = "v21-copy-notice"
+kind = "unit"
+owner = "V1-COPY"
+scenarios = ["*"]
+snaps = ["*"]
+fx_row = ' (?:Copied to clipboard\.|Copy target not found\. .*)$'
+xfx_row = '^\* clipboard: '
+why = "fx says what /copy did at the right of the footer for a moment. xfx writes a notice into the transcript."
+
+[[cause]]
+id = "v21-command-words"
+kind = "unit"
+owner = "V1-SLASH"
+scenarios = ["*"]
+snaps = ["*"]
+fx_row = '^  /(?:rename|fork|copy|trust) .*(?:name it again from recent messages|as it is, or before a prompt|a named target from recent replies|\.mcp\.json servers)'
+xfx_row = '^  /(?:rename|fork|copy) .*(?:rename the current session|fork the session before a prompt|copy the last assistant response)'
+why = "The command list says what /rename, /fork and /copy do since they changed, and /trust is about MCP servers alone. The longest entry sets the width of the popup's columns, so rows beside these move with them."
+
+[[cause]]
+id = "v21-menu-closes-on-ctrl-c"
+kind = "unit"
+owner = "V1-MENUS"
+scenarios = ["interrupt-help", "p5-effort-fork-effort-ctrlc"]
+snaps = ["*"]
+whole_snap = true
+why = "Ctrl+C closes an open menu, gives the draft back and arms no exit. xfx keeps the menu and puts the exit hint in place of its key help."
+
+[[cause]]
+id = "v21-effort-menu"
+kind = "unit"
+owner = "V1-MENUS"
+scenarios = ["p5-effort-fork-effort-menu"]
+snaps = ["*"]
+whole_snap = true
+why = "The /effort menu filters its levels by the text typed over it, and a level the model does not have is answered in the footer. xfx answers it in the transcript, so the rows under it move."
+
+[[cause]]
+id = "v21-menu-provider-key"
+kind = "unit"
+owner = "V1-MENUS"
+scenarios = ["*"]
+snaps = ["*"]
+fx_row = '^↑↓ navigate     enter use     esc close$'
+xfx_row = '^↑↓ navigate     tab provider     enter use     esc close$'
+why = "The /model menu names Tab only when the catalog has more than one provider. xfx names it always."
+
+[[cause]]
+id = "v21-speed-mark"
+kind = "unit"
+owner = "V1-MENUS"
+scenarios = ["*"]
+snaps = ["*"]
+fx_row = '^  \S+ .* (?:Fast )?⚡︎$'
+xfx_row = '^  \S+ .* (?:Fast|Ultrafast) mode$'
+why = "The /model menu's speed column is one mark, yellow where the model offers Ultrafast, and `Fast` for a model that always runs fast (model_menu_presentation.zig speedFacts@1790ba8e6). xfx writes v0.0.20's words."
+
+[[cause]]
+id = "v21-footer-of-a-choice"
+kind = "unit"
+owner = "V1-MENUS"
+scenarios = ["model*", "p5-input-model*", "p5-ctrlo-model"]
+snaps = ["*"]
+fx_row = '^(?:auto|ask|full access) · [^⚡]*$'
+xfx_row = '^(?:auto|ask|full access) · .* · ⚡︎$'
+why = "While a model is being chosen fx's footer names it without the speed mark. xfx adds the mark of the speed that model would run at."
+
+[[cause]]
+id = "v21-enter-only"
+kind = "unit"
+owner = "V1-QUESTION"
+scenarios = ["p5-rule-confirm-keys", "p5-approval-ctrl-j"]
+snaps = ["*"]
+whole_snap = true
+why = "Only Enter answers a question, an approval or a rule's confirmation (fx c7bd101f67): Ctrl+J does nothing there. xfx takes Ctrl+J as Enter, so the prompt is closed and the rows under it are other ones."
+
+[[cause]]
+id = "v21-skill-folders"
+kind = "decision"
+owner = "left out of 1.0 (.prd/09-v1-scope.md): xfx keeps its own skill folders"
+scenarios = ["skills", "skills-*", "p5-slash-*", "p5-mode-case-full"]
+snaps = ["*"]
+fx_row = '^» skills: fx reads skills from |^  fx managed install root: '
+xfx_row = '^\* skills: xfx workspace roots |^  xfx managed install root: |^  compatibility roots '
+why = "fx reads skills from .fx/skills and .agents/skills and no longer from a bare skills/ or another tool's folder, and says so in /skills path. The fixtures keep each product's skills in its own folder, .fx/skills and .xfx/skills, so every other row is still compared."
+
+[[cause]]
+id = "v21-mcp-attention"
+kind = "unit"
+owner = "V1-MCP"
+scenarios = ["*"]
+snaps = ["*"]
+fx_row = " (?:\\S+ waiting for approval|\\S+ needs attention|\\d+ MCP need attention) · /mcp$|^» mcp: "
+xfx_row = " \\S+ is waiting for approval · /mcp$|^\\* mcp: "
+why = "The footer names one server that waits or failed and counts them from two on. xfx has an older sentence."
+
 # Phase 6 evidence precedes historical causes, including K-recover's
 # whole-snap rule. Owners here identify work. None grants a divergence.
 
 [[cause]]
 id = "p6-google-provider"
 kind = "decision"
-owner = "user decision D4"
+owner = "left out of 1.0 (.prd/09-v1-scope.md): sign-in"
 scenarios = ["provider", "provider-carry*", "provider-ctrlo", "provider-resume*", "provider-switch", "p5-page-keys-anchor", "p5-panels-sweep-a", "p5-lifecycle-login*"]
 snaps = ["*"]
 fx_row = '^ +google(?: · current)?$'
@@ -577,27 +785,17 @@ why = "The picker inserts Google between Vercel and Codex (src/core/auth/provide
 [[cause]]
 id = "p6-retry-wait"
 kind = "unit"
-owner = "T3-9"
+owner = "V1-RETRY"
 scenarios = ["interrupt-recovered", "interrupt-retry", "p5-lifecycle-retry"]
 snaps = ["*"]
-fx_row = '^⚠ Gateway error · retrying in \d+s \(try \d+\)$|^▪ Cancelled$|^  (?:<date> )?X{8} · (?:Gateway error · retrying \(try \d+\)|model-a · <ms> · in [\d,]+ · out [\d,]+ · recovered on try \d+ · no gen ID returned)$'
+fx_row = '^⚠ (?:Gateway error|Connection lost) · retrying in (?:\d+s|<s>) \(try \d+\)$|^▪ Cancelled$|^  (?:<date> )?X{8} · (?:Gateway error · retrying \(try \d+\)|model-a · <ms> · in [\d,]+ · out [\d,]+ · recovered on try \d+ · no gen ID returned)$'
 xfx_row = '^✓ recovered · attempt \d+$|^⚠ Provider unavailable · HTTP 50[02]\b|^✗ system: the Gateway returned HTTP 50[02]: '
 why = "fx retries the request with its try count and Esc ends the wait with Cancelled (delta-v0.0.20.md:52-53). The recovered attempt appears in Ctrl+O (full_transcript_metadata.zig:118@1da8221ca). xfx still shows an inline notice or exhausts its budget."
 
 [[cause]]
-id = "p6-missing-directory"
-kind = "unit"
-owner = "M2-6"
-scenarios = ["p6-at-missing", "filepicker", "filepicker-narrow", "p5-input-at", "p5-input-at-dir", "p5-input-at-folders", "p5-mcp-config", "p5-mcp-verbs"]
-snaps = ["*"]
-fx_row = '^  (?:src/store/slots\.ts|no matching files)$'
-xfx_row = '^  Directory unavailable\. tab to retry; esc to dismiss\.$'
-why = "A missing folder falls back to the workspace index (delta-v0.0.20.md:54). The p6-at-missing workspace has src/store/slots.ts but no root store folder. A second query has no match anywhere."
-
-[[cause]]
 id = "p6-ultrafast-notice"
 kind = "unit"
-owner = "M2-3"
+owner = "V1-MENUS"
 scenarios = ["fast-astra", "fast-opus", "fast-unconfirmed", "fast-unsup", "p5-panels-sweep-a"]
 snaps = ["*"]
 fx_row = '^\* ultrafast: (?:requested:? (?:on|off)|This model does not come with an Ultrafast mode\.)$|^✗ usage: /ultrafast \[on\|off\|status\]$|^  (?:MARKER-ULTRA-UNCONFIRMED|Ultrafast was requested, but Gateway did not confirm it was served; this response may have used a standard or|lower tier\.)$'
@@ -607,7 +805,7 @@ why = "The unconfirmed-tier notice follows the answer in fx and precedes it in x
 [[cause]]
 id = "p6-mcp-connecting"
 kind = "unit"
-owner = "A4-4"
+owner = "V1-MCP"
 scenarios = ["h1-mcphttp*", "p5-input-mcp", "p5-mcp-*", "p5-page-keys-mcp"]
 snaps = ["*"]
 fx_row = '^[• ] Connecting [1-9]\d* MCP servers? \(\d+s\)$'
@@ -616,7 +814,7 @@ why = "fx displays the number of servers still connecting and the elapsed time (
 [[cause]]
 id = "p6-retired-slash"
 kind = "unit"
-owner = "C5-5"
+owner = "V1-SLASH"
 scenarios = ["alias", "p5-panels-slash", "p5-panels-sweep-a", "provider", "p5-effort-fork-slash-rank"]
 snaps = ["*"]
 fx_row = '^✗ command: /setup was removed; use /provider$|^✗ command: Unknown command\. Try /help\.$|^┃ /alias build(?: zig build)?$|^  ANSWER-(?:ONE|TWO)\.$'
@@ -626,7 +824,7 @@ why = "The alias is absent from the fx menu, a bare /alias is unknown, and /setu
 [[cause]]
 id = "p6-settings-retired"
 kind = "unit"
-owner = "M2-2"
+owner = "V1-SLASH"
 scenarios = ["settings", "settings-scrollback", "settings-toggle"]
 snaps = ["ss-query", "toggle", "off", "usage", "row", "row-off"]
 fx_row = '^✗ usage: /settings$|^ *No settings found[.]$|^Settings 0  '
@@ -636,7 +834,7 @@ why = "fx refuses the retired setting with bare usage. The xfx menu still suppor
 [[cause]]
 id = "p6-persistent-scope"
 kind = "unit"
-owner = "C5-5"
+owner = "V1-SLASH"
 scenarios = ["allowlist", "allowlist2", "allowlist3", "p5-slash-arg-skills", "settings-toggle", "statusline-turn"]
 snaps = ["*"]
 fx_row = '^\* (?:collapse tool calls|statusline): saved to global settings \(scope=global\)$|^\* allowlist: (?:.*\(scope=(?:workspace|global)\)|(?:workspace|global) persistent allow rules:)|^  global rules are shadowed by workspace settings$'
@@ -716,7 +914,7 @@ why = "An amended approval's words read back as `[you] …`; fx shows them as it
 [[cause]]
 id = "C8-shell"
 kind = "unit"
-owner = "C8 /shell reload feat/tui-phase4-shell-reload 76ede613"
+owner = "left out of 1.0 (.prd/09-v1-scope.md): /shell reload"
 scenarios = ["*"]
 snaps = ["*"]
 fx_row = '^\s+(?:❯ )?/shell\b'
@@ -725,7 +923,7 @@ why = "fx's /shell row in /help and the popup; xfx has no /shell until C8 lands.
 [[cause]]
 id = "C7-help-entries"
 kind = "unit"
-owner = "C7 r2 feat/tui-phase4-alias 8d83f961"
+owner = "V1-SLASH"
 scenarios = ["*"]
 snaps = ["*"]
 fx_row = '^\s+(?:❯ )?/model\s+choose what model and reasoning effort to use'
@@ -735,7 +933,7 @@ why = "xfx's /model summary is the line shell's; C7 r2 gives every registry row 
 [[cause]]
 id = "C7-help-search"
 kind = "unit"
-owner = "C7 r2 feat/tui-phase4-alias 8d83f961"
+owner = "V1-SLASH"
 scenarios = ["help", "alias"]
 snaps = ["query-*", "help-query-*"]
 whole_snap = true
@@ -744,7 +942,7 @@ why = "/help's search: fx matches a query against each command's help entry (hel
 [[cause]]
 id = "K-recover"
 kind = "unit"
-owner = "K-recover fix/tui-stream-recovery f11a23d2"
+owner = "V1-RETRY"
 scenarios = ["interrupt-recover*", "interrupt-retry"]
 snaps = ["*"]
 whole_snap = true
@@ -753,7 +951,7 @@ why = "Stream-failure recovery: fx's `⚠ Provider unavailable · … retrying r
 [[cause]]
 id = "retry-budget-lifecycle"
 kind = "unit"
-owner = "K-recover fix/tui-stream-recovery f11a23d2"
+owner = "V1-RETRY"
 scenarios = ["p5-lifecycle-retry"]
 snaps = ["r0[1-5]*"]
 fx_row = '^⚠ Provider unavailable · HTTP 502 · |^▪ Cancelled · What can xfx do differently\?$|^auto · model-a +esc again to interrupt$'
@@ -788,7 +986,7 @@ why = "fx v0.0.16 hands each replayed `ask_user_question` call its saved detail 
 [[cause]]
 id = "at-resize-band-at-the-bottom"
 kind = "defect"
-owner = "RESIZE-REPAINT"
+owner = "V1-LONGTURN"
 scenarios = ["p5-input-at-resize"]
 snaps = ["short", "short-up1", "short-up7", "tall", "tall-down1"]
 whole_snap = true
@@ -1137,7 +1335,7 @@ why = "Every regional indicator is counted otherwise than the terminals draw it,
 [[cause]]
 id = "resize-document-repaint"
 kind = "defect"
-owner = "RESIZE-REPAINT"
+owner = "V1-LONGTURN"
 scenarios = ["p5-ctrlo-wider-inline-fam", "h1-resize"]
 snaps = ["resized", "small", "large"]
 whole_snap = true
@@ -1328,13 +1526,75 @@ xfx = ["src/tui/gesture.rs:162-164", "src/tui/gesture.rs:176-188"]
 fx = ["src/core/app/app_input_runtime.zig:855-859@481104fd"]
 why = "Escape, then the two-character draft deleted, inside the window. fx's Backspace disarms the clear and takes the hint down at once; xfx keeps the clear armed and its row says `esc again to clear` over the empty composer until the 500 ms run out -- what its own rule at gesture.rs:162-164 says a row should not advertise. Same owner and scope as esc-clear-armed-through-an-edit."
 
+# What every screen of fx v0.0.21 shares. Last, so an older cause that names a
+# row keeps it.
+
 [[cause]]
-id = "mcp-tools-at-a-reconnect"
+id = "v21-call-records"
 kind = "unit"
-owner = "MCP-HOLD"
-scenarios = ["p5-mcp-fail-held"]
-snaps = ["held"]
-fx_row = '^  Loading tools…\s*$'
-xfx_row = "^  Its tools couldn't load: "
-xfx = ["src/tui/mcp_menu.rs:786-791"]
-why = "A failing stdio server's screen, opened near 9 s, between its tries near 7 and 15 s (1 s backoff doubling, src/mcp/runtime.rs:90). xfx answers the screen's tools request at once from the last try's failure (`Found::Failed`): `Its tools couldn't load: …`. fx shows `Loading tools…` until its next try (p5-mcp-fail's server-1 waited 16.0 s for it, receipts/launch-settle/conversions.txt) -- fx's side read from the captures, not traced in its source. MCP-HOLD's scope, re-scoped: a tools request at a reconnect, which fx holds until the next try and xfx answers from the last failure."
+owner = "V1-CALLS"
+scenarios = ["*"]
+snaps = ["*"]
+fx_row = '^  (?:(?:Turn|Error) · )?(?:<date> )?X{8}(?: · |$)|^    X{8}$|^  esc close · pgup/pgdn scroll$|^    (?:system prompt|tools the model can use|skills|MCP servers): '
+xfx_row = '^  X{23} \S+ · |^┃ full detail · ctrl\+o close · '
+why = "Ctrl+O closes with one line of keys, starts with what the session loaded and has one row per model call with its time and tokens. xfx heads each entry with a full date and has no row for a call."
+
+[[cause]]
+id = "v21-tool-rows"
+kind = "unit"
+owner = "V1-ROWS"
+scenarios = ["*"]
+snaps = ["*"]
+fx_row = '^[●├└] \S|^  (?:Explored|Ran|\d+ files? changed) .*<wall> \(↑'
+xfx_row = '^● \d+ tool calls? · |^[├└] \S|^  <wall> \(↑'
+why = "The tool rows say what was done (`Edited files, ran commands, read files ✗`), name a pending call, put calls of one kind on one row and quote a failure in a few words, and the turn's last line says what changed. xfx counts the calls."
+
+[[cause]]
+id = "v21-activity-word"
+kind = "unit"
+owner = "V1-ROWS"
+scenarios = ["*"]
+snaps = ["*"]
+fx_row = '^[~ ] (?:Working|Thinking|Generating|Running)\b'
+xfx_row = '^[~ ] (?:Working|Thinking|Generating|Running)\b'
+why = "The activity row says `Working` until the model reasons, writes or calls a tool, and keeps `Running` over the step after a tool. xfx says `Thinking` and `Generating`."
+
+[[cause]]
+id = "v21-resume-line"
+kind = "unit"
+owner = "V1-START"
+scenarios = ["*"]
+snaps = ["*"]
+fx_row = '^Resume this session with:$|^xfx --resume <session-id>$'
+xfx_row = '^Continue session with: xfx --resume '
+why = "fx leaves the resume command on a row of its own under `Resume this session with:`. xfx puts both on one row."
+
+[[cause]]
+id = "v21-label-colour"
+kind = "unit"
+owner = "V1-THEME"
+scenarios = ["allowlist-remember", "p5-panels*", "p5-permissions*", "p5-usage*"]
+snaps = ["*"]
+fx_row = '^  [A-Z][A-Za-z ]{2,18} {2,}\S'
+xfx_row = '^  [A-Z][A-Za-z ]{2,18} {2,}\S'
+why = "The label slot of fx's own theme is one step brighter, 255 on a dark screen and 235 on a light one (fx 01fb023342), so the labels of a panel differ in colour and not in text."
+
+[[cause]]
+id = "v21-drawn-wider"
+kind = "decision"
+owner = "V1-QA: renew or drop the approvals of v0.0.16 (CTRLO-WIDER), which lapsed on 2026-12-04"
+scenarios = ["p5-ctrlo-wider-*"]
+snaps = ["*"]
+fx_row = '[\u261d\u2e3a\U0001f590\ufe0f\U000e0002]|TAIL|END$'
+xfx_row = '\\u\{|TAIL|END$|^  ─ fam'
+why = "xfx names a character a terminal draws wider than its count (`\\u{261d}`), so its rows wrap elsewhere. It was approved for v0.0.16 as behaviour that cannot be copied safely, and an approval does not carry to a new pin."
+
+[[cause]]
+id = "v21-notice-mark"
+kind = "unit"
+owner = "V1-ROWS"
+scenarios = ["*"]
+snaps = ["*"]
+fx_row = '^[»!✗✓i⊘] '
+xfx_row = '^[*⚠!✗✓i⊘] '
+why = "A notice leads with a bold mark in its tone's colour, `»` where it was `*` and `!` where it was `⚠`, and its topic follows in the same colour at normal weight (src/core/shared/types.zig:81-90@1790ba8e6). xfx draws v0.0.20's marks and a bold topic."

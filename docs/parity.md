@@ -1,9 +1,9 @@
 # Parity ledger
 
 xfx is an unofficial behavioral port of
-[`vercel-labs/fx`](https://github.com/vercel-labs/fx), citing fx v0.0.16 (`481104fd`) for the current work
-and the earlier pins `c1db9191` (fx 0.0.13) and `580a0c5d` where rows were written against them. This file is the product's truth
-about what it can actually do.
+[`vercel-labs/fx`](https://github.com/vercel-labs/fx). Its screens are compared with fx v0.0.21 (`1790ba8e6`). A row cites
+the release it was written against: v0.0.21, v0.0.20 (`1da8221ca`), v0.0.16 (`481104fd`), or the earlier pins `c1db9191`
+(fx 0.0.13) and `580a0c5d`. This file is the product's truth about what it can actually do.
 
 Read it this way: **a surface that is not `implemented` here is absent from the
 binary.** It is not a hidden flag, a silent no-op, or a stub that returns

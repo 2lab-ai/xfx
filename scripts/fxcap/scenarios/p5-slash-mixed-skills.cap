@@ -9,7 +9,8 @@
 # whole line (bindSelectedSlashSkill, src/core/app/app_input_runtime.zig:2451-2476;
 # submitSlashPickerSelection, :2366-2396). A name with no argument lists
 # nothing, nor does a table's line (argCompletionAnchor, command_specs.zig:636-644).
-work slash-mixed-ws
+fx: work slash-mixed-ws-fx
+xfx: work slash-mixed-ws-xfx
 fx: env FX_AUTO_UPGRADE=0
 wait 3
 type /git log

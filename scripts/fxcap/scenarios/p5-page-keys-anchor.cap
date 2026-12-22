@@ -16,7 +16,8 @@
 # provider query is `q`, which no provider matches, so the one-row list is
 # its status row on both sides and not the two products' provider sets.
 fx: env FX_AUTO_UPGRADE=0
-work p5-page-keys-anchor-ws
+fx: work p5-page-keys-anchor-ws-fx
+xfx: work p5-page-keys-anchor-ws-xfx
 models p5-page-keys-anchor-models.json
 wait 4
 xfx: wait 1

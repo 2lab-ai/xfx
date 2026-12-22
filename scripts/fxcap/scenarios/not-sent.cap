@@ -1,0 +1,36 @@
+# A prompt that fails before it leaves (fx v0.0.21, `Not sent: <why>`,
+# src/core/recovery/recovery.zig:1112-1121@1790ba8e6): the question it asks,
+# Enter to send again, Up to edit, Esc to stop, then a quit while it asks and
+# the relaunch that takes the prompt up again. No request reaches the gateway.
+gateway resume-turns.json
+unsendable
+keep
+wait 2
+type keep this prompt
+key Enter
+fx: until shown Esc to stop
+wait 1
+snap asked
+key Enter
+wait 1.5
+snap again
+key Up
+wait 0.6
+snap edit
+key C-u
+wait 0.3
+key Escape
+wait 1
+snap stopped
+type a second prompt
+key Enter
+fx: until shown Esc to stop
+wait 1
+type /quit
+key Enter
+until shown Pane is dead
+snap quit
+relaunch --resume last
+wait 3
+snap relaunched
+gwlog

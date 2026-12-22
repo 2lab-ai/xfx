@@ -50,7 +50,12 @@ normalized-identical.
      vary cannot turn a regression into a pair neither build passes.
   4. A regression is a pair the base passes and the head does not. A pair the
      base does not snap is new: reported, never failed. A pair neither passes
-     is reported.
+     is reported, and so is one the head passes and the base does not
+     (`improved`, counted where step 3 ran the base).
+
+A change of pin needs nothing more: both builds are run against the fx --pin
+names, with the head's ledger, so a screen the new fx draws in another form is
+one neither build passes, and a later change to that form is an improvement.
 
 Exit 0 with no regression, 1 with one, 2 when the run itself could not be
 made (a refused sweep, a missing core scenario, a pin the ledger does not
@@ -425,6 +430,7 @@ def run(args, red, say):
                 "base": b["verdict"] if b else None,
                 "base_runs": base_runs.get(k, 0),
                 "regression": is_old(k) and v["verdict"] not in PASS and bool(b) and b["verdict"] in PASS,
+                "improved": is_old(k) and v["verdict"] in PASS and bool(b) and b["verdict"] not in PASS,
                 "first": first_row(v["pair"]),
             }
         )
@@ -438,6 +444,7 @@ def run(args, red, say):
         "removed_pairs": gone,
         "pairs": rows,
         "regressions": sum(1 for r in rows if r["regression"]),
+        "improved": sum(1 for r in rows if r["improved"]),
         "timing_seconds": {k: round(v, 1) for k, v in timing.items()},
     }
     red.write(os.path.join(args.out, "result.json"), json.dumps(result, indent=1, ensure_ascii=False) + "\n")
@@ -496,8 +503,8 @@ def report(res):
         "",
         "- fx %s, sha256 `%s`" % (res["pin"], res["fx_sha256"]),
         "- head `%s`, base `%s` (both xfx builds against the same fx)" % (res["head"][:12], res["base"][:12]),
-        "- %d scenarios, %d snap pairs: %d pass at the head, %d new, **%d regression(s)**"
-        % (len(res["selection"]), len(rows), passed, sum(1 for r in rows if r["new"]), len(regress)),
+        "- %d scenarios, %d snap pairs: %d pass at the head, %d new, %d improved, **%d regression(s)**"
+        % (len(res["selection"]), len(rows), passed, sum(1 for r in rows if r["new"]), res["improved"], len(regress)),
         "- wall: head %.0f s, retries %.0f s, base %.0f s, total %.0f s" % (t["head"], t["retries"], t["base"], t["total"]),
         "",
     ]
@@ -548,7 +555,8 @@ def report(res):
         "",
         "A regression is a snap pair identical (or normalized-identical) to fx with the base's xfx and not with the "
         "head's, both run with the head's scenarios and ledger. A pair the base does not snap is new: reported, "
-        "not failed. A pair a ledger `nondeterminism` cause covers runs again, up to 3 times on each build, before it "
+        "not failed. An improved pair passes at the head and not at the base, counted where the base ran: only in "
+        "scenarios that still hold a pair the head does not pass. A pair a ledger `nondeterminism` cause covers runs again, up to 3 times on each build, before it "
         "counts. "
         "CI green does not replace the local re-run.",
         "",

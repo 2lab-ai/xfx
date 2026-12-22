@@ -1,0 +1,34 @@
+# /fork after a finished turn (fx v0.0.21): the last row of the menu forks the
+# session as it is, reply included, where v0.0.20 offered only the point
+# before a prompt (p5-effort-fork-fork). The fork goes on from there.
+gateway p5-effort-fork-turns.json
+wait 2
+type first prompt alpha
+key Enter
+until shown ALPHA answer.
+wait 1
+type second prompt beta
+key Enter
+until shown BETA answer.
+wait 1
+type /fork
+key Enter
+wait 1
+snap menu
+key Up
+wait 0.4
+snap menu-up
+key Down
+wait 0.4
+snap menu-down
+key Enter
+wait 2
+snap forked
+title forked
+type go on from the end
+key Enter
+until shown GAMMA answer.
+wait 1
+snap continued
+home end
+gwlog
