@@ -876,13 +876,9 @@ impl Provider for GatewayProvider {
             })?;
         let headers = self.headers(&request.model)?;
 
-        let response = self
-            .client
-            .post(self.endpoint.url())
-            .headers(headers)
-            .body(body)
-            .send()
-            .await
+        let asked = self.client.post(self.endpoint.url());
+        let response = send_unless_cancelled(asked.headers(headers).body(body), &self.cancel)
+            .await?
             .map_err(|err| transport_failure(GATEWAY_SUBJECT, &err.without_url()))?;
 
         if !response.status().is_success() {
@@ -1056,6 +1052,26 @@ fn names_a_used_up_allowance(body: &str) -> bool {
         )
     });
     used_up
+}
+
+/// `request`, sent, or [`ProviderError::Cancelled`] as soon as the turn is
+/// stopped. A model that thinks first sends no header until it has, so this is
+/// where a stopped turn can wait longest. Dropping the request closes its
+/// connection.
+pub(crate) async fn send_unless_cancelled(
+    request: reqwest::RequestBuilder,
+    cancel: &CancelToken,
+) -> Result<Result<reqwest::Response, reqwest::Error>, ProviderError> {
+    let sent = request.send();
+    tokio::pin!(sent);
+    loop {
+        if let Ok(answered) = tokio::time::timeout(CANCEL_POLL, &mut sent).await {
+            return Ok(answered);
+        }
+        if cancel.is_cancelled() {
+            return Err(ProviderError::Cancelled);
+        }
+    }
 }
 
 /// Only turns have a cancellation token. Poll the same read future through

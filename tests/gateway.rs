@@ -2032,9 +2032,14 @@ fn a_credential_quoted_in_http_or_stream_errors_never_reaches_either_output() {
 /// The fake accepts both providers' POST paths. Their failure handling must
 /// agree even though only the Gateway sends an Authorization header.
 fn provider_at(server: &FakeGateway, llmux: bool, cancel: CancelToken) -> Box<dyn Provider> {
+    let url = format!("http://127.0.0.1:{}", server.port());
+    provider_to(&url, &server.chat_url(), llmux, cancel)
+}
+
+/// llmux at `url`, or the Gateway at `chat`.
+fn provider_to(url: &str, chat: &str, llmux: bool, cancel: CancelToken) -> Box<dyn Provider> {
     if llmux {
-        let url = format!("http://127.0.0.1:{}", server.port());
-        let endpoint = xfx::llmux::endpoint(&url, "llmux_url").expect("loopback");
+        let endpoint = xfx::llmux::endpoint(url, "llmux_url").expect("loopback");
         return Box::new(xfx::llmux::LlmuxProvider::new(endpoint, cancel).unwrap());
     }
     let env = xfx::config::Environment::new(
@@ -2045,8 +2050,37 @@ fn provider_at(server: &FakeGateway, llmux: bool, cancel: CancelToken) -> Box<dy
         .unwrap()
         .credential
         .unwrap();
-    let endpoint = Endpoint::resolve(Some(&server.chat_url())).expect("loopback");
+    let endpoint = Endpoint::resolve(Some(chat)).expect("loopback");
     Box::new(xfx::gateway::GatewayProvider::new(endpoint, credential, cancel).unwrap())
+}
+
+/// A model that thinks before it answers sends no header for as long, and a
+/// stop is not to wait for one.
+#[tokio::test]
+async fn a_stop_before_the_first_header_ends_the_request_at_once() {
+    for llmux in [false, true] {
+        // The kernel accepts for it, and nothing ever answers.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+        let url = format!("http://{}", silent.local_addr().expect("an address"));
+        let cancel = CancelToken::new();
+        let provider = provider_to(&url, &format!("{url}/v1/chat"), llmux, cancel.clone());
+        let request = content_only_request("fixture");
+        let mut deltas = RecordingDeltas::default();
+        let started = std::time::Instant::now();
+        let (outcome, ()) = tokio::join!(provider.stream(&request, &mut deltas), async {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            cancel.cancel();
+        });
+        assert!(
+            matches!(outcome, Err(ProviderError::Cancelled)),
+            "llmux {llmux}: {outcome:?}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "llmux {llmux}: the stop waited {:?}",
+            started.elapsed()
+        );
+    }
 }
 
 #[tokio::test]
