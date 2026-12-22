@@ -13,7 +13,7 @@ use std::time::Duration;
 use crate::agent::{run_turn_with_skills, TurnRequest};
 use crate::cli::{Cli, Command};
 use crate::config::{ConfigError, Environment, PermissionMode, RuntimeConfig, SettingSource};
-use crate::gateway::{CancelToken, DEFAULT_MAX_ATTEMPTS};
+use crate::gateway::{CancelToken, UNWATCHED_RETRIES};
 use crate::output::{
     CheckStatus, DoctorCheck, DoctorSnapshot, Event, EventSink, JsonlSink, OutputFormat,
     SessionDetailSnapshot, SessionFacts, SessionsSnapshot, SetupSnapshot, StatusSnapshot, TextSink,
@@ -705,7 +705,7 @@ async fn run_ask(
             SettingSource::CompiledDefault if carried => crate::goal::UNWATCHED_STEPS,
             _ => config.max_agent_steps,
         },
-        max_attempts: DEFAULT_MAX_ATTEMPTS,
+        resend_for: Some(UNWATCHED_RETRIES),
         cancel,
         // Cloned rather than moved: a context shares one permission ledger and
         // one set of read proofs with the turn, so the grants it accumulates are
@@ -848,22 +848,16 @@ impl EventSink for CopyErrorNamed<'_> {
         }
     }
 
-    fn retrying(
-        &mut self,
-        error: &crate::gateway::ProviderError,
-        attempt: u32,
-        limit: u32,
-        delay: std::time::Duration,
-    ) {
-        self.inner.retrying(error, attempt, limit, delay);
-    }
-
-    fn retry_started(&mut self, attempt: u32, limit: u32) {
-        self.inner.retry_started(attempt, limit);
-    }
-
-    fn recovered(&mut self, attempt: u32, limit: u32) {
-        self.inner.recovered(attempt, limit);
+    /// On the diagnostic stream in every mode, as upstream's `ask` says it
+    /// (`pushRouteRecoveryStatus`, `cli_ask.zig` at v0.0.21): the JSON stream is
+    /// what the turn produced, and a wait is not.
+    fn resending(&mut self, resend: &crate::output::Resend<'_>) {
+        if self.json {
+            let line = crate::output::resend_line(&resend.cause(), resend.delay, resend.attempt);
+            let _ = writeln!(io::stderr(), "[notice] {line}");
+        } else {
+            self.inner.resending(resend);
+        }
     }
 
     fn steered(&mut self, steers: &[crate::agent::Steer]) {

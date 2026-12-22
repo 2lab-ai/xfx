@@ -28,6 +28,16 @@ upstream `fx`.** What is and is not implemented lives in
 
 ### Fixed
 
+- A busy provider, a lost connection or a cut answer no longer ends the turn. The
+  request goes again after 1, 2, 4, 8, 16 and then 30 seconds, and the row says
+  why and which try it is. A cut answer is replaced by the whole one. Escape
+  twice or Ctrl+C stops the wait, and what you type in it goes with the request.
+  `xfx ask`, `xfx goal` and the line shell give up after five minutes.
+- A prompt that could not leave says why. Enter sends it again, Up edits it and
+  Escape lets it go. One the provider never answered is no longer told to the
+  model a second time.
+- When a model refuses the same way three times and never answered, the row says
+  so in the provider's words. `/model` then sends the same prompt to another one.
 - A long answer from llmux stopped at 8,192 tokens with no word of it. xfx asks
   for up to 64,000, says when an answer was cut, and never runs a cut tool call.
 - A long tool result keeps its end as well as its start, so the last error line
@@ -38,6 +48,8 @@ upstream `fx`.** What is and is not implemented lives in
 
 ### Changed
 
+- `xfx ask --json` writes `assistant_restarted` when an answer was cut and starts
+  over. Its `discarded` is the text to drop. `final` holds only the whole answer.
 - A turn has no step limit unless `max_agent_steps` or `XFX_MAX_AGENT_STEPS`
   sets one. The default was 25. A goal run from the command line stops after 200
   steps when neither is set.

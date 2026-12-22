@@ -4529,7 +4529,7 @@ fn turn(prompt: &str, tools: ToolContext) -> TurnRequest {
         prompt: prompt.to_string(),
         history: Vec::new(),
         max_steps: 6,
-        max_attempts: 1,
+        resend_for: Some(std::time::Duration::ZERO),
         cancel: CancelToken::new(),
         tools,
     }
@@ -4540,6 +4540,7 @@ fn kinds(sink: &RecordingSink) -> Vec<&'static str> {
         .iter()
         .map(|event| match event {
             Event::AssistantDelta { .. } => "assistant_delta",
+            Event::AssistantRestarted { .. } => "assistant_restarted",
             Event::ToolStart { .. } => "tool_start",
             Event::ToolResult { .. } => "tool_result",
             Event::ToolFeedback { .. } => "tool_feedback",

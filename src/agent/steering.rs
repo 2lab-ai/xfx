@@ -73,6 +73,8 @@ struct State {
     /// and only then may the band still take it back.
     tool_running: bool,
     pending: Vec<Steer>,
+    /// The person has chosen another model for the request that waits.
+    model_chosen: bool,
 }
 
 impl Steering {
@@ -128,6 +130,18 @@ impl Steering {
         state.open = true;
         state.tool_running = false;
         state.pending.clear();
+        state.model_chosen = false;
+    }
+
+    /// The band: another model has been chosen over a model that keeps refusing
+    /// the turn's request.
+    pub fn choose_model(&self) {
+        self.state().model_chosen = true;
+    }
+
+    /// The machine: whether one has been, asked once.
+    pub fn take_choice(&self) -> bool {
+        std::mem::take(&mut self.state().model_chosen)
     }
 
     /// The runtime: the turn is over. What was still waiting is dropped -- the

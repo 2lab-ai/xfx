@@ -27,7 +27,7 @@ use crate::agent::{run_turn_with_skills, TurnRequest};
 use crate::app::{spawn_interrupt_thread, AppError, INTERRUPT_NOTICE};
 use crate::clipboard::{last_reply, Clipboard, COPIED, COPY_FAILED, NO_REPLY};
 use crate::config::{Environment, PermissionMode, RuntimeConfig, StatusLineItem};
-use crate::gateway::{CancelToken, Provider, DEFAULT_MAX_ATTEMPTS};
+use crate::gateway::{CancelToken, Provider, UNWATCHED_RETRIES};
 use crate::output::{
     safe_one_line, Event, EventSink, OutputFormat, SessionFacts, StatusSnapshot, TextSink,
     SANDBOX_LABEL,
@@ -1945,7 +1945,7 @@ async fn one_turn(
         prompt,
         history: replay.messages,
         max_steps: config.max_agent_steps,
-        max_attempts: DEFAULT_MAX_ATTEMPTS,
+        resend_for: Some(UNWATCHED_RETRIES),
         cancel: conversation.tools.cancel().clone(),
         tools,
     };

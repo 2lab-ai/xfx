@@ -342,17 +342,24 @@ pub(crate) enum UiEvent {
     /// The turn's out has moved, as its summary row counts it
     /// ([`crate::agent::tokens::Progress`]).
     Output(crate::agent::tokens::Progress),
-    /// A request failed in a way the turn replays, and the next attempt goes
-    /// after `delay` (`crate::output::EventSink::retrying`).
-    ///
-    /// Already shaped for the row that says so ([`super::retry`]): the cause is
-    /// this crate's own word, and the diagnostic is what the server said --
-    /// which is why it is made inert like every other foreign string here.
+    /// A request failed and goes again after `delay`, as try `attempt`
+    /// (`crate::output::EventSink::resending`): what the row that says so is
+    /// made of ([`super::retry`]). The cause may quote the server and the
+    /// model's name, so it is made inert like every other foreign string here.
     Retrying {
-        cause: &'static str,
-        diagnostic: String,
+        cause: String,
+        attempt: u32,
+        /// The model is not going to answer ([`crate::output::Resend::refused`]).
+        wants_model: bool,
         delay: std::time::Duration,
     },
+    /// The answer was cut and starts over with the next text: the half that
+    /// was shown is to be taken back
+    /// ([`crate::output::Event::AssistantRestarted`]).
+    Restarted,
+    /// The turn's prompt never left this process, for this reason; the turn's
+    /// end follows.
+    NotSent { cause: String },
     /// The turn took these steers -- prompts the person sent into it while it
     /// ran -- and the model is being told them (`crate::agent::steering`): the
     /// band writes each one's card now, at its delivery, as upstream writes a
@@ -363,10 +370,6 @@ pub(crate) enum UiEvent {
     /// [`Self::Notice`], which goes above the line the presenter still holds:
     /// this is about that line's missing rest, so it goes under it.
     CutShort,
-    /// A retried request got through on `attempt`
-    /// (`crate::output::EventSink::recovered`): the row says so for a moment
-    /// ([`super::retry::Row::Recovered`]).
-    Recovered { attempt: u32 },
     /// The turn is over, whichever way it went. **Terminal.** `failure` is
     /// `None` for a turn that finished, [`TURN_CANCELLED`] for one a stop
     /// ended, and what went wrong otherwise.
@@ -847,18 +850,21 @@ impl UiEvent {
                     })
                     .collect(),
             }),
-            // The cause is this crate's word; the diagnostic quotes a server.
             Self::Retrying {
                 cause,
-                diagnostic,
+                attempt,
+                wants_model,
                 delay,
             } => Self::Retrying {
-                cause,
-                diagnostic: display(diagnostic),
+                cause: display(cause),
+                attempt,
+                wants_model,
                 delay,
             },
-            // A count. There is nothing here a terminal can be made to obey.
-            Self::Recovered { attempt } => Self::Recovered { attempt },
+            Self::Restarted => Self::Restarted,
+            Self::NotSent { cause } => Self::NotSent {
+                cause: display(cause),
+            },
             // Numbers the band gave out.
             Self::Steered { ids } => Self::Steered { ids },
             Self::TurnEnded { failure } => Self::TurnEnded {
@@ -1798,9 +1804,6 @@ pub(crate) struct UiEventSink {
     /// This turn's token, not the session's: a cancelled turn stops streaming
     /// into a session that is still alive.
     cancel: CancellationToken,
-    /// The retry the next attempt is answering, for the records of that
-    /// attempt and of the recovery ([`super::retry::Retried`]).
-    retried: Option<super::retry::Retried>,
     reply: sanitize::ReplyStream,
 }
 
@@ -1809,7 +1812,6 @@ impl UiEventSink {
         Self {
             events,
             cancel,
-            retried: None,
             reply: sanitize::ReplyStream::default(),
         }
     }
@@ -1832,6 +1834,7 @@ fn translate(event: &Event) -> Option<UiEvent> {
     match event {
         // Handled by ReplyStream before this translation.
         Event::AssistantDelta { .. } => None,
+        Event::AssistantRestarted { .. } => Some(UiEvent::Restarted),
         Event::ToolStart {
             call_id,
             tool,
@@ -1935,42 +1938,21 @@ impl EventSink for UiEventSink {
         Ok(())
     }
 
-    /// The row that counts down to the next attempt, told as the event it is
-    /// drawn from.
+    /// The row that counts down to the next try, told as the event it is drawn
+    /// from, and the full transcript's record of the failure behind it.
     ///
     /// Through the same permit every other event waits for, and its failure
     /// dropped: a turn that was cancelled or a UI that is gone is told so by
     /// the wait and the next emit, and this hook changes nothing about either
-    /// ([`EventSink::retrying`]).
-    ///
-    /// And the full transcript's `» recovery:` record of it, through the same
-    /// path as every other full-detail record ([`UiEvent::FullDetail`]), as
-    /// upstream records each recovery it shows (`recordRouteRecoveryNotice`,
-    /// `app_worker_runtime.zig:92-133`).
-    fn retrying(
-        &mut self,
-        error: &crate::gateway::ProviderError,
-        attempt: u32,
-        limit: u32,
-        delay: std::time::Duration,
-    ) {
+    /// ([`EventSink::resending`]).
+    fn resending(&mut self, resend: &crate::output::Resend<'_>) {
         let _ = self.send(UiEvent::Retrying {
-            cause: super::retry::cause(error),
-            diagnostic: super::retry::diagnostic(error),
-            delay,
+            cause: resend.cause(),
+            attempt: resend.attempt,
+            wants_model: resend.refused.is_some(),
+            delay: resend.delay,
         });
-        let retried = super::retry::Retried::of(error, delay);
-        let _ = self.send(UiEvent::FullDetail(retried.record(attempt, limit)));
-        self.retried = Some(retried);
-    }
-
-    /// The record of the attempt the retry above was waiting for, as it
-    /// starts: upstream's second `! recovery:` for the same retry.
-    fn retry_started(&mut self, attempt: u32, limit: u32) {
-        if let Some(retried) = &self.retried {
-            let record = retried.record(attempt, limit);
-            let _ = self.send(UiEvent::FullDetail(record));
-        }
+        let _ = self.send(UiEvent::FullDetail(super::retry::record(resend)));
     }
 
     /// Which of the band's steers the turn took.
@@ -1978,16 +1960,6 @@ impl EventSink for UiEventSink {
         let _ = self.send(UiEvent::Steered {
             ids: steers.iter().map(|steer| steer.id).collect(),
         });
-    }
-
-    /// The row that says an attempt got through after a retry, and its
-    /// `✓ recovery:` record, in upstream's order: the status is set, then
-    /// recorded (`app_worker_runtime.zig:1121-1129`).
-    fn recovered(&mut self, attempt: u32, limit: u32) {
-        if self.retried.take().is_some() {
-            let _ = self.send(UiEvent::Recovered { attempt });
-            let _ = self.send(UiEvent::FullDetail(super::retry::recovered(attempt, limit)));
-        }
     }
 
     /// The turn's out, for the activity row and the summary under the answer,
@@ -2085,87 +2057,42 @@ mod tests {
     }
 
     #[test]
-    fn a_retry_is_the_rows_event_and_then_the_full_transcripts_recovery_record() {
-        // The row counts down on the band; the record is what the full
-        // transcript keeps of it (`recordRouteRecoveryNotice`,
-        // `app_worker_runtime.zig:92-133`), sent through the same path as F5's
-        // other records.
+    fn a_wait_is_the_rows_event_and_then_the_full_transcripts_record_of_the_failure() {
         let (tx, mut rx) = tokio::sync::mpsc::channel(UI_EVENTS);
         let mut sink = UiEventSink::new(tx, CancellationToken::new());
         let error = crate::gateway::ProviderError::Status {
             subject: crate::gateway::GATEWAY_SUBJECT,
             status: 503,
-            body: String::new(),
+            body: "busy \u{1b}[2J".to_string(),
             retryable: true,
             retry_after: None,
         };
-        sink.retrying(&error, 1, 3, Duration::from_secs(1));
+        sink.resending(&crate::output::Resend {
+            error: &error,
+            attempt: 4,
+            delay: Duration::from_secs(2),
+            refused: Some("m\u{1b}1"),
+        });
         drop(sink);
-        assert!(matches!(
+        assert_eq!(
             rx.blocking_recv(),
             Some(UiEvent::Retrying {
-                cause: "Provider unavailable",
-                ..
+                cause: "m 1 refused: HTTP 503: busy  [2J".to_string(),
+                attempt: 4,
+                wants_model: true,
+                delay: Duration::from_secs(2),
             })
-        ));
+        );
         let Some(UiEvent::FullDetail(record)) = rx.blocking_recv() else {
-            panic!("no recovery record followed the row");
+            panic!("the failure left no record");
         };
         assert_eq!(record.topic, "recovery");
         assert_eq!(
             record.body,
-            "\u{26a0} Provider unavailable \u{b7} HTTP 503 \u{b7} retrying request in 1s\n\
-             kind: auto_retry \u{b7} cause: provider_unavailable \u{b7} attempt: 1/3 \u{b7} \
-             retry delay: 1s \u{b7} diagnostic: HTTP 503"
+            "m 1 refused: HTTP 503: busy  [2J \u{b7} retrying in 2s (try 4)\n\
+             the Gateway returned HTTP 503: busy \\x1b[2J"
         );
         assert_eq!(rx.blocking_recv(), None);
-    }
-
-    #[test]
-    fn the_attempt_after_a_retry_and_its_recovery_are_recorded_too() {
-        // Upstream's sequence (`fx-interrupt-recovery-80x120-full`): the
-        // retry's record, the next attempt's as it starts -- same cause, delay
-        // and diagnostic, its own number -- then `✓ recovery:`. A turn that
-        // never retried records neither.
-        let (tx, mut rx) = tokio::sync::mpsc::channel(UI_EVENTS);
-        let mut sink = UiEventSink::new(tx, CancellationToken::new());
-        sink.retry_started(2, 3);
-        sink.recovered(2, 3);
-        let error = crate::gateway::ProviderError::Status {
-            subject: crate::gateway::GATEWAY_SUBJECT,
-            status: 500,
-            body: String::new(),
-            retryable: true,
-            retry_after: None,
-        };
-        sink.retrying(&error, 1, 3, Duration::from_millis(250));
-        sink.retry_started(2, 3);
-        sink.recovered(2, 3);
-        drop(sink);
-        let mut records = Vec::new();
-        let mut recovered = Vec::new();
-        while let Some(event) = rx.blocking_recv() {
-            match event {
-                UiEvent::FullDetail(record) => records.push(record.body),
-                // The row's own event, once, for the retried step only.
-                UiEvent::Recovered { attempt } => recovered.push(attempt),
-                _ => {}
-            }
-        }
-        assert_eq!(recovered, [2]);
-        assert_eq!(
-            records,
-            [
-                "\u{26a0} Provider unavailable \u{b7} HTTP 500 \u{b7} retrying request\n\
-                 kind: auto_retry \u{b7} cause: provider_unavailable \u{b7} attempt: 1/3 \u{b7} \
-                 diagnostic: HTTP 500",
-                "\u{26a0} Provider unavailable \u{b7} HTTP 500 \u{b7} retrying request\n\
-                 kind: auto_retry \u{b7} cause: provider_unavailable \u{b7} attempt: 2/3 \u{b7} \
-                 diagnostic: HTTP 500",
-                "\u{2713} recovered \u{b7} succeeded on attempt 2\nkind: auto_recovered \u{b7} \
-                 attempt: 2/3",
-            ]
-        );
     }
 
     #[test]

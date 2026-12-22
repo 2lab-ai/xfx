@@ -33,8 +33,8 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 
 use crate::gateway::protocol::{Completion, CompletionRequest, RequestOptions};
 use crate::gateway::{
-    build_loopback_client, status_error, transport_failure, CancelToken, DeltaSink, Endpoint,
-    EndpointError, EndpointPolicy, Provider, ProviderError, CANCEL_POLL,
+    build_loopback_client, send_unless_cancelled, status_error, transport_failure, CancelToken,
+    DeltaSink, Endpoint, EndpointError, EndpointPolicy, Provider, ProviderError, CANCEL_POLL,
 };
 use futures_util::StreamExt;
 use sse::AnthropicReader;
@@ -217,14 +217,11 @@ impl Provider for LlmuxProvider {
                 }
             })?;
 
-            let response = self
-                .client
-                .post(self.messages_url())
-                .headers(self.headers())
-                .body(body)
-                .send()
-                .await
-                .map_err(|err| transport_failure(SUBJECT, &err))?;
+            let asked = self.client.post(self.messages_url());
+            let response =
+                send_unless_cancelled(asked.headers(self.headers()).body(body), &self.cancel)
+                    .await?
+                    .map_err(|err| transport_failure(SUBJECT, &err))?;
 
             if response.status().is_success() {
                 // Only now is the lower number known to be what the model

@@ -211,6 +211,8 @@ struct Screen {
     lines: Vec<Vec<String>>,
     row: usize,
     col: usize,
+    /// The primary buffer and its cursor while the alternate one is up.
+    primary: Option<(Vec<Vec<String>>, usize, usize)>,
 }
 
 impl Screen {
@@ -221,6 +223,7 @@ impl Screen {
             lines: vec![vec![" ".to_string(); cols]; rows],
             row: 0,
             col: 0,
+            primary: None,
         };
         let mut rest = text;
         while !rest.is_empty() {
@@ -398,6 +401,19 @@ impl Screen {
             return;
         };
         let params = &body[..body.len() - final_byte.len_utf8()];
+        // The alternate buffer: what the primary one said comes back with it.
+        if body == "?1049h" && self.primary.is_none() {
+            let blank = vec![vec![" ".to_string(); self.cols]; self.lines.len()];
+            let lines = std::mem::replace(&mut self.lines, blank);
+            self.primary = Some((lines, self.row, self.col));
+            return;
+        }
+        if body == "?1049l" {
+            if let Some((lines, row, col)) = self.primary.take() {
+                (self.lines, self.row, self.col) = (lines, row, col);
+            }
+            return;
+        }
         if params.starts_with(['?', '>', '<', '=']) {
             // A private mode or a keyboard-protocol request: no cell moves.
             return;
@@ -7974,7 +7990,7 @@ fn escape_at_a_question_denies_the_call_stops_the_turn_and_drops_the_queue() {
     // script rather than the interrupt.
     //
     // The two spare replies stay so that a build which ran on regardless fails
-    // on an assertion rather than on an unscripted 500.
+    // on an assertion rather than on an unscripted request.
     let mut script = support::sandbox::edit_then_finish();
     script.pop().expect("the closing reply");
     for _ in 0..2 {
@@ -8444,60 +8460,98 @@ fn a_change_too_big_for_the_band_is_reviewed_on_a_screen_of_its_own_and_the_band
 const FULL_FOOTER: &str = "full detail \u{b7} ctrl+o close";
 
 #[test]
-fn a_request_the_turn_retried_leaves_upstreams_recovery_record_on_the_full_transcript() {
-    // The whole path, from the turn's retry to the Ctrl-O screen: upstream
-    // records each retry it shows (`recordRouteRecoveryNotice`,
-    // `vercel-labs/fx@c1db9191 src/core/app/app_worker_runtime.zig:92-133`)
-    // as a warning, `! recovery:`, the label as it read when the retry was
-    // decided, then the facts -- and again as the next attempt starts, and a
-    // `✓ recovery:` once one gets through. xfx's first backoff is 250 ms,
-    // under a second, so there is no `in Ns` and no `retry delay:`
-    // (`orchestrator.zig:5017` rounds down).
-    use support::fake_gateway::{content_only, Reply};
-    let gateway = FakeGateway::start(vec![
+fn a_request_that_fails_goes_again_until_it_is_answered_and_the_screen_says_so() {
+    // The whole path: the socket, the turn's wait, the band and Ctrl-O.
+    use support::fake_gateway::{content_only, text_delta, Reply};
+    const SIZE: (usize, usize) = (40, 120);
+    let busy = || {
         Reply::Status(
-            500,
-            r#"{"error":{"message":"upstream exploded","type":"server_error"}}"#.to_string(),
-        ),
-        Reply::Sse(content_only(&["MARKER-RECOVERED"])),
+            503,
+            r#"{"error":{"message":"HALL-FULL","type":"server_error"}}"#.to_string(),
+        )
+    };
+    let gateway = FakeGateway::start(vec![
+        Reply::SseThenAbort(vec![format!(
+            "data: {}\n\n",
+            text_delta("t", "MARKER-HALF")
+        )]),
+        Reply::Sse(content_only(&["MARKER-WHOLE"])),
+        busy(),
+        Reply::Sse(content_only(&["MARKER-JOINED"])),
+        Reply::retry_after(503, 30, "HALL-FULL"),
     ]);
     let sandbox = Sandbox::new();
     let pty = Pty::open();
-    pty.resize(40, 160);
+    pty.resize(SIZE.0 as u16, SIZE.1 as u16);
     let mut session =
         Session::spawn_without_taking_the_terminal(&pty, tui_with(&sandbox, &gateway));
     session.wait_for(READY);
-    session.type_bytes(b"try it\r");
-    session.wait_for("MARKER-RECOVERED");
-    assert_eq!(gateway.request_count(), 2, "the turn did not retry");
 
+    // Cut half way: the half stays while the turn waits, and goes when the
+    // whole answer comes.
+    session.type_bytes(b"first\r");
+    on_screen(
+        &session,
+        SIZE,
+        &[
+            "MARKER-HALF",
+            "\u{26a0} Connection lost \u{b7} retrying in 1s (try 2)",
+        ],
+        &[],
+    );
+    on_screen(
+        &session,
+        SIZE,
+        &["MARKER-WHOLE"],
+        &["MARKER-HALF", "Restarted the answer", "retrying"],
+    );
+    wait_for_conclusions(&sandbox, 1);
+
+    // Said into the wait: the same request, with the words in it.
+    session.type_bytes(b"second\r");
+    on_screen(
+        &session,
+        SIZE,
+        &["\u{26a0} Gateway error \u{b7} retrying"],
+        &[],
+    );
+    session.type_bytes(b"and this\r");
+    on_screen(&session, SIZE, &["MARKER-JOINED"], &["retrying"]);
+    wait_for_conclusions(&sandbox, 2);
+    let asked = gateway.requests();
+    assert_eq!(asked.len(), 4, "the words sent a request of their own");
+    assert!(!asked[2].json().to_string().contains("and this"));
+    assert!(asked[3].json().to_string().contains("and this"));
+
+    // What the provider said is on the full transcript.
     session.type_bytes(&[0x0f]);
-    let text = session.wait_until("the recovery records on the full transcript", |text| {
-        last_hidden_frame(text).is_some_and(|frame| {
-            frame.contains(FULL_FOOTER) && frame.contains("kind: auto_recovered")
-        })
+    let text = session.wait_until("the failure on the full transcript", |text| {
+        last_hidden_frame(text)
+            .is_some_and(|frame| frame.contains(FULL_FOOTER) && frame.contains("HALL-FULL"))
     });
-    let frame =
-        without_colour(last_hidden_frame(&text).expect("the wait returns on a complete frame"));
+    let frame = without_colour(last_hidden_frame(&text).expect("a complete frame"));
     assert!(
-        frame.contains(
-            "! recovery: \u{26a0} Provider unavailable \u{b7} HTTP 500 \u{b7} server_error: \
-             upstream exploded \u{b7} retrying request"
-        ),
+        frame.contains("! recovery: Gateway error \u{b7} retrying in 1s (try 2)"),
         "{frame:?}"
     );
-    // Upstream's sequence: the retry, the next attempt as it starts, and the
-    // recovery.
-    for record in [
-        "kind: auto_retry \u{b7} cause: provider_unavailable \u{b7} attempt: 1/3 \u{b7} \
-         diagnostic: HTTP 500 \u{b7} server_error: upstream exploded",
-        "kind: auto_retry \u{b7} cause: provider_unavailable \u{b7} attempt: 2/3 \u{b7} \
-         diagnostic: HTTP 500 \u{b7} server_error: upstream exploded",
-        "\u{2713} recovery: \u{2713} recovered \u{b7} succeeded on attempt 2",
-        "kind: auto_recovered \u{b7} attempt: 2/3",
-    ] {
-        assert!(frame.contains(record), "{record:?} in {frame:?}");
-    }
+    // The answer's two halves are apart there too, as on the screen.
+    let shown = Screen::of(SIZE.0, SIZE.1, &text);
+    let half = shown.find("MARKER-HALF").expect("the half");
+    let rows = |from: usize, count: usize| -> Vec<String> {
+        (from..from + count)
+            .map(|row| shown.row_text(row))
+            .collect()
+    };
+    assert_eq!(
+        rows(half, 5),
+        [
+            "  MARKER-HALF",
+            "",
+            "  \u{21bb} Restarted the answer",
+            "",
+            "  MARKER-WHOLE"
+        ]
+    );
     // Closed before the next keys, so they reach the composer as keys rather
     // than an Escape that prefixes them.
     session.type_bytes(&[0x0f]);
@@ -8505,6 +8559,77 @@ fn a_request_the_turn_retried_leaves_upstreams_recovery_record_on_the_full_trans
         text.rfind(LEAVES_ALTERNATE)
             .is_some_and(|leave| text[leave..].contains(FRAME_END))
     });
+
+    // A stop ends a wait of half a minute at once, asks nothing and sends
+    // nothing.
+    session.type_bytes(b"third\r");
+    on_screen(
+        &session,
+        SIZE,
+        &["third", "\u{26a0} Gateway error \u{b7} retrying in"],
+        &[],
+    );
+    session.type_bytes(&[0x03]);
+    wait_for_conclusions(&sandbox, 3);
+    on_screen(
+        &session,
+        SIZE,
+        &["\u{25aa} Cancelled"],
+        &["retrying", "What can xfx do differently?"],
+    );
+    assert_eq!(gateway.request_count(), 5);
+    session.type_bytes(b"/quit\r");
+    assert_eq!(session.wait_exit().code(), Some(0));
+}
+
+#[test]
+fn a_model_that_keeps_refusing_is_named_and_another_takes_the_same_prompt_over() {
+    use support::fake_gateway::{content_only, conversation, Reply};
+    const SIZE: (usize, usize) = (40, 160);
+    let refuses = || {
+        Reply::Status(
+            429,
+            r#"{"error":{"message":"not with this client","type":"rate_limit_error"}}"#.to_string(),
+        )
+    };
+    let gateway = FakeGateway::start(vec![
+        refuses(),
+        refuses(),
+        refuses(),
+        Reply::Sse(content_only(&["MARKER-OTHER"])),
+        Reply::Sse(content_only(&["MARKER-NEXT"])),
+    ]);
+    let sandbox = Sandbox::new();
+    let pty = Pty::open();
+    pty.resize(SIZE.0 as u16, SIZE.1 as u16);
+    let mut session =
+        Session::spawn_without_taking_the_terminal(&pty, tui_with(&sandbox, &gateway));
+    session.wait_for(READY);
+    session.type_bytes(b"count them\r");
+    on_screen(
+        &session,
+        SIZE,
+        &[
+            "refused: HTTP 429 \u{b7} rate_limit_error: not with this client",
+            "/model to use another",
+        ],
+        &[],
+    );
+    session.type_bytes(b"/model other/model\r");
+    on_screen(&session, SIZE, &["MARKER-OTHER"], &["retrying"]);
+    wait_for_conclusions(&sandbox, 1);
+    let asked = gateway.requests();
+    assert_eq!(asked[3].header("ai-language-model-id"), Some("other/model"));
+    // xfx's own context block names the model, and nothing else moved.
+    let (refused, taken) = (asked[2].json(), asked[3].json());
+    assert_eq!(conversation(&refused), conversation(&taken));
+
+    // One turn of the session, whose answer is the next one's history.
+    session.type_bytes(b"and now\r");
+    on_screen(&session, SIZE, &["MARKER-NEXT"], &[]);
+    let next = gateway.requests()[4].json().to_string();
+    assert_eq!(next.matches("count them").count(), 1, "{next}");
+    assert!(next.contains("MARKER-OTHER"), "{next}");
     session.type_bytes(b"/quit\r");
     assert_eq!(session.wait_exit().code(), Some(0));
 }
@@ -16833,7 +16958,10 @@ mod unsent_text {
         session.type_bytes(b"\r");
         session.wait_for("MARKER-AGAIN");
         let again = gateway.requests()[1].json().to_string();
-        assert!(again.contains("what is this?"), "{again}");
+        // Once, and with no word about a turn that ended: that one was never
+        // answered, so the model is not told of it.
+        assert_eq!(again.matches("what is this?").count(), 1, "{again}");
+        assert!(!again.contains("turn_aborted"), "{again}");
         assert!(
             again.contains("[Image #2]"),
             "the image was not sent again: {again}"

@@ -2220,9 +2220,10 @@ class Fixture:
         if index >= len(self.script):
             # A round trip nobody scripted fails the scenario instead of hanging
             # it: an extra request is a defect, and a fixture that answered it
-            # would hide the defect behind a passing screen.
+            # would hide the defect behind a passing screen. 501, because a turn
+            # waits a 500 out and asks again.
             payload = b'{"error":"fixture: unscripted request"}'
-            handler.send_response(500)
+            handler.send_response(501)
             handler.send_header("content-type", "application/json")
             handler.send_header("content-length", str(len(payload)))
             handler.end_headers()
@@ -2242,7 +2243,7 @@ class Fixture:
         release_when = reply.get("release_when")
         if release_when is not None and not release_when.wait(HANG_TIMEOUT):
             payload = b'{"error":"fixture: release_when not set within HANG_TIMEOUT"}'
-            handler.send_response(500)
+            handler.send_response(501)
             handler.send_header("content-type", "application/json")
             handler.send_header("content-length", str(len(payload)))
             handler.end_headers()
@@ -2380,7 +2381,7 @@ class Llmux:
             self.served += 1
         if index >= len(self.script):
             return self._json(
-                handler, {"error": "fixture: unscripted request"}, status=500
+                handler, {"error": "fixture: unscripted request"}, status=501
             )
         self._stream(handler, self.script[index])
 

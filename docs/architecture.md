@@ -71,7 +71,8 @@ which is why the whole suite runs with no credential and no network.
    rediscovered every turn, never restored from a session, so editing the file
    takes effect on the next prompt.
 6. **Build the turn.** `agent::TurnRequest` carries the model, the prompt, the
-   restored history, the step and attempt bounds, a cancellation token, and the
+   restored history, the step bound and how long a failed request may be sent
+   again, a cancellation token, and the
    tool context. A turn owns its limits rather than reading global state.
 7. **Step.** For each step the machine builds a `CompletionRequest` -- xfx's own
    text, stable context, the context block as of now (`agent::instructions`),
@@ -216,10 +217,11 @@ The shell is the same pipeline with a loop around it.
 - **No sandbox.** xfx reports `sandbox=none` because it does not confine
   commands. `ask` and `auto` bound what xfx agrees to start, which is a policy
   boundary and not confinement.
-- **No blind retry.** The transport performs exactly one attempt per call and
-  reports whether a failed attempt provably delivered nothing. The turn owns the
-  retry decision, because only the turn knows whether an answer already reached
-  the user.
+- **No hidden retry.** The transport performs exactly one attempt per call and
+  says what went wrong with it (`ProviderError::trouble`). The turn decides
+  whether the request goes again and tells whoever shows it. One that does goes
+  whole: nothing of a cut answer is recorded, and a tool call runs only from a
+  step the provider completed.
 - **No ambient TLS.** rustls, pinned in `Cargo.lock`, never a system OpenSSL.
 
 ## Testing model
