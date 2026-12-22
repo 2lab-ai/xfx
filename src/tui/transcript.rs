@@ -74,10 +74,9 @@ pub(crate) enum Role {
     /// One of xfx's own lines about the session: a notice's body, and the
     /// lines that are not notices yet (the tool rows).
     Notice,
-    /// A notice's topic and its colon, in the colour its tone gives the
-    /// label (`noticeLabelStyle`, `transcript_blocks.zig:1707-1716`). The
-    /// glyph in front of it is the line's gutter ([`Gutter::Head`]), painted
-    /// in the same colour.
+    /// A notice's topic and its colon, in the colour of its tone at the normal
+    /// weight ([`Tone::label`]). The glyph in front of it is the line's gutter
+    /// ([`Gutter::Head`]), painted in the same colour and bold.
     Label(Tone),
     /// Upstream's quiet rows: the turn summary under an answer, in the
     /// palette's dim foreground (`theme.zig`, `dim`).
@@ -439,16 +438,10 @@ impl Gutter {
             Gutter::None => String::new(),
             Gutter::Rail => format!("{}\u{2503}{} ", palette.hint(), palette.reset()),
             Gutter::Indent | Gutter::Carried(_) | Gutter::NoticeIndent => "  ".to_string(),
-            // The space inside the run, as upstream's label is: one run of one
-            // colour from the glyph to the colon, so a capture reads the label
-            // as the single span upstream's does.
+            // The space inside the run, as upstream has it
+            // (`transcript_blocks.zig:3451-3458@1790ba8e6`).
             Gutter::Head(tone) => {
-                format!(
-                    "{}{} {}",
-                    tone.label(palette),
-                    tone.glyph(),
-                    palette.reset()
-                )
+                format!("{}{} {}", tone.mark(palette), tone.glyph(), palette.reset())
             }
             Gutter::Branch(branch) => {
                 format!("{}{branch} {}", palette.notice(), palette.reset())
@@ -4250,6 +4243,7 @@ mod tests {
                 ("tool_output", painted.tool_output().to_string()),
                 ("notice_label", painted.notice_label().to_string()),
                 ("notice_heading", painted.notice_heading().to_string()),
+                ("notice_topic", painted.notice_topic().to_string()),
                 ("diff", painted.diff().to_string()),
                 ("answer", painted.answer().to_string()),
                 ("danger", painted.danger().to_string()),
@@ -4282,7 +4276,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(checked, 2 * 19 * 6 * 2);
+        assert_eq!(checked, 2 * 20 * 6 * 2);
         // The rule did move cells, so the agreement is not two no-ops.
         assert!(moved > 0, "no report moved any cell");
     }
@@ -4350,7 +4344,7 @@ mod tests {
             screen(&appends),
             vec![
                 format!(
-                    "{LABEL_DARK}\u{2717} {RESET}{LABEL_DARK}command:{RESET}\
+                    "{LABEL_DARK}\u{1b}[1m\u{2717} {RESET}{LABEL_DARK}command:{RESET}\
                      {NOTICE_DARK} Unknown{RESET}"
                 ),
                 format!("  {NOTICE_DARK}command. Try /{RESET}"),
@@ -4361,7 +4355,7 @@ mod tests {
 
     #[test]
     fn a_notice_heads_one_line_and_the_lines_after_it_are_continuations() {
-        // A multi-line body (`* status: model=…` and its `k=v` rows) is one
+        // A multi-line body (`» status: model=…` and its `k=v` rows) is one
         // head and then rows two columns in: the glyph is the first row's
         // only, however the lines arrive -- in one push or one per line.
         for chunks in [
@@ -4388,7 +4382,7 @@ mod tests {
                 .collect();
             assert_eq!(
                 shown,
-                vec!["* version: 1", "  second", "", "  third", "after"],
+                vec!["\u{bb} version: 1", "  second", "", "  third", "after"],
                 "{chunks:?}"
             );
         }

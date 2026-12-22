@@ -5,7 +5,7 @@
 //!
 //! The offset counts rows **from the top** of the page, and `follow_tail` says
 //! the screen sits at its end. A page that rebuilds while the reader is not at
-//! the end -- a call settled and its heading lost a row, a `* network:` record
+//! the end -- a call settled and its heading lost a row, a `» network:` record
 //! landed above, the answer landed below -- would show other rows at the same
 //! offset, so the position is pinned to the entry that holds it, and to how
 //! far into that entry it is, and found there again on the rebuilt page
@@ -23,7 +23,7 @@
 //! `src/ui/resize_tests.zig`'s; the screen's pages are installed
 //! through `presentationForRebuiltPage` (`:11584-11590`), which pins. The
 //! running binary agrees: in `p5-transcript-records` a reader on the
-//! `* session:` record's first row is still on it after the window narrows
+//! `» session:` record's first row is still on it after the window narrows
 //! to 80 columns and widens back, where a queued bookmark would have moved it
 //! up to the welcome.
 //!
@@ -338,7 +338,7 @@ mod tests {
     #[test]
     fn a_reader_among_the_records_keeps_its_row_across_a_width_change() {
         // fx v0.0.16's own screen is the oracle (`p5-transcript-records`):
-        // offset 3, the `* session:` record's first row, is still row 1 at 80
+        // offset 3, the `» session:` record's first row, is still row 1 at 80
         // columns and again at 120. The records come after the welcome
         // (`prependFullDetailRecords`, `transcript/runtime.zig:5225-5252@481104fd`),
         // so the last entry starting at or above the offset is a record, and

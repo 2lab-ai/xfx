@@ -435,9 +435,18 @@ impl Palette {
         self.paint(LABEL)
     }
 
-    /// An informational notice's glyph and topic: the label grey, bold
+    /// The mark and the topic of a notice that reports no outcome: the colour
+    /// of upstream's label slot (`system_notice_label_style`,
+    /// `theme.zig:127,171@1790ba8e6`: 255 dark, 235 light), which is the answer
+    /// text's own, so a theme report finds both in one place
+    /// ([`Self::document_retint`]).
+    pub(crate) fn notice_topic(&self) -> &'static str {
+        self.paint(BODY)
+    }
+
+    /// The label of a row in an information panel: the label grey, bold
     /// (`system_notice_label_style`, `theme.zig:83` dark and `:126` light,
-    /// wired to `notice_information_style` at `app_render_runtime.zig:530`).
+    /// `c1db919`; `info_panel_presentation.zig:121`).
     ///
     /// Spelled per pair like [`Self::subtitle`], because a bold run is not one
     /// of the table's sequences. The colour is [`LABEL`]'s, which is what lets
@@ -895,6 +904,16 @@ mod tests {
                 "subtitle light",
                 light.subtitle().to_string(),
                 "\u{1b}[1;38;5;235m",
+            ),
+            (
+                "topic dark",
+                dark.notice_topic().to_string(),
+                "\u{1b}[38;5;255m",
+            ),
+            (
+                "topic light",
+                light.notice_topic().to_string(),
+                "\u{1b}[38;5;235m",
             ),
             (
                 "heading dark",

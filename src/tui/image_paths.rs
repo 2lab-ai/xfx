@@ -415,7 +415,10 @@ mod tests {
             let problem = outcome(text).expect_err(text);
             assert!(passed_over_at_submit(&problem), "{text}: {problem:?}");
         }
-        assert!(!passed_over_at_submit(&AttachError::TooLarge));
+        assert!(!passed_over_at_submit(&AttachError::TooLarge {
+            name: "a.png".into(),
+            size: None
+        }));
         assert!(!passed_over_at_submit(&AttachError::Other(
             "PathOutsideWorkspace"
         )));

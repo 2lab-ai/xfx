@@ -4,7 +4,7 @@
 //! Upstream's `/sound [on|off|max]` (`vercel-labs/fx@c1db9191
 //! src/core/app/app_commands.zig:3959-4029`) moves two switches together --
 //! `turn_end` and `attention_required` -- saves both, and says
-//! `* sound: <level>`. What it then plays is a set of AAC chimes embedded in
+//! `» sound: <level>`. What it then plays is a set of AAC chimes embedded in
 //! its binary, through `/usr/bin/afplay` on macOS, and the terminal bell
 //! everywhere else and whenever a chime cannot be played
 //! (`src/core/notifications/sound.zig:152-215`). xfx ships no chimes and spawns

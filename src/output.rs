@@ -388,7 +388,7 @@ impl StatusSnapshot {
 
     /// The same facts in the same order, one bare `key=value` row each.
     ///
-    /// The body of the TUI's `* status:` notice, which is upstream's shape for
+    /// The body of the TUI's `» status:` notice, which is upstream's shape for
     /// the same report (`StatusSnapshot.renderInteractiveBody`,
     /// `vercel-labs/fx@c1db9191 src/core/output/output_contracts.zig:554-584`):
     /// the notice's glyph and topic say what `[status] ` says on a line of its

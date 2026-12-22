@@ -194,7 +194,7 @@ pub(crate) enum UiEvent {
     },
     /// A record only the full transcript shows: one provider request the turn
     /// settled (`super::full_transcript::Networked`), as upstream's
-    /// `full_detail_record` event carries its `* network:` notice
+    /// `full_detail_record` event carries its `» network:` notice
     /// (`orchestrator.zig:4251-4280`).
     FullDetail(super::notice::Notice),
     /// A question only the person at the terminal can answer (Task 17).
@@ -457,7 +457,7 @@ pub(crate) enum UiEvent {
     /// as upstream's poll only asks for a footer frame
     /// (`pollSessionTitleGeneration`, `app_session_runtime.zig:3706-3779`).
     SessionTitled(String),
-    /// What `/undo` did ([`TurnControl::Undo`]): upstream's `* undo: …`
+    /// What `/undo` did ([`TurnControl::Undo`]): upstream's `» undo: …`
     /// notice, always neutral (`commandUndoLast`, `app_commands.zig:1286-1290`).
     ///
     /// **Not a [`Self::Notice`]**, and the one difference is the reason: a

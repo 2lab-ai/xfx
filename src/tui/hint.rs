@@ -249,7 +249,15 @@ pub(crate) fn row(hint: &Hint<'_>, cols: u16) -> String {
     // makes the conversion exact rather than merely infallible: `limit` is at
     // most `budget`, which came from a `u16`.
     let left_cols = u16::try_from(limit).unwrap_or(cols);
-    let mut row = super::frame::clip(&segments.join(SEPARATOR), left_cols).to_string();
+    let left = segments.join(SEPARATOR);
+    let mut row = if hint.notice.is_none() && left_cols > 0 && cells(&left) > limit {
+        // A cut ends in `…` in the row's own colour, whatever the cut left
+        // open (`appendHintCut`, `input_presentation.zig:858-868@1790ba8e6`).
+        let kept = super::frame::clip(&left, left_cols - 1);
+        format!("{kept}{}\u{2026}", hint.accent.1)
+    } else {
+        super::frame::clip(&left, left_cols).to_string()
+    };
 
     // The row's own colour, back on: **after** the cut, so a notice too wide
     // for its side cannot take it away with the text the clip dropped, and
@@ -517,6 +525,19 @@ mod tests {
                 "the only segment there was did not fill the screen it was cut to: {row:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_model_cut_beside_the_right_text_ends_in_an_ellipsis_in_the_rows_colour() {
+        // `appendHintCut` (`input_presentation.zig:858-868@1790ba8e6`);
+        // `p5-effort-fork-effort-loading` at 24x80 on v0.0.21: `gpt-6-a…`
+        // beside a note that leaves the model eight columns.
+        let mut hint = hint();
+        hint.model = "openai/gpt-6-astra";
+        hint.accent = ("<accent>", "\u{1b}[38;5;245m");
+        hint.right = Some("a note");
+        let row = row(&hint, 15);
+        assert_eq!(row, "gpt-6-a\u{1b}[38;5;245m\u{2026} a note");
     }
 
     #[test]

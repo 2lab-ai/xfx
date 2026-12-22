@@ -1,6 +1,6 @@
 # fx v0.0.21 as the reference
 
-Status: local part done, full sweep open. Measured 2026-12-22 on macOS 26.7.1 arm64 with tmux 3.7b,
+Status: done. Measured 2026-12-22 on macOS 26.7.1 arm64 with tmux 3.7b,
 Bun 1.3.14, Python 3.15.2 and the xfx release build at `b8104173f`, whose sources are the ones of
 `48ff0722c`, where this branch starts. Harness at `dba964035`, the ledger applied again at the commit
 that adds this file.
@@ -42,8 +42,8 @@ scenarios that are not new. Here those 34 match 107. [One row per scenario](scen
 
 - One change of fx is in almost half of the difference: a notice starts with `»` where it had `*` and `!` where it
   had `⚠`, and its topic is no longer bold. It is in 110 of the 233 unmatched pairs and alone in 22 of them.
-- **Full sweep, hosted CI after the merge:** _open: run, commit, pairs matched of 2,536, failed, timed out._
-  It is the floor of 1.0. The local set is not.
+- **Full sweep, hosted CI after the merge:** 700 of 2,536 pairs (27.6%) at `8b6292874`, none failed, none timed out
+  ([run](https://github.com/2lab-ai/xfx/actions/runs/51111453561)). It is the floor of 1.0. The local set is not.
 
 The scenario set grew from 446 to 455 and from 2,485 to 2,536 pairs. Every earlier snapshot ID is still there.
 

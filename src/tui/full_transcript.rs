@@ -39,8 +39,8 @@
 //! never reads the log back. A change's diff comes the same way
 //! (`TurnJournal::change_made`), for every change, reviewed or not.
 //!
-//! Upstream's full-detail records -- `* session:` for a fresh launch and
-//! `* network:` for each provider request a turn settles -- are shown here and
+//! Upstream's full-detail records -- `» session:` for a fresh launch and
+//! `» network:` for each provider request a turn settles -- are shown here and
 //! never in the document, above every entry, as upstream's are
 //! ([`session_record`], [`Networked`]). A resumed session is recorded by the
 //! writes that replay it, its calls' details read off the log
@@ -64,10 +64,10 @@
 //!
 //! # What differs from upstream's screen, and why
 //!
-//! * A request that failed and goes again leaves a `* recovery:` record with
+//! * A request that failed and goes again leaves a `! recovery:` record with
 //!   the failure in full ([`super::retry::record`]). Upstream's is a line of
 //!   the failed call's own (v0.0.21), which this screen does not have yet.
-//! * The `* session:` record has no `system prompt:` or `skills:` line
+//! * The `» session:` record has no `system prompt:` or `skills:` line
 //!   ([`session_record`]): `/status` says how large the instructions are, and
 //!   xfx has no skill catalog at launch.
 //! * A change made before a resume has no diff: the log keeps what the model
@@ -2152,7 +2152,7 @@ impl FullTranscript {
     }
 
     /// The record as `/trace` lists it (`crate::trace::Entry`): what the
-    /// document was given, in its order, and apart from it the `* network:`
+    /// document was given, in its order, and apart from it the `» network:`
     /// records -- each laid out at `cols` as this screen would lay it out,
     /// without its header, and with no colour.
     ///
@@ -3359,7 +3359,7 @@ mod tests {
                 "2 skills loaded\n\u{251c} Loaded alpha\n\u{2514} Loaded beta",
                 40,
                 &[
-                    "* 2 skills loaded",
+                    "» 2 skills loaded",
                     "\u{251c} Loaded alpha",
                     "\u{2514} Loaded beta",
                 ][..],
@@ -3367,22 +3367,22 @@ mod tests {
             (
                 "Ready\n\u{2514} alpha beta gamma",
                 12,
-                &["* Ready", "\u{2514} alpha beta", "  gamma"][..],
+                &["» Ready", "\u{2514} alpha beta", "  gamma"][..],
             ),
             (
                 "alpha \u{2514} beta",
                 8,
-                &["* alpha", "  \u{2514} beta"][..],
+                &["» alpha", "  \u{2514} beta"][..],
             ),
             (
                 "Ready\nordinary prose",
                 40,
-                &["* Ready", "  ordinary prose"][..],
+                &["» Ready", "  ordinary prose"][..],
             ),
             (
                 "Ready\n\n\u{2514} after a blank\nthen prose",
                 40,
-                &["* Ready", "", "\u{2514} after a blank", "  then prose"][..],
+                &["» Ready", "", "\u{2514} after a blank", "  then prose"][..],
             ),
         ] {
             let rows = notice_rows(&Notice::neutral("", body), cols, DARK);
@@ -5104,7 +5104,7 @@ mod tests {
             &rows[..7],
             [
                 "  2026-10-06 14:43:50.620 UTC \u{b7} Notice",
-                "* status: model=a",
+                "» status: model=a",
                 "  mode=auto",
                 "",
                 "  2026-10-06 14:43:50.620 UTC \u{b7} Error",
@@ -5158,7 +5158,7 @@ mod tests {
     #[test]
     fn a_network_record_says_how_a_request_settled_as_upstreams_does() {
         // `writeNetworkRecordBody` (`orchestrator.zig:4194-4235`) and the
-        // capture's `* network: provider: gateway · model: fake/model-a ·
+        // capture's `» network: provider: gateway · model: fake/model-a ·
         // 5510ms` / `finish: stop` / `tokens: 1200 in · 40 out`.
         let usage = crate::gateway::protocol::Usage {
             input_tokens: Some(1200),
@@ -5353,12 +5353,12 @@ mod tests {
         assert!(rows[0].contains("Run /help for commands"), "{rows:?}");
         assert_eq!(
             rows[3],
-            "* session: provider: gateway \u{b7} model: m \u{b7} effort: auto"
+            "» session: provider: gateway \u{b7} model: m \u{b7} effort: auto"
         );
         assert_eq!(rows[4], "  tools: 1 advertised (read_file)");
         assert_eq!(
             rows[8],
-            "* network: provider: gateway \u{b7} model: m \u{b7} 5ms"
+            "» network: provider: gateway \u{b7} model: m \u{b7} 5ms"
         );
         assert_eq!(rows[9], "  finish: stop");
         // A reset starts a record with none.
@@ -5644,7 +5644,7 @@ mod tests {
         assert_eq!(record.measure(120, DARK).0, 89);
         let top = |record: &FullTranscript| screen(record)[0].clone();
         let at_tail = top(&record);
-        assert_eq!(screen(&record)[35], "* n: 29");
+        assert_eq!(screen(&record)[35], "» n: 29");
 
         assert_eq!(record.key(Action::PageUp, 120, 40, DARK), Reply::Moved);
         assert_eq!(screen(&record)[35], screen(&record)[35]);
@@ -5714,7 +5714,7 @@ mod tests {
         // three rows away.
         while record.key(Action::PageDown, 120, 40, DARK) == Reply::Moved {}
         record.notice(&Notice::neutral("n", "later"));
-        assert_eq!(screen(&record)[35], "* n: later");
+        assert_eq!(screen(&record)[35], "» n: later");
     }
 
     #[test]
@@ -6739,7 +6739,7 @@ mod tests {
     }
 
     /// What arrives while the reader is a page up: the command settles (its
-    /// heading loses a row), a `* network:` record lands above every entry,
+    /// heading loses a row), a `» network:` record lands above every entry,
     /// and the answer lands below.
     fn settle_under(record: &mut FullTranscript) {
         record.full_detail(Notice::neutral(
@@ -6814,7 +6814,7 @@ mod tests {
     #[test]
     fn a_reader_among_the_records_keeps_its_row_when_the_width_changes() {
         // fx v0.0.16 `p5-transcript-records`: from the top, Down once puts
-        // the `* session:` record's first row at row 1; at 80 columns and
+        // the `» session:` record's first row at row 1; at 80 columns and
         // back at 120 it is still row 1 (`a_width_change_is_a_rebuild` in
         // `position`'s docs).
         let mut record = reading_session("read and wait");
@@ -6823,9 +6823,9 @@ mod tests {
         while record.key(Action::PageUp, 120, 40, DARK) == Reply::Moved {}
         assert_eq!(record.key(Action::Down, 120, 40, DARK), Reply::Moved);
         let wide = screen(&record);
-        assert!(wide[0].starts_with("* session:"), "{wide:?}");
+        assert!(wide[0].starts_with("» session:"), "{wide:?}");
         let narrow = screen_at(&record, 80);
-        assert!(narrow[0].starts_with("* session:"), "{narrow:?}");
+        assert!(narrow[0].starts_with("» session:"), "{narrow:?}");
         assert_eq!(screen(&record)[0], wide[0]);
     }
 
