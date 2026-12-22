@@ -2665,6 +2665,127 @@ fn a_standing_mutation_grant_is_keyed_by_the_file_it_approved() {
     assert_eq!(fs::read_to_string(&target).expect("read"), "rewritten\n");
 }
 
+/// The session's saved rules as a build before the shell was named wrote
+/// them: one command each, keyed by its text, its directory, `foreground` and
+/// the platform (`fx-permission-state-v2`), and nothing about a shell.
+fn write_old_rules(sandbox: &Sandbox, session_id: &str, rules: &[(&str, &str)]) {
+    use xfx::permission::session_rules::{Decision, KeyKind, Rule, RuleKey, State};
+    let rules: Vec<Rule> = rules
+        .iter()
+        .zip(1..)
+        .map(|((decision, command), id)| {
+            let mut canonical = Vec::new();
+            for part in [
+                "fx-permission-state-v2",
+                command,
+                sandbox.workspace.to_str().expect("a UTF-8 path"),
+                "foreground",
+                std::env::consts::OS,
+            ] {
+                canonical.extend_from_slice(&(part.len() as u64).to_be_bytes());
+                canonical.extend_from_slice(part.as_bytes());
+            }
+            Rule {
+                id,
+                key: RuleKey::new(KeyKind::Command, canonical).expect("a key"),
+                display: format!("terminal.exec {command} in ."),
+                decision: match *decision {
+                    "allow" => Decision::Allow,
+                    _ => Decision::Deny,
+                },
+                generation: id,
+            }
+        })
+        .collect();
+    let state = State {
+        next_generation: rules.len() as u64 + 1,
+        rules,
+    };
+    fs::write(
+        sandbox
+            .sessions_dir()
+            .join(session_id)
+            .join("permissions.json"),
+        state.encode(),
+    )
+    .expect("the old store");
+}
+
+#[test]
+fn an_approval_saved_before_the_shell_was_named_is_asked_about_again_and_a_deny_still_denies() {
+    // Before the shell was part of what is approved, an "always" and a
+    // remembered allow meant `/bin/sh`. The same words now run in Bash, so
+    // neither answers for them; a remembered deny is about the command,
+    // whatever runs it.
+    let sandbox = Sandbox::new();
+    let gateway = FakeGateway::start(vec![Reply::Sse(content_only(&["first"]))]);
+    let url = gateway.chat_url();
+    let first = sandbox.run(&["ask", "first turn"], &gateway_env(&url, TEST_KEY));
+    assert_eq!(first.code, Some(0), "{}", first.stderr);
+    let session_id = sandbox.saved_ids().into_iter().next().expect("one session");
+    drop(gateway);
+
+    let at = sandbox.workspace.display();
+    seed_grant(
+        &sandbox,
+        &session_id,
+        "terminal",
+        &format!("echo a > granted.txt in {at}"),
+    );
+    write_old_rules(
+        &sandbox,
+        &session_id,
+        &[
+            ("allow", "echo b > allowed.txt"),
+            ("deny", "echo c > denied.txt"),
+        ],
+    );
+    // The person's own table allows the denied one, and a remembered deny
+    // beats that.
+    fs::write(
+        sandbox.profile_dir().join("settings.json"),
+        r#"{"permission":{"bash":{"echo c *":"allow"}}}"#,
+    )
+    .expect("the profile");
+
+    let asked = "needs an interactive approval";
+    for (command, file, refusal) in [
+        ("echo a > granted.txt", "granted.txt", asked),
+        ("echo b > allowed.txt", "allowed.txt", asked),
+        (
+            "echo c > denied.txt",
+            "denied.txt",
+            "a saved-session permission rule denies",
+        ),
+    ] {
+        let gateway = FakeGateway::start(vec![
+            Reply::Sse(sse_body(&[
+                tool_call(
+                    file,
+                    "terminal",
+                    json!({ "action": "exec", "command": command }),
+                ),
+                finish("tool-calls"),
+            ])),
+            Reply::Sse(content_only(&["done"])),
+        ]);
+        let url = gateway.chat_url();
+        let mut env = gateway_env(&url, TEST_KEY);
+        env.push(("XFX_PERMISSION_MODE", "ask"));
+        let run = sandbox.run(
+            &["ask", "--json", "--resume-id", &session_id, "again"],
+            &env,
+        );
+        assert_eq!(run.code, Some(0), "{} {}", run.stderr, run.stdout);
+        assert!(
+            !sandbox.workspace.join(file).exists(),
+            "`{command}` ran on an approval given for another shell: {}",
+            run.stdout
+        );
+        assert!(run.stdout.contains(refusal), "{command}: {}", run.stdout);
+    }
+}
+
 #[test]
 fn a_standing_mutation_grant_does_not_follow_an_exact_id_into_another_workspace() {
     // The defect: the grant key was the *display* path, which is

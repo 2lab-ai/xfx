@@ -521,7 +521,9 @@ fn hold(
     // Asked of the worker after the loop, because the loop's exit is what
     // joined the thread that knows ([`worker::Worker::resumable`]); formatted
     // by the shell, because the palette and the width are its.
-    let handoff = worker.resumable().map(|id| shell.resume_handoff(id));
+    let handoff = worker
+        .resumable()
+        .map(|id| shell.resume_handoff(id, config.bash_only));
     Ok(Exit { code, handoff })
 }
 
@@ -545,7 +547,7 @@ fn open(
         }
         None => {
             shell.welcome();
-            shell.session_assembled();
+            shell.session_assembled(config.bash_only);
         }
     }
     // Fresh or resumed, as upstream's launch says them either way

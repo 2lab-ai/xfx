@@ -200,9 +200,15 @@ fn welcome_line_of(build: crate::BuildInfo, palette: Palette) -> String {
 /// screen, and on the next one, two columns in, when it does not -- all of it
 /// in the dim grey, ended by a reset and a line feed. `xfx` where upstream says
 /// `fx`, because the command has to be one this binary answers: a bare
-/// `xfx --resume <id>` is the TUI on that session (`crate::cli`).
-pub(crate) fn resume_handoff(id: &str, columns: u16, palette: Palette) -> String {
-    let command = format!("{RESUME_COMMAND} {id}");
+/// `xfx --resume <id>` is the TUI on that session (`crate::cli`) -- and one
+/// that has to say `--bash-only` for a session that was, because the mode is
+/// the launch's and no session records it.
+pub(crate) fn resume_handoff(id: &str, bash_only: bool, columns: u16, palette: Palette) -> String {
+    let command = if bash_only {
+        format!("xfx --bash-only --resume {id}")
+    } else {
+        format!("{RESUME_COMMAND} {id}")
+    };
     let one_row = RESUME_LABEL.len() + 1 + command.len();
     let separator = if one_row <= usize::from(columns) {
         " "
@@ -3808,12 +3814,17 @@ impl Shell {
     /// The full transcript's record of the session a fresh launch assembled,
     /// as upstream writes one for a fresh session and none for a resumed one
     /// (`writeSessionAssemblyNotice`, `app_bootstrap_runtime.zig:640-642`).
-    /// The document is not given it (`visibility = .full_only`).
-    pub(crate) fn session_assembled(&mut self) {
+    /// The document is not given it (`visibility = .full_only`). A `bash_only`
+    /// session offers the model one tool, and the record names that one.
+    pub(crate) fn session_assembled(&mut self, bash_only: bool) {
         self.full.full_detail(full_transcript::session_record(
             self.provider.label(),
             &self.model,
-            crate::tools::ADVERTISED_TOOLS,
+            if bash_only {
+                &["terminal"]
+            } else {
+                crate::tools::ADVERTISED_TOOLS
+            },
             &self.work.mcp().views(),
         ));
     }
@@ -11275,8 +11286,8 @@ impl Shell {
     /// ([`resume_handoff`]), in this session's palette and at the width the
     /// terminal last reported -- upstream measures it against its own layout's
     /// columns (`resumeHandoffColumns`, `main.zig:918-920`).
-    pub(crate) fn resume_handoff(&self, id: &crate::session::SessionId) -> String {
-        resume_handoff(id.as_str(), self.screen.1, self.palette)
+    pub(crate) fn resume_handoff(&self, id: &crate::session::SessionId, bash_only: bool) -> String {
+        resume_handoff(id.as_str(), bash_only, self.screen.1, self.palette)
     }
 
     /// Ends the session, keeping the first reason it was given.
@@ -23510,6 +23521,7 @@ mod tests {
             diff: None,
             subject: crate::permission::ApprovalSubject::Command {
                 command: "echo hi".to_string(),
+                shell: None,
                 cwd: ".".to_string(),
             },
         }
@@ -34107,7 +34119,7 @@ mod tests {
         // upstream's own reset and line feed (`render.zig:806-809`).
         let id = "1759800000000-0123456789abcdef";
         assert_eq!(
-            resume_handoff(id, 120, PALETTE),
+            resume_handoff(id, false, 120, PALETTE),
             format!("\u{1b}[38;5;245mContinue session with: xfx --resume {id}\u{1b}[0m\n")
         );
         // The light theme's dim grey (`theme.zig:128`).
@@ -34115,7 +34127,7 @@ mod tests {
             mode: super::super::theme::Mode::Light,
         };
         assert_eq!(
-            resume_handoff(id, 120, light),
+            resume_handoff(id, false, 120, light),
             format!("\u{1b}[38;5;247mContinue session with: xfx --resume {id}\u{1b}[0m\n")
         );
     }
@@ -34128,18 +34140,29 @@ mod tests {
         let whole = "Continue session with: xfx --resume abc".len();
         let width = u16::try_from(whole).expect("short");
         assert_eq!(
-            resume_handoff(id, width, PALETTE),
+            resume_handoff(id, false, width, PALETTE),
             "\u{1b}[38;5;245mContinue session with: xfx --resume abc\u{1b}[0m\n"
         );
         assert_eq!(
-            resume_handoff(id, width - 1, PALETTE),
+            resume_handoff(id, false, width - 1, PALETTE),
             "\u{1b}[38;5;245mContinue session with:\n  xfx --resume abc\u{1b}[0m\n"
+        );
+        // The flag of a Bash-only session is part of what has to fit.
+        let whole = "Continue session with: xfx --bash-only --resume abc".len();
+        let width = u16::try_from(whole).expect("short");
+        assert_eq!(
+            resume_handoff(id, true, width, PALETTE),
+            "\u{1b}[38;5;245mContinue session with: xfx --bash-only --resume abc\u{1b}[0m\n"
+        );
+        assert_eq!(
+            resume_handoff(id, true, width - 1, PALETTE),
+            "\u{1b}[38;5;245mContinue session with:\n  xfx --bash-only --resume abc\u{1b}[0m\n"
         );
         // Measured against the screen the session is on.
         let shell = shell(24, 40);
         let id = crate::session::SessionId::parse("1759800000000-0123456789abcdef").expect("an id");
         assert_eq!(
-            shell.resume_handoff(&id),
+            shell.resume_handoff(&id, false),
             format!("\u{1b}[38;5;245mContinue session with:\n  xfx --resume {id}\u{1b}[0m\n")
         );
     }
@@ -51512,7 +51535,7 @@ mod tests {
         // the document.
         let mut shell = shell(40, 120);
         let before = shell.written();
-        shell.session_assembled();
+        shell.session_assembled(false);
         assert_eq!(shell.written(), before, "the document was given the record");
         shell.route_bytes(b"\x0f");
         let screen = full_screen(&shell);

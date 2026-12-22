@@ -1021,6 +1021,46 @@ fn quit_after_a_conversation_names_the_session_and_resume_continues_it() {
 }
 
 #[test]
+fn quitting_a_bash_only_session_names_the_command_that_continues_it_bash_only() {
+    let gateway = FakeGateway::start(vec![
+        support::fake_gateway::Reply::Sse(support::fake_gateway::content_only(&["MARKER-FIRST"])),
+        support::fake_gateway::Reply::Sse(support::fake_gateway::content_only(&["MARKER-SECOND"])),
+    ]);
+    let sandbox = Sandbox::new();
+    let quit = |arguments: &[&str], marker: &str, conclusions: usize| {
+        let pty = Pty::open();
+        pty.resize(24, 100);
+        let mut command = tui_with(&sandbox, &gateway);
+        command.args(arguments);
+        let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
+        session.wait_for(READY);
+        session.type_bytes(b"a question\r");
+        session.wait_for(marker);
+        wait_for_conclusions(&sandbox, conclusions);
+        if conclusions == 1 {
+            // The full transcript's record of a fresh session names the tools
+            // it was given.
+            session.type_bytes(b"\x0f");
+            session.wait_for("tools: 1 advertised (terminal)");
+            session.type_bytes(b"\x0f");
+        }
+        session.type_bytes(b"/quit\r");
+        assert_eq!(session.wait_exit().code(), Some(0));
+        after_the_restore(&session.settled_text()).to_string()
+    };
+    let after = quit(&["--bash-only"], "MARKER-FIRST", 1);
+    let id = sandbox.session_ids().remove(0);
+    let named = format!("Continue session with: xfx --bash-only --resume {id}");
+    assert!(after.contains(&named), "{after:?}");
+    // The line is a command: given its own arguments, the same session goes
+    // on with the one tool.
+    quit(&["--bash-only", "--resume", &id], "MARKER-SECOND", 2);
+    let tools = gateway.requests()[1].json()["tools"].clone();
+    assert_eq!(tools.as_array().map(Vec::len), Some(1), "{tools}");
+    assert_eq!(sandbox.session_ids(), [id]);
+}
+
+#[test]
 fn quit_before_any_prompt_names_nothing_and_keeps_no_session() {
     // `fx-misc-40x120-quit-pristine.txt`: no line, and nothing on disk.
     let sandbox = Sandbox::new();

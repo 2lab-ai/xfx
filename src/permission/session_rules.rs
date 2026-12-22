@@ -14,14 +14,22 @@
 //! ```
 //!
 //! A rule is about **one exact prepared action**, not a pattern: its key is
-//! the bytes that say what would run -- a command's text, directory, mode and
-//! platform; a change's tool, typed input, canonical target, preimage, the
-//! digest of what it would leave and the identity of every directory it
-//! touches -- so it can only ever match the action it was made from. It is
+//! the bytes that say what would run -- a command's text, directory, mode,
+//! platform and shell; a change's tool, typed input, canonical target,
+//! preimage, the digest of what it would leave and the identity of every
+//! directory it touches -- so it can only ever match the action it was made from. It is
 //! `/permissions remember`'s and `/permissions revoke`'s to change, each
 //! confirmed first, and each a compare-and-swap on the rule's generation: a
 //! confirmation that saw an older rule than the file now holds is refused
 //! (`stale`) rather than applied over a change it never saw.
+//!
+//! **A command's allow is for one shell, and its deny is for all of them.**
+//! The same text is a different program in another shell, so an allow is kept
+//! under a key that names the shell ([`RuleKey::in_shell`]) and one a build
+//! before that kept, which meant `/bin/sh`, decides nothing. What a person
+//! said never to run is refused whatever would run it, so a deny is kept
+//! under the key without the shell -- upstream's, which an older xfx reads
+//! too. A command has one rule, whichever key it is under ([`State::apply`]).
 
 use std::fs;
 use std::io::{self, Read, Write};
@@ -98,7 +106,38 @@ impl RuleKey {
         field(&mut canonical, target_os.as_bytes());
         Self::new(KeyKind::Command, canonical)
     }
+
+    /// This command's key, run by `shell` -- the words that start it.
+    pub fn in_shell(&self, shell: &str) -> Option<Self> {
+        let mut canonical = Vec::new();
+        field(&mut canonical, IN_SHELL);
+        field(&mut canonical, shell.as_bytes());
+        canonical.extend_from_slice(&self.canonical);
+        Self::new(self.kind, canonical)
+    }
+
+    /// What the action is whatever shell runs it: the key [`Self::in_shell`]
+    /// was given, or all of this one when it names no shell.
+    fn action(&self) -> &[u8] {
+        let named = split_field(&self.canonical)
+            .filter(|(tag, _)| *tag == IN_SHELL)
+            .and_then(|(_, rest)| split_field(rest));
+        match named {
+            Some((_shell, action)) if !action.is_empty() => action,
+            _ => &self.canonical,
+        }
+    }
+
+    /// Whether the two are one action, in whatever shells.
+    fn same_action(&self, other: &Self) -> bool {
+        self.kind == other.kind && self.action() == other.action()
+    }
 }
+
+/// What the key of a command in a named shell begins with. xfx's own: upstream
+/// keys a captured command without its shell (`commandStateIdentity`,
+/// `vercel-labs/fx@v0.0.21 src/core/tooling/tool_admission.zig:4052-4078`).
+const IN_SHELL: &[u8] = b"xfx-permission-state-shell-v1";
 
 /// One length-prefixed field: eight big-endian bytes of length, then the
 /// bytes (`writeIdentityField`, `:180-187`), so no two field lists can run
@@ -106,6 +145,12 @@ impl RuleKey {
 pub fn field(out: &mut Vec<u8>, value: &[u8]) {
     out.extend_from_slice(&(value.len() as u64).to_be_bytes());
     out.extend_from_slice(value);
+}
+
+/// The first field of `bytes` and what follows it: [`field`] undone.
+fn split_field(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (length, rest) = bytes.split_first_chunk::<8>()?;
+    rest.split_at_checked(usize::try_from(u64::from_be_bytes(*length)).ok()?)
 }
 
 #[cfg(unix)]
@@ -251,9 +296,14 @@ impl State {
         Ok(())
     }
 
-    /// The rule for `key`, if there is one (`ruleForKey`, `:563-566`).
-    pub fn rule_for_key(&self, key: &RuleKey) -> Option<&Rule> {
-        self.rules.iter().find(|rule| &rule.key == key)
+    /// The rule about `key`'s action (`ruleForKey`, `:563-566`), in whatever
+    /// shell: the one a `remember` replaces. A file other hands wrote may hold
+    /// more than one; then a deny, and after that the one for exactly `key`.
+    pub fn rule_for_action(&self, key: &RuleKey) -> Option<&Rule> {
+        self.rules
+            .iter()
+            .filter(|rule| rule.key.same_action(key))
+            .max_by_key(|rule| (rule.decision == Decision::Deny, &rule.key == key))
     }
 
     /// The rule with this id, if there is one (`ruleForId`, `:556-561`).
@@ -261,12 +311,13 @@ impl State {
         self.rules.iter().find(|rule| rule.id == id)
     }
 
-    /// What the store says about `key` (`decide`, `:568-574`).
+    /// What the store says about `key` (`decide`, `:568-574`): a deny of its
+    /// action in any shell, else an allow of exactly it.
     pub fn decide(&self, key: &RuleKey) -> Verdict {
-        match self.rule_for_key(key) {
-            Some(rule) if rule.decision == Decision::Allow => Verdict::Allow,
-            Some(_) => Verdict::Deny,
-            None => Verdict::Unresolved,
+        match self.rule_for_action(key) {
+            Some(rule) if rule.decision == Decision::Deny => Verdict::Deny,
+            Some(rule) if &rule.key == key => Verdict::Allow,
+            _ => Verdict::Unresolved,
         }
     }
 
@@ -275,6 +326,9 @@ impl State {
     /// Every change takes one generation: a set rewrites its rule at the
     /// current generation (a new rule takes it as its id too), and a revoke
     /// spends one so a later confirmation of the revoked rule is stale.
+    ///
+    /// A set leaves one rule about its action, whatever shells the ones before
+    /// it named: an allow is not left standing beside the deny it replaces.
     pub fn apply(&self, event: &Event) -> Applied {
         if self.validate().is_err() {
             return Applied::Invalid;
@@ -296,11 +350,26 @@ impl State {
                 {
                     return Applied::Invalid;
                 }
+                let kept = match decision {
+                    Decision::Allow => key.clone(),
+                    Decision::Deny => RuleKey {
+                        kind: key.kind,
+                        canonical: key.action().to_vec(),
+                    },
+                };
                 let mut next = self.clone();
-                if let Some(rule) = next.rules.iter_mut().find(|rule| &rule.key == key) {
-                    if *expected != Some(rule.generation) {
+                if let Some(replaced) = self.rule_for_action(key) {
+                    if *expected != Some(replaced.generation) {
                         return Applied::Stale;
                     }
+                    next.rules
+                        .retain(|rule| rule.id == replaced.id || !rule.key.same_action(key));
+                    let rule = next
+                        .rules
+                        .iter_mut()
+                        .find(|rule| rule.id == replaced.id)
+                        .expect("the rule replaced was kept");
+                    rule.key = kept;
                     rule.display = display.clone();
                     rule.decision = *decision;
                     rule.generation = self.next_generation;
@@ -315,7 +384,7 @@ impl State {
                 }
                 next.rules.push(Rule {
                     id: self.next_generation,
-                    key: key.clone(),
+                    key: kept,
                     display: display.clone(),
                     decision: *decision,
                     generation: self.next_generation,
@@ -1199,5 +1268,91 @@ mod tests {
             RuleKey::command("ls ", Path::new("/w"), "macos").unwrap()
         );
         assert_eq!(short_hex(b"x").len(), 16);
+    }
+
+    #[test]
+    fn an_allow_is_for_the_shell_it_names_and_a_deny_for_every_shell() {
+        let plain = RuleKey::command("make", Path::new("/w"), "linux").unwrap();
+        let bash = plain.in_shell("/bin/bash -c").unwrap();
+        let sh = plain.in_shell("/bin/sh -c").unwrap();
+        let put = |state: &State, key: &RuleKey, decision, expected| {
+            applied(state.apply(&Event::Set {
+                key: key.clone(),
+                display: "make".into(),
+                decision,
+                expected,
+            }))
+        };
+        let empty = State::default();
+
+        let allowed = put(&empty, &bash, Decision::Allow, None);
+        assert_eq!(allowed.decide(&bash), Verdict::Allow);
+        assert_eq!(allowed.decide(&sh), Verdict::Unresolved);
+        assert_eq!(allowed.decide(&plain), Verdict::Unresolved, "no shell");
+
+        // A deny is kept as every build before the shell was named kept one,
+        // and as those builds still read it.
+        let denied = put(&empty, &bash, Decision::Deny, None);
+        assert_eq!(denied.rules[0].key, plain);
+        for key in [&bash, &sh, &plain] {
+            assert_eq!(denied.decide(key), Verdict::Deny);
+        }
+        assert_eq!(State::decode(&denied.encode()).unwrap(), denied);
+
+        // An allow such a build kept decides nothing for a shell, and is
+        // still about the command that runs in none.
+        let older = put(&empty, &plain, Decision::Allow, None);
+        assert_eq!(older.decide(&bash), Verdict::Unresolved);
+        assert_eq!(older.decide(&plain), Verdict::Allow);
+
+        // Another command is another action, in any shell.
+        let other = RuleKey::command("make", Path::new("/w/sub"), "linux").unwrap();
+        assert_eq!(
+            denied.decide(&other.in_shell("/bin/bash -c").unwrap()),
+            Verdict::Unresolved
+        );
+    }
+
+    #[test]
+    fn a_command_has_one_rule_whichever_shells_the_ones_before_it_named() {
+        let plain = RuleKey::command("make", Path::new("/w"), "linux").unwrap();
+        let bash = plain.in_shell("/bin/bash -c").unwrap();
+        let set = |decision, expected| Event::Set {
+            key: bash.clone(),
+            display: "make".into(),
+            decision,
+            expected,
+        };
+        // A deny under the plain key is what a remembered allow replaces, or
+        // the person would be told `updated` and refused as before.
+        let denied = applied(State::default().apply(&set(Decision::Deny, None)));
+        assert_eq!(denied.apply(&set(Decision::Allow, None)), Applied::Stale);
+        let allowed = applied(denied.apply(&set(Decision::Allow, Some(1))));
+        assert_eq!(allowed.rules.len(), 1);
+        assert_eq!(allowed.rules[0].id, 1, "the same rule, rewritten");
+        assert_eq!(allowed.decide(&bash), Verdict::Allow);
+        // And back.
+        let again = applied(allowed.apply(&set(Decision::Deny, Some(2))));
+        assert_eq!(again.rules.len(), 1);
+        assert_eq!(again.decide(&bash), Verdict::Deny);
+
+        // An older xfx knows only the plain key and may put a rule beside the
+        // one that names a shell. The deny decides, and is the one replaced.
+        let mut both = allowed.clone();
+        both.rules.push(Rule {
+            id: 3,
+            key: plain.clone(),
+            display: "make".into(),
+            decision: Decision::Deny,
+            generation: 3,
+        });
+        both.next_generation = 4;
+        assert_eq!(both.validate(), Ok(()));
+        assert_eq!(both.decide(&bash), Verdict::Deny);
+        assert_eq!(both.rule_for_action(&bash).map(|rule| rule.id), Some(3));
+        let one = applied(both.apply(&set(Decision::Allow, Some(3))));
+        assert_eq!(one.rules.len(), 1);
+        assert_eq!(one.decide(&bash), Verdict::Allow);
+        assert_eq!(one.decide(&plain), Verdict::Unresolved);
     }
 }

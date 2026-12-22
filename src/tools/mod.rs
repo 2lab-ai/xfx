@@ -102,6 +102,22 @@ impl std::error::Error for UnadvertisedTool {}
 pub struct RuleAction {
     pub key: crate::permission::session_rules::RuleKey,
     pub display: String,
+    /// The shell a command would run in.
+    pub shell: Option<String>,
+}
+
+impl RuleAction {
+    /// The line that shows a rule about this action: an allow is for the
+    /// shell it names, and a deny is for every one
+    /// (`crate::permission::session_rules`).
+    pub fn shown(&self, decision: crate::permission::session_rules::Decision) -> String {
+        match (&self.shell, decision) {
+            (Some(shell), crate::permission::session_rules::Decision::Allow) => {
+                format!("{} with {shell}", self.display)
+            }
+            _ => self.display.clone(),
+        }
+    }
 }
 
 /// Prepares the call `name(arguments)` exactly as a model's call would be
@@ -153,6 +169,7 @@ pub fn prepare_rule_action(
             return Ok(RuleAction {
                 key,
                 display: action.state_display(),
+                shell: plan.shell().map(|shell| shell.into_owned()),
             });
         }
         ToolInput::ReadFile(_)
@@ -167,6 +184,7 @@ pub fn prepare_rule_action(
             return Ok(RuleAction {
                 key,
                 display: action.state_display(),
+                shell: None,
             });
         }
         // A tool judged by its name is prepared as upstream prepares every
@@ -191,6 +209,7 @@ pub fn prepare_rule_action(
             return Ok(RuleAction {
                 key,
                 display: action.state_display(),
+                shell: None,
             });
         }
     };
@@ -209,6 +228,7 @@ pub fn prepare_rule_action(
     Ok(RuleAction {
         key,
         display: action.state_display(),
+        shell: None,
     })
 }
 
@@ -564,7 +584,7 @@ mod tests {
             ),
             (
                 "terminal",
-                r#"{"description":"Run one command in the workspace and return its captured result: exit status, standard output, and standard error. Set action to exec. A recognized read-only command runs as an exact argument list with no shell, so quoting, globbing, variable substitution, redirection, and operators such as |, &&, ;, and > are not expanded and take the command off the automatic route. Commands that compile or run project code always need approval even though the automatic mode may have written the files they would compile; this includes cargo test, build, check, clippy, bench, run, and fmt, because a cargo alias in .cargo/config.toml can redirect any subcommand that is not a cargo built-in. The automatic cargo surface is cargo --version, cargo -V, cargo --list, and cargo metadata --no-deps. Operands must be relative, must not contain .., and must not resolve outside the authorized roots. Anything else needs an explicit approval before it runs. Output is captured, not streamed, and is truncated past a fixed size; the command is killed if it outruns its time limit. There is no sandbox: an approved command runs with the invoking user's privileges. When to use: build, test, lint, or inspect version control state. When NOT to use: reading or searching files (use the file tools), long-lived or interactive processes, or anything that publishes, installs, deletes, or reaches the network.","inputSchema":{"additionalProperties":false,"properties":{"action":{"description":"The only supported action is exec: run one command and capture its result.","enum":["exec"],"type":"string"},"command":{"description":"The command to run, as one line.","type":"string"},"cwd":{"description":"Directory to run in, inside an authorized root. Defaults to the workspace root.","type":"string"}},"required":["action","command"],"type":"object"},"name":"terminal","type":"function"}"#,
+                r#"{"description":"Run one command in the workspace and return its captured result: exit status, standard output, and standard error. Set action to exec. A recognized read-only command runs as an exact argument list with no shell, so quoting, globbing, variable substitution, redirection, and operators such as |, &&, ;, and > are not expanded and take the command off the automatic route. Every other command runs in Bash (/bin/sh on a system without /bin/bash). Every command, read-only or not, is subject to the current approval policy. Commands that compile or run project code are never on the automatic route, even though the automatic mode may have written the files they would compile; this includes cargo test, build, check, clippy, bench, run, and fmt, because a cargo alias in .cargo/config.toml can redirect any subcommand that is not a cargo built-in. The automatic cargo surface is cargo --version, cargo -V, cargo --list, and cargo metadata --no-deps. Operands must be relative, must not contain .., and must not resolve outside the authorized roots. Anything else is off the automatic route too. Output is captured, not streamed, and is truncated past a fixed size; the command is killed if it outruns its time limit. There is no sandbox: an approved command runs with the invoking user's privileges. When to use: build, test, lint, or inspect version control state. When NOT to use: reading or searching files (use the file tools), long-lived or interactive processes, or anything that publishes, installs, deletes, or reaches the network.","inputSchema":{"additionalProperties":false,"properties":{"action":{"description":"The only supported action is exec: run one command and capture its result.","enum":["exec"],"type":"string"},"command":{"description":"The command to run, as one line.","type":"string"},"cwd":{"description":"Directory to run in, inside an authorized root. Defaults to the workspace root.","type":"string"}},"required":["action","command"],"type":"object"},"name":"terminal","type":"function"}"#,
             ),
         ];
         let registry = Registry::builtin();

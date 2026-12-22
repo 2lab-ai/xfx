@@ -19,9 +19,10 @@
 //!   re-parses the command text, so quoting, globbing, substitution, and
 //!   redirection are not merely disallowed -- there is no component present that
 //!   could perform them. This is the only route `auto` admits.
-//! - **Reviewed shell.** `/bin/sh -c <command>`, with the exact text, cwd, and
-//!   environment that were fingerprinted at admission. Reachable only through an
-//!   explicit rule or a human approval.
+//! - **Reviewed shell.** `/bin/bash --noprofile --norc -c <command>` in every
+//!   mode -- `/bin/sh -c <command>` where there is no `/bin/bash` -- with the
+//!   exact shell, text, cwd, and environment that were fingerprinted at
+//!   admission. Reachable only through an explicit rule or a human approval.
 //!
 //! # What bounds it
 //!
@@ -104,16 +105,18 @@ const EXEC_ACTION: &str = "exec";
 const TERMINAL_DESCRIPTION: &str = "Run one command in the workspace and return its captured result: exit status, standard output, and standard error. \
 Set action to exec. \
 A recognized read-only command runs as an exact argument list with no shell, so quoting, globbing, variable substitution, redirection, and operators such as |, &&, ;, and > are not expanded and take the command off the automatic route. \
-Commands that compile or run project code always need approval even though the automatic mode may have written the files they would compile; this includes cargo test, build, check, clippy, bench, run, and fmt, because a cargo alias in .cargo/config.toml can redirect any subcommand that is not a cargo built-in. \
+Every other command runs in Bash (/bin/sh on a system without /bin/bash). \
+Every command, read-only or not, is subject to the current approval policy. \
+Commands that compile or run project code are never on the automatic route, even though the automatic mode may have written the files they would compile; this includes cargo test, build, check, clippy, bench, run, and fmt, because a cargo alias in .cargo/config.toml can redirect any subcommand that is not a cargo built-in. \
 The automatic cargo surface is cargo --version, cargo -V, cargo --list, and cargo metadata --no-deps. \
 Operands must be relative, must not contain .., and must not resolve outside the authorized roots. \
-Anything else needs an explicit approval before it runs. \
+Anything else is off the automatic route too. \
 Output is captured, not streamed, and is truncated past a fixed size; the command is killed if it outruns its time limit. \
 There is no sandbox: an approved command runs with the invoking user's privileges. \
 When to use: build, test, lint, or inspect version control state. \
 When NOT to use: reading or searching files (use the file tools), long-lived or interactive processes, or anything that publishes, installs, deletes, or reaches the network.";
 
-pub(crate) const BASH_ONLY_DESCRIPTION: &str = "Your only tool. Set action to exec. Run one command in the workspace. Use it to inspect, search, edit, test and verify results. When useful, write a small helper script in the workspace, test it and reuse it in later commands. Files persist across calls. Shell variables and cwd do not. Recognized read-only commands run directly. Other commands run in Bash under the current approval policy. Respect refusals. Execution is time limited, output bounded and approved processes are not sandboxed.";
+pub(crate) const BASH_ONLY_DESCRIPTION: &str = "Your only tool. Set action to exec. Run one command in the workspace. Use it to inspect, search, edit, test and verify results. When useful, write a small helper script in the workspace, test it and reuse it in later commands. Files persist across calls. Shell variables and cwd do not. Recognized read-only commands run without a shell, all others in Bash (/bin/sh on a system without /bin/bash). Every command is subject to the current approval policy. Respect refusals. Execution is time limited, output bounded and approved processes are not sandboxed.";
 
 pub const TERMINAL: ToolSpec = ToolSpec::new(
     "terminal",
@@ -195,12 +198,11 @@ fn execute_terminal(input: &ToolInput, context: &ToolContext) -> ToolResult {
 
     // Preparation resolves the working directory and classifies the command. It
     // starts nothing: by the time policy sees this, the command is a value.
-    let plan = match CommandPlan::prepare_for_shell(
+    let plan = match CommandPlan::prepare(
         &input.command,
         context.scope(),
         input.cwd.as_deref(),
         context.limits(),
-        context.bash_only(),
     ) {
         Ok(plan) => plan,
         Err(reason) => return ToolResult::failure(reason),
@@ -462,12 +464,9 @@ fn run(plan: &CommandPlan, context: &ToolContext) -> Result<Outcome, String> {
             command.args(&argv[1..]);
             command
         }
-        CommandRoute::Shell { program } => {
+        CommandRoute::Shell { program, options } => {
             let mut command = crate::process::command(program);
-            if context.bash_only() {
-                command.args(["--noprofile", "--norc"]);
-            }
-            command.arg("-c").arg(plan.command());
+            command.args(*options).arg("-c").arg(plan.command());
             command
         }
     };
@@ -492,8 +491,12 @@ fn run(plan: &CommandPlan, context: &ToolContext) -> Result<Outcome, String> {
         command.process_group(0);
     }
 
-    let mut child = crate::process::spawn(&mut command)
-        .map_err(|err| format!("{}: {err}", first_word(plan.command())))?;
+    // The program named is the one that did not start: the shell, not a word
+    // of the command it was never handed.
+    let mut child = crate::process::spawn(&mut command).map_err(|err| {
+        let program = command.get_program().to_string_lossy();
+        format!("could not start {program} in {}: {err}", plan.display_cwd())
+    })?;
 
     let limit = context.limits().max_command_output_bytes;
     let stdout = drain(child.stdout.take(), limit);
@@ -1429,11 +1432,6 @@ fn drain<R: Read + Send + 'static>(source: Option<R>, limit: usize) -> Drain {
     }
 }
 
-/// The first word of a command, for an error that names what could not start.
-fn first_word(command: &str) -> &str {
-    command.split_whitespace().next().unwrap_or(command)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2157,10 +2155,30 @@ mod tests {
         assert_ne!(unsignalable, errno);
     }
 
+    #[cfg(unix)]
     #[test]
-    fn a_command_that_could_not_start_is_named_by_its_first_word() {
-        assert_eq!(first_word("cargo test --all"), "cargo");
-        assert_eq!(first_word(""), "");
+    fn what_could_not_start_is_named_the_shell_or_the_program_and_not_the_command() {
+        // A folder that goes between the approval and the start is the plain
+        // way for neither to start.
+        let dir = tempfile::tempdir().expect("a workspace");
+        std::fs::create_dir(dir.path().join("gone")).expect("a folder");
+        let scope = crate::workspace::AccessScope::primary_only(dir.path()).expect("a root");
+        let limits = crate::tools::ToolLimits::default();
+        let plans = ["deploy --all && echo done", "pwd"].map(|command| {
+            CommandPlan::prepare(command, &scope, Some("gone"), &limits).expect("a plan")
+        });
+        std::fs::remove_dir(dir.path().join("gone")).expect("remove it");
+        let context = ToolContext::new(scope);
+        let failed = plans.map(|plan| run(&plan, &context).err().expect("nothing starts"));
+        assert!(
+            failed[0].starts_with("could not start /bin/bash in gone: "),
+            "{failed:?}"
+        );
+        assert!(!failed[0].contains("deploy"), "{failed:?}");
+        assert!(
+            failed[1].starts_with("could not start pwd in gone: "),
+            "{failed:?}"
+        );
     }
 
     /// A shell that spends milliseconds forking children into its own process

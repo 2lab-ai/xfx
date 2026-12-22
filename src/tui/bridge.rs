@@ -802,8 +802,13 @@ impl UiEvent {
                         ApprovalSubject::Call(argument) => {
                             ApprovalSubject::Call(inert_owned(argument))
                         }
-                        ApprovalSubject::Command { command, cwd } => ApprovalSubject::Command {
+                        ApprovalSubject::Command {
+                            command,
+                            shell,
+                            cwd,
+                        } => ApprovalSubject::Command {
                             command: super::approval_view::command_text(&command),
+                            shell: shell.map(inert_owned),
                             cwd: inert_owned(cwd),
                         },
                     },
@@ -2634,6 +2639,7 @@ mod tests {
                     }),
                     subject: ApprovalSubject::Command {
                         command: "\x1b[2Jrm".into(),
+                        shell: Some("\x1b[2Jsh".into()),
                         cwd: "\x1b]0;.\x07".into(),
                     },
                 },
@@ -2704,6 +2710,7 @@ mod tests {
                     // character a terminal obeys.
                     subject: ApprovalSubject::Command {
                         command: "\\x1b[2Jrm".into(),
+                        shell: Some(" [2Jsh".into()),
                         cwd: " ]0;. ".into(),
                     },
                 },
@@ -2893,6 +2900,7 @@ mod tests {
         };
         let UiEvent::Approval(command) = asked(ApprovalSubject::Command {
             command: "a\x1b[2Jb\r".into(),
+            shell: None,
             cwd: ".".into(),
         }) else {
             panic!("an approval stayed an approval");

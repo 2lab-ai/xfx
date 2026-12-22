@@ -29,6 +29,14 @@ This release hardens the terminal agent runtime and completes the security/toolc
 
 ## [Unreleased]
 
+### Changed
+
+- A command that needs a shell runs in `/bin/bash` in every mode, or in
+  `/bin/sh` where there is no `/bin/bash`. It ran in `/bin/sh`, which on many
+  Linux systems has no arrays, `[[ ]]` or `source`. An "always" or a
+  `/permissions remember allow` you gave such a command before this is asked
+  about again, once; a remembered deny still holds.
+
 ## [0.2.0] - 2026-11-11
 
 The full-screen release. On a terminal, a bare `xfx` now opens a full-screen

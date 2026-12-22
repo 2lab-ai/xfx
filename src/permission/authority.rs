@@ -1114,9 +1114,13 @@ pub enum CommandRoute {
     /// An exact argument vector, executed with no shell at all. Nothing in the
     /// command text can be re-interpreted, because nothing re-reads it.
     Direct { argv: Vec<String> },
-    /// The platform shell, `-c`, and the exact command text. Only reachable
-    /// after a human approval or an explicit rule.
-    Shell { program: PathBuf },
+    /// The one shell every other command runs in ([`platform_shell`]), its
+    /// `options`, `-c`, and the exact command text. Only reachable after a
+    /// human approval or an explicit rule.
+    Shell {
+        program: PathBuf,
+        options: &'static [&'static str],
+    },
 }
 
 /// One exact command, decided and not yet run.
@@ -1141,18 +1145,6 @@ impl CommandPlan {
         scope: &AccessScope,
         cwd: Option<&str>,
         limits: &ToolLimits,
-    ) -> Result<Self, String> {
-        Self::prepare_for_shell(command, scope, cwd, limits, false)
-    }
-
-    /// Prepares a command with the selected shell. Bash-only mode pins the
-    /// interpreter before the approval fingerprint is made.
-    pub fn prepare_for_shell(
-        command: &str,
-        scope: &AccessScope,
-        cwd: Option<&str>,
-        limits: &ToolLimits,
-        bash_only: bool,
     ) -> Result<Self, String> {
         let trimmed = command.trim();
         if trimmed.is_empty() {
@@ -1218,13 +1210,7 @@ impl CommandPlan {
             CommandEffect::DirectReadOnly { argv } => CommandRoute::Direct {
                 argv: hardened(argv),
             },
-            CommandEffect::Denied(_) => CommandRoute::Shell {
-                program: if bash_only {
-                    PathBuf::from("/bin/bash")
-                } else {
-                    platform_shell()
-                },
-            },
+            CommandEffect::Denied(_) => platform_shell(),
         };
 
         let environment = match &route {
@@ -1256,9 +1242,14 @@ impl CommandPlan {
                     hasher.update([0u8]);
                 }
             }
-            CommandRoute::Shell { program } => {
+            CommandRoute::Shell { program, options } => {
                 hasher.update([2u8]);
                 hasher.update(program.as_os_str().as_encoded_bytes());
+                hasher.update([0u8]);
+                for option in *options {
+                    hasher.update(option.as_bytes());
+                    hasher.update([0u8]);
+                }
             }
         }
         let fingerprint = ContentHash(hasher.finalize().into());
@@ -1302,6 +1293,29 @@ impl CommandPlan {
 
     pub fn route(&self) -> &CommandRoute {
         &self.route
+    }
+
+    /// The shell the command runs in, or `None` for one that runs in none.
+    pub fn shell(&self) -> Option<std::borrow::Cow<'_, str>> {
+        match &self.route {
+            CommandRoute::Direct { .. } => None,
+            CommandRoute::Shell { program, .. } => Some(program.to_string_lossy()),
+        }
+    }
+
+    /// The words that start that shell, up to the command itself: what an
+    /// approval of this plan is kept under, beside the command and its
+    /// directory ([`super::ProposedAction::target`]).
+    pub(crate) fn shell_line(&self) -> Option<String> {
+        match &self.route {
+            CommandRoute::Direct { .. } => None,
+            CommandRoute::Shell { options, .. } => {
+                let mut words = vec![self.shell()?.into_owned()];
+                words.extend(options.iter().map(|option| option.to_string()));
+                words.push("-c".to_string());
+                Some(words.join(" "))
+            }
+        }
     }
 
     /// A digest over the command text, the working directory, the environment,
@@ -1523,12 +1537,39 @@ fn git_environment() -> Vec<(String, String)> {
     environment
 }
 
-/// The shell a reviewed command runs under.
-fn platform_shell() -> PathBuf {
-    if cfg!(windows) {
-        PathBuf::from("cmd.exe")
+/// The shell a reviewed command runs in: the same one in every mode.
+///
+/// Bash, because Bash is what models write, and on Linux `/bin/sh` is often a
+/// shell with no arrays, `[[ ]]` or `source`; `/bin/sh` where there is no
+/// Bash. Which one is part of the plan, so an approval given for one never
+/// runs the same text in the other.
+#[cfg(unix)]
+fn platform_shell() -> CommandRoute {
+    shell_at(Path::new("/bin/bash"))
+}
+
+#[cfg(not(unix))]
+fn platform_shell() -> CommandRoute {
+    CommandRoute::Shell {
+        program: PathBuf::from("cmd.exe"),
+        options: &[],
+    }
+}
+
+/// Bash at `bash`, reading no startup file, when this process may execute a
+/// file there; `/bin/sh` otherwise.
+#[cfg(unix)]
+fn shell_at(bash: &Path) -> CommandRoute {
+    if bash.is_file() && rustix::fs::access(bash, rustix::fs::Access::EXEC_OK).is_ok() {
+        CommandRoute::Shell {
+            program: bash.to_path_buf(),
+            options: &["--noprofile", "--norc"],
+        }
     } else {
-        PathBuf::from("/bin/sh")
+        CommandRoute::Shell {
+            program: PathBuf::from("/bin/sh"),
+            options: &[],
+        }
     }
 }
 
@@ -1625,6 +1666,31 @@ mod tests {
         let dir = tempfile::tempdir().expect("temporary root");
         let scope = AccessScope::primary_only(dir.path()).expect("a usable root");
         (dir, scope)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_shell_is_bash_when_it_can_be_executed_and_sh_when_it_cannot() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("a directory");
+        let bash = dir.path().join("bash");
+        let sh = CommandRoute::Shell {
+            program: PathBuf::from("/bin/sh"),
+            options: &[],
+        };
+        assert_eq!(shell_at(&bash), sh, "nothing there");
+        std::fs::write(&bash, "").expect("a file");
+        std::fs::set_permissions(&bash, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        assert_eq!(shell_at(&bash), sh, "a file nobody may execute");
+        assert_eq!(shell_at(dir.path()), sh, "a directory");
+        std::fs::set_permissions(&bash, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        assert_eq!(
+            shell_at(&bash),
+            CommandRoute::Shell {
+                program: bash,
+                options: &["--noprofile", "--norc"],
+            }
+        );
     }
 
     #[test]

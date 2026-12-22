@@ -222,15 +222,16 @@ pub fn manage_with(
                 .and_then(|arguments| prepare(tool, &arguments));
             match prepared {
                 Ok(action) => {
-                    let existing = state.rule_for_key(&action.key);
+                    let existing = state.rule_for_action(&action.key);
+                    let display = action.shown(*decision);
                     Managed::Confirm(Confirmation {
                         question: remember_question(*decision),
                         explanation: remember_explanation(existing.is_some()),
-                        display: action.display.clone(),
+                        display: display.clone(),
                         path: path.to_path_buf(),
                         event: Event::Set {
                             key: action.key,
-                            display: action.display,
+                            display,
                             decision: *decision,
                             expected: existing.map(|rule| rule.generation),
                         },

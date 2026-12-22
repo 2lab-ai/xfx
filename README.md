@@ -93,9 +93,11 @@ documents are bugs.
 Read this before using `--auto` or `--yolo` on a repository you care about.
 
 - **There is no OS sandbox.** xfx reports `sandbox=none` in `status` because
-  that is true. A command xfx agrees to run runs with your privileges, with your
-  environment, with your network. The permission modes decide *what xfx agrees
-  to start*; they cannot constrain what a started process then does.
+  that is true. A command xfx agrees to run runs with your privileges and your
+  network: a recognized read-only one with no shell, any other in `/bin/bash`
+  (`/bin/sh` where there is none). It sees your `PATH` and `HOME` and nothing
+  else of xfx's environment. The permission modes decide *what xfx agrees to
+  start*; they cannot constrain what a started process then does.
 - **Your own rules come first, in every mode but `yolo`.** An allow rule from
   `/allowlist`, a saved session's rule from `/permissions remember`, and a
   resumed session's "always" grants admit a call before the mode is asked; a
@@ -126,8 +128,9 @@ Read this before using `--auto` or `--yolo` on a repository you care about.
   every time. Use it in a container you are willing to lose.
 - **Approvals are scoped.** Answering "always" grants exactly one tool and one
   target -- the target being the file's absolute path, so an approval cannot
-  follow a resumed session into another workspace -- and it is recorded against
-  one session id; `xfx session <id>` lists every standing grant by name.
+  follow a resumed session into another workspace, or a command with its folder
+  and the shell it runs in -- and it is recorded against one session id;
+  `xfx session <id>` lists every standing grant by name.
 - **xfx's own Gateway credential is never persisted.** No session event,
   snapshot, or tool result carries it: xfx reads the token from the environment
   and sends it to one endpoint. **What the model reads is a different question,

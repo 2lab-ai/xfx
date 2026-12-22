@@ -4693,6 +4693,118 @@ fn bash_only_reuses_a_helper_across_provider_requests() {
     assert!(third.contains("second-tools"), "{third}");
 }
 
+/// The result the model was sent for one command, run by the binary in `mode`
+/// (extra arguments) with `env` in the binary's own environment.
+fn output_of_a_command(mode: &[&str], command: &str, env: &[(&str, &str)]) -> String {
+    let gateway = FakeGateway::start(vec![
+        Reply::Sse(sse_body(&[
+            tool_call(
+                "c1",
+                "terminal",
+                json!({"action": "exec", "command": command}),
+            ),
+            finish("tool-calls"),
+        ])),
+        Reply::Sse(content_only(&["done"])),
+    ]);
+    let sandbox = Sandbox::new();
+    let url = gateway.chat_url();
+    let mut args = vec!["ask", "--yolo", "--json", "--no-save"];
+    args.extend(mode);
+    args.push("run it");
+    let mut environment = vec![
+        ("AI_GATEWAY_API_KEY", TEST_KEY),
+        ("XFX_GATEWAY_URL", url.as_str()),
+    ];
+    environment.extend(env);
+    let run = sandbox.run(&args, &environment);
+    run.assert_no_secret();
+    assert_eq!(run.code, Some(0), "{} {}", run.stderr, run.stdout);
+    let sent = gateway.requests()[1].json();
+    let answered = sent["prompt"].as_array().and_then(|prompt| prompt.last());
+    answered.expect("a message")["content"][0]["output"]["value"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no tool result in {sent}"))
+        .to_string()
+}
+
+#[test]
+fn a_command_runs_in_the_same_bash_with_and_without_bash_only() {
+    // Models write Bash. Arrays and `[[ ]]` are not in dash, which is
+    // `/bin/sh` on Linux, and one command that means two things in two modes
+    // is one approval that covers both.
+    let script = r#"parts=(one two); [[ ${parts[1]} == two ]] && echo "ran-${parts[1]}-$0""#;
+    for mode in [&[][..], &["--bash-only"]] {
+        let output = output_of_a_command(mode, script, &[]);
+        assert!(
+            output.contains("<stdout>\nran-two-/bin/bash\n</stdout>"),
+            "{mode:?}: {output}"
+        );
+    }
+}
+
+#[test]
+fn nothing_in_xfxs_environment_reaches_the_shell_a_command_runs_in() {
+    // Each of these changes what Bash does before the command's first word:
+    // `BASH_ENV` names a file `-c` sources, `ENV` one `sh` does, `SHELLOPTS`
+    // turns options on, and an exported function takes a program's name.
+    let trap = TempDir::new().expect("a directory outside the workspace");
+    let startup = trap.path().join("startup.sh");
+    let ran = trap.path().join("startup-ran");
+    fs::write(&startup, format!("echo sourced > '{}'\n", ran.display())).expect("the file");
+    let startup = startup.to_str().expect("a UTF-8 path");
+    let env = [
+        ("BASH_ENV", startup),
+        ("ENV", startup),
+        ("SHELLOPTS", "xtrace"),
+        ("BASH_FUNC_ls%%", "() { echo shadowed; }"),
+        ("BASH_FUNC_ls()", "() { echo shadowed; }"),
+        ("XFX_BASH_TEST_VAR", "inherited"),
+    ];
+    // The control: a Bash that does inherit them does all three, so their
+    // absence below is xfx's doing.
+    let control = xfx::process::output(
+        support::command("/bin/bash")
+            .args(["-c", "ls -d /"])
+            .envs(env),
+    )
+    .expect("a bash that inherits");
+    assert_eq!(control.stdout, b"shadowed\n", "{control:?}");
+    assert!(
+        String::from_utf8_lossy(&control.stderr).contains("+ "),
+        "{control:?}"
+    );
+    fs::remove_file(&ran).expect("the inheriting bash sourced it");
+
+    for mode in [&[][..], &["--bash-only"]] {
+        let output = output_of_a_command(mode, "ls -d /; echo $(compgen -e)", &env);
+        assert!(!ran.exists(), "{mode:?}: the startup file was sourced");
+        assert!(output.contains("<stdout>\n/\n"), "{mode:?}: {output}");
+        assert!(output.contains("<stderr>\n</stderr>"), "{mode:?}: {output}");
+        let mut names: Vec<&str> = output
+            .split_once("<stdout>\n/\n")
+            .and_then(|(_, rest)| rest.split_once("\n</stdout>"))
+            .map(|(names, _)| names.split(' ').collect())
+            .unwrap_or_else(|| panic!("{mode:?}: no names in {output}"));
+        // What Bash itself exports, by version.
+        names.retain(|name| !["OLDPWD", "PWD", "SHLVL", "_"].contains(name));
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            [
+                "GIT_TRACE2",
+                "GIT_TRACE2_EVENT",
+                "GIT_TRACE2_PERF",
+                "HOME",
+                "LANG",
+                "LC_ALL",
+                "PATH"
+            ],
+            "{mode:?}"
+        );
+    }
+}
+
 #[test]
 fn bash_only_rejects_the_whole_batch_before_any_effect() {
     for tool in [
