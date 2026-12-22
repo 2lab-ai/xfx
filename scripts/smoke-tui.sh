@@ -7940,37 +7940,90 @@ def rust_const_block(source, declaration):
     return "\n".join(line for line in lines if not line.strip().startswith("//"))
 
 
-def ranked_completions(registry, typed):
-    """The names the popup offers for `typed`, in its order, read off the registry.
+# How well a name answers a typed word, worst first
+# (`src/core/shared/fuzzy_match.zig`'s `Tier`, fx v0.0.20).
+TIER_FUZZY, TIER_WORDS, TIER_SUBSTRING, TIER_PREFIX, TIER_EXACT = range(5)
 
-    Upstream's rule (`vercel-labs/fx@481104fd
-    src/core/slash_commands/command_specs.zig:520-565`): a command matches by
-    the best of its name and its aliases -- 0 for the word exactly, 1 for a
-    prefix, 2 for the word after its slash anywhere after the name's (a
-    one-character word has no substring tier) -- the name kept on a tie, and
-    the list is every rank-0 match, then every rank-1, then every rank-2, each
-    in the registry's order, shown under the spelling that matched.
+
+def letters_of(text):
+    """The letters and digits of `text`, lower-cased, and which of them start a word.
+
+    A word starts at the first letter, after anything that is not one, and
+    where digits meet letters.
+    """
+    letters, starts, previous = [], [], ""
+    for character in text.lower():
+        if character.isalnum():
+            if not previous.isalnum() or previous.isdigit() != character.isdigit():
+                starts.append(len(letters))
+            letters.append(character)
+        previous = character
+    return "".join(letters), starts
+
+
+def completion_match(spelled, typed):
+    """The best answer to `typed` among `spelled`, as `(tier, field)`, or `None`.
+
+    `spelled` is a command's name and then its aliases, `typed` one word with
+    its slash, and `field` the index of the first spelling with that tier.
     """
 
-    def rank(command):
-        if command == typed:
-            return 0
-        if command.startswith(typed):
-            return 1
-        if len(typed) > 1 and len(command) > 1 and typed[1:] in command[1:]:
-            return 2
-        return None
+    def whole(name):
+        if name == typed:
+            return TIER_EXACT
+        if name.startswith(typed):
+            return TIER_PREFIX
+        return TIER_SUBSTRING if typed in name else None
 
+    best = None
+    for field, name in enumerate(spelled):
+        tier = whole(name)
+        if tier is not None and (best is None or tier > best[0]):
+            best = (tier, field)
+    word, _starts = letters_of(typed)
+    if best is not None or not word:
+        return best
+    # As typed in no spelling: the word's letters one after another somewhere
+    # in a name, or -- worse -- in order with others between them, the first
+    # of them starting a word of the name.
+    for field, name in enumerate(spelled):
+        if word in letters_of(name)[0]:
+            return (TIER_WORDS, field)
+    for field, name in enumerate(spelled):
+        letters, starts = letters_of(name)
+        for start in starts:
+            rest = iter(letters[start:])
+            if letters[start] == word[0] and all(letter in rest for letter in word):
+                return (TIER_FUZZY, field)
+    return None
+
+
+def ranked_matches(registry, typed):
+    """What the popup offers for `typed`, in its order, as `(tier, field, name)`.
+
+    fx v0.0.20's one matcher (`src/core/shared/fuzzy_match.zig@1da8221ca`,
+    its rules R1 to R10): the best tier first, inside a tier the names before
+    the aliases, inside those the registry's order, each entry shown under the
+    spelling that matched ("best tier first, then lowest field, and otherwise
+    in base order", `:376-377`). The real fx's popup keeps the tiers and the
+    registry's order on its own commands for `/se`, `/et`, `/re`, `/ex` and
+    `/or`; its one alias there, `/exit`, is last by either order, so the middle
+    rule is the source's word and not a capture's. Written here from the rule
+    and not read out of `src/tui/fuzzy_match.rs`, which it judges.
+    """
     matches = []
-    for spec in registry:
-        best = None
-        for spelling in [spec.name] + list(spec.aliases):
-            found = rank(spelling)
-            if found is not None and (best is None or found < best[0]):
-                best = (found, spelling)
-        if best is not None:
-            matches.append(best)
-    return [spelling for tier in (0, 1, 2) for found, spelling in matches if found == tier]
+    for position, spec in enumerate(registry):
+        spelled = [spec.name] + list(spec.aliases)
+        found = completion_match(spelled, typed)
+        if found is not None:
+            tier, field = found
+            matches.append((-tier, field, position, spelled[field]))
+    return [(-tier, field, name) for tier, field, _position, name in sorted(matches)]
+
+
+def ranked_completions(registry, typed):
+    """The names of [`ranked_matches`], in the popup's order."""
+    return [name for _tier, _field, name in ranked_matches(registry, typed)]
 
 
 def slash_registry():
@@ -8015,10 +8068,23 @@ def slash_registry():
 # "the key-help row"; `fx-slash-40x120`).
 MENU_KEYS = "\u2191\u2193 navigate     enter use     esc close"
 
-# The popup's header: how many commands the word matches, the filter prompt on a
-# bare slash, and the window's range at the right (`receipts/wu-b`: `Commands 36
-# · type to filter … 1–6`).
-MENU_HEADER = re.compile(r"^Commands (\d+)(?: \u00b7 type to filter)?(?:\s+(\d+)\u2013(\d+))?$")
+# The popup's header: what its rows are (`results` once a skill is among them),
+# and no count.
+#
+# **Restated for fx v0.0.20** (`fx-p5-ctrlo-slash-24x80-open`). The header used
+# to say how many commands the word matches and the window's range
+# (`Commands 36 · type to filter … 1–6`). It names the list now, and what is
+# out of view is said by the list's own last row, `↓ 39 more`: how many entries
+# are **below** the window, so the entries in view and that number are the
+# whole list only while the window is at its head. The claims a count carried
+# are therefore read there -- `menu_header` below -- and by walking.
+MENU_HEADER = "commands"
+MENU_MORE = re.compile(r"^  \u2193 ([1-9]\d*) more$")
+
+# The rows the popup takes on this suite's screens, whatever it lists: the
+# header, the blank row under it and six for the list -- six entries, or five
+# and the `↓ N more` row when there are more than six.
+MENU_HEIGHT = 8
 
 
 def menu_rows(grid):
@@ -8034,7 +8100,7 @@ def menu_rows(grid):
     report a menu that had closed as a menu that was still up.
 
     **Restated for fx's popup** (`receipts/wu-b`): the marked row has no `> `
-    any more -- it is told apart by its bold name ([`marked_entry`]) -- and a
+    any more -- it is told apart by being bold ([`marked_entry`]) -- and a
     header and a blank row sit above the entries.
     """
     band = find_band(grid)
@@ -8054,28 +8120,52 @@ def offered(grid):
 
 
 def menu_header(grid):
-    """The popup's header as `(count, first, last)`, or `None` with no popup up.
+    """The popup's frame as `(shown, below)`, or `None` with no popup up.
 
-    `first` and `last` are the window's range, `None` when the header shows
-    none (a list that fits whole).
+    `shown` is how many entries are in view and `below` how many the last row
+    says are under them, 0 when it says nothing. The panel has to be the
+    popup's whole shape or there is no popup: the header, a blank row, the
+    entries on consecutive rows, and under them either the `↓ N more` row as
+    the panel's last or nothing at all.
     """
     band = find_band(grid)
-    if band is None or not band.panel:
+    if band is None or len(band.panel) != MENU_HEIGHT:
         return None
-    found = MENU_HEADER.match(grid.row_text(band.panel[0]).strip())
-    if found is None:
+    text = [grid.row_text(row) for row in band.panel]
+    if text[0] != MENU_HEADER or text[1] != "":
         return None
-    first = int(found.group(2)) if found.group(2) else None
-    last = int(found.group(3)) if found.group(3) else None
-    return (int(found.group(1)), first, last)
+    shown = len(menu_rows(grid))
+    if not shown or menu_rows(grid) != band.panel[2 : 2 + shown]:
+        return None
+    rest = text[2 + shown :]
+    more = MENU_MORE.match(rest[-1]) if rest else None
+    if more is not None:
+        rest = rest[:-1]
+    if any(rest):
+        return None
+    return (shown, int(more.group(1)) if more is not None else 0)
+
+
+def category_column(grid):
+    """The one column every entry in view starts its category in, or `None`.
+
+    `None` when two of them disagree, or when one has no blank before it.
+    """
+    columns = set()
+    for row in menu_rows(grid):
+        text = grid.row_text(row)
+        column = len(text) - len(text.split()[-1])
+        columns.add(column if text[column - 1] == " " else None)
+    return columns.pop() if len(columns) == 1 else None
 
 
 def marked_entry(grid):
     """The entry Enter would take, as `(name, category)`, or `None`.
 
-    Upstream marks it with a bold name and no glyph (`receipts/wu-b`: "marked
-    row `1;255`", every other row in the dim grey), so it is read off the name's
-    first cell's style. Exactly one row may be marked; two is `None`.
+    Upstream marks it bold and with no glyph (`receipts/wu-b`: "marked row
+    `1;255`", every other row in the dim grey; the whole row since v0.0.20,
+    `fx-p5-ctrlo-slash-24x80-open`), so it is read off the name's first cell's
+    style. Exactly one row may be marked; two is `None`.
     """
     marked = [row for row in menu_rows(grid) if "1" in grid.styles[row][2].split(";")]
     if len(marked) != 1:
@@ -8087,23 +8177,47 @@ def marked_entry(grid):
 def walk_menu(trial, count, what):
     """Every entry the popup marks as Down walks it, `count` of them, then one more.
 
-    The window shows six entries at a time (`receipts/wu-b`, `1–6`) and scrolls
-    to keep the marked one in it, so the whole list is read one marked entry at
+    The window shows a few entries at a time ([`MENU_HEIGHT`]) and scrolls to
+    keep the marked one in it, so the whole list is read one marked entry at
     a time -- each step waited for on the committed grid, because a step is a
     repaint and a reading taken before it lands would see the entry before.
-    Returns the entries in the order they were marked and the entry the step
-    past the last one marked, which is where the list wraps to.
+    Returns the entries in the order they were marked, the window each of them
+    was read in -- `(names in view, menu_header, category_column)`, all three
+    off the one grid -- and the entry the step past the last one marked, which
+    is where the list wraps to.
     """
-    seen = []
+    seen, windows = [], []
     for step in range(count):
-        entry = marked_entry(trial.peek())
+        grid = trial.peek()
+        entry = marked_entry(grid)
         seen.append(entry)
+        windows.append((offered(grid), menu_header(grid), category_column(grid)))
         trial.send(b"\x1b[B")
         trial.wait_until(
             "%s: the walk's step %d to land" % (what, step + 1),
             lambda _t, before=entry: marked_entry(trial.peek()) not in (None, before),
         )
-    return seen, marked_entry(trial.peek())
+    return seen, windows, marked_entry(trial.peek())
+
+
+def windows_add_up(names, walked, windows):
+    """Whether every window of a walk over `names` is a run of them that accounts for all.
+
+    The names in view are consecutive ones of the list, the marked entry is
+    among them, and the ones above the first, the ones in view and the ones the
+    `↓ N more` row says are below it are the whole list -- at every step.
+    """
+    if len(walked) != len(windows):
+        return False
+    for entry, (shown, header, _column) in zip(walked, windows):
+        if entry is None or header is None or entry[0] not in shown or shown[0] not in names:
+            return False
+        first = names.index(shown[0])
+        if names[first : first + len(shown)] != shown or header[0] != len(shown):
+            return False
+        if first + sum(header) != len(names):
+            return False
+    return True
 
 
 # What the inline model column says once its catalog read has failed
@@ -8111,17 +8225,33 @@ def walk_menu(trial, count, what):
 # `loading models...` it says while the read is out.
 COLUMN_UNLOADED = "unable to load models"
 
+# `/model`'s own menu over the same failure: its header, a blank row, and what
+# stands in place of the rows (fx v0.0.20's `composeStateRow`).
+UNLOADED_MODELS = ["models   < All >", "", "  unable to load models."]
+
+
+def listed_rows(grid):
+    """The panel's rows without the blank ones under its last, `[]` with no panel.
+
+    A menu keeps its height while its list is shorter, so the rows it has
+    nothing to say on are blank and are not a claim about the list.
+    """
+    rows = panel_rows_text(grid) or []
+    while rows and rows[-1] == "":
+        rows.pop()
+    return rows
+
 
 def scenario_16(run):
     """Typing a slash opens a ranked menu that completes without taking focus.
 
     Item 13 on a real terminal. Five claims, and none of them is "a menu
     appeared": **where** it is (under the composer, in the rows a question
-    would take), **what order** it is in (an exact name, then a prefix of a
-    name or an alias in the registry's order, then a substring), **who owns the
-    caret** (the composer, always), **what Escape does** (closes it, and keeps
-    it closed while the same word grows), and that a completed command **runs
-    once** rather than being sent to a model.
+    would take), **what order** it is in (a name the word begins, then an alias
+    it begins, then what only holds it inside, each in the registry's order),
+    **who owns the caret** (the composer, always), **what Escape does** (closes
+    it, and keeps it closed while the same word grows), and that a completed
+    command **runs once** rather than being sent to a model.
 
     `/setup` is what supplies the alias: it is a real registry alias for
     `/provider` rather than a fixture, so the ranking asserted here is the
@@ -8139,6 +8269,16 @@ def scenario_16(run):
     registry declares, in its order and under its category, then the wrap --
     and "it ran once" is read off the menu the command opened. The registry is
     the source's (`slash_registry`), not a list kept here.
+
+    **Restated for fx v0.0.20** (`fx-p5-ctrlo-slash-24x80-open`, and
+    `MENU_HEADER`'s own note). The header says `commands` and no count, a list
+    longer than the window ends in `↓ N more`, and the menu keeps its height
+    while the list narrows. So the count is the entries in view and N at the
+    head of the list, and at **every** step of the walk the entries above the
+    window, in it and below it have to be the registry's whole length; and
+    where the old header said `1`, the panel has to hold that one entry and
+    nothing else. The order of what a word matches is v0.0.20's too
+    (`ranked_matches`).
     """
     registry = slash_registry()
     canonical = [spec.name for spec in registry]
@@ -8170,11 +8310,11 @@ def scenario_16(run):
     shown = len(offered(opened))
     run.require(
         header is not None
-        and header[0] == len(canonical)
-        and header[1:] == (1, shown)
-        and shown == min(len(canonical), 6),
-        "the header counts the whole registry (%d) over the window it shows: %r, %d entr(y/ies)"
-        % (len(canonical), header, shown),
+        and header[0] == shown
+        and sum(header) == len(canonical)
+        and shown == (len(canonical) if len(canonical) <= 6 else 5),
+        "the entries in view and the ones the last row says are below are the whole registry "
+        "(%d): %r, %d entr(y/ies)" % (len(canonical), header, shown),
     )
     run.require(
         offered(opened) == canonical[:shown],
@@ -8194,12 +8334,14 @@ def scenario_16(run):
         band is not None
         and band.panel[:2] == [rule + 1, rule + 2]
         and opened.row_text(rule + 2) == ""
+        and opened.row_text(rule + 1) == MENU_HEADER
         and menu_rows(opened) == list(range(rule + 3, rule + 3 + shown))
-        and band.divider == rule + 3 + shown
+        and opened.row_text(rule + 3 + shown) == "  \u2193 %d more" % (len(canonical) - shown)
+        and band.divider == rule + 4 + shown
         and is_rule(opened, band.divider)
         and opened.row_text(band.hint) == MENU_KEYS,
-        "the menu is the header, a blank row and its %d entries between the rule under the "
-        "composer and the bottom rule, its key help under them: %r against %r"
+        "the menu is the header, a blank row, its %d entries and the count of the rest between "
+        "the rule under the composer and the bottom rule, its key help under them: %r against %r"
         % (shown, menu_rows(opened), band),
     )
     run.require(
@@ -8222,11 +8364,24 @@ def scenario_16(run):
     run.require(not opened.unknown, "xfx emitted only the sequences it declares: %r" % opened.unknown)
     # Every command, in the registry's order and under its category, read one
     # marked entry at a time -- and the step past the last wraps to the first.
-    walked, wrapped = walk_menu(trial, len(canonical), "the bare-slash menu")
+    walked, windows, wrapped = walk_menu(trial, len(canonical), "the bare-slash menu")
     run.require(
         walked == [(spec.name, spec.category) for spec in registry],
         "walking the menu marked every command in /help's order, each under its own "
         "category: %r" % (walked,),
+    )
+    run.require(
+        windows_add_up(canonical, walked, windows),
+        "at every step the entries above the window, in it and below it are the whole registry: %r"
+        % (windows,),
+    )
+    # One category column for the whole list, as wide as its widest label and
+    # against the right edge: scrolling does not move it.
+    right = opened.cols - 1 - max(len(spec.category) for spec in registry)
+    run.require(
+        {column for _names, _header, column in windows} == {right},
+        "every category of every window starts in column %d: %r"
+        % (right, sorted({str(column) for _names, _header, column in windows})),
     )
     run.require(
         wrapped == (canonical[0], registry[0].category),
@@ -8234,8 +8389,10 @@ def scenario_16(run):
     )
     walked_grid = trial.grid("menu-wrapped")
     run.require(
-        menu_header(walked_grid) == (len(canonical), 1, shown),
-        "and the window followed it back to the head: %r" % (menu_header(walked_grid),),
+        offered(walked_grid) == canonical[:shown]
+        and menu_header(walked_grid) == (shown, len(canonical) - shown),
+        "and the window followed it back to the head: %r %r"
+        % (offered(walked_grid), menu_header(walked_grid)),
     )
 
     # --- an exact prefix narrows it to one ---------------------------------
@@ -8247,97 +8404,136 @@ def scenario_16(run):
     )
     exact = trial.grid("menu-exact-prefix")
     run.require(
-        offered(exact) == ["/help"] and (menu_header(exact) or (None,))[0] == 1,
+        offered(exact) == ["/help"] and menu_header(exact) == (1, 0),
         "an exact prefix offers exactly the command it names: %r %r"
         % (offered(exact), menu_header(exact)),
     )
 
-    # --- the alias tier outranks the substring tier ------------------------
+    # --- a name, an alias, and then what is inside a name ------------------
     #
-    # `/se` names `/settings`, and `/provider` is on this list for one reason:
+    # `/se` begins `/settings`, and `/provider` is on this list for one reason:
     # its `/setup` alias -- shown under its own name, as upstream's popup shows
-    # an alias that matched (`receipts/wu-b`, `filter-ex`). Upstream ranks an
-    # exact name, then a prefix of a name **or** an alias -- one tier, in the
-    # registry's order -- then a substring, and gives each command the best of
-    # its name and its aliases (`completionCommandMatchRank`,
-    # `bestCompletionCommandMatch`, `nthSlashCommandCompletionMatch`,
-    # `vercel-labs/fx@481104fd src/core/slash_commands/command_specs.zig:520-565`).
-    # So `/setup` is first, `/settings` after it, and `/reset` -- an `se` in
-    # the middle -- last: fx v0.0.16 shows exactly that for `/se`
-    # (`Commands 3`, `/setup`, `/settings`, `/reset`; the EF1g oracle capture).
+    # an alias that matched (`receipts/wu-b`, `filter-ex`). So the prefix tier
+    # has a name and an alias in it, and under them `/reset`, with an `se` in
+    # the middle, and `/statusline`, with an `s` and an `e` in that order.
     #
     # **Restated for fx v0.0.16** (EF1g). This used to type `/e`, whose only
     # prefix was the `/exit` alias. `/effort` (`commands.zig:459@481104fd`) is a
-    # name with that prefix and comes first in the registry, so `/e` now opens
-    # on `/effort` -- in fx v0.0.16 too (`/effort`, `/exit`, then the
-    # substrings) -- and no longer pins an alias above the substrings.
+    # name with that prefix and comes first in the registry, so `/e` opens on
+    # `/effort` and no longer pins an alias above the substrings.
+    #
+    # **Restated for fx v0.0.20** (`ranked_matches`). v0.0.16 kept one prefix
+    # tier in the registry's order, `/setup` before `/settings`; inside a tier
+    # a command's own name now comes before another's alias, and a name that has
+    # the letters in order but apart is a tier of its own, the last. fx itself
+    # shows `/settings`, `/reset`, `/statusline` in that order, with commands of
+    # its own among them and no `/setup`.
     trial.send(b"\x15")
     trial.send("/se")
+    expected = ranked_completions(registry, "/se")
     trial.wait_until(
-        "the menu to rank the alias above the substrings",
-        lambda _t: offered(trial.peek())[:1] == ["/setup"],
+        "the menu to rank the alias above what is only inside a name",
+        lambda _t: composer_text(trial.peek()) == "/se"
+        and sorted(offered(trial.peek())) == sorted(expected),
     )
     ranked = trial.grid("menu-alias-ranking")
-    expected = ranked_completions(registry, "/se")
-    substrings = [at for at, name in enumerate(expected) if not name.startswith("/se")]
+    inside = [at for at, name in enumerate(expected) if not name.startswith("/se")]
     run.require(
-        expected[:1] == ["/setup"] and bool(substrings),
-        "the registry gives /se an alias first and a substring after it, or this pins nothing: %r"
+        expected[:2] == ["/settings", "/setup"] and len(inside) >= 2,
+        "the registry gives /se a name, then an alias, then two that hold it inside, or this "
+        "pins nothing: %r" % (expected,),
+    )
+    run.require(
+        expected.index("/setup") < min(inside),
+        "the alias is above every name that holds it inside, in the expected list: %r"
         % (expected,),
     )
     run.require(
-        expected.index("/setup") < min(substrings),
-        "the alias is above every substring in the expected list: %r" % (expected,),
+        menu_header(ranked) == (len(expected), 0),
+        "the /se menu shows its %d entries and nothing more: %r"
+        % (len(expected), menu_header(ranked)),
     )
-    count = (menu_header(ranked) or (0,))[0]
-    walked, _wrapped = walk_menu(trial, count, "the /se menu")
+    walked, windows, wrapped = walk_menu(trial, len(expected), "the /se menu")
     run.require(
-        count == len(expected) and [name for name, _category in walked] == expected,
-        "the alias prefix outranks every substring: %r" % (walked,),
+        [name for name, _category in walked] == expected
+        and wrapped == walked[0]
+        and windows_add_up(expected, walked, windows),
+        "the alias prefix outranks every name that holds it inside: %r" % (walked,),
     )
     run.require(
-        bool(walked) and walked[0][1] == next(spec.category for spec in registry if "/setup" in spec.aliases),
-        "the alias is filed under its command's category: %r" % (walked[:1],),
+        walked[1][1] == next(spec.category for spec in registry if "/setup" in spec.aliases),
+        "the alias is filed under its command's category: %r" % (walked[:2],),
     )
 
-    # --- ties in the substring tier keep the registry's order ---------------
+    # --- ties keep the registry's order, names before aliases --------------
     #
-    # `/et` is all substring: `/reset`, the `/setup` alias, `/settings` -- each
-    # with an `et` after its slash and none starting with it -- and upstream
-    # lists them in the registry's order, the alias under its own name
-    # (`nthSlashCommandCompletionMatch`,
-    # `src/core/slash_commands/command_specs.zig:549-565@481104fd`; fx v0.0.16
-    # shows `/reset`, `/setup`, `/settings`, identical to xfx, in
-    # `.prd/tui-phase5/receipts/effort-menu`). That order is neither the
-    # names' alphabetical one (`/settings` before `/setup`) nor the match's
-    # position (`/setup` before `/reset`), so a menu that sorted its ties
-    # either way would fail here. The old `/e` probe pinned this over some
-    # twenty substrings; `/se`'s tier is one entry and cannot.
-    # Waited for by the draft as well as by the list: `/se`'s menu has as many
-    # entries as this one, so a list read before `/et` is in the composer
-    # would be the last probe's.
-    expected = ranked_completions(registry, "/et")
-    trial.send(b"\x15")
-    trial.send("/et")
-    trial.wait_until(
-        "the menu to list the substrings of /et",
-        lambda _t: composer_text(trial.peek()) == "/et"
-        and (menu_header(trial.peek()) or (0,))[0] == len(expected)
-        and set(offered(trial.peek())) == set(expected[:6]),
-    )
-    tied = trial.grid("menu-substring-ties")
-    run.require(
-        len(expected) >= 2 and not any(name.startswith("/et") for name in expected),
-        "the registry gives /et a substring tier of two or more and nothing else, or this pins "
-        "no tie order: %r" % (expected,),
-    )
-    count = (menu_header(tied) or (0,))[0]
-    walked, _wrapped = walk_menu(trial, count, "the /et menu")
-    run.require(
-        count == len(expected) and [name for name, _category in walked] == expected,
-        "the substring tier keeps the registry's order, an alias under its own name: %r"
-        % (walked,),
-    )
+    # `/or` is one tier of names: `/fork`, `/effort`, `/workspace`, each with
+    # an `or` in it and none beginning with it, and upstream lists them in the
+    # registry's order (fx v0.0.20 shows the same three). That order is
+    # neither the names' alphabetical one (`/effort` first) nor the match's
+    # position (`/workspace` before `/effort`), so a menu that sorted its ties
+    # either way would fail here -- and that the registry still gives such a
+    # tie is checked before the menu is.
+    #
+    # `/et` is the ties across spellings: `/reset` and `/settings` have an `et`
+    # inside their names, the `/setup` alias has one too and comes after both
+    # though its command is before `/settings` in the registry, and `/effort`
+    # and the `/exit` alias, with an `e` and a `t` apart, come last in the
+    # same way.
+    #
+    # Waited for by the draft as well as by the list: a list read before the
+    # word is in the composer would be the last probe's.
+    #
+    # **Restated for fx v0.0.20** (`ranked_matches`): `/et` used to be the one
+    # tie probe, an alias kept in its command's registry place.
+    def tied_alike(typed):
+        """The expected list of `typed` and its first tier, ties of one kind only."""
+        matches = ranked_matches(registry, typed)
+        first = [name for tier, field, name in matches if (tier, field) == matches[0][:2]]
+        return [name for _tier, _field, name in matches], first
+
+    for typed in ("/or", "/et"):
+        expected, tied = tied_alike(typed)
+        trial.send(b"\x15")
+        trial.send(typed)
+        trial.wait_until(
+            "the menu to list what holds the letters of %s" % typed,
+            lambda _t, typed=typed, expected=expected: composer_text(trial.peek()) == typed
+            and sorted(offered(trial.peek())) == sorted(expected),
+        )
+        run.require(
+            len(tied) >= 2 and not any(name.startswith(typed) for name in expected),
+            "the registry gives %s a tie of two or more and no prefix, or this pins no tie "
+            "order: %r" % (typed, expected),
+        )
+        if typed == "/or":
+            run.require(
+                tied != sorted(tied)
+                and tied != sorted(tied, key=lambda name: name.index(typed[1:])),
+                "the registry's order of the tie is not the alphabet's nor the match's "
+                "position's, or this pins no order: %r" % (tied,),
+            )
+        else:
+            run.require(
+                expected[len(tied) : len(tied) + 1] == ["/setup"]
+                and canonical.index("/provider") < canonical.index(tied[-1]),
+                "an alias of a command the registry has earlier comes after the tied names, or "
+                "this pins no spelling order: %r" % (expected,),
+            )
+        grid = trial.grid("menu-ties-%s" % typed[1:])
+        run.require(
+            menu_header(grid) == (len(expected), 0),
+            "the %s menu shows its %d entries and nothing more: %r"
+            % (typed, len(expected), menu_header(grid)),
+        )
+        walked, windows, wrapped = walk_menu(trial, len(expected), "the %s menu" % typed)
+        run.require(
+            [name for name, _category in walked] == expected
+            and wrapped == walked[0]
+            and windows_add_up(expected, walked, windows),
+            "ties keep the registry's order, an alias under its own name after the names: %r"
+            % (walked,),
+        )
 
     # --- a word that names nothing lists nothing ---------------------------
     trial.send(b"\x15")
@@ -8348,8 +8544,8 @@ def scenario_16(run):
     )
     empty = trial.grid("menu-no-match")
     run.require(
-        offered(empty) == [] and menu_header(empty) is None,
-        "an unknown sequence offers nothing at all: %r" % offered(empty),
+        offered(empty) == [] and menu_header(empty) is None and panel_rows_text(empty) == [],
+        "an unknown sequence offers nothing at all: %r" % (panel_rows_text(empty),),
     )
 
     # --- Escape closes it, and keeps it closed while the word grows ---------
@@ -8445,9 +8641,7 @@ def scenario_16(run):
     # `catalog_requests`), and with none to give, the menu says so.
     trial.wait_until(
         "the completed command to be answered by the session",
-        lambda _t: any(
-            text.startswith("Models ") for text in (panel_rows_text(trial.peek()) or [])
-        ),
+        lambda _t: listed_rows(trial.peek()) == UNLOADED_MODELS,
     )
     ran = trial.grid("menu-completed-ran")
     run.require(
@@ -8524,9 +8718,9 @@ def user_messages(request):
     ]
 
 
-def start_fixture(run, script, name="gateway"):
+def start_fixture(run, script, name="gateway", catalog=None):
     path = os.path.join(run.dir, "%s-requests.jsonl" % name)
-    return fixtures.Fixture(script, record_path=path)
+    return fixtures.Fixture(script, record_path=path, catalog=catalog)
 
 
 def start_daemon(run, script, catalog=None, name="llmux"):
@@ -8981,6 +9175,48 @@ def scenario_18(run):
     daemon.stop()
 
 
+# `/model`'s key help while it has a model to use (`fx-model-24x80-open`).
+MODEL_MENU_KEYS = "\u2191\u2193 navigate     tab provider     enter use     esc close"
+
+# The catalog `fx-model-24x80-open` was captured on
+# (`scripts/fxcap/scenarios/models.json`), and what fx v0.0.20 shows of it.
+GATEWAY_CATALOG = {
+    "object": "list",
+    "data": [
+        {"id": "fake/model-a", "type": "language", "owned_by": "fake", "released": 1700000000,
+         "tags": ["tool-use"]},
+        {"id": "openai/gpt-6-astra", "type": "language", "owned_by": "openai",
+         "released": 1780000000, "tags": ["tool-use", "reasoning"], "context_window": 400000,
+         "max_tokens": 128000,
+         "reasoning_options": [{"type": "effort", "values": ["low", "medium", "high", "xhigh"]}],
+         "pricing": {"input": "0.000002", "output": "0.00001", "input_cache_read": "0.0000002",
+                     "service_tiers": {
+                         "priority": {"input": "0.000004", "output": "0.00002"},
+                         "ultrafast": {"input": "0.00006", "output": "0.0003",
+                                       "input_cache_read": "0.000006"}}}},
+        {"id": "anthropic/claude-opus-5", "type": "language", "owned_by": "anthropic",
+         "released": 1775000000, "tags": ["tool-use", "reasoning"], "context_window": 1000000,
+         "max_tokens": 64000,
+         "reasoning_options": [{"type": "effort", "values": ["low", "medium", "high", "max"]}],
+         "fast_options": [{"type": "toggle"}],
+         "pricing": {"input": "0.000005", "output": "0.000025"}},
+        {"id": "xai/grok-4.7", "type": "language", "owned_by": "xai", "released": 1770000000,
+         "tags": ["tool-use"], "pricing": {"input": "0.000003", "output": "0.000015"}},
+        {"id": "openai/text-embedding-9", "type": "embedding", "owned_by": "openai"},
+    ],
+}
+GATEWAY_MENU_24X80 = [
+    "models   < All >",
+    "",
+    "  openai/gpt-6-astra      400K context   128K output   Fast mode, Ultrafast mode",
+    "  anthropic/\u2026ude-opus-5     1M context    64K output   Fast mode",
+    "  fake/model-a",
+    "  xai/grok-4.7",
+    "",
+    "  Note: Gateway catalog is authenticated with an API key",
+]
+
+
 def scenario_19(run):
     """The catalog browser renders context and effort, and the meter needs both.
 
@@ -9005,6 +9241,14 @@ def scenario_19(run):
     alone (`receipts/d4b`, "The context shows the numerator alone, because the
     Gateway publishes no window") -- so "only one of the two" is now that
     numerator with no percentage, where it was no meter at all.
+
+    **Restated for fx v0.0.20** (`fx-model-24x80-open`). The menu's header is
+    `models` and the vendor tab, with no count, so how many rows it was shown is
+    the rows themselves: the whole menu is compared, exactly. What a row says
+    is in columns the whole list shares, the numbers ending where each other's
+    do, so the daemon lists a third model whose window has more digits than the
+    first one's. A daemon publishes no output ceiling; the Gateway does, and
+    its menu is read last, over the catalog the real fx was captured on.
     """
     marker = run.marker("browse")
     plain_marker = run.marker("plain")
@@ -9012,6 +9256,7 @@ def scenario_19(run):
         "models": [
             fixtures.catalog_model("claude-fable-5[1m]", ["fable"], ["low", "high"], 1000000),
             fixtures.catalog_model("plain-model", [], [], None),
+            fixtures.catalog_model("small-model", [], [], 200000),
         ]
     }
     daemon = start_daemon(
@@ -9057,23 +9302,32 @@ def scenario_19(run):
     # happened is that the reader looked too early.
     trial.wait_until(
         "the catalog rows to arrive from the runtime thread",
-        lambda _t: "  plain-model" in (panel_rows_text(trial.peek()) or []),
+        lambda _t: any(
+            text.startswith("  small-model") for text in (panel_rows_text(trial.peek()) or [])
+        ),
     )
     browsed = trial.grid("browsed")
-    rows = panel_rows_text(browsed) or []
+    rows = listed_rows(browsed)
     run.require(
-        bool(rows) and rows[0].startswith("Models 2"),
-        "the browser did not say how many rows it was shown: %r" % rows,
+        rows[:2] == ["models   < All >", ""] and len(rows) == 5,
+        "the browser is not its header, a blank row and the three rows it was sent: %r" % rows,
     )
+    # A window ends in the column the widest one ends in, so the short one is
+    # pushed to the right of where it would start.
     run.require(
-        "  claude-fable-5[1m]  1M context" in rows,
-        "a published window is not rendered beside its model: %r" % rows,
+        rows[2:3] == ["  claude-fable-5[1m]     1M context"]
+        and rows[4:5] == ["  small-model          200K context"],
+        "a published window is not in the context column beside its model: %r" % rows,
     )
     # The other shape a real daemon sends: no window is no column, rather than
     # a zero or a guess -- the row is the model's name and nothing after it.
     run.require(
-        "  plain-model" in rows,
+        rows[3:4] == ["  plain-model"],
         "an absent window is not rendered as an absence: %r" % rows,
+    )
+    run.require(
+        hint_text(browsed) == MODEL_MENU_KEYS,
+        "the hint row is not the menu's key help: %r" % hint_text(browsed),
     )
     # The catalog alone is a denominator with no numerator, and that is not a
     # meter.
@@ -9163,6 +9417,45 @@ def scenario_19(run):
         "Ctrl-D did not leave cleanly after browsing the catalog",
     )
     daemon.stop()
+
+    # --- the Gateway's catalog fills the output and speed columns too --------
+    #
+    # `scripts/fxcap/scenarios/models.json`, the catalog the real fx v0.0.20 was
+    # captured on, and that capture's own rows at 24x80 (`fx-model-24x80-open`):
+    # the featured order, an id cut in its middle to leave the columns room,
+    # both numbers ending where the widest does, and nothing on a row that
+    # published nothing. The embedding model the catalog also holds is no row.
+    gateway = start_fixture(run, [], name="catalog-gateway", catalog=GATEWAY_CATALOG)
+    trial = run.trial("browse-gateway", gateway=gateway).settled()
+    from_a_known_composer(run, trial, "browse-gateway")
+    trial.send("/model\r")
+    trial.wait_until(
+        "the Gateway's rows to arrive from the runtime thread",
+        lambda _t: "  xai/grok-4.7" in (panel_rows_text(trial.peek()) or []),
+    )
+    listed = trial.grid("browsed-gateway")
+    run.require(
+        listed_rows(listed) == GATEWAY_MENU_24X80,
+        "the Gateway's menu is not fx's own rows over the same catalog: %r" % listed_rows(listed),
+    )
+    run.require(
+        hint_text(listed) == MODEL_MENU_KEYS,
+        "the hint row is not the menu's key help: %r" % hint_text(listed),
+    )
+    run.require(not listed.unknown, "xfx emitted only the sequences it declares: %r" % listed.unknown)
+    trial.send(b"\x1b")
+    trial.wait_until("the menu to close", lambda _t: panel_rows_text(trial.peek()) == [])
+    run.require(
+        len(gateway.catalog_requests()) == 1 and gateway.request_count() == 0,
+        "browsing read the catalog once and asked no model anything: %d read(s), %d request(s)"
+        % (len(gateway.catalog_requests()), gateway.request_count()),
+    )
+    trial.send(b"\x04")
+    run.require(
+        trial.session.wait_exit() == ("exited", 0),
+        "Ctrl-D did not leave cleanly after browsing the Gateway's catalog",
+    )
+    gateway.stop()
 
 
 def scenario_21(run):
