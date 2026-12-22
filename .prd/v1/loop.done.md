@@ -52,7 +52,13 @@ These three close the slice that #129 carries. The hosted result at its head is 
 |---|---|---|---|---|
 | V1-DRAFT | ✅ | [Draft contract](../08-v1.md#draft-contract): unsent text over a crash, a quit and a session move | `44de8a102`, `6cfc302a9`, `c76c6052f`. Driven on the built binary: `kill -9`, hang-up, a second window, `/new`, `/resume`, a link, a wrong mode, bad JSON, a pipe. A disk that never answers held no key: median 2.4 ms, longest 20 ms. Two security reviews. One found that text was lost when the new session's folder could not be opened, which is fixed. Its later point about a text saved twice did not reproduce, and the test that shows it stays. | 2026-12-23 |
 | V1-PROMPT | ✅ | [Base instructions](../08-v1.md#base-instructions) and a context block, the user's own `~/.xfx/AGENTS.md` | `0368bced8` and the order fix after review. On the wire, a branch switched in the middle of a turn changed one line and left the 3,428 bytes before it as they were, also after a resume. Compared on two live models with one run per cell, which is weak evidence: both used the macOS form of `sed`, one answered branch and date without a command, and one model announced a commit and push that only a project file asked for without the text, and not with it. About 610 tokens per request. Not taken from the review: a check of access lists, because `settings.json` is trusted on the same terms and only the owner can add one. | 2026-12-23 |
+| V1-NOTICE | ✅ | Notices of v0.0.21, a changed setting at the right of the status line | [Receipt](receipts/notice/README.md): 47 of 265 pairs before, 96 after, none lost. Smoke 1,183 checks, 0 failures. Not taken from the review: a lasting notice for full access, because the status line names the mode at all times and cannot hide it. | 2026-12-23 |
+| V1-REPIN | ✅ | fx v0.0.21 as the reference | [Receipt](receipts/repin-v0.0.21/README.md). Full sweep at `8b6292874`: 700 of 2,536 pairs, 27.6%, no scenario failed or timed out ([run](https://github.com/2lab-ai/xfx/actions/runs/51111453561)). This is the floor of 1.0. | 2026-12-23 |
 
 ### Round section
 
 First units of the slice after #129.
+
+#129 reached `main` as `ad5840111`. Hosted CI passed on all four targets at `8b6292874`
+([run](https://github.com/2lab-ai/xfx/actions/runs/51111453615)), the preview of that commit was published
+([run](https://github.com/2lab-ai/xfx/actions/runs/51111453816)), installed from Homebrew and driven on a live model.
