@@ -27,7 +27,7 @@ Keep xfx's identity and attribution. Copy neither upstream source nor branding.
   compatibility and truthful help. An OS sandbox, direct subscription sign-in, self-updates,
   live credentials in tests and a new stable release are outside this change.
 - [TARGET] Build [the 1.0 scope](09-v1-scope.md). Changed surfaces follow fx v0.0.21. The
-  [v0.0.20 sweep](tui-phase6/receipts/repin-v0.0.20/README.md) stays the floor below which no screen may fall.
+  full v0.0.21 sweep taken by V1-REPIN is the floor below which no screen may fall.
 
 ### Build identity
 

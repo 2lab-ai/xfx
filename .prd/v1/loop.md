@@ -16,8 +16,9 @@ Three of them did not hold, so they are open again:
 - A draft typed before the first prompt was lost, while fx v0.0.21 keeps it.
 
 Scope and reasons are in [09-v1-scope](../09-v1-scope.md). One unit is one worker, one worktree and one
-review, and it wires its own part of the shell. Reviewed units join `v1/integration` one at a time.
-At most four workers run at once, because test suites share one machine-wide lock.
+review, and it wires its own part of the shell. The first slice joins `v1/integration`, the rest go to
+`main` by their own pull requests. At most four workers run at once, because test suites share one
+machine-wide lock, and at most one of them owns `src/tui/shell.rs`.
 
 | ID | Status | Branch | Scope and next evidence |
 |---|---|---|---|
@@ -37,6 +38,7 @@ At most four workers run at once, because test suites share one machine-wide loc
 | V1-GUARD | 🔴 | v1/guard | Control files ask in every mode. Masking corpus from v0.0.21. Security review. |
 | V1-ISSUES | 🔴 | v1/issues | #6, #14, #16, #27 by code and test. `doctor` exit code. |
 | V1-BASH | 🟡 | v1/integration | Journey passed at `b8104173f`: helper written and used again, forged call refused before the batch ran, no terminal means refusal. Security review open. |
+| V1-REPIN | 🔴 | v1/repin | v0.0.21 pin, inventory, scenarios, ledger, workflows. Full sweep as the new floor. Before every screen unit. |
 | V1-MENUS | 🔴 | v1/menus | Esc, Ctrl+C, Ctrl+D and Ctrl+O on every menu with a draft and an image. |
 | V1-ROWS | 🔴 | v1/rows | v0.0.21 row corpus and paired captures. |
 | V1-STREAM | 🔴 | v1/stream | Partial lines formatted, no flicker, bounded frames. |
@@ -51,6 +53,6 @@ At most four workers run at once, because test suites share one machine-wide loc
 | V1-CALLS | 🔴 | v1/calls | One line per call with model, time and tokens. |
 | V1-CRASH | 🔴 | v1/crash | Forced panic leaves a 0600 masked record. |
 | V1-LONGTURN | 🔴 | v1/longturn | Key-to-frame time with 500 tool rows, resize pairs. Build only what the numbers ask. |
-| V1-QA | 🔴 | — | Paired screens, journeys 1 to 5, full sweep at the release head against the 2026-12-20 floor. |
+| V1-QA | 🔴 | — | Paired screens, journeys 1 to 5, full v0.0.21 sweep at the release head against the V1-REPIN floor. |
 | V1-MERGE | 🔴 | #129 | Hosted CI green at the exact head. Reviews closed. |
 | V1-SHIP | 🔴 | — | Preview, install, real-profile run, v1.0.0, Homebrew, install check. |

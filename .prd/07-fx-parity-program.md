@@ -18,7 +18,7 @@ Adopted 2026-11-03 after a three-engine review (grok-4.7, gpt-6-astra, fable), u
 - Phase 6 re-baselined once, to `v0.0.20` (`1da8221c…`, executable sha256 `76a25949…`), under the safety exception: upstream `9aa42114b` gives the `fx mcp call` variables only to a command the bridge registered, proven live in `tui-phase6/research/delta-v0.0.20.md`. What was dropped: `tui-phase6/ssot.md` §Re-baseline record. The `[[pin]]` row merged in #108 at `81c81f37`. This pins Phase 6.
 - **Tripwire:** if the backlog (units left on the pin plus new surfaces the watcher found) grows over two consecutive pins, the next delta is held and the program re-judged — reversible levers first (delete, merge, split, parallelize). The user is asked only if the goal sentence itself would have to change, or for a security or irreversible choice.
 
-- **Tripwire used, 2026-12-22:** v0.0.21 added more surface than the v0.0.20 delta still had open. The program was re-judged with the reversible levers. [09-v1-scope](09-v1-scope.md) deletes and merges units, and surfaces v0.0.21 changed again are built once in that form. The v0.0.20 sweep stays the floor.
+- **Tripwire used, 2026-12-22:** v0.0.21 added more surface than the v0.0.20 delta still had open. The program was re-judged with the reversible levers. [09-v1-scope](09-v1-scope.md) deletes and merges units, and surfaces v0.0.21 changed again are built once in that form, after V1-REPIN moves the pin and records a new floor.
 
 ## Measurement (epic 0)
 

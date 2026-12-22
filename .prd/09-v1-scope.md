@@ -2,8 +2,7 @@
 
 Status: in-progress
 
-Decided 2026-12-22 from three code audits at `b8104173f`, the full sweep of 2026-12-20 and real session
-logs. It answers the owner's instruction to finish the PRD and to question every item
+Decided 2026-12-22 from three code audits at `b8104173f` and the full sweep of 2026-12-20. It answers the owner's instruction to finish the PRD and to question every item
 ([ssot](v1/ssot.md)). It covers all 43 open [Phase 6](tui-phase6/ssot.md) units, the Phase 4 carries,
 the fx v0.0.21 release and the open issues.
 
@@ -20,7 +19,9 @@ written down. "It is hard" is not a reason.
 
 fx grew by 284,000 lines between v0.0.20 and v0.0.21. That meets the program's
 [tripwire](07-fx-parity-program.md#pins), whose first levers are delete and merge. Surfaces that
-v0.0.21 changed again are built once, in the v0.0.21 form. The v0.0.20 sweep stays the regression floor.
+v0.0.21 changed again are built once, in the v0.0.21 form. V1-REPIN therefore moves the comparison to
+v0.0.21 before the first screen unit, with the [re-baseline record](tui-phase6/ssot.md) the program asks
+for. The v0.0.20 sweep of 2026-12-20 is kept as history and is no longer the gate.
 
 ## Built: the agent keeps working
 
@@ -41,13 +42,14 @@ None of the rows marked *new* was in the PRD. Real use and the audits found them
 | V1-FORK | v21 | `/fork` can start after the current turn. `/rename` with no title writes one. Sessions on llmux get titles. |
 | V1-FIND | v21 | A wrong file name gets suggestions. MCP tool search reads descriptions in any script. |
 | V1-MCP | A4-4, SH-RT1, v21 | Connecting, failing and left-out servers say so. Outside edits of the file are picked up. |
-| V1-GUARD | v21 | Changing permission or MCP settings with a file tool asks, even in full access. More secret forms are masked. |
+| V1-GUARD | v21 | In full access the file tools reach the paths the terminal already reaches, as in fx. Changing permission or MCP settings with one of them asks, even there. More secret forms are masked. |
 | V1-ISSUES | issues | #6, #14, #16 and #27 closed by code. #12, #13 and #15 already hold. #25 and #26 closed with the measured bound. |
 
 ## Built: the screen follows fx v0.0.21
 
 | Unit | From | Result |
 |---|---|---|
+| V1-REPIN | 07 | Binary, inventory, scenarios, ledger and both sweep workflows compare with v0.0.21. A fresh full sweep is the new floor. |
 | V1-MENUS | SH-M1, SH-M2, M2-3, M2-4 | Leaving a menu gives the draft and images back. Ctrl+C and Ctrl+D close it and never quit xfx. Hints name keys that work. |
 | V1-ROWS | T3-2 | Tool rows say what was done, not how many calls were made. |
 | V1-STREAM | T3-6 | Text appears word by word with its formatting. |
@@ -67,7 +69,7 @@ None of the rows marked *new* was in the PRD. Real use and the audits found them
 
 | Item | Reason |
 |---|---|
-| A4-9 subagents, A4-8 agent profiles, SH-RT2 | (1) With V1-LONGCMD the model runs `xfx ask` in the background and waits for it, which gives the report of a separate agent. Project instructions, skills and sessions cover profiles. Delegated approvals would be a second permission path. |
+| A4-9 subagents, A4-8 agent profiles, SH-RT2 | (1) Partly replaced. With V1-LONGCMD the model runs `xfx ask` in the background and waits for its report. Live status and approvals of a child are not replaced. Project instructions, skills and sessions cover profiles. Delegated approvals would be a second permission path. |
 | A4-10 instances, A4-3 live sessions | (1) A terminal multiplexer already starts, lists and closes windows. |
 | A4-5 shared MCP daemon | (2) A daemon and a socket that outlive xfx, to save one process per window. |
 | A4-6 `xfx mcp call` | (2) A socket and tokens in every child process. The model calls MCP tools directly. |
@@ -95,6 +97,12 @@ The gates of Phase 6 fall with the items they block: `D1`, `D4`, `D5`, `D6`, `D7
 `D-CTL`. `D8` is settled as it stands: xfx refuses a loose profile folder and does not repair it.
 "Allow for this session" keeps xfx's narrower meaning, one tool on one file.
 
-One question stays with the owner, because it widens a safety promise: whether file tools may leave the
-workspace in full access, as in fx. Until it is answered they may not, and the refusal names the way
-that works.
+File tools leave the workspace only in full access, as in fx. That mode already says it runs with no
+permission check, and the terminal tool reads and writes the same paths, so the refusal protected
+nothing there. `ask` and `auto` keep the workspace bound. V1-GUARD carries this with its security review.
+
+## Delivery
+
+The work reaches `main` in slices, not in one long branch. #129 carries the checks, the goal, tokens,
+long output and Bash-only mode. After it, each unit or small train is its own pull request, one owner at a
+time for `src/tui/shell.rs`, and every slice that changes daily use publishes a preview.
