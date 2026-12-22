@@ -881,6 +881,16 @@ mod tests {
         };
         let running = framed("<session_id>cmd-1</session_id>\n<running_ms>9</running_ms>\n");
         let ended = framed("<exit_code>0</exit_code>\n");
+        let came_back = |id: &str, ok: bool, output: &str, ending| TurnStep::ToolResult {
+            images: Vec::new(),
+            call_id: id.to_string(),
+            tool: "terminal".to_string(),
+            ok,
+            output: output.to_string(),
+            ending,
+            lines: None,
+            change: None,
+        };
         let turn = concluded(
             "test it",
             vec![
@@ -904,9 +914,9 @@ mod tests {
                         ),
                     ],
                 ),
-                answered_with("e", true, &running, Some(ToolEnding::Running)),
-                answered_with("w", true, &ended, Some(ToolEnding::Exited { code: 0 })),
-                answered_with("x", false, "terminal knows no running command", None),
+                came_back("e", true, &running, Some(ToolEnding::Running)),
+                came_back("w", true, &ended, Some(ToolEnding::Exited { code: 0 })),
+                came_back("x", false, "terminal knows no running command", None),
             ],
             TurnTiming::default(),
         );
