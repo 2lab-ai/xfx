@@ -16,11 +16,16 @@ that adds this file.
 The archive was downloaded again and both hashes were computed from it. GitHub's own digest of the asset
 is the same.
 
-**Re-baseline.** The reason is the tripwire in the [parity program](../../../07-fx-parity-program.md): v0.0.21
+**Re-baseline record.** The reason is the tripwire in the [parity program](../../../07-fx-parity-program.md): v0.0.21
 changed surfaces the v0.0.20 delta had still open, and each is built once, in this form. v0.0.20 stops being
 the bar. Its last [full sweep](https://github.com/2lab-ai/xfx/actions/runs/51026366598) ran the same xfx
 sources, `b8104173f`: 906 of 2,485 pairs (36.5%), 11 scenarios failed and 1 timed out. It stays as history, as
 does the v0.0.20 `[[pin]]` in the ledger. No divergence is approved for v0.0.21.
+
+- Dropped with v0.0.20 as the bar: `/hook` and `/sandbox`, the row that counted connecting MCP servers, `*` and `⚠` in front of
+  a notice, a transcript line for a changed setting, a count-of-calls header, forking only before a prompt, and
+  skills from other tools' folders.
+- The pin is fixed for 1.0. A later fx release is the next delta.
 
 ## Result
 
@@ -36,12 +41,17 @@ Nothing failed and nothing timed out. On v0.0.20 the same xfx matched 40 of 51 i
 scenarios that are not new. Here those 34 match 107. [One row per scenario](scenarios.tsv).
 
 - One change of fx is in almost half of the difference: a notice starts with `»` where it had `*` and `!` where it
-  had `⚠`, and its topic is no longer bold. It is in 98 of the 233 unmatched pairs and alone in 24 of them.
+  had `⚠`, and its topic is no longer bold. It is in 110 of the 233 unmatched pairs and alone in 22 of them.
 - **Full sweep, hosted CI after the merge:** _open: run, commit, pairs matched of 2,536, failed, timed out._
   It is the floor of 1.0. The local set is not.
 
 The scenario set grew from 446 to 455 and from 2,485 to 2,536 pairs. Every earlier snapshot ID is still there.
-All 446 earlier scenarios were run once on the v0.0.21 binary alone to find the ones that stop.
+
+**How far the old scenarios were checked.** All 446 ran once on the v0.0.21 binary alone, which finds the ones that
+stop. 64 of them, the relaunch, copy, fork, rename, model, tool and panel cases among them, also ran on v0.0.20 and
+were compared frame by frame: 34 are the same but for the notice's mark, and the first rows that changed in the other
+30 are forms named in this file. In the remaining 382 a script that runs on past a changed screen without stopping
+would show first in the full sweep.
 
 ## Inventory
 
@@ -83,8 +93,17 @@ No scenario and no pair. Inside them:
   menu, and `p5-mcp-fail-held` no longer requires `loading tools…`. fx draws neither.
 - **Not a new gap, but not covered.** Since v0.0.19 fx ignores Ctrl+J at a question and an approval, so
   `p5-approval-ctrl-j` and `p5-question-ctrl-j` stay on their first prompt on fx.
-- **A new surface without a unit.** v0.0.21 names a picture that is over the limit in a longer sentence and
-  puts a space between two picture tokens (`image`). No row of [the loop](../../loop.md) has it.
+
+## New in v0.0.21 and not in the plan when this was measured
+
+- **A changed setting is answered in the status line.** `/fast`, `/ultrafast`, `/effort`, `/sound`, `/statusline`
+  and a permission mode show `topic: value` at the right for 5 seconds, 8 when it is a refusal, and leave no transcript
+  line. The ledger gives it to V1-NOTICE. A snap near those seconds is a race once xfx draws it, and
+  `capfile.py` does not know this timer yet.
+- **No row for connecting MCP servers.** v0.0.20 counted them at launch. v0.0.21 shows MCP only when a server needs
+  something, so V1-MCP has no such row to build. The `/mcp` list still says `connecting`.
+- A picture over the limit is named in a longer sentence, and two picture tokens have a space between them (`image`).
+  V1-NOTICE has both.
 
 ## Safety
 
