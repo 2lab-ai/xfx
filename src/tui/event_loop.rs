@@ -4660,6 +4660,100 @@ mod tests {
         assert_eq!(shell.document_rows(), before - 2 + 2);
     }
 
+    /// The words on `band`'s screen, a row each, as the terminal holds them.
+    fn on_the_screen(band: &Band) -> Vec<String> {
+        use super::super::grid::Cell;
+        let grid = band.shadow();
+        (1..=grid.rows())
+            .map(|line| {
+                let row: String = (1..=grid.cols())
+                    .filter_map(|column| match grid.cell(line, column) {
+                        Some(Cell::Lead { grapheme, .. }) => Some(grapheme.to_string()),
+                        Some(Cell::Empty) => Some(" ".to_string()),
+                        _ => None,
+                    })
+                    .collect();
+                row.trim_end().to_string()
+            })
+            .collect()
+    }
+
+    /// The screen after an answer of `rows` paragraphs was cut and the whole
+    /// one took its place, and everything that was written for it.
+    fn restarted(rows: usize) -> (Vec<String>, String) {
+        let mut shell = floating();
+        let mut band = Band::new();
+        // The record of the screen begins with the first frame.
+        committed(&mut shell, &mut band);
+        shell.route_bytes(b"question\r");
+        committed(&mut shell, &mut band);
+        shell.start_turn();
+        let half: Vec<String> = (1..=rows).map(|row| format!("half row {row}")).collect();
+        shell.apply(UiEvent::Delta(half.join("\n\n")));
+        shell.apply(UiEvent::Output(crate::agent::tokens::Progress::Settled(9)));
+        shell.apply(UiEvent::Retrying {
+            cause: "Connection lost".to_string(),
+            attempt: 2,
+            wants_model: false,
+            delay: Duration::from_secs(1),
+        });
+        shell.flush_paced();
+        shell.settle_band(Instant::now());
+        let mut written = committed(&mut shell, &mut band);
+        assert!(
+            on_the_screen(&band).contains(&format!("  half row {rows}")),
+            "the unfinished line is not shown while the turn waits"
+        );
+        shell.apply(UiEvent::Restarted);
+        shell.apply(UiEvent::Delta("WHOLE answer\n".to_string()));
+        shell.apply(UiEvent::TurnEnded { failure: None });
+        shell.flush_paced();
+        shell.settle_band(Instant::now());
+        written.push_str(&committed(&mut shell, &mut band));
+        (on_the_screen(&band), written)
+    }
+
+    #[test]
+    fn a_half_answer_still_on_the_screen_is_gone_and_leaves_no_gap() {
+        let (screen, _) = restarted(3);
+        let shown: Vec<&str> = screen.iter().map(String::as_str).collect();
+        let card = shown
+            .iter()
+            .position(|row| row.contains("question"))
+            .unwrap_or_else(|| panic!("no card: {screen:#?}"));
+        assert_eq!(
+            shown[card + 1..card + 5],
+            ["", "  \u{21bb} Restarted the answer", "", "  WHOLE answer"],
+            "{screen:#?}"
+        );
+        assert!(
+            !shown.iter().any(|row| row.contains("half row")),
+            "{screen:#?}"
+        );
+        assert_eq!(shown[card + 5], "", "{screen:#?}");
+        assert!(
+            shown[card + 6].contains("0s"),
+            "rows stand between the answer and its summary: {screen:#?}"
+        );
+    }
+
+    #[test]
+    fn a_half_answer_that_has_begun_to_scroll_away_stays_whole_above_the_new_one() {
+        // The terminal's own scrollback holds its first rows, and nothing
+        // takes those back: half of a half answer would be worse than all of
+        // it (fx's e2e, `a half answer that scrolled into history stays`).
+        let (screen, written) = restarted(80);
+        let at = |words: &str| {
+            screen
+                .iter()
+                .position(|row| row == words)
+                .unwrap_or_else(|| panic!("no `{words}`: {screen:#?}"))
+        };
+        assert!(at("  half row 80") < at("  \u{21bb} Restarted the answer"));
+        assert!(at("  \u{21bb} Restarted the answer") < at("  WHOLE answer"));
+        assert!(written.contains("half row 1"), "the first rows were lost");
+    }
+
     #[test]
     fn rows_an_append_scrolled_off_the_screen_are_not_counted_as_on_it() {
         // `settings-collapse`'s `running` screen, on 24 rows: a command's group

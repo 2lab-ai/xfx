@@ -15,6 +15,7 @@ use std::time::Instant;
 
 use crate::output::{resend_line, Resend};
 
+use super::history::HistoryEntry;
 use super::notice::Notice;
 
 /// What the activity row says in place of the turn's own row.
@@ -23,9 +24,9 @@ pub(crate) enum Row {
     /// The request failed and goes again.
     Waiting(Waiting),
     /// The last prompt never left, for this reason. The turn is over, and the
-    /// prompt is the person's to send again, edit or let go (`notSentStatus`,
-    /// in the same file).
-    NotSent(String),
+    /// prompt -- the line as the composer held it -- is the person's to send
+    /// again, edit or let go (`notSentStatus`, in the same file).
+    NotSent { cause: String, prompt: HistoryEntry },
 }
 
 /// A request waiting to go again, or on its way.
@@ -54,7 +55,7 @@ impl Row {
                 };
                 format!("\u{26a0} {line}{offer}")
             }
-            Self::NotSent(cause) => format!(
+            Self::NotSent { cause, .. } => format!(
                 "\u{26a0} Not sent: {cause} \u{b7} Enter to send again, \u{2191} to edit, Esc to stop"
             ),
         }
@@ -238,7 +239,11 @@ mod tests {
     #[test]
     fn a_prompt_that_never_left_says_what_each_key_does() {
         assert_eq!(
-            Row::NotSent("no key".to_string()).label(Instant::now()),
+            Row::NotSent {
+                cause: "no key".to_string(),
+                prompt: HistoryEntry::default(),
+            }
+            .label(Instant::now()),
             "\u{26a0} Not sent: no key \u{b7} Enter to send again, \u{2191} to edit, Esc to stop"
         );
     }

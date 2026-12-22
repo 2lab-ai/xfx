@@ -16814,7 +16814,10 @@ mod unsent_text {
         session.type_bytes(b"\r");
         session.wait_for("MARKER-AGAIN");
         let again = gateway.requests()[1].json().to_string();
-        assert!(again.contains("what is this?"), "{again}");
+        // Once, and with no word about a turn that ended: that one was never
+        // answered, so the model is not told of it.
+        assert_eq!(again.matches("what is this?").count(), 1, "{again}");
+        assert!(!again.contains("turn_aborted"), "{again}");
         assert!(
             again.contains("[Image #2]"),
             "the image was not sent again: {again}"

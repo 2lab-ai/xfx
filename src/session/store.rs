@@ -5178,6 +5178,74 @@ mod tests {
     }
 
     #[test]
+    fn a_turn_that_failed_before_the_model_wrote_anything_is_not_told_to_it() {
+        let ended = |reason| SessionEvent::TurnConcluded {
+            outcome: TurnConclusion::Interrupted {
+                reason: "the Gateway returned HTTP 401".to_string(),
+                terminal_reason: Some(reason),
+                cancellation_origin: Default::default(),
+            },
+        };
+        let user = |text: &str| SessionEvent::UserMessage {
+            text: text.to_string(),
+        };
+        let wrote = |tokens| SessionEvent::UsageRecorded {
+            input_tokens: None,
+            output_tokens: None,
+            turn_output_tokens: Some(tokens),
+        };
+        let steered = SessionEvent::Steered {
+            text: "in French".to_string(),
+            source: SteerSource::User,
+        };
+        use crate::session::TerminalReason::{Cancelled, Failed};
+        let too_large = SessionEvent::TurnConcluded {
+            outcome: TurnConclusion::Final {
+                finish_reason: crate::agent::machine::COMPACTION_ENDED.to_string(),
+                steps: 0,
+            },
+        };
+        for (told, turn) in [
+            (false, vec![user("lost"), ended(Failed)]),
+            (false, vec![user("lost"), steered, wrote(0), ended(Failed)]),
+            (false, vec![user("lost"), too_large]),
+            // Thinking and nothing else, half an answer, a call: each was
+            // asked. So was a turn the person stopped, and one a crash cut.
+            (true, vec![user("lost"), wrote(3), ended(Failed)]),
+            (
+                true,
+                vec![user("lost"), assistant("half", &[]), ended(Failed)],
+            ),
+            (
+                true,
+                vec![
+                    user("lost"),
+                    assistant("", &[("c1", "read_file")]),
+                    result("c1", "read_file", true, "bytes"),
+                    ended(Failed),
+                ],
+            ),
+            (true, vec![user("lost"), ended(Cancelled)]),
+            (true, vec![user("lost")]),
+        ] {
+            let mut events = vec![started(), user("first"), assistant("one", &[]), concluded()];
+            events.extend(turn.clone());
+            let state = reduce(events).expect("reduces");
+            let replay = state.history_messages(Wire::VercelGateway, &state.model);
+            let said = shape(&replay.messages);
+            assert_eq!(
+                said.contains(&(Role::User, "lost".to_string())),
+                told,
+                "{turn:?}: {said:?}"
+            );
+            if !told {
+                assert_eq!(said.len(), 2, "something of it was told: {said:?}");
+            }
+            assert_eq!(state.turns.len(), 2, "the log lost the turn");
+        }
+    }
+
+    #[test]
     fn history_replays_a_failed_result_as_a_failure_and_as_a_call_that_finished() {
         // Upstream sends every result whose status is a failure as
         // `error-text` (`vercel_protocol.zig:742-747`); a call that failed on

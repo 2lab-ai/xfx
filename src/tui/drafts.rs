@@ -34,6 +34,9 @@ pub(crate) enum Holder {
     Lent,
     /// Behind the line a history walk shows.
     SetAside,
+    /// Not in the composer: a prompt that never left and is asked about
+    /// ([`super::retry::Row::NotSent`]).
+    NotSent,
     /// A menu's search has the composer, which was empty when it opened.
     Nowhere,
 }

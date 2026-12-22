@@ -5259,10 +5259,16 @@ impl Shell {
                     .turn_prompt
                     .take()
                     .filter(|_| (refused || noted) && self.tally.output() == 0);
-                let not_sent = not_sent.filter(|_| sent.is_some());
-                if let Some(prompt) = sent {
-                    self.give_back_prompt(prompt);
-                }
+                // Asked about rather than given back when it never left: the
+                // row holds it.
+                let asked = match (sent, not_sent) {
+                    (Some(prompt), Some(cause)) => Some(retry::Row::NotSent { cause, prompt }),
+                    (Some(prompt), None) => {
+                        self.give_back_prompt(prompt);
+                        None
+                    }
+                    (None, _) => None,
+                };
                 // The gesture is **not** deferred with it. What the last Ctrl-C
                 // was about ended when the turn did, whatever is left to paint,
                 // and a session that kept remembering it would answer the
@@ -5276,7 +5282,7 @@ impl Shell {
                 // would inherit the elapsed time of the turn it was waiting
                 // for and report a number that was never about it.
                 self.activity.end();
-                self.retry = not_sent.map(retry::Row::NotSent);
+                self.retry = asked;
                 self.pacer.finish();
                 self.gestures.turn_ended();
                 // A steer the turn never took -- sent after its last answer
@@ -12729,7 +12735,7 @@ impl Shell {
         let said = self
             .retry
             .as_ref()
-            .filter(|row| self.activity.working() || matches!(row, retry::Row::NotSent(_)))
+            .filter(|row| self.activity.working() || matches!(row, retry::Row::NotSent { .. }))
             .map(|row| row.label(now));
         let compaction = self.compaction.as_ref().and_then(|compaction| {
             compaction.row(
@@ -13799,6 +13805,13 @@ impl Shell {
                 if matches!(action, Action::Up) && self.retract_steer() {
                     return;
                 }
+                if matches!(action, Action::Up) && self.editor.is_empty() {
+                    if let Some(prompt) = self.not_sent_prompt().cloned() {
+                        self.give_back_prompt(prompt);
+                        self.settle_band(now);
+                        return;
+                    }
+                }
                 if !self.recall(step) {
                     // A recall that recalled nothing still owes a frame,
                     // because the keystroke was still applied: the move
@@ -13867,7 +13880,7 @@ impl Shell {
             Action::Escape if self.ghost_dismissible() => self.dismiss_ghost(),
             // The prompt that never left is let go. Words changed since are the
             // person's and stay.
-            Action::Escape if matches!(self.retry, Some(retry::Row::NotSent(_))) => {
+            Action::Escape if self.not_sent_prompt().is_some() => {
                 self.retry = None;
                 if self.came_back == Some(self.draft_revision) {
                     self.clear_composer();
@@ -14380,6 +14393,13 @@ impl Shell {
     /// never wait on.
     fn submit(&mut self) {
         if self.editor.is_empty() {
+            // Return over a prompt that never left sends it as it was.
+            if let Some(prompt) = self.not_sent_prompt().cloned() {
+                self.put_unsent_back(&prompt);
+                if !self.editor.is_empty() {
+                    self.submit();
+                }
+            }
             return;
         }
         // Whatever this line is -- a command, a prompt -- it is sent from a
@@ -14715,8 +14735,7 @@ impl Shell {
         let links = badge_links(images.iter().map(|image| (image.id, image.path.as_path())));
         let asked = goal.is_none();
         // As it came back: its card stands where it was first sent.
-        let again = self.came_back == Some(self.draft_revision)
-            && matches!(self.retry, Some(retry::Row::NotSent(_)));
+        let again = self.came_back == Some(self.draft_revision) && self.not_sent_prompt().is_some();
         let work = if let Some(action) = goal {
             TurnWork::Goal {
                 action,
@@ -17866,6 +17885,14 @@ impl Shell {
             Drafts::new(profile.map(|profile| (profile.to_path_buf(), self.workspace.clone())));
     }
 
+    /// The prompt that never left, while it is asked about.
+    fn not_sent_prompt(&self) -> Option<&HistoryEntry> {
+        match &self.retry {
+            Some(retry::Row::NotSent { prompt, .. }) => Some(prompt),
+            _ => None,
+        }
+    }
+
     /// Where the person's own unsent text is, and that text as it stands
     /// (`ownDraft`, `src/core/input/runtime.zig`, `vercel-labs/fx` v0.0.21).
     /// A question, an approval and an amendment have fields of their own, so
@@ -17875,6 +17902,8 @@ impl Shell {
             (Holder::SetAside, entry.text())
         } else if let Some(lent) = &self.model_draft {
             (Holder::Lent, lent.text())
+        } else if let Some(prompt) = self.not_sent_prompt().filter(|_| self.editor.is_empty()) {
+            (Holder::NotSent, prompt.text())
         } else if self.composer_searched() {
             (Holder::Nowhere, "")
         } else {
@@ -17893,6 +17922,11 @@ impl Shell {
                 kept_text(text, &Entities::recalled(entry.entities()))
             }
             ((Holder::Lent, text), _, Some(lent)) => kept_text(text, lent.entities()),
+            ((Holder::NotSent, text), ..) => {
+                self.not_sent_prompt().map_or_else(String::new, |prompt| {
+                    kept_text(text, &Entities::recalled(prompt.entities()))
+                })
+            }
             ((Holder::Composer, text), ..) => kept_text(text, self.editor.entities()),
             _ => String::new(),
         }
@@ -17929,7 +17963,7 @@ impl Shell {
             self.announce(notice::Notice::warning("draft", reason));
         }
         self.hand_draft(now, false);
-        if self.own_draft().0 != Holder::Composer {
+        if !matches!(self.own_draft().0, Holder::Composer | Holder::NotSent) {
             return;
         }
         // Into an empty composer only: an Enter on its way is about what was
@@ -64703,6 +64737,155 @@ mod tests {
         let (again, images) = sent_with_images(&mut shell);
         assert_eq!(again, prompt.replace("[Image #1]", "[Image #2]"));
         assert_eq!(images, [2]);
+    }
+
+    /// An `attaching` shell whose prompt, an image in it, never left.
+    fn not_sent() -> (Attaching, String) {
+        let mut shell = attaching();
+        shell.route_bytes(b"/image shot.png\r what is this?\r");
+        let (prompt, _) = sent_with_images(&mut shell);
+        shell.start_turn();
+        never_left(&mut shell);
+        (shell, prompt)
+    }
+
+    fn never_left(shell: &mut Fixture) {
+        shell.apply(UiEvent::NotSent {
+            cause: "no key".to_string(),
+        });
+        shell.apply(UiEvent::TurnEnded {
+            failure: Some("no key".to_string()),
+        });
+        shell.work.give_back();
+        shell.settle_band(Instant::now());
+        assert_eq!(
+            uncoloured(shell.activity_row.as_deref().expect("the question")),
+            "\u{26a0} Not sent: no key \u{b7} Enter to send again, \u{2191} to edit, Esc to stop"
+        );
+        assert!(shell.editor.is_empty(), "nobody asked for it back yet");
+    }
+
+    #[test]
+    fn return_sends_a_prompt_that_never_left_again_as_it_was_and_with_no_second_card() {
+        let (mut shell, prompt) = not_sent();
+        let document = shell.released();
+        assert!(
+            document.iter().any(|row| row.contains("Not sent: no key")),
+            "{document:?}"
+        );
+        assert!(
+            !document.iter().any(|row| row.contains("system")),
+            "it was said as a failure too: {document:?}"
+        );
+        // As often as the person likes.
+        for _ in 0..2 {
+            shell.route_bytes(b"\r");
+            let (again, images) = sent_with_images(&mut shell);
+            let image = images.first().expect("the image went again");
+            assert_eq!(again, prompt.replace("#1]", &format!("#{image}]")));
+            shell.start_turn();
+            assert_eq!(shell.released(), Vec::<String>::new(), "a second card");
+            never_left(&mut shell);
+            let _ = shell.released();
+        }
+    }
+
+    #[test]
+    fn up_puts_a_prompt_that_never_left_into_the_composer_and_escape_lets_it_go() {
+        let (mut shell, _) = not_sent();
+        let _ = shell.released();
+        shell.route_bytes(b"\x1b[A");
+        assert_eq!(shell.editor.text(), "[Image 2] what is this?");
+        assert_eq!(attached_ids(&shell), [2]);
+        shell.consume(vec![Input::Action(Action::Escape)], Instant::now());
+        assert!(shell.editor.is_empty(), "it was not let go");
+        assert!(shell.retry.is_none());
+        assert_eq!(shell.released(), ["\u{25aa} Cancelled", ""]);
+
+        // Words changed since are not thrown away with the question.
+        let (mut shell, _) = not_sent();
+        shell.route_bytes(b"\x1b[A now");
+        shell.consume(vec![Input::Action(Action::Escape)], Instant::now());
+        assert!(shell.retry.is_none());
+        assert!(shell.editor.text().contains("now"));
+    }
+
+    #[test]
+    fn a_command_over_a_prompt_that_never_left_is_the_command_alone_and_the_draft_keeps_the_prompt()
+    {
+        let (mut shell, _) = not_sent();
+        let _ = shell.released();
+        assert_eq!(shell.own_draft_kept(), "what is this?");
+        shell.route_bytes(b"/version\r");
+        let said = shell.released();
+        assert!(
+            said.iter().any(|row| row.contains("version:")),
+            "the command joined the prompt: {said:?}"
+        );
+        assert_eq!(shell.own_draft_kept(), "what is this?");
+    }
+
+    #[test]
+    fn a_goal_that_never_left_is_said_and_asks_nothing() {
+        // `/goal resume` is its way on, and the composer never held a prompt.
+        let mut shell = shell(24, 80);
+        shell.route_bytes(b"/goal write it\r");
+        let _ = shell.picks_up();
+        shell.start_turn();
+        shell.apply(UiEvent::NotSent {
+            cause: "no key".to_string(),
+        });
+        shell.apply(UiEvent::TurnEnded {
+            failure: Some("no key".to_string()),
+        });
+        shell.settle_band(Instant::now());
+        assert!(shell.retry.is_none());
+        let said = shell.released();
+        assert!(
+            said.iter().any(|row| row.contains("Not sent: no key")),
+            "{said:?}"
+        );
+    }
+
+    #[test]
+    fn what_was_said_into_a_request_that_never_got_through_comes_back_with_its_prompt() {
+        let mut shell = shell(24, 80);
+        turn_running(&mut shell, b"ask something\r");
+        shell.apply(waits("Gateway error", false, Duration::from_secs(4)));
+        shell.work.steering().open();
+        shell.route_bytes(b"in French\r");
+        let ids = shell.steers.iter().map(|(id, ..)| *id).collect();
+        shell.apply(UiEvent::Steered { ids });
+        shell.apply(UiEvent::TurnEnded {
+            failure: Some("the login was refused".to_string()),
+        });
+        shell.settle_band(Instant::now());
+        assert_eq!(shell.editor.text(), "ask something\n\nin French");
+    }
+
+    #[test]
+    fn a_model_chosen_over_one_that_keeps_refusing_takes_the_request_over() {
+        for (wants_model, now_or_next) in [(true, "Switched to"), (false, "Next turn will use")] {
+            let mut shell = shell(24, 80);
+            turn_running(&mut shell, b"ask something\r");
+            shell.work.steering().open();
+            shell.catalog_known = CatalogKnown::Loaded;
+            shell.apply(waits(
+                "m refused: HTTP 429",
+                wants_model,
+                Duration::from_secs(4),
+            ));
+            let _ = shell.controlled();
+            shell.route_bytes(b"/model other/model\r");
+            let said = shell.released();
+            assert!(
+                said.iter().any(|row| row.contains(now_or_next)),
+                "{wants_model}: {said:?}"
+            );
+            assert!(matches!(shell.controlled(), Some(TurnControl::Model(_))));
+            assert_eq!(shell.work.steering().take_choice(), wants_model);
+            assert_eq!(shell.retry.is_none(), wants_model);
+        }
     }
 
     #[test]
