@@ -5034,13 +5034,21 @@ fn a_command_ends_with_xfx_even_when_none_of_xfxs_code_runs() {
     // is every end nobody can answer: a crash, `kill -9`, out of memory. The
     // second process ignores what it can, and neither is the one xfx forked.
     use rustix::process::Signal;
-    for signal in [Signal::HUP, Signal::TERM, Signal::KILL] {
+    let stubborn = "sleep 60 & echo $! > one.pid; (trap '' HUP TERM; sleep 60 & echo $! > two.pid; wait) & wait";
+    // One that stops its whole group stops what waits for xfx's end too. The
+    // system wakes a stopped group that nobody is left to wake.
+    let stopped = "sleep 60 & echo $! > one.pid; sleep 60 & echo $! > two.pid; kill -STOP 0; wait";
+    for (signal, command_line) in [
+        (Signal::HUP, stubborn),
+        (Signal::TERM, stubborn),
+        (Signal::KILL, stubborn),
+        (Signal::KILL, stopped),
+    ] {
         let gateway = FakeGateway::start(vec![Reply::Sse(sse_body(&[
             tool_call(
                 "c",
                 "terminal",
-                json!({"action": "exec", "command":
-                    "sleep 60 & echo $! > one.pid; (trap '' HUP TERM; sleep 60 & echo $! > two.pid; wait) & wait"}),
+                json!({"action": "exec", "command": command_line}),
             ),
             finish("tool-calls"),
         ]))]);
@@ -5065,7 +5073,7 @@ fn a_command_ends_with_xfx_even_when_none_of_xfxs_code_runs() {
         for stray in &strays {
             assert!(
                 stray.gone_within(std::time::Duration::from_secs(20)),
-                "{signal:?}: a process of the command outlived xfx"
+                "{signal:?}: a process of `{command_line}` outlived xfx"
             );
         }
     }
