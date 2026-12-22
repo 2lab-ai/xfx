@@ -129,9 +129,8 @@ impl RuleAction {
 /// The tools a rule can be about are the ones a decision is made for: every
 /// one -- the three changes, the command, the four reads and the tools judged
 /// by their name ([`JUDGED_BY_NAME`]). A change is refused when a
-/// configured rule denies it (upstream's `PermissionStatePreparationDenied`)
-/// -- which the caller's session must be in `ask` to see, as upstream's
-/// preflight is, since full access consults no table -- and a change that
+/// configured rule denies it (upstream's `PermissionStatePreparationDenied`),
+/// in every mode -- and a change that
 /// would do nothing -- a folder already there -- has nothing to prepare. A
 /// read, or a tool judged by its name, is prepared as upstream prepares a
 /// structured call: its key and its label, with no rule consulted
