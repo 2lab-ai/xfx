@@ -3316,10 +3316,10 @@ impl Shell {
             };
             return match self.mcp_status_shown().filter(beside) {
                 Some(text) => format!(
-                    "{EXIT_ARMED}{close}{:pad$}{}{text}{close}",
+                    "{EXIT_ARMED}{}{:pad$}{}{text}",
+                    self.palette.reset(),
                     "",
                     self.palette.dim(),
-                    close = self.palette.reset(),
                     pad = usize::from(self.geometry.cols) - cells(EXIT_ARMED) - cells(text),
                 ),
                 None => EXIT_ARMED.to_string(),
@@ -20630,9 +20630,12 @@ mod tests {
             super::super::wrap::width(&unpainted(&row.replace(PALETTE.statusline(), ""))),
             120
         );
-        shell.geometry.cols = 60;
-        let row = shell.band_rows().last().cloned().expect("a hint row");
-        assert!(row.contains(EXIT_ARMED) && !row.contains(text), "{row:?}");
+        for (cols, both) in [(59, true), (58, false)] {
+            shell.geometry.cols = cols;
+            let row = shell.band_rows().last().cloned().expect("a hint row");
+            assert!(row.contains(EXIT_ARMED), "{row:?}");
+            assert_eq!(row.contains(text), both, "{row:?}");
+        }
         shell.geometry.cols = 120;
         shell.exit_armed = false;
         // Nothing to say is nothing on the right.

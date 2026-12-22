@@ -3895,10 +3895,7 @@ fn a_project_entry_rewritten_outside_stops_and_is_never_approved_before_it_was_s
     assert!(mark("third").exists() && !mark("second").exists());
     // The menu's approval showed the entry, so nothing is left to say of it --
     // unless what it showed is what the entry was before.
-    let digest = || {
-        let entry = settled(&runtime, "proj").entry;
-        entry.expect("its entry").digest.clone()
-    };
+    let digest = || runtime.loaded_digest("proj").expect("its entry");
     let approve = |digest: String| {
         let action = TrustAction::ApproveShown {
             name: "proj".into(),
