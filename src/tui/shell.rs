@@ -31620,6 +31620,7 @@ mod tests {
         snapshot.history_turns = history_turns;
         snapshot.session_permission_grants = grants;
         snapshot.agent_step_limit = 0;
+        snapshot.instruction_tokens = 640;
         snapshot
     }
 
@@ -33750,7 +33751,8 @@ mod tests {
         // `Status`, a blank, one line per fact in upstream's order with the
         // session first, a rule, `esc close` -- the composer and the mode hint
         // gone, nothing in the document. xfx's Sandbox row stands after
-        // Permissions and it has no Updates row (`docs/parity.md`, `/status`).
+        // Permissions and its Instructions row after Session grants, and it has
+        // no Updates row (`docs/parity.md`, `/status`).
         let mut shell = shell(40, 120);
         shell
             .work
@@ -33777,6 +33779,7 @@ mod tests {
                 status_line("Workspace", "/w/work"),
                 status_line("Turns", "2"),
                 status_line("Session grants", "1"),
+                status_line("Instructions", "~640 tokens"),
                 status_line("Step limit", "unlimited"),
                 status_line("Ultrafast", "not requested"),
                 status_line("Build", "debug \u{b7} 0123456789ab"),
