@@ -1606,3 +1606,12 @@ snaps = ["*"]
 fx_row = '[\u261d\u2e3a\U0001f590\ufe0f\U000e0002]|TAIL|END$'
 xfx_row = '\\u\{|TAIL|END$|^  ─ fam'
 why = "xfx names a character a terminal draws wider than its count (`\\u{261d}`), so its rows wrap elsewhere. It was approved for v0.0.16 as behaviour that cannot be copied safely, and an approval does not carry to a new pin."
+
+[[cause]]
+id = "status-panel-instructions"
+kind = "decision"
+owner = "kept (docs/parity.md `/status`): nothing else says what the instructions cost in every request"
+scenarios = ["*"]
+snaps = ["*"]
+xfx_row = '^  Instructions {6}~\d+ tokens'
+why = "xfx's /status panel says how large the instructions ahead of the conversation are, which fx's has not (docs/parity.md, `/status`; .prd/08-v1.md, Base instructions). The row stands after Session grants, so the rows under it stand one lower."
