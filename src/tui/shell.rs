@@ -64089,6 +64089,46 @@ mod tests {
     }
 
     #[test]
+    fn a_session_folder_that_cannot_be_opened_is_said_once_and_tried_again_unasked() {
+        let home = tempfile::tempdir().expect("a home");
+        let mut shell = keeping(home.path(), None);
+        let mut now = Instant::now();
+        shell.route_bytes(b"typed");
+        drafts_settled(&mut shell, now);
+        now += Duration::from_secs(1);
+        drafts_settled(&mut shell, now);
+        assert_eq!(drafts_on_disk(home.path()), unstarted("typed"));
+        // The session opens, and its folder is not there.
+        shell
+            .work
+            .publish_status(a_status_in(SESSION_A, true, 0, 0));
+        let mut said = Vec::new();
+        for typed in [&b""[..], b" on", b" and on"] {
+            shell.route_bytes(typed);
+            for _ in 0..2 {
+                now += Duration::from_secs(6);
+                drafts_settled(&mut shell, now);
+                said.extend(shell.document());
+            }
+        }
+        let said: Vec<_> = said.iter().filter(|row| row.contains("draft:")).collect();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains("unsent text is not saved"), "{said:?}");
+        assert_eq!(drafts_on_disk(home.path()), unstarted("typed"));
+        // There again: saved without another key, though not at every tick.
+        in_session(&mut shell, home.path(), Some(SESSION_A));
+        now += Duration::from_secs(1);
+        drafts_settled(&mut shell, now);
+        assert_eq!(drafts_on_disk(home.path()), unstarted("typed"));
+        now += Duration::from_secs(5);
+        drafts_settled(&mut shell, now);
+        assert_eq!(
+            drafts_on_disk(home.path()),
+            of_session(SESSION_A, "typed on and on")
+        );
+    }
+
+    #[test]
     fn what_a_draft_keeps_is_the_paste_in_full_and_no_image() {
         let mut shell = attaching();
         shell.route_bytes(b"/image shot.png\r");

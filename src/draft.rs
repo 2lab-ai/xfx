@@ -111,9 +111,12 @@ enum Hold {
     /// A shared folder nobody has made: this window's first text makes it, so
     /// a launch that keeps nothing leaves nothing.
     Unmade,
-    /// Another window's, or one whose draft could not be read and may be a
-    /// good one: neither shown nor written.
-    NotOurs,
+    /// Another window's: neither shown nor written.
+    Theirs,
+    /// It could not be opened -- not there, refused, or its draft not read,
+    /// which may be a good one. Nothing is kept here, and that is an error,
+    /// until [`Keeper::reopen`] gets in.
+    Shut,
 }
 
 /// One folder's draft, for as long as the composer's text belongs to it.
@@ -134,14 +137,24 @@ impl Keeper {
     pub fn open(place: Place) -> (Self, io::Result<Option<String>>) {
         let mut keeper = Self {
             place,
-            hold: Hold::NotOurs,
+            hold: Hold::Shut,
             kept: None,
         };
-        let read = keeper.take();
+        let read = keeper.reopen();
         (keeper, read)
     }
 
-    fn take(&mut self) -> io::Result<Option<String>> {
+    pub fn place(&self) -> &Place {
+        &self.place
+    }
+
+    /// Whether the folder could not be opened, so nothing is kept in it.
+    pub fn is_shut(&self) -> bool {
+        matches!(self.hold, Hold::Shut)
+    }
+
+    /// Tries a folder that is shut again, as [`Self::open`] did.
+    pub fn reopen(&mut self) -> io::Result<Option<String>> {
         if !profile_home::check(&self.place.profile, &self.place.folder)? {
             if !self.place.shared {
                 return Err(gone(&self.place.folder));
@@ -150,7 +163,8 @@ impl Keeper {
             return Ok(None);
         }
         let hold = self.claim()?;
-        if matches!(hold, Hold::NotOurs) {
+        if matches!(hold, Hold::Theirs) {
+            self.hold = hold;
             return Ok(None);
         }
         let read = read(&self.place.file());
@@ -169,12 +183,31 @@ impl Keeper {
         }
         Ok(match Lock::take(&self.place.folder)? {
             Some(lock) => Hold::Ours { _lock: Some(lock) },
-            None => Hold::NotOurs,
+            None => Hold::Theirs,
         })
     }
 
+    /// Whether the file holds what this window last wrote there.
+    pub fn holds_its_own(&self) -> bool {
+        self.kept.is_some() && self.on_disk() == self.kept
+    }
+
+    fn on_disk(&self) -> Option<u64> {
+        read(&self.place.file()).ok().flatten().as_deref().map(hash)
+    }
+
+    /// The text is another folder's now: this one keeps `left` of it, a draft
+    /// of its own the composer never took, or nothing. Not over what another
+    /// window has written here since.
+    pub fn leave(mut self, left: &str) {
+        let theirs = self.kept.is_some() && self.on_disk().is_some_and(|it| Some(it) != self.kept);
+        if !theirs {
+            let _ = self.keep(left);
+        }
+    }
+
     /// Keeps `text`, or removes the draft when there is none. Nothing, in a
-    /// folder that is not this window's.
+    /// folder that is another window's.
     pub fn keep(&mut self, text: &str) -> io::Result<()> {
         if text.is_empty() {
             return self.remove();
@@ -185,12 +218,15 @@ impl Keeper {
             // Another window made it first, and left a draft there that this
             // one never showed: not this one's to write over.
             self.hold = if fs::symlink_metadata(self.place.file()).is_ok() {
-                Hold::NotOurs
+                Hold::Theirs
             } else {
                 hold
             };
         }
-        if !matches!(self.hold, Hold::Ours { .. }) || self.kept == Some(hash(text)) {
+        if self.is_shut() {
+            return Err(io::Error::other("its folder could not be opened"));
+        }
+        if matches!(self.hold, Hold::Theirs) || self.kept == Some(hash(text)) {
             return Ok(());
         }
         self.kept = None;
@@ -210,7 +246,9 @@ impl Keeper {
     }
 
     fn remove(&mut self) -> io::Result<()> {
-        if !matches!(self.hold, Hold::Ours { .. }) {
+        if !matches!(self.hold, Hold::Ours { .. })
+            || !profile_home::check(&self.place.profile, &self.place.folder)?
+        {
             return Ok(());
         }
         self.kept = None;
@@ -244,41 +282,11 @@ fn read(path: &Path) -> io::Result<Option<String>> {
             format!("its file {why}: {}", path.display()),
         ))
     };
-    let mut options = File::options();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        // Neither through a link nor waiting on a pipe.
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let file = match options.open(path) {
-        Ok(file) => file,
+    let file = match profile_home::open_private(path, File::options().read(true)) {
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-        #[cfg(unix)]
-        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
-            return refused("is a symbolic link");
-        }
-        Err(err) => return Err(err),
+        opened => opened?,
     };
-    // Of the file that was opened, not of the name again.
     let metadata = file.metadata()?;
-    if !metadata.is_file() {
-        return refused("is not a regular file");
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if metadata.uid() != rustix::process::geteuid().as_raw() {
-            return refused("is another account's");
-        }
-        if metadata.mode() & 0o7777 != 0o600 {
-            return refused("is not private (mode 600)");
-        }
-        if metadata.nlink() != 1 {
-            return refused("has a second name");
-        }
-    }
     let written = metadata.modified()?;
     if SystemTime::now()
         .duration_since(written)
@@ -526,6 +534,44 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_whose_lock_is_not_private_is_shut_and_its_draft_neither_shown_nor_changed() {
+        type Spoil = fn(&Path);
+        let cases: [(&str, Spoil); 4] = [
+            ("is a symbolic link", |lock| {
+                let target = lock.with_file_name("target");
+                fs::rename(lock, &target).unwrap();
+                symlink(target, lock).unwrap();
+            }),
+            ("has a second name", |lock| {
+                fs::hard_link(lock, lock.with_file_name("target")).unwrap();
+            }),
+            ("is not private", |lock| chmod(lock, 0o666)),
+            ("is not a regular file", |lock| {
+                fs::remove_file(lock).unwrap();
+                let mut mkfifo = crate::process::command("mkfifo");
+                mkfifo.arg("-m").arg("600").arg(lock);
+                assert!(crate::process::status(&mut mkfifo).unwrap().success());
+            }),
+        ];
+        for (why, spoil) in cases {
+            let home = Home::new();
+            let place = home.unstarted();
+            let lock = place.folder.join(LOCK);
+            Keeper::open(place.clone()).0.keep("planted").unwrap();
+            spoil(&lock);
+            let (mut keeper, read) = Keeper::open(place.clone());
+            let refused = read.expect_err(why).to_string();
+            assert!(refused.contains(why) && refused.contains(LOCK), "{refused}");
+            assert!(keeper.is_shut(), "{why}");
+            assert!(keeper.keep("typed since").is_err(), "{why}");
+            keeper.leave("");
+            let _ = fs::remove_file(lock.with_file_name("target"));
+            fs::remove_file(&lock).unwrap();
+            assert_eq!(shown(&place).as_deref(), Some("planted"), "{why}");
+        }
+    }
+
+    #[test]
     fn a_folder_that_is_a_link_or_open_to_others_is_neither_read_nor_written() {
         for linked in [true, false] {
             let home = Home::new();
@@ -557,6 +603,8 @@ mod tests {
                 fs::rename(&place.folder, &aside).unwrap();
                 symlink(&aside, &place.folder).unwrap();
                 assert!(keeper.keep("typed since").is_err());
+                assert!(keeper.keep("").is_err(), "removed through the link");
+                assert!(aside.join(FILE).exists());
                 fs::remove_file(&place.folder).unwrap();
                 fs::remove_dir_all(&aside).unwrap();
             }

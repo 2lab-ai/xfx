@@ -21,6 +21,10 @@ const THREAD_NAME: &str = "xfx-draft";
 /// How long the text stays unchanged before it is written.
 pub(crate) const QUIET: Duration = Duration::from_millis(300);
 
+/// How long a text that could not be written waits to be tried again, when it
+/// has not changed meanwhile.
+const RETRY: Duration = Duration::from_secs(5);
+
 /// Where the person's own unsent text is: the composer can hold a menu's
 /// search or a recalled line instead (`own_draft.zig`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,8 +87,11 @@ pub(crate) struct Drafts {
     seen: Option<Look>,
     /// When the text changed, while that change has not been handed over.
     changed: Option<Instant>,
-    /// The last write failed: tried again at the next change, or at the exit.
+    /// The text is not saved: tried again at its next change, every
+    /// [`RETRY`], and at the exit.
     owed: bool,
+    /// When a job was last handed over.
+    tried: Option<Instant>,
     /// One warning per run of failures.
     warned: bool,
     failure: Option<String>,
@@ -102,6 +109,7 @@ impl Drafts {
             seen: None,
             changed: None,
             owed: false,
+            tried: None,
             warned: false,
             failure: None,
         }
@@ -138,14 +146,18 @@ impl Drafts {
         if self.busy {
             return false;
         }
-        if self.place.as_ref() != Some(&place) {
-            return true;
+        let still = |since: Option<Instant>, wait| {
+            since.is_some_and(|at| now.saturating_duration_since(at) >= wait)
+        };
+        let quiet = if look.empty { Duration::ZERO } else { QUIET };
+        let due = self.place.as_ref() != Some(&place)
+            || still(self.changed, quiet)
+            || (self.owed && still(self.tried, RETRY))
+            || (last && (self.changed.is_some() || self.owed));
+        if due {
+            self.tried = Some(now);
         }
-        if last {
-            return self.changed.is_some() || self.owed;
-        }
-        self.changed
-            .is_some_and(|at| look.empty || now.saturating_duration_since(at) >= QUIET)
+        due
     }
 
     /// Hands the person's text to the thread, for the session [`Self::due`]
@@ -237,42 +249,83 @@ fn start() -> std::io::Result<(Sender<Job>, Receiver<Done>)> {
     let (jobs, received) = mpsc::channel();
     let (done, outcomes) = mpsc::channel();
     super::signals::spawn_unsignalled(THREAD_NAME, move || {
-        let mut keeper = None;
+        let mut desk = Desk::default();
         for job in received {
             #[cfg(feature = "fault-injection")]
             while super::fault::injected(super::fault::Fault::DraftDisk) {
                 std::thread::park();
             }
             // Nobody left to tell is a session that has ended.
-            let _ = done.send(work(&mut keeper, job));
+            let _ = done.send(work(&mut desk, job));
         }
     })?;
     Ok((jobs, outcomes))
 }
 
-fn work(keeper: &mut Option<Keeper>, job: Job) -> Done {
-    let (written, read) = match job {
-        Job::Keep(text) => (
-            keeper.as_mut().map_or(Ok(()), |it| it.keep(&text)),
-            Ok(None),
-        ),
+/// The folders the thread has in hand.
+#[derive(Debug, Default)]
+struct Desk {
+    /// The one the text belongs to.
+    keeper: Option<Keeper>,
+    /// The ones it left while it could not be saved there: each still has its
+    /// copy, and what it keeps once the text is safe elsewhere.
+    left: Vec<(Keeper, String)>,
+}
+
+impl Desk {
+    /// Opens `place`, or goes back to it where the text still is: the composer
+    /// has that text, so only what it stands behind is a draft to bring back.
+    fn open(&mut self, place: Place) -> (Keeper, std::io::Result<Option<String>>) {
+        let back = self
+            .left
+            .iter()
+            .position(|(keeper, _)| *keeper.place() == place && keeper.holds_its_own());
+        if let Some(at) = back {
+            let (keeper, left) = self.left.swap_remove(at);
+            return (keeper, Ok(Some(left).filter(|left| !left.is_empty())));
+        }
+        self.left.retain(|(keeper, _)| *keeper.place() != place);
+        Keeper::open(place)
+    }
+}
+
+fn work(desk: &mut Desk, job: Job) -> Done {
+    let (text, read) = match job {
+        Job::Keep(text) => {
+            let shut = desk.keeper.as_mut().filter(|keeper| keeper.is_shut());
+            (text, shut.map(Keeper::reopen))
+        }
         Job::Move { place, text, left } => {
-            let (mut opened, read) = Keeper::open(place);
-            // In its new folder before it goes from the old one: a crash
-            // between the two loses nothing.
-            let written = if text.is_empty() {
-                Ok(())
-            } else {
-                let kept = read.as_ref().ok().and_then(Option::as_deref);
-                opened.keep(&join(kept.unwrap_or_default(), &text))
-            };
-            if let Some(mut leaving) = keeper.replace(opened) {
-                let _ = leaving.keep(&left);
+            let (opened, read) = desk.open(place);
+            if let Some(leaving) = desk.keeper.replace(opened) {
+                desk.left.push((leaving, left));
             }
-            (written, read)
+            (text, Some(read))
         }
     };
-    let unsaved = written.is_err();
+    let Some(keeper) = desk.keeper.as_mut() else {
+        return Done::default();
+    };
+    // A file this window has just met is not removed for want of a text.
+    let met = read.is_some();
+    let read = read.unwrap_or(Ok(None));
+    let written = match &read {
+        Err(err) if keeper.is_shut() => Err(err.to_string()),
+        _ if met && text.is_empty() => Ok(()),
+        _ => {
+            let kept = read.as_ref().ok().and_then(Option::as_deref);
+            keeper
+                .keep(&join(kept.unwrap_or_default(), &text))
+                .map_err(|err| err.to_string())
+        }
+    };
+    // Only now does it go from where it was: until it is saved here, that is
+    // the one copy -- and one that was sent or cleared has none.
+    if written.is_ok() || text.is_empty() {
+        for (keeper, left) in desk.left.drain(..) {
+            keeper.leave(&left);
+        }
+    }
     let trouble = match (&written, &read) {
         (Err(err), _) => Some(format!("unsent text is not saved: {err}")),
         (_, Err(err)) => Some(format!("unsent text was not brought back: {err}")),
@@ -280,7 +333,7 @@ fn work(keeper: &mut Option<Keeper>, job: Job) -> Done {
     };
     Done {
         kept: read.ok().flatten(),
-        unsaved,
+        unsaved: written.is_err(),
         trouble,
     }
 }
@@ -289,25 +342,200 @@ fn work(keeper: &mut Option<Keeper>, job: Job) -> Done {
 mod tests {
     use super::*;
 
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    struct Home(tempfile::TempDir);
+
+    impl Home {
+        fn new() -> Self {
+            Self(tempfile::tempdir().expect("a home"))
+        }
+
+        fn profile(&self) -> PathBuf {
+            self.0.path().join(".xfx")
+        }
+
+        fn unstarted(&self) -> Place {
+            Place::unstarted(&self.profile(), self.0.path())
+        }
+
+        fn session(&self, id: &str) -> Place {
+            Place::session(&self.profile(), &SessionId::parse(id).expect("an id"))
+        }
+
+        fn folder(&self, id: &str) -> PathBuf {
+            self.profile().join("sessions").join(id)
+        }
+
+        fn make(&self, id: &str) {
+            crate::profile_home::ensure(&self.profile(), &self.folder(id)).expect("a session");
+        }
+
+        /// Every draft on disk, by the kind of its folder.
+        fn drafts(&self) -> Vec<(String, String)> {
+            let mut found = Vec::new();
+            for kind in ["drafts", "sessions"] {
+                for folder in std::fs::read_dir(self.profile().join(kind))
+                    .into_iter()
+                    .flatten()
+                {
+                    let file = folder.expect("a folder").path().join("draft.json");
+                    if let Ok(bytes) = std::fs::read(file) {
+                        let kept: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                        let text = kept["content"].as_str().unwrap().to_string();
+                        found.push((kind.to_string(), text));
+                    }
+                }
+            }
+            found
+        }
+    }
+
+    const ID: &str = "1730000000001-0123456789abcdef";
+    const OTHER: &str = "1730000000002-0123456789abcdef";
+
+    fn moved(place: Place, text: &str) -> Job {
+        Job::Move {
+            place,
+            text: text.to_string(),
+            left: String::new(),
+        }
+    }
+
+    fn keep(text: &str) -> Job {
+        Job::Keep(text.to_string())
+    }
+
+    fn only(kind: &str, text: &str) -> Vec<(String, String)> {
+        vec![(kind.to_string(), text.to_string())]
+    }
+
+    fn chmod(path: &Path, mode: u32) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+    }
+
+    /// The ways a session's folder cannot be opened, and each one put right.
+    type Way = (&'static str, fn(&Home), fn(&Home));
+    const SHUT: [Way; 2] = [
+        ("removed", |_| {}, |home| home.make(ID)),
+        (
+            "refused",
+            |home| {
+                home.make(ID);
+                chmod(&home.folder(ID), 0o755);
+            },
+            |home| chmod(&home.folder(ID), 0o700),
+        ),
+    ];
+
+    #[test]
+    fn text_moved_to_a_folder_that_cannot_be_opened_stays_where_it_was_until_it_is_saved() {
+        for (how, shut, open) in SHUT {
+            let home = Home::new();
+            let mut desk = Desk::default();
+            work(&mut desk, moved(home.unstarted(), "typed"));
+            assert_eq!(home.drafts(), only("drafts", "typed"), "{how}");
+            shut(&home);
+            for job in [moved(home.session(ID), "typed"), keep("typed more")] {
+                let done = work(&mut desk, job);
+                assert!(done.unsaved, "{how}: a lost text was called saved");
+                let said = done.trouble.expect("words for it");
+                assert!(said.contains("unsent text is not saved"), "{how}: {said}");
+                assert_eq!(home.drafts(), only("drafts", "typed"), "{how}");
+            }
+            open(&home);
+            let done = work(&mut desk, keep("typed more"));
+            assert!(!done.unsaved && done.trouble.is_none(), "{how}: {done:?}");
+            assert_eq!(home.drafts(), only("sessions", "typed more"), "{how}");
+        }
+    }
+
+    #[test]
+    fn text_sent_while_its_folder_cannot_be_opened_is_nowhere() {
+        for (how, shut, _) in SHUT {
+            let home = Home::new();
+            let mut desk = Desk::default();
+            work(&mut desk, moved(home.unstarted(), "typed"));
+            shut(&home);
+            work(&mut desk, moved(home.session(ID), "typed"));
+            work(&mut desk, keep(""));
+            assert_eq!(home.drafts(), [], "{how}: what was sent was kept");
+        }
+    }
+
+    #[test]
+    fn a_folder_opened_late_gives_the_draft_it_kept_and_loses_neither_text() {
+        let home = Home::new();
+        home.make(ID);
+        let mut other = Desk::default();
+        work(&mut other, moved(home.session(ID), "kept there"));
+        drop(other);
+        chmod(&home.folder(ID), 0o755);
+        for text in ["typed", ""] {
+            chmod(&home.folder(ID), 0o755);
+            let mut desk = Desk::default();
+            let done = work(&mut desk, moved(home.session(ID), text));
+            assert!(done.unsaved && done.kept.is_none(), "{text:?}: {done:?}");
+            chmod(&home.folder(ID), 0o700);
+            let done = work(&mut desk, keep(text));
+            assert_eq!(done.kept.as_deref(), Some("kept there"), "{text:?}");
+            assert_eq!(
+                home.drafts(),
+                only("sessions", &join("kept there", text)),
+                "{text:?}"
+            );
+            work(&mut desk, keep("kept there"));
+        }
+    }
+
+    #[test]
+    fn text_that_goes_back_where_it_still_is_belongs_there_again() {
+        let home = Home::new();
+        let mut desk = Desk::default();
+        work(&mut desk, moved(home.unstarted(), "typed"));
+        work(&mut desk, moved(home.session(ID), "typed"));
+        let done = work(&mut desk, moved(home.unstarted(), "typed more"));
+        assert_eq!(done.kept, None, "the composer has it already");
+        assert!(!done.unsaved, "{done:?}");
+        assert_eq!(home.drafts(), only("drafts", "typed more"));
+    }
+
+    #[test]
+    fn a_draft_another_window_wrote_since_is_not_removed_with_the_text_that_left() {
+        let home = Home::new();
+        home.make(ID);
+        let mut desk = Desk::default();
+        work(&mut desk, moved(home.session(ID), "typed"));
+        // The session is let go of with the text still in its folder, and
+        // another window opens it and writes its own.
+        work(&mut desk, moved(home.session(OTHER), "typed"));
+        let mut other = Desk::default();
+        work(&mut other, moved(home.session(ID), ""));
+        work(&mut other, keep("another window's"));
+        home.make(OTHER);
+        work(&mut desk, keep("typed"));
+        let mut found = home.drafts();
+        found.sort();
+        let both = [
+            only("sessions", "another window's"),
+            only("sessions", "typed"),
+        ]
+        .concat();
+        assert_eq!(found, both);
+    }
+
     #[test]
     fn a_draft_the_new_folder_kept_is_offered_though_the_text_brought_there_is_not_saved() {
-        let home = tempfile::tempdir().expect("a home");
-        let profile = home.path().join(".xfx");
-        let place = || Place::unstarted(&profile, home.path());
-        let (mut keeper, _) = Keeper::open(place());
-        keeper.keep("kept").expect("saved");
-        drop(keeper);
-        let done = work(
-            &mut None,
-            Job::Move {
-                place: place(),
-                text: "x".repeat(crate::draft::MAX_BYTES + 1),
-                left: String::new(),
-            },
-        );
+        let home = Home::new();
+        let mut first = Desk::default();
+        work(&mut first, moved(home.unstarted(), "kept"));
+        drop(first);
+        let long = "x".repeat(crate::draft::MAX_BYTES + 1);
+        let done = work(&mut Desk::default(), moved(home.unstarted(), &long));
         assert_eq!(done.kept.as_deref(), Some("kept"));
         assert!(done.unsaved);
         assert!(done.trouble.is_some_and(|said| said.contains("not saved")));
-        assert_eq!(Keeper::open(place()).1.unwrap().as_deref(), Some("kept"));
+        assert_eq!(home.drafts(), only("drafts", "kept"));
     }
 }
