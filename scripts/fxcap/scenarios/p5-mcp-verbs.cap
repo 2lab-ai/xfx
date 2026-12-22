@@ -26,7 +26,7 @@ wait 4
 # second count 2 s past the 10 (FLAKE-HINT4). fx v0.0.21 names `proj` alone
 # until `remote` has failed, and counts both from then on.
 fx: until shown 2 MCP need attention · /mcp
-xfx: until shown proj is waiting for approval
+xfx: until shown proj waiting for approval
 snap show-fixture
 type /mcp show remote
 key Enter

@@ -208,7 +208,7 @@ fn every_mistake_is_fxs_sentence() {
         ),
         (
             "add --transport http web http://127.0.0.1:9/web",
-            "/mcp add has no --transport flag.",
+            "/mcp add: unknown flag --transport",
         ),
         (
             "remove --project --global x",
@@ -227,18 +227,18 @@ fn every_mistake_is_fxs_sentence() {
             "approve --all x",
             "/mcp approve takes a NAME or --all, not both.",
         ),
-        ("logout --json x", "/mcp logout has no --json flag."),
+        ("logout --json x", "/mcp logout: unknown flag --json"),
         ("show x -- y", "/mcp show takes no command after --."),
-        ("list --json", "/mcp list has no --json flag."),
+        ("list --json", "/mcp list: unknown flag --json"),
         ("list fixture", "/mcp list takes no server name."),
         ("approve", "/mcp approve needs one server NAME."),
         ("reject", "/mcp reject needs one server NAME."),
-        ("reject --all", "/mcp reject has no --all flag."),
+        ("reject --all", "/mcp reject: unknown flag --all"),
         ("login", "/mcp login needs one server NAME."),
-        ("login --open x", "/mcp login has no --open flag."),
+        ("login --open x", "/mcp login: unknown flag --open"),
         ("logout", "/mcp logout needs one server NAME."),
         ("remove", "/mcp remove needs one server NAME."),
-        ("remove --all x", "/mcp remove has no --all flag."),
+        ("remove --all x", "/mcp remove: unknown flag --all"),
     ] {
         assert_eq!(usage_of(line), message, "{line}");
     }
@@ -246,7 +246,7 @@ fn every_mistake_is_fxs_sentence() {
     assert_eq!(usage_of("'\u{1b}[2J'"), "'\\x1b[2J' isn't a /mcp command.");
     assert_eq!(
         usage_of("show --\u{202e}x"),
-        "/mcp show has no --\\u{202e}x flag."
+        "/mcp show: unknown flag --\\u{202e}x"
     );
 }
 
@@ -270,7 +270,7 @@ fn every_verb_fx_v1_had_says_where_it_went() {
         ),
         (
             "reload",
-            "/mcp reload is gone: xfx reloads after add, remove, approve, and reject.",
+            "/mcp reload is gone: xfx loads MCP config changes at your next prompt or /mcp command.",
         ),
         (
             "resource list x",
@@ -398,7 +398,7 @@ fn the_overview_and_each_usage_are_fxs_rows() {
     assert_eq!(
         usage(None),
         "usage: /mcp COMMAND\n\n\
-         \x20 list                        configured servers; never connects\n\
+         \x20 list                        configured servers; starts none\n\
          \x20 show NAME                   connect to NAME: status, version, tools\n\
          \x20 add NAME URL                add an HTTP server\n\
          \x20 add NAME -- CMD [ARGS...]   add a stdio server\n\

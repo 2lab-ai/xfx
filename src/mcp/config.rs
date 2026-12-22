@@ -366,6 +366,18 @@ impl fmt::Display for ConfigError {
 
 impl std::error::Error for ConfigError {}
 
+impl ConfigError {
+    /// Why the whole profile could not be loaded (`describe`,
+    /// `src/core/mcp_host/verbs.zig:755-792@v0.0.21`).
+    pub(super) fn why(self) -> &'static str {
+        match self.0 {
+            "McpConfigInvalidJson" => "~/.xfx/mcp.json isn't valid JSON",
+            "McpConfigUnreadable" => "~/.xfx/mcp.json can't be read",
+            _ => "~/.xfx/mcp.json isn't a JSON object of servers",
+        }
+    }
+}
+
 /// Server names are `[A-Za-z0-9_-]+` (`isValidServerName`,
 /// `command_provider.zig:93-100`).
 pub fn is_valid_server_name(name: &str) -> bool {
@@ -669,7 +681,7 @@ pub(crate) fn is_env_name(name: &str) -> bool {
         && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
-fn is_token_byte(byte: u8) -> bool {
+pub(super) fn is_token_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
 }
 
@@ -812,7 +824,7 @@ fn profile_servers(text: &str) -> Result<(ServerMap, Option<ServerMap>), ConfigE
 /// an object (`std.json`'s default `duplicate_field_behavior`), which
 /// `serde_json` would take as its last. The same reading [`update`] edits by,
 /// so a file the writer refuses is not one the reader takes some other way.
-fn read_json(text: &str) -> Option<Value> {
+pub(super) fn read_json(text: &str) -> Option<Value> {
     parse_document(text).ok()?;
     serde_json::from_str(text).ok()
 }
@@ -1240,7 +1252,7 @@ enum Json {
 /// `serde_json`'s bound for the reader ([`read_json`]), so the reader and the
 /// writer take the same files. fx's `std.json` has none; this one keeps a
 /// file a repository wrote from running a recursive reader out of stack.
-const MAX_JSON_DEPTH: usize = 127;
+pub(super) const MAX_JSON_DEPTH: usize = 127;
 
 /// The most objects and arrays one inside another in a file `/mcp add` and
 /// `remove` rewrite (`json_depth.max_depth`, `src/core/shared/json_depth.zig:
@@ -2226,8 +2238,22 @@ fn replace_through(
 // the workspace file and the person's choices about it
 // ---------------------------------------------------------------------------
 
+/// What the two files and the person's choices say now, hashed: the same number
+/// while none of them changed (`src/core/mcp/config_stamp.zig@v0.0.21`). A file
+/// that is not there or cannot be read is a state like any other, so a lasting
+/// problem is one change, and of the settings only the choices count.
+pub fn stamp(profile: Option<&Path>, settings: Option<&Path>, workspace: &Path) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let read = |path: &Path| read_bounded(path).map_err(|err| err.kind());
+    let mut hasher = DefaultHasher::new();
+    profile.map(read).hash(&mut hasher);
+    read(&project_path(workspace)).hash(&mut hasher);
+    load_choices(settings, workspace).hash(&mut hasher);
+    hasher.finish()
+}
+
 /// What the person said about the workspace's servers.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct Choices {
     /// Each approved server's name, with the [`entry_digest`] of the entry
     /// that was approved.

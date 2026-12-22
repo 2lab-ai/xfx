@@ -1,10 +1,10 @@
-//! `/mcp`'s menu
-//! The list keeps the pinned attention-first order and the tool count heading.: fx v0.0.16's picker of the servers, under the composer.
+//! `/mcp`'s menu: fx's picker of the servers, under the composer.
 //!
 //! A port of `vercel-labs/fx@481104fd src/core/mcp_host/menu.zig` (the state
-//! and its keys) and `src/ui/footer/mcp_host_menu_presentation.zig` (its
-//! rows), as `p5-mcp-menu-new` shows them: a titled list -- the servers that
-//! work, then the ones that need attention -- a server's screen with its
+//! and its keys) and of v0.0.21's `src/ui/footer/mcp_host_menu_presentation.zig`
+//! (its rows; line numbers without a tag are the older file's), as
+//! `p5-mcp-menu-new` shows them: a titled list -- the servers that need
+//! attention, then the ones that work -- a server's screen with its
 //! facts, its choices and its tools, the question Remove and Reject ask on
 //! their own row, and the screen an approval keeps. The composer holds the
 //! filter, as fx's does: the list's on the list, the open server's tools' on
@@ -54,10 +54,14 @@ use super::theme::Palette;
 /// `menu.zig:267-271`).
 const SERVER_WINDOW: usize = 12;
 
-/// The most rows the menu takes (`max_inline_rows`, presentation `:16`):
-/// the server window and its title. The approval's screen alone may take
-/// more, to show all of what it trusts ([`McpMenu::height`]).
-pub(crate) const MAX_ROWS: u16 = SERVER_WINDOW as u16 + 1;
+/// The title of the list and of a server's screen, and the blank row under it
+/// (`title_rows`, `:22-23@v0.0.21`).
+const TITLE_ROWS: usize = 2;
+
+/// The most rows the menu takes (`max_inline_rows`): the server window and its
+/// title. The approval's screen alone may take more, to show all of what it
+/// trusts ([`McpMenu::height`]).
+pub(crate) const MAX_ROWS: u16 = (SERVER_WINDOW + TITLE_ROWS) as u16;
 
 /// Where a server's facts start (`fact_col`, presentation `:17-19`).
 const FACT_COL: usize = 12;
@@ -199,15 +203,17 @@ pub(crate) struct Row {
     pub(crate) name: String,
     pub(crate) source: Source,
     pub(crate) transport: Transport,
-    /// `statusText` (`verbs.zig:369-388`, [`command::status_text`]).
+    /// [`command::status_text`].
     pub(crate) status: String,
     /// Ready, with no login needed: the screen's status says just `ready`
     /// (`statusFact`, presentation `:270-275`).
     pub(crate) ready: bool,
     /// In the "Needs attention" group (`needsAttention`, `menu.zig:540-545`).
     pub(crate) attention: bool,
-    /// A status that needs the person, drawn bright (presentation `:244-249`).
-    pub(crate) bright: bool,
+    /// Its command names no program: the fact a narrow row keeps.
+    pub(crate) command_missing: bool,
+    /// The tools of its list that were left out, and why.
+    pub(crate) left_out: Option<String>,
     pub(crate) needs_login: bool,
     pub(crate) admission: Option<Admission>,
     pub(crate) connection: Connection,
@@ -254,6 +260,31 @@ impl Row {
         }
         out.push(Choice::Remove);
         out
+    }
+
+    /// Whether it is on its way up, which its status says behind the blinking
+    /// marker (`loads`, `:531-535@v0.0.21`).
+    fn loads(&self) -> bool {
+        matches!(
+            self.connection,
+            Connection::Connecting | Connection::Retrying
+        )
+    }
+
+    /// Its status in `room` columns: whole, else the longest shorter form that
+    /// fits (`fitted`, `src/core/mcp_host/status_words.zig:97-109@v0.0.21`).
+    fn fitted_status(&self, room: usize) -> &str {
+        const MISSING: [&str; 2] = ["command not found", "not found"];
+        let shorter = if self.command_missing {
+            &MISSING[..]
+        } else {
+            &[]
+        };
+        std::iter::once(self.status.as_str())
+            .chain(shorter.iter().copied())
+            .find(|form| cells(form) <= room)
+            .or(shorter.last().copied())
+            .unwrap_or(&self.status)
     }
 
     fn digest(&self) -> Option<&str> {
@@ -317,9 +348,6 @@ pub(crate) fn rows_of(runtime: &McpRuntime) -> (Vec<Row>, usize) {
 fn row(view: &ServerView, enabled: bool, target: String, found: Found) -> Row {
     let status = command::status_text(view, enabled);
     let needs_login = view.needs_auth;
-    let bright = needs_login
-        || view.admission == Some(Admission::Pending)
-        || matches!(view.connection, Connection::Failed | Connection::Retrying);
     Row {
         name: view.name.clone(),
         source: view.source,
@@ -327,7 +355,8 @@ fn row(view: &ServerView, enabled: bool, target: String, found: Found) -> Row {
         ready: view.connection == Connection::Ready && !needs_login && status.starts_with("ready"),
         status,
         attention: super::statusline::needs_attention(view),
-        bright,
+        command_missing: view.command_missing,
+        left_out: view.dropped.text(),
         needs_login,
         admission: view.admission,
         connection: view.connection,
@@ -513,6 +542,8 @@ pub(crate) struct McpMenu {
     loaded_as: Option<LoadedAs>,
     /// Set while drawing, which takes `&self`; Enter reads it.
     drawn: RefCell<Option<Drawn>>,
+    /// The animation's phase, which blinks the marker of a server that loads.
+    phase: u8,
 }
 
 impl McpMenu {
@@ -537,7 +568,29 @@ impl McpMenu {
             tools: Tools::Loading,
             loaded_as: None,
             drawn: RefCell::new(None),
+            phase: 0,
         }
+    }
+
+    /// Whether it shows something that loads, so its marker needs frames: on
+    /// the list any server the filter keeps, even one scrolled out of it; on a
+    /// server's screen that server, until its tools are in (`showsLoading`,
+    /// `:102-125@v0.0.21`).
+    pub(crate) fn shows_loading(&self) -> bool {
+        match self.screen {
+            Screen::List => self.server_hits.iter().any(|&i| self.rows[i].loads()),
+            Screen::Confirm(choice) if !choice.asks_on_row() => false,
+            _ => self
+                .open_row()
+                .is_some_and(|row| row.loads() || self.tools_for(row) == Tools::Loading),
+        }
+    }
+
+    /// The animation is at `phase`; whether what the menu shows changed with
+    /// it.
+    pub(crate) fn blink(&mut self, phase: u8) -> bool {
+        let was = super::activity::lit(std::mem::replace(&mut self.phase, phase));
+        self.shows_loading() && was != super::activity::lit(phase)
     }
 
     pub(crate) fn screen(&self) -> Screen {
@@ -730,9 +783,11 @@ impl McpMenu {
     fn layout(&self) -> Option<Layout> {
         let row = self.open_row()?;
         Some(Layout {
-            // runs or http, file, status, protocol when known, and error when
-            // there is one; then a blank.
+            // runs or http, file, status, what was left out when something
+            // was, protocol when known, and error when there is one; then a
+            // blank.
             lead: 3
+                + usize::from(row.left_out.is_some())
                 + usize::from(row.version.is_some())
                 + usize::from(row.shown_error().is_some())
                 + 1,
@@ -1010,7 +1065,12 @@ impl McpMenu {
             Screen::List => {
                 let (rows, attention) = self.listed();
                 let shown = list_lines(rows.len(), attention).max(1);
-                1 + if self.rows.is_empty() { 2 } else { shown } + usize::from(self.notes > 0)
+                let shown = if self.rows.is_empty() {
+                    1 + add_ways(usize::from(cols)).len()
+                } else {
+                    shown
+                };
+                TITLE_ROWS + shown + usize::from(self.notes > 0)
             }
             Screen::Server => self.server_rows(),
             Screen::Confirm(choice) if choice.asks_on_row() => self.server_rows(),
@@ -1029,7 +1089,7 @@ impl McpMenu {
 
     fn server_rows(&self) -> usize {
         match self.layout() {
-            Some(layout) => 1 + layout.lines().min(SERVER_WINDOW),
+            Some(layout) => TITLE_ROWS + layout.lines().min(SERVER_WINDOW),
             None => 1,
         }
     }
@@ -1063,7 +1123,10 @@ impl McpMenu {
     fn list_rows(&self, width: usize, count: usize, palette: Palette) -> Vec<String> {
         let (rows, attention) = self.listed();
         let cols = width as u16;
-        let mut out = vec![super::menu_frame::title("MCP servers", None, cols, palette)];
+        let mut out = vec![
+            super::menu_frame::title("MCP servers", None, cols, palette),
+            String::new(),
+        ];
         let note = (self.notes > 0).then(|| {
             text_row(
                 &format!(
@@ -1079,13 +1142,11 @@ impl McpMenu {
             )
         });
         let body = count
-            .saturating_sub(1)
+            .saturating_sub(TITLE_ROWS)
             .saturating_sub(usize::from(note.is_some()));
         if self.rows.is_empty() {
-            for label in [
-                "no MCP servers.",
-                "add one with /mcp add NAME URL or /mcp add NAME -- COMMAND.",
-            ] {
+            let ways = add_ways(width);
+            for label in std::iter::once("no MCP servers.").chain(ways.iter().map(String::as_str)) {
                 out.push(super::menu_frame::message(label, cols, palette));
             }
         } else if rows.is_empty() {
@@ -1096,6 +1157,7 @@ impl McpMenu {
             ));
         } else {
             let selected = self.selected_index(&rows).unwrap_or(0);
+            let status_width = status_width(&rows, width);
             let mut lines = Vec::with_capacity(rows.len() + 2);
             if attention.is_some() {
                 lines.push(list_heading("Needs attention", width, palette));
@@ -1108,7 +1170,14 @@ impl McpMenu {
                 if selected == i {
                     mark = lines.len();
                 }
-                lines.push(list_row(row, i == selected, width, palette));
+                lines.push(list_row(
+                    row,
+                    i == selected,
+                    width,
+                    status_width,
+                    self.phase,
+                    palette,
+                ));
             }
             out.extend(
                 lines
@@ -1130,18 +1199,16 @@ impl McpMenu {
         let (Some(row), Some(layout)) = (self.open_row(), self.layout()) else {
             return Vec::new();
         };
-        let mut out = vec![super::menu_frame::title(
-            &command::typed(&row.name),
-            None,
-            width as u16,
-            palette,
-        )];
+        let mut out = vec![
+            super::menu_frame::title(&command::typed(&row.name), None, width as u16, palette),
+            String::new(),
+        ];
         // A filter typed since the last key can leave fewer items than the
         // selection's place; draw it on the last one left.
         let cursor = self.cursor.min(layout.selectable().saturating_sub(1));
         // A panel of the title alone shows no line (opus-X): composing them
         // anyway marked a question drawn that `rows` then cut away.
-        let window = count.saturating_sub(1);
+        let window = count.saturating_sub(TITLE_ROWS);
         if window == 0 {
             return out;
         }
@@ -1191,44 +1258,51 @@ impl McpMenu {
             if line >= facts {
                 return String::new();
             }
-            let protocol = usize::from(row.version.is_some());
+            let fact = |label: &str, value: &str| fact_row(label, value, width, "", palette);
             return match line {
-                0 => fact_row(
-                    if row.transport == Transport::Stdio {
-                        "runs"
-                    } else {
-                        row.transport.tag()
-                    },
-                    &row.target,
-                    width,
-                    "",
-                    palette,
-                ),
-                1 => fact_row("file", row.file().label(), width, "", palette),
-                2 => fact_row("status", row.status_fact(), width, "", palette),
-                3 if protocol == 1 => fact_row(
-                    "protocol",
-                    row.version.as_deref().unwrap_or_default(),
-                    width,
-                    "",
-                    palette,
-                ),
-                _ => fact_row(
-                    "error",
-                    row.shown_error().unwrap_or_default(),
-                    width,
-                    palette.hint(),
-                    palette,
-                ),
+                0 if row.transport == Transport::Stdio => fact("runs", &row.target),
+                0 => fact(row.transport.tag(), &row.target),
+                1 => fact("file", row.file().label()),
+                2 if row.loads() => {
+                    let room = width.saturating_sub(FACT_COL + 2);
+                    let marker = super::activity::loading_marker(self.phase, palette);
+                    let status = ellipsized(row.status_fact(), room);
+                    format!("{}{marker}{status}", fact("status", ""))
+                }
+                2 => fact("status", row.status_fact()),
+                // Then the facts a server has only sometimes, in the order
+                // `/mcp show` says them.
+                _ => {
+                    let sometimes = [
+                        ("left out", row.left_out.as_deref()),
+                        ("protocol", row.version.as_deref()),
+                        ("error", row.shown_error()),
+                    ];
+                    let mut there = sometimes
+                        .iter()
+                        .filter_map(|(label, value)| value.map(|value| (*label, value)));
+                    match there.nth(line - 3) {
+                        Some(("error", why)) => {
+                            fact_row("error", why, width, palette.hint(), palette)
+                        }
+                        Some((label, value)) => fact(label, value),
+                        None => String::new(),
+                    }
+                }
             };
         }
         let choices = row.choices();
         let at = line - layout.lead;
         if let Some(&choice) = choices.get(at) {
             let selected = cursor == at;
-            let mut out = String::new();
-            out.push_str(if selected { palette.subtitle() } else { "" });
-            out.push_str(if selected { "\u{203a} " } else { "  " });
+            // Like the other menus: dim rows, the selected one bright, no
+            // marker.
+            let mut out = String::from(if selected {
+                palette.subtitle()
+            } else {
+                palette.dim()
+            });
+            out.push_str("  ");
             // Remove and Reject ask on their own row, answers included: the
             // chosen one is bright, and ← → move between them.
             if self.screen == Screen::Confirm(choice) {
@@ -1260,16 +1334,22 @@ impl McpMenu {
                 return out;
             }
             out.push_str(choice.label());
-            out.push_str(palette.reset());
             if width >= 56 {
                 pad_to(&mut out, 16);
-                out.push_str(palette.dim());
+                // Remove names the file its question names, so it is that
+                // entry also when both files have the server (`commandOf`,
+                // `menu.zig:88-102@v0.0.21`).
+                let file = match (choice, row.file()) {
+                    (Choice::Remove, File::Profile) => " --global",
+                    (Choice::Remove, File::Project) => " --project",
+                    _ => "",
+                };
                 out.push_str(&ellipsized(
-                    &format!("/mcp {} {}", choice.verb(), command::typed(&row.name)),
+                    &format!("/mcp {}{file} {}", choice.verb(), command::typed(&row.name)),
                     width - 16,
                 ));
-                out.push_str(palette.reset());
             }
+            out.push_str(palette.reset());
             return out;
         }
         let after = at - choices.len();
@@ -1278,15 +1358,21 @@ impl McpMenu {
         }
         if after == 1 {
             let heading = match self.tools_for(row) {
-                Tools::Loading => "loading tools…".to_string(),
+                Tools::Loading => {
+                    return format!(
+                        "  {}{}{}{}",
+                        super::activity::loading_marker(self.phase, palette),
+                        palette.dim(),
+                        ellipsized("loading tools…", width.saturating_sub(4)),
+                        palette.reset()
+                    )
+                }
                 Tools::NeedsLogin => command::AUTH_UNAVAILABLE.to_string(),
                 Tools::NeedsApproval => "its tools show here once you approve it.".to_string(),
                 Tools::Failed(reason) => format!("its tools couldn't load: {reason}"),
                 Tools::Ready(tools) if tools.is_empty() => "it has no tools.".to_string(),
                 Tools::Ready(_) if layout.tools == 0 => "no matching tools.".to_string(),
-                Tools::Ready(_) => {
-                    return list_heading(&format!("Tools {}", layout.tools), width, palette)
-                }
+                Tools::Ready(_) => return list_heading("Tools", width, palette),
             };
             return super::menu_frame::message(&heading, width as u16, palette);
         }
@@ -1295,19 +1381,40 @@ impl McpMenu {
             return String::new();
         };
         let selected = cursor == choices.len() + index;
-        let mut out = String::new();
-        out.push_str(if selected { palette.subtitle() } else { "" });
-        out.push_str(if selected { "\u{203a} " } else { "  " });
-        out.push_str(&ellipsized(&command::safe_within(&tool.name, 4096), 20));
-        out.push_str(palette.reset());
-        pad_to(&mut out, 24);
-        out.push_str(palette.dim());
+        let mut out = String::from(if selected {
+            palette.subtitle()
+        } else {
+            palette.dim()
+        });
+        out.push_str("  ");
+        let names = self.tool_name_width(width);
+        out.push_str(&super::model_menu::middle_ellipsized(
+            &command::safe_within(&tool.name, 4096),
+            names.min(width.saturating_sub(2)),
+        ));
+        let description = 2 + names + 2;
+        pad_to(&mut out, description.min(width));
         out.push_str(&ellipsized(
             &command::safe_within(&tool.description, 4096),
-            width.saturating_sub(24),
+            width.saturating_sub(description),
         ));
         out.push_str(palette.reset());
         out
+    }
+
+    /// The columns of the tools' names: the widest, at least twenty and at
+    /// most half the row, whatever the filter keeps, so typing one never moves
+    /// the descriptions (`toolNameWidth`, `:229-250@v0.0.21`).
+    fn tool_name_width(&self, width: usize) -> usize {
+        let widest = match &self.tools {
+            Tools::Ready(tools) => tools
+                .iter()
+                .map(|tool| cells(&command::safe_within(&tool.name, 4096)))
+                .max()
+                .unwrap_or(0),
+            _ => 0,
+        };
+        widest.min(width.saturating_sub(2) / 2).max(20)
     }
 
     /// The approval's screen (`confirmRow`, presentation `:483-496`): the
@@ -1384,17 +1491,22 @@ impl McpMenu {
             "enter run  esc back",
             "enter esc",
         ];
+        // `in_place_question_hints`, `:958-963@v0.0.21`: the arrows that choose.
+        const IN_PLACE: [&str; 4] = [
+            "\u{2190}\u{2192} choose     enter confirm     esc cancel",
+            "\u{2190}\u{2192} choose  enter confirm  esc cancel",
+            "\u{2190}\u{2192} choose  enter  esc",
+            "\u{2190}\u{2192} enter esc",
+        ];
         let server = || match self.open_row() {
             None => &["esc back"][..],
             Some(row) if self.cursor >= row.choices().len() => &ON_TOOL[..],
             Some(_) => &SERVER[..],
         };
         let variants: &[&str] = match self.screen {
-            Screen::List if self.rows.is_empty() => &EMPTY,
+            Screen::List if self.server_hits.is_empty() => &EMPTY,
             Screen::List => &LIST,
-            // A question asked in place leaves the server's hint line as it
-            // was; the row shows its answers.
-            Screen::Confirm(choice) if choice.asks_on_row() => server(),
+            Screen::Confirm(choice) if choice.asks_on_row() => &IN_PLACE,
             Screen::Confirm(_) => &APPROVE,
             Screen::Server => server(),
         };
@@ -1405,6 +1517,21 @@ impl McpMenu {
             .find(|candidate| cells(candidate) <= width)
             .map(str::to_string)
             .unwrap_or_else(|| ellipsized(variants[variants.len() - 1], width))
+    }
+}
+
+/// How to add a server, which the list says when it has none: one row where
+/// both ways fit, else one each (`addServerRows`, `:481-501@v0.0.21`).
+fn add_ways(width: usize) -> Vec<String> {
+    const WAYS: [&str; 2] = [
+        "add one with /mcp add NAME URL",
+        "or /mcp add NAME -- COMMAND.",
+    ];
+    let whole = WAYS.join(" ");
+    if cells(&whole) + 3 <= width {
+        vec![whole]
+    } else {
+        WAYS.map(String::from).to_vec()
     }
 }
 
@@ -1613,51 +1740,67 @@ fn list_heading(label: &str, width: usize, palette: Palette) -> String {
     )
 }
 
-/// A server's row in the list (`serverListRow`, presentation `:231-260`):
-/// the name, the status at its column, and the file's kind on a screen wide
-/// enough.
-fn list_row(row: &Row, selected: bool, width: usize, palette: Palette) -> String {
-    let show_source = width >= 64;
-    let name_width = (width / 4).clamp(12, 22).min(width.saturating_sub(2));
-    let status_col = (2 + name_width + 2).min(width);
-    let source_col = status_col + 22 + 2;
-    let mut out = String::new();
-    // Like fx's other pickers: dim rows, the selected one bright.
-    out.push_str(if selected {
+/// Where a row's status starts, after its name's column.
+fn status_col(width: usize) -> usize {
+    2 + (width / 4).clamp(12, 22) + 2
+}
+
+/// The width of the status column: 22, or the widest status and its marker as
+/// far as the file's kind after it still fits; under 64 columns the rest of
+/// the row (`statusWidth`, `:503-526@v0.0.21`).
+fn status_width(rows: &[&Row], width: usize) -> usize {
+    let start = status_col(width);
+    if width < 64 {
+        return width.saturating_sub(start);
+    }
+    let widest = rows
+        .iter()
+        .map(|row| cells(&row.status) + if row.loads() { 2 } else { 0 })
+        .max()
+        .unwrap_or(0);
+    widest.min(width.saturating_sub(start + 2 + 7)).max(22)
+}
+
+/// A server's row in the list (`serverListRow`, `:537-582@v0.0.21`): the name,
+/// the status at its column behind the marker of one that loads, and the
+/// file's kind on a screen wide enough. Dim, and the selected one bright.
+fn list_row(
+    row: &Row,
+    selected: bool,
+    width: usize,
+    status_width: usize,
+    phase: u8,
+    palette: Palette,
+) -> String {
+    let style = if selected {
         palette.subtitle()
     } else {
         palette.dim()
-    });
-    out.push_str(&" ".repeat(width.min(2)));
-    out.push_str(&ellipsized(&command::typed(&row.name), name_width));
-    out.push_str(palette.reset());
-    pad_to(&mut out, status_col);
-    // What needs the person stays bright so it stands out among dim rows.
-    out.push_str(if row.bright {
-        palette.hint()
-    } else {
-        palette.dim()
-    });
-    let status_width = if show_source {
-        22
-    } else {
-        width.saturating_sub(status_col)
     };
+    let start = status_col(width).min(width);
+    let mut out = String::from(style);
+    out.push_str(&" ".repeat(width.min(2)));
     out.push_str(&ellipsized(
-        &command::safe_within(&row.status, 4096),
-        status_width,
+        &command::typed(&row.name),
+        (width / 4).clamp(12, 22).min(width.saturating_sub(2)),
     ));
-    out.push_str(palette.reset());
-    if show_source {
-        pad_to(&mut out, source_col);
-        out.push_str(palette.dim());
+    pad_to(&mut out, start);
+    let mut room = status_width;
+    if row.loads() && room >= 2 {
+        out.push_str(&super::activity::loading_marker(phase, palette));
+        out.push_str(style);
+        room -= 2;
+    }
+    out.push_str(&ellipsized(row.fitted_status(room), room));
+    if width >= 64 {
+        pad_to(&mut out, start + status_width + 2);
         out.push_str(if row.source == Source::Workspace {
             "project"
         } else {
             "profile"
         });
-        out.push_str(palette.reset());
     }
+    out.push_str(palette.reset());
     out
 }
 

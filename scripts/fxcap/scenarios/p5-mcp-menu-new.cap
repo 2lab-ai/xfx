@@ -24,7 +24,7 @@ wait 8
 # here it is the full 10 s. The snap is the text once it is up, not a
 # second count 2 s past the 10 (FLAKE-HINT4).
 fx: until shown proj waiting for approval · /mcp
-xfx: until shown proj is waiting for approval
+xfx: until shown proj waiting for approval
 snap startup-settled
 type /mcp
 key Enter

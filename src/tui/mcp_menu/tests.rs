@@ -25,12 +25,29 @@ fn plain(row: &str) -> String {
     out.trim_end().to_string()
 }
 
+/// The menu's rows but the blank one under its title, which is checked here. A
+/// server's screen marks the selected row by its style alone; it is drawn here
+/// with a `›` in the place of its first blank.
 fn drawn(menu: &McpMenu, cols: u16) -> Vec<String> {
     let count = menu.height(cols, MAX_ROWS, 30);
-    menu.rows(cols, count, PALETTE)
+    let mut rows: Vec<String> = menu
+        .rows(cols, count, PALETTE)
         .iter()
-        .map(|row| plain(row))
-        .collect()
+        .map(|row| {
+            let selected = menu.screen() != Screen::List && row.starts_with(PALETTE.subtitle());
+            let row = plain(row);
+            if selected {
+                row.replacen("  ", "\u{203a} ", 1)
+            } else {
+                row
+            }
+        })
+        .collect();
+    let gap = !matches!(menu.screen(), Screen::Confirm(choice) if !choice.asks_on_row());
+    if gap && rows.len() > 1 {
+        assert_eq!(rows.remove(1), "", "a blank row under the title");
+    }
+    rows
 }
 
 fn base(name: &str) -> Row {
@@ -41,7 +58,8 @@ fn base(name: &str) -> Row {
         status: String::new(),
         ready: false,
         attention: false,
-        bright: false,
+        command_missing: false,
+        left_out: None,
         needs_login: false,
         admission: None,
         connection: Connection::Disconnected,
@@ -55,7 +73,7 @@ fn base(name: &str) -> Row {
 
 fn ready(name: &str) -> Row {
     Row {
-        status: "ready, 1 tool".into(),
+        status: "ready \u{b7} 1 tool".into(),
         ready: true,
         connection: Connection::Ready,
         version: Some("2025-03-26".into()),
@@ -83,7 +101,6 @@ fn pending(name: &str) -> Row {
         source: Source::Workspace,
         status: "waiting for approval".into(),
         attention: true,
-        bright: true,
         admission: Some(Admission::Pending),
         target: "/opt/homebrew/bin/bun /scenarios/p5-mcp-stdio.ts".into(),
         entry: entry(
@@ -122,8 +139,8 @@ fn the_list_shows_servers_needing_attention_first() {
             "  Needs attention",
             "  proj                    waiting for approval    project",
             "",
-            "  fixture                 ready, 1 tool           profile",
-            "  remote                  connecting              profile",
+            "  fixture                 ready \u{b7} 1 tool          profile",
+            "  remote                  \u{2022} connecting            profile",
         ]
     );
     assert_eq!(
@@ -166,7 +183,7 @@ fn no_servers_points_to_add_and_its_hint_only_closes() {
         drawn(&one, 120),
         [
             "MCP servers",
-            "  fixture                 ready, 1 tool           profile",
+            "  fixture                 ready \u{b7} 1 tool          profile",
             "  1 config note: /mcp list shows it",
         ]
     );
@@ -181,8 +198,8 @@ fn the_filter_keeps_matching_names_and_says_when_none_match() {
         drawn(&menu, 120),
         [
             "MCP servers",
-            "  fixture                 ready, 1 tool           profile",
-            "  remote                  connecting              profile",
+            "  fixture                 ready \u{b7} 1 tool          profile",
+            "  remote                  \u{2022} connecting            profile",
         ]
     );
     menu.set_filter("PROJ");
@@ -238,9 +255,9 @@ fn a_servers_screen_is_its_facts_its_choices_with_their_commands_and_its_tools()
             "  status    ready",
             "  protocol  2025-03-26",
             "",
-            "\u{203a} Remove        /mcp remove fixture",
+            "\u{203a} Remove        /mcp remove --global fixture",
             "",
-            "  Tools 1",
+            "  Tools",
             "  echo                  Echo text through the legacy MCP fixture",
         ]
     );
@@ -250,7 +267,7 @@ fn a_servers_screen_is_its_facts_its_choices_with_their_commands_and_its_tools()
     );
     menu.press(Key::Down);
     let rows = drawn(&menu, 120);
-    assert_eq!(rows[6], "  Remove        /mcp remove fixture");
+    assert_eq!(rows[6], "  Remove        /mcp remove --global fixture");
     assert_eq!(
         rows[9],
         "\u{203a} echo                  Echo text through the legacy MCP fixture"
@@ -263,12 +280,12 @@ fn a_servers_screen_is_its_facts_its_choices_with_their_commands_and_its_tools()
     // the selection goes back to the first choice.
     menu.set_filter("zzz");
     let rows = drawn(&menu, 120);
-    assert_eq!(rows[6], "\u{203a} Remove        /mcp remove fixture");
+    assert_eq!(rows[6], "\u{203a} Remove        /mcp remove --global fixture");
     assert_eq!(rows[8], "  no matching tools.");
     assert_eq!(rows.len(), 9);
     menu.set_filter("LEGACY");
     let rows = drawn(&menu, 120);
-    assert_eq!(rows[8], "  Tools 1");
+    assert_eq!(rows[8], "  Tools");
     assert!(rows[9].starts_with("\u{203a} echo"), "{rows:?}");
     // Escape goes back to the list, the selection where it was.
     menu.set_filter("");
@@ -290,9 +307,9 @@ fn a_remote_server_still_coming_up_is_loading_its_tools() {
             "remote",
             "  http      http://127.0.0.1:9/mcp",
             "  file      ~/.xfx/mcp.json",
-            "  status    connecting",
+            "  status    \u{2022} connecting",
             "",
-            "\u{203a} Remove        /mcp remove remote",
+            "\u{203a} Remove        /mcp remove --global remote",
             "",
             "  loading tools\u{2026}",
         ]
@@ -302,7 +319,7 @@ fn a_remote_server_still_coming_up_is_loading_its_tools() {
     up.transport = Transport::Http;
     up.target = "http://127.0.0.1:9/mcp".into();
     menu.take(vec![ready("fixture"), up, pending("proj")], 0);
-    assert_eq!(drawn(&menu, 120)[8], "  Tools 1");
+    assert_eq!(drawn(&menu, 120)[8], "  Tools");
 }
 
 #[test]
@@ -345,7 +362,7 @@ fn remove_asks_on_its_own_row_and_only_yes_runs_it() {
     assert_eq!(menu.screen(), Screen::Server);
     assert_eq!(
         drawn(&menu, 120)[5],
-        "\u{203a} Remove        /mcp remove remote"
+        "\u{203a} Remove        /mcp remove --global remote"
     );
     // Escape cancels too.
     menu.press(Key::Enter);
@@ -383,7 +400,7 @@ fn reject_asks_on_its_row_and_approve_keeps_a_screen_that_shows_what_it_trusts()
             "",
             "\u{203a} Approve       /mcp approve proj",
             "  Reject        /mcp reject proj",
-            "  Remove        /mcp remove proj",
+            "  Remove        /mcp remove --project proj",
             "",
             "  its tools show here once you approve it.",
         ]
@@ -629,9 +646,9 @@ fn an_approved_server_offers_reject_and_remove_and_its_tools_load() {
             "  protocol  2025-03-26",
             "",
             "\u{203a} Reject        /mcp reject proj",
-            "  Remove        /mcp remove proj",
+            "  Remove        /mcp remove --project proj",
             "",
-            "  Tools 1",
+            "  Tools",
             "  echo                  Echo text through the legacy MCP fixture",
         ]
     );
@@ -639,13 +656,12 @@ fn an_approved_server_offers_reject_and_remove_and_its_tools_load() {
     rejected.admission = Some(Admission::Rejected);
     rejected.status = "rejected".into();
     rejected.attention = false;
-    rejected.bright = false;
     rejected.found = Found::Held("the project server was rejected".into());
     menu.take(vec![ready("fixture"), connecting("remote"), rejected], 0);
     let rows = drawn(&menu, 120);
     assert_eq!(rows[3], "  status    rejected");
     assert_eq!(rows[5], "\u{203a} Approve       /mcp approve proj");
-    assert_eq!(rows[6], "  Remove        /mcp remove proj");
+    assert_eq!(rows[6], "  Remove        /mcp remove --project proj");
     assert_eq!(
         rows[9],
         "  echo                  Echo text through the legacy MCP fixture"
@@ -676,7 +692,7 @@ fn a_narrow_screen_drops_the_source_column_then_the_commands() {
             "  Needs attention",
             "  proj             waiting for approval",
             "",
-            "  fixture          ready, 1 tool",
+            "  fixture          ready \u{b7} 1 tool",
             "  remote           connecting",
         ]
     );
@@ -687,7 +703,7 @@ fn a_narrow_screen_drops_the_source_column_then_the_commands() {
             "  Needs attention",
             "  proj          waiting for approval",
             "",
-            "  fixture       ready, 1 tool",
+            "  fixture       ready \u{b7} 1 tool",
             "  remote        connecting",
         ]
     );
@@ -701,7 +717,7 @@ fn a_narrow_screen_drops_the_source_column_then_the_commands() {
     server.press(Key::Enter);
     assert_eq!(
         drawn(&server, 60)[6],
-        "\u{203a} Remove        /mcp remove fixture"
+        "\u{203a} Remove        /mcp remove --global fixture"
     );
     assert_eq!(drawn(&server, 52)[6], "\u{203a} Remove");
     for cols in [20u16, 40, 52, 60, 64, 120] {
@@ -837,7 +853,6 @@ fn a_server_that_needs_a_login_says_sign_in_is_unavailable_and_offers_no_login()
     login.needs_login = true;
     login.status = "needs login".into();
     login.attention = true;
-    login.bright = true;
     login.error = Some("it needs a login".into());
     login.found = Found::NeedsLogin;
     let mut menu = McpMenu::open(vec![login], 0, Instant::now());
@@ -850,7 +865,7 @@ fn a_server_that_needs_a_login_says_sign_in_is_unavailable_and_offers_no_login()
             "  file      ~/.xfx/mcp.json",
             "  status    needs login",
             "",
-            "\u{203a} Remove        /mcp remove linear",
+            "\u{203a} Remove        /mcp remove --global linear",
             "",
             "  Interactive MCP authentication is unavailable here.",
         ]

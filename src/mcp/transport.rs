@@ -96,14 +96,45 @@ pub type NotificationSink = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// One connection to one server.
 pub trait Transport: Send + Sync {
-    /// Sends `method` with `params` and waits for the answer's `result`.
+    /// Sends `method` with `params` and waits for its answer: the message's
+    /// raw text, and the era it was asked in.
+    fn ask(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        cancel: Option<&CancelToken>,
+    ) -> Result<(String, WireEra), McpError>;
+    /// [`Self::ask`], for the answer's `result`.
     fn request(
         &self,
         method: &str,
         params: Value,
         timeout: Duration,
         cancel: Option<&CancelToken>,
-    ) -> Result<Value, McpError>;
+    ) -> Result<Value, McpError> {
+        let (text, era) = self.ask(method, params, timeout, cancel)?;
+        answer_in(&text, era)
+    }
+    /// [`Self::ask`], for the answer's `result` as the server wrote it: what a
+    /// list is read from, since a value has lost its escapes and its fields
+    /// written twice.
+    fn request_raw(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        cancel: Option<&CancelToken>,
+    ) -> Result<String, McpError> {
+        let (text, era) = self.ask(method, params, timeout, cancel)?;
+        complete_in(&text, era)?;
+        let [result, error] = wire::object_fields(&text, ["result", "error"])
+            .map_err(|_| McpError::Named("McpInvalidJson"))?;
+        match (result, error) {
+            (Some(result), None) => Ok(result.to_string()),
+            _ => answer_in(&text, era).and(Err(McpError::Named("McpInvalidResult"))),
+        }
+    }
     /// Sends a notification, which has no answer; given up on once `cancel`
     /// is set.
     fn notify(
@@ -229,10 +260,10 @@ fn notification_frame(method: &str, params: Option<Value>) -> Value {
     Value::Object(frame)
 }
 
-/// The `result` of an answer's raw text in `era`: a 2026 result must be
-/// complete (`ResultKind`, `wire.zig:52-60@481104fd`) -- one that asks for
-/// input xfx cannot give, or of a kind it does not know, is not an answer.
-fn answer_in(text: &str, era: WireEra) -> Result<Value, McpError> {
+/// Refuses a 2026 result that is not complete (`ResultKind`,
+/// `wire.zig:52-60@481104fd`): one that asks for input xfx cannot give, or of a
+/// kind it does not know, is not an answer.
+fn complete_in(text: &str, era: WireEra) -> Result<(), McpError> {
     if let WireEra::Modern(_) = era {
         if let Ok(wire::Message::Response(wire::Response {
             body: wire::Body::Result { kind, .. },
@@ -246,10 +277,31 @@ fn answer_in(text: &str, era: WireEra) -> Result<Value, McpError> {
             }
         }
     }
-    let frame =
-        serde_json::from_str::<Value>(text).map_err(|_| McpError::Named("McpInvalidJson"))?;
-    answer(frame)
+    Ok(())
 }
+
+/// The `result` of an answer's raw text in `era`. One nested past
+/// [`wire::MAX_VALUE_DEPTH`] is refused before it is built; the message is one
+/// level around it. An error so deep is deep in its `data`, which is not kept.
+fn answer_in(text: &str, era: WireEra) -> Result<Value, McpError> {
+    complete_in(text, era)?;
+    if wire::nested_past(text, wire::MAX_VALUE_DEPTH + 1) {
+        return Err(match wire::decode(text) {
+            Ok(wire::Message::Response(wire::Response {
+                body: wire::Body::Failure(failure),
+                ..
+            })) => McpError::Protocol {
+                code: failure.code,
+                message: wire::decode_string(failure.message).unwrap_or_default(),
+            },
+            _ => McpError::Named(TOO_DEEP),
+        });
+    }
+    answer(wire::value(text).ok_or(McpError::Named("McpInvalidJson"))?)
+}
+
+/// The error of an answer nested deeper than xfx builds.
+pub const TOO_DEEP: &str = "McpNestingTooDeep";
 
 /// The `result` of an answer, or the server's error.
 pub fn answer(frame: Value) -> Result<Value, McpError> {
@@ -387,8 +439,15 @@ impl StdioTransport {
             use std::os::unix::process::CommandExt;
             builder.process_group(0);
         }
-        let mut child =
-            crate::process::spawn(&mut builder).map_err(|_| McpError::Named("McpSpawnFailed"))?;
+        let mut child = crate::process::spawn(&mut builder).map_err(|err| {
+            // Not there, or not a program this user may run: no wait mends it.
+            McpError::Named(match err.kind() {
+                ErrorKind::NotFound | ErrorKind::PermissionDenied | ErrorKind::NotADirectory => {
+                    "McpCommandNotFound"
+                }
+                _ => "McpSpawnFailed",
+            })
+        })?;
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();
         let stderr_pipe = child.stderr.take();
@@ -990,13 +1049,13 @@ impl Reader {
 }
 
 impl Transport for StdioTransport {
-    fn request(
+    fn ask(
         &self,
         method: &str,
         params: Value,
         timeout: Duration,
         cancel: Option<&CancelToken>,
-    ) -> Result<Value, McpError> {
+    ) -> Result<(String, WireEra), McpError> {
         if !self.alive() {
             return Err(McpError::Named("McpConnectionClosed"));
         }
@@ -1020,7 +1079,7 @@ impl Transport for StdioTransport {
             return Err(err);
         }
         match self.wait_for(id, &receiver, deadline, cancel, true)? {
-            Incoming::Line(text) => answer_in(&text, era),
+            Incoming::Line(text) => Ok((text, era)),
             // fx fails the request with the line it refused, as -32600
             // (`onRefusedLine`, `src/mcp/server.zig:784-789@481104fd`).
             Incoming::Refused(why, line) => Err(McpError::Protocol {
@@ -1639,13 +1698,13 @@ impl HttpTransport {
 }
 
 impl Transport for HttpTransport {
-    fn request(
+    fn ask(
         &self,
         method: &str,
         params: Value,
         timeout: Duration,
         cancel: Option<&CancelToken>,
-    ) -> Result<Value, McpError> {
+    ) -> Result<(String, WireEra), McpError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let era = *self.era.lock().unwrap_or_else(PoisonError::into_inner);
         let params = with_meta(params, &era.meta(), id);
@@ -1658,7 +1717,7 @@ impl Transport for HttpTransport {
                 cancel,
             )
             .and_then(|reply| match reply {
-                HttpReply::Frame(Some(text)) => answer_in(&text, era),
+                HttpReply::Frame(Some(text)) => Ok((text, era)),
                 HttpReply::Frame(None) => Err(McpError::Named("McpNoResult")),
                 HttpReply::Reply(_) => Err(McpError::Named("McpNoResult")),
             });

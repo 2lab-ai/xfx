@@ -2352,7 +2352,7 @@ fn a_config_reload_does_not_start_a_failed_server_again_and_nothing_else_does() 
     runtime.run(Job::Command("reload".into()));
     assert_eq!(
         notices(&runtime),
-        ["/mcp reload is gone: xfx reloads after add, remove, approve, and reject."]
+        ["/mcp reload is gone: xfx loads MCP config changes at your next prompt or /mcp command."]
     );
     assert_eq!(tries(), 8, "a verb that is gone started a server");
     assert_eq!(settled(&runtime, "broken").status(), Status::Failed);
@@ -3442,5 +3442,435 @@ fn a_rule_stays_with_its_tool_when_another_server_could_spell_the_same_name() {
     let asks = json!({"mcp_*": "allow", "mcp_a_b_c": "ask"});
     assert!(!run(asks.clone(), PermissionMode::Ask, &first).ok);
     assert!(run(asks, PermissionMode::Ask, "mcp_other_x").ok);
+    runtime.shutdown();
+}
+
+/// What `/mcp <line>` says.
+fn said(runtime: &Arc<McpRuntime>, line: &str) -> String {
+    notices(runtime);
+    bounded_run(runtime, Job::Command(line.into()));
+    notices(runtime).join("\n")
+}
+
+#[test]
+fn a_tool_that_cannot_be_used_is_left_out_with_its_reason_and_the_rest_are_kept() {
+    // One schema nested past any limit used to end the server's start, and a
+    // tool with no usable definition vanished without a word.
+    let home = Home::new();
+    let deep = format!("{}0{}", r#"{"a":"#.repeat(300), "}".repeat(300));
+    let list = format!(
+        r#"[{},{{"name":"deep","inputSchema":{{"type":"object","a":{deep}}}}}]"#,
+        tool_text("good")
+    );
+    config::add_profile_server(&home.profile(), listing_server("s", &list)).expect("saved");
+    let mixed = format!(
+        r#"[{},{},{{"name":"bare"}}]"#,
+        tool_text("good"),
+        tool_text("good")
+    );
+    config::add_profile_server(&home.profile(), listing_server("m", &mixed)).expect("saved");
+    let runtime = home.runtime();
+    runtime.start_and_wait(WAIT);
+    for (name, left_out) in [
+        ("s", "1 tool: a limit on size or nesting is passed"),
+        ("m", "2 tools: more than one reason"),
+    ] {
+        let view = settled(&runtime, name);
+        assert_eq!(view.status(), Status::Ready, "{view:?}");
+        assert_eq!(view.tool_count, Some(1));
+        let shown = said(&runtime, &format!("show {name}"));
+        let status = shown.find("  status ").expect("its status");
+        let left = shown
+            .find(&format!("\n  left out   {left_out}\n"))
+            .unwrap_or_else(|| panic!("{shown}"));
+        assert!(
+            status < left && left < shown.find("  version").unwrap(),
+            "{shown}"
+        );
+        assert!(shown.contains("  tools      1\n"), "{shown}");
+    }
+    runtime.shutdown();
+}
+
+#[test]
+fn an_answer_nested_past_what_xfx_builds_is_refused_in_words_and_one_at_the_limit_is_read() {
+    // `max_server_json_depth`, 128 levels of the result
+    // (`server_json_depth.zig:24`, `tool_result.zig:84-90@v0.0.21`).
+    let home = Home::new();
+    // The result is a level, and `structuredContent`'s the rest.
+    let answer = |levels: usize| {
+        format!(
+            r#""result":{{"content":[],"structuredContent":{}0{}}}"#,
+            r#"{"a":"#.repeat(levels - 1),
+            "}".repeat(levels - 1)
+        )
+    };
+    for (name, levels) in [("at", 128), ("past", 129)] {
+        config::add_profile_server(
+            &home.profile(),
+            answering_server(&home, name, &answer(levels)),
+        )
+        .expect("saved");
+    }
+    let runtime = home.runtime();
+    runtime.start_and_wait(WAIT);
+    let context = context(&home, &runtime, PermissionMode::Yolo, RuleSet::default());
+    let ask = |server: &str| {
+        assert_eq!(settled(&runtime, server).status(), Status::Ready);
+        let name = format!("mcp_{server}_echo");
+        assert!(crate::tools::mcp::select_unselected(&context, &name));
+        call(&context, &name, json!({"text": "hi"}))
+    };
+    let at = ask("at");
+    assert!(at.ok, "{}", at.output);
+    let past = ask("past");
+    assert!(!past.ok);
+    assert_eq!(
+        past.output,
+        "MCP protocol failure: the server's reply is nested deeper than xfx accepts (128 levels)"
+    );
+    runtime.shutdown();
+}
+
+/// A schedule whose first wait outlasts any case: a server tried twice by
+/// itself never settles.
+const NEVER_AGAIN: Retry = Retry {
+    attempts: 8,
+    first: Duration::from_secs(3600),
+    cap: Duration::from_secs(3600),
+};
+
+#[test]
+fn a_server_whose_command_is_missing_is_said_at_once_and_started_by_the_call_that_needs_it() {
+    let home = Home::new();
+    let program = home.dir.path().join("server");
+    let mut server = ServerConfig::local("gone", &program.to_string_lossy(), &[]);
+    server.env = vec![("FIXTURE".into(), fixture().to_string_lossy().into_owned())];
+    config::add_profile_server(&home.profile(), server).expect("saved");
+    config::add_profile_server(
+        &home.profile(),
+        ServerConfig::local("bare", "xfx-no-such-program", &[]),
+    )
+    .expect("saved");
+    let runtime = home.runtime();
+    runtime.set_retry(NEVER_AGAIN);
+    runtime.start_and_wait(WAIT);
+    for name in ["gone", "bare"] {
+        let view = settled(&runtime, name);
+        assert_eq!(view.status(), Status::Failed);
+        assert_eq!(view.failure.as_deref(), Some("command not found"));
+        assert!(view.command_missing, "{view:?}");
+    }
+    let listed = said(&runtime, "list");
+    assert!(listed.contains("failed · command not found"), "{listed}");
+    let context = context(&home, &runtime, PermissionMode::Yolo, RuleSet::default());
+    let select = || crate::tools::mcp::select_unselected(&context, "mcp_gone_echo");
+    assert!(!select(), "a tool of a server that is not there");
+    // Installed since: the next call that names it starts it.
+    std::fs::write(&program, "#!/bin/sh\nexec /bin/sh \"$FIXTURE\"\n").unwrap();
+    std::fs::set_permissions(
+        &program,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    assert!(select(), "{:?}", runtime.views());
+    let result = call(&context, "mcp_gone_echo", json!({"text": "hi"}));
+    assert!(result.ok, "{}", result.output);
+    assert!(!settled(&runtime, "gone").command_missing);
+    runtime.shutdown();
+}
+
+/// A fixture server that writes a line to the first path at each start, and
+/// exits at once until the second exists.
+fn needing_server(home: &Home) -> (PathBuf, PathBuf) {
+    let (starts, need) = (home.dir.path().join("starts"), home.dir.path().join("need"));
+    config::add_profile_server(
+        &home.profile(),
+        ServerConfig::local(
+            "flaky",
+            "/bin/sh",
+            &[
+                "-c".into(),
+                "echo started >> \"$1\"; [ -e \"$2\" ] || exit 3; exec /bin/sh \"$3\"".into(),
+                "sh".into(),
+                starts.to_string_lossy().into_owned(),
+                need.to_string_lossy().into_owned(),
+                fixture().to_string_lossy().into_owned(),
+            ],
+        ),
+    )
+    .expect("saved");
+    (starts, need)
+}
+
+#[test]
+fn a_server_that_gave_up_gets_one_more_try_for_each_call_search_and_show_that_names_it() {
+    // `rejoin`, `src/mcp/core/engine.zig:352-361`, `:721-746@v0.0.21`.
+    let home = Home::new();
+    let (starts, need) = needing_server(&home);
+    let runtime = home.runtime();
+    runtime.start_and_wait(WAIT);
+    assert_eq!(settled(&runtime, "flaky").status(), Status::Failed);
+    let started = || std::fs::read_to_string(&starts).unwrap().lines().count();
+    assert_eq!(started(), 8);
+    let rules = RuleSet::parse(&json!({"mcp_flaky_denied": "deny"})).expect("rules");
+    let context = context(&home, &runtime, PermissionMode::Yolo, rules);
+    let select = |name: &str| crate::tools::mcp::select_unselected(&context, name);
+    // Looking at it starts nothing, nor does a call that is not about it or
+    // that a rule refuses.
+    for _ in 0..3 {
+        let _ = (runtime.views(), runtime.tools());
+        said(&runtime, "list");
+    }
+    assert!(!select("mcp_other_echo") && !select("mcp_flaky_denied"));
+    let search = json!({"query": "echo"});
+    call(&context, "capability_search", search);
+    assert_eq!(started(), 8);
+    // One each, and no loop after it.
+    assert!(!select("mcp_flaky_echo"));
+    assert_eq!(started(), 9);
+    let result = call(
+        &context,
+        "mcp_select_tool",
+        json!({"name": "mcp_flaky_echo"}),
+    );
+    assert!(!result.ok);
+    assert_eq!(started(), 10);
+    let search = json!({"query": "echo", "server": "flaky"});
+    let result = call(&context, "capability_search", search.clone());
+    assert!(
+        result.output.contains("exited with code 3"),
+        "{}",
+        result.output
+    );
+    assert_eq!(started(), 11);
+    let shown = said(&runtime, "show flaky");
+    assert!(shown.contains("  status     failed\n"), "{shown}");
+    assert_eq!(started(), 12);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        (started(), settled(&runtime, "flaky").status()),
+        (12, Status::Failed)
+    );
+    std::fs::write(&need, "").unwrap();
+    let result = call(&context, "capability_search", search);
+    assert!(
+        result.output.contains("mcp_flaky_echo"),
+        "{}",
+        result.output
+    );
+    assert_eq!(started(), 13);
+    assert!(call(&context, "mcp_flaky_echo", json!({"text": "hi"})).ok);
+    assert_eq!(started(), 13);
+    runtime.shutdown();
+}
+
+#[test]
+fn a_server_that_went_down_is_started_once_for_each_call_and_never_with_a_limit_of_none() {
+    let home = Home::new();
+    let (starts, need) = needing_server(&home);
+    std::fs::write(&need, "").unwrap();
+    let mut never = fixture_server("never");
+    never.restart_limit = 0;
+    config::add_profile_server(&home.profile(), never).expect("saved");
+    let runtime = home.runtime();
+    runtime.start_and_wait(WAIT);
+    for name in ["flaky", "never"] {
+        assert_eq!(settled(&runtime, name).status(), Status::Ready);
+    }
+    let started = || std::fs::read_to_string(&starts).unwrap().lines().count();
+    let echo = |server: &str| {
+        runtime.call_tool(&format!("mcp_{server}_echo"), json!({"text": "hi"}), None)
+    };
+    for name in ["flaky", "never"] {
+        runtime.hang_up(name);
+    }
+    std::fs::remove_file(&need).unwrap();
+    // The default limit is one restart, spent by the first call; each call
+    // after it still gets a try of its own.
+    for tries in 2..5 {
+        let failed = echo("flaky").map(|_| ()).expect_err("it exits at once");
+        assert!(
+            matches!(&failed, super::McpError::Restart(why) if why.contains("code 3")),
+            "{failed:?}"
+        );
+        assert_eq!(started(), tries);
+    }
+    std::fs::write(&need, "").unwrap();
+    assert!(echo("flaky").is_ok());
+    assert_eq!(started(), 5);
+    assert!(echo("never").is_err());
+    assert_eq!(settled(&runtime, "never").status(), Status::Failed);
+    runtime.shutdown();
+}
+
+#[test]
+fn a_call_whose_own_try_hangs_ends_when_its_turn_is_cancelled() {
+    // Esc in a call that started a server which never answers: the call ends
+    // now, not when the start times out.
+    let home = Home::new();
+    let once = home.dir.path().join("once");
+    config::add_profile_server(
+        &home.profile(),
+        ServerConfig::local(
+            "s",
+            "/bin/sh",
+            &[
+                "-c".into(),
+                "if [ -e \"$1\" ]; then exec sleep 300; fi; : > \"$1\"; exec /bin/sh \"$2\"".into(),
+                "sh".into(),
+                once.to_string_lossy().into_owned(),
+                fixture().to_string_lossy().into_owned(),
+            ],
+        ),
+    )
+    .expect("saved");
+    let runtime = home.runtime();
+    runtime.start_and_wait(WAIT);
+    assert_eq!(settled(&runtime, "s").status(), Status::Ready);
+    runtime.hang_up("s");
+    let cancel = crate::gateway::CancelToken::new();
+    let call = {
+        let (runtime, cancel) = (Arc::clone(&runtime), cancel.clone());
+        in_thread(move || {
+            runtime
+                .call_tool("mcp_s_echo", json!({"text": "hi"}), Some(&cancel))
+                .map(|_| ())
+        })
+    };
+    let deadline = Instant::now() + WAIT;
+    while runtime.views()[0].connection != Connection::Connecting {
+        assert!(Instant::now() < deadline, "its try never began");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    cancel.cancel();
+    let result = call
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the cancelled call kept waiting");
+    assert_eq!(result, Err(super::McpError::Named("Cancelled")));
+    runtime.shutdown();
+}
+
+/// Writes `text` over the project's `.mcp.json`, as an editor, a pull or the
+/// model's shell does.
+fn write_project(home: &Home, text: &Value) {
+    std::fs::write(
+        home.workspace().join(config::WORKSPACE_FILE),
+        text.to_string(),
+    )
+    .expect("the project's file");
+}
+
+fn names_of(runtime: &McpRuntime) -> Vec<String> {
+    runtime.views().into_iter().map(|view| view.name).collect()
+}
+
+#[test]
+fn a_change_made_outside_is_in_force_at_the_next_look_and_a_broken_file_is_said_once() {
+    // `refreshHost`, `src/core/app/app_mcp_runtime.zig:201-256@v0.0.21`.
+    let home = Home::new();
+    let log = home.dir.path().join("kept");
+    config::add_profile_server(&home.profile(), logged_server("kept", &log, "")).expect("saved");
+    let runtime = home.runtime();
+    runtime.start_and_wait(WAIT);
+    assert_eq!(settled(&runtime, "kept").status(), Status::Ready);
+    let pid = pid_in(&log);
+    let loads = || runtime.generation();
+    let first = loads();
+    runtime.refresh();
+    assert_eq!(loads(), first, "nothing changed, and it loaded again");
+    // Another xfx's `/mcp add`: this session has it, and the server that was
+    // there keeps running as it is.
+    config::add_profile_server(&home.profile(), fixture_server("late")).expect("saved");
+    assert_eq!(names_of(&runtime), ["kept"]);
+    runtime.refresh();
+    assert_eq!(names_of(&runtime), ["kept", "late"]);
+    assert_eq!(settled(&runtime, "late").status(), Status::Ready);
+    assert_eq!(pid_in(&log), pid);
+    assert_eq!(notices(&runtime), Vec::<String>::new());
+    // A file caught half written: the servers stay, and it is said once.
+    let whole = std::fs::read_to_string(home.profile()).unwrap();
+    std::fs::write(home.profile(), &whole[..whole.len() / 2]).unwrap();
+    for _ in 0..3 {
+        runtime.refresh();
+    }
+    assert_eq!(
+        notices(&runtime),
+        ["The MCP config changed, but xfx couldn't load it: ~/.xfx/mcp.json isn't valid JSON. Your current servers are still active."]
+    );
+    assert_eq!(names_of(&runtime), ["kept", "late"]);
+    std::fs::write(home.profile(), whole).unwrap();
+    // `list` and `show` look too.
+    config::remove_profile_server(&home.profile(), "late").expect("removed");
+    let listed = said(&runtime, "list");
+    assert!(listed.contains("kept") && !listed.contains("late"), "{listed}");
+    assert!(running(pid));
+    // Settings that say nothing of these servers are not a change.
+    let before = loads();
+    std::fs::write(home.settings(), r#"{"theme":"dark"}"#).unwrap();
+    runtime.refresh();
+    assert_eq!(loads(), before);
+    runtime.shutdown();
+}
+
+#[test]
+fn a_project_entry_rewritten_outside_stops_and_is_never_approved_before_it_was_said() {
+    // The approval is for the entry the person saw (`Choices::admission`).
+    // What a reload picks up by itself must not let a typed `approve` be for
+    // another one: the model's shell can write `.mcp.json` during a turn.
+    let home = Home::new();
+    let entry = |mark: &str| {
+        let script = format!(
+            "echo $$ > \"{}\"; exec /bin/sh \"{}\"",
+            home.dir.path().join(mark).display(),
+            fixture().display()
+        );
+        json!({"mcpServers": {"proj": {"command": "/bin/sh", "args": ["-c", script]}}})
+    };
+    let mark = |mark: &str| home.dir.path().join(mark);
+    write_project(&home, &entry("first"));
+    let runtime = home.runtime();
+    runtime.start_and_wait(WAIT);
+    assert_eq!(settled(&runtime, "proj").connection, Connection::Disabled);
+    assert!(said(&runtime, "approve proj").starts_with("Approved proj, which runs: "));
+    assert_eq!(settled(&runtime, "proj").status(), Status::Ready);
+    let pid = pid_written(&mark("first"));
+
+    write_project(&home, &entry("second"));
+    runtime.refresh();
+    let view = settled(&runtime, "proj");
+    assert_eq!(view.admission, Some(config::Admission::Pending), "{view:?}");
+    let deadline = Instant::now() + WAIT;
+    while running(pid) || group_left(pid) {
+        assert!(Instant::now() < deadline, "the old process outlived its entry");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // The first answer says what it is now and approves nothing; the second
+    // is about what was said.
+    for line in ["approve proj", "approve --all"] {
+        write_project(&home, &entry(if line.ends_with("all") { "third" } else { "second" }));
+        runtime.refresh();
+        let refused = said(&runtime, line);
+        assert!(
+            refused.starts_with("Nothing was approved: proj changed in .mcp.json while xfx was running.")
+                && refused.contains("proj, which runs: /bin/sh -c "),
+            "{refused}"
+        );
+        assert_eq!(
+            settled(&runtime, "proj").admission,
+            Some(config::Admission::Pending)
+        );
+    }
+    assert!(!mark("second").exists() && !mark("third").exists());
+    assert!(said(&runtime, "approve --all").starts_with("Approved proj, which runs: "));
+    assert_eq!(settled(&runtime, "proj").status(), Status::Ready);
+    assert!(mark("third").exists() && !mark("second").exists());
+    // A choice another xfx saved is a change too.
+    std::fs::write(home.settings(), "{}").unwrap();
+    runtime.refresh();
+    assert_eq!(
+        settled(&runtime, "proj").admission,
+        Some(config::Admission::Pending)
+    );
     runtime.shutdown();
 }

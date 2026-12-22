@@ -28,10 +28,20 @@
 //! fx's `p5-mcp-failed` capture is still silent at 84 s and says
 //! `bad failed · /mcp` at 100 s (`.prd/tui-phase5/receipts/mcp-status/`). A
 //! server whose failure no try can change -- it needs a sign-in, a variable
-//! that is not set, a transport xfx does not connect -- fails at once
-//! ([`worth_retrying`]). Why it is down is said in fx's words, with how a
+//! that is not set, a transport xfx does not connect -- or whose command names
+//! no program xfx can run fails at once ([`worth_retrying`]). Why it is down is said in fx's words, with how a
 //! stdio server's process ended and its last stderr lines
 //! ([`failure_words`]).
+//!
+//! # One more try
+//!
+//! A server that gave up, or that went down after it was ready, is started
+//! once more by each call that needs it -- a tool of it, a search that names
+//! it, `/mcp show` -- which waits for that try and fails with it
+//! ([`McpRuntime::transport`]; `Gate.rejoin`, `src/mcp/core/engine.zig:352-361
+//! @v0.0.21`). Never by looking: the menu and the status line read the servers
+//! four times a second. One whose failure is the person's to mend gets none,
+//! nor does one configured with a `restart_limit` of 0.
 //!
 //! # Reloading
 //!
@@ -43,8 +53,15 @@
 //! fresh, once the old one of its name is stopped. The new set is in force at
 //! once, and the reload says nothing: what the servers do next is the status
 //! line's and `/mcp`'s to show. Only a configuration that cannot be read again
-//! is told, in one warning (`collectMcpHostFacts`,
-//! `src/core/app/app_commands.zig:340-345@481104fd`).
+//! is told, in one warning (`pushReloadFailure`,
+//! `src/core/app/app_mcp_runtime.zig:368-371@v0.0.21`).
+//!
+//! A change made outside the session -- another xfx, an editor, a pull -- is
+//! looked for when a turn starts and when `/mcp` shows the servers
+//! ([`McpRuntime::refresh`]), so a turn keeps the servers it started with. An
+//! approval is still for the entry the person saw: a rewritten one stops and
+//! waits, and a typed `approve` says what it runs now before it takes it
+//! ([`McpRuntime::take_rewritten`]).
 //!
 //! # Commands are answered in order
 //!
@@ -58,7 +75,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
@@ -67,6 +84,7 @@ use super::config::{
     self, Admission, Choices, ServerConfig, Source, Transport as Kind, TrustAction,
 };
 use super::era::{self, Meta};
+use super::listed::{Dropped, ToolList};
 use super::transport::{Exit, HttpTransport, Reply, StdioTransport, Transport, WireEra};
 use super::{names::ToolNames, wire, McpError};
 use crate::gateway::CancelToken;
@@ -122,25 +140,24 @@ const STOP_WAIT: Duration = Duration::from_secs(20);
 /// A try under way ([`Live::opening`]), from before it starts a process
 /// until it has published that process or closed it: marked when it begins
 /// and cleared, with whoever waits on it told, however it ends.
-struct Opening<'a>(&'a Server);
+struct Opening(Arc<Server>);
 
-impl<'a> Opening<'a> {
+impl Opening {
     /// Marks a try on `server`, unless it was stopped or another try is
     /// under way (a call's restart beside another): one try at a time owns
     /// the server's process.
-    fn begin(server: &'a Server) -> Option<Self> {
+    fn begin(server: &Arc<Server>) -> Option<Self> {
         Self::claim(server, &mut server.live())
     }
 
     /// [`Self::begin`] under a lock the caller already holds, so what it
-    /// decided under that lock -- a restart's credit -- and the try are one
-    /// step.
-    fn claim(server: &'a Server, live: &mut Live) -> Option<Self> {
+    /// decided under that lock and the try are one step.
+    fn claim(server: &Arc<Server>, live: &mut Live) -> Option<Self> {
         if server.stopped.load(Ordering::Acquire) || live.opening || live.starting.is_some() {
             return None;
         }
         live.opening = true;
-        Some(Self(server))
+        Some(Self(Arc::clone(server)))
     }
 }
 
@@ -164,12 +181,17 @@ pub(crate) enum Hold {
 #[cfg(all(test, feature = "fault-injection"))]
 type HoldHook = Arc<dyn Fn(Hold) + Send + Sync>;
 
-impl Drop for Opening<'_> {
+impl Drop for Opening {
     fn drop(&mut self) {
         self.0.live().opening = false;
         self.0.opened.notify_all();
     }
 }
+
+/// How long a turn or a `/mcp` waits for a changed configuration to be in
+/// force (`mcp_reload_wait_ms`, `src/core/session/submission_state.zig@v0.0.21`).
+/// It is once the files are read; stopping what it dropped goes on after.
+const REFRESH_WAIT: Duration = Duration::from_secs(5);
 
 /// How long a server's wait between tries sleeps at a time, looking at
 /// whether it was stopped in between: a reload or `/quit` never waits out a
@@ -256,7 +278,14 @@ pub struct ServerView {
     pub tools_held: usize,
     /// What its feature lists held when last read.
     pub listed: Listed,
+    /// The tools of its list that were left out, by reason.
+    pub dropped: Dropped,
     pub failure: Option<String>,
+    /// It failed because its command names no program xfx can run.
+    pub command_missing: bool,
+    /// It is being tried again, and no try has made it ready yet
+    /// (`noteKeepsFailing`, `src/core/mcp_host/runtime.zig:292-311@v0.0.21`).
+    pub keeps_failing: bool,
     /// For a project server not approved as it stands -- pending or
     /// rejected, so never expanded -- what approving it would let run or
     /// reach, and the digest an approval of what was drawn is for.
@@ -410,6 +439,9 @@ pub enum Job {
     /// as a flag (`--help`) is a name -- said only if it warns
     /// ([`super::command::remove_chosen`]).
     Remove { name: String, file: config::File },
+    /// `/mcp`'s menu opened: a change made outside the session
+    /// ([`McpRuntime::refresh`]).
+    Refresh,
 }
 
 /// A server's live half.
@@ -431,12 +463,25 @@ struct Live {
     instructions: Option<String>,
     capabilities: Capabilities,
     tools: Vec<McpTool>,
+    dropped: Dropped,
     /// How many resources, resource templates and prompts the server listed
     /// the last time anything asked, on this connection; `None` until then
     /// (upstream's feature catalogs, `catalog_state.zig:36-66`).
     listed: Listed,
-    /// Restarts spent since the last good start.
-    restarts: u8,
+    /// What the last try failed of, until one succeeds.
+    cause: Option<McpError>,
+    /// Whether it was ever ready.
+    ready_once: bool,
+}
+
+impl Live {
+    /// A try ended with `failed`, and no other is on its way.
+    fn down(&mut self, failed: Failed) {
+        self.connection = Connection::Failed;
+        self.needs_auth = failed.error == McpError::Named("McpAuthenticationRequired");
+        self.failure = Some(failed.words);
+        self.cause = Some(failed.error);
+    }
 }
 
 /// What a server's feature lists held when they were last read.
@@ -510,8 +555,10 @@ impl Server {
                 instructions: None,
                 capabilities: Capabilities::default(),
                 tools: Vec::new(),
+                dropped: Dropped::default(),
                 listed: Listed::default(),
-                restarts: 0,
+                cause: None,
+                ready_once: false,
             }),
             stopped: AtomicBool::new(false),
             claimed: AtomicBool::new(false),
@@ -566,6 +613,12 @@ impl Server {
             tool_count: (connection == Connection::Ready).then_some(live.tools.len()),
             tools_held: live.tools.len(),
             listed: live.listed,
+            dropped: live.dropped,
+            command_missing: connection == Connection::Failed
+                && live.cause == Some(McpError::Named(COMMAND_MISSING)),
+            keeps_failing: matches!(connection, Connection::Connecting | Connection::Retrying)
+                && live.cause.is_some()
+                && !live.ready_once,
             // Why it is down, while it is: a server coming up again, or back,
             // has no failure to explain (`publish`, `vercel-labs/fx@481104fd
             // src/core/mcp_host/runtime.zig:1873-1877`).
@@ -589,6 +642,12 @@ impl Server {
         } else {
             Vec::new()
         }
+    }
+
+    /// The tools of its last list, whatever became of it since: what a call
+    /// can name.
+    fn known_tools(&self) -> Vec<McpTool> {
+        self.live().tools.clone()
     }
 
     pub fn instructions(&self) -> Option<String> {
@@ -720,6 +779,11 @@ struct State {
     /// Each `.mcp.json` entry the last read found, with its digest: what an
     /// approval by name is for ([`config::apply_action`]).
     digests: Vec<(String, String)>,
+    /// What the files said when they were last read ([`config::stamp`]).
+    stamp: Option<u64>,
+    /// The `.mcp.json` entries a reload found rewritten, until a person was
+    /// told what they are now.
+    rewritten: Vec<String>,
     /// Servers a reload took out of force and is still stopping: each is
     /// marked stopped before any is closed, and [`McpRuntime::shutdown`]
     /// stops what is left of them should it stop waiting for that reload.
@@ -755,6 +819,8 @@ pub(super) fn http_headers(
 
 /// The session's MCP servers.
 pub struct McpRuntime {
+    /// Itself, for the thread a call's try runs on.
+    me: Weak<Self>,
     paths: Paths,
     state: Mutex<State>,
     names: Mutex<ToolNames>,
@@ -828,7 +894,8 @@ impl McpRuntime {
     }
 
     fn reading(paths: Paths, environment: Box<Lookup>) -> Arc<Self> {
-        Arc::new(Self {
+        Arc::new_cyclic(|me| Self {
+            me: me.clone(),
             paths,
             state: Mutex::new(State {
                 servers: Vec::new(),
@@ -837,6 +904,8 @@ impl McpRuntime {
                 again: None,
                 choices: Choices::default(),
                 digests: Vec::new(),
+                stamp: None,
+                rewritten: Vec::new(),
                 retiring: Vec::new(),
             }),
             names: Mutex::new(ToolNames::new(crate::tools::ADVERTISED_TOOLS)),
@@ -1031,6 +1100,13 @@ impl McpRuntime {
             .map_or(0, |transport| transport.probes_open())
     }
 
+    /// Ends server `name`'s connection as its process's death would.
+    #[cfg(test)]
+    pub(crate) fn hang_up(&self, name: &str) {
+        let transport = self.server(name).and_then(|s| s.live().transport.clone());
+        transport.expect("a connection").close();
+    }
+
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
     }
@@ -1076,6 +1152,7 @@ impl McpRuntime {
             Job::Command(line) => super::command::handle(self, &line),
             Job::Trust { action, body } => self.trust(action, &body),
             Job::Remove { name, file } => super::command::remove_chosen(self, &name, file),
+            Job::Refresh => self.refresh(),
         }
     }
 
@@ -1095,6 +1172,7 @@ impl McpRuntime {
             return;
         }
         self.mark_started();
+        self.state().stamp = Some(self.stamp());
         if let Ok((configs, issues, choices, digests)) = self.read_configuration() {
             let mut state = self.state();
             let index = by_name(&digests);
@@ -1160,7 +1238,7 @@ impl McpRuntime {
             Choices,
             Vec<(String, String)>,
         ),
-        McpError,
+        config::ConfigError,
     > {
         // A profile entry that can't be read is a note, ahead of the
         // workspace's (`loadNativeConfigs`, `src/builtins/mcp.zig:45-56@481104fd`).
@@ -1168,7 +1246,7 @@ impl McpRuntime {
             mut servers,
             notes: mut issues,
         } = match &self.paths.profile {
-            Some(path) => config::load_profile(path).map_err(|err| McpError::Named(err.0))?,
+            Some(path) => config::load_profile(path)?,
             None => config::Profile::default(),
         };
         let choices = config::load_choices(self.paths.settings.as_deref(), &self.paths.workspace);
@@ -1193,6 +1271,44 @@ impl McpRuntime {
         // (`loadHost`, `src/builtins/mcp.zig:133-134@481104fd`).
         config::prepare_to_start(&mut servers, &mut issues, &*self.environment);
         Ok((servers, issues, choices, workspace.digests))
+    }
+
+    /// What the files say now. Taken before they are read, so a change between
+    /// the two is one more load and never a change that is missed.
+    fn stamp(&self) -> u64 {
+        let paths = &self.paths;
+        config::stamp(
+            paths.profile.as_deref(),
+            paths.settings.as_deref(),
+            &paths.workspace,
+        )
+    }
+
+    /// Loads the configuration again when it changed outside this session
+    /// since it was last read (`refreshHost`,
+    /// `src/core/app/app_mcp_runtime.zig:201-256@v0.0.21`), and returns once
+    /// the change is in force or [`REFRESH_WAIT`] is over.
+    pub fn refresh(self: &Arc<Self>) {
+        let was = self.state().stamp;
+        if was.is_none() || was == Some(self.stamp()) {
+            return;
+        }
+        let runtime = Arc::clone(self);
+        let _ = std::thread::Builder::new()
+            .name("xfx-mcp-reload".into())
+            .spawn(move || runtime.reload(Origin::Transcript));
+        let deadline = Instant::now() + REFRESH_WAIT;
+        while self.state().stamp == was && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Whether `.mcp.json`'s entry `name` was rewritten since a person was last
+    /// told what it is; from now on they were.
+    pub fn take_rewritten(&self, name: &str) -> bool {
+        let mut state = self.state();
+        let found = state.rewritten.iter().position(|entry| entry == name);
+        found.map(|at| state.rewritten.remove(at)).is_some()
     }
 
     /// Reads both files again and connects what changed, telling `origin`
@@ -1229,9 +1345,10 @@ impl McpRuntime {
     }
 
     fn reload_once(self: &Arc<Self>, origin: Origin) {
+        let stamp = self.stamp();
         let (configs, issues, choices, digests) = match self.read_configuration() {
             Ok(read) => read,
-            Err(_) => {
+            Err(why) => {
                 // The one thing a reload says (`collectMcpHostFacts`,
                 // `vercel-labs/fx@481104fd src/core/app/app_commands.zig:
                 // 340-345`). A profile the session could not read at its
@@ -1241,11 +1358,15 @@ impl McpRuntime {
                 self.notice(
                     true,
                     if origin == Origin::Startup {
-                        "MCP configuration could not be reloaded. Your existing MCP servers are still active. Check the configuration and run /mcp list for details before trying again."
+                        "MCP configuration could not be reloaded. Your existing MCP servers are still active. Check the configuration and run /mcp list for details before trying again.".to_string()
                     } else {
-                        "The MCP config changed, but xfx couldn't load it again. Your current servers are still active."
+                        format!(
+                            "The MCP config changed, but xfx couldn't load it: {}. Your current servers are still active.",
+                            why.why()
+                        )
                     },
                 );
+                self.state().stamp = Some(stamp);
                 return;
             }
         };
@@ -1288,7 +1409,17 @@ impl McpRuntime {
             let old = std::mem::replace(&mut state.servers, next.clone());
             state.issues = issues;
             state.choices = choices;
+            for (name, digest) in &digests {
+                let rewritten = state
+                    .digests
+                    .iter()
+                    .any(|(entry, was)| entry == name && was != digest);
+                if rewritten && !state.rewritten.contains(name) {
+                    state.rewritten.push(name.clone());
+                }
+            }
             state.digests = digests;
+            state.stamp = Some(stamp);
             let retired: Vec<Arc<Server>> = old
                 .into_iter()
                 .filter(|server| !next.iter().any(|kept| Arc::ptr_eq(kept, server)))
@@ -1352,12 +1483,10 @@ impl McpRuntime {
                 Err(_) if server.stopped.load(Ordering::Acquire) => return,
                 Err(failed) => failed,
             };
-            let auth = failed.error == McpError::Named("McpAuthenticationRequired");
+            let last = !worth_retrying(&failed.error) || tries >= retry.attempts;
             let mut live = server.live();
-            live.needs_auth = auth;
-            live.failure = Some(failed.words);
-            if !worth_retrying(&failed.error) || tries >= retry.attempts {
-                live.connection = Connection::Failed;
+            live.down(*failed);
+            if last {
                 return;
             }
             live.connection = Connection::Retrying;
@@ -1377,13 +1506,13 @@ impl McpRuntime {
     /// never gets one. A stopped server's try ends `Ok`, with nothing to say.
     fn open(&self, server: &Arc<Server>) -> Result<(), Box<Failed>> {
         match Opening::begin(server) {
-            Some(opening) => self.open_as(server, opening),
+            Some(opening) => self.open_as(server, &opening),
             None => Ok(()),
         }
     }
 
     /// [`Self::open`], the try already marked as `_opening`.
-    fn open_as(&self, server: &Arc<Server>, _opening: Opening<'_>) -> Result<(), Box<Failed>> {
+    fn open_as(&self, server: &Arc<Server>, _opening: &Opening) -> Result<(), Box<Failed>> {
         let config = &server.config;
         let deadline = Instant::now() + config.startup_timeout();
         let left = || deadline.saturating_duration_since(Instant::now());
@@ -1414,7 +1543,7 @@ impl McpRuntime {
         // `_opening` is held to the end of the try, its own teardown
         // included: a stop that finds nothing to close waits for it.
         let result = self.handshake(server, &transport, &left);
-        let (version, capabilities, instructions, tools) = match result {
+        let (version, capabilities, instructions, list) = match result {
             Ok(found) => found,
             Err((step, error)) => {
                 // What a stdio server said on its way out, and how it ended,
@@ -1451,6 +1580,8 @@ impl McpRuntime {
         live.connection = Connection::Ready;
         live.needs_auth = false;
         live.failure = None;
+        live.cause = None;
+        live.ready_once = true;
         // A restart's old connection, which is dead: its last reference goes
         // after the lock does, since dropping it closes it -- a group's grace,
         // a container's removal -- and every surface reads this lock.
@@ -1458,7 +1589,8 @@ impl McpRuntime {
         live.protocol_version = Some(version);
         live.capabilities = capabilities;
         live.instructions = instructions;
-        live.tools = tools;
+        live.tools = list.tools;
+        live.dropped = list.dropped;
         live.listed = Listed::default();
         drop(live);
         drop(old);
@@ -1476,7 +1608,7 @@ impl McpRuntime {
         server: &Server,
         transport: &Arc<dyn Transport>,
         left: &dyn Fn() -> Duration,
-    ) -> Result<(String, Capabilities, Option<String>, Vec<McpTool>), (Step, McpError)> {
+    ) -> Result<(String, Capabilities, Option<String>, ToolList), (Step, McpError)> {
         let at = |step: Step| move |error: McpError| (step, error);
         let config = self.era_config();
         let mut detector = era::Detector::new(config);
@@ -1560,8 +1692,10 @@ impl McpRuntime {
             completions: has("completions"),
         };
         let instructions = said.instructions;
-        let mut tools = Vec::new();
+        let mut list = ToolList::default();
         if capabilities.tools {
+            let modern =
+                server.config.transport == Kind::Http && matches!(wire_era, WireEra::Modern(_));
             let mut cursor: Option<String> = None;
             for _ in 0..MAX_PAGES {
                 let params = match &cursor {
@@ -1569,27 +1703,17 @@ impl McpRuntime {
                     None => json!({}),
                 };
                 let page = transport
-                    .request("tools/list", params, left(), Some(&server.cancel))
+                    .request_raw("tools/list", params, left(), Some(&server.cancel))
                     .map_err(at(Step::Tools))?;
-                for tool in page
-                    .get("tools")
-                    .and_then(Value::as_array)
-                    .ok_or((Step::Tools, McpError::Named("McpInvalidResult")))?
-                {
-                    if let Some(tool) = self.tool(&server.config.name, tool) {
-                        tools.push(tool);
-                    }
-                }
-                cursor = page
-                    .get("nextCursor")
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
+                cursor = list
+                    .add_page(&server.config.name, &page, modern)
+                    .map_err(|_| (Step::Tools, McpError::Named("McpInvalidResult")))?;
                 if cursor.is_none() {
                     break;
                 }
             }
         }
-        Ok((name.to_string(), capabilities, instructions, tools))
+        Ok((name.to_string(), capabilities, instructions, list))
     }
 
     /// One probe, `server/discover` with `config.preferred[index]`, and the
@@ -1709,41 +1833,6 @@ impl McpRuntime {
         }
     }
 
-    /// One `tools/list` entry, named for the model.
-    fn tool(&self, server: &str, entry: &Value) -> Option<McpTool> {
-        let name = entry.get("name")?.as_str()?.to_string();
-        let mut schema = entry
-            .get("inputSchema")
-            .cloned()
-            .unwrap_or_else(|| json!({"type": "object"}));
-        if !schema.is_object() {
-            return None;
-        }
-        // A model schema is an object schema, as upstream's dynamic tool
-        // schema requires one (`dynamicFunctionSchemaJsonAlloc`).
-        if schema.get("type").is_none() {
-            schema
-                .as_object_mut()
-                .expect("an object")
-                .insert("type".into(), Value::from("object"));
-        }
-        Some(McpTool {
-            tags: super::names::tags(server, &name),
-            alias: String::new(),
-            title: entry
-                .get("title")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-            description: entry
-                .get("description")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            input_schema: schema,
-            name,
-        })
-    }
-
     // -----------------------------------------------------------------------
     // trust
     // -----------------------------------------------------------------------
@@ -1840,16 +1929,54 @@ impl McpRuntime {
         named
     }
 
-    /// The tool the model calls `alias`, with the server it is on.
+    /// The tool the model calls `alias`, with the server it is on, from the
+    /// last list of each server: one that went down since is started by the
+    /// call itself.
     pub fn tool_by_alias(&self, alias: &str) -> Option<(Arc<Server>, McpTool)> {
-        self.tools()
+        self.named(Server::known_tools)
             .into_iter()
             .find(|(_, tool)| tool.alias == alias)
     }
 
+    /// [`Self::tool_by_alias`], after one more try of a server that gave up
+    /// before it listed anything and whose tool `alias` could be (`ensure`,
+    /// `vercel-labs/fx@481104fd src/core/mcp_host/model.zig:513-533`).
+    pub fn find_tool(
+        &self,
+        alias: &str,
+        cancel: Option<&CancelToken>,
+    ) -> Option<(Arc<Server>, McpTool)> {
+        if let Some(found) = self.tool_by_alias(alias) {
+            return Some(found);
+        }
+        let down: Vec<Arc<Server>> = self
+            .servers()
+            .into_iter()
+            .filter(|server| {
+                super::names::could_be_on(alias, &server.config.name)
+                    && server.live().connection == Connection::Failed
+            })
+            .collect();
+        down.into_iter().find_map(|server| {
+            let _ = self.transport(&server, cancel);
+            self.tool_by_alias(alias)
+        })
+    }
+
+    /// One more try of server `name` when it is down, waited for: a search or
+    /// a `/mcp show` that names it wants its list.
+    pub fn try_again(&self, name: &str, cancel: Option<&CancelToken>) {
+        if let Some(server) = self.server(name) {
+            let down = Server::observed(&server.live()) == Connection::Failed;
+            if down {
+                let _ = self.transport(&server, cancel);
+            }
+        }
+    }
+
     /// Calls `alias` with `arguments`, under the server's operation timeout.
-    /// A stdio server that has stopped is started again once, inside its
-    /// restart limit (`restart_failed_result`, `tool_result.zig:196-215`).
+    /// A server that is down is started again for it
+    /// (`restart_failed_result`, `tool_result.zig:196-215`).
     pub fn call_tool(
         &self,
         alias: &str,
@@ -1869,81 +1996,86 @@ impl McpRuntime {
         Ok((server, tool, result))
     }
 
-    /// A ready server's connection, started again when it has gone and a
-    /// restart is left.
+    /// A server's connection, and one more try at it when it is down: this
+    /// call's own, or the one it finds under way, and the call fails with
+    /// either. The try runs on a thread of its own, so a call that is
+    /// cancelled stops waiting at once and leaves the try alone.
     fn transport(
         &self,
         server: &Arc<Server>,
         cancel: Option<&CancelToken>,
     ) -> Result<Arc<dyn Transport>, McpError> {
-        // A restart's credit is spent and its try marked under one lock, so
-        // two calls that find it gone spend one restart and start one
-        // process; the other waits for that try and takes what it opened --
-        // until its own call is cancelled, which leaves the try alone.
         let deadline = Instant::now() + server.config.startup_timeout() + STOP_WAIT;
-        #[cfg(all(test, feature = "fault-injection"))]
-        let mut announced = false;
-        let opening = loop {
+        let (mut waited, mut mine) = (false, false);
+        loop {
             let mut live = server.live();
-            match live.transport.clone() {
-                Some(transport) if transport.alive() => return Ok(transport),
-                None => return Err(McpError::Named("McpServerUnavailable")),
-                Some(_) => {}
+            match &live.transport {
+                Some(transport) if transport.alive() => return Ok(Arc::clone(transport)),
+                None if live.connection != Connection::Failed && !live.opening => {
+                    return Err(McpError::Named("McpServerUnavailable"))
+                }
+                _ => {}
             }
-            if live.opening {
-                if cancel.is_some_and(CancelToken::is_cancelled) {
-                    return Err(McpError::Named("Cancelled"));
-                }
-                let left = deadline.saturating_duration_since(Instant::now());
-                if left.is_zero() {
-                    return Err(McpError::Named("McpRequestTimedOut"));
-                }
-                #[cfg(all(test, feature = "fault-injection"))]
-                if !announced {
-                    announced = true;
-                    drop(live);
-                    self.held(Hold::WaitingForTry);
-                    continue;
-                }
-                drop(
-                    server
-                        .opened
-                        .wait_timeout(live, left.min(super::transport::CANCEL_POLL))
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .0,
-                );
+            if !live.opening {
+                // Decided and marked under one lock, so two calls that find it
+                // down start one process.
+                let again = !waited
+                    && server.config.restart_limit > 0
+                    && !live.cause.as_ref().is_some_and(held);
+                let opening = again.then(|| Opening::claim(server, &mut live)).flatten();
+                let Some(opening) = opening else {
+                    let why = live.failure.clone();
+                    return Err(McpError::Restart(
+                        why.unwrap_or_else(|| "McpConnectionClosed".to_string()),
+                    ));
+                };
+                live.connection = Connection::Connecting;
+                drop(live);
+                (waited, mine) = (true, true);
+                self.start_try(opening);
                 continue;
             }
-            let credit = server.config.transport == Kind::Stdio
-                && live.restarts < server.config.restart_limit;
-            let opening = credit.then(|| Opening::claim(server, &mut live)).flatten();
-            match opening {
-                Some(opening) => {
-                    live.restarts += 1;
-                    break opening;
-                }
-                None => {
-                    return Err(McpError::Restart(
-                        live.failure
-                            .clone()
-                            .unwrap_or_else(|| "McpConnectionClosed".to_string()),
-                    ))
-                }
+            waited = true;
+            if cancel.is_some_and(CancelToken::is_cancelled) {
+                return Err(McpError::Named("Cancelled"));
             }
-        };
-        match self.open_as(server, opening) {
-            Ok(()) => server
-                .live()
-                .transport
-                .clone()
-                .filter(|transport| transport.alive())
-                .ok_or(McpError::Named("McpConnectionClosed")),
-            Err(failed) => {
-                let mut live = server.live();
-                live.connection = Connection::Failed;
-                live.failure = Some(failed.words);
-                Err(McpError::Restart(failed.error.to_string()))
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(McpError::Named("McpRequestTimedOut"));
             }
+            #[cfg(all(test, feature = "fault-injection"))]
+            if !mine {
+                mine = true;
+                drop(live);
+                self.held(Hold::WaitingForTry);
+                continue;
+            }
+            let _ = mine;
+            drop(
+                server
+                    .opened
+                    .wait_timeout(live, left.min(super::transport::CANCEL_POLL))
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0,
+            );
+        }
+    }
+
+    /// Runs the try `opening` marks on a thread of its own, and says how it
+    /// ended before it is over.
+    fn start_try(&self, opening: Opening) {
+        let server = Arc::clone(&opening.0);
+        let runtime = self.me.upgrade();
+        let spawned = std::thread::Builder::new()
+            .name("xfx-mcp-connect".into())
+            .spawn(move || {
+                let Some(runtime) = runtime else { return };
+                if let Err(failed) = runtime.open_as(&opening.0, &opening) {
+                    opening.0.live().down(*failed);
+                }
+            });
+        if spawned.is_err() {
+            server.live().connection = Connection::Failed;
         }
     }
 
@@ -2384,13 +2516,15 @@ fn wait_out(deadline: Instant, cancel: &CancelToken) -> Result<(), McpError> {
     }
 }
 
-/// Whether another try could bring a server up after `error`. A sign-in, a
-/// transport xfx does not connect and a variable a header needs that is not
-/// set are the person's to change, not time's: fx holds such a server back
-/// rather than starting it (`held`, `vercel-labs/fx@481104fd
-/// src/core/mcp_host/runtime.zig:1851-1861`), so it is `Failed` at once.
-fn worth_retrying(error: &McpError) -> bool {
-    !matches!(
+/// The error of a start whose command names no program xfx can run.
+const COMMAND_MISSING: &str = "McpCommandNotFound";
+
+/// Whether a server that failed of `error` is the person's to mend: a sign-in,
+/// a transport xfx does not connect, a variable a header needs that is not
+/// set. fx holds such a server back rather than starting it (`held`,
+/// `vercel-labs/fx@481104fd src/core/mcp_host/runtime.zig:1851-1861`).
+fn held(error: &McpError) -> bool {
+    matches!(
         error,
         McpError::Named(
             "McpAuthenticationRequired"
@@ -2399,6 +2533,13 @@ fn worth_retrying(error: &McpError) -> bool {
                 | "McpBearerEnvironmentMissing"
         )
     )
+}
+
+/// Whether another try could bring a server up after `error` with nothing
+/// changed: not one that is held, nor one whose command is not there -- which
+/// a call tries again all the same, since the person may have installed it.
+fn worth_retrying(error: &McpError) -> bool {
+    !held(error) && *error != McpError::Named(COMMAND_MISSING)
 }
 
 /// One failed attempt: the error, for what is decided by it, and how a
@@ -2446,6 +2587,8 @@ fn failure_words(step: Step, error: &McpError, exit: Option<Exit>, stderr: Optio
             .to_string(),
         (Step::Initialize, _) => era::Failure::InitializeFailed.words().to_string(),
         (Step::Initialized, _) => "it never answered xfx's initialized notification".to_string(),
+        // `command_missing_words`, `src/core/mcp_host/status_words.zig@v0.0.21`.
+        (Step::Start, McpError::Named(COMMAND_MISSING)) => "command not found".to_string(),
         (Step::Start | Step::Discover | Step::Detect | Step::Tools, error) => error.to_string(),
     };
     match exit {

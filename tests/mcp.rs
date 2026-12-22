@@ -293,7 +293,7 @@ fn a_project_server_waits_unasked_and_the_menu_rejects_it_into_settings() {
     session.wait_for(READY);
     // The status line says so on its right, as fx v0.0.16's does
     // (`dismiss-settled`): no server is still starting, so at once.
-    session.wait_for("proj is waiting for approval \u{b7} /mcp");
+    session.wait_for("proj waiting for approval \u{b7} /mcp");
     assert!(
         !session.text().contains("Project MCP server"),
         "a launch prompt went up"
@@ -381,7 +381,7 @@ fn a_project_server_the_model_rewrites_after_approval_waits_to_be_approved_again
     pty.resize(40, 120);
     let mut session = Session::spawn_without_taking_the_terminal(&pty, tui(&sandbox, &gateway));
     session.wait_for(READY);
-    session.wait_for("proj is waiting for approval \u{b7} /mcp");
+    session.wait_for("proj waiting for approval \u{b7} /mcp");
     session.type_bytes(b"/mcp\r");
     session.wait_for("Needs attention");
     let from = session.text().len();
