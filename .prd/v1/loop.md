@@ -25,7 +25,6 @@ machine-wide lock, and at most one of them owns `src/tui/shell.rs`.
 | V1-PROMPT | 🟡 | v1/prompt | [Base instructions](../08-v1.md#base-instructions) in the request, checked on the wire and on live models. |
 | V1-RETRY | 🟡 | v1/retry | 503 for a minute, a cut stream and a refused connection all recover. Esc and typing during a wait. |
 | V1-LONGCMD | 🔴 | v1/longcmd | A three-minute command finishes. Wait, stop, quit and hang-up leave no process behind. |
-| V1-DRAFT | 🟡 | v1/draft-2 | [Draft contract](../08-v1.md#draft-contract), with a kill between typing and sending. |
 | V1-RESUME | 🔴 | v1/resume | Folder question, question asked again, note on calls that may have run, 100 MB log. |
 | V1-FORK | 🔴 | v1/fork | Fork after the last turn, title on demand, titles on llmux. |
 | V1-MCP | 🟡 | v1/mcp | Connecting row, left-out reasons, missing command, outside edits, five-minute limit. |
