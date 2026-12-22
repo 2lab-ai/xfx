@@ -6373,7 +6373,7 @@ def scenario_7(run):
 # (`src/tui/shell.rs`'s `PASTE_SUFFIX` under `input`, as a warning notice;
 # `tests/tui.rs`'s `a_paste_whose_end_marker_shares_a_read_with_enter_is_kept_and_submits_nothing`
 # reads the same row), spelled out as every needle here is.
-PASTE_IGNORED = "⚠ input: Input that arrived right after the paste was ignored."
+PASTE_IGNORED = "! input: Input that arrived right after the paste was ignored."
 
 
 # ---------------------------------------------------------------------------
@@ -9059,7 +9059,7 @@ def scenario_17b(run):
 # What a provider switch finishes on, the provider's own name in it
 # (`src/tui/shell.rs`'s `Switched to {} with {}. The next prompt starts a fresh
 # conversation.`).
-SWITCHED_TO_LLMUX = "* provider: Switched to llmux"
+SWITCHED_TO_LLMUX = "» provider: Switched to llmux"
 
 
 def scenario_18(run):
@@ -11907,11 +11907,11 @@ WENT_DARK = b"\x1b[?997;1n"
 # no worker, no activity row painting over the bottom of the document.
 NOTICE_COMMAND = "/version"
 
-# What its answer starts with: upstream's `* version: 0.0.13`, the bare version
+# What its answer starts with: upstream's `» version: 0.0.21`, the bare version
 # under the notice's topic (`src/tui/shell.rs`'s `version`, `app_commands.zig:2153-
 # 2160`; `.prd/tui-phase4/receipts/c3`). A prefix, because the version is the
 # build's and not this file's.
-NOTICE_PREFIX = "* version: "
+NOTICE_PREFIX = "» version: "
 
 # The warning grey a cancelled line's `▪` is painted in, in each palette
 # (`src/tui/theme.rs`'s `WARNING`, `DARK`/`LIGHT` at index 9).
@@ -11952,7 +11952,7 @@ def notice_row(grid):
     """The row xfx answered [`NOTICE_COMMAND`] on, or `None`.
 
     Read off the document above the band, as the one row its notice's own
-    topic opens (`* version: `). **Restated for fx's dispatch**
+    topic opens (`» version: `). **Restated for fx's dispatch**
     (`.prd/tui-phase4/receipts/c0`, `version`: "There is no echo of `/version`
     on either"): this used to be the first written row under the command's
     card, read that way because the answer opened with the word the band's
@@ -12089,9 +12089,11 @@ def said_row(grid):
 
 
 def notice_attribute(grid):
-    """The attribute of the notice row's first cell, or `None` without one."""
+    """The attribute of the first cell of what the notice says, or `None`
+    without one: the body's, whose grey is no other role's. The mark and the
+    topic in front of it are in the body grey a card's rail is in."""
     row = said_row(grid)
-    return None if row is None else grid.attrs[row][0]
+    return None if row is None else grid.attrs[row][len(NOTICE_PREFIX)]
 
 
 def scenario_27(run):
@@ -12109,7 +12111,7 @@ def scenario_27(run):
     leave the user's own words in the card uncoloured.
 
     **Restated for fx's dispatch and interrupt** (`.prd/tui-phase4/receipts/c0`,
-    `receipts/c3`, `receipts/f4`): `/version` answers `* version: <v>` and
+    `receipts/c3`, `receipts/f4`): `/version` answers `» version: <v>` and
     leaves no card of its own, so the screen holds one card -- the prompt's --
     where it held two; and the line an interrupt writes after the report is
     upstream's cancelled line, read in its own two greys.

@@ -2350,7 +2350,7 @@ impl Tally {
     }
 }
 
-/// `/rename`'s `* session: renamed to "…"` (`app_commands.zig:3852-3857`),
+/// `/rename`'s `» session: renamed to "…"` (`app_commands.zig:3852-3857`),
 /// said by the shell while work runs and on the runtime's word otherwise
 /// ([`UiEvent::Renamed`]).
 fn renamed(title: &str) -> notice::Notice {
@@ -2414,9 +2414,9 @@ const UPSTREAM_FOOTER_ROWS: u16 = 4;
 /// what its first lines say.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Reopened {
-    /// `/resume`, or a launch's `--resume`: `* session resumed: <title>`.
+    /// `/resume`, or a launch's `--resume`: `» session resumed: <title>`.
     Resumed,
-    /// `/fork`: `* session forked: <title>` and the line that resumes the
+    /// `/fork`: `» session forked: <title>` and the line that resumes the
     /// session it was forked from, `source`.
     Forked { source: String },
 }
@@ -3821,7 +3821,7 @@ impl Shell {
 
     /// What the configuration could not use, said once at launch as upstream
     /// says it (`writeCollapsedStartupNotice`, `app_bootstrap_runtime.zig:267-272`,
-    /// written from `:666-687`): `* config: <n> configuration issue(s) (ctrl+o
+    /// written from `:666-687`): `» config: <n> configuration issue(s) (ctrl+o
     /// to view)` in the document, and the diagnostics one per row on the full
     /// transcript only (`visibility = .full_only`).
     ///
@@ -6954,7 +6954,7 @@ impl Shell {
     }
 
     /// Writes one `/settings` preference to the profile and announces it
-    /// (`persistUserPreferences`, `app_commands.zig:167-192`): `* <topic>:
+    /// (`persistUserPreferences`, `app_commands.zig:167-192`): `» <topic>:
     /// saved to user settings (scope=user)`, or, when the write failed,
     /// `✗ <topic>: [active for this process but ]not saved to user settings
     /// (<reason>)` (`reportUserSettingsFailure`, `session_commands.zig:110-133`).
@@ -15365,7 +15365,7 @@ impl CommandHandlers for Shell {
         self.effort_command(argument);
     }
 
-    /// Upstream's `* stats: ansi_bytes=…, redraws=…, debounced_resizes=…,
+    /// Upstream's `» stats: ansi_bytes=…, redraws=…, debounced_resizes=…,
     /// footer_updates=0, stream_chunks=0` (`app_commands.zig:1009-1022`): the
     /// counters as they stand **before** this notice is written, as upstream's
     /// are -- its own bytes are counted by the frame that delivers them.
@@ -15449,9 +15449,9 @@ impl CommandHandlers for Shell {
         self.open_info_panel(info_panel::Panel::status(&snapshot, self.status_settings));
     }
 
-    /// Upstream's `* version: <semver>` notice (`app_commands.zig:2153-2160`),
+    /// Upstream's `» version: <semver>` notice (`app_commands.zig:2153-2160`),
     /// whose body is the version line every surface says,
-    /// `* version: 0.2.0 (preview 2026-11-10-0019-ec40c7ad2e50)`: the user's
+    /// `» version: 0.2.0 (preview 2026-11-10-0019-ec40c7ad2e50)`: the user's
     /// llmux format of 2026-11-10 in place of upstream's bare version.
     fn version(&mut self) {
         self.announce(notice::Notice::neutral(
@@ -15611,7 +15611,7 @@ impl CommandHandlers for Shell {
 
     /// `/fast` (`toggleFastForModel`, `session_commands.zig:733-751`): Fast
     /// off when it is on; on -- and Ultra off -- for a model that offers it;
-    /// `* fast: This model does not come with a fast mode.` otherwise.
+    /// `» fast: This model does not come with a fast mode.` otherwise.
     fn fast(&mut self) {
         self.speed_command(SpeedCommand::Fast);
     }
@@ -15811,7 +15811,7 @@ impl CommandHandlers for Shell {
     }
 
     /// Upstream's `commandHandleAlias` (`app_commands.zig:2043-2050`):
-    /// `* aliases: Aliases are not yet configurable.`, said the way
+    /// `» aliases: Aliases are not yet configurable.`, said the way
     /// `/version` is (`writeDomainNotice(…, true)` for both), whatever came
     /// after the name -- upstream's handler does not read it.
     fn alias(&mut self, _argument: &str) {
@@ -15847,7 +15847,7 @@ impl CommandHandlers for Shell {
 
     /// Upstream's `commandUndoLast` (`app_commands.zig:1242-1290`): the
     /// newest file change the conversation's tools made, taken back, and one
-    /// neutral `* undo: …` notice saying what became of it.
+    /// neutral `» undo: …` notice saying what became of it.
     ///
     /// **Handed to the runtime, as a control message** ([`TurnControl::Undo`]):
     /// the journal is the conversation's and the conversation is that thread's,
@@ -15915,7 +15915,7 @@ impl CommandHandlers for Shell {
 
     /// Upstream's `handleNotificationsCommand` (`app_commands.zig:3974-4029`):
     /// a bare `/sound` toggles, `on` and `off` set, both switches move together
-    /// and are saved, and the answer is `* sound: <level>`. Anything else is
+    /// and are saved, and the answer is `» sound: <level>`. Anything else is
     /// `✗ usage: /sound [on|off]`, said at once like `/setup`'s refusal.
     ///
     /// The switches move **here**, before the save has landed, as upstream's
@@ -16930,7 +16930,7 @@ impl Shell {
         // What was said for a save still being written, said now -- after the
         // write, which this waits for -- and kept for the old screen with the
         // rows it wrote ([`Self::departing`]): upstream's save runs on the
-        // command's own thread, so its `* fast: on` is always on the screen
+        // command's own thread, so its `» fast: on` is always on the screen
         // this hands to scrollback.
         let said_saves = self.say_held_saves();
         // The old screen's debts: the text the pacer holds, the lines placed
@@ -18405,8 +18405,8 @@ mod tests {
     ///
     /// Exactly the ones the fixture's palette can add to a transcript row --
     /// the hint grey of a card's rail (`transcript::Gutter::Rail`), xfx's own
-    /// lines', a notice label's (plain or bold), a turn summary's dim, and the
-    /// reset that closes any of them.
+    /// lines', a notice's mark and topic, a turn summary's dim, and the reset
+    /// that closes any of them.
     /// Anything else a row carries is part of its text and is left where it
     /// is -- with two collisions to know about: a card's bold is closed by
     /// a reset spelled the same as the palette's, so that reset goes too; and
@@ -18415,7 +18415,10 @@ mod tests {
     /// case that streams inline code has to read [`Fixture::take_pending`]
     /// instead.
     fn unpainted(row: &str) -> String {
-        row.replace(PALETTE.hint(), "")
+        row.replace(&notice::Tone::Neutral.mark(PALETTE), "")
+            .replace(&notice::Tone::Error.mark(PALETTE), "")
+            .replace(&notice::Tone::Cancelled.mark(PALETTE), "")
+            .replace(PALETTE.hint(), "")
             .replace(PALETTE.notice(), "")
             .replace(PALETTE.notice_label(), "")
             .replace(PALETTE.notice_heading(), "")
@@ -19135,7 +19138,7 @@ mod tests {
         let written = case.written();
         assert!(
             written.contains(
-                "⚠ mcp: proj changed in .mcp.json since xfx showed it; nothing was approved."
+                "! mcp: proj changed in .mcp.json since xfx showed it; nothing was approved."
             ),
             "{written}"
         );
@@ -19328,7 +19331,7 @@ mod tests {
         let written = case.written();
         assert!(
             written.contains(
-                "⚠ mcp: xfx couldn't show all of what tall runs on this screen, so nothing was approved."
+                "! mcp: xfx couldn't show all of what tall runs on this screen, so nothing was approved."
             ),
             "{written}"
         );
@@ -29694,7 +29697,7 @@ mod tests {
         let screen = full_screen(&shell);
         let at = screen
             .iter()
-            .position(|row| row.starts_with("⚠ recovery: "))
+            .position(|row| row.starts_with("! recovery: "))
             .unwrap_or_else(|| panic!("no recovery record: {screen:#?}"));
         assert!(
             screen[at - 1].ends_with(" UTC \u{b7} Notice"),
@@ -29704,7 +29707,7 @@ mod tests {
         assert_eq!(
             screen[at..at + 3],
             [
-                "⚠ recovery: \u{26a0} Provider unavailable \u{b7} HTTP 500 \u{b7} server_error: \
+                "! recovery: \u{26a0} Provider unavailable \u{b7} HTTP 500 \u{b7} server_error: \
                  upstream exploded \u{b7} retrying request in 1s",
                 "  kind: auto_retry \u{b7} cause: provider_unavailable \u{b7} attempt: 1/3 \u{b7} \
                  retry delay: 1s \u{b7} diagnostic: HTTP 500 \u{b7} server_error:",
@@ -30459,7 +30462,7 @@ mod tests {
                 });
                 assert_eq!(
                     shell.document().first().map(String::as_str),
-                    Some("* fast: This model does not come with a fast mode."),
+                    Some("» fast: This model does not come with a fast mode."),
                 );
                 assert!(!shell.leaving(), "{name} ended the session");
             } else if *name == "/mcp" {
@@ -30586,7 +30589,7 @@ mod tests {
                 assert!(
                     document
                         .first()
-                        .is_some_and(|row| row.starts_with("* ") || row.starts_with("\u{2717} ")),
+                        .is_some_and(|row| row.starts_with("» ") || row.starts_with("\u{2717} ")),
                     "{name} did not answer with a notice: {document:?}"
                 );
                 assert!(!shell.leaving(), "{name} ended the session");
@@ -31069,7 +31072,7 @@ mod tests {
     #[test]
     fn sound_toggles_and_sets_and_answers_with_upstreams_notice() {
         // `fx-sound-40x120-{bare,on,off,bare2}.txt` from a session started
-        // off: `* sound: on`, `on`, `off`, and a bare toggle from off is `on`
+        // off: `» sound: on`, `on`, `off`, and a bare toggle from off is `on`
         // again -- every one a neutral notice, no echo, nothing saved said.
         let (_home, path) = profile();
         let mut shell = sounding(24, false, Some(path.clone()));
@@ -31156,7 +31159,7 @@ mod tests {
             "{failed}"
         );
         assert!(failed.contains("not valid JSON"), "{failed}");
-        assert!(failed.ends_with("* sound: on"), "{failed}");
+        assert!(failed.ends_with("» sound: on"), "{failed}");
         assert_eq!(std::fs::read(&path).expect("read"), b"{ not json");
         // The switch is in force all the same.
         assert_eq!(
@@ -31179,7 +31182,7 @@ mod tests {
             joined(&said_rows),
             format!(
                 "\u{2717} sound: active for this process but not saved to user settings \
-                 (no home directory is set) * sound: {level}"
+                 (no home directory is set) » sound: {level}"
             )
         );
     }
@@ -31939,7 +31942,7 @@ mod tests {
         assert_eq!(
             shell.document(),
             vec![
-                "* allowlist: added command: \"git *\" (scope=local)".to_string(),
+                "» allowlist: added command: \"git *\" (scope=local)".to_string(),
                 String::new(),
             ]
         );
@@ -32041,9 +32044,9 @@ mod tests {
         assert_eq!(
             shell.document(),
             [
-                "* config: 1 configuration issue (ctrl+o to view)",
+                "» config: 1 configuration issue (ctrl+o to view)",
                 "",
-                "⚠ permissions: every tool is refused: a permission table did not read (user config diagnostic: invalid_value",
+                "! permissions: every tool is refused: a permission table did not read (user config diagnostic: invalid_value",
                 "  key=permission `sure` is not a permission action; use allow, ask or deny); fix it, then /allowlist reads it again",
                 "",
             ]
@@ -32052,7 +32055,7 @@ mod tests {
         let screen = full_screen(&shell);
         assert!(
             screen.iter().any(|row| row
-                == "* config: user: invalid_value; key=permission; `sure` is not a permission action; use allow, ask or deny"),
+                == "» config: user: invalid_value; key=permission; `sure` is not a permission action; use allow, ask or deny"),
             "{screen:#?}"
         );
         // In full access, which consults no table, it says the table is not
@@ -32082,7 +32085,7 @@ mod tests {
         let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(
             said.contains(
-                "⚠ permissions: full access consults no table, so it is not applied; every other mode refuses every tool: a permission table did not read"
+                "! permissions: full access consults no table, so it is not applied; every other mode refuses every tool: a permission table did not read"
             ),
             "{said}"
         );
@@ -32180,7 +32183,7 @@ mod tests {
         assert_eq!(
             shell.document(),
             vec![
-                "* permissions: saved-session permission rule updated".to_string(),
+                "» permissions: saved-session permission rule updated".to_string(),
                 String::new(),
             ]
         );
@@ -32244,11 +32247,11 @@ mod tests {
         assert_eq!(
             shell.document(),
             vec![
-                "* permissions: saved-session permission rule updated".to_string(),
+                "» permissions: saved-session permission rule updated".to_string(),
                 String::new(),
-                "* permissions: saved-session permission rule updated".to_string(),
+                "» permissions: saved-session permission rule updated".to_string(),
                 String::new(),
-                "* permissions: saved-session permission rule updated".to_string(),
+                "» permissions: saved-session permission rule updated".to_string(),
                 String::new(),
             ]
         );
@@ -32256,7 +32259,7 @@ mod tests {
         assert_eq!(
             shell.document(),
             vec![
-                "⚠ permissions: saved-session permission rule not found".to_string(),
+                "! permissions: saved-session permission rule not found".to_string(),
                 String::new(),
             ],
             "the revoked rule came back"
@@ -32305,7 +32308,7 @@ mod tests {
         assert_eq!(
             shell.document(),
             vec![
-                "⚠ permissions: saved-session permission rule not found".to_string(),
+                "! permissions: saved-session permission rule not found".to_string(),
                 String::new(),
             ]
         );
@@ -32313,7 +32316,7 @@ mod tests {
 
     /// The refusal a `remember` or `revoke` gets while the session is
     /// changing under it, as the document says it.
-    const CHANGING: &str = "⚠ permissions: wait for the session to finish changing before managing saved-session rules";
+    const CHANGING: &str = "! permissions: wait for the session to finish changing before managing saved-session rules";
 
     #[test]
     fn a_rule_typed_while_a_new_session_waits_for_the_last_to_unwind_is_refused() {
@@ -32358,7 +32361,7 @@ mod tests {
         assert_eq!(
             shell.document(),
             vec![
-                "* permissions: saved-session permission rule updated".to_string(),
+                "» permissions: saved-session permission rule updated".to_string(),
                 String::new(),
             ]
         );
@@ -32453,7 +32456,7 @@ mod tests {
         shell.route_bytes(b"\r");
         assert_eq!(
             shell.document().iter().rev().nth(1).map(String::as_str),
-            Some("* permissions: saved-session permission rule updated")
+            Some("» permissions: saved-session permission rule updated")
         );
         let state = session_rules::load(&rules).expect("the store");
         let shown: Vec<(u64, &str)> = state
@@ -32475,7 +32478,7 @@ mod tests {
         shell.route_bytes(b"1");
         assert_eq!(
             shell.document().iter().rev().nth(1).map(String::as_str),
-            Some("⚠ permissions: saved-session permission rule changed before confirmation")
+            Some("! permissions: saved-session permission rule changed before confirmation")
         );
         assert_eq!(session_rules::load(&rules).expect("the store"), state);
         assert!(!session_rules::path_in(&other).exists());
@@ -32518,7 +32521,7 @@ mod tests {
         assert_eq!(
             shell.document(),
             vec![
-                "* permissions: saved-session permission rule updated".to_string(),
+                "» permissions: saved-session permission rule updated".to_string(),
                 String::new(),
             ]
         );
@@ -32555,7 +32558,7 @@ mod tests {
             .is_empty());
         assert_eq!(
             shell.document().iter().rev().nth(1).map(String::as_str),
-            Some("* permissions: saved-session permission rule updated")
+            Some("» permissions: saved-session permission rule updated")
         );
     }
 
@@ -32638,7 +32641,7 @@ mod tests {
         assert_eq!(
             shell.document(),
             vec![
-                "* permissions: saved-session permission change cancelled".to_string(),
+                "» permissions: saved-session permission change cancelled".to_string(),
                 String::new(),
             ]
         );
@@ -32681,7 +32684,7 @@ mod tests {
             if shell.rule_confirm.is_some()
                 || said
                     != [
-                        "* permissions: saved-session permission change cancelled".to_string(),
+                        "» permissions: saved-session permission change cancelled".to_string(),
                         String::new(),
                     ]
             {
@@ -32697,7 +32700,7 @@ mod tests {
                 || kept != 1
                 || said
                     != [
-                        "* permissions: saved-session permission rule updated".to_string(),
+                        "» permissions: saved-session permission rule updated".to_string(),
                         String::new(),
                     ]
             {
@@ -32724,7 +32727,7 @@ mod tests {
             assert_eq!(
                 shell.document(),
                 vec![
-                    "* permissions: saved-session permission change cancelled".to_string(),
+                    "» permissions: saved-session permission change cancelled".to_string(),
                     String::new(),
                 ],
                 "down {down}"
@@ -32778,7 +32781,7 @@ mod tests {
         assert_eq!(
             shell.document(),
             vec![
-                "* permissions: saved-session permission change cancelled".to_string(),
+                "» permissions: saved-session permission change cancelled".to_string(),
                 String::new(),
             ]
         );
@@ -33019,7 +33022,7 @@ mod tests {
                 String::new(),
                 prepared.to_string(),
                 String::new(),
-                "⚠ permissions: saved-session permission rule not found".to_string(),
+                "! permissions: saved-session permission rule not found".to_string(),
                 String::new(),
                 "✗ usage: /permissions remember <allow|deny> <tool-name> <arguments-json>"
                     .to_string(),
@@ -33043,7 +33046,7 @@ mod tests {
                 String::new(),
                 "✗ usage: /allowlist add [command|tool|url|web-fetch-domain] <pattern>".to_string(),
                 String::new(),
-                "* allowlist: effective persistent allow rules: (none)".to_string(),
+                "» allowlist: effective persistent allow rules: (none)".to_string(),
                 String::new(),
             ]
         );
@@ -33058,37 +33061,37 @@ mod tests {
             (
                 "auto",
                 PermissionMode::Auto,
-                "* permissions: mode set to auto",
+                "» permissions: mode set to auto",
                 "auto · ",
             ),
             (
                 "full-access",
                 PermissionMode::Yolo,
-                "⚠ permissions: mode set to full access",
+                "! permissions: mode set to full access",
                 "full access · ",
             ),
             (
                 "ask",
                 PermissionMode::Ask,
-                "* permissions: mode set to ask",
+                "» permissions: mode set to ask",
                 "ask · ",
             ),
             (
                 "yolo",
                 PermissionMode::Yolo,
-                "⚠ permissions: mode set to full access",
+                "! permissions: mode set to full access",
                 "full access · ",
             ),
             (
                 "Full Access",
                 PermissionMode::Yolo,
-                "⚠ permissions: mode set to full access",
+                "! permissions: mode set to full access",
                 "full access · ",
             ),
             (
                 "AUTO",
                 PermissionMode::Auto,
-                "* permissions: mode set to auto",
+                "» permissions: mode set to auto",
                 "auto · ",
             ),
         ] {
@@ -33113,12 +33116,13 @@ mod tests {
 
     #[test]
     fn the_full_access_notice_is_upstreams_warning_tone() {
-        // `cap/fx-permissions-40x120-full.ansi`, row 14:
-        // `ESC[38;5;252m! permissions:ESC[38;5;250m mode set to full access`.
+        // v0.0.21: `ESC[1m ESC[38;5;252m! ESC[0m ESC[38;5;252mpermissions:
+        // ESC[38;5;250m mode set to full access`.
         let (mut shell, _changes) = permissions_shell(PermissionMode::Auto, true);
         shell.route_bytes(b"/permissions full-access\r");
         // The transcript closes each run it writes; what reaches the screen
-        // is the label grey over the glyph and the topic, then the body's.
+        // is the label grey over the glyph, bold, and the topic, then the
+        // body's.
         let painted: Vec<String> = shell
             .take_pending()
             .into_iter()
@@ -33128,7 +33132,7 @@ mod tests {
         assert!(
             painted.iter().any(|row| row
                 == &format!(
-                    "{label}⚠ {label}permissions:{body} mode set to full access",
+                    "{label}{BOLD}! {label}permissions:{body} mode set to full access",
                     label = PALETTE.notice_label(),
                     body = PALETTE.notice()
                 )),
@@ -33144,7 +33148,7 @@ mod tests {
         assert_eq!(
             shell.document(),
             vec![
-                "* permissions: permissions reset to ask, session grants cleared".to_string(),
+                "» permissions: permissions reset to ask, session grants cleared".to_string(),
                 String::new(),
             ]
         );
@@ -33817,7 +33821,7 @@ mod tests {
         shell.route_bytes(b"/stats \r");
         let document = shell.document();
         assert!(
-            document[0].starts_with("* stats: ansi_bytes="),
+            document[0].starts_with("» stats: ansi_bytes="),
             "{document:?}"
         );
         assert!(
@@ -33874,7 +33878,7 @@ mod tests {
             shell.document(),
             [
                 card("keep the header"),
-                vec!["* tool: said".to_string(), String::new()]
+                vec!["» tool: said".to_string(), String::new()]
             ]
             .concat()
         );
@@ -33898,7 +33902,7 @@ mod tests {
                 "\u{25cf} 1 tool call \u{b7} 1 read",
                 "\u{2514} Read a.txt",
                 "",
-                "* tool: said",
+                "» tool: said",
                 "",
             ]
         );
@@ -33920,7 +33924,7 @@ mod tests {
         assert_eq!(
             shell.document(),
             vec![
-                "* status: model=a",
+                "» status: model=a",
                 "  history_turns=0",
                 "",
                 // `scanNoticeLine` (`transcript_blocks.zig:1674-1702`): the
@@ -33935,9 +33939,9 @@ mod tests {
     }
 
     #[test]
-    fn an_informational_notice_has_upstreams_bold_label() {
-        // `notice_information_style` is `system_notice_label_style`
-        // (`app_render_runtime.zig:530`), bold 252 on dark.
+    fn a_notice_reaches_the_document_with_a_bold_mark_and_a_plain_topic() {
+        // v0.0.21 on a dark screen: `ESC[1m ESC[38;5;255m» ESC[0m
+        // ESC[38;5;255mversion:ESC[38;5;250m 0.0.21`.
         let mut shell = shell(24, 80);
         shell.apply(UiEvent::Notice(notice::Notice::new(
             notice::Tone::Information,
@@ -33947,7 +33951,7 @@ mod tests {
         assert_eq!(
             shell.take_pending()[0].rows,
             vec![format!(
-                "\u{1b}[1;38;5;252mi {RESET}\u{1b}[1;38;5;252mtip:{RESET}\
+                "\u{1b}[38;5;255m\u{1b}[1mi {RESET}\u{1b}[38;5;255mtip:{RESET}\
                  \u{1b}[38;5;250m worth knowing{RESET}"
             )]
         );
@@ -34191,7 +34195,7 @@ mod tests {
     #[test]
     fn a_resumed_session_says_so_and_its_title_is_the_windows() {
         // `writeResumeNotice` (`app_session_runtime.zig:4657-4672`):
-        // `* session resumed: <title>`, and the cached title -- the window's --
+        // `» session resumed: <title>`, and the cached title -- the window's --
         // is the session's.
         let mut shell = shell(24, 80);
         let _ = shell.take_title();
@@ -34288,7 +34292,7 @@ mod tests {
         // band's own notice. Held to `model_id_problem` before anything is
         // said or sent; the id is not quoted. Red before: it was announced and
         // sent.
-        let forged = "evil\n* provider: Switched to llmux with fable.";
+        let forged = "evil\n» provider: Switched to llmux with fable.";
         let mut shell = self::shell(24, 120);
         shell.apply(UiEvent::CatalogLoaded {
             due: CatalogDue::at(catalog_now() + crate::provider::model::REFRESH_INTERVAL),
@@ -34615,9 +34619,11 @@ mod tests {
             true,
         );
         let rows = resumed.painted_document();
-        // The notice is the one `write_notice` paints everywhere: `* ` and
-        // the topic and the body, all in the notice grey.
-        assert!(rows[0].starts_with(PALETTE.notice()), "{rows:?}");
+        // The notice is the one `write_notice` paints everywhere.
+        assert!(
+            rows[0].starts_with(&notice::Tone::Neutral.mark(PALETTE)),
+            "{rows:?}"
+        );
         assert_eq!(rows[1], "");
         assert_eq!(
             rows[2..],
@@ -34628,7 +34634,7 @@ mod tests {
         assert_eq!(
             rows.iter().map(|row| colourless(row)).collect::<Vec<_>>(),
             [
-                "* session resumed: first question alpha",
+                "» session resumed: first question alpha",
                 "",
                 "\u{2503} first question alpha",
                 "",
@@ -36459,7 +36465,7 @@ mod tests {
         assert_eq!(shell.take_title(), None, "the answer retitled the window");
         assert_eq!(
             visible_text(&shell.document()[0]),
-            "* session: renamed to \"My Title\""
+            "» session: renamed to \"My Title\""
         );
         // A store that refused: the title stays this process's, and the
         // warning says so (`app_commands.zig:3833-3846`).
@@ -36469,7 +36475,7 @@ mod tests {
         assert_eq!(shell.take_title(), None, "the warning retitled the window");
         assert_eq!(
             visible_text(&shell.document()[0]),
-            "⚠ session: renamed for this process but not saved \
+            "! session: renamed for this process but not saved \
              (cannot record the `session_renamed` session event)"
         );
         // A first turn afterwards does not retitle it: the user's title
@@ -36538,7 +36544,7 @@ mod tests {
             shell
                 .document()
                 .iter()
-                .any(|row| visible_text(row) == "* session: renamed to \"Mid Turn\""),
+                .any(|row| visible_text(row) == "» session: renamed to \"Mid Turn\""),
             "the notice waited for the turn"
         );
 
@@ -37262,7 +37268,7 @@ mod tests {
         // (`app_input_runtime.zig:133-187`): `fast` and `ultrafast` need the
         // matching offer, `normal` needs a model with a speed to decline, and
         // anything else is no speed. `fx-model3-40x120-paste-ok`:
-        // `* Switched to openai/gpt-6-astra (effort: xhigh, speed: fast)`.
+        // `» Switched to openai/gpt-6-astra (effort: xhigh, speed: fast)`.
         let mut shell = speed_shell();
         for (line, speed, said_as) in [
             (
@@ -38218,7 +38224,7 @@ mod tests {
     fn a_speed_change_is_said_once_saved_with_the_saves_report_above_it_and_what_followed_behind() {
         // Upstream persists, then announces (`applyFastMode`,
         // `session_commands.zig:781-797`): under a layer above the profile its
-        // `saved ... higher-precedence model=...` is the line above `* fast:
+        // `saved ... higher-precedence model=...` is the line above `» fast:
         // on`. The write is the writer thread's, so the band says nothing until
         // it answers -- and what was typed after it waits behind it, the
         // usage line written straight away elsewhere included.
@@ -38351,11 +38357,11 @@ mod tests {
         shell.route_bytes(b"/fast\r/sound\r/clear\r");
         let old_screen = joined(&shell.document());
         assert!(
-            old_screen.contains("* fast: on") && old_screen.contains("* sound: on"),
+            old_screen.contains("» fast: on") && old_screen.contains("» sound: on"),
             "{old_screen}"
         );
         assert!(
-            old_screen.find("* fast: on") < old_screen.find("* sound: on"),
+            old_screen.find("» fast: on") < old_screen.find("» sound: on"),
             "{old_screen}"
         );
         assert!(shell.owes_handoff(), "the handoff waited for nothing");
@@ -38377,7 +38383,7 @@ mod tests {
 
     #[test]
     fn a_resume_says_a_held_save_above_the_replay_and_a_wipe_erases_it_with_the_screen() {
-        // Upstream's `* fast: on` is on the screen before a resume replays
+        // Upstream's `» fast: on` is on the screen before a resume replays
         // onto it -- and gone with the rest when the picker's resume resets
         // the terminal (`requestTerminalReset`).
         for wipe in [false, true] {
@@ -38390,7 +38396,7 @@ mod tests {
             shell.shell.speed_saves.deliver(1, None);
             shell.hydrate(replay(Some("a title"), Vec::new()), wipe);
             let shown = joined(&shell.document());
-            assert_eq!(shown.contains("* fast: on"), !wipe, "wipe={wipe}: {shown}");
+            assert_eq!(shown.contains("» fast: on"), !wipe, "wipe={wipe}: {shown}");
         }
     }
 
@@ -39261,13 +39267,13 @@ mod tests {
         assert_eq!(
             shell.document(),
             vec![
-                "* undo: Restored /w/a.txt".to_string(),
+                "» undo: Restored /w/a.txt".to_string(),
                 String::new(),
-                "* undo: Deleted /w/a.txt (was newly created)".to_string(),
+                "» undo: Deleted /w/a.txt (was newly created)".to_string(),
                 String::new(),
-                "* undo: Could not undo /w/a.txt".to_string(),
+                "» undo: Could not undo /w/a.txt".to_string(),
                 String::new(),
-                "* undo: Nothing to undo.".to_string(),
+                "» undo: Nothing to undo.".to_string(),
                 String::new(),
             ]
         );
@@ -39294,7 +39300,7 @@ mod tests {
         shell.shell.flush_paced();
         assert_eq!(
             shell.document(),
-            vec!["* undo: Restored /w/a.txt".to_string(), String::new()]
+            vec!["» undo: Restored /w/a.txt".to_string(), String::new()]
         );
     }
 
@@ -39954,7 +39960,7 @@ mod tests {
                 "\u{25cf} 1 tool call \u{b7} 1 command",
                 "\u{2514} Ran make",
                 "",
-                "* something worth saying",
+                "» something worth saying",
                 "",
             ]
         );
@@ -40053,7 +40059,7 @@ mod tests {
         shell.apply(UiEvent::Notice(notice::Notice::neutral("", "first")));
         shell.apply(UiEvent::Notice(notice::Notice::neutral("", "second")));
 
-        assert_eq!(shell.document(), vec!["* first", "", "* second", ""]);
+        assert_eq!(shell.document(), vec!["» first", "", "» second", ""]);
     }
 
     #[test]
@@ -40078,7 +40084,7 @@ mod tests {
             vec![
                 "  a whole paragraph",
                 "",
-                "⚠ tool: read_file ok",
+                "! tool: read_file ok",
                 "",
                 "  half a sentence",
                 ""
@@ -40119,7 +40125,7 @@ mod tests {
         let rows = shell.paced(start, 400);
         let notice = rows
             .iter()
-            .position(|row| row == "⚠ tool: read_file ok")
+            .position(|row| row == "! tool: read_file ok")
             .expect("the notice");
         // The notice ends the answer's block where the stream had reached, so
         // what is above it is the first half and the blank row that block
@@ -40144,7 +40150,7 @@ mod tests {
         // keyboard.
         let mut shell = shell(24, 80);
         shell.apply(UiEvent::Notice(notice::Notice::neutral("", "said at once")));
-        assert_eq!(shell.document(), vec!["* said at once", ""]);
+        assert_eq!(shell.document(), vec!["» said at once", ""]);
     }
 
     #[test]
@@ -47321,7 +47327,7 @@ mod tests {
         shell.route_bytes(&[0x15]);
         shell.route_bytes(b"/workspace \r");
         assert!(
-            shell.document()[0].starts_with("* workspace: primary="),
+            shell.document()[0].starts_with("» workspace: primary="),
             "{:?}",
             shell.document()
         );
@@ -47375,17 +47381,17 @@ mod tests {
         shell.route_bytes(b"/allowlist reset \r");
         assert_eq!(
             shell.document()[0],
-            "* allowlist: reset commands: removed 0 rules (scope=local)"
+            "» allowlist: reset commands: removed 0 rules (scope=local)"
         );
         shell.route_bytes(b"/allowlist user reset \r");
         assert_eq!(
             shell.document()[0],
-            "* allowlist: reset commands: removed 0 rules (scope=user)"
+            "» allowlist: reset commands: removed 0 rules (scope=user)"
         );
         shell.route_bytes(b"/allowlist add tool \r");
         assert_eq!(
             shell.document()[0],
-            "* allowlist: added tool read: \"*\" (scope=local)"
+            "» allowlist: added tool read: \"*\" (scope=local)"
         );
     }
 
@@ -47485,7 +47491,7 @@ mod tests {
         assert_eq!(shell.geometry.panel, 0, "the column kept its rows");
         assert_eq!(
             shell.document(),
-            vec!["* provider: Preparing llmux.".to_string(), String::new()]
+            vec!["» provider: Preparing llmux.".to_string(), String::new()]
         );
         shell.route_bytes(b"\x1b[A");
         assert_eq!(shell.editor.text(), "/provider", "the recall");
@@ -47517,7 +47523,7 @@ mod tests {
         assert!(dismissed.editor.is_empty());
         assert_eq!(
             dismissed.document(),
-            vec!["* provider: Preparing llmux.".to_string(), String::new()]
+            vec!["» provider: Preparing llmux.".to_string(), String::new()]
         );
     }
 
@@ -47613,7 +47619,7 @@ mod tests {
         shell.route_bytes(b"/provider\r");
         assert!(shell.provider_picker.is_none(), "the column opened");
         assert!(shell.editor.is_empty(), "the composer was reseeded");
-        let busy = "* provider: Provider switching is unavailable until active and \
+        let busy = "» provider: Provider switching is unavailable until active and \
                     queued work finishes.";
         assert_eq!(shell.document(), vec![busy.to_string(), String::new()]);
 
@@ -47644,7 +47650,7 @@ mod tests {
         assert!(shell
             .document()
             .iter()
-            .any(|row| row.starts_with("* provider: Provider switching is unavailable")));
+            .any(|row| row.starts_with("» provider: Provider switching is unavailable")));
 
         // The turn starts and ends: nothing is running or waiting any more.
         shell.start_turn();
@@ -47771,7 +47777,7 @@ mod tests {
             assert_eq!(
                 shell.document(),
                 vec![
-                    "* provider: Already using Vercel AI Gateway.".to_string(),
+                    "» provider: Already using Vercel AI Gateway.".to_string(),
                     String::new()
                 ],
                 "{typed:?}"
@@ -47864,7 +47870,7 @@ mod tests {
         assert!(
             document
                 .iter()
-                .any(|row| row == "* provider: Switched to llmux with fable."),
+                .any(|row| row == "» provider: Switched to llmux with fable."),
             "{document:?}"
         );
         assert!(
@@ -48293,7 +48299,7 @@ mod tests {
         assert_eq!(
             shell.document(),
             [
-                format!("* workspace: primary={primary}"),
+                format!("» workspace: primary={primary}"),
                 "  saved_suppressed=false limit=16".to_string(),
                 "  additional directories: (none)".to_string(),
                 String::new(),
@@ -48344,7 +48350,7 @@ mod tests {
         assert_eq!(
             shell.document(),
             [
-                "* workspace: primary=/w".to_string(),
+                "» workspace: primary=/w".to_string(),
                 "  additional directories:".to_string(),
                 String::new(),
             ]
@@ -48388,7 +48394,7 @@ mod tests {
         );
         // The snapshot and the picker are not changes, and still answer.
         shell.route_bytes(b"/workspace list\r");
-        assert!(shell.document()[0].starts_with("* workspace: primary="));
+        assert!(shell.document()[0].starts_with("» workspace: primary="));
         shell.route_bytes(b"/workspace\r");
         assert!(shell.workspace_menu.is_some());
     }
@@ -48757,7 +48763,7 @@ mod tests {
         shell.route_bytes(b"/statusline context\r");
         let document = shell.document();
         assert!(not_saved(&document), "{document:?}");
-        assert_eq!(document[2], "* statusline: context: on", "{document:?}");
+        assert_eq!(document[2], "» statusline: context: on", "{document:?}");
         assert!(shell.statusline.context);
 
         shell.route_bytes(b"/statusline\r");
@@ -50387,11 +50393,11 @@ mod tests {
                 let _ = shell.document();
                 streamed_to_the_repeat(&mut shell, Instant::now(), opening, last);
                 let rows = shell.document();
-                let notice = format!("⚠ input: {sentence}");
+                let notice = format!("! input: {sentence}");
                 let at = rows
                     .iter()
                     .position(|row| {
-                        row.starts_with("⚠ input: ") && notice.starts_with(row.as_str())
+                        row.starts_with("! input: ") && notice.starts_with(row.as_str())
                     })
                     .unwrap_or_else(|| panic!("{cols}: {sentence:?} not in {rows:?}"));
                 let mut taken = vec![rows[at].clone()];
@@ -50445,7 +50451,7 @@ mod tests {
             let said: Vec<String> = shell
                 .document()
                 .into_iter()
-                .filter(|row| row.starts_with("⚠ input: "))
+                .filter(|row| row.starts_with("! input: "))
                 .collect();
             assert!(said.len() <= 1, "one turn said {said:?}");
             notices.extend(said.into_iter().map(|row| (at, row)));
@@ -50475,13 +50481,13 @@ mod tests {
             notices.len() >= 4,
             "too few said to mean anything: {notices:?}"
         );
-        let warning = format!("⚠ input: {PASTE_SUFFIX}");
+        let warning = format!("! input: {PASTE_SUFFIX}");
         assert_eq!(notices[0].1, warning, "fx's warning is said first");
         for (_, row) in &notices[1..] {
             assert!(
                 QUARANTINE_SENTENCES
                     .iter()
-                    .any(|sentence| *row == format!("⚠ input: {sentence}")),
+                    .any(|sentence| *row == format!("! input: {sentence}")),
                 "a repeat that is not one of xfx's sentences: {row:?}"
             );
         }
@@ -50497,7 +50503,7 @@ mod tests {
         assert!(shell.decoder.quarantined(), "an open sequence was released");
         assert_eq!(
             notices.last().map(|(_, row)| row.as_str()),
-            Some(format!("⚠ input: {PASTE_UNTIL_KEY}").as_str())
+            Some(format!("! input: {PASTE_UNTIL_KEY}").as_str())
         );
     }
 
@@ -51348,6 +51354,8 @@ mod tests {
     /// `:129-131`).
     const LABEL_DARK: &str = "\u{1b}[38;5;252m";
     const LABEL_LIGHT: &str = "\u{1b}[38;5;238m";
+    /// A neutral notice's label, dark (`theme.zig:127@1790ba8e6`).
+    const TOPIC_DARK: &str = "\u{1b}[38;5;255m";
     /// What closes any of them.
     const ENDED: &str = "\u{1b}[0m";
 
@@ -51398,14 +51406,14 @@ mod tests {
         // The echo is upstream's card: the rail is the band's hint grey, and
         // the text behind it is bold in the terminal's own foreground. The
         // notice is upstream's too: glyph and topic in the label grey, the
-        // body in the notice grey (`✗ command:ESC[38;5;250m Unknown…`).
+        // glyph bold, the body in the notice grey.
         assert_eq!(
             painted_rows(&mut shell),
             vec![
                 format!("{HINT_DARK}{RAIL}{ENDED} {BOLD}hello{ENDED}"),
                 String::new(),
                 format!(
-                    "{LABEL_DARK}\u{2717} {ENDED}{LABEL_DARK}tool:{ENDED}\
+                    "{LABEL_DARK}{BOLD}\u{2717} {ENDED}{LABEL_DARK}tool:{ENDED}\
                      {NOTICE_DARK} read_file refused{ENDED}"
                 ),
                 String::new(),
@@ -51469,12 +51477,12 @@ mod tests {
                 "  Opening line of the answer.".to_string(),
                 String::new(),
                 format!(
-                    "{LABEL_DARK}\u{2717} {ENDED}{LABEL_DARK}command:{ENDED}\
+                    "{LABEL_DARK}{BOLD}\u{2717} {ENDED}{LABEL_DARK}command:{ENDED}\
                      {NOTICE_DARK} Unknown command. Try /help.{ENDED}"
                 ),
                 String::new(),
                 format!(
-                    "{NOTICE_DARK}* {ENDED}{NOTICE_DARK}version:{ENDED}\
+                    "{TOPIC_DARK}{BOLD}» {ENDED}{TOPIC_DARK}version:{ENDED}\
                      {NOTICE_DARK} {}{ENDED}",
                     crate::build_info().version()
                 ),
@@ -51578,7 +51586,7 @@ mod tests {
         let screen = full_screen(&shell);
         let at = screen
             .iter()
-            .position(|row| row.starts_with("* session: "))
+            .position(|row| row.starts_with("» session: "))
             .expect("the session record");
         assert!(
             screen[at - 1].ends_with(" UTC \u{b7} Notice"),
@@ -51587,7 +51595,7 @@ mod tests {
         assert_eq!(
             screen[at],
             format!(
-                "* session: provider: {} \u{b7} model: {} \u{b7} effort: auto",
+                "» session: provider: {} \u{b7} model: {} \u{b7} effort: auto",
                 shell.provider.label(),
                 shell.model
             )
@@ -51615,7 +51623,7 @@ mod tests {
         assert!(
             !full_screen(&shell)
                 .iter()
-                .any(|row| row.starts_with("* session: ")),
+                .any(|row| row.starts_with("» session: ")),
             "{:#?}",
             full_screen(&shell)
         );
@@ -51672,13 +51680,15 @@ mod tests {
 
         // The answer's block ends on a blank row, which is the notice's blank
         // row above; the notice's own blank row below is what the answer that
-        // resumes starts under. A neutral label is the body's grey.
+        // resumes starts under.
         assert_eq!(
             painted_rows(&mut shell),
             vec![
                 "  before".to_string(),
                 String::new(),
-                format!("{NOTICE_DARK}* {ENDED}{NOTICE_DARK}tool:{ENDED}{NOTICE_DARK} ran{ENDED}"),
+                format!(
+                    "{TOPIC_DARK}{BOLD}» {ENDED}{TOPIC_DARK}tool:{ENDED}{NOTICE_DARK} ran{ENDED}"
+                ),
                 String::new(),
                 "  after".to_string(),
                 String::new(),
@@ -51720,7 +51730,7 @@ mod tests {
                 "  held while it was dark".to_string(),
                 String::new(),
                 format!(
-                    "{LABEL_LIGHT}⚠ {ENDED}{LABEL_LIGHT}tool:{ENDED}\
+                    "{LABEL_LIGHT}{BOLD}! {ENDED}{LABEL_LIGHT}tool:{ENDED}\
                      {NOTICE_LIGHT} read_file ok{ENDED}"
                 ),
                 String::new(),
@@ -52200,7 +52210,7 @@ mod tests {
         shell.route_bytes(b"draft");
         shell.route_bytes(b"\x0f");
         let tail = full_screen(&shell);
-        assert_eq!(tail[19], "* n: 19");
+        assert_eq!(tail[19], "» n: 19");
         shell.route_bytes(b"\x1b[5~");
         let paged = full_screen(&shell);
         assert_ne!(paged, tail, "PgUp did not move the screen");
@@ -52661,7 +52671,7 @@ mod tests {
         assert_eq!(
             shell.document(),
             [
-                "* images: 2 pending",
+                "» images: 2 pending",
                 "   - shot.png (image/png)",
                 "   - shot.png (image/png)",
                 ""
@@ -53359,7 +53369,7 @@ mod tests {
         assert_eq!(
             shell.document(),
             [
-                "* images: 1 pending".to_string(),
+                "» images: 1 pending".to_string(),
                 format!("   - {} (image/png)", name.replace("image-1-", "image-2-")),
                 String::new()
             ]
@@ -54394,7 +54404,7 @@ mod tests {
         shell.settle_band(Instant::now());
         assert_eq!(
             shell.document(),
-            ["* credits: balance=42.17", "  used=7.83", "  plan=pro", ""]
+            ["» credits: balance=42.17", "  used=7.83", "  plan=pro", ""]
         );
         // `credits-empty`: neutral, and says there was nothing.
         shell.credit_asks.deliver(crate::credits::Answer::Credits {
@@ -54464,7 +54474,7 @@ mod tests {
             shell
                 .document()
                 .iter()
-                .any(|row| row == "* credits: balance=42.17"),
+                .any(|row| row == "» credits: balance=42.17"),
             "the answer was dropped"
         );
     }
@@ -55315,7 +55325,7 @@ mod tests {
         assert!(
             document
                 .iter()
-                .any(|row| row == "* Reasoning effort set to low for openai/gpt-6-astra"),
+                .any(|row| row == "» Reasoning effort set to low for openai/gpt-6-astra"),
             "{document:?}"
         );
     }
@@ -55366,13 +55376,13 @@ mod tests {
         assert!(
             document
                 .iter()
-                .any(|row| row == "* Reasoning effort set to low for odd ]0;x  model"),
+                .any(|row| row == "» Reasoning effort set to low for odd ]0;x  model"),
             "{document:?}"
         );
         assert!(
             document
                 .iter()
-                .any(|row| row == "* Reasoning effort set to default for odd ]0;x  model"),
+                .any(|row| row == "» Reasoning effort set to default for odd ]0;x  model"),
             "{document:?}"
         );
         // The `/effort ` column lists the same parsable names and nothing else.
@@ -55597,7 +55607,7 @@ mod tests {
     #[test]
     fn right_on_reasoning_effort_walks_the_models_levels_saves_effort_and_tells_the_runtime() {
         // `fx-settings-effort-40x120-right1..3`, `-left`: each change says
-        // only `* effort: saved to user settings (scope=user)`.
+        // only `» effort: saved to user settings (scope=user)`.
         let root = tempfile::tempdir().expect("a root");
         let mut shell = shell_at_home(root.path(), 40, 120);
         shell.apply(UiEvent::CatalogLoaded {
@@ -55719,7 +55729,7 @@ mod tests {
         );
         assert!(
             written.contains(
-                &"* collapse tool calls: saved to user settings (scope=user)".to_string()
+                &"» collapse tool calls: saved to user settings (scope=user)".to_string()
             ),
             "{written:#?}"
         );
@@ -56287,7 +56297,7 @@ mod tests {
         let document = shell.document();
         assert!(
             document.iter().any(
-                |row| row.starts_with("⚠ history: failed to save input history (")
+                |row| row.starts_with("! history: failed to save input history (")
                     && row.ends_with("); submission continued")
             ),
             "{document:?}"
@@ -57549,7 +57559,7 @@ mod tests {
                 .collect();
             assert_eq!(
                 rejoined,
-                format!("* skills: {said_back}"),
+                format!("» skills: {said_back}"),
                 "{line}: {document:#?}"
             );
         }
@@ -57557,7 +57567,7 @@ mod tests {
         assert_eq!(
             shell.document()[..2],
             [
-                "* skills: xfx workspace roots are auto-discovered from .xfx/skills and skills/."
+                "» skills: xfx workspace roots are auto-discovered from .xfx/skills and skills/."
                     .to_string(),
                 format!("  xfx managed install root: {}", managed.display()),
             ]
@@ -59190,7 +59200,7 @@ mod tests {
     #[test]
     fn enter_forks_before_the_selected_prompt_and_the_fork_replays_with_its_two_lines() {
         // `fx-p5-effort-fork-fork-40x120-forked` and `.title`: the screen and
-        // scrollback reset, `* session forked: <title>`, the plain line that
+        // scrollback reset, `» session forked: <title>`, the plain line that
         // resumes the source, the kept turn, the prompt back in the composer
         // unsent, and the window called the fork.
         let mut shell = shell(40, 120);
@@ -59221,7 +59231,7 @@ mod tests {
         assert_eq!(
             document[..5],
             [
-                "* session forked: first prompt alpha (fork)".to_string(),
+                "» session forked: first prompt alpha (fork)".to_string(),
                 String::new(),
                 format!("original session xfx --resume {source}"),
                 String::new(),

@@ -4818,7 +4818,7 @@ mod tests {
 
     #[test]
     fn a_reset_hands_to_scrollback_what_a_held_speed_save_said_before_it() {
-        // Upstream saves on the command's own thread and then says `* fast:
+        // Upstream saves on the command's own thread and then says `» fast:
         // on` (`applyFastMode`, `session_commands.zig:781-797`), so a `/clear`
         // typed after `/fast` hands a screen that already holds it. Here the
         // write is the band's writer's; the reset waits for it, writes what it
@@ -6071,9 +6071,9 @@ mod tests {
             "xfx's own line kept the palette the session started in: {written:?}"
         );
         // And the notice's label -- glyph and topic, upstream's 252 on dark --
-        // in the light theme's 238 (`theme.zig:129-131`), one run of it.
+        // in the light theme's 238 (`theme.zig:129-131`), the glyph still bold.
         assert!(
-            written.contains("\u{1b}[38;5;238m⚠ tool:"),
+            written.contains("\u{1b}[38;5;238m\u{1b}[1m! \u{1b}[0m\u{1b}[38;5;238mtool:\u{1b}[0m"),
             "the notice's label kept the palette the session started in: {written:?}"
         );
         assert!(
@@ -6810,8 +6810,8 @@ mod tests {
             on_screen(band, line, " 42 "),
             on_screen(band, line, "\"hi"),
             on_screen(band, line, "# note"),
-            on_screen(band, "⚠ tool:", "tool:"),
-            on_screen(band, "⚠ tool:", "read_file ok"),
+            on_screen(band, "! tool:", "tool:"),
+            on_screen(band, "! tool:", "read_file ok"),
             on_screen(band, "\u{2503} keep the header", "\u{2503}"),
         ]
     }

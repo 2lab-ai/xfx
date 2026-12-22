@@ -5624,7 +5624,7 @@ async fn apply_deferred(
 /// again, saying nothing.
 ///
 /// **The band has saved it and said how that went** already, above its
-/// `* fast: on`, as upstream persists before it announces
+/// `» fast: on`, as upstream persists before it announces
 /// ([`super::speed_save`]). The write here is the file's order rather than a
 /// second report: this thread writes the model changes, and one put aside
 /// behind a turn is saved when the turn ends, with the switches as they then
@@ -6481,7 +6481,7 @@ async fn one_turn(
         inner: &mut teed,
         control,
     };
-    // And each request the turn settles, as the full transcript's `* network:`
+    // And each request the turn settles, as the full transcript's `» network:`
     // record (`super::full_transcript::Networked`).
     let provider = super::full_transcript::Networked::new(
         provider,
@@ -14262,7 +14262,7 @@ mod tests {
     fn a_speed_written_again_after_a_model_change_says_nothing_of_a_save_that_landed() {
         // `change_speed` says only a failure of its write. Under a model a
         // process override pins, a write that lands reports the shadowing
-        // layer -- the band's write said that already, above its `* fast:
+        // layer -- the band's write said that already, above its `» fast:
         // on` -- so a corrective write after a held model change (which is
         // when a failure would be said) still says nothing when it lands: the
         // `Tone::Error` filter.
@@ -14391,7 +14391,7 @@ mod tests {
                                "fast_mode": true, "ultrafast_mode": false,
                                "fast_mode_model_bound": true})
         );
-        // What the band's write of the same change says, above its `* fast:
+        // What the band's write of the same change says, above its `» fast:
         // on` (`super::speed_save`).
         assert_eq!(
             state.save_speed("fast"),
