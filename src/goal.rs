@@ -4,7 +4,7 @@
 use crate::gateway::protocol::{ContentPart, Message, ToolCall};
 use crate::session::{SessionEvent, SessionRecorder};
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 const MAX_BYTES: usize = 16 * 1024;
@@ -13,8 +13,6 @@ const MAX_IDLE: u32 = 3;
 /// The model steps a turn that carries a goal may take outside the
 /// interactive shells, where nobody watches it, when the user set no limit.
 pub(crate) const UNWATCHED_STEPS: u32 = 200;
-/// How many of a run's calls are remembered to tell a repeated one.
-const REMEMBERED_CALLS: usize = 256;
 /// How much of a goal the notice of a resumed session quotes.
 const NAMED_BYTES: usize = 200;
 pub(crate) const CONTINUE: &str = "Continue working on the active goal. Check the result before reporting completion. If the goal is satisfied, end with [goal:complete]. If input or authorization is needed, say what is needed and end with [goal:blocked].";
@@ -43,18 +41,20 @@ pub enum Status {
 
 /// Where the words are read, which decides how the next action is typed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Reader {
+pub(crate) enum Reader<'a> {
     /// The full-screen session or the line shell.
     Shell,
-    /// The output of `xfx goal` or `xfx ask`.
-    CommandLine,
+    /// The output of `xfx goal` or `xfx ask`, with the session its command
+    /// named by id: `last` may be another one by the time the words are read.
+    CommandLine(Option<&'a str>),
 }
 
-impl Reader {
-    fn command(self) -> &'static str {
+impl Reader<'_> {
+    fn command(self) -> String {
         match self {
-            Self::Shell => "/goal",
-            Self::CommandLine => "xfx goal",
+            Self::Shell => "/goal".into(),
+            Self::CommandLine(None) => "xfx goal".into(),
+            Self::CommandLine(Some(id)) => format!("xfx goal --resume {id}"),
         }
     }
 }
@@ -74,14 +74,15 @@ impl Status {
     }
 
     /// What the user does to go on, for a goal that is waiting for them.
-    fn next(self, reader: Reader) -> Option<String> {
+    fn next(self, reader: Reader<'_>) -> Option<String> {
         let resume = format!("{} resume to go on", reader.command());
         match (self, reader) {
             (Self::Active | Self::Complete, _) => None,
             (Self::Blocked, Reader::Shell) => Some(format!("reply or {resume}")),
-            (Self::Blocked, Reader::CommandLine) => {
-                Some("xfx ask --resume last <reply> to go on".into())
-            }
+            (Self::Blocked, Reader::CommandLine(id)) => Some(format!(
+                "xfx ask --resume {} <reply> to go on",
+                id.unwrap_or("last")
+            )),
             _ => Some(resume),
         }
     }
@@ -111,7 +112,7 @@ impl Action {
             "resume" => Ok(Self::Resume),
             "clear" => Ok(Self::Clear),
             _ => {
-                let text = line.strip_prefix("set ").unwrap_or(line).trim();
+                let text = task(line);
                 validate(text)?;
                 Ok(Self::Set(text.to_owned()))
             }
@@ -161,6 +162,12 @@ impl Action {
     }
 }
 
+/// The task in what follows the command: `set` in front of it is for one that
+/// is spelled like another action.
+pub(crate) fn task(argument: &str) -> &str {
+    argument.strip_prefix("set ").unwrap_or(argument).trim()
+}
+
 pub(crate) fn validate(text: &str) -> Result<(), String> {
     if text.trim().is_empty() || text.len() > MAX_BYTES {
         return Err(format!("A goal needs 1 to {MAX_BYTES} bytes of text."));
@@ -174,10 +181,13 @@ pub(crate) fn validate(text: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn describe(goal: Option<&Goal>, reader: Reader) -> String {
+/// The goal as the user is told of it. `running` is whether a turn works on
+/// it now: one left active without a turn was cut off with its process.
+pub(crate) fn describe(goal: Option<&Goal>, running: bool, reader: Reader<'_>) -> String {
     let Some(goal) = goal else {
         return format!("No active goal. Use {} <task> to start.", reader.command());
     };
+    let goal = if running { goal } else { &goal.at_rest() };
     let named = crate::output::safe_one_line(&goal.text, MAX_BYTES);
     said([
         Some(goal.status.label()),
@@ -186,23 +196,21 @@ pub(crate) fn describe(goal: Option<&Goal>, reader: Reader) -> String {
     ])
 }
 
-/// What opening a session says of a goal it left unfinished. A goal that is
-/// still active there was cut off with the process that worked on it.
+/// What opening a session says of a goal it left unfinished.
 pub(crate) fn unfinished(goal: Option<&Goal>) -> Option<String> {
     let goal = goal.filter(|goal| goal.status != Status::Complete)?;
-    let status = match goal.status {
-        Status::Active => Status::Interrupted,
-        status => status,
+    let goal = Goal {
+        text: crate::output::safe_one_line(&goal.text, NAMED_BYTES),
+        status: goal.status,
     };
-    let text = crate::output::safe_one_line(&goal.text, NAMED_BYTES);
-    Some(describe(Some(&Goal { text, status }), Reader::Shell))
+    Some(describe(Some(&goal), false, Reader::Shell))
 }
 
 /// What a turn that carried the goal ended it with, and how to go on.
 ///
 /// Every front end says it once its turn is over. A goal still active then
 /// is one whose turn never reached the model, so nothing works on it.
-pub(crate) fn stopped(recorder: &mut SessionRecorder, reader: Reader) -> Option<String> {
+pub(crate) fn stopped(recorder: &mut SessionRecorder, reader: Reader<'_>) -> Option<String> {
     let mut goal = recorder.state().goal.clone()?;
     if goal.status == Status::Active {
         goal.status = Status::Failed;
@@ -227,6 +235,15 @@ impl Goal {
     /// going again.
     pub(crate) fn carried(&self) -> bool {
         !matches!(self.status, Status::Paused | Status::Complete)
+    }
+
+    /// The goal as it is when no turn works on it.
+    pub(crate) fn at_rest(&self) -> Self {
+        let mut goal = self.clone();
+        if goal.status == Status::Active {
+            goal.status = Status::Interrupted;
+        }
+        goal
     }
 
     pub(crate) fn context(&self) -> String {
@@ -265,7 +282,7 @@ pub(crate) fn showable(answer: &str) -> usize {
 /// call, or when every call it made repeats an earlier one and its result.
 #[derive(Debug)]
 pub(crate) struct Progress {
-    seen: VecDeque<u64>,
+    seen: HashSet<u64>,
     idle: u32,
     /// Whether the next answer without a call is no follow-up's: it answers
     /// the user, or closes a follow-up its calls have already judged.
@@ -275,7 +292,7 @@ pub(crate) struct Progress {
 impl Progress {
     pub(crate) fn new() -> Self {
         Self {
-            seen: VecDeque::new(),
+            seen: HashSet::new(),
             idle: 0,
             judged: true,
         }
@@ -302,14 +319,7 @@ impl Progress {
             .filter(|part| matches!(part, ContentPart::ToolResult { .. }));
         let mut new = false;
         for (call, result) in calls.iter().zip(results) {
-            let digest = digest(call, result);
-            if !self.seen.contains(&digest) {
-                new = true;
-                self.seen.push_back(digest);
-                if self.seen.len() > REMEMBERED_CALLS {
-                    self.seen.pop_front();
-                }
-            }
+            new |= self.seen.insert(digest(call, result));
         }
         self.idle = if new { 0 } else { self.idle + 1 };
         self.judged = true;
@@ -445,12 +455,17 @@ mod tests {
                 "stopped by an error · xfx goal resume to go on",
             ),
         ] {
-            for (reader, expected) in [(Reader::Shell, shell), (Reader::CommandLine, command_line)]
-            {
+            for (reader, expected) in [
+                (Reader::Shell, shell),
+                (Reader::CommandLine(None), command_line),
+            ] {
                 let mut words = expected.split(" · ");
                 let mut named = vec![words.next().unwrap(), "write the report"];
                 named.extend(words);
-                assert_eq!(describe(Some(&goal(status)), reader), named.join(" · "));
+                assert_eq!(
+                    describe(Some(&goal(status)), true, reader),
+                    named.join(" · ")
+                );
             }
         }
     }
@@ -534,14 +549,17 @@ mod tests {
     }
 
     #[test]
-    fn a_run_remembers_a_bounded_number_of_calls_and_none_a_compaction_removed() {
+    fn a_cycle_of_any_length_is_no_progress_until_a_compaction_removed_its_results() {
         let mut progress = Progress::new();
-        for index in 0..=REMEMBERED_CALLS {
-            read(&mut progress, &index.to_string(), "one");
+        for index in 0..1000 {
+            assert!(!read(&mut progress, &index.to_string(), "one"));
         }
-        assert_eq!(progress.seen.len(), REMEMBERED_CALLS);
+        for (path, stalled) in [("0", false), ("1", false), ("2", true)] {
+            assert_eq!(read(&mut progress, path, "one"), stalled, "{path}");
+        }
+        progress.asked();
         progress.compacted();
-        for path in ["1", "2", "3", "4"] {
+        for path in ["0", "1", "2", "3"] {
             assert!(!read(&mut progress, path, "one"));
         }
     }

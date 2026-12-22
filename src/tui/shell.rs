@@ -14219,11 +14219,15 @@ impl Shell {
             compaction.answer();
         }
         let mut text = self.editor.text().to_string();
-        if let Some((cut, submitted)) = self.after_badges(&text) {
-            self.run_command_after_badges(&text, cut, &submitted);
-            return;
-        }
-        let mut submitted = router::classify(&text);
+        let mut submitted = match self.after_badges(&text) {
+            // The images are the task's, as they are a prompt's.
+            Some((_, submitted)) if starts_goal(&submitted) => submitted,
+            Some((cut, submitted)) => {
+                self.run_command_after_badges(&text, cut, &submitted);
+                return;
+            }
+            None => router::classify(&text),
+        };
         // A prompt's typed image paths first, because a path that cannot be
         // attached stops the prompt before anything below records it; then
         // its badges' numbers against the ones its words say.
@@ -14289,9 +14293,11 @@ impl Shell {
                 entities.filter_map(|entity| entity.earlier(lead)).collect(),
             )
         });
+        // A goal's task is a prompt here too.
+        let prompts = matches!(submitted, Submitted::Prompt(_)) || starts_goal(&submitted);
         if !recording {
             self.history.leave();
-        } else if !matches!(submitted, Submitted::Prompt(_)) {
+        } else if !prompts {
             if let Some(entry) = entry.take() {
                 self.history.record(entry);
             }
@@ -14320,6 +14326,26 @@ impl Shell {
                 }
                 _ => self.write_notice(&notice::Notice::error("", MODEL_USAGE)),
             },
+            Submitted::Command {
+                command: interactive::Slash::Goal,
+                argument,
+            } => {
+                let carries_images = self.editor.entities().images().next().is_some();
+                if self.run_goal(argument) {
+                    self.take_draft();
+                    self.edited(None);
+                    self.gestures.submitted();
+                    if let Some(entry) = entry.take() {
+                        self.history.record(entry);
+                    }
+                    if carries_images {
+                        saved = None;
+                    }
+                } else {
+                    self.history.leave();
+                    saved = None;
+                }
+            }
             Submitted::Command { .. } => self.run_command(&submitted),
             // A line that begins with `/` and names nothing -- or names a
             // command that takes nothing, with something after it -- is a
@@ -14504,7 +14530,11 @@ impl Shell {
         // from, as the composer's badges did.
         let links = badge_links(images.iter().map(|image| (image.id, image.path.as_path())));
         let work = if let Some(action) = goal {
-            TurnWork::Goal(action)
+            TurnWork::Goal {
+                action,
+                images,
+                skills,
+            }
         } else if images.is_empty() && skills.is_empty() {
             TurnWork::Submit(prompt)
         } else {
@@ -14924,6 +14954,94 @@ impl Shell {
         self.close_prose();
     }
 
+    /// `/goal`, and whether it was taken: one that was refused has said why,
+    /// and its line stays in the composer.
+    fn run_goal(&mut self, argument: &str) -> bool {
+        use crate::goal::Action;
+        let refusal = match Action::parse(argument) {
+            Ok(Action::Show) => {
+                let goal = self.work.goal();
+                let said = crate::goal::describe(
+                    goal.as_ref(),
+                    self.turn_pending(),
+                    crate::goal::Reader::Shell,
+                );
+                self.announce(notice::Notice::neutral("goal", said));
+                return true;
+            }
+            Err(problem) => notice::Notice::error("goal", problem),
+            Ok(_) if self.unsaved => notice::Notice::error("goal", "A goal needs a saved session."),
+            Ok(_) if self.turn_pending() => notice::Notice::warning(
+                "goal",
+                "Stop the current turn with Esc before changing its goal.",
+            ),
+            Ok(Action::Set(_)) => return self.start_goal(crate::goal::task(argument)),
+            Ok(Action::Resume) if !self.editor.entities().is_empty() => {
+                notice::Notice::warning("goal", "Finish the current draft before resuming a goal.")
+            }
+            Ok(action) => {
+                if let Some(prompt) = action.prompt().map(str::to_owned) {
+                    return self.send_request(prompt.clone(), &prompt, Some(action));
+                }
+                let work = TurnWork::Goal {
+                    action,
+                    images: Vec::new(),
+                    skills: Vec::new(),
+                };
+                match self.work.submit(work) {
+                    Ok(()) => return true,
+                    Err(error) => self.refused(error),
+                }
+                return false;
+            }
+        };
+        self.write_notice(&refusal);
+        false
+    }
+
+    /// Sends `task`, the end of the draft, as a prompt that sets the goal: the
+    /// command goes from the draft, what stands before it and in the task
+    /// stays, and the goal's text is what the draft then stands for.
+    fn start_goal(&mut self, task: &str) -> bool {
+        let typed = self.draft_before();
+        let Some(head) = typed.text.trim_end().strip_suffix(task) else {
+            return false;
+        };
+        let at = head.rfind('/').unwrap_or(head.len());
+        let cut = head.len() - at;
+        let mut entities = Entities::new();
+        for span in &typed.spans {
+            let mut span = span.clone();
+            if span.start >= head.len() {
+                span.start -= cut;
+                span.end -= cut;
+            }
+            entities.register(span);
+        }
+        let draft = format!("{}{task}", &head[..at]);
+        let sent = self.editor.set_text(&draft, entities)
+            && !matches!(self.attach_typed(&draft), Typed::Refused)
+            && {
+                self.renumber_lookalikes();
+                let text = self.editor.text().to_string();
+                let prompt = self.expanded_prompt(&text, text.trim());
+                match crate::goal::validate(&prompt) {
+                    Ok(()) => {
+                        let action = crate::goal::Action::Set(prompt.clone());
+                        self.send_request(prompt, &text, Some(action))
+                    }
+                    Err(problem) => {
+                        self.write_notice(&notice::Notice::error("goal", problem));
+                        false
+                    }
+                }
+            };
+        if !sent {
+            self.restore_draft(typed);
+        }
+        sent
+    }
+
     /// One canonical command, with the rest of the line as its argument.
     ///
     /// The composer is cleared first for all of them: a command is not offered
@@ -15004,6 +15122,20 @@ impl Shell {
         self.gestures.submitted();
         router::route(submitted, self);
     }
+}
+
+/// Whether the line gives a goal its task, which goes out as a prompt -- or
+/// would, were it not one that is refused.
+fn starts_goal(submitted: &Submitted) -> bool {
+    use crate::goal::Action;
+    let Submitted::Command {
+        command: interactive::Slash::Goal,
+        argument,
+    } = submitted
+    else {
+        return false;
+    };
+    matches!(Action::parse(argument), Ok(Action::Set(_)) | Err(_))
 }
 
 /// What [`Shell::attach_typed`] did to a prompt's draft.
@@ -15306,46 +15438,7 @@ impl CommandHandlers for Shell {
     }
 
     fn goal(&mut self, argument: &str) {
-        let action = match crate::goal::Action::parse(argument) {
-            Ok(action) => action,
-            Err(problem) => {
-                self.write_notice(&notice::Notice::error("goal", problem));
-                return;
-            }
-        };
-        if action == crate::goal::Action::Show {
-            self.announce(notice::Notice::neutral(
-                "goal",
-                crate::goal::describe(self.work.goal().as_ref(), crate::goal::Reader::Shell),
-            ));
-            return;
-        }
-        if self.unsaved {
-            self.write_notice(&notice::Notice::error(
-                "goal",
-                "A goal needs a saved session.",
-            ));
-            return;
-        }
-        if self.turn_pending() {
-            self.write_notice(&notice::Notice::warning(
-                "goal",
-                "Stop the current turn with Esc before changing its goal.",
-            ));
-            return;
-        }
-        if let Some(prompt) = action.prompt().map(str::to_owned) {
-            if !self.editor.text().is_empty() {
-                self.write_notice(&notice::Notice::warning(
-                    "goal",
-                    "Finish the current draft before starting a goal.",
-                ));
-                return;
-            }
-            self.send_request(prompt.clone(), &prompt, Some(action));
-        } else if let Err(error) = self.work.submit(TurnWork::Goal(action)) {
-            self.refused(error);
-        }
+        self.run_goal(argument);
     }
 
     fn model(&mut self, argument: &str) {
@@ -63366,13 +63459,117 @@ mod tests {
         );
     }
 
+    /// The task a goal was handed to the runtime with, the numbers of its
+    /// images and the names of its skills.
+    fn goal_taken(shell: &mut Fixture) -> (String, Vec<u32>, Vec<String>) {
+        match shell.picks_up() {
+            TurnWork::Goal {
+                action: crate::goal::Action::Set(task),
+                images,
+                skills,
+            } => (
+                task,
+                images.iter().map(|image| image.id).collect(),
+                skills.into_iter().map(|skill| skill.name).collect(),
+            ),
+            other => panic!("not a goal's task: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_goals_task_is_the_draft_behind_the_command_with_everything_it_stands_for() {
+        // Kept as the composer shows it, a paste would be saved as the summary
+        // of itself, and the images and skills would go nowhere.
+        let mut shell = shell(24, 80);
+        let block = format!("{}\n{}", "y".repeat(900), "z".repeat(900));
+        shell.route_bytes(b"/goal fix this: ");
+        shell.route_bytes(format!("\x1b[200~{block}\x1b[201~").as_bytes());
+        shell.route_bytes(b"\r");
+        assert_eq!(
+            goal_taken(&mut shell),
+            (format!("fix this: {block}"), vec![], vec![])
+        );
+        assert!(shell.editor.is_empty());
+
+        let mut shell = skilled();
+        shell.route_bytes(b"/goal $dem");
+        shell.route_bytes(b"\r");
+        shell.route_bytes(b" run it\r");
+        assert_eq!(
+            goal_taken(&mut shell),
+            ("$demo run it".to_string(), vec![], vec!["demo".to_string()])
+        );
+
+        // An image attached before the command, and one named in the task.
+        for line in [&b" /goal describe it\r"[..], b" /goal set describe it\r"] {
+            let mut shell = attaching();
+            shell.route_bytes(b"/image shot.png\r");
+            shell.route_bytes(line);
+            assert_eq!(
+                goal_taken(&mut shell),
+                ("[Image #1] describe it".to_string(), vec![1], vec![])
+            );
+            assert!(shell.editor.is_empty());
+        }
+        let mut shell = attaching();
+        shell.route_bytes(b"/goal describe shot.png please\r");
+        assert_eq!(
+            goal_taken(&mut shell),
+            ("describe [Image #1] please".to_string(), vec![1], vec![])
+        );
+    }
+
+    #[test]
+    fn a_goal_that_is_refused_stays_in_the_composer_as_it_was_typed() {
+        let mut running = shell(24, 80);
+        turn_running(&mut running, b"a question\r");
+        let _ = running.picks_up();
+        running.route_bytes(b"/goal ");
+        running.route_bytes(format!("\x1b[200~{}\x1b[201~", "y".repeat(1200)).as_bytes());
+        let typed = running.editor.text().to_string();
+        running.route_bytes(b"\r");
+        assert!(running
+            .document()
+            .iter()
+            .any(|row| row.contains("Stop the current turn")));
+        assert_eq!(running.editor.text(), typed);
+        assert_eq!(running.editor.entities().len(), 1, "the paste is still one");
+        assert!(running.sent.try_recv().is_err());
+
+        // Longer than a goal may be, once its paste is put back.
+        let mut long = shell(24, 80);
+        long.route_bytes(b"/goal ");
+        long.route_bytes(format!("\x1b[200~{}\x1b[201~", "y".repeat(20_000)).as_bytes());
+        let typed = long.editor.text().to_string();
+        long.route_bytes(b"\r");
+        assert_eq!(long.editor.text(), typed);
+        assert!(long
+            .document()
+            .iter()
+            .any(|row| row.contains("A goal needs 1 to 16384 bytes")));
+
+        // Behind an image, too: neither it nor the words are lost.
+        let mut pictured = attaching();
+        pictured.route_bytes(b"/image shot.png\r");
+        pictured.route_bytes(format!(" /goal {}", "y".repeat(17_000)).as_bytes());
+        let typed = pictured.editor.text().to_string();
+        pictured.route_bytes(b"\r");
+        assert_eq!(pictured.editor.text(), typed);
+        assert_eq!(attached_ids(&pictured), [1]);
+
+        let mut unsaved = shell(24, 80);
+        unsaved.shell.unsaved = true;
+        unsaved.route_bytes(b"/goal write the report\r");
+        assert_eq!(unsaved.editor.text(), "/goal write the report");
+    }
+
     #[test]
     fn goal_slash_queues_a_typed_task_and_keeps_controls_local() {
         let mut f = shell(40, 120);
         f.route_bytes(b"/goal verify release\r");
         assert_eq!(
-            f.picks_up(),
-            TurnWork::Goal(crate::goal::Action::Set("verify release".to_owned()))
+            goal_taken(&mut f),
+            ("verify release".to_owned(), vec![], vec![])
         );
         assert!(f.editor.text().is_empty());
         let mut fresh = shell(40, 120);
@@ -63383,7 +63580,13 @@ mod tests {
             .any(|row| row.contains("No active goal")));
         assert!(fresh.sent.try_recv().is_err());
         fresh.route_bytes(b"/goal clear\r");
-        assert_eq!(fresh.picks_up(), TurnWork::Goal(crate::goal::Action::Clear));
+        assert!(matches!(
+            fresh.picks_up(),
+            TurnWork::Goal {
+                action: crate::goal::Action::Clear,
+                ..
+            }
+        ));
     }
 
     #[test]

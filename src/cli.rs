@@ -467,8 +467,9 @@ enum RawCommand {
     /// Read, set, or clear the durable user goal
     ///
     /// Exits 0 when the goal is complete, and 1 when it needs input, was
-    /// interrupted, failed or was stopped at a limit. A run stops after 200
-    /// steps unless max_agent_steps or XFX_MAX_AGENT_STEPS is set; 0 is no limit.
+    /// interrupted, failed, reached the step limit or made no progress in three
+    /// follow-ups. The step limit is 200 steps unless max_agent_steps or
+    /// XFX_MAX_AGENT_STEPS is set; 0 is no limit.
     Goal {
         /// Forget the objective of the selected session
         #[arg(long, conflicts_with = "text")]

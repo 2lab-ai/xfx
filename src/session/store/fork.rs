@@ -83,6 +83,9 @@ impl SessionStore {
     ///   ` (fork)` once -- a fork of a fork carries one -- and, when the
     ///   session was bound elsewhere at that frame, a rebind to `workspace`,
     ///   as a resume writes one.
+    /// - **Its goal: none** (`crate::goal`, xfx's own). The one the kept frames
+    ///   set may have been cleared, paused or finished since, and a fork is a
+    ///   new line of work, whose goal is the person's to give.
     /// - **Its images.** Each one a kept frame names is hard-linked from the
     ///   source's folder, or copied when a link is refused or would not be a
     ///   private file of this account ([`carry_image`]); each is checked
@@ -234,6 +237,9 @@ impl SessionStore {
                     },
                 )?;
             }
+        }
+        if log.state.goal.is_some() {
+            log.push(now, SessionEvent::GoalChanged { goal: None })?;
         }
         if let Some(title) = replay.state.title().as_deref().and_then(fork_title) {
             log.push(

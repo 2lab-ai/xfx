@@ -1582,7 +1582,8 @@ pub async fn run(
                             let goal = conversation
                                 .as_ref()
                                 .and_then(|c| c.recorder.state().goal.as_ref());
-                            let said = crate::goal::describe(goal, crate::goal::Reader::Shell);
+                            let said =
+                                crate::goal::describe(goal, false, crate::goal::Reader::Shell);
                             writeln!(io::stdout(), "[goal] {said}")?;
                             continue;
                         }
@@ -1635,7 +1636,8 @@ pub async fn run(
                             .await?;
                         } else {
                             let goal = current.recorder.state().goal.as_ref();
-                            let said = crate::goal::describe(goal, crate::goal::Reader::Shell);
+                            let said =
+                                crate::goal::describe(goal, false, crate::goal::Reader::Shell);
                             writeln!(io::stdout(), "[goal] {said}")?;
                         }
                     }

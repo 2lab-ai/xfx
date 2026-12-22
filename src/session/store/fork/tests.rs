@@ -803,6 +803,36 @@ fn a_fork_before_the_first_prompt_is_empty_and_there_is_no_turn_zero() {
 }
 
 #[test]
+fn a_fork_takes_no_goal_wherever_it_is_made() {
+    // Set before the first prompt, cleared after the second turn: a fork at
+    // any earlier point would bring back a goal the person let go of.
+    let bench = bench();
+    let (mut recorder, source) = bench.open(&bench.workspace);
+    let goal = |status| SessionEvent::GoalChanged {
+        goal: Some(crate::goal::Goal {
+            text: "write the report".to_string(),
+            status,
+        }),
+    };
+    recorder.commit(goal(crate::goal::Status::Active));
+    turn(&mut recorder, "write the report", "Half of it.");
+    recorder.commit(goal(crate::goal::Status::Interrupted));
+    turn(&mut recorder, "a question", "An answer. [goal:complete]");
+    recorder.commit(SessionEvent::GoalChanged { goal: None });
+    turn(&mut recorder, "another", "Another answer.");
+    drop(recorder);
+
+    for before_turn in 1..=4 {
+        let fork = bench.fork(&source, before_turn).expect("forked");
+        let state = bench.state(fork.id());
+        assert_eq!(state.goal, None, "before turn {before_turn}");
+        // Its turns are still what they were.
+        let worked: Vec<bool> = state.turns.iter().map(|turn| turn.goal).collect();
+        assert_eq!(worked, [true, false, false][..before_turn - 1]);
+    }
+}
+
+#[test]
 fn a_turn_that_has_not_ended_cannot_be_kept() {
     // Upstream's fork point is a turn's `turn_committed` or
     // `turn_interrupted` line; one with neither is not found

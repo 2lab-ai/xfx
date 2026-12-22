@@ -2331,7 +2331,11 @@ impl Runtime {
         }
         let Some(current) = self.conversation.as_mut() else {
             return if *action == crate::goal::Action::Show {
-                Ok(crate::goal::describe(None, crate::goal::Reader::Shell))
+                Ok(crate::goal::describe(
+                    None,
+                    false,
+                    crate::goal::Reader::Shell,
+                ))
             } else {
                 Err("No active session.".to_owned())
             };
@@ -2339,6 +2343,8 @@ impl Runtime {
         action.apply(&mut current.recorder)?;
         Ok(crate::goal::describe(
             current.recorder.state().goal.as_ref(),
+            // Its turn is the next thing that runs.
+            action.prompt().is_some(),
             crate::goal::Reader::Shell,
         ))
     }
@@ -3587,7 +3593,11 @@ async fn turn_loop(
         // anything the work holds was given ([`Runtime::overwrote`]).
         state.overwrote = Overwrote::default();
         let ended = match item {
-            TurnWork::Goal(action) => {
+            TurnWork::Goal {
+                action,
+                images,
+                skills,
+            } => {
                 let result = state.apply_goal(&action, &cancel.mirror());
                 state.publish_board();
                 let description = match &result {
@@ -3616,7 +3626,7 @@ async fn turn_loop(
                         run_turn(
                             &mut state,
                             task.to_string(),
-                            (Vec::new(), Vec::new()),
+                            (images, skills),
                             events,
                             &cancel,
                             &control,
@@ -3690,17 +3700,14 @@ async fn turn_loop(
                 Ended::Turn
             }
             TurnWork::Fork { before_turn } => {
-                match state.fork(before_turn, &cancel.mirror()) {
-                    Some((replay, source)) => {
-                        let forked = UiEvent::Forked {
-                            replay,
-                            source: source.to_string(),
-                        };
-                        bridge::send_terminal(events, forked).await;
-                        state.say_goal_unfinished(events).await;
-                    }
-                    None => bridge::send_terminal(events, UiEvent::ForkFailed).await,
-                }
+                let answer = match state.fork(before_turn, &cancel.mirror()) {
+                    Some((replay, source)) => UiEvent::Forked {
+                        replay,
+                        source: source.to_string(),
+                    },
+                    None => UiEvent::ForkFailed,
+                };
+                bridge::send_terminal(events, answer).await;
                 Ended::Turn
             }
             TurnWork::Workspace(action) => {
@@ -9588,6 +9595,53 @@ mod tests {
         });
         assert_eq!(prompt(&mut state, "thanks"), Ended::Turn);
         assert_eq!(goal_notices(&mut seen), [""; 0]);
+    }
+
+    #[test]
+    fn a_goals_turn_carries_the_images_of_its_task_as_a_prompts_does() {
+        let (_home, _workspace, mut state) = recording();
+        let mut seeing = published(state.selector.model());
+        seeing.facts.image_input = true;
+        state
+            .selector
+            .set_catalog_for_test(CatalogState::Loaded(vec![seeing]));
+        state.provider = Some(Bundle {
+            id: ProviderId::Gateway,
+            stream: Box::new(ScriptedProvider::new(vec![answers("Done [goal:complete]")])),
+        });
+        let sessions = state.store.sessions_dir().to_path_buf();
+        let id = state.conversation.as_ref().expect("open").recorder.id();
+        let id = id.clone();
+        let (work_tx, mut work_rx) = mpsc::channel::<TurnWork>(WORK_LIMIT);
+        work_tx
+            .try_send(TurnWork::Goal {
+                action: crate::goal::Action::Set("[Image #1] describe it".to_string()),
+                images: vec![crate::image::Image::new(
+                    1,
+                    std::path::PathBuf::from("shot.png"),
+                    crate::image::MediaType::Png,
+                    std::sync::Arc::from(&b"png"[..]),
+                )],
+                skills: Vec::new(),
+            })
+            .expect("room");
+        drop(work_tx);
+        let (events, _seen) = mpsc::channel::<UiEvent>(bridge::UI_EVENTS);
+        let (_changes, mut changes) = mpsc::unbounded_channel::<Change>();
+        let (_control, control) = mpsc::unbounded_channel::<TurnControl>();
+        on_a_runtime(turn_loop(
+            state,
+            &events,
+            &mut work_rx,
+            &mut changes,
+            ControlChannel::new(control),
+            Cancellation::new(CancelToken::new()),
+            &AtomicUsize::new(1),
+        ));
+        assert_eq!(
+            turns_logged(&sessions, &id),
+            ["asked [Image #1] describe it", "1 image(s)", "final stop"]
+        );
     }
 
     #[test]

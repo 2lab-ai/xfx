@@ -5016,3 +5016,92 @@ fn a_goal_that_is_blocked_failed_or_at_the_users_step_limit_exits_one_and_says_w
         run.stderr
     );
 }
+
+#[test]
+fn a_goal_reads_active_while_its_process_runs_and_interrupted_once_it_is_gone() {
+    let stream = sse_body(&[text_delta("a", "Working on it")]);
+    let (sandbox, gateway, url) = goal_sandbox(vec![Reply::SseThenHang(vec![stream])]);
+    let mut command = support::command(env!("CARGO_BIN_EXE_xfx"));
+    command.current_dir(&sandbox.workspace);
+    support::sandbox::clear_env(&mut command);
+    command
+        .env("HOME", &sandbox.home)
+        .envs(goal_env(&url, None))
+        .args(["goal", "write the report"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let mut running = xfx::process::spawn(&mut command).expect("spawn xfx");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while gateway.requests().is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the goal never asked its model"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let said = |sandbox: &Sandbox| sandbox.run(&["goal"], &[]).stdout;
+    let (while_it_ran, status) = (said(&sandbox), goal_status(&sandbox));
+    running.kill().expect("kill xfx");
+    running.wait().expect("reap xfx");
+    assert_eq!(while_it_ran, "active \u{b7} write the report\n");
+    assert_eq!(status, "active");
+    assert_eq!(
+        said(&sandbox),
+        "interrupted \u{b7} write the report \u{b7} xfx goal resume to go on\n"
+    );
+    assert_eq!(goal_status(&sandbox), "interrupted");
+}
+
+#[test]
+fn a_goals_way_on_names_the_session_the_user_named() {
+    let (sandbox, _gateway, url) = goal_sandbox(vec![
+        says("Which format?\n[goal:blocked]"),
+        says("one"),
+        says("two"),
+    ]);
+    let env = goal_env(&url, Some("2"));
+    let first = sandbox.run(&["goal", "write the report"], &env);
+    assert!(
+        first
+            .stderr
+            .contains("xfx ask --resume last <reply> to go on"),
+        "{}",
+        first.stderr
+    );
+    let show = sandbox.run(&["goal", "--json"], &[]);
+    let record: Value = serde_json::from_str(&show.stdout).expect("one document");
+    let id = record["session_id"].as_str().expect("an id");
+    let show = sandbox.run(&["goal", "--resume", id], &[]);
+    assert_eq!(
+        show.stdout,
+        format!(
+            "needs input \u{b7} write the report \u{b7} xfx ask --resume {id} <reply> to go on\n"
+        )
+    );
+    // Whichever command carried it.
+    let answered = sandbox.run(&["ask", "--resume-id", id, "a PDF"], &env);
+    assert!(
+        answered.stderr.contains(&format!(
+            "goal: stopped at the step limit \u{b7} xfx goal --resume {id} resume to go on"
+        )),
+        "{}",
+        answered.stderr
+    );
+}
+
+#[test]
+fn the_goal_help_names_every_way_a_run_ends_with_one() {
+    let sandbox = Sandbox::new();
+    let help = sandbox.run(&["goal", "--help"], &[]).stdout;
+    let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    for end in [
+        "needs input",
+        "interrupted",
+        "failed",
+        "step limit",
+        "no progress in three follow-ups",
+        "200 steps",
+    ] {
+        assert!(help.contains(end), "{end}: {help}");
+    }
+}

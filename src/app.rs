@@ -300,7 +300,7 @@ async fn run_streams(
                 writeln!(
                     stdout,
                     "{}",
-                    crate::goal::describe(goal.as_ref(), crate::goal::Reader::CommandLine)
+                    crate::goal::describe(goal.as_ref(), true, goal_reader(Some(&selector)))
                 )?;
             }
             Ok(ExitCode::SUCCESS)
@@ -366,6 +366,15 @@ async fn run_streams(
     }
 }
 
+/// Who a goal's words are for, when the command chose its session by
+/// `selector`.
+fn goal_reader(selector: Option<&Selector>) -> crate::goal::Reader<'_> {
+    crate::goal::Reader::CommandLine(match selector {
+        Some(Selector::Id(id)) => Some(id.as_str()),
+        _ => None,
+    })
+}
+
 /// A status query never takes the writer lock or opens a provider.
 fn local_goal(
     profile: &Path,
@@ -376,7 +385,12 @@ fn local_goal(
     let store = SessionStore::read_only(profile);
     if *action == crate::goal::Action::Show {
         return match store.detail(selector, workspace) {
-            Ok(detail) => Ok((Some(detail.state.id), detail.state.goal)),
+            Ok(detail) => {
+                let running = SessionId::parse(&detail.state.id).is_ok_and(|id| store.is_open(&id));
+                let goal = detail.state.goal;
+                let shown = goal.map(|goal| if running { goal } else { goal.at_rest() });
+                Ok((Some(detail.state.id), shown))
+            }
             Err(SessionError::NoSession { .. }) if matches!(selector, Selector::Last) => {
                 Ok((None, None))
             }
@@ -735,7 +749,7 @@ async fn run_ask(
         let granted = tools.permissions().grants().to_vec();
         recorder.record_new_grants(&granted);
         if carried {
-            let stopped = crate::goal::stopped(recorder, crate::goal::Reader::CommandLine);
+            let stopped = crate::goal::stopped(recorder, goal_reader(request.resume.as_ref()));
             warnings.extend(stopped.map(|stopped| format!("goal: {stopped}")));
         }
         // `xfx goal` succeeds when its goal does, and `ask` when its turn does.

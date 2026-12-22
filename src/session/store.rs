@@ -55,7 +55,7 @@ use crate::provider::Wire;
 
 use super::event::{
     new_identifier, system_now_ms, EventEnvelope, RecordedImage, RecordedToolCall, SessionEvent,
-    TurnConclusion, EVENT_SCHEMA_VERSION,
+    SteerSource, TurnConclusion, EVENT_SCHEMA_VERSION,
 };
 
 /// The directory beside a session's log that holds the copies of its images.
@@ -459,8 +459,8 @@ pub enum TurnStep {
     /// words to go on with a goal, which only the model is told.
     Steered {
         text: String,
-        #[serde(default, skip_serializing_if = "super::event::SteerSource::is_user")]
-        source: super::event::SteerSource,
+        #[serde(default, skip_serializing_if = "SteerSource::is_user")]
+        source: SteerSource,
     },
 }
 
@@ -2422,6 +2422,25 @@ impl SessionStore {
         })
     }
 
+    /// Whether some process has session `id` open for writing: a look at the
+    /// lock a writer holds for as long as it is ([`lock_exclusive`]).
+    pub(crate) fn is_open(&self, id: &SessionId) -> bool {
+        #[cfg(unix)]
+        {
+            use rustix::fs::{flock, FlockOperation};
+            // Let go of with the file, as this returns.
+            File::open(self.session_dir(id).join(EVENTS_FILE)).is_ok_and(|log| {
+                flock(&log, FlockOperation::NonBlockingLockShared)
+                    == Err(rustix::io::Errno::WOULDBLOCK)
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = id;
+            false
+        }
+    }
+
     /// Reopens a session for writing, truncating any unpublished crash tail.
     ///
     /// `Selector::Last` is scoped to `workspace` and never leaves it. An exact
@@ -3736,13 +3755,16 @@ fn apply(state: &mut DurableState, envelope: &EventEnvelope) -> Result<(), Strin
             );
         }
         SessionEvent::Steered { text, source } => {
-            open_turn(state, "a steer", envelope.seq)?.push_step(
-                envelope.seq,
-                TurnStep::Steered {
-                    text: text.clone(),
-                    source: *source,
-                },
-            );
+            let turn = open_turn(state, "a steer", envelope.seq)?;
+            // A build before the field wrote a goal's follow-up without one.
+            let source = match source {
+                SteerSource::User if turn.goal && text == crate::goal::CONTINUE => {
+                    SteerSource::Goal
+                }
+                source => *source,
+            };
+            let text = text.clone();
+            turn.push_step(envelope.seq, TurnStep::Steered { text, source });
         }
         SessionEvent::PermissionGrantRecorded { tool, target } => {
             let grant = Grant::new(tool.clone(), target.clone());
@@ -7307,6 +7329,29 @@ mod tests {
                 "frame {inside}"
             );
         }
+    }
+
+    #[test]
+    fn a_follow_up_a_build_before_the_field_wrote_is_xfxs_own_in_a_goals_turn_only() {
+        let bare = || SessionEvent::Steered {
+            text: crate::goal::CONTINUE.to_string(),
+            source: SteerSource::User,
+        };
+        let goal = SessionEvent::GoalChanged {
+            goal: Some(crate::goal::Goal {
+                text: "write the report".to_string(),
+                status: crate::goal::Status::Active,
+            }),
+        };
+        let source = |mut events: Vec<SessionEvent>| {
+            events.extend([user("write the report"), answer("Half."), bare()]);
+            match reduce(events).expect("reduces").turns[0].steps.last() {
+                Some(TurnStep::Steered { source, .. }) => *source,
+                other => panic!("not a steer: {other:?}"),
+            }
+        };
+        assert_eq!(source(vec![started(), goal]), SteerSource::Goal);
+        assert_eq!(source(vec![started()]), SteerSource::User);
     }
 
     #[test]
