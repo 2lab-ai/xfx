@@ -668,7 +668,7 @@ class Ledger(unittest.TestCase):
             ("interrupt-recovered", "rec-transcript", "  XXXXXXXX · model-a · <ms> · in 1,200 · out 40 · recovered on try 2 · no gen ID returned", "V1-RETRY"),
             ("settings-toggle", "usage", "✗ usage: /settings", "V1-SLASH"),
             ("p5-mcp-verbs", "list", "  fixture  ~/.xfx/mcp.json  stdio      connecting",
-             "user decision MCP start: at launch, as xfx does, or when something needs the server"),
+             "decided for 1.0 (docs/parity.md, MCP client runtime): servers start at launch"),
             ("p5-mcp-verbs", "list", "» This repo contains .mcp.json – it's ignored until you trust this folder. Run /trust.",
              "left out of 1.0 (.prd/09-v1-scope.md): `xfx mcp call`, `/trust`, `XFX_HOME` and sign-in"),
             ("p5-mcp-menu-new", "list", "  remote                  • connecting            profile", "V1-MCP"),

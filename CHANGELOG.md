@@ -44,6 +44,8 @@ upstream `fx`.** What is and is not implemented lives in
   It vanished without a word before.
 - An MCP server that gave up or went down is started once more by the next call
   that needs it.
+- A call to an MCP server on 2026-07-28 over HTTP carries the `Mcp-Param-*`
+  headers its tool asks for. Such a server may refuse a call without them.
 - An MCP server whose command is not there says so at once instead of being tried
   for a minute and a half.
 

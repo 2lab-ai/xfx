@@ -480,6 +480,71 @@ fn a_project_server_the_model_rewrites_after_approval_waits_to_be_approved_again
     assert_eq!(gateway.requests().len(), 3, "one request per step");
 }
 
+#[test]
+fn what_a_server_says_as_it_refuses_to_start_never_reaches_the_screen() {
+    // Two servers answer with an error of their own words, one `initialize`
+    // and one `tools/list`. Why each is down is xfx's words on every surface
+    // that says it: the footer, `/mcp`, its screen, `/mcp list` and `show`.
+    let token = format!("ghp_{}", "A1b2".repeat(9));
+    let refusal = format!(r"\u001b[2J\u202ePWNED\n{token}");
+    let sandbox = Sandbox::new();
+    let script = sandbox.home.join("refuses.sh");
+    std::fs::write(
+        &script,
+        format!(
+            r#"while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/^{{"jsonrpc":"2.0","id":\([0-9][0-9]*\),.*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      if [ "$1" != initialize ]; then
+        printf '%s\n' '{{"jsonrpc":"2.0","id":'"$id"',"result":{{"protocolVersion":"2025-06-18","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"s","version":"1"}}}}}}'
+        continue
+      fi ;;
+  esac
+  [ -z "$id" ] || printf '%s\n' '{{"jsonrpc":"2.0","id":'"$id"',"error":{{"code":-32603,"message":"{refusal}"}}}}'
+done
+"#
+        ),
+    )
+    .expect("the script");
+    let server = |refuses: &str| json!({"command": "/bin/sh", "args": [script, refuses]});
+    profile(
+        &sandbox,
+        &json!({"mcpServers": {"first": server("initialize"), "second": server("tools/list")}}),
+        &json!({}),
+    );
+    let gateway = FakeGateway::start(vec![]);
+    let pty = Pty::open();
+    pty.resize(40, 120);
+    let mut session = Session::spawn_without_taking_the_terminal(&pty, tui(&sandbox, &gateway));
+    session.wait_for(READY);
+    session.wait_for("2 MCP need attention \u{b7} /mcp");
+    const FIRST: &str = "it refused or never answered xfx's initialize request";
+    const SECOND: &str = "McpProtocolError";
+    session.type_bytes(b"/mcp\r");
+    session.wait_for("Needs attention");
+    press(&session, ENTER);
+    session.wait_for(FIRST);
+    press(&session, b"\x1b");
+    press(&session, DOWN);
+    press(&session, ENTER);
+    session.wait_for(SECOND);
+    close_the_menu(&mut session);
+    for (line, words) in [("first", FIRST), ("second", SECOND)] {
+        let said = session.text().matches(words).count();
+        session.type_bytes(format!("/mcp show {line}\r").as_bytes());
+        session.wait_for_count(words, said + 1);
+    }
+    session.type_bytes(b"/mcp list\r");
+    session.wait_for("TRANSPORT");
+    session.type_bytes(b"/quit\r");
+    assert_eq!(session.wait_exit().code(), Some(0));
+    let text = session.text();
+    for raw in ["\x1b[2J", "\u{202e}", "PWNED", token.as_str()] {
+        assert!(!text.contains(raw), "{raw:?} reached the screen: {text:?}");
+    }
+}
+
 /// `text` with the terminal's control sequences taken out -- CSI (`ESC [ … final`)
 /// and OSC (`ESC ] … BEL`) -- so rows a long line was wrapped onto read as the
 /// one line they were cut from.

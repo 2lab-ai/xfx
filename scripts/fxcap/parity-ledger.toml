@@ -810,7 +810,7 @@ why = "fx's last row of a completion list counts what is below it. `/mcp `'s own
 [[cause]]
 id = "mcp-starts-at-launch"
 kind = "decision"
-owner = "user decision MCP start: at launch, as xfx does, or when something needs the server"
+owner = "decided for 1.0 (docs/parity.md, MCP client runtime): servers start at launch"
 scenarios = ["p5-mcp-verbs", "p5-mcp-fail", "p5-mcp-failed", "p5-mcp-menu-new", "h1-mcphttp-fail"]
 snaps = ["*"]
 fx_row = '^  \S+ +~/\.xfx/mcp\.json +(?:stdio|http) +connecting$|^auto · model-a +\S+ (?:waiting for approval|keeps failing) · /mcp$'
