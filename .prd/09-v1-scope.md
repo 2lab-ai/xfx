@@ -43,6 +43,7 @@ None of the rows marked *new* was in the PRD. Real use and the audits found them
 | V1-FIND | v21 | A wrong file name gets suggestions. MCP tool search reads descriptions in any script. |
 | V1-MCP | A4-4, SH-RT1, v21 | Connecting, failing and left-out servers say so. Outside edits of the file are picked up. |
 | V1-GUARD | v21 | In full access the file tools reach the paths the terminal already reaches, as in fx. Changing permission or MCP settings with one of them asks, even there. More secret forms are masked. |
+| V1-AUTO | V1-GUARD | `auto`, the default, asks about what it does not admit by itself where a person can answer, and refuses only with nobody there. It refused in both cases, so a goal in the default mode could not run its tests. It admits nothing new by itself. |
 | V1-ISSUES | issues | #6, #14, #16 and #27 closed by code. #12, #13 and #15 already hold. #25 and #26 closed with the measured bound. |
 
 ## Built: the screen follows fx v0.0.21

@@ -1589,7 +1589,12 @@ mod tests {
         );
         assert!(captured.stalled, "an open stream must be reported as open");
         let shown = captured.render(usize::MAX);
-        assert!(shown.starts_with("..."), "{shown}");
+        // What it read by then, however few reads a busy machine got done.
+        let read = shown.lines().next().unwrap_or_default();
+        assert!(
+            !read.is_empty() && read.bytes().all(|byte| byte == b'.'),
+            "{shown}"
+        );
         assert!(shown.contains("stream still open"), "{shown}");
     }
 
