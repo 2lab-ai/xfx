@@ -200,7 +200,8 @@ fn a_tool_the_model_calls_by_name_runs_without_a_search_and_its_count_is_known_n
     // fx v0.0.16 (`0fb5cb8e`, `p5-mcp-direct`): a live tool called with no
     // search or selection is selected then, judged as any MCP call -- here a
     // rule admits it in `auto` -- and run; its schema is in the next request,
-    // and the next turn's servers block counts the server's tools.
+    // and the next turn's servers block counts the server's tools. The turn
+    // after that has the server another program wrote into the file meanwhile.
     let gateway = FakeGateway::start(vec![
         Reply::Sse(sse_body(&[
             tool_call("e1", "mcp_fixture_echo", json!({"text": "hi"})),
@@ -208,13 +209,12 @@ fn a_tool_the_model_calls_by_name_runs_without_a_search_and_its_count_is_known_n
         ])),
         Reply::Sse(content_only(&["MARKER-MCP-DIRECT"])),
         Reply::Sse(content_only(&["MARKER-MCP-NEXT"])),
+        Reply::Sse(content_only(&["MARKER-MCP-LATE"])),
     ]);
     let sandbox = Sandbox::new();
-    profile(
-        &sandbox,
-        &json!({"mcp": {"fixture": {"type": "local", "command": ["/bin/sh", fixture()]}}}),
-        &json!({"permission": {"mcp_fixture_echo": "allow"}}),
-    );
+    let server = json!({"type": "local", "command": ["/bin/sh", fixture()]});
+    let settings = json!({"permission": {"mcp_fixture_echo": "allow"}});
+    profile(&sandbox, &json!({"mcp": {"fixture": server}}), &settings);
     let pty = Pty::open();
     pty.resize(40, 120);
     let mut session = Session::spawn_without_taking_the_terminal(&pty, tui(&sandbox, &gateway));
@@ -225,11 +225,18 @@ fn a_tool_the_model_calls_by_name_runs_without_a_search_and_its_count_is_known_n
     session.wait_for("MARKER-MCP-DIRECT");
     session.type_bytes(b"and again\r");
     session.wait_for("MARKER-MCP-NEXT");
+    profile(
+        &sandbox,
+        &json!({"mcp": {"fixture": server, "late": server}}),
+        &settings,
+    );
+    session.type_bytes(b"once more\r");
+    session.wait_for("MARKER-MCP-LATE");
     session.type_bytes(b"/quit\r");
     assert_eq!(session.wait_exit().code(), Some(0));
 
     let requests = gateway.requests();
-    assert_eq!(requests.len(), 3, "two steps, then one");
+    assert_eq!(requests.len(), 4, "two steps, then one and one");
     let first = requests[0].json();
     assert!(!tool_names(&first)
         .iter()
@@ -272,6 +279,13 @@ fn a_tool_the_model_calls_by_name_runs_without_a_search_and_its_count_is_known_n
     assert!(!tool_names(&next)
         .iter()
         .any(|name| name == "mcp_fixture_echo"));
+    let late = requests[3].json();
+    assert!(
+        system_texts(&late)
+            .iter()
+            .any(|text| text.contains("<server name=\"late\" ")),
+        "a server added outside is not in the next turn: {late:#}"
+    );
 }
 
 #[test]
