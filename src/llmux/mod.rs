@@ -207,6 +207,7 @@ impl Provider for LlmuxProvider {
         if capped().contains(&request.model) {
             ceiling = ceiling.min(protocol::FALLBACK_MAX_TOKENS);
         }
+        let mut over_ceiling = false;
         let response = loop {
             options.max_output_tokens = Some(ceiling);
             let body = protocol::body_with(request, &options).map_err(|source| {
@@ -226,6 +227,12 @@ impl Provider for LlmuxProvider {
                 .map_err(|err| transport_failure(SUBJECT, &err))?;
 
             if response.status().is_success() {
+                // Only now is the lower number known to be what the model
+                // wanted: a request refused twice was refused for something
+                // else, whatever its words.
+                if over_ceiling {
+                    capped().insert(request.model.clone());
+                }
                 break response;
             }
             let refused = status_error(response, SUBJECT, &self.cancel, "").await;
@@ -235,9 +242,7 @@ impl Provider for LlmuxProvider {
             if ceiling <= protocol::FALLBACK_MAX_TOKENS || over.is_none() {
                 return Err(refused);
             }
-            if over == Some(Refused::Ceiling) {
-                capped().insert(request.model.clone());
-            }
+            over_ceiling = over == Some(Refused::Ceiling);
             ceiling = protocol::FALLBACK_MAX_TOKENS;
         };
 

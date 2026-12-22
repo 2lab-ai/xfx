@@ -1420,6 +1420,31 @@ async fn a_refused_ceiling_is_asked_for_lower_once_and_remembered_for_that_model
 }
 
 #[tokio::test]
+async fn a_model_whose_lower_request_is_refused_too_is_asked_for_a_long_answer_again() {
+    // A refusal that names the number for another reason. Remembering it would
+    // cut every later answer of the session.
+    let another = || {
+        let body = r#"{"type":"error","error":{"message":"`max_tokens` must be greater than `thinking.budget_tokens`"}}"#;
+        Reply::Status(400, body.to_string())
+    };
+    let daemon = FakeLlmux::start(vec![
+        another(),
+        another(),
+        Reply::Sse(anthropic_answer(&["ok"])),
+    ]);
+    let provider = provider_for(&daemon, CancelToken::new());
+    let refused = provider
+        .stream(&user_request("hi"), &mut Collected::default())
+        .await;
+    assert!(refused.is_err(), "refused twice is refused");
+    provider
+        .stream(&user_request("again"), &mut Collected::default())
+        .await
+        .expect("answered");
+    assert_eq!(ceilings(&daemon), [64_000, 8_192, 64_000]);
+}
+
+#[tokio::test]
 async fn a_prompt_that_leaves_too_little_window_is_asked_for_less_and_the_model_is_not_capped() {
     // About this prompt, where the refusal above is about the model: the next
     // one may be short again.
