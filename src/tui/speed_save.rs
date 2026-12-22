@@ -13,10 +13,10 @@
 //!
 //! **When it is said.** Upstream persists *before* it announces
 //! (`applyFastMode`, `:781-797`; `applyUltrafastMode`, `:839-859`), so that
-//! report is the line above `* fast: on`. It persists on the thread that ran
+//! report is the line above `» fast: on`. It persists on the thread that ran
 //! the command; here that is the UI thread, which must not wait on a settings
 //! write's two `fsync`s, and the runtime takes a speed change only between
-//! turns, where upstream says `* fast: on` while an answer streams. So the
+//! turns, where upstream says `» fast: on` while an answer streams. So the
 //! band hands each save to one writer thread of its own -- **one**, so two in
 //! a row land in the order they were decided, as `/sound`'s do
 //! ([`super::sound`]) -- and holds the announcement until the write has

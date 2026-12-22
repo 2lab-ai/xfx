@@ -498,9 +498,7 @@ impl Clipboard {
         if bytes.len() as u64 > crate::image::MAX_IMAGE_BYTES {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(ImageReadError::Failed(
-                crate::image::AttachError::TooLarge.name(),
-            ));
+            return Err(ImageReadError::Failed("ImageTooLarge"));
         }
         let status = child.wait();
         if !status.is_ok_and(|status| status.success()) || !matches!(read, Some(Ok(_))) {

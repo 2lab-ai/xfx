@@ -48,6 +48,7 @@ wait 0.3
 key Enter
 wait 1.5
 snap credits
+wait 5
 type /alias
 wait 0.3
 key Enter

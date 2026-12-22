@@ -12,8 +12,8 @@
 //!
 //! # Two paths, and they differ on purpose
 //!
-//! The argument form **announces** -- `* statusline: saved to user settings
-//! (scope=user)` and `* statusline: context: on` -- and the picker is
+//! The argument form **announces** -- `» statusline: saved to user settings
+//! (scope=user)` and `» statusline: context: on` -- and the picker is
 //! **silent**: Enter and the arrows flip the marked row in place and print
 //! nothing unless the write failed (`applyStatuslineItem(.announce)` against
 //! `(.silent)`, `app_commands.zig:3905-3929`, and the e2e pin

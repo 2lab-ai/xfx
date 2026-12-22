@@ -45,6 +45,7 @@ wait 1
 snap bogus
 home bogus
 bells before-turn
+wait 6
 type second question
 key Enter
 wait 3
