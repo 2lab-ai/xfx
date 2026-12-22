@@ -57,6 +57,9 @@ wait 1
 type x
 wait 0.4
 snap menu-edit
+# Since fx v0.0.19 the text filters the menu instead of closing it.
+key Escape
+wait 0.5
 key C-u
 wait 0.3
 paste /effort high

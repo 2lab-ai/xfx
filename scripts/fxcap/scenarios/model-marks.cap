@@ -1,0 +1,17 @@
+# The speed column of the /model menu (fx v0.0.21): one mark for a model that
+# offers Fast, the same mark in yellow for one that offers Ultrafast, and
+# `Fast` for a model that always runs fast, where v0.0.20 wrote the words
+# `Fast mode, Ultrafast mode`.
+models model-marks.json
+nomodel
+wait 2.5
+type /model
+key Enter
+wait 1.2
+snap menu
+key Down
+wait 0.4
+snap down
+type fast
+wait 0.6
+snap filtered

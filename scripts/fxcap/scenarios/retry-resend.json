@@ -1,0 +1,15 @@
+[
+ {"chunks": ["PARTIAL-ONE begins ", "and then "], "reset": true},
+ {"delayMs": 50, "chunks": ["WHOLE answer after the cut."]},
+ {"status": 503, "body": "{\"error\": {\"message\": \"busy\", \"type\": \"server_error\"}}"},
+ {"status": 503, "body": "{\"error\": {\"message\": \"busy\", \"type\": \"server_error\"}}"},
+ {"delayMs": 50, "chunks": ["It worked in the end."]},
+ {"status": 503, "body": "{\"error\": {\"message\": \"busy\", \"type\": \"server_error\"}}"},
+ {"status": 503, "body": "{\"error\": {\"message\": \"busy\", \"type\": \"server_error\"}}"},
+ {"status": 503, "body": "{\"error\": {\"message\": \"busy\", \"type\": \"server_error\"}}"},
+ {"status": 503, "body": "{\"error\": {\"message\": \"busy\", \"type\": \"server_error\"}}"},
+ {"status": 503, "body": "{\"error\": {\"message\": \"busy\", \"type\": \"server_error\"}}"},
+ {"status": 503, "body": "{\"error\": {\"message\": \"busy\", \"type\": \"server_error\"}}"},
+ {"status": 503, "body": "{\"error\": {\"message\": \"busy\", \"type\": \"server_error\"}}"},
+ {"status": 503, "body": "{\"error\": {\"message\": \"busy\", \"type\": \"server_error\"}}"}
+]

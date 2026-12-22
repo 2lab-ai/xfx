@@ -2,6 +2,14 @@
 
 Status: in-progress
 
+## 1.0 boundaries
+
+[1.0 acceptance](08-v1.md) extends existing layers. CLI selection flows
+through the agent to both provider tool enumeration and local execution.
+Goal state belongs to the session, travels as user intent and remains
+separate from permission state. Draft recovery stays on the local input path.
+Use the existing terminal approval and child-process boundary for scripts.
+
 ## Runtime at `ddc0b7c3` · 2026-12-21
 
 [BUNDLE] One Rust 2021 crate, MSRV 1.96. Each of the five workflows installs and selects

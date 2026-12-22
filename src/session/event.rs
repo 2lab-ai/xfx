@@ -259,6 +259,26 @@ impl TitleSource {
     }
 }
 
+/// Whose words a [`SessionEvent::Steered`] holds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SteerSource {
+    /// The person's, sent into the running turn. Not written, so their frame
+    /// is the one every earlier build wrote.
+    #[default]
+    User,
+    /// xfx's, going on with a goal (`crate::goal::CONTINUE`): sent to the
+    /// model as the person's are, and shown to nobody as theirs. A field
+    /// rather than the text itself, which a person can type too.
+    Goal,
+}
+
+impl SteerSource {
+    pub fn is_user(&self) -> bool {
+        *self == Self::User
+    }
+}
+
 /// Everything a session is allowed to remember.
 ///
 /// The set is closed, and has no field for xfx's own Gateway credential, no
@@ -449,7 +469,13 @@ pub enum SessionEvent {
     /// words as typed -- what upstream's history keeps and replays
     /// (`execution_memory.zig:28-43`) -- rather than the wrapper the model was
     /// given live. Added under schema 1 for the reason given there.
-    Steered { text: String },
+    ///
+    /// Or xfx's own words, when it goes on with a goal ([`SteerSource::Goal`]).
+    Steered {
+        text: String,
+        #[serde(default, skip_serializing_if = "SteerSource::is_user")]
+        source: SteerSource,
+    },
     /// An approval the user gave for the rest of the session.
     PermissionGrantRecorded { tool: String, target: String },
     /// `/permissions reset`: every approval recorded before this one is
@@ -532,6 +558,9 @@ pub enum SessionEvent {
         #[serde(default, skip_serializing_if = "TitleSource::is_user")]
         source: TitleSource,
     },
+    /// Independent of the replay window. Only sessions that use goals
+    /// write this additional event.
+    GoalChanged { goal: Option<crate::goal::Goal> },
     /// The conversation was compacted (`/compact`, or a turn that reached the
     /// automatic compaction point): every turn opened at or before
     /// `covers_through_seq` is replaced, in what the model reads from here on,
@@ -576,6 +605,7 @@ impl SessionEvent {
             Self::UsageRecorded { .. } => "usage_recorded",
             Self::TurnConcluded { .. } => "turn_concluded",
             Self::SessionRenamed { .. } => "session_renamed",
+            Self::GoalChanged { .. } => "goal_changed",
             Self::ContextCheckpoint { .. } => "context_checkpoint",
         }
     }
@@ -1194,6 +1224,7 @@ mod tests {
             },
             SessionEvent::Steered {
                 text: "change tone".to_string(),
+                source: Default::default(),
             },
             SessionEvent::PermissionGrantRecorded {
                 tool: "t".to_string(),
@@ -1282,6 +1313,32 @@ mod tests {
             EventEnvelope::decode(encoded.trim_end()).expect("decodes"),
             frame
         );
+    }
+
+    #[test]
+    fn a_goals_follow_up_is_a_steer_that_says_it_is_not_the_persons() {
+        // The person's is the frame every earlier build wrote.
+        for (source, written) in [
+            (SteerSource::User, r#"{"kind":"steered","text":"go on"}"#),
+            (
+                SteerSource::Goal,
+                r#"{"kind":"steered","text":"go on","source":"goal"}"#,
+            ),
+        ] {
+            let frame = envelope(
+                9,
+                SessionEvent::Steered {
+                    text: "go on".to_string(),
+                    source,
+                },
+            );
+            let encoded = frame.encode().expect("encodes");
+            assert!(encoded.contains(written), "{encoded}");
+            assert_eq!(
+                EventEnvelope::decode(encoded.trim_end()).expect("decodes"),
+                frame
+            );
+        }
     }
 
     #[test]

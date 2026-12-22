@@ -50,7 +50,7 @@ use std::path::{Path, PathBuf};
 use crate::clipboard::{Clipboard, Stop};
 use crate::config::RuntimeConfig;
 use crate::output::StatusSnapshot;
-use crate::session::{DurableState, TurnConclusion, TurnStep};
+use crate::session::{DurableState, SteerSource, TurnConclusion, TurnStep};
 
 /// What `/trace` says when the clipboard holds the report
 /// (`app_commands.zig:84`).
@@ -994,7 +994,14 @@ impl Report<'_> {
                         block(out, &format!("feedback id={call_id}"), text);
                     }
                     // A prompt the person sent into the turn while it ran.
-                    TurnStep::Steered { text } => block(out, "steer", text),
+                    TurnStep::Steered { text, source } => block(
+                        out,
+                        match source {
+                            SteerSource::User => "steer",
+                            SteerSource::Goal => "goal follow-up",
+                        },
+                        text,
+                    ),
                 }
             }
         }
@@ -2382,6 +2389,70 @@ mod tests {
             title: None,
         }
         .render()
+    }
+
+    /// Every line a surface makes of one approved command: the key a grant is
+    /// kept under, the question and the refusal that quote it, and the rows a
+    /// person reads it on.
+    #[cfg(unix)]
+    fn surfaces_of(command: &str) -> Vec<(&'static str, String)> {
+        use crate::permission::{
+            ApprovalRequest, CommandPlan, Grant, PermissionSession, ProposedAction,
+        };
+        let dir = tempfile::tempdir().expect("a workspace");
+        let scope = crate::workspace::AccessScope::primary_only(dir.path()).expect("a root");
+        let plan =
+            CommandPlan::prepare(command, &scope, None, &crate::tools::ToolLimits::default())
+                .expect("a plan");
+        assert!(plan.shell().is_some(), "{command} runs in a shell");
+        let action = ProposedAction::Command(&plan);
+        let crate::permission::PolicyDecision::Deny { reason, .. } =
+            PermissionSession::new(PermissionMode::Ask)
+                .decide_with_feedback(action)
+                .decision
+        else {
+            panic!("nobody was there to allow it");
+        };
+        let request = ApprovalRequest {
+            tool: "terminal",
+            target: action.target(),
+            summary: action.summary(),
+            always_scope: action.always_scope(),
+            diff: None,
+            subject: action.subject(),
+        };
+        let plain = crate::tui::approval_view::Styles::PLAIN;
+        let kind = crate::tui::approval_view::Kind::Command;
+        let mut panel = crate::tui::approval_view::subject_rows(kind, &request, 900, &plain);
+        panel.extend(crate::tui::approval_view::scope_rows(&request, 900, &plain));
+        let grant = Grant::new("terminal", action.target());
+        let json = serde_json::json!({"tool": grant.tool, "target": grant.target}).to_string();
+        vec![
+            ("the grant's key", grant.target),
+            ("the refusal", reason),
+            ("the question", request.summary.clone()),
+            ("what always buys", request.always_scope.clone()),
+            ("the approval panel", panel.join("\n")),
+            ("--json", json),
+        ]
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_secret_in_an_approved_command_is_masked_wherever_its_grant_is_read() {
+        for command in [
+            "PGPASSWORD='hunter2' psql -c 'select 1' > out",
+            "PGPASSWORD='hunter2 with spaces' psql && true",
+            "PGPASSWORD=hunter2 psql && true",
+            "true && export API_TOKEN='hunter2'",
+        ] {
+            for (surface, text) in surfaces_of(command) {
+                assert!(text.contains("hunter2"), "{surface}: {text}");
+                let masked = masked(&text);
+                assert!(!masked.contains("hunter2"), "{surface}: {masked}");
+                assert!(!masked.contains("with spaces"), "{surface}: {masked}");
+            }
+        }
     }
 
     fn sections(report: &str) -> Vec<&str> {

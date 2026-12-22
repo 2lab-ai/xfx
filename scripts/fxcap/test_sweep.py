@@ -284,6 +284,27 @@ class Normalize(unittest.TestCase):
         ):
             self.assertEqual(len(compare(fx, xfx, self.led)), 1, (fx, xfx))
 
+    def test_v21_only_run_clocks_move(self):
+        for fx, xfx in (
+            ("• Working (5s)", "  Working (1s)"),
+            ("» version: 0.0.21", "» version: 1.0.0 (release)"),
+            ("⚠ Gateway error · retrying in 2s (try 3)", "⚠ Gateway error · retrying in 1s (try 3)"),
+            ("Pane is dead (signal term, Tue Dec 22 19:28:30 2026)", "Pane is dead (signal term, Tue Dec 22 19:28:58 2026)"),
+        ):
+            with self.subTest(fx=fx):
+                self.assertEqual(compare(fx, xfx, self.led), [])
+        for fx, xfx in (
+            ("• Working (5s)", "• Thinking (5s)"),
+            # The notice's mark is the product's (V1-ROWS), the version is not.
+            ("» version: 0.0.21", "* version: 1.0.0 (release)"),
+            ("⚠ Gateway error · retrying in 2s (try 3)", "⚠ Gateway error · retrying in 2s (try 2)"),
+            ("⚠ Gateway error · retrying in 2s (try 3)", "⚠ Connection lost · retrying in 2s (try 3)"),
+            ("  a line · retrying in 2s (try 3)", "  a line · retrying in 1s (try 3)"),
+            ("Pane is dead (signal term, Tue Dec 22 19:28:30 2026)", "Pane is dead (signal hup, Tue Dec 22 19:28:30 2026)"),
+        ):
+            with self.subTest(fx=fx):
+                self.assertNotEqual(compare(fx, xfx, self.led), [])
+
     def test_v20_only_run_clocks_and_trace_randomness_move(self):
         for fx, xfx in (
             ("fx-trace-2026-12-19-123456-012345abcdef.jsonl", "xfx-trace-2026-12-20-020301-abcdef123456.jsonl"),
@@ -584,10 +605,11 @@ class Ledger(unittest.TestCase):
         led = ledgermod.load(ledger_file(LEDGER_TOML, cause % ("defect", ok)), REPO)
         self.assertEqual([c["id"] for c in led["causes"]], ["c"])
         self.assertNotIn("c", [d["id"] for d in ledgermod.active(led, "a")])
-        current = ok.replace("c1db9191", "1da8221ca")
-        ledgermod.load(ledger_file(LEDGER_TOML, cause % ("defect", current)), REPO)
-        with self.assertRaises(ledgermod.LedgerError):
-            ledgermod.load(ledger_file(LEDGER_TOML, cause % ("defect", ok.replace("c1db9191", "1da8221cb"))), REPO)
+        for ref in ("1da8221ca", "1790ba8e6"):
+            ledgermod.load(ledger_file(LEDGER_TOML, cause % ("defect", ok.replace("c1db9191", ref))), REPO)
+        for ref in ("1da8221cb", "1790ba8e7"):
+            with self.assertRaises(ledgermod.LedgerError, msg=ref):
+                ledgermod.load(ledger_file(LEDGER_TOML, cause % ("defect", ok.replace("c1db9191", ref))), REPO)
         for kind, extra in (
             ("defect", ""),
             ("defect", 'xfx = "scripts/fxcap/cells.py:1"\nfx = "src/ui/x.zig:3"'),
@@ -622,32 +644,66 @@ class Ledger(unittest.TestCase):
             with self.assertRaises(ledgermod.LedgerError, msg=bad):
                 ledgermod.load(ledger_file(LEDGER_TOML, cause % bad), REPO)
 
-    def test_the_v20_changes_have_owners_but_do_not_pass_the_comparison(self):
+    def test_the_changed_screens_have_owners_but_do_not_pass_the_comparison(self):
+        """What fx v0.0.20 and v0.0.21 changed, as a row of the capture reads,
+        and the 1.0 unit that builds it (.prd/v1/loop.md)."""
         led = ledgermod.load(LEDGER, REPO)
         causes = ledgermod.live_causes(led)
-        approved = ledgermod.active(led, "v0.0.20")
+        approved = ledgermod.active(led, "v0.0.21")
+        # A unit's row moves from one file to the other when it closes.
+        units = set()
+        for name in ("loop.md", "loop.done.md"):
+            with open(os.path.join(REPO, ".prd", "v1", name), encoding="utf-8") as f:
+                units |= set(re.findall(r"^\| (V1-[A-Z]+) \|", f.read(), re.M))
         for name, label, text, owner in (
-            ("provider", "open", "            google", "user decision D4"),
-            ("p5-panels-sweep-a", "provider", "            google", "user decision D4"),
-            ("p5-lifecycle-retry", "r04-after-esc", "▪ Cancelled", "T3-9"),
-            ("interrupt-retry", "f0.55", "⚠ Gateway error · retrying in 1s (try 2)", "T3-9"),
-            ("interrupt-recovered", "rec-transcript", "  XXXXXXXX · model-a · <ms> · in 1,200 · out 40 · recovered on try 2 · no gen ID returned", "T3-9"),
-            ("p6-at-missing", "match", "  src/store/slots.ts", "M2-6"),
-            ("p6-at-missing", "miss", "  no matching files", "M2-6"),
-            ("fast-unconfirmed", "turn", "  MARKER-ULTRA-UNCONFIRMED", "M2-3"),
-            ("fast-astra", "uf-on", "* ultrafast: requested on", "M2-3"),
-            ("p5-mcp-menu-new", "startup", "• Connecting 1 MCP server (4s)", "A4-4"),
-            ("p5-mcp-verbs", "list", "  Connecting 2 MCP servers (8s)", "A4-4"),
-            ("alias", "bare", "✗ command: Unknown command. Try /help.", "C5-5"),
-            ("settings-toggle", "usage", "✗ usage: /settings", "M2-2"),
+            ("provider", "open", "            google", "left out of 1.0 (.prd/09-v1-scope.md): sign-in"),
+            ("p5-lifecycle-retry", "r04-after-esc", "▪ Cancelled", "V1-RETRY"),
+            ("interrupt-retry", "f0.55", "⚠ Gateway error · retrying in <s> (try 2)", "V1-RETRY"),
+            ("retry-resend", "cut", "⚠ Connection lost · retrying in <s> (try 2)", "V1-RETRY"),
+            ("not-sent", "asked", "! Not sent: invalid e2e gateway url", "V1-RETRY"),
+            ("fast-unconfirmed", "turn", "  MARKER-ULTRA-UNCONFIRMED", "V1-MENUS"),
+            ("model", "menu", "  openai/gpt-6-astra        400K context   128K output   ⚡︎", "V1-MENUS"),
+            ("interrupt-help", "help-cc", "auto · model-a", "V1-MENUS"),
+            ("p5-panels-sweep-a", "provider", "            google", "left out of 1.0 (.prd/09-v1-scope.md): sign-in"),
+            ("interrupt-recovered", "rec-transcript", "  XXXXXXXX · model-a · <ms> · in 1,200 · out 40 · recovered on try 2 · no gen ID returned", "V1-RETRY"),
+            ("settings-toggle", "usage", "✗ usage: /settings", "V1-SLASH"),
+            ("p5-mcp-verbs", "list", "  fixture  ~/.xfx/mcp.json  stdio      connecting", "V1-MCP"),
+            ("p5-mcp-verbs", "show-fixture", "auto · model-a      2 MCP need attention · /mcp", "V1-MCP"),
+            ("alias", "bare", "✗ command: Unknown command. Try /help.", "V1-SLASH"),
+            ("help", "open", "  /fork           fork the session as it is, or before a prompt", "V1-SLASH"),
+            ("theme", "down1", "  Some bold text and code.", "V1-THEME"),
+            ("fork-end", "menu", "     Fork at this exact point", "V1-FORK"),
+            ("rename-generate", "generated", '» session: renamed to "Fix the renderer loop"', "V1-FORK"),
+            ("draft-relaunch", "resumed", "┃ unsent words, kept", "V1-DRAFT"),
+            ("copy-targets", "targets", "        cmd_echo_one", "V1-COPY"),
+            ("copy", "copy", "auto · model-a                 Copied to clipboard.", "V1-COPY"),
+            ("copy", "copy-empty", "auto · model-a                 No assistant reply to copy.", "V1-COPY"),
+            ("statusline-turn", "all-on", "» statusline: saved to global settings (scope=global)", "V1-SLASH"),
+            ("fast-astra", "uf-on", "» ultrafast: requested on", "V1-MENUS"),
+            ("streaming", "mid", "  MARKER-HEAD word0", "V1-STREAM"),
+            ("quit", "quit", "Resume this session with:", "V1-START"),
+            ("toolrows", "pending", "● Preparing to read a.txt, b.txt, missing.txt", "V1-ROWS"),
+            ("toolgroup", "end", "● Edited files, ran commands, read files ✗", "V1-ROWS"),
+            ("toolgroup", "end", "  2 files changed +3 -1 · ran 2 commands · <wall> (↑5 ↓160)", "V1-ROWS"),
+            ("undo", "undone", "» undo: nothing to undo", "V1-NOTICE"),
+            ("sound", "on", "ask · model-a                 sound: on", "V1-NOTICE"),
+            ("fulltranscript", "open", "  XXXXXXXX · model-a · <ms> · in 1,200 · out 40", "V1-CALLS"),
         ):
             with self.subTest(name=name, label=label, text=text):
                 hits = ledgermod.covering(causes, name, label, 5, "fx", text)
                 self.assertTrue(hits)
                 self.assertEqual(hits[0]["owner"], owner)
-                self.assertFalse(hits[0]["whole_snap"])
-                self.assertFalse(ledgermod.covering([hits[0]], "startup", "start", 5, "fx", text))
-                self.assertFalse(ledgermod.covering([hits[0]], name, label, 5, "fx", "unrelated answer"))
+                if owner.startswith("V1-"):
+                    self.assertIn(owner, units, "a unit of the 1.0 loop")
+                # The cause is as wide as it says: a form every screen shares by
+                # its row, a screen of its own by its name, and never both.
+                cause = hits[0]
+                shared = cause["scenarios"] == ["*"]
+                self.assertFalse(shared and cause["whole_snap"], cause["id"])
+                if not shared:
+                    self.assertFalse(ledgermod.covering([cause], "startup", "start", 5, "fx", text))
+                if not cause["whole_snap"]:
+                    self.assertFalse(ledgermod.covering([cause], name, label, 5, "fx", "unrelated answer"))
                 self.assertEqual(ledgermod.classify(False, [(4, text, "")], name, label, approved)[0], "unresolved-defect")
 
     def test_the_repos_ledger_loads_and_every_source_it_cites_exists(self):
@@ -656,7 +712,9 @@ class Ledger(unittest.TestCase):
         self.assertIn("c1db919", names)
         self.assertIn("v0.0.16", names)
         self.assertIn("v0.0.20", names)
-        self.assertEqual(ledgermod.active(led, "v0.0.20"), [])
+        # A new oracle starts with nothing approved.
+        self.assertEqual(names[-1], "v0.0.21")
+        self.assertEqual(ledgermod.active(led, "v0.0.21"), [])
         for d in led["divergences"]:
             self.assertTrue(d["source"], d["id"])
             self.assertTrue(set(d["pins"]) <= set(names), d["id"])

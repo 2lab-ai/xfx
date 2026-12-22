@@ -1,0 +1,6 @@
+[
+ {"chunks": ["Reading first.\n"], "tools": [{"name": "read_file", "input": {"path": "a.txt"}}, {"name": "read_file", "input": {"path": "b.txt"}}, {"name": "read_file", "input": {"path": "missing.txt"}}], "holdAt": 4},
+ {"tools": [{"name": "terminal", "input": {"action": "exec", "command": "sleep 4; echo one"}}, {"name": "terminal", "input": {"action": "exec", "command": "echo two; exit 3"}}]},
+ {"tools": [{"name": "edit_file", "input": {"path": "a.txt", "old_string": "alpha line 2", "new_string": "ALPHA LINE TWO"}}, {"name": "write_file", "input": {"path": "c.txt", "content": "new file\nsecond line\n"}}, {"name": "edit_file", "input": {"path": "b.txt", "old_string": "not in the file", "new_string": "x"}}]},
+ {"chunks": ["Two reads worked, ", "one command failed."]}
+]

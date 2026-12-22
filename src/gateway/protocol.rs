@@ -20,7 +20,7 @@ use std::fmt;
 
 use serde::ser::{SerializeMap, SerializeSeq, Serializer};
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use super::tool_call_ids::Projection;
 use crate::provider::Wire;
@@ -359,15 +359,16 @@ pub struct RequestOptions {
     pub reasoning: Option<String>,
     /// The most tokens an answer may carry, `maxOutputTokens` after
     /// `toolChoice` (`vercel_protocol.zig:375-377`); `None` sends nothing and
-    /// the provider decides, which is every turn's request.
+    /// the provider decides, which is every turn's request on the Gateway.
     ///
-    /// Here rather than on [`CompletionRequest`] because the one request that
-    /// sets it -- a session title's (`crate::tui::titles`, upstream's
+    /// Here rather than on [`CompletionRequest`] because the one request there
+    /// that sets it -- a session title's (`crate::tui::titles`, upstream's
     /// `max_output_tokens = 128`, `session_title_generation.zig:20`) -- goes
     /// through a provider of its own that sends nothing else, so "every
     /// request from this provider" and "this request" are the same thing.
-    /// llmux's wire reads nothing from it: it sends its own `max_tokens`
-    /// (`crate::llmux::protocol`), and no title is asked of llmux.
+    /// llmux's wire has to name a number: a TUI session's turns set the one
+    /// their model's window leaves room for, and `None` is sent as
+    /// `crate::llmux::protocol::MAX_TOKENS`.
     pub max_output_tokens: Option<u32>,
     /// Fast mode, for a model that offers it: the Gateway's
     /// `providerOptions.gateway.speed = "fast"` (`writeProviderOptions`,
@@ -1007,6 +1008,36 @@ pub struct Completion {
     pub service_tier: Option<ServiceTier>,
 }
 
+impl Completion {
+    /// The ids of the calls the output limit cut, when it cut this reply, each
+    /// left with arguments a wire can take back.
+    ///
+    /// A call is whole when its arguments are a JSON object and another call
+    /// follows it, so the stream had moved on before the limit. The last call
+    /// may be the one the limit stopped however whole it reads: one stopped
+    /// before its first argument closes as `{}`, and a layer before xfx may
+    /// have closed a longer one (`classifyCutReplyCalls`,
+    /// `orchestrator.zig:459-516` at v0.0.21). A decoder that saw a call start
+    /// and never read its arguments leaves them `null`.
+    pub fn settle_cut_calls(&mut self) -> Vec<String> {
+        if self.finish_reason != FinishReason::Length {
+            return Vec::new();
+        }
+        let last = self.tool_calls.len().saturating_sub(1);
+        let mut cut = Vec::new();
+        for (at, call) in self.tool_calls.iter_mut().enumerate() {
+            let read = call.input.is_object();
+            if !read {
+                call.input = Value::Object(Map::new());
+            }
+            if at == last || !read {
+                cut.push(call.id.clone());
+            }
+        }
+        cut
+    }
+}
+
 /// A tier the Gateway confirms a response was served at
 /// (`ProviderServiceTier`, `types.zig:1679-1692`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1113,6 +1144,58 @@ mod tests {
         assert_eq!(FinishReason::parse_unified("tool_calls"), None);
         assert_eq!(FinishReason::parse_unified("content_filter"), None);
         assert_eq!(FinishReason::parse_unified(""), None);
+    }
+
+    #[test]
+    fn a_cut_reply_keeps_only_the_calls_read_whole_with_another_after_them() {
+        let call = |id: &str, input: Value| ToolCall {
+            id: id.to_string(),
+            name: "write_file".to_string(),
+            input,
+        };
+        let whole = serde_json::json!({ "path": "a" });
+        let empty = serde_json::json!({});
+        let settle = |finish_reason, calls: &[ToolCall]| {
+            let mut completion = Completion {
+                text: String::new(),
+                tool_calls: calls.to_vec(),
+                finish_reason,
+                usage: Usage::default(),
+                provider_detail: None,
+                raw_content: Vec::new(),
+                wire: Wire::VercelGateway,
+                billing: None,
+                service_tier: None,
+            };
+            let cut = completion.settle_cut_calls();
+            (cut, completion.tool_calls)
+        };
+        // Half a document, one that never came, and the last, which keeps what
+        // it says for the row that names it.
+        let calls = [
+            call("c1", whole.clone()),
+            call("c2", Value::from("{\"pa")),
+            call("c3", Value::Null),
+            call("c4", whole.clone()),
+        ];
+        assert_eq!(
+            settle(FinishReason::Length, &calls),
+            (
+                vec!["c2".to_string(), "c3".to_string(), "c4".to_string()],
+                vec![
+                    call("c1", whole.clone()),
+                    call("c2", empty.clone()),
+                    call("c3", empty),
+                    call("c4", whole),
+                ]
+            )
+        );
+        assert_eq!(settle(FinishReason::Length, &[]), (vec![], vec![]));
+        // No other stop cuts a call.
+        assert_eq!(
+            settle(FinishReason::ToolCalls, &calls),
+            (vec![], calls.to_vec())
+        );
     }
 
     #[test]

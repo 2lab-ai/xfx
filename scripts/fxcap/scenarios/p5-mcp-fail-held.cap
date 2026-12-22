@@ -6,10 +6,10 @@
 # Those margins are repeatedly observed, not guaranteed: the tries run on the
 # binary's own clock, and the harness's starts at its first frame
 # (receipts/launch-settle, LAUNCH-SETTLE-F). xfx answers the screen's tools
-# request from the last try's failure (src/tui/mcp_menu.rs:786-791): `Its
-# tools couldn't load`. fx shows `loading tools…` until its next try. This
-# scenario keeps that difference on a snap (LAUNCH-SETTLE), since
-# p5-mcp-fail now waits it out.
+# request from the last try's failure (src/tui/mcp_menu.rs:786-791): `its
+# tools couldn't load`. fx showed `loading tools…` until its next try up to
+# v0.0.20 and answers from the last try as well since v0.0.21. This scenario
+# keeps the moment on a snap (LAUNCH-SETTLE), since p5-mcp-fail waits it out.
 fx: homefile .fx/mcp.json p5-mcp-fail-profile.json
 xfx: homefile .xfx/mcp.json p5-mcp-fail-profile.json
 wait 9
@@ -18,16 +18,13 @@ key Enter
 fx: until shown MCP servers
 fx: until shown retrying
 fx: until shown fixture
-xfx: until shown MCP servers  2
+xfx: until shown fixture
 key Enter
 until shown echo boom-stderr >&2; exit 3
 wait 1
 snap held
-# Each side's own row: a run in which fx's try came early enough to answer
-# the screen fails here instead of turning the pair identical
-# (LAUNCH-SETTLE-F).
-fx: expect held loading tools…
-xfx: expect held Its tools couldn't load
+# Both answer before the next try is due.
+expect held its tools couldn't load
 key Escape
 wait 0.5
 key Escape

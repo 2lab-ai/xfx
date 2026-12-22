@@ -139,13 +139,14 @@ pub struct AnthropicReader {
     text: String,
     blocks: Vec<TrackedBlock>,
     tool_calls: Vec<ToolCall>,
+    /// The first call that closed on arguments nobody can read, until the stop
+    /// reason says whether the output limit cut it ([`Self::finish`]).
+    unreadable: Option<SseError>,
     /// Bytes counted against [`MAX_COMPLETION_BYTES`]: text plus tool arguments.
     accumulated: usize,
     finish_reason: Option<FinishReason>,
-    usage: Usage,
-    /// The prompt's cached part, read and written, from the same usage object
-    /// the input total was read from: part of that total, never added to it.
-    cache: CacheTokens,
+    prompt: PromptCounts,
+    output_tokens: Option<u64>,
     complete: bool,
     cancel: CancelToken,
 }
@@ -155,6 +156,49 @@ pub struct AnthropicReader {
 pub struct CacheTokens {
     pub read: Option<u64>,
     pub write: Option<u64>,
+}
+
+/// The three counters Anthropic splits a prompt's input across, each at what
+/// the latest event that reported it said (`Counts`,
+/// `anthropic_messages_protocol.zig:554-560` at v0.0.21).
+#[derive(Debug, Clone, Copy, Default)]
+struct PromptCounts {
+    fresh: Option<u64>,
+    cache: CacheTokens,
+}
+
+impl PromptCounts {
+    /// Takes the counters `usage` reports; one it leaves out keeps its value.
+    ///
+    /// Counter by counter, because either event may hold the real count. For a
+    /// GPT model llmux opens the message with a placeholder nought and counts
+    /// the prompt in `message_delta`; a Claude `message_delta` may restate
+    /// `input_tokens` alone, and taking that as the whole prompt turned a
+    /// cache-inclusive 4035 back into 10 (`accept_usage`, `:853-863`).
+    fn accept(&mut self, usage: &Map<String, Value>) {
+        for (counter, key) in [
+            (&mut self.fresh, "input_tokens"),
+            (&mut self.cache.read, "cache_read_input_tokens"),
+            (&mut self.cache.write, "cache_creation_input_tokens"),
+        ] {
+            *counter = token_total(usage, key).or(*counter);
+        }
+    }
+
+    /// Everything the prompt was billed as input: the sum of what was
+    /// reported (`final_usage`, `:872-883`), saturating, because a total that
+    /// wrapped would be worse than one that is merely large.
+    ///
+    /// `None` for a sum of nought as well as for no counter at all. No request
+    /// is empty, so a nought is the placeholder nobody replaced and not a
+    /// measurement. Upstream keeps it and then shows no meter for it.
+    fn total(&self) -> Option<u64> {
+        [self.fresh, self.cache.read, self.cache.write]
+            .into_iter()
+            .flatten()
+            .reduce(u64::saturating_add)
+            .filter(|total| *total > 0)
+    }
 }
 
 impl Default for AnthropicReader {
@@ -176,19 +220,20 @@ impl AnthropicReader {
             text: String::new(),
             blocks: Vec::new(),
             tool_calls: Vec::new(),
+            unreadable: None,
             accumulated: 0,
             finish_reason: None,
-            usage: Usage::default(),
-            cache: CacheTokens::default(),
+            prompt: PromptCounts::default(),
+            output_tokens: None,
             complete: false,
             cancel,
         }
     }
 
-    /// What the daemon said about the prompt's cache, once its input total
-    /// has been read.
+    /// What the daemon said about the prompt's cache: part of the input
+    /// total, never added to it.
     pub fn cache_tokens(&self) -> CacheTokens {
-        self.cache
+        self.prompt.cache
     }
 
     /// Whether `message_stop` has arrived.
@@ -237,9 +282,29 @@ impl AnthropicReader {
             self.consume_line(&line, &mut discard)?;
         }
 
-        // An open `tool_use` block at end of stream was never closed, so its
-        // arguments are half a JSON document xfx must not guess at.
-        self.refuse_open_tool_block("the stream ended while it was still open")?;
+        if self.finish_reason == Some(FinishReason::Length) {
+            // The limit cut a call wherever it had got to, so one whose
+            // arguments cannot be read is named and never run.
+            for tracked in &self.blocks {
+                let Block::ToolUse { id, name, .. } = &tracked.block else {
+                    continue;
+                };
+                if !self.tool_calls.iter().any(|call| call.id == *id) {
+                    self.tool_calls.push(ToolCall {
+                        id: id.clone(),
+                        name: name.clone(),
+                        input: Value::Null,
+                    });
+                }
+            }
+        } else {
+            if let Some(err) = self.unreadable {
+                return Err(err);
+            }
+            // An open `tool_use` block at end of stream was never closed, so its
+            // arguments are half a JSON document xfx must not guess at.
+            self.refuse_open_tool_block("the stream ended while it was still open")?;
+        }
         if self.finish_reason == Some(FinishReason::ToolCalls) && self.tool_calls.is_empty() {
             return Err(SseError::InvalidToolCall {
                 detail: "the daemon stopped to call a tool and named none".to_string(),
@@ -251,7 +316,10 @@ impl AnthropicReader {
                 text: self.text,
                 tool_calls: self.tool_calls,
                 finish_reason,
-                usage: self.usage,
+                usage: Usage {
+                    input_tokens: self.prompt.total(),
+                    output_tokens: self.output_tokens,
+                },
                 raw_content: self
                     .blocks
                     .iter()
@@ -351,17 +419,14 @@ impl AnthropicReader {
         }
     }
 
-    /// The input token count, which arrives before any content.
+    /// What the prompt counted, as far as the daemon knows it before any
+    /// content. The output here is the first token's, or a placeholder.
     fn on_message_start(&mut self, event: &Map<String, Value>) {
         let Some(Value::Object(message)) = event.get("message") else {
             return;
         };
-        let Some(Value::Object(usage)) = message.get("usage") else {
-            return;
-        };
-        if let Some(total) = input_total(usage) {
-            self.usage.input_tokens = Some(total);
-            self.cache = cache_tokens(usage);
+        if let Some(Value::Object(usage)) = message.get("usage") {
+            self.prompt.accept(usage);
         }
     }
 
@@ -571,9 +636,16 @@ impl AnthropicReader {
         let parsed = if arguments.trim().is_empty() {
             Value::Object(Map::new())
         } else {
-            serde_json::from_str(&arguments).map_err(|err| SseError::InvalidToolCall {
-                detail: format!("tool call `{id}` streamed unusable input: {err}"),
-            })?
+            match serde_json::from_str(&arguments) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    self.unreadable
+                        .get_or_insert_with(|| SseError::InvalidToolCall {
+                            detail: format!("tool call `{id}` streamed unusable input: {err}"),
+                        });
+                    return Ok(());
+                }
+            }
         };
         if let Block::ToolUse { input, .. } = &mut self.blocks[position].block {
             *input = parsed.clone();
@@ -605,18 +677,8 @@ impl AnthropicReader {
 
     fn on_message_delta(&mut self, event: &Map<String, Value>) -> Result<(), SseError> {
         if let Some(Value::Object(usage)) = event.get("usage") {
-            if let Some(total) = token_total(usage, "output_tokens") {
-                self.usage.output_tokens = Some(total);
-            }
-            // The input total belongs to `message_start`: the prompt was already
-            // sent by then, and a `message_delta` that restates `input_tokens`
-            // without the cache counters is the same prompt described with less
-            // detail. Letting the last word win turned a cache-inclusive 4035
-            // back into 10.
-            if self.usage.input_tokens.is_none() {
-                self.usage.input_tokens = input_total(usage);
-                self.cache = cache_tokens(usage);
-            }
+            self.output_tokens = token_total(usage, "output_tokens").or(self.output_tokens);
+            self.prompt.accept(usage);
         }
         let Some(Value::Object(delta)) = event.get("delta") else {
             return Ok(());
@@ -647,7 +709,9 @@ impl AnthropicReader {
 fn parse_stop_reason(raw: &str) -> Option<FinishReason> {
     match raw {
         "end_turn" | "stop_sequence" => Some(FinishReason::Stop),
-        "max_tokens" => Some(FinishReason::Length),
+        // The second is a current Claude model whose window, and not the ceiling
+        // it was asked for, is what ran out.
+        "max_tokens" | "model_context_window_exceeded" => Some(FinishReason::Length),
         "tool_use" => Some(FinishReason::ToolCalls),
         "refusal" => Some(FinishReason::ContentFilter),
         _ => None,
@@ -713,41 +777,6 @@ fn failure_detail(event: &Map<String, Value>) -> Option<String> {
 /// are different facts.
 fn token_total(usage: &Map<String, Value>, key: &str) -> Option<u64> {
     usage.get(key)?.as_u64()
-}
-
-/// Everything the prompt was billed as input.
-///
-/// Anthropic splits the input across three counters, and a cached prompt reports
-/// almost all of it under the cache ones: reading `input_tokens` alone reported
-/// ten tokens for a turn that was billed four thousand, and that number is what
-/// a session totals up and shows the operator. Absent counters contribute
-/// nothing rather than making the whole total absent, and the addition
-/// saturates, because a total that wrapped would be worse than one that is
-/// merely large.
-fn cache_tokens(usage: &Map<String, Value>) -> CacheTokens {
-    CacheTokens {
-        read: token_total(usage, "cache_read_input_tokens"),
-        write: token_total(usage, "cache_creation_input_tokens"),
-    }
-}
-
-fn input_total(usage: &Map<String, Value>) -> Option<u64> {
-    let counted: Vec<u64> = [
-        "input_tokens",
-        "cache_read_input_tokens",
-        "cache_creation_input_tokens",
-    ]
-    .iter()
-    .filter_map(|key| token_total(usage, key))
-    .collect();
-    if counted.is_empty() {
-        return None;
-    }
-    Some(
-        counted
-            .iter()
-            .fold(0u64, |sum, part| sum.saturating_add(*part)),
-    )
 }
 
 #[cfg(test)]
@@ -830,6 +859,137 @@ mod tests {
         assert_eq!(
             reader.finish().expect("finish").usage.input_tokens,
             Some(4035)
+        );
+    }
+
+    /// What a reader says of a message whose `message_start` and
+    /// `message_delta` carried these usage objects: its input total, and the
+    /// cached part of it.
+    fn counted(start: Value, delta: Value) -> (Option<u64>, CacheTokens) {
+        let body = format!(
+            "data: {}\n\ndata: {}\n\n",
+            json!({ "type": "message_start", "message": { "usage": start } }),
+            json!({
+                "type": "message_delta",
+                "delta": { "stop_reason": "end_turn" },
+                "usage": delta,
+            }),
+        );
+        let mut reader = AnthropicReader::new();
+        reader
+            .push(body.as_bytes(), &mut DiscardDeltas)
+            .expect("decodes");
+        let cache = reader.cache_tokens();
+        (reader.finish().expect("finish").usage.input_tokens, cache)
+    }
+
+    #[test]
+    fn a_placeholder_at_the_start_gives_way_to_the_counts_the_delta_brings() {
+        // What llmux sends for a GPT model
+        // (`2lab-ai/llmux@152db987 src/provider/responses.rs:589-600`,
+        // `:1009-1017`): noughts when the message opens, before the provider
+        // has counted anything, and all three counters when it closes.
+        assert_eq!(
+            counted(
+                json!({ "input_tokens": 0, "output_tokens": 0 }),
+                json!({
+                    "input_tokens": 1200,
+                    "cache_read_input_tokens": 9000,
+                    "cache_creation_input_tokens": 300,
+                    "output_tokens": 40,
+                }),
+            ),
+            (
+                Some(10_500),
+                CacheTokens {
+                    read: Some(9000),
+                    write: Some(300)
+                }
+            )
+        );
+    }
+
+    #[test]
+    fn each_counter_a_later_event_reports_replaces_its_own_earlier_value_alone() {
+        // `accept_usage`, `anthropic_messages_protocol.zig:853-863` at v0.0.21,
+        // and the capture its tests carry: 8 when the message opens, then 1
+        // fresh beside 35 read from the cache.
+        let read = |read| CacheTokens { read, write: None };
+        assert_eq!(
+            counted(
+                json!({ "input_tokens": 8, "output_tokens": 0 }),
+                json!({ "input_tokens": 1, "cache_read_input_tokens": 35, "output_tokens": 3 }),
+            ),
+            (Some(36), read(Some(35)))
+        );
+        // A Claude delta that restates every counter is the later word on each.
+        let claude = json!({
+            "input_tokens": 10,
+            "cache_read_input_tokens": 4000,
+            "cache_creation_input_tokens": 25
+        });
+        let cached = CacheTokens {
+            read: Some(4000),
+            write: Some(25),
+        };
+        assert_eq!(
+            counted(
+                claude.clone(),
+                json!({
+                    "input_tokens": 12,
+                    "cache_read_input_tokens": 4000,
+                    "cache_creation_input_tokens": 25,
+                    "output_tokens": 5
+                }),
+            ),
+            (Some(4037), cached)
+        );
+        // One that says nothing of the prompt leaves what the start said, and
+        // so does one whose count cannot be read.
+        for delta in [
+            json!({ "output_tokens": 5 }),
+            json!({ "output_tokens": 5, "input_tokens": -1, "cache_read_input_tokens": "x" }),
+        ] {
+            assert_eq!(counted(claude.clone(), delta), (Some(4035), cached));
+        }
+        // A nought is a count like any other, and replaces the one before it:
+        // the same fresh part, now read from the cache.
+        assert_eq!(
+            counted(claude, json!({ "input_tokens": 0, "output_tokens": 5 })),
+            (Some(4025), cached)
+        );
+    }
+
+    #[test]
+    fn a_prompt_nobody_counted_is_unknown_and_never_nought() {
+        let silent = CacheTokens::default();
+        assert_eq!(counted(json!({}), json!({})), (None, silent));
+        // The placeholder alone, and the noughts llmux sends when the provider
+        // reported no usage: no request is empty, so neither is a measurement.
+        let placeholder = json!({ "input_tokens": 0, "output_tokens": 0 });
+        assert_eq!(
+            counted(placeholder.clone(), json!({ "output_tokens": 5 })),
+            (None, silent)
+        );
+        assert_eq!(
+            counted(
+                placeholder,
+                json!({
+                    "input_tokens": 0,
+                    "cache_read_input_tokens": 0,
+                    "cache_creation_input_tokens": 0,
+                    "output_tokens": 5
+                }),
+            )
+            .0,
+            None
+        );
+        // Nor is a real count a later event took back: upstream replaces it
+        // too, and draws no meter for the nought it is left with
+        // (`render.zig:600` at v0.0.21).
+        assert_eq!(
+            counted(json!({ "input_tokens": 8 }), json!({ "input_tokens": 0 })).0,
+            None
         );
     }
 

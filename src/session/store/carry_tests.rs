@@ -278,6 +278,7 @@ fn switched_session() -> DurableState {
         result("functions.read:0", "read_file", true, "NOTES"),
         SessionEvent::Steered {
             text: "and be quick".to_string(),
+            source: Default::default(),
         },
         SessionEvent::AssistantMessage {
             text: "GATEWAY-ANSWER".to_string(),

@@ -24,6 +24,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use globset::{Glob, GlobMatcher};
+use ignore::gitignore::Gitignore;
 use ignore::WalkBuilder;
 use serde_json::Value;
 
@@ -975,6 +976,10 @@ fn read_file(input: &ToolInput, context: &ToolContext, said: &mut Option<String>
     let limits = context.limits();
     let resolved = match context.scope().resolve_existing(&input.path) {
         Ok(resolved) => resolved,
+        Err(err @ PathError::NotFound { .. }) => {
+            let said = unresolved("read_file", &input.path, err).output;
+            return missing("read_file", said, &input.path, context);
+        }
         Err(err) => return unresolved("read_file", &input.path, err),
     };
     let asked = Asked {
@@ -1701,6 +1706,245 @@ fn unresolved(tool: &str, requested: &str, err: PathError) -> ToolResult {
     ToolResult::failure(said)
 }
 
+/// `said` -- `tool` finding nothing at `requested` -- with the files beside it
+/// whose names are close, in upstream's words (`readFileMissingPathRefusal`,
+/// `vercel-labs/fx@v0.0.21 src/core/tooling/tool_admission.zig:2245-2293`).
+/// The names are the workspace's text and the path the model's: the model
+/// reads them encoded, and the person as they are, for the screen to spell.
+/// Upstream names them for `read_file` alone; `edit_file` has them here too.
+pub(crate) fn missing(
+    tool: &'static str,
+    said: String,
+    requested: &str,
+    context: &ToolContext,
+) -> ToolResult {
+    let names = similar_files(tool, requested, context).unwrap_or_default();
+    if names.is_empty() {
+        return ToolResult::failure(said);
+    }
+    let with = |spelled: fn(&str) -> String| {
+        let names: Vec<String> = names
+            .iter()
+            .map(|name| format!("\"{}\"", spelled(name)))
+            .collect();
+        format!(
+            "{}. Similar files in that directory: {}",
+            spelled(&said),
+            names.join(", ")
+        )
+    };
+    let (told, shown) = (
+        with(crate::mcp::catalog::encode_scalar),
+        with(str::to_string),
+    );
+    if told == shown {
+        return ToolResult::failure(told);
+    }
+    ToolResult {
+        output: told,
+        ..ToolResult::failure(shown.clone())
+    }
+    .presenting(shown)
+}
+
+/// The most entries a folder may have and still be looked through, and how
+/// much of what is found is said (`read_file_suggestions.zig:20-23`).
+const MAX_SIBLINGS: usize = 2048;
+const MAX_SIMILAR: usize = 5;
+const MAX_SIMILAR_PATH_BYTES: usize = 256;
+const MAX_SIMILAR_BYTES: usize = 512;
+
+/// The files in the folder of `requested`, a path nothing is at, whose names
+/// are close to its own, closest first (`suggestPermittedSiblings`,
+/// `read_file_suggestions.zig:66-151`). `None` when they may not be named: the
+/// folder is outside every root, reached through a link or `..`, hidden,
+/// ignored or crowded, or a rule stands before listing it or before `tool` at
+/// `requested`.
+fn similar_files(
+    tool: &'static str,
+    requested: &str,
+    context: &ToolContext,
+) -> Option<Vec<String>> {
+    let (scope, requested) = (context.scope(), requested.trim());
+    if requested.ends_with('/') {
+        return None;
+    }
+    let typed = scope.primary().join(requested);
+    let (parent, asked) = (typed.parent()?, typed.file_name()?.to_str()?);
+    let resolved = scope.resolve_existing(parent.to_str()?).ok()?;
+    let (root, folder) = (resolved.root(), resolved.absolute());
+    let path = folder.join(asked);
+    if folder != parent || fs::symlink_metadata(&path).is_ok() {
+        return None;
+    }
+    let below = folder.strip_prefix(root).ok()?;
+    let left_out = |name: &str| name.starts_with('.') || is_ignored_directory(name);
+    if asked.starts_with('.') || below.iter().any(|part| left_out(&part.to_string_lossy())) {
+        return None;
+    }
+
+    let permissions = context.permissions();
+    let unasked = permissions.unasked_reads()?;
+    let may = |tool: &'static str, target: &Path| {
+        let asked = Asked {
+            tool,
+            argument: requested,
+            binding: Vec::new(),
+        };
+        unasked(&asked.plan(context, target))
+    };
+    let may_read = |target: &Path| may("read_file", target) && may(tool, target);
+    if !(may("list_files", folder) && may("glob_files", folder))
+        || !(may("read_file", folder) && may_read(&path))
+    {
+        return None;
+    }
+
+    let mut ignores = vec![Gitignore::new(root.join(".gitignore")).0];
+    let mut part = root.to_path_buf();
+    for name in below {
+        part.push(name);
+        if ignored(&ignores, &part, true) {
+            return None;
+        }
+        ignores.push(Gitignore::new(part.join(".gitignore")).0);
+    }
+    let mut close = Vec::new();
+    for (seen, entry) in fs::read_dir(folder).ok()?.enumerate() {
+        if seen == MAX_SIBLINGS {
+            return None;
+        }
+        let entry = entry.ok()?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        // A link is not followed, and so not named: what it leads to was
+        // never judged.
+        if name.starts_with('.') || !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            continue;
+        }
+        if let Some(rank) = closeness(asked, &name) {
+            close.push((rank, name));
+        }
+    }
+    close.sort();
+
+    let mut names: Vec<String> = Vec::new();
+    let mut bytes = 0;
+    for (_, name) in close {
+        let target = folder.join(&name);
+        let shown = scope.display_path(&target);
+        if shown.len() > MAX_SIMILAR_PATH_BYTES || ignored(&ignores, &target, false) {
+            continue;
+        }
+        if bytes + shown.len() > MAX_SIMILAR_BYTES {
+            break;
+        }
+        if !may_read(&target) {
+            continue;
+        }
+        bytes += shown.len();
+        names.push(shown);
+        if names.len() == MAX_SIMILAR {
+            break;
+        }
+    }
+    Some(names)
+}
+
+/// Whether `.gitignore`s, outermost first, leave `path` out: the innermost
+/// with a word on it decides. A search below a folder reads that folder's
+/// alone ([`walk_files`]); these are its root's too.
+fn ignored(rules: &[Gitignore], path: &Path, is_dir: bool) -> bool {
+    rules
+        .iter()
+        .rev()
+        .map(|rules| rules.matched(path, is_dir))
+        .find(|said| !said.is_none())
+        .is_some_and(|said| said.is_ignore())
+}
+
+/// How far `name` is from `asked`, the closest name's being the least, or
+/// `None` when they have nothing to do with each other (`scoreCandidate`,
+/// `read_file_suggestions.zig:347-383@v0.0.21`): the kind of likeness, then
+/// whether the extension differs, then by how much.
+fn closeness(asked: &str, name: &str) -> Option<(u8, bool, usize)> {
+    let (asked, name) = (asked.to_ascii_lowercase(), name.to_ascii_lowercase());
+    let split = |name: &'_ str| match name.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() && !extension.is_empty() => stem.len(),
+        _ => name.len(),
+    };
+    let ((a, a_extension), (b, b_extension)) =
+        (asked.split_at(split(&asked)), name.split_at(split(&name)));
+    let other = a_extension != b_extension;
+    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    // `store` in `branch_store`: whole, and set off by what is not a letter.
+    let whole_part = || {
+        let before = long
+            .strip_suffix(short)
+            .and_then(|rest| rest.chars().last());
+        let after = long
+            .strip_prefix(short)
+            .and_then(|rest| rest.chars().next());
+        [before, after]
+            .into_iter()
+            .flatten()
+            .any(|edge| !edge.is_ascii_alphanumeric())
+    };
+    let typo = || {
+        let limit = |a: &str, b: &str| if a.len().max(b.len()) <= 5 { 1 } else { 2 };
+        if short.len() < 3 {
+            return None;
+        }
+        if other {
+            edits(a, b, 1)?;
+            return edits(&asked, &name, limit(&asked, &name));
+        }
+        edits(a, b, limit(a, b))
+    };
+    let apart = asked.len().abs_diff(name.len());
+    if asked == name {
+        Some((0, other, apart))
+    } else if !other && short.len() >= 2 && whole_part() {
+        Some((1, other, apart))
+    } else if short.len() >= 2 && a == b {
+        Some((2, other, apart))
+    } else if let Some(edits) = typo() {
+        Some((3, other, edits))
+    } else {
+        (short.len() >= 3 && long.contains(short)).then_some((4, other, apart))
+    }
+}
+
+/// How many bytes were added, dropped, changed or swapped with the next one
+/// between `a` and `b`, when at most `limit`; `-` and `_` are one, and a name
+/// over 128 bytes is compared with none (`editDistanceWithin`, `tool_dispatch.zig:807-841@v0.0.21`).
+fn edits(a: &str, b: &str, limit: usize) -> Option<usize> {
+    let letters = |text: &str| text.replace('-', "_").into_bytes();
+    let (a, b) = (letters(a), letters(b));
+    if a.len().max(b.len()) > 128 || a.len().abs_diff(b.len()) > limit {
+        return None;
+    }
+    let mut before: Vec<usize> = Vec::new();
+    let mut last: Vec<usize> = (0..=b.len()).collect();
+    for i in 1..=a.len() {
+        let mut row = vec![i];
+        for j in 1..=b.len() {
+            let changed = last[j - 1] + usize::from(a[i - 1] != b[j - 1]);
+            let mut least = changed.min(last[j] + 1).min(row[j - 1] + 1);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                least = least.min(before[j - 2] + 1);
+            }
+            row.push(least);
+        }
+        if row.iter().all(|edits| *edits > limit) {
+            return None;
+        }
+        before = std::mem::replace(&mut last, row);
+    }
+    last.pop().filter(|edits| *edits <= limit)
+}
+
 /// A decoded input reached the wrong executor.
 ///
 /// Unreachable through [`ToolSpec::run`], which pairs each decoder with its own
@@ -1778,6 +2022,47 @@ mod tests {
         assert!(wants_hidden("**/.xfx.json"));
         assert!(wants_hidden(".*"));
         assert!(!wants_hidden("src/**/*.rs"));
+    }
+
+    #[test]
+    fn a_name_is_close_by_its_letters_then_its_parts_then_a_typo() {
+        let mut found: Vec<_> = [
+            "explanation.md",
+            "plane.md",
+            "paln.md",
+            "plan.txt",
+            "old-plan.md",
+            "PLAN.md",
+            "main.md",
+            "readme.md",
+            "a.md",
+            "pl",
+        ]
+        .into_iter()
+        .filter_map(|name| Some((closeness("plan.md", name)?, name)))
+        .collect();
+        found.sort();
+        assert_eq!(
+            found.iter().map(|(_, name)| *name).collect::<Vec<_>>(),
+            [
+                "PLAN.md",
+                "old-plan.md",
+                "plan.txt",
+                "paln.md",
+                "plane.md",
+                "explanation.md"
+            ]
+        );
+        // `-` and `_` are one letter, and short names are not each other's typo.
+        assert_eq!(
+            closeness("site-config.rs", "site_config.rs"),
+            Some((3, false, 0))
+        );
+        assert_eq!(closeness("a.json", "b.json"), None);
+        // Nor is a name longer than one is compared letter by letter.
+        let long = |end: &str, length: usize| format!("{}{end}", "x".repeat(length - 1));
+        assert_eq!(edits(&long("a", 128), &long("b", 128), 1), Some(1));
+        assert_eq!(edits(&long("a", 129), &long("b", 129), 1), None);
     }
 
     #[test]

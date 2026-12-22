@@ -84,8 +84,9 @@ VERDICTS = (
 OWNER = re.compile(r"^(?:user decision \S.*|[A-Z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)*(?: .*)?)$")
 CAUSE_KINDS = ("decision", "unit", "nondeterminism", "scenario", "defect")
 # Keep Phase 4 defect citations at the commit that reproduced them. New
-# release evidence cites the Phase 6 tag, never a moving branch or any SHA.
-FX_REF = re.compile(r"^[\w./-]+\.zig:\d+(?:-\d+)?@(?:c1db9191|1da8221ca)$")
+# release evidence cites a pinned tag's commit, v0.0.20's or v0.0.21's, never
+# a moving branch or any SHA.
+FX_REF = re.compile(r"^[\w./-]+\.zig:\d+(?:-\d+)?@(?:c1db9191|1da8221ca|1790ba8e6)$")
 EXPIRES = re.compile(r"^(?:pin:(?P<pin>\S+)|date:(?P<date>\d{4}-\d{2}-\d{2}))$")
 SOURCE = re.compile(r"^(?P<path>[^:]+):(?P<from>\d+)(?:-(?P<to>\d+))?$")
 
@@ -226,7 +227,7 @@ def load(path, repo_root=None):
                     raise LedgerError("%s: a defect names its %s source line" % (where, key))
             for ref in [c["fx"]] if isinstance(c["fx"], str) else c["fx"]:
                 if not FX_REF.match(ref):
-                    raise LedgerError("%s: fx's line is path:line@1da8221ca or path:line@c1db9191, not %r" % (where, ref))
+                    raise LedgerError("%s: fx's line is path:line@1790ba8e6, @1da8221ca or @c1db9191, not %r" % (where, ref))
             _sources(c["xfx"], where, repo_root)
         if ("nondeterminism" in kinds or "scenario" in kinds) and not c.get("fix"):
             raise LedgerError("%s: a capture-side cause names its fix" % where)

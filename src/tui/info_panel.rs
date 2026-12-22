@@ -340,14 +340,7 @@ pub(crate) fn permissions_rows(
             .map(|grant| listed(&format!("{} \u{2192} {}", grant.tool, grant.target))),
     );
     rows.push(Row::new("Saved rules", &count_text(saved.len())));
-    rows.extend(saved.iter().map(|rule| {
-        listed(&format!(
-            "{} {} {}",
-            rule.id,
-            rule.decision.label(),
-            rule.display
-        ))
-    }));
+    rows.extend(saved.iter().map(|rule| listed(&rule.listed())));
     rows.push(Row::new("Change mode", CHANGE_MODE));
     rows.push(Row::new("Remember", REMEMBER));
     rows.push(Row::new("Revoke", REVOKE));
@@ -1087,6 +1080,50 @@ mod tests {
             decision: crate::permission::session_rules::Decision::Deny,
             generation: 1,
         }
+    }
+
+    #[test]
+    fn an_approved_commands_secret_can_be_masked_on_the_row_that_lists_it() {
+        // The row is the grant's own key, so what reads it -- the two maskers
+        // here -- meets the command as the model typed it.
+        let dir = tempfile::tempdir().expect("a workspace");
+        let scope = crate::workspace::AccessScope::primary_only(dir.path()).expect("a root");
+        let plan = crate::permission::CommandPlan::prepare(
+            "PGPASSWORD='hunter2 and more' psql && true",
+            &scope,
+            None,
+            &crate::tools::ToolLimits::default(),
+        )
+        .expect("a plan");
+        let target = crate::permission::ProposedAction::Command(&plan).target();
+        let grants = [Granted {
+            tool: "terminal".to_string(),
+            target: crate::permission::slash::grant_target("terminal", &target, dir.path()),
+        }];
+        let rows = permissions_rows(PermissionMode::Ask, &RuleSet::default(), &grants, &[]);
+        let row = rows.iter().find(|row| row.item).expect("the grant's row");
+        assert!(row.value.contains("hunter2 and more"), "{row:?}");
+        for masked in [
+            crate::trace::mask_secrets(&row.value),
+            super::super::sanitize::mask(&row.value),
+        ] {
+            assert!(!masked.contains("hunter2"), "{masked}");
+            assert!(!masked.contains("and more"), "{masked}");
+        }
+    }
+
+    #[test]
+    fn a_saved_allow_that_decides_nothing_says_so_on_its_row() {
+        use crate::permission::session_rules::{Decision, RuleKey};
+        let mut old = saved_rule(1, "terminal.exec make all in .");
+        old.key = RuleKey::command("make all", std::path::Path::new("/w"), "linux");
+        old.decision = Decision::Allow;
+        let rows = permissions_rows(PermissionMode::Ask, &RuleSet::default(), &[], &[old]);
+        let row = rows.iter().find(|row| row.item).expect("the rule's row");
+        assert_eq!(
+            row.value,
+            "1 allow terminal.exec make all in . (names no shell, so it decides nothing now: remember it again)"
+        );
     }
 
     #[test]

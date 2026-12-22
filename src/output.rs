@@ -26,7 +26,7 @@ use serde::Serialize;
 use crate::config::{Credential, ProviderRejection, RuntimeConfig};
 use crate::provider::resolve_credential_for;
 use crate::provider::ProviderId;
-use crate::session::{SessionDetail, SessionList, TurnStep};
+use crate::session::{SessionDetail, SessionList, SteerSource, TurnStep};
 use crate::tools::{LineChanges, Outcome, Shown};
 
 /// The help text shown when no credential is configured.
@@ -918,6 +918,8 @@ pub enum SessionStepRow {
         /// What they typed, clipped like every other recorded text.
         text: String,
     },
+    /// xfx's own request to go on with a goal (`crate::goal`).
+    FollowUp { text: String },
 }
 
 /// One recorded turn, bounded for display.
@@ -1021,8 +1023,13 @@ impl SessionDetailSnapshot {
                             call_id: clip_text(&one_line(call_id)),
                             text: clip_text(text),
                         },
-                        TurnStep::Steered { text } => SessionStepRow::Steer {
-                            text: clip_text(text),
+                        TurnStep::Steered { text, source } => match source {
+                            SteerSource::User => SessionStepRow::Steer {
+                                text: clip_text(text),
+                            },
+                            SteerSource::Goal => SessionStepRow::FollowUp {
+                                text: clip_text(text),
+                            },
                         },
                     })
                     .collect(),
@@ -1127,6 +1134,10 @@ impl SessionDetailSnapshot {
                     // The person's own row, as a prompt is.
                     SessionStepRow::Steer { text } => out.push_str(&format!(
                         "[turn] index={index} role=steer text={}\n",
+                        one_line(text)
+                    )),
+                    SessionStepRow::FollowUp { text } => out.push_str(&format!(
+                        "[turn] index={index} role=follow_up text={}\n",
                         one_line(text)
                     )),
                 }
@@ -1282,10 +1293,23 @@ pub enum Event {
     /// (`TextSink` clips and flattens; `JsonlSink` escapes by serializing).
     ToolFeedback { call_id: String, text: String },
     /// The turn completed. Emitted exactly once on a successful turn.
-    Final { output: String },
+    Final {
+        output: String,
+        /// `length` when the answer stopped at the output limit, so its end is
+        /// missing. Left out for one that finished: a consumer of `ask --json`
+        /// reads the line it always has, and a cut answer is the one it must
+        /// not take for whole.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        finish_reason: Option<&'static str>,
+    },
     /// The turn failed. Emitted exactly once instead of `Final`.
     Error { message: String },
 }
+
+/// What a turn that ended on an answer cut at its output limit says, once and
+/// on every surface (`emitProviderLengthNotice`, `assistant_stream.zig:1080-1083`
+/// at v0.0.21).
+pub const CUT_SHORT: &str = "The response hit the provider's length limit and may be incomplete.";
 
 /// Where turn events go.
 ///
@@ -1346,6 +1370,14 @@ pub trait EventSink {
     /// the turn produced is unchanged by whether anybody counted it.
     fn output_tokens(&mut self, progress: crate::agent::tokens::Progress) {
         let _ = progress;
+    }
+
+    /// The marker that closed a goal's answer (`crate::goal::closing`), as the
+    /// model wrote it. It is said to xfx and not to the reader, so a sink
+    /// shows nothing of it; the JSONL stream is a record and writes it.
+    fn goal_marker(&mut self, text: &str) -> io::Result<()> {
+        let _ = text;
+        Ok(())
     }
 }
 
@@ -1449,6 +1481,12 @@ impl<W: Write> EventSink for JsonlSink<W> {
         self.writer.write_all(line.as_bytes())?;
         self.writer.write_all(b"\n")?;
         self.writer.flush()
+    }
+
+    fn goal_marker(&mut self, text: &str) -> io::Result<()> {
+        self.emit(&Event::AssistantDelta {
+            text: text.to_string(),
+        })
     }
 }
 
@@ -1643,7 +1681,13 @@ impl<W: Write, D: Write> EventSink for TextSink<W, D> {
             // written, so repeating it would duplicate the answer. Upstream
             // likewise emits only a closing newline
             // (`vercel-labs/fx@580a0c5d src/core/agent/runtime/orchestrator.zig:4654`).
-            Event::Final { .. } => self.end_line(),
+            Event::Final {
+                finish_reason: None,
+                ..
+            } => self.end_line(),
+            // On the diagnostic stream: whoever captures the answer captures
+            // the answer alone.
+            Event::Final { .. } => self.notice(CUT_SHORT),
             Event::ToolStart { tool, .. } => {
                 if !self.tool_notices {
                     return Ok(());
@@ -2090,6 +2134,7 @@ mod tests {
         crate::session::HistoryTurn {
             user: user.to_string(),
             images: Vec::new(),
+            goal: false,
             steps,
             outcome: Some(crate::session::TurnConclusion::Final {
                 finish_reason: "stop".to_string(),
@@ -2117,6 +2162,7 @@ mod tests {
             context_sources: vec!["/w/AGENTS.md".to_string()],
             turns,
             renamed: None,
+            goal: None,
             turn_settings: None,
             checkpoint: None,
         }
@@ -2388,6 +2434,7 @@ mod tests {
             },
             Event::Final {
                 output: "hi".to_string(),
+                finish_reason: None,
             },
         ]);
         let lines: Vec<&str> = rendered.lines().collect();
@@ -2506,6 +2553,7 @@ mod tests {
             },
             Event::Final {
                 output: "one two".to_string(),
+                finish_reason: None,
             },
         ]);
         assert_eq!(stdout, "one two\n");
@@ -2535,6 +2583,7 @@ mod tests {
             },
             Event::Final {
                 output: String::new(),
+                finish_reason: None,
             },
         ]);
         assert_eq!(stdout, "", "the amendment was written into the answer");
@@ -2605,6 +2654,7 @@ mod tests {
             },
             Event::Final {
                 output: "reading done".to_string(),
+                finish_reason: None,
             },
         ]);
         // The answer is unchanged except for the newline the notice forced, so
@@ -2678,6 +2728,7 @@ mod tests {
             },
             Event::Final {
                 output: "done\n".to_string(),
+                finish_reason: None,
             },
         ]);
         assert_eq!(stdout, "done\n");

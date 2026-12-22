@@ -97,3 +97,64 @@ Three M1 units, the dep-info regression and the S preview delivery closed after 
 ### Round section
 
 R2 closed the strict build regression before the S preview. M2-6 and M2-5 remained isolated until their receipts and independent reviews were complete. M2-2 uses `menu_frame.rs` and updates all non-MCP catalog surfaces from the live composer query. MCP migration and SH-M2 remain open.
+
+## R3 — closed 2026-12-22
+
+The 47 open rows left this workstream. None was closed here as done. Each names where it went.
+
+### Closed rows
+
+| ID | Status | Scope | Verification Evidence | Last Measured |
+|---|---|---|---|---|
+| P5-DIFFS | ⚫ | Retain 745 unresolved pairs including 311 with at least one unclassified row. | Moved: V1-QA. [Verdict](../09-v1-scope.md) from the audit at `b8104173f`. | 2026-12-22 |
+| COVERAGE-P6 | ⚫ | Seven missing command scenarios and 334 scenarios outside the first subset. | Moved: V1-QA for `/theme`; the other six commands are left out with their units. [Verdict](../09-v1-scope.md) from the audit at `b8104173f`. | 2026-12-22 |
+| P4-CARRY | ⚫ | [Phase 4](../tui-phase4/loop.md) still lists receipt, shipping, security findings and KEEP defects. | Moved: judged one by one in 09-v1-scope. [Verdict](../09-v1-scope.md) from the audit at `b8104173f`. | 2026-12-22 |
+| ISSUE-RECONCILE | ⚫ | [Open issues](https://github.com/2lab-ai/xfx/issues) on 2026-12-19 numbered #5, #6, #12, #13, #14, #15, #16, #25, #26 and #27. | Moved: V1-ISSUES. [Verdict](../09-v1-scope.md) from the audit at `b8104173f`. | 2026-12-22 |
+| SH-M1 | ⚫ | Restore draft and images on dismissal and print resume instructions. | Moved: V1-MENUS. [Verdict](../09-v1-scope.md) from the audit at `b8104173f`. | 2026-12-22 |
+| M2-3 | ⚫ | Fold model variants, retain speed and effort, align credits and facts. | Moved: V1-MENUS. [Verdict](../09-v1-scope.md) from the audit at `b8104173f`. | 2026-12-22 |
+| M2-4 | ⚫ | Filter effort and usage live, recover selection and report empty plans. | Moved: V1-MENUS. [Verdict](../09-v1-scope.md) from the audit at `b8104173f`. | 2026-12-22 |
+| SH-M2 | ⚫ | Wire effort, usage refresh and Ctrl+O return to every menu. | Moved: V1-MENUS. [Verdict](../09-v1-scope.md) from the audit at `b8104173f`. | 2026-12-22 |
+| TC-1 | ⚫ | Parse bounded themes safely, validate schema and retint. | Moved: V1-THEME. [Verdict](../09-v1-scope.md) from the audit at `b8104173f`. | 2026-12-22 |
+| TC-2 | ⚫ | Verify color opt-out, dumb terminal refusal and child environment. | Moved: V1-COLOR. [Verdict](../09-v1-scope.md) from the audit at `b8104173f`. | 2026-12-22 |
+| T3-4 | ⚫ | Check boxed, borderless and card layouts, list alignment and safe breaks. | Moved: V1-TABLES. [Verdict](../09-v1-scope.md) from the audit at `b8104173f`. | 2026-12-22 |
+| TC-3 | ⚫ | Restrict escapes, retint semantic rows and restore backgrounds. | Moved: V1-THEME. [Verdict](../09-v1-scope.md) from the audit at `b8104173f`. | 2026-12-22 |
+| C5-3 | ⚫ | Migrate compatible settings and validate profile-only shortcuts. | Moved: V1-THEME for the theme key and retired settings; shortcuts left out. [Verdict](../09-v1-scope.md) from the audit at `b8104173f`. | 2026-12-22 |
+| SH-TC1 | ⚫ | Reload themes atomically, roll back invalid edits and dispatch shortcuts. | Moved: V1-THEME. [Verdict](../09-v1-scope.md) from the audit at `b8104173f`. | 2026-12-22 |
+| TC-6 | ⚫ | Bound copy targets, clipboard reads and write deadline. | Moved: V1-COPY. [Verdict](../09-v1-scope.md) from the audit at `b8104173f`. | 2026-12-22 |
+| TC-8 | ⚫ | Exercise OSC 5522 caps, resync, zeroing and fallback. | Moved: left out. [Verdict](../09-v1-scope.md) from the audit at `b8104173f`. | 2026-12-22 |
+| C5-5 | ⚫ | Reconcile slash registry, retired aliases, argument and copy picker behavior. | Moved: V1-SLASH. [Verdict](../09-v1-scope.md) from the audit at `b8104173f`. | 2026-12-22 |
+| SH-TC2 | ⚫ | Wire theme, copy and text paste with staleness checks. | Moved: V1-THEME, V1-COPY and V1-SLASH. [Verdict](../09-v1-scope.md) from the audit at `b8104173f`. | 2026-12-22 |
+| T3-3 | ⚫ | Track summary progress and elapsed time. | Moved: V1-COMPACT. [Verdict](../09-v1-scope.md) from the audit at `b8104173f`. | 2026-12-22 |
+| T3-5 | ⚫ | Preserve Markdown and newlines through resize, reject blank custom answers. | Moved: V1-QUESTION. [Verdict](../09-v1-scope.md) from the audit at `b8104173f`. | 2026-12-22 |
+| T3-2 | ⚫ | Group calls and failures, preserve safe links and resume details. | Moved: V1-ROWS. [Verdict](../09-v1-scope.md) from the audit at `b8104173f`. | 2026-12-22 |
+| T3-6 | ⚫ | Render partial Markdown and bound paced updates. | Moved: V1-STREAM. [Verdict](../09-v1-scope.md) from the audit at `b8104173f`. | 2026-12-22 |
+| SH-T3A | ⚫ | Prevent lost or duplicate rows during resize, resume and partial writes. | Moved: V1-LONGTURN. [Verdict](../09-v1-scope.md) from the audit at `b8104173f`. | 2026-12-22 |
+| T3-7 | ⚫ | Verify compact call rows, clocks and archived pages. | Moved: V1-CALLS. [Verdict](../09-v1-scope.md) from the audit at `b8104173f`. | 2026-12-22 |
+| T3-8 | ⚫ | Write redacted JSONL atomically without delaying quit. | Moved: V1-CRASH; the JSON trace format left out. [Verdict](../09-v1-scope.md) from the audit at `b8104173f`. | 2026-12-22 |
+| T3-9 | ⚫ | Preserve retry count, join typed messages and cancel without resending. | Moved: V1-RETRY. [Verdict](../09-v1-scope.md) from the audit at `b8104173f`. | 2026-12-22 |
+| T3-10 | ⚫ | Check delayed cursor responses, restore sequences and stalled output. | Moved: V1-START; OSC 9;4 and 7577 left out. [Verdict](../09-v1-scope.md) from the audit at `b8104173f`. | 2026-12-22 |
+| SH-T3B | ⚫ | Wire retry, interruption, terminal reports and archive prewarm. | Moved: V1-RETRY and V1-CALLS. [Verdict](../09-v1-scope.md) from the audit at `b8104173f`. | 2026-12-22 |
+| C5-7 | ⚫ | Enforce writable settings, theme validation and origin reporting. | Moved: left out. [Verdict](../09-v1-scope.md) from the audit at `b8104173f`. | 2026-12-22 |
+| C5-8 | ⚫ | Generate offline completion for three shells. | Moved: left out. [Verdict](../09-v1-scope.md) from the audit at `b8104173f`. | 2026-12-22 |
+| A4-1 | ⚫ | Validate profile root, preserve check-only permissions and record D8. | Moved: left out. [Verdict](../09-v1-scope.md) from the audit at `b8104173f`. | 2026-12-22 |
+| A4-3 | ⚫ | Verify live sessions, forks, current agent and bounded tails. | Moved: left out. [Verdict](../09-v1-scope.md) from the audit at `b8104173f`. | 2026-12-22 |
+| A4-4 | ⚫ | Validate configuration, reload and surface connection progress. | Moved: V1-MCP. [Verdict](../09-v1-scope.md) from the audit at `b8104173f`. | 2026-12-22 |
+| A4-5 | ⚫ | Authenticate local owner peers and enforce idle shutdown. | Moved: left out. [Verdict](../09-v1-scope.md) from the audit at `b8104173f`. | 2026-12-22 |
+| A4-6 | ⚫ | Bind calls to live permissions, reject stale capability and isolate children. | Moved: left out. [Verdict](../09-v1-scope.md) from the audit at `b8104173f`. | 2026-12-22 |
+| A4-11 | ⚫ | Confirm folder change and prove cancellation preserves the current folder. | Moved: V1-RESUME. [Verdict](../09-v1-scope.md) from the audit at `b8104173f`. | 2026-12-22 |
+| SH-RT1 | ⚫ | Wire folder choice and MCP activity. | Moved: V1-RESUME and V1-MCP. [Verdict](../09-v1-scope.md) from the audit at `b8104173f`. | 2026-12-22 |
+| A4-8 | ⚫ | Contain project profiles and restore the stopped session’s profile. | Moved: left out. [Verdict](../09-v1-scope.md) from the audit at `b8104173f`. | 2026-12-22 |
+| A4-9 | ⚫ | Enforce depth and mode bounds, resume, stop and wait behavior. | Moved: left out. [Verdict](../09-v1-scope.md) from the audit at `b8104173f`. | 2026-12-22 |
+| A4-10 | ⚫ | Keep model, draft and permission choices isolated across instances. | Moved: left out. [Verdict](../09-v1-scope.md) from the audit at `b8104173f`. | 2026-12-22 |
+| SH-RT2 | ⚫ | Wire instances, agents menu and wait cards. | Moved: left out. [Verdict](../09-v1-scope.md) from the audit at `b8104173f`. | 2026-12-22 |
+| A4-7 | ⚫ | Resolve trust binding before hook engine and notices. | Moved: left out. [Verdict](../09-v1-scope.md) from the audit at `b8104173f`. | 2026-12-22 |
+| C5-6 | ⚫ | Resolve setup migration and usage exits before changing grammar. | Moved: left out. [Verdict](../09-v1-scope.md) from the audit at `b8104173f`. | 2026-12-22 |
+| C5-9 | ⚫ | Resolve doctor areas and exits before checks and fixes. | Moved: left out, except the failing exit code in V1-ISSUES. [Verdict](../09-v1-scope.md) from the audit at `b8104173f`. | 2026-12-22 |
+| C5-10 | ⚫ | Resolve JSON and stream compatibility before changing ask. | Moved: left out. [Verdict](../09-v1-scope.md) from the audit at `b8104173f`. | 2026-12-22 |
+| C5-11 | ⚫ | Resolve provider scope and verify key changes before sending. | Moved: left out. [Verdict](../09-v1-scope.md) from the audit at `b8104173f`. | 2026-12-22 |
+| CTL-1 | ⚫ | Resolve external control, reject mismatched approvals and invalid keys. | Moved: left out. [Verdict](../09-v1-scope.md) from the audit at `b8104173f`. | 2026-12-22 |
+
+### Round section
+
+R3 of this workstream had begun on the menu units. Its first item, their integration, is on `v1/integration`
+and its open defects are V1-MENUS.

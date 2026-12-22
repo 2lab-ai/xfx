@@ -24,9 +24,7 @@
 //! and announce the write (`persistUserPreferences`, `app_commands.zig:167-192`).
 //! This module only decides *which* value a keystroke means
 //! ([`SettingsMenu::change`]); the shell applies it, so a row can never do
-//! something its command does not. `Startup scrollback` is
-//! `/settings startup-scrollback <value>`, which changes the next launch and
-//! not this one. Enter does nothing except on `Model`
+//! something its command does not. Enter only acts on the Model row.
 //! (`submitSettingsMenuSelection`, `app_input_runtime.zig:2531-2552`) -- the
 //! statusline picker is the one whose Enter flips a value, not this one.
 //!
@@ -154,26 +152,6 @@ pub(crate) const EFFORT_TOPIC: &str = "effort";
 /// `recordAcceptedInput`, `input_submit_runtime.zig:1270-1274`).
 pub(crate) const HISTORY_TOPIC: &str = "history";
 
-/// The topic `/settings startup-scrollback`'s answer is filed under
-/// (`writeDomainNotice(.{ .topic = "settings" ...})`,
-/// `session_commands.zig:1119-1121`).
-pub(crate) const SETTINGS_TOPIC: &str = "settings";
-
-/// The argument `/settings` takes, and the topic a write of it that failed is
-/// filed under (`reportUserSettingsFailure(app, "startup-scrollback", ...)`,
-/// `session_commands.zig:1083-1090`).
-pub(crate) const STARTUP_SCROLLBACK_TOPIC: &str = "startup-scrollback";
-
-/// What a saved `startup_scrollback` says: the value, and that it is the next
-/// launch's (`saveStartupScrollbackSetting`, `session_commands.zig:1102-1118`,
-/// for the profile as its source).
-pub(crate) fn startup_scrollback_saved(on: bool) -> String {
-    format!(
-        "startup_scrollback: {} (applies on next launch)",
-        on_off(on)
-    )
-}
-
 /// The two words every on/off setting cycles through, in the order drawn.
 const ON_OFF: [&str; 2] = ["off", "on"];
 
@@ -244,9 +222,6 @@ pub(crate) enum Setting {
     SessionTitles,
     /// `/sound <level>`.
     SoundLevel,
-    /// `/settings startup-scrollback <value>`: whether the next launch pushes
-    /// the shell's output into scrollback.
-    StartupScrollback,
     /// Whether submitted lines are kept for the composer's recall, here and in
     /// the next session.
     PromptHistory,
@@ -269,7 +244,6 @@ impl Setting {
             Self::PermissionMode => "permission_mode",
             Self::SessionTitles => "session_titles",
             Self::SoundLevel => "sound_level",
-            Self::StartupScrollback => "startup_scrollback",
             Self::PromptHistory => "prompt_history",
         }
     }
@@ -288,7 +262,7 @@ struct Spec {
 /// The settings, in upstream's order (`specs`, `settings_catalog.zig:261-276`)
 /// and upstream's words, with this product's name where upstream says its own
 /// and without `max` in the sound row's, which xfx's switch does not have.
-const SPECS: [Spec; 14] = [
+const SPECS: [Spec; 13] = [
     Spec {
         id: Setting::Statusline(StatusLineItem::Context),
         category: Category::Interface,
@@ -362,12 +336,6 @@ const SPECS: [Spec; 14] = [
         description: "Choose off or on for sounds and terminal bells",
     },
     Spec {
-        id: Setting::StartupScrollback,
-        category: Category::Advanced,
-        label: "Startup scrollback",
-        description: "Restore terminal output when xfx starts",
-    },
-    Spec {
         id: Setting::PromptHistory,
         category: Category::Advanced,
         label: "Prompt history",
@@ -404,10 +372,8 @@ pub(crate) struct Snapshot<'a> {
     pub(crate) permission_mode: PermissionMode,
     pub(crate) session_titles: bool,
     pub(crate) sound: Notifications,
-    /// What the profile says the next launch does, which is what the row and
-    /// its command change (`openWithStartupScrollback`,
-    /// `app_commands.zig:2022-2041`) -- not what this launch did.
-    pub(crate) startup_scrollback: bool,
+    /// Live composer text, shared with the model sublist.
+    pub(crate) search: &'a str,
     pub(crate) prompt_history: bool,
     /// `/model`'s menu, while the Model row has it open under itself.
     pub(crate) models: Option<&'a ModelMenu>,
@@ -436,7 +402,6 @@ impl<'a> Snapshot<'a> {
                 (true, true) => "on",
                 _ => "custom",
             },
-            Setting::StartupScrollback => on_off(self.startup_scrollback),
             Setting::PromptHistory => on_off(self.prompt_history),
         }
     }
@@ -487,7 +452,6 @@ fn options<'a>(id: Setting, snapshot: &Snapshot<'a>) -> Vec<&'a str> {
         | Setting::CollapseToolCalls
         | Setting::SessionTitles
         | Setting::SoundLevel
-        | Setting::StartupScrollback
         | Setting::PromptHistory => ON_OFF.to_vec(),
     }
 }
@@ -598,7 +562,7 @@ enum BodyRow {
 
 /// The menu: which tab is up, which setting is marked, and what the search is.
 ///
-/// The search is the composer's text, held here as of the last edit
+/// The search comes from the composer through the live snapshot
 /// ([`Self::set_query`]), so that the rows and the height are a function of
 /// this value and a [`Snapshot`] alone.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -609,8 +573,7 @@ pub(crate) struct SettingsMenu {
     selected: usize,
     /// The first setting in view, as the last move left it.
     window_start: usize,
-    /// The composer's text.
-    query: String,
+    navigation: super::menu_frame::Navigation,
 }
 
 impl SettingsMenu {
@@ -621,7 +584,7 @@ impl SettingsMenu {
             category: Category::All,
             selected: 0,
             window_start: 0,
-            query: query.to_string(),
+            navigation: super::menu_frame::Navigation::new(query),
         }
     }
 
@@ -632,8 +595,9 @@ impl SettingsMenu {
     /// edit at `app_input_runtime.zig:2930-2933`); a keystroke that left the
     /// text alone leaves both where they were.
     pub(crate) fn set_query(&mut self, query: &str) {
-        if self.query != query {
-            self.query = query.to_string();
+        let next = super::menu_frame::Navigation::new(query);
+        if self.navigation != next {
+            self.navigation = next;
             self.reset();
         }
     }
@@ -728,16 +692,29 @@ impl SettingsMenu {
     /// What the menu lists: the active tab's settings the search finds, in
     /// catalog order (`itemAt`, `:290-306`).
     fn items(&self, snapshot: &Snapshot<'_>) -> Vec<&'static Spec> {
-        let words: Vec<String> = self
-            .query
-            .split([' ', '\t', '\r', '\n'])
-            .filter(|word| !word.is_empty())
-            .map(str::to_ascii_lowercase)
-            .collect();
+        use super::fuzzy_match::{self, Field, Filter};
+        let filter = Filter::new(
+            |i: usize| {
+                let spec = &SPECS[i];
+                if self.category != Category::All && self.category != spec.category {
+                    return None;
+                }
+                fuzzy_match::of(
+                    snapshot.search,
+                    &[
+                        Field::name(spec.label),
+                        Field::name(spec.id.tag()),
+                        Field::text(spec.description),
+                        Field::text(snapshot.value(spec.id)),
+                    ],
+                )
+            },
+            SPECS.len(),
+        );
         SPECS
             .iter()
-            .filter(|spec| self.category == Category::All || spec.category == self.category)
-            .filter(|spec| found(spec, snapshot, &words))
+            .enumerate()
+            .filter_map(|(i, spec)| filter.keeps(i).then_some(spec))
             .collect()
     }
 
@@ -868,6 +845,9 @@ impl SettingsMenu {
     ) -> Vec<String> {
         let items = self.items(snapshot);
         let layout = self.layout(&items, snapshot, max_rows);
+        if cols == 0 {
+            return vec![String::new(); usize::from(layout.rows)];
+        }
         let mut rows = Vec::with_capacity(usize::from(layout.rows));
         if layout.rows == 0 {
             return rows;
@@ -1097,21 +1077,6 @@ fn value_column(items: &[&Spec], cols: u16) -> usize {
     (indent + widest + COLUMN_GAP).min(width)
 }
 
-/// Whether every word of the search is somewhere in the setting's label,
-/// description, value or name, case aside (`matchesQuery`, `:383-396`).
-fn found(spec: &Spec, snapshot: &Snapshot<'_>, words: &[String]) -> bool {
-    words.iter().all(|word| {
-        [
-            spec.label,
-            spec.description,
-            snapshot.value(spec.id),
-            spec.id.tag(),
-        ]
-        .into_iter()
-        .any(|text| text.to_ascii_lowercase().contains(word.as_str()))
-    })
-}
-
 /// The rows a screen `terminal_rows` tall gives the menu when its composer is
 /// `input_extra` rows taller than one (`inlinePickerRowBudgetCapped`,
 /// `picker_presentation.zig:760-770`): what is left after the band's fixed
@@ -1169,7 +1134,7 @@ mod tests {
             permission_mode: PermissionMode::Auto,
             session_titles: true,
             sound: Notifications::both(false),
-            startup_scrollback: true,
+            search: "",
             prompt_history: true,
             models: None,
         }
@@ -1227,7 +1192,7 @@ mod tests {
         let tab = |label: &str| format!("  {DIM}{label}{RESET}");
         let mut expected = vec![
             format!(
-                "{BRIGHT}Settings 14{RESET}  {BRIGHT}[All]{RESET}{}{}{}{}",
+                "{BRIGHT}Settings 13{RESET}  {BRIGHT}[All]{RESET}{}{}{}{}",
                 tab("Interface"),
                 tab("Agent"),
                 tab("Notifications"),
@@ -1267,10 +1232,10 @@ mod tests {
         // Upstream's default, on (`settings_catalog.zig:63`).
         expected.push(choice_row("Session titles", false, &ON_OFF, "on"));
         expected.push(choice_row("Sound level", false, &ON_OFF, "off"));
-        expected.push(choice_row("Startup scrollback", false, &ON_OFF, "on"));
+
         expected.push(choice_row("Prompt history", false, &ON_OFF, "on"));
         assert_eq!(rows, expected);
-        assert_eq!(SettingsMenu::open("").height(&launched(), 40, 0), 16);
+        assert_eq!(SettingsMenu::open("").height(&launched(), 40, 0), 15);
     }
 
     #[test]
@@ -1280,11 +1245,21 @@ mod tests {
         let snapshot = launched();
         for query in ["titles", "first prompt", "session_titles"] {
             assert_eq!(
-                labels(&SettingsMenu::open(query), &snapshot),
+                labels(
+                    &SettingsMenu::open(query),
+                    &Snapshot {
+                        search: query,
+                        ..snapshot
+                    }
+                ),
                 ["Session titles"],
                 "{query}"
             );
         }
+        let snapshot = Snapshot {
+            search: "titles",
+            ..snapshot
+        };
         let menu = SettingsMenu::open("titles");
         assert_eq!(
             menu.change(true, &snapshot),
@@ -1295,7 +1270,7 @@ mod tests {
         );
         let off = Snapshot {
             session_titles: false,
-            ..launched()
+            ..snapshot
         };
         assert_eq!(
             menu.change(false, &off).map(|c| c.value).as_deref(),
@@ -1350,11 +1325,23 @@ mod tests {
         );
         // The search finds them by upstream's names and words.
         assert_eq!(
-            labels(&SettingsMenu::open("ultrafast"), &snapshot),
+            labels(
+                &SettingsMenu::open("ultrafast"),
+                &Snapshot {
+                    search: "ultrafast",
+                    ..snapshot
+                }
+            ),
             ["Ultra mode"]
         );
         assert_eq!(
-            labels(&SettingsMenu::open("faster inference"), &snapshot),
+            labels(
+                &SettingsMenu::open("faster inference"),
+                &Snapshot {
+                    search: "faster inference",
+                    ..snapshot
+                }
+            ),
             ["Fast mode"]
         );
     }
@@ -1364,7 +1351,7 @@ mod tests {
         // `fx-settings2-40x120-tab1..5`: Interface, Agent, Notifications,
         // Advanced, All -- with xfx's settings on each.
         let snapshot = launched();
-        assert_eq!(labels(&on_tab(0), &snapshot).len(), 14);
+        assert_eq!(labels(&on_tab(0), &snapshot).len(), 13);
         assert_eq!(
             labels(&on_tab(1), &snapshot),
             [
@@ -1387,10 +1374,7 @@ mod tests {
             ]
         );
         assert_eq!(labels(&on_tab(3), &snapshot), ["Sound level"]);
-        assert_eq!(
-            labels(&on_tab(4), &snapshot),
-            ["Startup scrollback", "Prompt history"]
-        );
+        assert_eq!(labels(&on_tab(4), &snapshot), ["Prompt history"]);
         assert_eq!(on_tab(5), SettingsMenu::open(""));
         // Shift-Tab is the other way round.
         let mut back = SettingsMenu::open("");
@@ -1451,27 +1435,68 @@ mod tests {
         // its description's "skill sources", `Slash menu categories`.
         let snapshot = launched();
         assert_eq!(
-            labels(&SettingsMenu::open("sou"), &snapshot),
+            labels(
+                &SettingsMenu::open("sou"),
+                &Snapshot {
+                    search: "sou",
+                    ..snapshot
+                }
+            ),
             ["Slash menu categories", "Sound level"]
         );
         // A value: the model's id.
-        assert_eq!(labels(&SettingsMenu::open("MODEL-A"), &snapshot), ["Model"]);
+        assert_eq!(
+            labels(
+                &SettingsMenu::open("MODEL-A"),
+                &Snapshot {
+                    search: "MODEL-A",
+                    ..snapshot
+                }
+            ),
+            ["Model"]
+        );
         // `effort` is the tag and is in the description.
         assert_eq!(
-            labels(&SettingsMenu::open("effort"), &snapshot),
+            labels(
+                &SettingsMenu::open("effort"),
+                &Snapshot {
+                    search: "effort",
+                    ..snapshot
+                }
+            ),
             ["Reasoning effort"]
         );
         // Upstream's tag, and every word has to be found.
         assert_eq!(
-            labels(&SettingsMenu::open("prompt_history"), &snapshot),
+            labels(
+                &SettingsMenu::open("prompt_history"),
+                &Snapshot {
+                    search: "prompt_history",
+                    ..snapshot
+                }
+            ),
             ["Prompt history"]
         );
         assert_eq!(
-            labels(&SettingsMenu::open("status workspace"), &snapshot),
+            labels(
+                &SettingsMenu::open("status workspace"),
+                &Snapshot {
+                    search: "status workspace",
+                    ..snapshot
+                }
+            ),
             ["Status line workspace"]
         );
         // `fx-settings2-40x120-filter-none`: one dim row and the header.
-        let rows = SettingsMenu::open("souzzz").rows(&snapshot, 120, 40, PALETTE);
+        let rows = SettingsMenu::open("souzzz").rows(
+            &Snapshot {
+                search: "souzzz",
+                ..snapshot
+            },
+            120,
+            40,
+            PALETTE,
+        );
         assert_eq!(
             rows,
             [
@@ -1483,7 +1508,17 @@ mod tests {
                 format!("{DIM}No settings found.{RESET}"),
             ]
         );
-        assert_eq!(SettingsMenu::open("souzzz").height(&snapshot, 40, 0), 3);
+        assert_eq!(
+            SettingsMenu::open("souzzz").height(
+                &Snapshot {
+                    search: "souzzz",
+                    ..snapshot
+                },
+                40,
+                0
+            ),
+            3
+        );
     }
 
     #[test]
@@ -1502,6 +1537,10 @@ mod tests {
             menu.change(false, &snapshot).map(|c| c.value).as_deref(),
             Some("on")
         );
+        let snapshot = Snapshot {
+            search: "permission",
+            ..snapshot
+        };
         let permission = SettingsMenu::open("permission");
         assert_eq!(
             permission
@@ -1519,16 +1558,34 @@ mod tests {
         );
         let full = Snapshot {
             permission_mode: PermissionMode::Yolo,
-            ..launched()
+            ..snapshot
         };
         assert_eq!(
             permission.change(true, &full).map(|c| c.value).as_deref(),
             Some("ask")
         );
         // The model has no choices: its Right is the shell's.
-        assert_eq!(SettingsMenu::open("model").change(true, &snapshot), None);
+        assert_eq!(
+            SettingsMenu::open("model").change(
+                true,
+                &Snapshot {
+                    search: "model",
+                    ..snapshot
+                }
+            ),
+            None
+        );
         // Nothing listed, nothing changed.
-        assert_eq!(SettingsMenu::open("zzz").change(true, &snapshot), None);
+        assert_eq!(
+            SettingsMenu::open("zzz").change(
+                true,
+                &Snapshot {
+                    search: "zzz",
+                    ..snapshot
+                }
+            ),
+            None
+        );
     }
 
     #[test]
@@ -1540,6 +1597,10 @@ mod tests {
                 attention_required: false,
             },
             ..launched()
+        };
+        let custom = Snapshot {
+            search: "sound",
+            ..custom
         };
         let menu = SettingsMenu::open("sound");
         let rows = menu.rows(&custom, 120, 40, PALETTE);
@@ -1606,7 +1667,10 @@ mod tests {
         let glm = Snapshot {
             model: "zai/glm-5.2",
             efforts: &levels,
-            ..launched()
+            ..Snapshot {
+                search: "reasoning",
+                ..launched()
+            }
         };
         let menu = SettingsMenu::open("reasoning");
         assert_eq!(
@@ -1634,13 +1698,25 @@ mod tests {
         );
         // A model with no levels, the default in force: the value alone, bold,
         // and Right changes nothing.
-        assert_eq!(menu.change(true, &launched()), None);
+        assert_eq!(
+            menu.change(
+                true,
+                &Snapshot {
+                    search: "reasoning",
+                    ..launched()
+                }
+            ),
+            None
+        );
         // The same model with a level carried over from another
         // (`fx-settings-effort-40x120-no-levels`): `default` alone and dim, and
         // Right puts the default back (`-no-levels-right`).
         let carried = Snapshot {
             effort: "high",
-            ..launched()
+            ..Snapshot {
+                search: "reasoning",
+                ..launched()
+            }
         };
         assert_eq!(
             menu.rows(&carried, 120, 40, PALETTE)[2],
@@ -1685,5 +1761,16 @@ mod tests {
             Some(SettingsAction::PreviousCategory)
         );
         assert_eq!(SettingsAction::of(Action::Backspace), None);
+    }
+
+    #[test]
+    fn searches_always_read_the_snapshot_including_zero_width() {
+        let menu = SettingsMenu::open("");
+        let mut snapshot = launched();
+        snapshot.search = "scro";
+        assert!(menu.items(&snapshot).is_empty());
+        snapshot.search = "prmpt hst";
+        assert_eq!(labels(&menu, &snapshot), ["Prompt history"]);
+        assert_eq!(menu.rows(&snapshot, 0, 8, PALETTE), ["", "", ""]);
     }
 }

@@ -35,13 +35,11 @@ mod layer_json;
 /// (`vercel-labs/fx@580a0c5d src/builtins/gateway.zig:40`).
 pub const DEFAULT_MODEL: &str = "zai/glm-5.2";
 
-/// The compiled ceiling on model steps within one turn.
-///
-/// Upstream compiles in `0`, meaning unbounded
-/// (`vercel-labs/fx@580a0c5d src/core/config/agent_steps.zig:3`). xfx deliberately
-/// ships a bound instead; `0` remains the explicit unbounded opt-out so the
-/// configured semantics still match upstream.
-pub const DEFAULT_MAX_AGENT_STEPS: u32 = 25;
+/// The compiled ceiling on model steps within one turn: none, as upstream's
+/// (`default_agent_step_limit`, `vercel-labs/fx@580a0c5d
+/// src/core/config/agent_steps.zig:3`). A bound ends long work in the middle,
+/// so only the user sets one.
+pub const DEFAULT_MAX_AGENT_STEPS: u32 = 0;
 
 /// The largest settings file xfx will read, matching upstream's 64 KiB ceiling
 /// (`vercel-labs/fx@580a0c5d src/core/config/config_runtime.zig:17`).
@@ -914,6 +912,8 @@ impl std::error::Error for ConfigError {
 /// The fully resolved runtime configuration for one invocation.
 #[derive(Debug, Clone)]
 pub struct RuntimeConfig {
+    /// Process-only tool restriction. Neither project nor profile can set it.
+    pub bash_only: bool,
     pub workspace_root: PathBuf,
     /// `~/.xfx`, whether or not it exists. Loading never creates it.
     pub profile_dir: Option<PathBuf>,
@@ -1414,6 +1414,7 @@ impl RuntimeConfig {
             model,
             permission_mode: settings.permission_mode.unwrap_or_default(),
             yolo_acknowledged: settings.yolo_acknowledged.unwrap_or(false),
+            bash_only: false,
             max_agent_steps: settings.max_agent_steps.unwrap_or(DEFAULT_MAX_AGENT_STEPS),
             notifications: Notifications {
                 turn_end: settings
