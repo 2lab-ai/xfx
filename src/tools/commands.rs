@@ -59,6 +59,11 @@ const MAX_KEPT: usize = 2 * MAX_RUNNING;
 const SLOW_POLL: Duration = Duration::from_millis(50);
 const SETTLED_IN: Duration = Duration::from_secs(10);
 
+/// How long a call still waits when the person has sent something: a quick
+/// command answers with its result (`default_steer_yield_grace_ms`,
+/// `managed_execution.zig:88-91@v0.0.21`).
+const STEERED_GRACE: Duration = Duration::from_secs(1);
+
 /// What the guard runs. It ignores what a terminal, a `kill 0` in the command
 /// or a stop sends the group, and waits for the end of its input. That end is
 /// xfx's: the command is asked to stop, and killed a second later with
@@ -361,9 +366,17 @@ impl Running {
     }
 
     /// Waits until the command has ended, for `limit` at most, or until the
-    /// turn is cancelled -- which stops the command too.
-    pub(super) fn wait(&self, limit: Duration, cancel: &CancelToken) -> Waited {
-        let until = Instant::now() + limit;
+    /// turn is cancelled -- which stops the command too. What the person sent
+    /// (`steered`) goes to the model with the call's answer, so it ends the
+    /// wait and leaves the command running.
+    pub(super) fn wait(
+        &self,
+        limit: Duration,
+        cancel: &CancelToken,
+        steered: impl Fn() -> bool,
+    ) -> Waited {
+        let began = Instant::now();
+        let until = began + limit;
         loop {
             if !self.runs() {
                 return Waited::Ended;
@@ -374,7 +387,7 @@ impl Running {
                 return Waited::Cancelled;
             }
             let left = until.saturating_duration_since(Instant::now());
-            if left.is_zero() {
+            if left.is_zero() || (began.elapsed() >= STEERED_GRACE && steered()) {
                 return Waited::StillRunning;
             }
             // The flag is not on the condition: it is looked at as often as

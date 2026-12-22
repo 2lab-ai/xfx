@@ -424,7 +424,8 @@ fn execute_terminal(input: &ToolInput, context: &ToolContext) -> ToolResult {
 /// Waits for `running` as long as the call asked, and answers with what is new
 /// of it. One that has ended is let go of: its result is the caller's.
 fn wait_for(running: &Arc<Running>, yield_ms: u64, context: &ToolContext) -> ToolResult {
-    let waited = running.wait(Duration::from_millis(yield_ms), context.cancel());
+    let limit = Duration::from_millis(yield_ms);
+    let waited = running.wait(limit, context.cancel(), || context.steered());
     let report = running.report();
     if !matches!(report.ending, Ending::Running { .. }) {
         context.commands().forget(running);

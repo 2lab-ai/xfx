@@ -954,6 +954,9 @@ pub struct ToolContext {
     /// Whether this turn deliberately exposes only the terminal tool. The
     /// mode is a capability projection, never an authority grant.
     bash_only: bool,
+    /// What the person sends into the turn while it runs: a call that waits
+    /// for a command returns for it. Absent where nobody can.
+    steering: Option<crate::agent::Steering>,
 }
 
 /// A context's view of the session's MCP servers.
@@ -1012,6 +1015,7 @@ impl ToolContext {
             git_environment: crate::permission::GitEnvironment::default(),
             mcp: None,
             bash_only: false,
+            steering: None,
         }
     }
 
@@ -1028,6 +1032,19 @@ impl ToolContext {
     pub fn with_cancel(mut self, cancel: CancelToken) -> Self {
         self.cancel = cancel;
         self
+    }
+
+    /// The same context, in a turn that takes `steering`.
+    pub fn with_steering(mut self, steering: crate::agent::Steering) -> Self {
+        self.steering = Some(steering);
+        self
+    }
+
+    /// Whether the person has sent something the turn has not taken yet.
+    pub(super) fn steered(&self) -> bool {
+        self.steering
+            .as_ref()
+            .is_some_and(crate::agent::Steering::pending)
     }
 
     /// The same context with a [`RaceInterlude`] installed. Tests only.
