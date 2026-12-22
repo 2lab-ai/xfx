@@ -96,12 +96,12 @@ impl HeadTail {
             // Nothing has been left out, so the two ends are one text.
             let mut whole = std::mem::take(&mut taken.head);
             whole.extend_from_slice(taken.tail.make_contiguous());
-            let end = head_end(&whole);
+            let end = look_end(&whole);
             taken = Self::of(&whole[..end], taken.limit);
             whole.split_off(end)
         } else {
             let last = taken.tail.make_contiguous();
-            let end = head_end(last);
+            let end = look_end(last);
             let last = last[end..].to_vec();
             taken.tail.truncate(end);
             taken.total -= last.len();
@@ -181,6 +181,16 @@ fn head_end(head: &[u8]) -> usize {
         Some(back) if head[end - back].leading_ones() as usize > back => end - back,
         _ => end,
     }
+}
+
+/// Where a look ends: where a start does, or before its last line when that
+/// line is not over and its words can make a secret of what comes next, which
+/// the next look would show without them.
+fn look_end(text: &[u8]) -> usize {
+    let end = head_end(text);
+    let from = end.saturating_sub(SECRET_REACH);
+    let line = crate::trace::names_a_secret_to_come(scanned(&text[from..end]).as_bytes());
+    line.map_or(end, |line| from + line)
 }
 
 /// Where the end starts: at the first line of it that no secret reaches into.
