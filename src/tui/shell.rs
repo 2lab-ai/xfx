@@ -975,7 +975,8 @@ pub(crate) struct Shell {
     /// stages care: set by the typing and the Backspace that may keep them, and
     /// taken by the reconcile.
     column_edit: ColumnEdit,
-    /// What the last **completed** turn reported as its input tokens.
+    /// What the last **completed** turn that was counted reported as its input
+    /// tokens.
     ///
     /// The meter's numerator, and it is `input_tokens` alone rather than
     /// input-plus-output on purpose: what a context meter answers is "how much
@@ -4944,9 +4945,11 @@ impl Shell {
                 }
             }
             // The numerator, and only the numerator: see [`Self::context_used`]
-            // for why the output half is deliberately left out of it.
+            // for why the output half is deliberately left out of it. A turn
+            // nobody counted leaves the last count standing, as upstream does
+            // (`agentReportUsage`, `app_callbacks.zig:1960` at v0.0.21).
             UiEvent::Usage { input } => {
-                self.context_used = input;
+                self.context_used = input.or(self.context_used);
                 self.render.request(Reason::Footer);
             }
             UiEvent::Output(progress) => {
@@ -47956,6 +47959,22 @@ mod tests {
         shell.shell.apply(UiEvent::Usage { input: None });
         assert_eq!(shell.shell.context_meter(), None);
         assert!(!shell.hint().contains('%'), "{}", shell.hint());
+    }
+
+    #[test]
+    fn a_turn_nobody_counted_leaves_the_meter_at_the_last_one_that_was() {
+        // Upstream stores a count only when a request has one
+        // (`agentReportUsage`, `app_callbacks.zig:1958-1962` at v0.0.21): an
+        // answer with no usage says nothing about how full the window is, so
+        // it takes nothing off the row.
+        let mut shell = shell(24, 80);
+        shell.shell.statusline.context = true;
+        shell.shell.apply(UiEvent::Usage {
+            input: Some(12_345),
+        });
+        shell.shell.apply(UiEvent::Usage { input: None });
+        assert_eq!(shell.shell.context_meter(), Some((12_345, None)));
+        assert!(shell.hint().ends_with(" \u{b7} 12k"), "{}", shell.hint());
     }
 
     #[test]
