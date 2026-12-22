@@ -516,8 +516,9 @@ fn render_section(section: &ContextSection) -> String {
     format!("<{tag} from=\"{source}\" scope=\"{scope}\">\n{body}\n</{tag}>\n{PROJECT_NOTE}")
 }
 
-/// Renders the user's own section, then a project's sections, optionally
-/// preceded by the guidance about them, then any omissions.
+/// Renders the user's own section, or that it was left out, then a project's
+/// sections, optionally preceded by the guidance about them, then what of the
+/// project's was left out.
 fn render_sections(
     sections: &[ContextSection],
     with_guidance: bool,
@@ -530,25 +531,28 @@ fn render_sections(
     let (own, project): (Vec<_>, Vec<_>) = sections.iter().partition(|section| users(section.kind));
     let guided = with_guidance
         && (!project.is_empty() || omissions.iter().any(|omission| !users(omission.kind)));
+    let omitted = |own: bool| {
+        omissions
+            .iter()
+            .filter(move |omission| users(omission.kind) == own)
+            .map(move |omission| {
+                format!(
+                    "<{}-omitted from=\"{}\" reason=\"{}\" />",
+                    if own { "user-rules" } else { "project-rules" },
+                    escape_attribute(&omission.source.to_string_lossy()),
+                    omission.reason.label(),
+                )
+            })
+    };
     let mut parts: Vec<String> = own.into_iter().map(render_section).collect();
+    parts.extend(omitted(true));
     if guided {
         parts.push(format!(
             "<project-instructions-guidance>\n{CONTEXT_GUIDANCE}\n</project-instructions-guidance>"
         ));
     }
     parts.extend(project.into_iter().map(render_section));
-    parts.extend(omissions.iter().map(|omission| {
-        format!(
-            "<{}-omitted from=\"{}\" reason=\"{}\" />",
-            if users(omission.kind) {
-                "user-rules"
-            } else {
-                "project-rules"
-            },
-            escape_attribute(&omission.source.to_string_lossy()),
-            omission.reason.label(),
-        )
-    }));
+    parts.extend(omitted(false));
     parts.join(SECTION_SEPARATOR)
 }
 
@@ -1277,6 +1281,17 @@ mod tests {
             assert_eq!(reason, OmissionReason::NotPrivate, "{profile:o} {file:o}");
             assert!(said.contains("chmod 600"), "{said}");
         }
+        // Said where the file's own text would stand: before a project's.
+        write(&root, "AGENTS.md", "ITS RULE\n");
+        let (home, _) = home_with(0o700, 0o666, "MY RULE\n");
+        let rendered = ProjectContext::discover(&scope_at(&root), Some(home.path())).render();
+        let at = |needle: &str| rendered.find(needle).expect(needle);
+        assert!(
+            at("<user-rules-omitted") < at(CONTEXT_GUIDANCE),
+            "{rendered}"
+        );
+        assert!(at(CONTEXT_GUIDANCE) < at("ITS RULE"), "{rendered}");
+        fs::remove_file(root.join("AGENTS.md")).expect("the project's file goes");
         // Reached through a link: a repository's file, or a whole profile.
         let (elsewhere, theirs) = home_with(0o700, 0o600, "MY RULE\n");
         let (home, own) = home_with(0o700, 0o600, "x");
