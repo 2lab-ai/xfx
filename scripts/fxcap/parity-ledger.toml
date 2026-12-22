@@ -813,8 +813,8 @@ kind = "decision"
 owner = "user decision MCP start: at launch, as xfx does, or when something needs the server"
 scenarios = ["p5-mcp-verbs", "p5-mcp-fail", "p5-mcp-failed", "p5-mcp-menu-new", "h1-mcphttp-fail"]
 snaps = ["*"]
-fx_row = '^  \S+ +~/\.xfx/mcp\.json +(?:stdio|http) +|^auto · model-a(?: +\S+ (?:waiting for approval|keeps failing) · /mcp)?$'
-xfx_row = '^  \S+ +~/\.xfx/mcp\.json +(?:stdio|http) +|^auto · model-a(?: +\S+ (?:keeps failing|failed) · /mcp)?$'
+fx_row = '^  \S+ +~/\.xfx/mcp\.json +(?:stdio|http) +connecting$|^auto · model-a +\S+ (?:waiting for approval|keeps failing) · /mcp$'
+xfx_row = '^  \S+ +~/\.xfx/mcp\.json +(?:stdio|http) +(?:ready · \d+ tools?|retrying|failed)$|^auto · model-a +\S+ (?:keeps failing|failed) · /mcp$'
 why = "fx v0.0.21 starts a server when a turn, a verb or the menu needs it; xfx starts every server at launch. So at the same second xfx's has come up, or failed and is named in the footer, where fx's is still to be tried, and xfx waits up to 10 s for a server coming up before the footer names one that waits."
 
 [[cause]]

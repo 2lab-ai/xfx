@@ -72,8 +72,9 @@ upstream `fx`.** What is and is not implemented lives in
   still admits it.
 - An MCP tool's name no longer depends on which server answered first, so a
   permission rule cannot move to another tool. A tool whose name another could
-  share ends in a hash instead of `_2`. A deny or ask rule for the old name still
-  holds; an allow rule for it asks.
+  share ends in a hash instead of `_2`. A deny or ask rule in your settings for
+  the old name still holds; an allow rule for it asks. A rule remembered in a
+  session for one exact call of a renamed tool no longer applies.
 
 ## [0.3.0] - 2026-12-21
 
