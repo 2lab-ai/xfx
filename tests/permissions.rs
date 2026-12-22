@@ -5953,6 +5953,145 @@ fn remember(tree: &Tree, rules: &Path, decision: Decision, tool: &str, arguments
     ));
 }
 
+/// What a rule keeps from the model is not named to it beside a missing
+/// file: not a file it may not read, not a folder it may not list, and
+/// nothing for a path that is itself denied. Nobody is asked for a hint.
+#[test]
+fn a_missing_file_is_answered_with_no_name_a_rule_keeps_from_the_model() {
+    let tree = Tree::new();
+    for file in ["app/site_config.toml", "app/user_config.toml"] {
+        tree.write(file, "x\n");
+    }
+    let both =
+        r#". Similar files in that directory: "app/site_config.toml", "app/user_config.toml""#;
+    let one = r#". Similar files in that directory: "app/site_config.toml""#;
+    let (deny, ask) = (RuleAction::Deny, RuleAction::Ask);
+    let missing = "Path not found: app/config.toml";
+    for (rules, close) in [
+        (vec![], both),
+        (vec![("read", "app/user_*", deny)], one),
+        (vec![("read", "app/user_*", ask)], one),
+        (vec![("read", "app/config.toml", deny)], ""),
+        (vec![("read", "app/config.toml", ask)], ""),
+        (vec![("read", "app/*", deny)], ""),
+        (vec![("read", "app", deny)], ""),
+        (vec![("glob", "app", deny)], ""),
+        (vec![("glob", "app", ask)], ""),
+        (vec![("list_files", "*", deny)], ""),
+        (vec![("*", "app/*", deny)], ""),
+        (vec![("edit", "*", deny)], both),
+    ] {
+        for mode in [PermissionMode::Ask, PermissionMode::Auto] {
+            let prompter = ScriptedPrompter::new(Vec::new());
+            let context = asking(&tree, mode, &rules, prompter.clone());
+            assert_eq!(
+                fails(&context, "read_file", json!({ "path": "app/config.toml" })),
+                format!("{missing}{close}"),
+                "{mode:?} {rules:?}"
+            );
+            assert_eq!(
+                fails(
+                    &context,
+                    "read_file",
+                    json!({ "path": "./app//config.toml" })
+                ),
+                format!("Path not found: ./app//config.toml{close}"),
+                "{mode:?} {rules:?}"
+            );
+            assert!(prompter.asked().is_empty(), "{:?}", prompter.asked());
+        }
+        // Full access consults no rule, here as at the read itself.
+        assert_eq!(
+            fails(
+                &ruled(&tree, PermissionMode::Yolo, &rules),
+                "read_file",
+                json!({ "path": "app/config.toml" })
+            ),
+            format!("{missing}{both}")
+        );
+    }
+    // An edit's are the files it may read and may change.
+    let edit = json!({ "path": "app/config.toml", "old_string": "x", "new_string": "y" });
+    let no_file =
+        "edit_file cannot edit a file that does not exist: no such path: `app/config.toml`";
+    for (rules, close) in [
+        (("edit", "app/user_*", deny), one),
+        (("read", "app/user_*", deny), one),
+        (("edit", "app/config.toml", deny), ""),
+    ] {
+        assert_eq!(
+            fails(
+                &ruled(&tree, PermissionMode::Ask, &[rules]),
+                "edit_file",
+                edit.clone()
+            ),
+            format!("{no_file}{close}"),
+            "{rules:?}"
+        );
+    }
+}
+
+/// A remembered deny is about the file or the folder it was made for, however
+/// the call was spelled (`savedStructuredToolDeniesTarget`,
+/// `vercel-labs/fx@v0.0.21 src/core/tooling/tool_admission.zig`), and a store
+/// that does not read lets nothing by.
+#[test]
+fn a_missing_file_is_answered_with_no_name_a_remembered_deny_is_about() {
+    let tree = Tree::new();
+    for file in ["app/site_config.toml", "app/user_config.toml"] {
+        tree.write(file, "x\n");
+    }
+    let missing = "Path not found: app/config.toml";
+    let one = r#". Similar files in that directory: "app/site_config.toml""#;
+    let both =
+        r#". Similar files in that directory: "app/site_config.toml", "app/user_config.toml""#;
+    for (decision, tool, arguments, close) in [
+        (
+            Decision::Deny,
+            "read_file",
+            json!({ "path": "./app/user_config.toml", "start_line": 3 }),
+            one,
+        ),
+        (
+            Decision::Allow,
+            "read_file",
+            json!({ "path": "app/user_config.toml" }),
+            both,
+        ),
+        (
+            Decision::Deny,
+            "glob_files",
+            json!({ "pattern": "*.rs", "path": "app" }),
+            "",
+        ),
+        (
+            Decision::Deny,
+            "grep_files",
+            json!({ "pattern": "x", "path": "app" }),
+            both,
+        ),
+    ] {
+        let store = TempDir::new().unwrap();
+        let rules = store.path().join("permissions.json");
+        remember(&tree, &rules, decision, tool, arguments.clone());
+        let read = |mode| {
+            fails(
+                &remembering(&tree, mode, &rules),
+                "read_file",
+                json!({ "path": "app/config.toml" }),
+            )
+        };
+        assert_eq!(
+            read(PermissionMode::Ask),
+            format!("{missing}{close}"),
+            "{decision:?} {tool} {arguments}"
+        );
+        assert_eq!(read(PermissionMode::Yolo), format!("{missing}{both}"));
+        fs::write(&rules, "not a store").unwrap();
+        assert_eq!(read(PermissionMode::Ask), missing);
+    }
+}
+
 #[test]
 fn a_remembered_allow_lets_exactly_that_change_through_in_ask_mode_and_nothing_else() {
     let tree = Tree::new();

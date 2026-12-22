@@ -638,6 +638,170 @@ fn read_file_reports_a_missing_path_as_a_failed_result_rather_than_a_dead_turn()
     assert!(result.output.contains("nope.txt"), "{result:?}");
 }
 
+/// A missing file's answer names the close ones beside it (fx v0.0.21's
+/// `suggestPermittedSiblings`, `src/core/tooling/read_file_suggestions.zig`),
+/// and only what a listing of that folder would show: nothing ignored, hidden
+/// or reached through a link, and nothing from another folder.
+#[test]
+fn a_missing_file_is_answered_with_the_close_names_beside_it() {
+    let tree = Tree::new();
+    tree.write(".gitignore", "local_*.toml\nout/\n");
+    for file in [
+        "app/site_config.toml",
+        "app/user_config.toml",
+        "app/local_config.toml",
+        "app/.my_config.toml",
+        "app/notes.md",
+        "app/deep/db_config.toml",
+        "app/기본설정.md",
+        "out/old_config.toml",
+        "node_modules/x_config.toml",
+        ".secret/my_config.toml",
+        "top_config.toml",
+    ] {
+        tree.write(file, "x\n");
+    }
+    symlink("site_config.toml", tree.root().join("app/link_config.toml")).expect("a link");
+    symlink("nowhere", tree.root().join("app/gone_config.toml")).expect("a dangling link");
+    symlink("app", tree.root().join("door")).expect("a link to a folder");
+    let context = context(&tree);
+    let said = |path: &str| fails(&context, "read_file", json!({ "path": path }));
+    let absolute = tree.root().join("app/config.toml").display().to_string();
+    for (path, close) in [
+        (
+            "app/config.toml",
+            r#""app/site_config.toml", "app/user_config.toml""#,
+        ),
+        (
+            absolute.as_str(),
+            r#""app/site_config.toml", "app/user_config.toml""#,
+        ),
+        ("./app/site_confg.toml", r#""app/site_config.toml""#),
+        ("app/ntoes.md", r#""app/notes.md""#),
+        ("app/설정.md", r#""app/기본설정.md""#),
+        ("config.toml", r#""top_config.toml""#),
+    ] {
+        assert_eq!(
+            said(path),
+            format!("Path not found: {path}. Similar files in that directory: {close}")
+        );
+    }
+    for path in [
+        "app/weather.json",
+        "nope/config.toml",
+        "out/config.toml",
+        "node_modules/config.toml",
+        ".secret/config.toml",
+        "app/.config.toml",
+        "app/gone_config.toml",
+        "door/config.toml",
+        "app/deep/../config.toml",
+    ] {
+        assert_eq!(said(path), format!("Path not found: {path}"));
+    }
+    // The other read tools name a missing root and nothing beside it, as
+    // upstream's do.
+    assert_eq!(
+        fails(&context, "list_files", json!({ "path": "app/notes.m" })),
+        "Path not found: app/notes.m"
+    );
+}
+
+#[test]
+fn a_missing_file_outside_every_root_is_answered_with_no_name_and_one_in_an_added_root_with_its_path(
+) {
+    let tree = Tree::new();
+    let other = Tree::new();
+    other.write("site_config.toml", "x\n");
+    let missing = other.root().join("config.toml").display().to_string();
+    assert_eq!(
+        fails(&context(&tree), "read_file", json!({ "path": missing })),
+        format!("Path not found: {missing}")
+    );
+    let added = context_with(&tree, &[other.root()]);
+    assert_eq!(
+        fails(&added, "read_file", json!({ "path": missing })),
+        format!(
+            "Path not found: {missing}. Similar files in that directory: \"{}\"",
+            other.root().join("site_config.toml").display()
+        )
+    );
+}
+
+/// fx's bounds: a folder of up to 2048 entries, five names, 512 bytes of them
+/// (`read_file_suggestions.zig:20-23@v0.0.21`).
+#[test]
+fn the_names_beside_a_missing_file_are_few_and_a_crowded_folder_gives_none() {
+    let tree = Tree::new();
+    for name in ["f", "e", "d", "c", "b", "a"] {
+        tree.write(&format!("many/{name}_store.rs"), "");
+    }
+    let context = context(&tree);
+    assert_eq!(
+        fails(&context, "read_file", json!({ "path": "many/store.rs" })),
+        "Path not found: many/store.rs. Similar files in that directory: \"many/a_store.rs\", \"many/b_store.rs\", \"many/c_store.rs\", \"many/d_store.rs\", \"many/e_store.rs\""
+    );
+    let long = "d".repeat(160);
+    for name in ["a", "b", "c"] {
+        tree.write(&format!("{long}/{name}_store.rs"), "");
+    }
+    let said = fails(
+        &context,
+        "read_file",
+        json!({ "path": format!("{long}/store.rs") }),
+    );
+    assert_eq!(said.matches("_store.rs").count(), 2, "{said}");
+
+    tree.write("crowd/main_store.rs", "");
+    for index in 1..2048 {
+        tree.write(&format!("crowd/entry{index}"), "");
+    }
+    let said = || fails(&context, "read_file", json!({ "path": "crowd/store.rs" }));
+    assert!(said().ends_with(": \"crowd/main_store.rs\""), "{}", said());
+    tree.write("crowd/one_more", "");
+    assert_eq!(said(), "Path not found: crowd/store.rs");
+}
+
+/// A name is the workspace's text, not xfx's: the model reads it inside its
+/// quotes, and the row and Ctrl-O get it as it is, for the screen to spell.
+#[test]
+fn a_close_name_that_would_break_out_of_its_quotes_is_encoded_for_the_model() {
+    let tree = Tree::new();
+    tree.write("q/a\"<b>\u{1b}[2J\nx_plan.md", "");
+    let result = call(&context(&tree), "read_file", json!({ "path": "q/plan.md" }));
+    assert_eq!(
+        result.output,
+        "Path not found: q/plan.md. Similar files in that directory: \"q/a&quot;&lt;b&gt;&#x1b;[2J&#x0a;x_plan.md\""
+    );
+    assert_eq!(
+        result.presented.as_deref().map(String::as_str),
+        Some("Path not found: q/plan.md. Similar files in that directory: \"q/a\"<b>\u{1b}[2J\nx_plan.md\"")
+    );
+    assert_eq!(result.detail.lines().count(), 1);
+    tree.write("r/R&D_plan.md", "");
+    let result = call(&context(&tree), "read_file", json!({ "path": "r/plan.md" }));
+    assert_eq!(
+        &*result.detail,
+        "Path not found: r/plan.md. Similar files in that directory: \"r/R&D_plan.md\""
+    );
+}
+
+/// Not upstream's: fx's `edit_file` names nothing. The same answer from the
+/// same check, for the same mistake.
+#[test]
+fn an_edit_of_a_missing_file_is_answered_with_the_same_names() {
+    let tree = Tree::new();
+    tree.write("app/site_config.toml", "x\n");
+    assert_eq!(
+        fails(
+            &context(&tree),
+            "edit_file",
+            json!({ "path": "app/config.toml", "old_string": "x", "new_string": "y" })
+        ),
+        "edit_file cannot edit a file that does not exist: no such path: `app/config.toml`. Similar files in that directory: \"app/site_config.toml\""
+    );
+}
+
 #[test]
 fn read_file_rejects_arguments_that_do_not_match_its_schema() {
     let tree = Tree::new();

@@ -167,6 +167,32 @@ impl ReadPlan {
         self.tool
     }
 
+    /// What a saved-session rule's key for this read starts and ends with: the
+    /// tool, and the file or directory. The call's typed input is between them
+    /// ([`ProposedAction::state_key`]).
+    fn key_ends(&self) -> (Vec<u8>, Vec<u8>) {
+        use super::session_rules::{field, os_bytes};
+        let (mut start, mut end) = (Vec::new(), Vec::new());
+        field(&mut start, b"xfx-permission-state-read-v1");
+        field(&mut start, self.tool.as_bytes());
+        field(&mut end, &os_bytes(self.target.as_os_str()));
+        (start, end)
+    }
+
+    /// Whether `saved` holds a deny made from a read of this target by this
+    /// tool, whatever else that call asked for (`savedStructuredToolDeniesTarget`,
+    /// `vercel-labs/fx@v0.0.21 src/core/tooling/tool_admission.zig`). The end
+    /// of a key is its target and no part of a longer one: the length before
+    /// it starts with a NUL, which no path has.
+    fn denied_by(&self, saved: &super::session_rules::State) -> bool {
+        let (start, end) = self.key_ends();
+        saved.rules.iter().any(|rule| {
+            rule.decision == super::session_rules::Decision::Deny
+                && rule.key.canonical.starts_with(&start)
+                && rule.key.canonical.ends_with(&end)
+        })
+    }
+
     /// Whether this read lists or searches a directory rather than reading a
     /// file: what the question and the grant say it is about.
     fn searches(&self) -> bool {
@@ -346,11 +372,9 @@ impl<'a> ProposedAction<'a> {
         match self {
             Self::Command(plan) => RuleKey::command(plan.command(), plan.cwd(), target_os()),
             Self::Read(plan) => {
-                let mut canonical = Vec::new();
-                field(&mut canonical, b"xfx-permission-state-read-v1");
-                field(&mut canonical, plan.tool.as_bytes());
+                let (mut canonical, target) = plan.key_ends();
                 field(&mut canonical, &plan.binding);
-                field(&mut canonical, &os_bytes(plan.target.as_os_str()));
+                canonical.extend(target);
                 RuleKey::new(KeyKind::StructuredTool, canonical)
             }
             Self::Mcp(plan) => {
@@ -1486,6 +1510,30 @@ impl PermissionSession {
         }
     }
 
+    /// The saved-session rules as they stand now: `None` for a session that
+    /// keeps none, and in full access, which consults none.
+    fn saved_rules(&self) -> Result<Option<super::session_rules::State>, String> {
+        match &self.session_rules {
+            Some(path) if self.mode() != PermissionMode::Yolo => {
+                super::session_rules::load(path).map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Which reads would go ahead now with nobody asked and nothing refused,
+    /// for what xfx may name to the model without being asked for it. `None`
+    /// when the saved-session rules do not read, which refuses every read.
+    pub(crate) fn unasked_reads(&self) -> Option<impl Fn(&ReadPlan) -> bool + '_> {
+        let saved = self.saved_rules().ok()?.unwrap_or_default();
+        Some(move |plan: &ReadPlan| {
+            matches!(
+                self.evaluate(ProposedAction::Read(plan)),
+                PolicyDecision::Allow { .. }
+            ) && !plan.denied_by(&saved)
+        })
+    }
+
     /// Evaluates `action` and, when a human is needed, asks one.
     ///
     /// Never returns [`PolicyDecision::Prompt`]: by the time this returns, the
@@ -1497,25 +1545,20 @@ impl PermissionSession {
     /// no sentence to carry and says so with `feedback: None`.
     pub fn decide_with_feedback(&mut self, action: ProposedAction<'_>) -> Decided {
         self.sync_grants();
-        // The saved-session rules as they stand now. A store that cannot be
-        // read refuses the call, as upstream's failed snapshot fails it: a
-        // deny the person saved must not lapse because its file broke.
-        let saved = match &self.session_rules {
-            Some(path) if self.mode() != PermissionMode::Yolo => {
-                match super::session_rules::load(path) {
-                    Ok(state) => Some(state),
-                    Err(reason) => {
-                        return Decided {
-                            decision: PolicyDecision::Deny {
-                                cause: DenyCause::SavedSessionRule,
-                                reason,
-                            },
-                            feedback: None,
-                        }
-                    }
+        // A store that cannot be read refuses the call, as upstream's failed
+        // snapshot fails it: a deny the person saved must not lapse because
+        // its file broke.
+        let saved = match self.saved_rules() {
+            Ok(saved) => saved,
+            Err(reason) => {
+                return Decided {
+                    decision: PolicyDecision::Deny {
+                        cause: DenyCause::SavedSessionRule,
+                        reason,
+                    },
+                    feedback: None,
                 }
             }
-            _ => None,
         };
         match self.evaluate_with(action, saved.as_ref()) {
             PolicyDecision::Prompt => self.ask(action),
