@@ -33,6 +33,18 @@ This release hardens the terminal agent runtime and completes the security/toolc
 
 - `/goal` and `xfx goal` keep working on a task until the model closes it, needs
   input or stops making progress, and say which it was.
+- A read or an edit of a file that is not there names up to five close names in
+  the same folder.
+
+### Fixed
+
+- A long answer from llmux stopped at 8,192 tokens with no word of it. xfx asks
+  for up to 64,000, says when an answer was cut, and never runs a cut tool call.
+- A long tool result keeps its end as well as its start, so the last error line
+  and the exit code reach the model, the log and Ctrl+O.
+- The context meter and automatic compaction use llmux's real token counts. They
+  read about zero before.
+- A search for an MCP tool finds words that are not English.
 
 ### Changed
 
