@@ -186,7 +186,7 @@ class Handler(BaseHTTPRequestHandler):
                 )
         if index >= len(replies):
             payload = b'{"error":"fake gateway: unscripted request"}'
-            self.send_response(500)
+            self.send_response(501)
             self.send_header("content-type", "application/json")
             self.send_header("content-length", str(len(payload)))
             self.end_headers()
