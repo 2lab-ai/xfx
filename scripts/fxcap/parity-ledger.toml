@@ -67,10 +67,10 @@ source = [".prd/tui-phase4/receipts/m1/README.md:78-79", "scripts/fxcap/cells.py
 
 [[normalization]]
 id = "product-version"
-fx = '^(\* version: )\d+\.\d+\.\d+$|^(  build_(?:channel|revision)=)\S+$'
-xfx = '^(\* version: )\d+\.\d+\.\d+(?:-\S+| \([a-z]+(?: \S+)?\))?$|^(  build_(?:channel|revision)=)\S+$'
+fx = '^([*»] version: )\d+\.\d+\.\d+$|^(  build_(?:channel|revision)=)\S+$'
+xfx = '^([*»] version: )\d+\.\d+\.\d+(?:-\S+| \([a-z]+(?: \S+)?\))?$|^(  build_(?:channel|revision)=)\S+$'
 replace = '\1\2<build>'
-why = "The product's own version, build channel and revision, as `/version` and `/status` print them: upstream's shape (`* version: <semver>`, `build_channel=`, `build_revision=`), each product's values (fx 0.0.13 stable c1db919112c5, xfx `0.2.0 (debug 2026-11-10-0019-<rev>)` since the user's llmux format of 2026-11-10, bare `0.1.0` before it). The banner's version is the banner rule's."
+why = "The product's own version, build channel and revision, as `/version` and `/status` print them: upstream's shape (`* version: <semver>`, `» version:` since fx v0.0.21, `build_channel=`, `build_revision=`), each product's values (fx 0.0.13 stable c1db919112c5, xfx `0.2.0 (debug 2026-11-10-0019-<rev>)` since the user's llmux format of 2026-11-10, bare `0.1.0` before it). The banner's version is the banner rule's."
 source = ["docs/parity.md:118"]
 
 [[normalization]]
@@ -679,7 +679,7 @@ kind = "unit"
 owner = "V1-COPY"
 scenarios = ["*"]
 snaps = ["*"]
-fx_row = ' (?:Copied to clipboard\.|Copy target not found\. .*)$'
+fx_row = ' (?:Copied to clipboard\.|No assistant reply to copy\.|Copy target not found\. .*)$'
 xfx_row = '^\* clipboard: '
 why = "fx says what /copy did at the right of the footer for a moment. xfx writes a notice into the transcript."
 
@@ -774,6 +774,16 @@ why = "The footer names one server that waits or failed and counts them from two
 # whole-snap rule. Owners here identify work. None grants a divergence.
 
 [[cause]]
+id = "v21-mcp-menu"
+kind = "unit"
+owner = "V1-MCP"
+scenarios = ["p5-mcp-*", "h1-mcphttp*", "p5-page-keys-mcp", "p5-input-mcp"]
+snaps = ["*"]
+fx_row = '^  Needs attention$|^  status +(?:• )?\S|^  (?:Remove|Reconnect|Disable|Enable) +/mcp |^  \S+ +\S*mcp\.json +(?:stdio|http) |^» This repo contains \.mcp\.json'
+xfx_row = '^  status +(?:• )?\S|^  (?:Remove|Reconnect|Disable|Enable) +/mcp |^  \S+ +\S*mcp\.json +(?:stdio|http) '
+why = "fx groups the servers that need attention, marks a server at work with a dot, names the file scope in a command (`--global`) and says at launch that a repository's .mcp.json waits for trust. xfx has the older rows."
+
+[[cause]]
 id = "p6-google-provider"
 kind = "decision"
 owner = "left out of 1.0 (.prd/09-v1-scope.md): sign-in"
@@ -798,7 +808,7 @@ kind = "unit"
 owner = "V1-MENUS"
 scenarios = ["fast-astra", "fast-opus", "fast-unconfirmed", "fast-unsup", "p5-panels-sweep-a"]
 snaps = ["*"]
-fx_row = '^\* ultrafast: (?:requested:? (?:on|off)|This model does not come with an Ultrafast mode\.)$|^✗ usage: /ultrafast \[on\|off\|status\]$|^  (?:MARKER-ULTRA-UNCONFIRMED|Ultrafast was requested, but Gateway did not confirm it was served; this response may have used a standard or|lower tier\.)$'
+fx_row = '^[*»] ultrafast: (?:requested:? (?:on|off)|This model does not come with an Ultrafast mode\.)$|^✗ usage: /ultrafast \[on\|off\|status\]$|^  (?:MARKER-ULTRA-UNCONFIRMED|Ultrafast was requested, but Gateway did not confirm it was served; this response may have used a standard or|lower tier\.)$'
 xfx_row = '^! ultrafast: Ultra mode is unavailable for this model and may increase cost\.$|^\* ultrafast: requested:? (?:on|off)$|^  (?:MARKER-ULTRA-UNCONFIRMED|Ultrafast was requested, but Gateway did not confirm it was served; this response may have used a standard or|lower tier\.)$'
 why = "The unconfirmed-tier notice follows the answer in fx and precedes it in xfx. Alignment can move the answer marker alone. The unsupported-model replies also differ (delta-v0.0.20.md:95)."
 
@@ -837,7 +847,7 @@ kind = "unit"
 owner = "V1-SLASH"
 scenarios = ["allowlist", "allowlist2", "allowlist3", "p5-slash-arg-skills", "settings-toggle", "statusline-turn"]
 snaps = ["*"]
-fx_row = '^\* (?:collapse tool calls|statusline): saved to global settings \(scope=global\)$|^\* allowlist: (?:.*\(scope=(?:workspace|global)\)|(?:workspace|global) persistent allow rules:)|^  global rules are shadowed by workspace settings$'
+fx_row = '^[*»] (?:collapse tool calls|statusline): saved to global settings \(scope=global\)$|^[*»] allowlist: (?:.*\(scope=(?:workspace|global)\)|(?:workspace|global) persistent allow rules:)|^  global rules are shadowed by workspace settings$'
 xfx_row = '^\* (?:collapse tool calls|statusline): saved to user settings \(scope=user\)$|^\* allowlist: .*\(scope=(?:user|local)\)|^✗ usage: /allowlist \[view '
 why = "fx accepts workspace and global scopes in place of local and user. Keep each reply and all side effects for comparison."
 
@@ -1279,7 +1289,7 @@ kind = "defect"
 owner = "unowned"
 scenarios = ["*"]
 snaps = ["*"]
-fx_row = '^\s+Sound level\s+off  on  max$|^\* sound: max$|^✗ usage: /sound \[on\|off\|max\]$'
+fx_row = '^\s+Sound level\s+off  on  max$|^[*»] sound: max$|^✗ usage: /sound \[on\|off\|max\]$'
 xfx_row = '^\s+Sound level\s+off  on$|^✗ usage: /sound \[on\|off\]$'
 xfx = ["src/sound.rs:37", "src/tui/settings.rs:361"]
 fx = ["src/core/config/settings_catalog.zig:280@c1db9191", "src/core/app/app_commands.zig:3984@c1db9191"]
@@ -1303,7 +1313,7 @@ kind = "defect"
 owner = "unowned"
 scenarios = ["*"]
 snaps = ["*"]
-fx_row = '^\* stats: ansi_bytes=\d+,'
+fx_row = '^[*»] stats: ansi_bytes=\d+,'
 xfx_row = '^\* stats: ansi_bytes=\d+,'
 xfx = ["src/tui/shell.rs:1863"]
 fx = ["src/core/app/app_commands.zig:1014@c1db9191"]

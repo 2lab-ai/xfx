@@ -287,6 +287,7 @@ class Normalize(unittest.TestCase):
     def test_v21_only_run_clocks_move(self):
         for fx, xfx in (
             ("• Working (5s)", "  Working (1s)"),
+            ("» version: 0.0.21", "» version: 1.0.0 (release)"),
             ("⚠ Gateway error · retrying in 2s (try 3)", "⚠ Gateway error · retrying in 1s (try 3)"),
             ("Pane is dead (signal term, Tue Dec 22 19:28:30 2026)", "Pane is dead (signal term, Tue Dec 22 19:28:58 2026)"),
         ):
@@ -294,6 +295,8 @@ class Normalize(unittest.TestCase):
                 self.assertEqual(compare(fx, xfx, self.led), [])
         for fx, xfx in (
             ("• Working (5s)", "• Thinking (5s)"),
+            # The notice's mark is the product's (V1-ROWS), the version is not.
+            ("» version: 0.0.21", "* version: 1.0.0 (release)"),
             ("⚠ Gateway error · retrying in 2s (try 3)", "⚠ Gateway error · retrying in 2s (try 2)"),
             ("⚠ Gateway error · retrying in 2s (try 3)", "⚠ Connection lost · retrying in 2s (try 3)"),
             ("  a line · retrying in 2s (try 3)", "  a line · retrying in 1s (try 3)"),
@@ -668,6 +671,9 @@ class Ledger(unittest.TestCase):
             ("draft-relaunch", "resumed", "┃ unsent words, kept", "V1-DRAFT"),
             ("copy-targets", "targets", "        cmd_echo_one", "V1-COPY"),
             ("copy", "copy", "auto · model-a                 Copied to clipboard.", "V1-COPY"),
+            ("copy", "copy-empty", "auto · model-a                 No assistant reply to copy.", "V1-COPY"),
+            ("statusline-turn", "all-on", "» statusline: saved to global settings (scope=global)", "V1-SLASH"),
+            ("fast-astra", "uf-on", "» ultrafast: requested on", "V1-MENUS"),
             ("streaming", "mid", "  MARKER-HEAD word0", "V1-STREAM"),
             ("quit", "quit", "Resume this session with:", "V1-START"),
             ("toolrows", "pending", "● Preparing to read a.txt, b.txt, missing.txt", "V1-ROWS"),
