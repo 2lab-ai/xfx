@@ -1571,7 +1571,7 @@ fn turn(prompt: &str, tools: ToolContext) -> TurnRequest {
         prompt: prompt.to_string(),
         history: Vec::new(),
         max_steps: 4,
-        max_attempts: 1,
+        resend_for: Some(std::time::Duration::ZERO),
         cancel: CancelToken::new(),
         tools,
     }
@@ -1582,6 +1582,7 @@ fn kinds(sink: &RecordingSink) -> Vec<&'static str> {
         .iter()
         .map(|event| match event {
             Event::AssistantDelta { .. } => "assistant_delta",
+            Event::AssistantRestarted { .. } => "assistant_restarted",
             Event::ToolStart { .. } => "tool_start",
             Event::ToolResult { .. } => "tool_result",
             Event::ToolFeedback { .. } => "tool_feedback",
@@ -2096,7 +2097,7 @@ fn asking_turn(prompt: &str, tools: ToolContext, cancel: CancelToken) -> TurnReq
         prompt: prompt.to_string(),
         history: Vec::new(),
         max_steps: 4,
-        max_attempts: 1,
+        resend_for: Some(std::time::Duration::ZERO),
         cancel,
         tools,
     }
@@ -4443,14 +4444,13 @@ async fn a_request_with_no_usage_counts_the_estimate_of_all_it_streamed() {
     assert_eq!((turn, answering), (Some(10), None));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_retried_attempt_counts_what_it_streamed_before_it_failed() {
     // Upstream opens a token request per attempt and settles a failed one at
-    // its estimate (`orchestrator.zig:7493`, `:7577`). Reasoning is not an
-    // answer the user saw, so the attempt is still replayed.
+    // its estimate (`orchestrator.zig:7493`, `:7577`).
     let tree = Tree::new();
     let mut request = turn("hi", context(&tree));
-    request.max_attempts = 2;
+    request.resend_for = None;
     let provider = StreamingProvider::new(vec![
         (
             vec![Chunk::Reasoning("thinking hard")],

@@ -42,7 +42,7 @@ use serde_json::{Map, Value};
 
 use crate::gateway::protocol::{Completion, FinishReason, ToolCall, Usage};
 use crate::gateway::sse::{SseError, MAX_COMPLETION_BYTES, MAX_EVENT_BYTES};
-use crate::gateway::{CancelToken, DeltaSink};
+use crate::gateway::{error_codes, trouble_of_code, CancelToken, DeltaSink};
 use crate::provider::Wire;
 
 /// The most content blocks a single message may have open or tracked at once.
@@ -378,11 +378,12 @@ impl AnthropicReader {
         let Ok(Value::Object(event)) = serde_json::from_str::<Value>(payload) else {
             if event_name.as_deref() == Some("error") {
                 return Err(SseError::ProviderFailure {
+                    subject: super::SUBJECT,
                     detail: "the daemon reported an unreadable error".to_string(),
                     // Unreadable means unclassifiable, and replaying a failure
                     // that might have been a rejected request is the expensive
                     // direction to be wrong in.
-                    retryable: false,
+                    trouble: None,
                 });
             }
             return Ok(());
@@ -410,9 +411,12 @@ impl AnthropicReader {
             // reported an error and then closed cleanly produced a successful
             // completion carrying a truncated answer.
             "error" => Err(SseError::ProviderFailure {
+                subject: super::SUBJECT,
                 detail: failure_detail(&event)
                     .unwrap_or_else(|| "the daemon reported an error".to_string()),
-                retryable: is_transient_error(&event),
+                trouble: event
+                    .get("error")
+                    .and_then(|error| error_codes(error).find_map(trouble_of_code)),
             }),
             // `ping` and every future event carry nothing xfx acts on.
             _ => Ok(()),
@@ -733,27 +737,6 @@ fn string_field<'a>(event: &'a Map<String, Value>, key: &str) -> Option<&'a str>
         Some(Value::String(value)) if !value.is_empty() => Some(value),
         _ => None,
     }
-}
-
-/// Whether an `error` frame describes a condition worth another attempt.
-///
-/// Anthropic's transient family, mapped onto the same verdict the Gateway path
-/// reaches when the identical upstream condition arrives as a 429 or a 5xx. A
-/// type this version does not recognize is **not** replayable: an unknown error
-/// might be a rejected request, and paying for it twice is the expensive
-/// direction to be wrong in. The turn still refuses to replay anything once a
-/// delta has been delivered, so this only widens what may be retried from a
-/// clean start.
-fn is_transient_error(event: &Map<String, Value>) -> bool {
-    let kind = event
-        .get("error")
-        .and_then(Value::as_object)
-        .and_then(|error| error.get("type"))
-        .and_then(Value::as_str);
-    matches!(
-        kind,
-        Some("overloaded_error" | "rate_limit_error" | "api_error")
-    )
 }
 
 /// The daemon's own description of a failure, if it gave one.

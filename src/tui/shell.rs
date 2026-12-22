@@ -121,6 +121,7 @@ use super::provider_picker::{self, ProviderPicker};
 use super::question::{self, QuestionPanel, QuestionRequest};
 use super::recall::Recall;
 use super::render_request::{Reason, RenderRequest};
+use super::retry;
 use super::router::{self, CommandHandlers};
 use super::rule_confirm::RuleConfirm;
 use super::session_picker::{self, SessionAction, SessionPicker};
@@ -155,9 +156,14 @@ use crate::workspace::access::{self as workspace_access, WorkspaceAccess};
 /// (`lifecycleTerminalLine`, `transcript/runtime.zig:633-680`; fx v0.0.16's
 /// `receipts/cancel-marker/fx/fx-p5-transcript-cancel-40x120-esc.ansi`:
 /// `ESC[38;5;252m▪ESC[39m ESC[38;5;255mCancelledESC[39m · What can fx …`).
-pub(crate) fn cancelled_line(palette: Palette) -> String {
+///
+/// Only what the model was doing is asked about: a stop that ended a wait for
+/// the provider stopped no work, and `asks` nothing (`writeTurnCancellation`'s
+/// `asks`, `transcript/runtime.zig` at v0.0.21).
+pub(crate) fn cancelled_line(palette: Palette, asks: bool) -> String {
+    let follow_up = if asks { CANCELLED_FOLLOW_UP } else { "" };
     format!(
-        "{}{CANCELLED_MARK}{} {}Cancelled{}{CANCELLED_FOLLOW_UP}",
+        "{}{CANCELLED_MARK}{} {}Cancelled{}{follow_up}",
         palette.warning(),
         palette.reset(),
         palette.hint(),
@@ -1205,15 +1211,24 @@ pub(crate) struct Shell {
     /// and the turn finishes as the compaction left it.
     compaction_ended_turn: bool,
     /// What the activity row says about the turn's recovery, while it says
-    /// anything ([`super::retry::Row`]).
+    /// anything ([`retry::Row`]).
     ///
-    /// It replaces the activity row rather than sitting beside it, as
-    /// upstream's recovery label does (`worker_status.zig:41-49`): a retry's
-    /// label until the step it retried has got through, then `✓ recovered ·
-    /// attempt N` for a moment -- through whatever the turn does next, a tool
-    /// included (`fx-interrupt-recovered-40x120-rec-1.4`) -- and nothing once
-    /// the turn is over.
-    retry: Option<super::retry::Row>,
+    /// It replaces the activity row rather than sitting beside it: a request
+    /// that waits to go again until the model begins to answer, and once a
+    /// turn has ended without its prompt leaving, that and what each key does.
+    retry: Option<retry::Row>,
+    /// Why this turn's prompt never left, from the runtime's word for it to
+    /// the turn's end ([`UiEvent::NotSent`]).
+    not_sent: Option<String>,
+    /// The prompt of the turn in hand, or of the last one, as the composer held
+    /// it: what is sent again, or edited, when it never left.
+    turn_prompt: Option<HistoryEntry>,
+    /// The submit in hand sends that prompt again.
+    sends_again: bool,
+    /// The last request has been settled, so the next text is another one's.
+    request_over: bool,
+    /// What stands in the document of the answer being written.
+    half: Half,
     /// The compaction the activity row is about, running or just ended
     /// ([`super::compaction`]).
     ///
@@ -2120,6 +2135,8 @@ struct WaitingPrompt {
     /// Upstream would have queued it at once rather than hold it as a
     /// pending submission ([`Shell::take_status_moved_by_input`]).
     queued_at_once: bool,
+    /// The line it was sent from, as the composer held it.
+    sent: Option<HistoryEntry>,
 }
 
 /// [`BadgeLinks`] for these images.
@@ -2246,6 +2263,8 @@ enum Mark {
     /// ([`Shell::write_block`]), and the mode it was painted in. What a
     /// question batch leaves behind ([`super::question`]).
     Block(Vec<(String, DocumentRow)>, Mode),
+    /// Where the answer of one request begins, was cut or starts over.
+    Answer(Edge),
     /// The end of the answer's line, and nothing else. What a turn that ended
     /// without a failure owes: the next thing written starts on a new row.
     EndOfLine,
@@ -2276,6 +2295,31 @@ enum Mark {
     /// write answers ([`Shell::saves_said`]) it holds everything behind it,
     /// the stream included, so the order said is the order given.
     Saving { save: Held, then: notice::Notice },
+}
+
+/// A place in the stream of answers that is not one of its words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Edge {
+    /// The first text of a request's answer comes next.
+    Begins,
+    /// The answer ended early. What there is of it is shown, the unfinished
+    /// line too: nothing more of it is coming.
+    Cut,
+    /// The whole answer comes next, in the place of the half one.
+    Restarts,
+}
+
+/// What stands in the document of the answer being written ([`Shell::half`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Half {
+    /// Nothing yet.
+    Unwritten,
+    /// Everything under the transcript's anchor is this answer and nothing
+    /// else, so it can be taken back.
+    Last,
+    /// Something else was written under it, or it began inside a line: it
+    /// stays.
+    Kept,
 }
 
 /// One thing a stop's turn read, held for that turn's end ([`Shell::late`]).
@@ -2693,6 +2737,11 @@ impl Shell {
             stop_reads_end: false,
             compaction_ended_turn: false,
             retry: None,
+            not_sent: None,
+            turn_prompt: None,
+            sends_again: false,
+            request_over: true,
+            half: Half::Unwritten,
             compaction: None,
             activity: Activity::new(),
             phase: 0,
@@ -4270,7 +4319,7 @@ impl Shell {
             // it as upstream's replay does, and recorded as a stopped row so a
             // theme report repaints its two greys.
             Ending::Cancelled => self.run_mark(Mark::Block(
-                vec![(cancelled_line(self.palette), DocumentRow::ToolStopped)],
+                vec![(cancelled_line(self.palette, true), DocumentRow::ToolStopped)],
                 self.palette.mode,
             )),
             // And for one that failed, whatever the live turn's sentence was.
@@ -4589,6 +4638,7 @@ impl Shell {
                     estimate,
                     title,
                     card,
+                    sent,
                     ..
                 } = if self
                     .prompts
@@ -4601,6 +4651,7 @@ impl Shell {
                 };
                 self.tally.begin(Instant::now(), estimate);
                 self.turn_title = title;
+                self.turn_prompt = sent;
                 // The waiting prompt is delivered: its card goes into the
                 // document behind whatever the last turn still has to say,
                 // and its rows leave the band -- a stopped one's too, as
@@ -4624,10 +4675,10 @@ impl Shell {
             // same drain, says it came to something else ([`Self::late`]).
             UiEvent::Delta(text) => {
                 if !self.cancelling {
-                    // A retried answer arriving leaves the row as it is:
-                    // upstream's says the retry until the step has got
-                    // through (`fx-interrupt-recovered-40x120-slow-2.8`), and
-                    // then says that ([`UiEvent::Recovered`]).
+                    self.answering();
+                    if std::mem::take(&mut self.request_over) {
+                        self.mark(Mark::Answer(Edge::Begins));
+                    }
                     self.stream(&text);
                 } else if self.keeps_late_text() {
                     self.late.push(Late::Text(text));
@@ -4655,16 +4706,30 @@ impl Shell {
             // cancel: the turn that is retrying is the one the user stopped.
             UiEvent::Retrying {
                 cause,
-                diagnostic,
+                attempt,
+                wants_model,
                 delay,
             } => {
                 if !self.cancelling {
-                    self.retry = Some(super::retry::Row::Retrying(super::retry::Standing {
+                    self.mark(Mark::Answer(Edge::Cut));
+                    self.retry = Some(retry::Row::Waiting(retry::Waiting {
                         cause,
-                        diagnostic,
+                        attempt,
+                        wants_model,
                         deadline: Instant::now() + delay,
                     }));
                     self.render.request(Reason::Footer);
+                }
+            }
+            UiEvent::Restarted => {
+                if !self.cancelling {
+                    self.request_over = false;
+                    self.mark(Mark::Answer(Edge::Restarts));
+                }
+            }
+            UiEvent::NotSent { cause } => {
+                if !self.cancelling {
+                    self.not_sent = Some(cause);
                 }
             }
             // The turn took these steers: each leaves the band and its card is
@@ -4690,16 +4755,6 @@ impl Shell {
                 self.refit();
                 self.render.request(Reason::Footer);
             }
-            // The retried step got through: said for a moment, from now.
-            UiEvent::Recovered { attempt } => {
-                if !self.cancelling {
-                    self.retry = Some(super::retry::Row::Recovered {
-                        attempt,
-                        until: Instant::now() + super::retry::RECOVERED_VISIBLE,
-                    });
-                    self.render.request(Reason::Footer);
-                }
-            }
             // A row in the transcript's tool group (`super::toolgroup`),
             // behind whatever of the answer the pacer still holds -- the call
             // happened after that text, so its row goes under it.
@@ -4714,6 +4769,7 @@ impl Shell {
                 // looks exactly like a turn that has gone quiet, unless it says
                 // so.
                 if !self.cancelling {
+                    self.answering();
                     self.activity.set(Work::Tool { name: tool });
                 }
                 // Recent edits follow runtime order. A paced row may land
@@ -4981,6 +5037,10 @@ impl Shell {
                 self.render.request(Reason::Footer);
             }
             UiEvent::Output(progress) => {
+                match progress {
+                    Progress::Unshown(_) => self.answering(),
+                    Progress::Settled(_) => self.request_over = true,
+                }
                 self.tally.progressed(progress);
                 self.render.request(Reason::Footer);
             }
@@ -5085,7 +5145,7 @@ impl Shell {
                 }
                 if let Some(waiting) = owed {
                     if !stops_a_call {
-                        self.write_cancelled();
+                        self.write_cancelled(true);
                     }
                     if waiting {
                         self.write_notice(&notice::Notice::cancelled("queue", QUEUE_DROPPED));
@@ -5126,7 +5186,15 @@ impl Shell {
                 } else {
                     (failure, summary)
                 };
+                let not_sent = self.not_sent.take().filter(|_| failure.is_some());
                 match (failure, summary) {
+                    // Nothing reached the provider, so there is no failure to
+                    // report but this process's own.
+                    (Some(_), _) if not_sent.is_some() => {
+                        let cause = not_sent.as_deref().unwrap_or_default();
+                        let said = format!("Not sent: {cause}");
+                        self.announce(notice::Notice::warning("", said));
+                    }
                     // Upstream reports a request that failed as an error under
                     // `system` (`app_process_runtime.zig:58-63`).
                     (Some(failure), _) => {
@@ -5177,7 +5245,7 @@ impl Shell {
                 // would inherit the elapsed time of the turn it was waiting
                 // for and report a number that was never about it.
                 self.activity.end();
-                self.retry = None;
+                self.retry = not_sent.map(retry::Row::NotSent);
                 self.pacer.finish();
                 self.gestures.turn_ended();
                 // A steer the turn never took -- sent after its last answer
@@ -5689,7 +5757,11 @@ impl Shell {
                 changes,
             } => self.full.tool_finished(id, *ok, detail, *outcome, *changes),
             Mark::TurnOver => self.full.turn_over(),
-            Mark::Notice(_) | Mark::EndOfLine | Mark::Operational(_) | Mark::Saving { .. } => {}
+            Mark::Notice(_)
+            | Mark::Answer(_)
+            | Mark::EndOfLine
+            | Mark::Operational(_)
+            | Mark::Saving { .. } => {}
         }
     }
 
@@ -10741,6 +10813,51 @@ impl Shell {
         self.render.request(Reason::Modal);
     }
 
+    /// The model has begun to answer, so nothing waits any more: a retry's row
+    /// goes at the first byte, and never stands over an answer arriving
+    /// (`onResponding`, `vercel-labs/fx@v0.0.21
+    /// src/core/recovery/recovery.zig`).
+    fn answering(&mut self) {
+        if self.retry.take().is_some() {
+            self.render.request(Reason::Footer);
+        }
+    }
+
+    /// What an [`Edge`] does to the document, after what the presenter still
+    /// held of the answer has been written.
+    fn answer_edge(&mut self, edge: Edge) {
+        match edge {
+            Edge::Begins => self.half = Half::Unwritten,
+            Edge::Cut => {}
+            Edge::Restarts => {
+                let last = self.half == Half::Last;
+                if last && self.transcript.queue_take_back() {
+                    self.owed();
+                }
+                // Under the half answer when it stays, in its place when it
+                // goes -- and gone with the next half when this one is cut too.
+                self.half = Half::Unwritten;
+                let said = format!("{}\n", crate::output::RESTARTED);
+                self.full.presented(&markdown::Event::Text(said.clone()));
+                self.write_prose(&said);
+                self.close_prose();
+            }
+        }
+    }
+
+    /// The first rows of this answer are about to be written: what is written
+    /// from here on is it, until something else is.
+    fn anchor_answer(&mut self) {
+        if self.half != Half::Unwritten {
+            return;
+        }
+        self.half = Half::Kept;
+        if self.transcript.ends_blank() && !self.transcript.open_line() {
+            self.transcript.queue_anchor();
+            self.half = Half::Last;
+        }
+    }
+
     /// Adds answer text to the stream, where the pacer releases it.
     fn stream(&mut self, text: &str) {
         // Upstream's phase moves to generating on the first content chunk
@@ -10968,6 +11085,7 @@ impl Shell {
             }
             Mark::Notice(notice) => self.write_notice(&notice),
             Mark::Block(rows, _) => self.write_block(&rows),
+            Mark::Answer(edge) => self.answer_edge(edge),
             Mark::EndOfLine => self.finish_document_line(),
             Mark::ToolStart { id, shown } => {
                 self.group.start(id, shown);
@@ -11003,6 +11121,7 @@ impl Shell {
     /// rewritten where it is, because it is still the document's last thing --
     /// every other write closes it first ([`Self::close_group`]).
     fn redraw_group(&mut self) {
+        self.keep_half();
         let trailer = self.trailer_rows();
         self.group.set_collapsed(self.collapse_tool_calls);
         let Some(rows) = self.group.redraw(self.palette, &trailer) else {
@@ -11270,6 +11389,20 @@ impl Shell {
     /// answer there would say "no line is open" about an answer that has one,
     /// and put the notice on the end of its sentence.
     fn finish_document_line(&mut self) {
+        self.keep_half();
+        self.end_open_line();
+    }
+
+    /// Something other than the answer goes under it, so it can no longer be
+    /// taken back.
+    fn keep_half(&mut self) {
+        if self.half == Half::Last {
+            self.half = Half::Kept;
+        }
+    }
+
+    /// [`Self::finish_document_line`], for the answer's own writes.
+    fn end_open_line(&mut self) {
         if self.close_group() {
             return;
         }
@@ -12566,15 +12699,11 @@ impl Shell {
         // reading it. The clock stopped above; the row comes back, at the
         // elapsed time it stopped at, when the question goes.
         //
-        // A retry the turn is waiting on is the row, whole, in the warning
-        // grey and with no marker (`fx-retry-40x120-r0.6.ansi`:
-        // `ESC[38;5;252m⚠ Provider unavailable · … · retrying request in 1s`),
-        // counting down on this clock; a recovery is `✓ recovered · attempt
-        // N` in `green_style`, which is the same grey in both palettes
-        // (`theme.zig:87`, `:130`). Either one too wide for the screen goes on
-        // up to two rows more, as upstream's does (`fx-interrupt-retry-24x80-
-        // r0.15`: `  request in 1s` under the label), each row painted and
-        // closed on its own.
+        // A request waiting to go again is the row, whole, in the warning grey
+        // and with no marker (`ESC[38;5;252m⚠ …`), counting down on this
+        // clock, and so is a prompt that never left, once its turn is over.
+        // One too wide for the screen goes on up to two rows more, as
+        // upstream's does, each row painted and closed on its own.
         //
         // A compaction takes the row from the turn's own label while it shows
         // anything (`frameOwnedActivityProjection`, `render_input.zig:699-719`):
@@ -12582,7 +12711,8 @@ impl Shell {
         let said = self
             .retry
             .as_ref()
-            .and_then(|row| row.label(now).map(|label| (label, row.keeps_tail())));
+            .filter(|row| self.activity.working() || matches!(row, retry::Row::NotSent(_)))
+            .map(|row| row.label(now));
         let compaction = self.compaction.as_ref().and_then(|compaction| {
             compaction.row(
                 now,
@@ -12594,8 +12724,8 @@ impl Shell {
         });
         let (row, more) = match (said, compaction) {
             _ if self.modal() => (None, Vec::new()),
-            (Some((label, keep_tail)), _) if self.activity.working() => {
-                let mut rows = super::retry::wrapped(&label, self.geometry.cols, keep_tail)
+            (Some(label), _) => {
+                let mut rows = retry::wrapped(&label, self.geometry.cols)
                     .into_iter()
                     .map(|row| self.painted(self.palette.warning(), row));
                 let first = rows.next();
@@ -13651,6 +13781,12 @@ impl Shell {
                 if matches!(action, Action::Up) && self.retract_steer() {
                     return;
                 }
+                if matches!(action, Action::Up) && self.editor.is_empty() {
+                    if let Some(prompt) = self.unsent().cloned() {
+                        self.put_in_composer(&prompt);
+                        return;
+                    }
+                }
                 if !self.recall(step) {
                     // A recall that recalled nothing still owes a frame,
                     // because the keystroke was still applied: the move
@@ -13717,6 +13853,13 @@ impl Shell {
             // The ghost after the caret goes before a compaction's sentence
             // (`dismissVisibleInlinePicker`, `app_input_runtime.zig:3152-3157`).
             Action::Escape if self.ghost_dismissible() => self.dismiss_ghost(),
+            // The prompt that never left is let go.
+            Action::Escape if self.unsent().is_some() => {
+                self.retry = None;
+                self.turn_prompt = None;
+                self.write_cancelled(false);
+                self.settle_band(now);
+            }
             Action::Escape if self.compaction_dismissible(now) => {
                 self.compaction = None;
                 self.settle_band(now);
@@ -14097,7 +14240,7 @@ impl Shell {
         self.cancelling = true;
         self.stop_reads_end = true;
         self.abandon_answer();
-        self.retry = None;
+        let waited = self.retry.take().is_some();
         if waiting || steered {
             // The waiting prompt's rows go with it.
             self.refit();
@@ -14109,7 +14252,7 @@ impl Shell {
         }
         self.activity.end();
         if !written {
-            self.write_cancelled();
+            self.write_cancelled(!waited);
         }
         if waiting {
             // The second half of the same answer to the same keystroke, and
@@ -14145,7 +14288,7 @@ impl Shell {
     /// `lifecycleTerminalLine`, `transcript/runtime.zig:633-680`, `:9951-9966`),
     /// a blank row above and below as `fx-interrupt-40x120-cc-0.3` lays it out,
     /// and on Ctrl-O as upstream's entry is, the resumed turn's too ([`Self::hydrate`]).
-    fn write_cancelled(&mut self) {
+    fn write_cancelled(&mut self, asks: bool) {
         self.finish_document_line();
         if self.transcript.queue_gutter(Gutter::None) {
             self.owed();
@@ -14153,7 +14296,7 @@ impl Shell {
         if !self.transcript.ends_blank() {
             self.end_transcript_line();
         }
-        let (line, mode) = (cancelled_line(self.palette), self.palette.mode);
+        let (line, mode) = (cancelled_line(self.palette, asks), self.palette.mode);
         self.write_transcript_as(&line, Role::Plain);
         self.full.block(&[(line, DocumentRow::Plain)], mode);
         self.end_transcript_line();
@@ -14224,6 +14367,15 @@ impl Shell {
     /// never wait on.
     fn submit(&mut self) {
         if self.editor.is_empty() {
+            // Return over a prompt that never left sends it again, under the
+            // card it already has.
+            if let Some(prompt) = self.unsent().cloned() {
+                if self.put_in_composer(&prompt) {
+                    self.sends_again = true;
+                    self.submit();
+                    self.sends_again = false;
+                }
+            }
             return;
         }
         // Whatever this line is -- a command, a prompt -- it is sent from a
@@ -14588,6 +14740,8 @@ impl Shell {
         match self.work.submit(work) {
             Ok(()) => {
                 self.ask_for_title(excerpt.as_deref(), Some(self.work.accepted()));
+                let line = self.editor.text().to_string();
+                let line = HistoryEntry::new(line, self.editor.entities().snapshots());
                 // Nothing is said about the turn here, and that is the point:
                 // an accepted prompt may wait behind another turn for a minute
                 // (`super::worker::WORK_LIMIT`), and the band already says so
@@ -14612,7 +14766,9 @@ impl Shell {
                 // prompt not behind a running turn is upstream's pending
                 // submission, whose card is drawn at once.
                 let submission = self.work.accepted();
-                let (card, echoed) = if waits || behind {
+                let (card, echoed) = if self.sends_again {
+                    (None, None)
+                } else if waits || behind {
                     (Some((card, links, runs)), None)
                 } else {
                     (None, Some((card, links, runs)))
@@ -14624,6 +14780,7 @@ impl Shell {
                     card,
                     shown: waits,
                     queued_at_once: behind,
+                    sent: Some(line),
                 });
                 if waits {
                     self.refit();
@@ -14697,7 +14854,9 @@ impl Shell {
                     // automatic compaction's `error` -- rather than `working`:
                     // the steer's `working` is then the tick's own, not held
                     // for its turn's start.
+                    let sent = HistoryEntry::new(prompt.clone(), Vec::new());
                     self.prompts.push_back(WaitingPrompt {
+                        sent: Some(sent),
                         submission: self.work.accepted(),
                         estimate: estimate.estimate(),
                         title: title_of(&prompt),
@@ -14918,7 +15077,8 @@ impl Shell {
             if text.is_empty() {
                 return;
             }
-            self.finish_document_line();
+            self.end_open_line();
+            self.anchor_answer();
             if self.transcript.queue_gutter(Gutter::Indent) {
                 self.owed();
             }
@@ -14942,7 +15102,7 @@ impl Shell {
             return;
         }
         self.answer = Answer::default();
-        self.finish_document_line();
+        self.end_open_line();
         if self.transcript.queue_gutter(Gutter::None) {
             self.owed();
         }
@@ -14959,7 +15119,8 @@ impl Shell {
     /// they were drawn ([`DocumentRow::Table`]).
     fn write_structure(&mut self, rows: &str, kind: DocumentRow) {
         self.close_prose();
-        self.finish_document_line();
+        self.end_open_line();
+        self.anchor_answer();
         if kind != DocumentRow::Plain && self.transcript.queue_kind(kind) {
             self.owed();
         }
@@ -16654,7 +16815,13 @@ impl Shell {
     /// line under this notice. Refused as the runtime refuses it, with xfx's
     /// own words; the id is not quoted. A query going as typed was held to it
     /// already (`/model`'s own check) and is the runtime's to resolve.
-    fn request_change(&mut self, change: ModelChange) {
+    ///
+    /// **Over a request its model keeps refusing, the change is that
+    /// request's**: the turn goes on in the model chosen, now.
+    fn request_change(&mut self, mut change: ModelChange) {
+        let takes_over =
+            matches!(&self.retry, Some(retry::Row::Waiting(waiting)) if waiting.wants_model);
+        change.next_turn &= !takes_over;
         if change.announced && model_id_problem(&change.name).is_some() {
             self.write_notice(&notice::Notice::error("model", MODEL_ID_UNUSABLE));
             return;
@@ -16675,6 +16842,12 @@ impl Shell {
             self.render.request(Reason::Footer);
         }
         self.work.control(TurnControl::Model(change));
+        if takes_over {
+            // After the change, which the runtime then finds put aside.
+            self.work.choose_model();
+            self.retry = None;
+            self.render.request(Reason::Footer);
+        }
     }
 
     /// Decides one speed command now, or holds it until the catalog that
@@ -17115,7 +17288,8 @@ impl Shell {
             | UiEvent::ToolFeedback { .. }
             | UiEvent::Notice(_)
             | UiEvent::Retrying { .. }
-            | UiEvent::Recovered { .. }
+            | UiEvent::Restarted
+            | UiEvent::NotSent { .. }
             | UiEvent::Steered { .. }
             | UiEvent::CutShort
             | UiEvent::Usage { .. }
@@ -17503,6 +17677,20 @@ impl Shell {
         let Some(entry) = self.history.navigate(step, current) else {
             return false;
         };
+        self.put_in_composer(&entry)
+    }
+
+    /// The prompt that never left and is the person's to decide about.
+    fn unsent(&self) -> Option<&HistoryEntry> {
+        match self.retry {
+            Some(retry::Row::NotSent(_)) => self.turn_prompt.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// Puts a line that was sent back into the composer in place of what is
+    /// there, with its blocks and its images. `false` when it does not fit.
+    fn put_in_composer(&mut self, entry: &HistoryEntry) -> bool {
         // **Fresh numbers, and the draft is rewritten to say them.** The
         // entry's own numbers belong to a draft that has been sent; minting
         // them again would put two live blocks under one name, and the one on
@@ -18285,6 +18473,19 @@ mod tests {
         fn released(&mut self) -> Vec<String> {
             self.shell.flush_paced();
             self.document()
+        }
+
+        /// What stands in `document` once everything the transcript has to
+        /// write has been written into it: rows added, rewritten and taken
+        /// back, as a screen that holds them all would show them.
+        fn land(&mut self, document: &mut Vec<String>) {
+            self.shell.flush_paced();
+            for append in self.take_pending() {
+                let settled = append.rows.len() - append.scroll;
+                document.truncate(document.len() - settled);
+                document.extend(append.rows.iter().map(|row| unpainted(row)));
+                document.truncate(document.len() - append.release);
+            }
         }
 
         /// Runs the pacer's clock forward from `start` by `millis`, one tick
@@ -28912,7 +29113,7 @@ mod tests {
             mode: super::super::theme::Mode::Light,
         };
         assert_eq!(
-            cancelled_line(light),
+            cancelled_line(light, true),
             "\u{1b}[38;5;238m\u{25aa}\u{1b}[0m \u{1b}[38;5;235mCancelled\u{1b}[0m \u{b7} What can xfx do differently?"
         );
     }
@@ -29671,81 +29872,162 @@ mod tests {
         );
     }
 
+    fn waits(cause: &str, wants_model: bool, delay: Duration) -> UiEvent {
+        UiEvent::Retrying {
+            cause: cause.to_string(),
+            attempt: 2,
+            wants_model,
+            delay,
+        }
+    }
+
     #[test]
-    fn a_retry_the_turn_waits_on_is_the_activity_row_counting_down() {
-        // `fx-retry-40x120-r0.6`: the row, whole, in the warning grey, no
-        // marker; `-r1.3`: the count gone once the attempt is under way. Claim
-        // changed: the retried answer arriving leaves the row as it is
-        // (`fx-interrupt-recovered-40x120-slow-2.8`), and the row is
-        // `✓ recovered · attempt 2` once the step has got through, for 1.5 s
-        // (`worker_status.zig:5`, `fx-interrupt-recovered-40x120-rec-1.4`),
-        // then the turn's own again.
-        let mut shell = running("try it");
-        // The capture's width: at 80 columns the label wraps, as upstream's does.
-        shell.resize(40, 120);
-        let now = Instant::now();
-        shell.apply(UiEvent::Retrying {
-            cause: "Provider unavailable",
-            diagnostic: "HTTP 500 \u{b7} server_error: upstream exploded".to_string(),
-            delay: Duration::from_millis(250),
-        });
-        shell.settle_band(now);
-        let label = "\u{26a0} Provider unavailable \u{b7} HTTP 500 \u{b7} server_error: upstream exploded \u{b7} retrying request";
-        assert_eq!(
-            shell.activity_row.as_deref(),
-            Some(format!("{}{label} in 1s{}", PALETTE.warning(), PALETTE.reset()).as_str())
-        );
-        assert_eq!(PALETTE.warning(), "\u{1b}[38;5;252m");
-        shell.settle_band(now + Duration::from_secs(1));
-        let waiting = Some(format!("{}{label}{}", PALETTE.warning(), PALETTE.reset()));
-        assert_eq!(shell.activity_row, waiting);
-
-        shell.apply(UiEvent::Delta("Recovered answer.".to_string()));
-        shell.settle_band(now + Duration::from_secs(1));
-        assert_eq!(
-            shell.activity_row, waiting,
-            "the answer arriving took the row"
-        );
-
-        shell.apply(UiEvent::Recovered { attempt: 2 });
-        // Read after the event, whose moment begins when it is applied.
-        let recovered = Instant::now();
-        shell.settle_band(recovered);
-        assert_eq!(
-            shell.activity_row.as_deref(),
-            Some(
-                format!(
-                    "{}\u{2713} recovered \u{b7} attempt 2{}",
-                    PALETTE.warning(),
-                    PALETTE.reset()
+    fn a_wait_is_the_activity_row_counting_down_until_the_model_begins_to_answer() {
+        // Claim changed with fx v0.0.21 (was `fx-retry-40x120-r0.6` and
+        // `✓ recovered`): the row is the cause, the wait and the try, whole and
+        // in the warning grey with no marker, the count gone once the request
+        // is on its way -- and it goes at the answer's first byte, whichever
+        // kind that is.
+        let first_bytes = [
+            UiEvent::Delta("Recovered answer.".to_string()),
+            UiEvent::Output(Progress::Unshown(3)),
+            tool_start("1", "terminal", serde_json::json!({"action": "exec"})),
+        ];
+        for first in first_bytes {
+            let mut shell = running("try it");
+            let now = Instant::now();
+            shell.apply(waits("Gateway error", false, Duration::from_millis(250)));
+            shell.settle_band(now);
+            let label = "\u{26a0} Gateway error \u{b7} retrying";
+            assert_eq!(
+                shell.activity_row.as_deref(),
+                Some(
+                    format!(
+                        "{}{label} in 1s (try 2){}",
+                        PALETTE.warning(),
+                        PALETTE.reset()
+                    )
+                    .as_str()
                 )
-                .as_str()
-            )
-        );
-        shell.settle_band(recovered + super::super::retry::RECOVERED_VISIBLE);
-        let row = shell.activity_row.clone().expect("the turn's row");
+            );
+            assert_eq!(PALETTE.warning(), "\u{1b}[38;5;252m");
+            shell.settle_band(now + Duration::from_secs(1));
+            assert_eq!(
+                uncoloured(shell.activity_row.as_deref().expect("the row")),
+                format!("{label} (try 2)")
+            );
+            // What a failed attempt had written is no answer to the next one.
+            shell.apply(UiEvent::Output(Progress::Settled(4)));
+            assert!(shell.retry.is_some());
+
+            shell.apply(first);
+            shell.settle_band(now + Duration::from_secs(1));
+            let row = uncoloured(shell.activity_row.as_deref().expect("the turn's row"));
+            assert!(!row.contains("retrying"), "{row:?}");
+        }
+    }
+
+    /// What the document holds of a turn whose answer was cut after `half`,
+    /// `between` the cut and the whole answer, which is `WHOLE`.
+    fn restarted(half: &str, between: impl FnOnce(&mut Fixture)) -> Vec<String> {
+        let mut shell = running("question");
+        let mut document = Vec::new();
+        shell.apply(UiEvent::Delta(half.to_string()));
+        shell.apply(UiEvent::Output(Progress::Settled(4)));
+        shell.apply(waits("Connection lost", false, Duration::from_secs(1)));
+        shell.land(&mut document);
         assert!(
-            uncoloured(&row).contains("Generating"),
-            "the recovery outlived its moment: {row:?}"
+            document.iter().any(|row| row.trim() == half.trim()),
+            "the half answer is not shown while the turn waits: {document:?}"
+        );
+        between(&mut shell);
+        shell.apply(UiEvent::Restarted);
+        shell.apply(UiEvent::Delta("WHOLE\n".to_string()));
+        shell.apply(UiEvent::Output(Progress::Settled(8)));
+        shell.apply(UiEvent::TurnEnded { failure: None });
+        shell.land(&mut document);
+        document
+    }
+
+    #[test]
+    fn a_half_answer_is_replaced_by_the_whole_one_under_a_line_that_says_so() {
+        let document = restarted("half an ans", |_| {});
+        assert!(
+            !document.iter().any(|row| row.contains("half an ans")),
+            "{document:?}"
+        );
+        let line = document
+            .iter()
+            .position(|row| row == "  \u{21bb} Restarted the answer")
+            .unwrap_or_else(|| panic!("nothing says the answer started over: {document:?}"));
+        assert_eq!(
+            document[line + 1..line + 3],
+            ["", "  WHOLE"],
+            "{document:?}"
+        );
+    }
+
+    #[test]
+    fn a_half_answer_with_something_under_it_stays_where_it_is() {
+        // A row that is not the answer's stands under it: taking the answer
+        // away would take that away too.
+        let document = restarted("half an ans", |shell| {
+            shell.announce(notice::Notice::neutral("", "said meanwhile"));
+        });
+        let at = |words: &str| {
+            document
+                .iter()
+                .position(|row| row.contains(words))
+                .unwrap_or_else(|| panic!("no `{words}`: {document:?}"))
+        };
+        assert!(at("half an ans") < at("said meanwhile"));
+        assert!(at("said meanwhile") < at("Restarted the answer"));
+        assert!(at("Restarted the answer") < at("WHOLE"));
+    }
+
+    #[test]
+    fn only_the_answer_that_was_cut_is_taken_back() {
+        // A goal's second answer follows its first with nothing between them.
+        let mut shell = running("question");
+        let mut document = Vec::new();
+        shell.apply(UiEvent::Delta("FIRST answer".to_string()));
+        shell.apply(UiEvent::Output(Progress::Settled(4)));
+        shell.apply(UiEvent::Delta("\n\n".to_string()));
+        shell.apply(UiEvent::Delta("half of the second".to_string()));
+        shell.apply(UiEvent::Output(Progress::Settled(8)));
+        shell.apply(waits("Connection lost", false, Duration::from_secs(1)));
+        shell.apply(UiEvent::Restarted);
+        shell.apply(UiEvent::Delta("half again".to_string()));
+        shell.apply(UiEvent::Output(Progress::Settled(10)));
+        shell.apply(waits("Connection lost", false, Duration::from_secs(2)));
+        shell.apply(UiEvent::Restarted);
+        shell.apply(UiEvent::Delta("SECOND answer\n".to_string()));
+        shell.apply(UiEvent::TurnEnded { failure: None });
+        shell.land(&mut document);
+        let shown: Vec<&str> = document
+            .iter()
+            .map(|row| row.trim())
+            .filter(|row| row.contains("answer") || row.contains("half") || row.contains("again"))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                "FIRST answer",
+                "\u{21bb} Restarted the answer",
+                "SECOND answer"
+            ],
+            "{document:?}"
         );
     }
 
     #[test]
     fn escape_at_a_retry_arms_the_interrupt_as_upstreams_does_for_a_retry() {
-        // Upstream's Escape pauses a recovery only while it is waiting for
-        // connectivity (`pauseActiveRecovery`, `input_interrupt_runtime.zig`:
-        // `isConnectivityWaitActive`, set only for `waiting_for_connectivity`,
-        // `worker_runtime.zig:884-888`), the unbudgeted wait a lost connection
-        // gets (`model_response_recovery.zig:166-180`). Every retry this turn
-        // makes is a budgeted one, and over those upstream's Escape goes on to
-        // the interrupt gesture (`app_input_runtime.zig:3163-3176`): armed by
-        // the first, the turn stopped by the second.
+        // The interrupt gesture is the one over running work: armed by the
+        // first, the turn stopped by the second (`retry-resend.cap`, `esc1` and
+        // `esc2`, fx v0.0.21). The stop ended a wait and no work, so it asks
+        // nothing.
         let mut shell = running("try it");
-        shell.apply(UiEvent::Retrying {
-            cause: "Connection lost",
-            diagnostic: "connection refused".to_string(),
-            delay: Duration::from_secs(2),
-        });
+        shell.apply(waits("Connection lost", false, Duration::from_secs(2)));
         let now = Instant::now();
         shell.consume(vec![Input::Action(Action::Escape)], now);
         shell.settle_band(now);
@@ -29760,103 +30042,29 @@ mod tests {
             Some(TurnControl::Cancel { .. })
         ));
         assert!(shell.retry.is_none());
-    }
-
-    #[test]
-    fn a_recovery_stays_through_the_tool_it_led_to_and_goes_with_the_turn() {
-        // `fx-interrupt-recovered-40x120-rec-1.4`: `✓ recovered · attempt 2`
-        // over the running command's row; the turn's end clears it
-        // (`clear_recovered_route`, `runtime.zig:6471`).
-        let mut shell = running("run it");
-        shell.resize(40, 120);
-        let now = Instant::now();
-        shell.apply(UiEvent::Recovered { attempt: 2 });
-        shell.apply(tool_start(
-            "1",
-            "terminal",
-            serde_json::json!({"action": "exec", "command": "sleep 4"}),
-        ));
-        shell.settle_band(now);
-        let row = shell.activity_row.clone().expect("a row");
-        assert_eq!(uncoloured(&row), "\u{2713} recovered \u{b7} attempt 2");
-        shell.apply(UiEvent::TurnEnded { failure: None });
-        assert!(shell.retry.is_none(), "the recovery outlived its turn");
-    }
-
-    #[test]
-    fn a_retry_leaves_upstreams_recovery_record_on_the_full_transcript_only() {
-        // `recordRouteRecoveryNotice` (`app_worker_runtime.zig:92-133`,
-        // `visibility = .full_only`): a recovery record in the warning tone --
-        // upstream's `!` (`types.zig:53`) -- with the label and the facts
-        // behind it, on the Ctrl-O screen and not in the document.
-        let mut shell = running("try it");
-        shell.resize(40, 120);
-        let before = shell.written();
-        let error = crate::gateway::ProviderError::Status {
-            subject: crate::gateway::GATEWAY_SUBJECT,
-            status: 500,
-            body: r#"{"error":{"message":"upstream exploded","type":"server_error"}}"#.to_string(),
-            retryable: true,
-            retry_after: None,
-        };
-        shell.apply(UiEvent::FullDetail(
-            crate::tui::retry::Retried::of(&error, Duration::from_secs(1)).record(1, 3),
-        ));
-        assert_eq!(shell.written(), before, "the document was given the record");
-        shell.route_bytes(b"\x0f");
-        let screen = full_screen(&shell);
-        let at = screen
-            .iter()
-            .position(|row| row.starts_with("⚠ recovery: "))
-            .unwrap_or_else(|| panic!("no recovery record: {screen:#?}"));
-        assert!(
-            screen[at - 1].ends_with(" UTC \u{b7} Notice"),
-            "{screen:#?}"
-        );
-        // Wrapped at the screen's width, two columns in.
-        assert_eq!(
-            screen[at..at + 3],
-            [
-                "⚠ recovery: \u{26a0} Provider unavailable \u{b7} HTTP 500 \u{b7} server_error: \
-                 upstream exploded \u{b7} retrying request in 1s",
-                "  kind: auto_retry \u{b7} cause: provider_unavailable \u{b7} attempt: 1/3 \u{b7} \
-                 retry delay: 1s \u{b7} diagnostic: HTTP 500 \u{b7} server_error:",
-                "  upstream exploded",
-            ],
-            "{screen:#?}"
-        );
+        assert_eq!(shell.document(), ["\u{25aa} Cancelled", ""]);
     }
 
     #[test]
     fn a_retry_row_too_wide_wraps_onto_the_band_as_upstreams_does() {
-        // Renamed, claim changed (was `a_retry_row_is_cut_to_the_screen_with_
-        // its_colour_closed`): `fx-interrupt-retry-24x80-r0.15` -- the label
-        // broken at the last space that fits, `  request in 1s` under it, each
-        // row painted and closed on its own, and the band a row taller.
+        // `fx-interrupt-retry-24x80-r0.15`: the label broken at the last space
+        // that fits, the rest two columns in under it, each row painted and
+        // closed on its own, and the band a row taller.
         let mut shell = running("try it");
         shell.resize(24, 80);
         let before = shell.geometry;
-        shell.apply(UiEvent::Retrying {
-            cause: "Provider unavailable",
-            diagnostic: "HTTP 500 \u{b7} server_error: upstream exploded".to_string(),
-            delay: Duration::from_millis(900),
-        });
+        let cause = "m refused: HTTP 500 \u{b7} server_error: upstream exploded";
+        shell.apply(waits(cause, true, Duration::from_millis(900)));
         shell.settle_band(Instant::now());
         let warning = PALETTE.warning();
         let reset = PALETTE.reset();
         assert_eq!(
             shell.activity_row.as_deref(),
-            Some(
-                format!(
-                    "{warning}\u{26a0} Provider unavailable \u{b7} HTTP 500 \u{b7} server_error: upstream \
-                     exploded \u{b7} retrying{reset}"
-                )
-                .as_str()
-            )
+            Some(format!("{warning}\u{26a0} {cause} \u{b7} retrying in 1s (try{reset}").as_str())
         );
         assert_eq!(
             shell.activity_more,
-            [format!("{warning}  request in 1s{reset}")]
+            [format!("{warning}  2) \u{b7} /model to use another{reset}")]
         );
         assert_eq!(shell.geometry.activity_padding, before.activity_padding + 1);
         let band = shell.band_rows();
@@ -29864,18 +30072,17 @@ mod tests {
             .iter()
             .position(|row| row.contains("retrying"))
             .expect("the row");
-        assert_eq!(band[at + 1], format!("{warning}  request in 1s{reset}"));
+        assert_eq!(
+            band[at + 1],
+            format!("{warning}  2) \u{b7} /model to use another{reset}")
+        );
         assert_eq!(band[at + 2], "", "{band:#?}");
     }
 
     #[test]
     fn a_retry_goes_with_the_turn_and_never_outlives_a_cancel() {
         let now = Instant::now();
-        let retrying = || UiEvent::Retrying {
-            cause: "Rate limited",
-            diagnostic: "HTTP 429".to_string(),
-            delay: Duration::from_secs(5),
-        };
+        let retrying = || waits("Rate limited", false, Duration::from_secs(5));
         // The turn failed for good: the reason is in the document, the row is
         // gone with the turn.
         let mut ended = running("try it");
@@ -29894,7 +30101,7 @@ mod tests {
         stopped.apply(retrying());
         stopped.settle_band(now);
         assert_eq!(stopped.activity_row, None);
-        assert_eq!(stopped.document(), cancelled());
+        assert_eq!(stopped.document(), ["\u{25aa} Cancelled", ""]);
     }
 
     #[test]
@@ -61797,7 +62004,11 @@ mod tests {
         asked.settle_input(Instant::now() + Duration::from_millis(100));
         let _ = asked.document();
         for (mut fixture, dark, light) in [
-            (stopped, cancelled_line(PALETTE), cancelled_line(LIGHT)),
+            (
+                stopped,
+                cancelled_line(PALETTE, true),
+                cancelled_line(LIGHT, true),
+            ),
             (
                 asked,
                 super::super::question::cancelled_row(&PALETTE),
@@ -62046,7 +62257,7 @@ mod tests {
         };
         let mut live = session(PALETTE);
         let dark = live.screen_rows();
-        assert!(dark.contains(&cancelled_line(PALETTE)), "{dark:#?}");
+        assert!(dark.contains(&cancelled_line(PALETTE, true)), "{dark:#?}");
         let label = format!("\u{2500} {WIDER_LABEL_NAMED} \u{2500}");
         assert!(
             dark.iter().any(|row| colourless(row).contains(&label)),
@@ -62054,8 +62265,11 @@ mod tests {
         );
         live.route_bytes(WENT_LIGHT);
         let light = live.screen_rows();
-        assert!(light.contains(&cancelled_line(LIGHT)), "{light:#?}");
-        assert!(!light.contains(&cancelled_line(PALETTE)), "{light:#?}");
+        assert!(light.contains(&cancelled_line(LIGHT, true)), "{light:#?}");
+        assert!(
+            !light.contains(&cancelled_line(PALETTE, true)),
+            "{light:#?}"
+        );
         assert_eq!(
             timeless(&light),
             timeless(&session(LIGHT).screen_rows()),

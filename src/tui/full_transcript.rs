@@ -64,9 +64,9 @@
 //!
 //! # What differs from upstream's screen, and why
 //!
-//! * Upstream's `* recovery:` record (a retry it scheduled,
-//!   `app_worker_runtime.zig:95-133`) has no counterpart: xfx's turn retries
-//!   without telling anything (`agent::machine`'s `wait_for_retry`).
+//! * A request that failed and goes again leaves a `* recovery:` record with
+//!   the failure in full ([`super::retry::record`]). Upstream's is a line of
+//!   the failed call's own (v0.0.21), which this screen does not have yet.
 //! * The `* session:` record has no `system prompt:` or `skills:` line
 //!   ([`session_record`]): xfx assembles no system prompt at launch and has no
 //!   skill catalog.

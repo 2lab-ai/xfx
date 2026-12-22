@@ -26,7 +26,9 @@ use xfx::gateway::protocol::{
     ToolCall, ToolChoice,
 };
 use xfx::gateway::sse::{SseError, SseReader, MAX_EVENT_BYTES};
-use xfx::gateway::{CancelToken, DeltaSink, Endpoint, EndpointError, Provider, ProviderError};
+use xfx::gateway::{
+    CancelToken, DeltaSink, Endpoint, EndpointError, Provider, ProviderError, Trouble,
+};
 use xfx::output::{Event, RecordingSink};
 use xfx::provider::Wire;
 
@@ -1118,7 +1120,7 @@ fn turn(prompt: &str) -> TurnRequest {
         prompt: prompt.to_string(),
         history: Vec::new(),
         max_steps: 4,
-        max_attempts: 3,
+        resend_for: None,
         cancel: CancelToken::new(),
         // These tests are about the transport and the turn's terminal states.
         // No test here reaches a tool executor; the registry, its scope, and
@@ -1137,6 +1139,7 @@ fn kinds(sink: &RecordingSink) -> Vec<&'static str> {
         .iter()
         .map(|event| match event {
             Event::AssistantDelta { .. } => "assistant_delta",
+            Event::AssistantRestarted { .. } => "assistant_restarted",
             Event::ToolStart { .. } => "tool_start",
             Event::ToolResult { .. } => "tool_result",
             Event::ToolFeedback { .. } => "tool_feedback",
@@ -1225,112 +1228,58 @@ async fn a_failure_after_partial_delivery_still_finalizes_exactly_once() {
     let provider = ScriptedProvider::new(vec![ScriptedResult::Failed(ProviderError::Protocol(
         SseError::MissingFinish,
     ))]);
+    let mut request = turn("hi");
+    request.resend_for = Some(Duration::ZERO);
     let mut sink = RecordingSink::new();
-    run_turn(turn("hi"), &provider, &mut sink)
+    run_turn(request, &provider, &mut sink)
         .await
         .expect_err("a stream without a finish is not a completed turn");
     assert_eq!(kinds(&sink), ["error"], "exactly one terminal event");
 }
 
-#[tokio::test]
-async fn a_replayable_failure_is_retried_up_to_max_attempts() {
-    let provider = ScriptedProvider::new(vec![
-        ScriptedResult::Failed(ProviderError::Connect {
-            subject: xfx::gateway::GATEWAY_SUBJECT,
-            detail: "connection refused".to_string(),
-        }),
-        ScriptedResult::Streamed(vec!["ok".to_string()], stopped("ok")),
-    ]);
-    let mut sink = RecordingSink::new();
-    let outcome = run_turn(turn("hi"), &provider, &mut sink)
-        .await
-        .expect("the second attempt succeeds");
-    assert_eq!(provider.attempts(), 2);
-    assert_eq!(outcome.output, "ok");
-    assert_eq!(kinds(&sink), ["assistant_delta", "final"]);
-}
-
-#[tokio::test]
-async fn a_replayable_failure_stops_at_max_attempts() {
-    let failures = || {
+#[tokio::test(start_paused = true)]
+async fn a_failure_that_can_pass_ends_the_turn_only_once_its_budget_is_spent() {
+    // 1 + 2 + 4 seconds of waiting fit in ten; the eight after them do not.
+    let failures = (0..4).map(|_| {
         ScriptedResult::Failed(ProviderError::Connect {
             subject: xfx::gateway::GATEWAY_SUBJECT,
             detail: "connection refused".to_string(),
         })
-    };
-    let provider = ScriptedProvider::new(vec![failures(), failures(), failures()]);
+    });
+    let provider = ScriptedProvider::new(failures.collect());
     let mut request = turn("hi");
-    request.max_attempts = 3;
+    request.resend_for = Some(Duration::from_secs(10));
     let mut sink = RecordingSink::new();
+    let started = tokio::time::Instant::now();
     run_turn(request, &provider, &mut sink)
         .await
-        .expect_err("every attempt failed");
-    assert_eq!(provider.attempts(), 3);
-    assert_eq!(kinds(&sink), ["error"]);
+        .expect_err("the budget is spent");
+    assert_eq!(provider.attempts(), 4);
+    assert_eq!(started.elapsed().as_secs(), 7);
+    assert_eq!(kinds(&sink), ["error"], "exactly one terminal event");
 }
 
-#[tokio::test]
-async fn a_retry_waits_for_the_server_requested_delay() {
-    // The server named a delay; the turn obeys it instead of guessing.
-    let provider = ScriptedProvider::new(vec![
-        ScriptedResult::Failed(edge_status(Some(Duration::from_millis(400)))),
-        ScriptedResult::Streamed(vec!["ok".to_string()], stopped("ok")),
-    ]);
-    let mut sink = RecordingSink::new();
-    let started = Instant::now();
-    run_turn(turn("hi"), &provider, &mut sink)
-        .await
-        .expect("the second attempt succeeds");
-    let waited = started.elapsed();
-    assert_eq!(provider.attempts(), 2);
-    assert!(
-        waited >= Duration::from_millis(350),
-        "the turn replayed after only {waited:?}, ignoring Retry-After"
-    );
-    assert!(
-        waited < Duration::from_secs(3),
-        "the turn waited {waited:?}, far past what the server asked for"
-    );
-}
-
-#[tokio::test]
-async fn a_server_delay_beyond_the_cap_does_not_stall_the_turn() {
-    // A server asking for ten minutes must not turn a foreground command into
-    // something indistinguishable from a hang.
-    let provider = ScriptedProvider::new(vec![
-        ScriptedResult::Failed(edge_status(Some(Duration::from_secs(600)))),
-        ScriptedResult::Streamed(vec!["ok".to_string()], stopped("ok")),
-    ]);
-    let mut sink = RecordingSink::new();
-    let started = Instant::now();
-    run_turn(turn("hi"), &provider, &mut sink)
-        .await
-        .expect("the second attempt succeeds");
-    assert_eq!(provider.attempts(), 2);
-    assert!(
-        started.elapsed() < Duration::from_secs(20),
-        "the turn obeyed an unbounded server delay for {:?}",
-        started.elapsed()
-    );
-}
-
-#[tokio::test]
-async fn a_retry_without_a_server_delay_backs_off_on_its_own() {
-    let provider = ScriptedProvider::new(vec![
-        ScriptedResult::Failed(edge_status(None)),
-        ScriptedResult::Streamed(vec!["ok".to_string()], stopped("ok")),
-    ]);
-    let mut sink = RecordingSink::new();
-    let started = Instant::now();
-    run_turn(turn("hi"), &provider, &mut sink)
-        .await
-        .expect("the second attempt succeeds");
-    let waited = started.elapsed();
-    assert_eq!(provider.attempts(), 2);
-    assert!(
-        waited >= Duration::from_millis(200),
-        "the turn replayed immediately, after only {waited:?}"
-    );
+#[tokio::test(start_paused = true)]
+async fn a_resend_waits_as_long_as_the_server_asks_up_to_thirty_seconds() {
+    // A server asking for ten minutes must not turn the wait into something
+    // indistinguishable from a hang.
+    for (asked, waited) in [(400, 400), (20_000, 20_000), (600_000, 30_000)] {
+        let provider = ScriptedProvider::new(vec![
+            ScriptedResult::Failed(edge_status(Some(Duration::from_millis(asked)))),
+            ScriptedResult::Streamed(vec!["ok".to_string()], stopped("ok")),
+        ]);
+        let mut sink = RecordingSink::new();
+        let started = tokio::time::Instant::now();
+        run_turn(turn("hi"), &provider, &mut sink)
+            .await
+            .expect("the second request succeeds");
+        assert_eq!(provider.attempts(), 2);
+        let took = started.elapsed().as_millis();
+        assert!(
+            (waited..waited + 50).contains(&took),
+            "asked for {asked} ms and waited {took}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1364,50 +1313,147 @@ async fn cancelling_during_a_backoff_ends_the_turn_without_another_attempt() {
     assert_eq!(kinds(&sink), ["error"]);
 }
 
-#[tokio::test]
-async fn a_retryable_status_is_not_replayed_once_content_has_been_delivered() {
-    // The failure is replayable in isolation, but an answer is already partly
-    // in front of the user, so replaying it would answer one question twice.
+#[tokio::test(start_paused = true)]
+async fn an_answer_that_cannot_be_asked_for_again_keeps_the_half_that_arrived() {
+    // The provider rejected the request that was to replace it: what the
+    // reader has is all there is, and nothing says it was replaced.
     let provider = ScriptedProvider::new(vec![
-        ScriptedResult::StreamedThenFailed(
-            vec!["half an ans".to_string()],
-            edge_status(Some(Duration::from_millis(1))),
-        ),
-        ScriptedResult::Streamed(vec!["replay".to_string()], stopped("replay")),
+        ScriptedResult::StreamedThenFailed(vec!["half an ans".to_string()], edge_status(None)),
+        ScriptedResult::Failed(refused(401)),
     ]);
     let mut sink = RecordingSink::new();
     run_turn(turn("hi"), &provider, &mut sink)
         .await
-        .expect_err("delivered content is not replayed");
-    assert_eq!(
-        provider.attempts(),
-        1,
-        "an attempt that delivered content must not be replayed"
-    );
+        .expect_err("the login was refused");
+    assert_eq!(provider.attempts(), 2);
     assert_eq!(kinds(&sink), ["assistant_delta", "error"]);
 }
 
-#[tokio::test]
-async fn a_failure_that_may_have_been_delivered_is_never_replayed() {
-    // The rule the design states under "Risks and controls": a retry after an
-    // ambiguous delivery can duplicate model intent, so it does not happen.
+#[tokio::test(start_paused = true)]
+async fn a_request_that_was_lost_on_the_way_is_sent_again() {
     for err in [
         ProviderError::Transport {
             subject: xfx::gateway::GATEWAY_SUBJECT,
             detail: "connection reset".to_string(),
         },
         ProviderError::Protocol(SseError::MissingFinish),
+        ProviderError::Protocol(SseError::InvalidToolCall {
+            detail: "not JSON".to_string(),
+        }),
     ] {
-        let provider = ScriptedProvider::new(vec![ScriptedResult::Failed(err)]);
+        let named = err.to_string();
+        let provider = ScriptedProvider::new(vec![
+            ScriptedResult::Failed(err),
+            ScriptedResult::Streamed(vec!["ok".to_string()], stopped("ok")),
+        ]);
         let mut sink = RecordingSink::new();
         run_turn(turn("hi"), &provider, &mut sink)
             .await
-            .expect_err("fails");
-        assert_eq!(
-            provider.attempts(),
-            1,
-            "an ambiguous delivery must not be replayed"
-        );
+            .expect("sent again");
+        assert_eq!(provider.attempts(), 2, "{named}");
+        assert_eq!(kinds(&sink), ["assistant_delta", "final"], "{named}");
+    }
+}
+
+/// A refusal by this status, as the transport reports one.
+fn refused(status: u16) -> ProviderError {
+    ProviderError::Status {
+        subject: xfx::gateway::GATEWAY_SUBJECT,
+        status,
+        body: "said no".to_string(),
+        retryable: matches!(status, 408 | 429 | 500 | 502 | 503 | 504 | 529),
+        retry_after: None,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_answer_that_was_cut_is_sent_again_from_the_start_and_counts_once() {
+    // Twice cut, and between the cuts a request that failed before a word: the
+    // half answer the reader has is replaced by the first new word, not by the
+    // request, and the turn answers with the whole answer alone.
+    let provider = ScriptedProvider::new(vec![
+        ScriptedResult::StreamedThenFailed(
+            vec!["half an ans".to_string()],
+            ProviderError::Transport {
+                subject: xfx::gateway::GATEWAY_SUBJECT,
+                detail: "connection reset".to_string(),
+            },
+        ),
+        ScriptedResult::Failed(refused(503)),
+        ScriptedResult::StreamedThenFailed(
+            vec!["half ".to_string(), "again".to_string()],
+            ProviderError::Protocol(SseError::MissingFinish),
+        ),
+        ScriptedResult::Streamed(
+            vec!["the whole ".to_string(), "answer".to_string()],
+            stopped("the whole answer"),
+        ),
+    ]);
+    let mut sink = RecordingSink::new();
+    let outcome = run_turn(turn("hi"), &provider, &mut sink)
+        .await
+        .expect("a cut answer is sent again");
+    assert_eq!(provider.attempts(), 4);
+    assert_eq!(outcome.output, "the whole answer");
+    assert_eq!(
+        kinds(&sink),
+        [
+            "assistant_delta",
+            "assistant_restarted",
+            "assistant_delta",
+            "assistant_delta",
+            "assistant_restarted",
+            "assistant_delta",
+            "assistant_delta",
+            "final"
+        ]
+    );
+    let seen = provider.seen.borrow();
+    assert!(
+        seen.iter()
+            .all(|request| request.messages == seen[0].messages),
+        "the request that was sent again is not the one that was cut"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_waits_double_to_thirty_seconds_and_go_on_there() {
+    let cancel = CancelToken::new();
+    let mut request = turn("hi");
+    request.cancel = cancel.clone();
+    let failures = (0..8).map(|_| ScriptedResult::Failed(refused(503)));
+    let provider = ScriptedProvider::new(failures.collect()).cancelling_on_attempt(8, cancel);
+    let started = tokio::time::Instant::now();
+    run_turn(request, &provider, &mut RecordingSink::new())
+        .await
+        .expect_err("stopped");
+    assert_eq!(provider.attempts(), 8);
+    // 1 + 2 + 4 + 8 + 16 + 30 + 30.
+    assert_eq!(started.elapsed().as_secs(), 91);
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_a_refusal_that_can_pass_is_sent_again() {
+    for (status, again) in [
+        (400, false),
+        (401, false),
+        (402, false),
+        (403, false),
+        (404, false),
+        (408, true),
+        (429, true),
+        (500, true),
+        (502, true),
+        (503, true),
+        (504, true),
+    ] {
+        let provider = ScriptedProvider::new(vec![
+            ScriptedResult::Failed(refused(status)),
+            ScriptedResult::Streamed(vec!["ok".to_string()], stopped("ok")),
+        ]);
+        let outcome = run_turn(turn("hi"), &provider, &mut RecordingSink::new()).await;
+        assert_eq!(outcome.is_ok(), again, "{status}");
+        assert_eq!(provider.attempts(), if again { 2 } else { 1 }, "{status}");
     }
 }
 
@@ -1553,20 +1599,6 @@ async fn an_unbounded_step_limit_still_runs_a_content_only_turn() {
         .expect("an unbounded limit still runs a content-only turn");
     assert_eq!(outcome.steps, 1);
     assert_eq!(provider.attempts(), 1);
-}
-
-#[tokio::test]
-async fn a_turn_with_no_attempt_budget_never_calls_the_provider() {
-    let provider = ScriptedProvider::new(Vec::new());
-    let mut request = turn("hi");
-    request.max_attempts = 0;
-    let mut sink = RecordingSink::new();
-    let err = run_turn(request, &provider, &mut sink)
-        .await
-        .expect_err("a zero attempt budget cannot call the provider");
-    assert!(matches!(err, TurnError::AttemptLimit { .. }));
-    assert_eq!(provider.attempts(), 0);
-    assert_eq!(kinds(&sink), ["error"]);
 }
 
 // ---------------------------------------------------------------------------
@@ -2323,67 +2355,115 @@ fn a_retry_after_header_from_the_gateway_is_honored_before_the_next_request() {
     );
 }
 
+/// How an answer can end before its finish.
+#[derive(Debug, Clone, Copy)]
+enum Cut {
+    SocketGone,
+    BodyOver,
+    /// The body's own end marker finishes no answer.
+    Done,
+}
+
+fn cut_after_half(cut: Cut) -> Reply {
+    let half = text_delta("t1", "half an ans");
+    match cut {
+        Cut::SocketGone => Reply::SseThenAbort(vec![format!("data: {half}\n\n")]),
+        Cut::BodyOver => Reply::Sse(sse_body_without_done(&[half])),
+        Cut::Done => Reply::Sse(sse_body(&[half])),
+    }
+}
+
 #[test]
-fn a_truncated_body_is_not_replayed_once_delivery_has_started() {
-    // The Gateway sends part of an answer and then drops the connection. The
-    // model has already produced output, so a second request would duplicate
-    // model intent and bill for it twice.
+fn a_cut_answer_is_asked_for_again_and_the_stream_says_which_text_is_gone() {
+    for cut in [Cut::SocketGone, Cut::BodyOver, Cut::Done] {
+        let gateway = FakeGateway::start(vec![
+            cut_after_half(cut),
+            Reply::Sse(content_only(&["the whole answer"])),
+        ]);
+        let sandbox = Sandbox::new();
+        let run = sandbox.run(
+            &["ask", "--json", "--no-save", "hello"],
+            &[
+                ("AI_GATEWAY_API_KEY", TEST_KEY),
+                ("XFX_GATEWAY_URL", &gateway.chat_url()),
+            ],
+        );
+        assert_eq!(run.code, Some(0), "{cut:?}: stdout={:?}", run.stdout);
+        assert_eq!(gateway.request_count(), 2, "{cut:?}");
+        assert_eq!(
+            run.kinds(),
+            [
+                "assistant_delta",
+                "assistant_restarted",
+                "assistant_delta",
+                "final"
+            ]
+        );
+        assert_eq!(run.events()[1]["discarded"], "half an ans");
+        assert_eq!(run.events()[3]["output"], "the whole answer");
+        assert_eq!(
+            run.stderr,
+            "[notice] Connection lost \u{b7} retrying in 1s (try 2)\n"
+        );
+    }
+}
+
+#[test]
+fn a_reader_of_plain_text_is_told_where_the_answer_starts_over() {
     let gateway = FakeGateway::start(vec![
-        Reply::SseThenAbort(vec![
-            "data: {\"type\":\"text-delta\",\"id\":\"t1\",\"delta\":\"half an ans\"}\n\n"
-                .to_string(),
-        ]),
-        Reply::Sse(content_only(&["a replay that must never happen"])),
+        cut_after_half(Cut::SocketGone),
+        Reply::Sse(content_only(&["the whole answer"])),
     ]);
     let sandbox = Sandbox::new();
     let run = sandbox.run(
-        &["ask", "--json", "--no-save", "hello"],
+        &["ask", "--no-save", "hello"],
         &[
             ("AI_GATEWAY_API_KEY", TEST_KEY),
             ("XFX_GATEWAY_URL", &gateway.chat_url()),
         ],
     );
-
-    assert_eq!(run.code, Some(1), "stdout={:?}", run.stdout);
+    assert_eq!(run.code, Some(0), "stderr={:?}", run.stderr);
     assert_eq!(
-        gateway.request_count(),
-        1,
-        "an attempt whose body delivery started must not be replayed"
+        run.stdout,
+        "half an ans\n\n\u{21bb} Restarted the answer\n\nthe whole answer\n"
     );
-    assert_eq!(run.kinds(), ["assistant_delta", "error"]);
-    assert_eq!(run.events()[0]["text"], "half an ans");
+    assert_eq!(
+        run.stderr,
+        "[notice] Connection lost \u{b7} retrying in 1s (try 2)\n"
+    );
 }
 
 #[test]
-fn a_stream_that_ends_without_a_finish_event_fails_the_turn() {
-    let gateway = FakeGateway::start(vec![Reply::Sse(sse_body_without_done(&[text_delta(
-        "t1", "partial",
-    )]))]);
-    let sandbox = Sandbox::new();
-    let run = sandbox.run(
-        &["ask", "--json", "--no-save", "hello"],
-        &[
-            ("AI_GATEWAY_API_KEY", TEST_KEY),
-            ("XFX_GATEWAY_URL", &gateway.chat_url()),
-        ],
-    );
-    assert_eq!(run.code, Some(1), "stdout={:?}", run.stdout);
-    assert_eq!(run.kinds(), ["assistant_delta", "error"]);
-}
-
-#[test]
-fn a_done_marker_without_a_finish_event_fails_the_turn() {
-    let gateway = FakeGateway::start(vec![Reply::Sse(sse_body(&[text_delta("t1", "partial")]))]);
-    let sandbox = Sandbox::new();
-    let run = sandbox.run(
-        &["ask", "--json", "--no-save", "hello"],
-        &[
-            ("AI_GATEWAY_API_KEY", TEST_KEY),
-            ("XFX_GATEWAY_URL", &gateway.chat_url()),
-        ],
-    );
-    assert_eq!(run.code, Some(1), "stdout={:?}", run.stdout);
-    assert_eq!(run.kinds(), ["assistant_delta", "error"]);
+fn an_error_event_says_by_its_code_or_its_status_what_can_pass() {
+    let overloaded = json!({ "type": "overloaded_error", "message": "busy" });
+    let limited = json!({ "message": "slow down", "param": { "statusCode": 429 } });
+    let rejected = json!({ "type": "invalid_request_error", "message": "no" });
+    let finish = |error: &serde_json::Value| json!({ "type": "finish", "finishReason": { "unified": "error" }, "error": error });
+    for (events, trouble) in [
+        (
+            vec![json!({ "type": "error", "error": overloaded })],
+            Some(Trouble::Server),
+        ),
+        (
+            vec![json!({ "type": "error", "error": limited })],
+            Some(Trouble::RateLimited),
+        ),
+        (vec![finish(&overloaded)], Some(Trouble::Server)),
+        (vec![json!({ "type": "error", "error": rejected })], None),
+        // Words alone say nothing about whether they will be said again.
+        (
+            vec![json!({ "type": "error", "error": "rate limited" })],
+            None,
+        ),
+    ] {
+        let (outcome, _) = decode_byte_by_byte(&sse_body_without_done(&events));
+        match outcome {
+            Err(SseError::ProviderFailure { trouble: said, .. }) => {
+                assert_eq!(said, trouble, "{events:?}");
+            }
+            other => panic!("{events:?}: {other:?}"),
+        }
+    }
 }
 
 #[test]

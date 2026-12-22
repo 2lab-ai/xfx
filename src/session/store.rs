@@ -755,6 +755,35 @@ pub struct HistoryTurn {
 }
 
 impl HistoryTurn {
+    /// Whether the turn failed before the model had written anything: no text,
+    /// no thinking and no tool call.
+    ///
+    /// **Its prompt is the person's again**, given back to be sent or edited,
+    /// so the model is told of none of it: sent once more it would read the
+    /// same request twice, the first time under a note not to carry it on. The
+    /// log keeps the turn, and a resumed screen shows it. Upstream keeps no such
+    /// turn at all (`answeredNothing`, `vercel-labs/fx@v0.0.21
+    /// src/core/agent/runtime/orchestrator.zig`). A turn the person stopped was
+    /// asked and is not one.
+    pub fn answered_nothing(&self) -> bool {
+        let failed = matches!(
+            self.outcome,
+            Some(TurnConclusion::Interrupted {
+                terminal_reason: Some(super::TerminalReason::Failed),
+                ..
+            })
+        );
+        let wrote = self.timing.output_tokens.is_some_and(|tokens| tokens > 0);
+        failed
+            && !wrote
+            && !self.steps.iter().any(|step| {
+                matches!(
+                    step,
+                    TurnStep::Assistant { .. } | TurnStep::ToolResult { .. }
+                )
+            })
+    }
+
     /// `answer`, one of this turn's, as the person is shown it: in a turn
     /// that worked on a goal, without the marker that closes it.
     pub(crate) fn shown<'a>(&self, answer: &'a str) -> &'a str {
@@ -1081,6 +1110,15 @@ impl DurableState {
         self.history_of(&turns, active, model)
     }
 
+    /// Whether the log says that `model` has answered in this session: the
+    /// steps that keep a provider's own blocks name the model that sealed them.
+    pub fn answered_by(&self, model: &str) -> bool {
+        self.turns
+            .iter()
+            .flat_map(|turn| &turn.steps)
+            .any(|step| matches!(step, TurnStep::Assistant { model: Some(by), .. } if by == model))
+    }
+
     fn history_of(
         &self,
         turns: &[std::borrow::Cow<'_, HistoryTurn>],
@@ -1094,7 +1132,7 @@ impl DurableState {
             )));
         }
         let mut copies = Vec::new();
-        for turn in turns {
+        for turn in turns.iter().filter(|turn| !turn.answered_nothing()) {
             out.extend(turn_messages(
                 turn.as_ref(),
                 &active,

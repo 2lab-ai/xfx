@@ -281,6 +281,13 @@ impl Append {
         }
     }
 
+    /// Whether these are finished rows being taken back: all of them, or none
+    /// when the screen no longer holds them all. A block that shrinks keeps a
+    /// row at least.
+    pub(crate) fn takes_back(&self) -> bool {
+        !self.rows.is_empty() && self.release == self.rows.len()
+    }
+
     /// Whether this append would move the terminal at all.
     ///
     /// The guard is not tidiness: an append that scrolls nothing and writes no
@@ -536,6 +543,11 @@ enum Op {
     /// how its writer draws each one it can draw again, and the mode the
     /// others were painted in ([`Transcript::queue_block`]).
     Block(Vec<String>, Vec<DocumentRow>, Vec<Option<Redraw>>, Mode),
+    /// What is written from here on may be taken back
+    /// ([`Transcript::queue_anchor`]).
+    Anchor,
+    /// It is ([`Transcript::queue_take_back`]).
+    TakeBack,
     /// Lines from here on are rows of this kind ([`Transcript::queue_kind`]).
     /// Queued only at a line boundary, like a gutter.
     Kind(DocumentRow),
@@ -640,6 +652,10 @@ pub(crate) struct Transcript {
     /// block's own [`MAX_TAIL_ROWS`] bound, for the reason a line has one
     /// ([`freeze_block`]).
     block_frozen: usize,
+    /// How many rows the document has gained since the last [`Op::Anchor`] the
+    /// terminal took; `None` when nothing says, before the first and once the
+    /// screen has changed width, which re-wrapped them.
+    since_anchor: Option<usize>,
     /// Whether a block is open once **everything queued** has landed -- the
     /// enqueue-side projection of [`Self::block`], for the reason
     /// [`Self::open`] is one.
@@ -715,6 +731,7 @@ struct Staged {
     kind: DocumentRow,
     block: bool,
     block_frozen: usize,
+    since_anchor: Option<usize>,
     taken: Vec<Op>,
 }
 
@@ -739,6 +756,7 @@ impl Transcript {
             kind: DocumentRow::Plain,
             block: false,
             block_frozen: 0,
+            since_anchor: None,
             block_open: false,
             staged: None,
             kept_rows: RefCell::default(),
@@ -881,6 +899,30 @@ impl Transcript {
         self.open = false;
         self.block_open = false;
         blank_row
+    }
+
+    /// Queues the place [`Self::queue_take_back`] goes back to: here, at the
+    /// start of a line under a blank row.
+    pub(crate) fn queue_anchor(&mut self) {
+        debug_assert!(!self.open && self.blank);
+        self.queue.push_back(Op::Anchor);
+    }
+
+    /// Queues taking back every row written since the last anchor, and says
+    /// that it asks for something.
+    ///
+    /// **The one write that reaches a finished row**, and it is held to what a
+    /// block that shrinks is: the rows are the document's last, they are
+    /// written blank where they are, and the band moves up over them. Rows that
+    /// have left the screen are the terminal's for good, so when one of these
+    /// has, all of them stay ([`Append::takes_back`]).
+    pub(crate) fn queue_take_back(&mut self) -> bool {
+        if self.open {
+            self.queue_end_line();
+        }
+        self.queue.push_back(Op::TakeBack);
+        self.blank = true;
+        true
     }
 
     /// Queues the open block as it now stands, and says whether it asks for
@@ -1113,28 +1155,39 @@ impl Transcript {
             Op::Runs(body, runs) => Some(self.prepare_push(body, Source::Runs(runs), palette)),
             Op::EndLine => Some(self.prepare_end_line(palette)),
             Op::Gutter(gutter) => Some(Prepared {
-                append: Append::nothing(),
-                tail: self.tail.clone(),
-                roles: self.roles.clone(),
-                painted: self.painted,
                 gutter: *gutter,
-                kind: self.kind,
-                block: self.block,
-                block_frozen: self.block_frozen,
+                ..self.unchanged(Append::nothing())
             }),
             Op::Kind(kind) => Some(Prepared {
-                append: Append::nothing(),
-                tail: self.tail.clone(),
-                roles: self.roles.clone(),
-                painted: self.painted,
-                gutter: self.gutter,
                 kind: *kind,
-                block: self.block,
-                block_frozen: self.block_frozen,
+                ..self.unchanged(Append::nothing())
             }),
             Op::Block(rows, kinds, redraws, painted) => {
                 Some(self.prepare_block(rows, kinds, redraws, *painted, palette))
             }
+            Op::Anchor => Some(self.unchanged(Append::nothing())),
+            Op::TakeBack => {
+                let gone = self.since_anchor.unwrap_or(0);
+                Some(self.unchanged(Append {
+                    rows: vec![String::new(); gone],
+                    release: gone,
+                    ..Append::nothing()
+                }))
+            }
+        }
+    }
+
+    /// `append`, with the line and block as they are.
+    fn unchanged(&self, append: Append) -> Prepared {
+        Prepared {
+            append,
+            tail: self.tail.clone(),
+            roles: self.roles.clone(),
+            painted: self.painted,
+            gutter: self.gutter,
+            kind: self.kind,
+            block: self.block,
+            block_frozen: self.block_frozen,
         }
     }
 
@@ -1357,6 +1410,13 @@ impl Transcript {
     /// Adopts a candidate the terminal took, and drops the operation it came
     /// from.
     fn commit(&mut self, prepared: Prepared) {
+        self.since_anchor = match self.queue.front() {
+            Some(Op::Anchor | Op::TakeBack) => Some(0),
+            // A block that shrank gave rows back.
+            _ => self.since_anchor.map(|rows| {
+                (rows + prepared.append.scroll).saturating_sub(prepared.append.release)
+            }),
+        };
         self.take_front();
         self.tail = prepared.tail;
         self.roles = prepared.roles;
@@ -1400,6 +1460,7 @@ impl Transcript {
             kind: self.kind,
             block: self.block,
             block_frozen: self.block_frozen,
+            since_anchor: self.since_anchor,
             taken: Vec::new(),
         });
     }
@@ -1426,6 +1487,7 @@ impl Transcript {
         self.kind = staged.kind;
         self.block = staged.block;
         self.block_frozen = staged.block_frozen;
+        self.since_anchor = staged.since_anchor;
         for op in staged.taken.into_iter().rev() {
             self.queue.push_front(op);
         }
@@ -1459,6 +1521,7 @@ impl Transcript {
             return;
         }
         self.cols = cols;
+        self.since_anchor = None;
         // Asked only of a tail that is really on the screen. A wrap of an empty
         // string is still one row, so a transcript holding nothing would
         // otherwise claim a document row that is not its own -- and the next

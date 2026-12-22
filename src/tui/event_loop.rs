@@ -2367,6 +2367,10 @@ fn commit_document(
     let geometry = shell.geometry;
     let mut document = shell.document_rows();
     while let Some(landed) = shell.emit_document_front(|append| {
+        // Finished rows go only while the screen holds every one of them.
+        if append.takes_back() && u32::try_from(append.release).is_ok_and(|rows| rows > document) {
+            return Landed::All;
+        }
         let before = geometry.floated(document);
         let reached = document.saturating_add(u32::try_from(append.scroll).unwrap_or(u32::MAX));
         let after = geometry.floated(reached);
