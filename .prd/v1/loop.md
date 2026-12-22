@@ -30,7 +30,7 @@ machine-wide lock, and at most one of them owns `src/tui/shell.rs`.
 | V1-FORK | 🔴 | v1/fork | Fork after the last turn, title on demand, titles on llmux. |
 | V1-MCP | 🔴 | v1/mcp | Connecting row, left-out reasons, missing command, outside edits, five-minute limit. |
 | V1-GUARD | 🔴 | v1/guard | Control files ask in every mode. Masking corpus from v0.0.21. Security review. |
-| V1-ISSUES | 🔴 | v1/issues | #6, #14, #16, #27 by code and test. `doctor` exit code. |
+| V1-ISSUES | 🔴 | v1/issues | #6, #14, #16, #27 by code and test. `doctor` exit code. Also: a blank line between the answers of two steps in plain and `--json` output, as in fx. |
 | V1-REPIN | 🟡 | v1/repin | Merged. [Receipt](receipts/repin-v0.0.21/README.md). Open: the full sweep, which is the floor. |
 | V1-NOTICE | 🟡 | v1/notice | Notice marks and topic of v0.0.21, a changed setting answered in the status line for 5 s (8 s when refused), the over-limit picture sentence, the space between two picture tokens. |
 | V1-MENUS | 🔴 | v1/menus | Esc, Ctrl+C, Ctrl+D and Ctrl+O on every menu with a draft and an image. |
