@@ -158,11 +158,30 @@ impl std::fmt::Display for TableError {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RuleSet {
     rules: Vec<ConfiguredRule>,
+    stands_in: bool,
 }
 
 impl RuleSet {
     pub fn new(rules: Vec<ConfiguredRule>) -> Self {
-        Self { rules }
+        Self {
+            rules,
+            stands_in: false,
+        }
+    }
+
+    /// `"permission": "deny"` in the place of a table that did not read: a
+    /// refusal of xfx's own and no rule anybody wrote, which full access does
+    /// not apply.
+    pub fn refusing_everything() -> Self {
+        Self {
+            stands_in: true,
+            ..Self::new(vec![ConfiguredRule::new("*", "*", RuleAction::Deny)])
+        }
+    }
+
+    /// Whether this is [`Self::refusing_everything`].
+    pub fn stands_in(&self) -> bool {
+        self.stands_in
     }
 
     pub fn rules(&self) -> &[ConfiguredRule] {
@@ -217,7 +236,7 @@ impl RuleSet {
             }
             _ => return Err(TableError::NotATable),
         }
-        Ok(Self { rules })
+        Ok(Self::new(rules))
     }
 
     /// The verdict for one candidate: the action of the **last** rule whose

@@ -35,6 +35,9 @@ This release hardens the terminal agent runtime and completes the security/toolc
   input or stops making progress, and say which it was.
 - A read or an edit of a file that is not there names up to five close names in
   the same folder.
+- In full access the file tools open any path a command could: absolute, `~/` and
+  `../`. `ask` and `auto` keep them in the workspace and the directories you
+  added, and a refusal says how to open more.
 
 ### Fixed
 
@@ -45,6 +48,7 @@ This release hardens the terminal agent runtime and completes the security/toolc
 - The context meter and automatic compaction use llmux's real token counts. They
   read about zero before.
 - A search for an MCP tool finds words that are not English.
+- `list_files`, `glob_files` and `grep_files` take an empty path as the workspace.
 
 ### Changed
 
@@ -61,6 +65,13 @@ This release hardens the terminal agent runtime and completes the security/toolc
 
 ### Security
 
+- A file tool or an MCP call that would change xfx's own settings, approvals or
+  MCP servers asks you every time, in full access too and whatever your rules
+  allow. A command is not covered.
+- A deny rule about a file holds for the file tools in full access.
+- Replies, traces and logs also mask cookie headers, `--password`, MySQL's `-p`,
+  netrc passwords, Vercel and Google sign-in tokens, xAI keys, and keys that were
+  cut short.
 - An allow rule with a wildcard no longer admits a command with `$(`, `${` or a
   backtick after a `[` inside single quotes: Bash 4 and later can run what it
   names, as in `printf -v 'a[$(cmd)]' x`. A rule that is exactly the command

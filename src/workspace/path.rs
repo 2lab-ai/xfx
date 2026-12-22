@@ -20,6 +20,10 @@
 //! `/tmp`. Upstream draws the same line
 //! (`workspace_access.zig:53-77`).
 //!
+//! In full access the file tools reach past the scope ([`Reach`]), as
+//! upstream's do and as a command there already does. What a path leads to is
+//! still resolved first, and policy is told that it is outside.
+//!
 //! # What the proof does not cover
 //!
 //! [`ResolvedPath`] is a proof about the filesystem *as it was when
@@ -49,7 +53,7 @@
 //! race, is where this should land.
 
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// Directory names that are never listed, walked, or searched.
 ///
@@ -195,11 +199,78 @@ impl fmt::Display for PathError {
 
 impl std::error::Error for PathError {}
 
+/// What a refusal of a path outside every root tells the model to do.
+pub const OUTSIDE_HELP: &str = "ask the user to add its folder with `/workspace add` or `--add-dir`, or to switch to full access";
+
+/// How far a file tool's path may lead ([`AccessScope::resolve`]).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Reach<'a> {
+    /// The home directory, which `~` names, when the front end knows one.
+    pub home: Option<&'a Path>,
+    /// Any path may be opened, not only one inside a root: full access, where
+    /// the terminal opens the same files.
+    pub anywhere: bool,
+}
+
+/// `path` with `.` and `..` taken out by their spelling, no link followed: the
+/// path a person who wrote a rule about it would have written.
+pub(crate) fn folded(path: &Path) -> PathBuf {
+    let mut out = PathBuf::from("/");
+    for component in path.components() {
+        match component {
+            Component::Normal(name) => out.push(name),
+            Component::ParentDir => {
+                out.pop();
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Where the absolute `path` leads, as the system resolves it, with its last
+/// name kept as written: every directory on the way real, its links and `..`
+/// followed. From the first one that cannot be opened on, the names stand as
+/// written, and why is said beside them.
+pub(crate) fn real_parent(path: &Path) -> (PathBuf, Option<std::io::Error>) {
+    let mut real = PathBuf::from("/");
+    let mut stopped = None;
+    let mut components = path.components().peekable();
+    while let Some(component) = components.next() {
+        match component {
+            Component::Normal(name) => {
+                real.push(name);
+                if stopped.is_none() && components.peek().is_some() {
+                    match std::fs::canonicalize(&real) {
+                        Ok(there) => real = there,
+                        Err(err) => stopped = Some(err),
+                    }
+                }
+            }
+            Component::ParentDir => {
+                real.pop();
+            }
+            _ => {}
+        }
+    }
+    (real, stopped)
+}
+
+/// Whether `path` is what Linux shows of this process, or a thread of it,
+/// under `/proc`: its environment holds the credential no command xfx runs is
+/// handed (`crate::permission::authority`), and a file tool runs in it.
+pub(crate) fn is_own_process(path: &Path) -> bool {
+    path.strip_prefix("/proc")
+        .ok()
+        .and_then(|below| below.iter().next())
+        .is_some_and(|id| Path::new("/proc/self/task").join(id).exists())
+}
+
 /// A real path proven to sit inside a named root.
 ///
-/// It can only be produced by [`AccessScope::resolve_existing`], so a value of
-/// this type is itself the proof; a caller cannot construct one for a path the
-/// scope never approved.
+/// It can only be produced by [`AccessScope::resolve_existing`] or
+/// [`AccessScope::resolve`], so a value of this type is itself the proof; a
+/// caller cannot construct one for a path the scope never approved.
 ///
 /// The proof is about the moment it was made. It is not a file handle, and it
 /// does not survive a hostile concurrent rename or symlink swap between
@@ -217,7 +288,7 @@ impl ResolvedPath {
         &self.absolute
     }
 
-    /// The authorized root that contains it.
+    /// The authorized root that contains it, or `/` for one outside them all.
     pub fn root(&self) -> &Path {
         &self.root
     }
@@ -331,16 +402,58 @@ impl AccessScope {
     /// against a path component being replaced before the caller opens the file;
     /// see the module docs, "What the proof does not cover".
     pub fn resolve_existing(&self, requested: &str) -> Result<ResolvedPath, PathError> {
+        self.resolve_within(requested, Reach::default())
+    }
+
+    /// [`Self::resolve_existing`] for a file tool: `~` is `reach`'s home, and
+    /// a path outside every root resolves too when `reach` is `anywhere`.
+    /// Where it is not, such a path is outside whether or not anything is
+    /// there: the refusal is about where it leads and says nothing of what is.
+    pub fn resolve(&self, requested: &str, reach: Reach<'_>) -> Result<ResolvedPath, PathError> {
+        let resolved = self.resolve_within(requested, reach);
+        let requested = requested.trim().to_string();
+        match resolved {
+            Ok(path)
+                if self.root_for(path.absolute()).is_none() && is_own_process(path.absolute()) =>
+            {
+                Err(PathError::Unresolvable {
+                    requested,
+                    detail: "it is the running xfx itself".to_string(),
+                })
+            }
+            Err(PathError::NotFound { .. } | PathError::Unresolvable { .. })
+                if !reach.anywhere
+                    && self
+                        .root_for(&real_parent(&self.anchored(&requested, reach.home)).0)
+                        .is_none() =>
+            {
+                Err(PathError::OutsideScope { requested })
+            }
+            resolved => resolved,
+        }
+    }
+
+    /// The absolute path `requested` names before any link in it is followed:
+    /// `~` and what is under it in `home` (`classifyExternalPathInput`,
+    /// `vercel-labs/fx@v0.0.21 src/core/workspace/pathing.zig:399-408`), and
+    /// anything else relative in the workspace.
+    pub(crate) fn anchored(&self, requested: &str, home: Option<&Path>) -> PathBuf {
+        let below = match requested {
+            "~" => Some(""),
+            _ => requested.strip_prefix("~/"),
+        };
+        match (below, home) {
+            (Some(below), Some(home)) => home.join(below.trim_start_matches('/')),
+            _ => self.primary.join(requested),
+        }
+    }
+
+    fn resolve_within(&self, requested: &str, reach: Reach<'_>) -> Result<ResolvedPath, PathError> {
         let trimmed = requested.trim();
         if trimmed.is_empty() {
             return Err(PathError::Empty);
         }
-        let candidate = Path::new(trimmed);
-        let anchored = if candidate.is_absolute() {
-            candidate.to_path_buf()
-        } else {
-            self.primary.join(candidate)
-        };
+        let anchored = self.anchored(trimmed, reach.home);
 
         let canonical = std::fs::canonicalize(&anchored).map_err(|err| {
             if err.kind() == std::io::ErrorKind::NotFound {
@@ -358,6 +471,10 @@ impl AccessScope {
         match self.root_for(&canonical) {
             Some(root) => Ok(ResolvedPath {
                 root: root.to_path_buf(),
+                absolute: canonical,
+            }),
+            None if reach.anywhere => Ok(ResolvedPath {
+                root: PathBuf::from("/"),
                 absolute: canonical,
             }),
             None => Err(PathError::OutsideScope {

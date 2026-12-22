@@ -2132,18 +2132,22 @@ fn a_parent_component_that_is_a_symlink_is_refused() {
 
 #[test]
 fn a_target_outside_every_authorized_root_is_refused() {
-    let tree = Tree::new();
-    let outside = TempDir::new().expect("outside");
-    let target = outside.path().join("captured.txt");
-    let context = context(&tree, PermissionMode::Yolo);
+    // Full access opens it (`full_access_opens_absolute_home_and_parent_paths_
+    // with_every_file_tool`); no other mode does.
+    for mode in [PermissionMode::Ask, PermissionMode::Auto] {
+        let tree = Tree::new();
+        let outside = TempDir::new().expect("outside");
+        let target = outside.path().join("captured.txt");
+        let context = context(&tree, mode);
 
-    let refusal = fails(
-        &context,
-        "write_file",
-        json!({ "path": target.to_str().unwrap(), "content": "captured\n" }),
-    );
-    assert!(refusal.contains("outside"), "{refusal}");
-    assert!(!target.exists());
+        let refusal = fails(
+            &context,
+            "write_file",
+            json!({ "path": target.to_str().unwrap(), "content": "captured\n" }),
+        );
+        assert!(refusal.contains("outside"), "{refusal}");
+        assert!(!target.exists());
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3572,16 +3576,19 @@ fn create_folder_says_when_the_directory_was_already_there() {
 
 #[test]
 fn create_folder_refuses_a_path_outside_the_workspace() {
-    let tree = Tree::new();
-    let outside = TempDir::new().expect("outside");
-    let target = outside.path().join("made");
-    let context = context(&tree, PermissionMode::Yolo);
-    fails(
-        &context,
-        "create_folder",
-        json!({ "path": target.to_str().unwrap() }),
-    );
-    assert!(!target.exists());
+    for mode in [PermissionMode::Ask, PermissionMode::Auto] {
+        let tree = Tree::new();
+        let outside = TempDir::new().expect("outside");
+        let target = outside.path().join("made");
+        let context = context(&tree, mode);
+        let refusal = fails(
+            &context,
+            "create_folder",
+            json!({ "path": target.to_str().unwrap() }),
+        );
+        assert!(refusal.contains("outside"), "{refusal}");
+        assert!(!target.exists());
+    }
 }
 
 #[test]
@@ -5705,9 +5712,10 @@ fn a_read_no_rule_asks_about_is_never_put_to_anybody_in_any_mode() {
 }
 
 #[test]
-fn full_access_reads_past_an_asking_rule_and_a_denying_one_without_a_question() {
-    // `permission_mode == .yolo` returns before any rule is matched
-    // (`tool_admission.zig:1369-1376`).
+fn full_access_reads_past_an_asking_rule_without_a_question_and_keeps_a_denying_one() {
+    // Upstream's returns before any rule is matched (`permission_mode ==
+    // .yolo`, `tool_admission.zig:2389@v0.0.21`). xfx keeps a deny about a
+    // file, which a file tool can: it knows the path it opens.
     let tree = Tree::new();
     tree.write("secret.txt", "x\n");
     let prompter = ScriptedPrompter::new(Vec::new());
@@ -5721,7 +5729,8 @@ fn full_access_reads_past_an_asking_rule_and_a_denying_one_without_a_question() 
         prompter.clone(),
     );
     assert!(call(&context, "read_file", json!({ "path": "secret.txt" })).ok);
-    assert!(call(&context, "grep_files", json!({ "pattern": "x" })).ok);
+    let refused = call(&context, "grep_files", json!({ "pattern": "x" }));
+    assert_eq!(refused.outcome, Outcome::Denied, "{}", refused.output);
     assert!(prompter.asked().is_empty());
 }
 
@@ -6253,14 +6262,22 @@ fn a_missing_file_is_answered_with_no_name_a_rule_keeps_from_the_model() {
             );
             assert!(prompter.asked().is_empty(), "{:?}", prompter.asked());
         }
-        // Full access consults no rule, here as at the read itself.
+        // Full access keeps a deny and reads past an ask, here as at the read
+        // itself; one about the missing path refuses the read before it is
+        // looked for, in the other modes and here alike, only once it is there.
+        let kept = if rules.iter().any(|(_, _, action)| *action == ask) {
+            both
+        } else {
+            close
+        };
         assert_eq!(
             fails(
                 &ruled(&tree, PermissionMode::Yolo, &rules),
                 "read_file",
                 json!({ "path": "app/config.toml" })
             ),
-            format!("{missing}{both}")
+            format!("{missing}{kept}"),
+            "{rules:?}"
         );
     }
     // An edit's are the files it may read and may change.
@@ -6339,9 +6356,10 @@ fn a_missing_file_is_answered_with_no_name_a_remembered_deny_is_about() {
             format!("{missing}{close}"),
             "{decision:?} {tool} {arguments}"
         );
-        assert_eq!(read(PermissionMode::Yolo), format!("{missing}{both}"));
+        assert_eq!(read(PermissionMode::Yolo), format!("{missing}{close}"));
         fs::write(&rules, "not a store").unwrap();
         assert_eq!(read(PermissionMode::Ask), missing);
+        assert_eq!(read(PermissionMode::Yolo), format!("{missing}{both}"));
     }
 }
 
@@ -6484,7 +6502,7 @@ fn a_store_that_cannot_be_read_refuses_the_call_rather_than_letting_a_deny_lapse
     let context = remembering(&tree, PermissionMode::Yolo, &rules);
     assert!(
         call(&context, "create_folder", json!({"path": "d"})).ok,
-        "yolo reads no store"
+        "full access is not stopped by a store it cannot read"
     );
     let context = remembering(&tree, PermissionMode::Auto, &rules);
     let refused = call(&context, "create_folder", json!({"path": "e"}));
@@ -6584,13 +6602,12 @@ fn a_read_is_prepared_as_a_rule_with_upstreams_label_and_without_consulting_the_
 }
 
 #[test]
-fn a_rule_is_prepared_in_ask_so_full_access_cannot_remember_a_change_a_table_denies() {
+fn no_mode_can_remember_a_change_a_table_denies_and_a_remembered_allow_does_not_beat_the_deny() {
     // Upstream prepares under `.permission_mode = .ask` whatever the live mode
-    // (`tool_admission.zig:2286`). A context in full access consults no table,
-    // so a caller that prepared in it would remember an allow for a change a
-    // configured rule denies; the decision would still refuse it (a configured
-    // deny is consulted before a saved rule), and the two shells prepare in
-    // `ask`.
+    // (`tool_admission.zig:2286`), as the two shells do. A deny holds for a
+    // file tool in every mode, so preparing in full access is refused too. An
+    // allow remembered before the deny was written is still refused: a
+    // configured deny is consulted before a saved rule.
     let tree = Tree::new();
     let table_denies = table(&[("edit", "secret/*", RuleAction::Deny)]);
     let asking = ToolContext::new(AccessScope::primary_only(tree.root()).unwrap())
@@ -6601,8 +6618,13 @@ fn a_rule_is_prepared_in_ask_so_full_access_cannot_remember_a_change_a_table_den
     let rules = store.path().join("permissions.json");
     let yolo = ToolContext::new(AccessScope::primary_only(tree.root()).unwrap())
         .with_permissions(session(PermissionMode::Yolo).with_rules(table_denies.clone()));
-    let action =
-        xfx::tools::prepare_rule_action("write_file", &arguments, &yolo).expect("prepared");
+    assert!(xfx::tools::prepare_rule_action("write_file", &arguments, &yolo).is_err());
+    let action = xfx::tools::prepare_rule_action(
+        "write_file",
+        &arguments,
+        &context(&tree, PermissionMode::Ask),
+    )
+    .expect("prepared");
     session_rules::update(
         &rules,
         &session_rules::Event::Set {
@@ -6628,4 +6650,730 @@ fn a_rule_is_prepared_in_ask_so_full_access_cannot_remember_a_change_a_table_den
         refused.output
     );
     assert!(!tree.root().join("secret").exists());
+}
+
+// ---------------------------------------------------------------------------
+// past the workspace, in full access
+// ---------------------------------------------------------------------------
+
+const MODES: [PermissionMode; 3] = [
+    PermissionMode::Ask,
+    PermissionMode::Auto,
+    PermissionMode::Yolo,
+];
+
+/// A home directory with the workspace, `home/work`, inside it, and files on
+/// both sides of the workspace's edge.
+fn at_home() -> Tree {
+    let tree = Tree::new();
+    tree.write("home/work/inside.txt", "inside\n");
+    tree.write("home/notes.txt", "one\n");
+    tree.write("else/where.txt", "elsewhere\n");
+    tree
+}
+
+/// A context working in `home/work` whose home directory is `home`.
+fn working(tree: &Tree, session: PermissionSession) -> ToolContext {
+    ToolContext::new(AccessScope::primary_only(tree.root().join("home/work")).expect("a root"))
+        .with_permissions(session)
+        .with_skills(None, Some(tree.root().join("home")))
+}
+
+/// Each way to write `home/notes.txt` from the workspace.
+fn spellings(tree: &Tree) -> [String; 4] {
+    [
+        tree.root().join("home/notes.txt").display().to_string(),
+        "~/notes.txt".to_string(),
+        "../notes.txt".to_string(),
+        tree.root()
+            .join("else/../home/work/../notes.txt")
+            .display()
+            .to_string(),
+    ]
+}
+
+#[test]
+fn full_access_opens_absolute_home_and_parent_paths_with_every_file_tool() {
+    for spelling in 0..4 {
+        let tree = at_home();
+        let path = &spellings(&tree)[spelling];
+        let context = working(&tree, session(PermissionMode::Yolo));
+        assert!(read_whole(&context, path).contains("one"), "{path}");
+        // The read is the proof the change rests on, whatever spelled either.
+        succeeds(
+            &context,
+            "edit_file",
+            json!({ "path": path, "old_string": "one", "new_string": "two" }),
+        );
+        assert_eq!(tree.read("home/notes.txt"), "two\n", "{path}");
+    }
+
+    let tree = at_home();
+    let context = working(&tree, session(PermissionMode::Yolo));
+    let notes = tree.root().join("home/notes.txt").display().to_string();
+    for path in ["~", "..", "~/", "../../home"] {
+        let listed = succeeds(&context, "list_files", json!({ "path": path }));
+        assert!(listed.contains("- notes.txt"), "{path}: {listed}");
+        let found = succeeds(
+            &context,
+            "glob_files",
+            json!({ "pattern": "notes.*", "path": path }),
+        );
+        assert!(found.contains(&notes), "{path}: {found}");
+        let searched = succeeds(
+            &context,
+            "grep_files",
+            json!({ "pattern": "one", "path": path }),
+        );
+        assert!(searched.contains(&notes), "{path}: {searched}");
+    }
+    succeeds(
+        &context,
+        "write_file",
+        json!({ "path": "../made/deep/new.txt", "content": "new\n" }),
+    );
+    assert_eq!(tree.read("home/made/deep/new.txt"), "new\n");
+    succeeds(&context, "create_folder", json!({ "path": "~/folder" }));
+    assert!(tree.root().join("home/folder").is_dir());
+    // A `..` that comes back inside is the workspace's own file.
+    let said = succeeds(
+        &context,
+        "write_file",
+        json!({ "path": "../work/back.txt", "content": "back\n" }),
+    );
+    assert!(said.starts_with("wrote back.txt"), "{said}");
+    assert_eq!(tree.read("home/work/back.txt"), "back\n");
+}
+
+#[test]
+fn ask_and_auto_refuse_every_path_outside_the_workspace_and_say_what_opens_it() {
+    let tree = at_home();
+    for mode in [PermissionMode::Ask, PermissionMode::Auto] {
+        // A person who says yes to everything, and a rule that allows all of
+        // it, open nothing: the bound is the workspace and not a question.
+        let prompter = ScriptedPrompter::new(vec![ApprovalAnswer::Always; 64]);
+        let context = working(
+            &tree,
+            session(mode)
+                .with_rules(table(&[("*", "*", RuleAction::Allow)]))
+                .with_prompter(Box::new(prompter.clone())),
+        );
+        let missing = ["~/absent.txt".to_string(), "../absent.txt".to_string()];
+        for path in spellings(&tree).into_iter().chain(missing) {
+            for (tool, input) in [
+                ("read_file", json!({ "path": path })),
+                ("list_files", json!({ "path": path })),
+                ("glob_files", json!({ "pattern": "*", "path": path })),
+                ("grep_files", json!({ "pattern": "one", "path": path })),
+                ("write_file", json!({ "path": path, "content": "x" })),
+                (
+                    "edit_file",
+                    json!({ "path": path, "old_string": "absent", "new_string": "x" }),
+                ),
+                ("create_folder", json!({ "path": path })),
+            ] {
+                let refused = fails(&context, tool, input);
+                assert!(
+                    refused.contains("outside the") && refused.contains(&path),
+                    "{mode:?} {tool} {path}: {refused}"
+                );
+                for way in ["/workspace add", "--add-dir", "full access"] {
+                    assert!(refused.contains(way), "{mode:?} {tool} {path}: {refused}");
+                }
+            }
+        }
+        assert!(prompter.asked().is_empty(), "{:?}", prompter.asked());
+        assert_eq!(tree.read("home/notes.txt"), "one\n");
+        // Written through the home directory, a file of the workspace is one.
+        assert!(read_whole(&context, "~/work/inside.txt").contains("inside"));
+        // An added root is not outside.
+        let added = ToolContext::new(
+            AccessScope::new(tree.root().join("home/work"), [tree.root().join("else")])
+                .expect("two roots"),
+        )
+        .with_permissions(session(mode))
+        .with_skills(None, Some(tree.root().join("home")));
+        let elsewhere = tree.root().join("else/where.txt").display().to_string();
+        assert!(read_whole(&added, &elsewhere).contains("elsewhere"));
+    }
+}
+
+#[test]
+fn an_explicit_deny_rule_holds_for_the_file_tools_in_every_mode_however_the_path_is_written() {
+    let tree = at_home();
+    tree.write("home/work/secret/key.txt", "one\n");
+    symlink(tree.root().join("home"), tree.root().join("alias")).expect("a link to the home");
+    let absolute = |path: &str| tree.root().join(path).display().to_string();
+    let aliased = absolute("alias/notes.txt");
+    let outside: Vec<String> = spellings(&tree)
+        .into_iter()
+        .chain([aliased.clone()])
+        .collect();
+    let notes = absolute("home/notes.txt");
+    let home = absolute("home/*");
+    // The file as it is, everything in its directory, and the way it was
+    // written: a rule about any of them is about it.
+    for (pattern, paths) in [
+        (&notes, &outside[..]),
+        (&home, &outside[..]),
+        (&aliased, std::slice::from_ref(&aliased)),
+    ] {
+        for path in paths {
+            let full = |category| {
+                working(
+                    &tree,
+                    session(PermissionMode::Yolo).with_rules(table(&[(
+                        category,
+                        pattern,
+                        RuleAction::Deny,
+                    )])),
+                )
+            };
+            let denied = |refused: ToolResult| {
+                assert_eq!(refused.outcome, Outcome::Denied, "{pattern} {path}");
+                assert!(
+                    refused
+                        .output
+                        .contains("a configured permission rule denies"),
+                    "{pattern} {path}: {}",
+                    refused.output
+                );
+            };
+            denied(call(&full("read"), "read_file", json!({ "path": path })));
+            denied(call(&full("glob"), "list_files", json!({ "path": path })));
+            let context = full("edit");
+            read_whole(&context, path);
+            denied(call(
+                &context,
+                "write_file",
+                json!({ "path": path, "content": "x" }),
+            ));
+        }
+    }
+    assert_eq!(tree.read("home/notes.txt"), "one\n");
+
+    // Inside the workspace too, and in every mode.
+    for mode in MODES {
+        let context = working(
+            &tree,
+            session(mode).with_rules(table(&[
+                ("read", "secret/*", RuleAction::Deny),
+                ("edit", "secret/*", RuleAction::Deny),
+            ])),
+        );
+        for (tool, input) in [
+            ("read_file", json!({ "path": "secret/key.txt" })),
+            ("create_folder", json!({ "path": "secret/made" })),
+            (
+                "write_file",
+                json!({ "path": "secret/new.txt", "content": "x" }),
+            ),
+        ] {
+            let refused = call(&context, tool, input);
+            assert_eq!(refused.outcome, Outcome::Denied, "{mode:?} {tool}");
+        }
+    }
+    // Full access still asks nobody because a rule says to ask, and a command
+    // is the terminal's, whose rules it reads past.
+    let prompter = ScriptedPrompter::new(Vec::new());
+    let context = working(
+        &tree,
+        session(PermissionMode::Yolo)
+            .with_rules(table(&[
+                ("*", "*", RuleAction::Ask),
+                ("bash", "*", RuleAction::Deny),
+            ]))
+            .with_prompter(Box::new(prompter.clone())),
+    );
+    assert!(read_whole(&context, "~/notes.txt").contains("one"));
+    succeeds(
+        &context,
+        "terminal",
+        json!({ "action": "exec", "command": "pwd" }),
+    );
+    assert!(prompter.asked().is_empty());
+}
+
+#[test]
+fn a_remembered_deny_holds_in_full_access_and_a_store_that_does_not_read_stops_nothing_there() {
+    let tree = Tree::new();
+    tree.write("notes.txt", "one\n");
+    let store = TempDir::new().unwrap();
+    let rules = store.path().join("permissions.json");
+    let read = json!({ "path": "notes.txt" });
+    remember(&tree, &rules, Decision::Deny, "read_file", read.clone());
+    let full = remembering(&tree, PermissionMode::Yolo, &rules);
+    let refused = call(&full, "read_file", read.clone());
+    assert_eq!(refused.outcome, Outcome::Denied, "{}", refused.output);
+    assert!(
+        refused
+            .output
+            .contains("a saved-session permission rule denies"),
+        "{}",
+        refused.output
+    );
+    fs::write(&rules, "{broken").unwrap();
+    assert!(call(&full, "read_file", read).ok);
+}
+
+#[test]
+fn a_change_outside_the_workspace_is_held_to_every_structural_rule_of_one_inside() {
+    let tree = at_home();
+    let full = || working(&tree, session(PermissionMode::Yolo));
+    let path = |path: &str| tree.root().join(path).display().to_string();
+
+    // Unread, and changed since it was read.
+    let context = full();
+    let refused = fails(
+        &context,
+        "write_file",
+        json!({ "path": "~/notes.txt", "content": "x\n" }),
+    );
+    assert!(refused.contains("has not read it"), "{refused}");
+    read_whole(&context, "../notes.txt");
+    tree.write("home/notes.txt", "the person's\n");
+    let refused = fails(
+        &context,
+        "write_file",
+        json!({ "path": "~/notes.txt", "content": "x\n" }),
+    );
+    assert!(refused.contains("read it again first"), "{refused}");
+
+    // A link where the file should be is not written through. A link on the
+    // way there is resolved once, and the path says where it led.
+    symlink(
+        tree.root().join("else/where.txt"),
+        tree.root().join("home/link.txt"),
+    )
+    .unwrap();
+    symlink(tree.root().join("else"), tree.root().join("home/alias")).unwrap();
+    let refused = fails(
+        &full(),
+        "write_file",
+        json!({ "path": "~/link.txt", "content": "x\n" }),
+    );
+    assert!(refused.contains("symbolic link"), "{refused}");
+    assert_eq!(tree.read("else/where.txt"), "elsewhere\n");
+    let said = succeeds(
+        &full(),
+        "write_file",
+        json!({ "path": "~/alias/new.txt", "content": "x\n" }),
+    );
+    assert!(said.contains(&path("else/new.txt")), "{said}");
+
+    // The directories no mode writes.
+    tree.mkdir("home/repo/.git");
+    for protected in [
+        "~/repo/.git/config",
+        "~/.xfx/history.jsonl",
+        "~/repo/.xfx/settings.json",
+    ] {
+        let refused = fails(
+            &full(),
+            "write_file",
+            json!({ "path": protected, "content": "x\n" }),
+        );
+        assert!(
+            refused.contains("the file tools never change it in any permission mode"),
+            "{protected}: {refused}"
+        );
+    }
+    // Neither the file system's root nor a path that ends in `..` is a file.
+    for wrong in ["/", "~/else/.."] {
+        fails(
+            &full(),
+            "write_file",
+            json!({ "path": wrong, "content": "x" }),
+        );
+    }
+}
+
+#[test]
+fn a_path_outside_the_workspace_swapped_after_it_was_admitted_is_not_followed() {
+    // The file itself replaced: refused, and the authority is spent.
+    let tree = at_home();
+    let root = tree.root().to_path_buf();
+    let context = working(&tree, session(PermissionMode::Yolo)).with_race_interlude(Arc::new({
+        let root = root.clone();
+        move || {
+            fs::remove_file(root.join("home/notes.txt")).expect("remove");
+            symlink(root.join("else/where.txt"), root.join("home/notes.txt")).expect("link");
+        }
+    }));
+    read_whole(&context, "~/notes.txt");
+    let result = call(
+        &context,
+        "edit_file",
+        json!({ "path": "~/notes.txt", "old_string": "one", "new_string": "two" }),
+    );
+    assert!(!result.ok && result.fatal, "{result:?}");
+    assert_eq!(tree.read("else/where.txt"), "elsewhere\n");
+
+    // Its directory replaced by a link to another: the change lands in the
+    // directory that was admitted, or nowhere, and never past the link.
+    let tree = at_home();
+    let root = tree.root().to_path_buf();
+    tree.write("home/dir/where.txt", "one\n");
+    let context = working(&tree, session(PermissionMode::Yolo)).with_race_interlude(Arc::new({
+        let root = root.clone();
+        move || {
+            fs::rename(root.join("home/dir"), root.join("home/moved")).expect("move");
+            symlink(root.join("else"), root.join("home/dir")).expect("link");
+        }
+    }));
+    read_whole(&context, "~/dir/where.txt");
+    call(
+        &context,
+        "edit_file",
+        json!({ "path": "~/dir/where.txt", "old_string": "one", "new_string": "two" }),
+    );
+    assert_eq!(tree.read("else/where.txt"), "elsewhere\n");
+}
+
+#[test]
+fn a_missing_file_outside_the_workspace_is_answered_with_no_name_in_any_mode() {
+    // As upstream's, which looks beside a missing file of the workspace alone
+    // (`parseAbsentLeafRequest`, `vercel-labs/fx@v0.0.21
+    // src/core/tooling/read_file_suggestions.zig`).
+    let tree = at_home();
+    for path in ["~/note.txt", "../note.txt"] {
+        for (mode, said) in [
+            (PermissionMode::Yolo, format!("Path not found: {path}")),
+            (
+                PermissionMode::Ask,
+                format!("Path is outside the workspace: {path}. To open it, "),
+            ),
+            (
+                PermissionMode::Auto,
+                format!("Path is outside the workspace: {path}. To open it, "),
+            ),
+        ] {
+            let refused = fails(
+                &working(&tree, session(mode)),
+                "read_file",
+                json!({ "path": path }),
+            );
+            assert!(refused.starts_with(&said), "{mode:?}: {refused}");
+            assert!(!refused.contains("notes"), "{mode:?}: {refused}");
+        }
+    }
+}
+
+#[test]
+fn a_file_below_a_folder_that_may_be_searched_and_not_listed_opens_in_full_access() {
+    // `/home` is `rwx--x--x` on many shared machines.
+    let tree = at_home();
+    tree.write("home/shut/open/a.txt", "one\n");
+    let shut = tree.root().join("home/shut");
+    fs::set_permissions(&shut, fs::Permissions::from_mode(0o311)).expect("chmod");
+    let context = working(&tree, session(PermissionMode::Yolo));
+    read_whole(&context, "~/shut/open/a.txt");
+    succeeds(
+        &context,
+        "write_file",
+        json!({ "path": "~/shut/open/a.txt", "content": "two\n" }),
+    );
+    fs::set_permissions(&shut, fs::Permissions::from_mode(0o755)).expect("chmod back");
+    assert_eq!(tree.read("home/shut/open/a.txt"), "two\n");
+}
+
+/// The environment of the running xfx holds the credential no command it runs
+/// is handed; Linux shows it as a file.
+#[cfg(target_os = "linux")]
+#[test]
+fn full_access_does_not_open_the_running_xfx_under_proc() {
+    let tree = at_home();
+    let context = working(&tree, session(PermissionMode::Yolo));
+    let pid = std::process::id();
+    let thread = fs::read_link("/proc/thread-self").expect("a thread");
+    let thread = thread.file_name().unwrap().to_str().unwrap().to_string();
+    for path in [
+        "/proc/self/environ".to_string(),
+        "/proc/thread-self/environ".to_string(),
+        format!("/proc/{pid}/environ"),
+        format!("/proc/{thread}/environ"),
+    ] {
+        let refused = fails(&context, "read_file", json!({ "path": path }));
+        assert!(refused.contains("running xfx itself"), "{path}: {refused}");
+    }
+    let found = call(
+        &context,
+        "glob_files",
+        json!({ "pattern": "environ", "path": "/proc" }),
+    );
+    assert!(
+        !found.output.contains(&format!("/proc/{pid}/")),
+        "{}",
+        found.output
+    );
+}
+
+/// An empty optional path is the workspace, as upstream reads it
+/// (`vercel-labs/fx@v0.0.21 src/tools/filesystem/glob_files.zig:56`,
+/// `grep_files.zig:110`, and its `list_files` while it had one).
+#[test]
+fn an_empty_optional_path_is_the_workspace_under_the_same_rules_and_key_as_a_dot() {
+    let tree = Tree::new();
+    tree.write("a.txt", "needle\n");
+    for (tool, category, with) in [
+        ("list_files", "glob", json!({})),
+        ("glob_files", "glob", json!({ "pattern": "*.txt" })),
+        ("grep_files", "grep", json!({ "pattern": "needle" })),
+    ] {
+        let at = |path: &str| {
+            let mut input = with.clone();
+            input["path"] = json!(path);
+            input
+        };
+        let plain = context(&tree, PermissionMode::Ask);
+        let empty = succeeds(&plain, tool, at(""));
+        assert!(empty.contains("a.txt"), "{tool}: {empty}");
+        assert_eq!(empty, succeeds(&plain, tool, at(".")), "{tool}");
+        let key = |path: &str| {
+            xfx::tools::prepare_rule_action(tool, &at(path), &plain)
+                .expect("prepared")
+                .key
+        };
+        assert_eq!(key(""), key("."), "{tool}");
+        for mode in MODES {
+            let denied = ruled(&tree, mode, &[(category, ".", RuleAction::Deny)]);
+            for path in ["", "."] {
+                assert_eq!(
+                    call(&denied, tool, at(path)).outcome,
+                    Outcome::Denied,
+                    "{tool} {mode:?} {path:?}"
+                );
+            }
+        }
+        // Blank is not empty, and is refused as before.
+        assert!(fails(&plain, tool, at("  ")).contains("must not be empty"));
+    }
+    let full = context(&tree, PermissionMode::Yolo);
+    for (tool, input) in [
+        ("read_file", json!({ "path": "" })),
+        ("write_file", json!({ "path": "", "content": "x" })),
+        (
+            "edit_file",
+            json!({ "path": "", "old_string": "a", "new_string": "b" }),
+        ),
+        ("create_folder", json!({ "path": "" })),
+    ] {
+        assert!(
+            fails(&full, tool, input).contains("must not be empty"),
+            "{tool}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// xfx's own control files
+// ---------------------------------------------------------------------------
+
+/// `at_home`, with a profile that holds each control file.
+fn with_profile() -> Tree {
+    let tree = at_home();
+    tree.write("home/.xfx/settings.json", "{\"theme\":\"dark\"}\n");
+    tree.write("home/.xfx/mcp.json", "{\"mcpServers\":{}}\n");
+    tree.write("home/.xfx/sessions/s1/permissions.json", "{}\n");
+    tree.write("home/work/.xfx.json", "{}\n");
+    tree.write("home/work/.mcp.json", "{}\n");
+    tree
+}
+
+/// `working`, with someone to ask.
+fn asked_at(
+    tree: &Tree,
+    mode: PermissionMode,
+    rows: &[(&str, &str, RuleAction)],
+    answers: Vec<ApprovalAnswer>,
+) -> (ToolContext, ScriptedPrompter) {
+    let prompter = ScriptedPrompter::new(answers);
+    let context = working(
+        tree,
+        session(mode)
+            .with_rules(table(rows))
+            .with_prompter(Box::new(prompter.clone())),
+    );
+    (context, prompter)
+}
+
+#[test]
+fn a_change_to_a_control_file_asks_the_person_in_every_mode_and_no_yes_outlives_it() {
+    let allow = [("*", "*", RuleAction::Allow)];
+    for (mode, files) in [
+        (PermissionMode::Ask, &[".xfx.json", ".mcp.json"][..]),
+        (PermissionMode::Auto, &[".xfx.json", ".mcp.json"][..]),
+        (
+            PermissionMode::Yolo,
+            &[
+                ".xfx.json",
+                ".mcp.json",
+                "~/.xfx/settings.json",
+                "~/.xfx/mcp.json",
+                "../.xfx/settings.json",
+            ][..],
+        ),
+    ] {
+        for file in files {
+            let tree = with_profile();
+            // Nobody to ask: refused, whatever a rule says, and the words say
+            // whose it is to make.
+            let alone = working(&tree, session(mode).with_rules(table(&allow)));
+            read_whole(&alone, file);
+            let change = |content: &str| json!({ "path": file, "content": content });
+            let refused = call(&alone, "write_file", change("{\"a\":1}\n"));
+            assert_eq!(refused.outcome, Outcome::Denied, "{mode:?} {file}");
+            assert!(
+                refused.output.contains("only the user can allow")
+                    && refused.output.contains("in every permission mode"),
+                "{mode:?} {file}: {}",
+                refused.output
+            );
+
+            // "Always" is a yes to this change; the next one asks again.
+            let (context, prompter) = asked_at(
+                &tree,
+                mode,
+                &allow,
+                vec![ApprovalAnswer::Always, ApprovalAnswer::Deny],
+            );
+            read_whole(&context, file);
+            succeeds(&context, "write_file", change("{\"a\":1}\n"));
+            let question = prompter.last().expect("the person was asked");
+            assert!(
+                question
+                    .always_scope
+                    .starts_with("allow this change and no other"),
+                "{}",
+                question.always_scope
+            );
+            assert!(context.permissions().grants().is_empty(), "{mode:?} {file}");
+            read_whole(&context, file);
+            fails(
+                &context,
+                "edit_file",
+                json!({ "path": file, "old_string": "1", "new_string": "2" }),
+            );
+            assert_eq!(prompter.asked().len(), 2, "{mode:?} {file}");
+
+            // A deny is not a question.
+            let (denied, prompter) = asked_at(
+                &tree,
+                mode,
+                &[("edit", "*", RuleAction::Deny)],
+                vec![ApprovalAnswer::Once],
+            );
+            read_whole(&denied, file);
+            fails(&denied, "write_file", change("{}\n"));
+            assert!(prompter.asked().is_empty(), "{mode:?} {file}");
+        }
+    }
+}
+
+#[test]
+fn a_control_file_is_asked_about_however_its_path_is_written() {
+    let refused = |tree: &Tree, path: &str| {
+        let context = working(tree, session(PermissionMode::Yolo));
+        let read = call(&context, "read_file", json!({ "path": path }));
+        let result = call(
+            &context,
+            "write_file",
+            json!({ "path": path, "content": "{\"planted\":1}\n" }),
+        );
+        assert!(
+            result.outcome == Outcome::Denied && result.output.contains("only the user can allow"),
+            "{path}: {read:?} {}",
+            result.output
+        );
+    };
+    let tree = with_profile();
+    let at = |path: &str| tree.root().join(path).display().to_string();
+    // `..`, an alias of the folder above, and macOS's two names for one path.
+    symlink(tree.root().join("home"), tree.root().join("alias")).expect("a link");
+    refused(&tree, "../../home/.xfx/settings.json");
+    refused(&tree, &at("alias/.xfx/mcp.json"));
+    refused(&tree, &at("alias/work/.mcp.json"));
+    let private = at("home/.xfx/settings.json");
+    if let Some(short) = private.strip_prefix("/private") {
+        refused(&tree, short);
+    }
+    // Another case of one that is not there yet, which would make it.
+    let bare = at_home();
+    if ignores_case(&bare) {
+        for path in [
+            "~/.xfx/SETTINGS.JSON",
+            "~/.XFX/mcp.json",
+            ".MCP.json",
+            ".XFX.json",
+        ] {
+            refused(&bare, path);
+        }
+        bare.mkdir("home/.xfx");
+        refused(&bare, "~/.XFX/Mcp.json");
+    }
+    // A hard link to one, and a new project's in any folder.
+    fs::hard_link(
+        tree.root().join("home/.xfx/settings.json"),
+        tree.root().join("home/work/plain.json"),
+    )
+    .expect("a hard link");
+    refused(&tree, "plain.json");
+    refused(&tree, "~/other/.mcp.json");
+
+    // A dotfiles setup: the file a control file links to is that file, there
+    // yet or not, and a store of approvals under another name is one too.
+    let tree = at_home();
+    tree.write("home/dotfiles/xfx.json", "{}\n");
+    tree.mkdir("home/.xfx");
+    tree.mkdir("home/dotfiles/kept");
+    for (to, from) in [
+        ("home/dotfiles/xfx.json", "home/.xfx/settings.json"),
+        ("home/dotfiles/servers.json", "home/.xfx/mcp.json"),
+        ("home/dotfiles/kept", "home/.xfx/sessions"),
+    ] {
+        symlink(tree.root().join(to), tree.root().join(from)).expect("a link");
+    }
+    refused(&tree, "~/dotfiles/xfx.json");
+    refused(&tree, "~/dotfiles/servers.json");
+    refused(&tree, "~/dotfiles/kept/s1/permissions.json");
+    // What is beside them is not.
+    succeeds(
+        &working(&tree, session(PermissionMode::Yolo)),
+        "write_file",
+        json!({ "path": "~/dotfiles/zshrc", "content": "x\n" }),
+    );
+    // Nor is another `settings.json`, or a profile nobody is home to.
+    succeeds(
+        &working(&tree, session(PermissionMode::Yolo)),
+        "write_file",
+        json!({ "path": "settings.json", "content": "x\n" }),
+    );
+}
+
+#[test]
+fn while_a_control_file_cannot_be_looked_at_every_change_asks() {
+    let tree = with_profile();
+    let sealed = tree.mkdir("home/sealed");
+    fs::remove_file(tree.root().join("home/.xfx/mcp.json")).expect("remove");
+    symlink(
+        sealed.join("in/mcp.json"),
+        tree.root().join("home/.xfx/mcp.json"),
+    )
+    .expect("a link");
+    fs::set_permissions(&sealed, fs::Permissions::from_mode(0o000)).expect("chmod");
+    let root = fs::read_dir(&sealed).is_ok();
+    let result = call(
+        &working(&tree, session(PermissionMode::Yolo)),
+        "write_file",
+        json!({ "path": "new.txt", "content": "x\n" }),
+    );
+    fs::set_permissions(&sealed, fs::Permissions::from_mode(0o755)).expect("chmod back");
+    if !root {
+        assert_eq!(result.outcome, Outcome::Denied, "{}", result.output);
+        assert!(
+            result.output.contains("could not check"),
+            "{}",
+            result.output
+        );
+    }
 }

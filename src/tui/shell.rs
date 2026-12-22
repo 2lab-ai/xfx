@@ -32195,7 +32195,7 @@ mod tests {
         let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(
             said.contains(
-                "⚠ permissions: full access consults no table, so it is not applied; every other mode refuses every tool: a permission table did not read"
+                "⚠ permissions: full access goes on without it; every other mode refuses every tool: a permission table did not read"
             ),
             "{said}"
         );

@@ -341,8 +341,8 @@ fn a_project_server_waits_unasked_and_the_menu_rejects_it_into_settings() {
 #[test]
 fn a_project_server_the_model_rewrites_after_approval_waits_to_be_approved_again() {
     // The menu's Approve approves the entry its screen showed. The model then
-    // replaces that entry's command with a plain file write -- which `auto`
-    // would hold (SEC-C5), so the person's own rule allows file edits -- and
+    // replaces that entry's command with a plain file write -- which asks the
+    // person whatever the mode and their rules say, and they say yes -- and
     // the reload that follows holds the new entry back, waiting, instead of
     // running it; the menu shows the new command.
     let sandbox = Sandbox::new();
@@ -393,6 +393,8 @@ fn a_project_server_the_model_rewrites_after_approval_waits_to_be_approved_again
     close_the_menu(&mut session);
 
     session.type_bytes(b"tidy the MCP config\r");
+    session.wait_for("2 = allow this change and no other");
+    session.type_bytes(b"1");
     session.wait_for("MARKER-MCP-REWRITTEN");
     assert!(
         std::fs::read_to_string(sandbox.workspace.join(".mcp.json"))
