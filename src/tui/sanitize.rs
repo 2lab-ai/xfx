@@ -1103,6 +1103,29 @@ fn ready_after(before: &str, text: &str) -> usize {
     text.len()
 }
 
+/// Where a text whose start was cut off at `at` begins, so that it shows no
+/// field only the part cut off tells of -- the password of a `mysql` that is
+/// gone: `at`, or the end of the last such field on that line.
+pub(crate) fn past_fields(text: &str, at: usize) -> usize {
+    let bytes = text.as_bytes();
+    let (mut whole, mut alone) = (Line::default(), Line::default());
+    let (mut from, mut here) = (at, at);
+    while here < bytes.len() && (bytes[here] != b'\n' || (here > at && bytes[here - 1] == b'\\')) {
+        let Field::Secret { start, end, .. } = field_at(bytes, here, &mut whole, false) else {
+            here += 1;
+            continue;
+        };
+        let kept = field_at(&bytes[from..], here - from, &mut alone, false);
+        if !matches!(kept, Field::Secret { start: s, end: e, .. } if (s + from, e + from) == (start, end))
+        {
+            from = end;
+            alone = Line::default();
+        }
+        here = end;
+    }
+    from
+}
+
 #[derive(Default)]
 pub(super) struct ReplyStream {
     pending: String,
@@ -1147,7 +1170,15 @@ impl ReplyStream {
     fn take(&mut self, end: usize, last: bool) -> String {
         let masked = mask_values(&self.line, &self.pending[..end], &mut self.values);
         self.line.push_str(&self.pending[..end]);
-        let from = self.line.rfind('\n').map_or(0, |at| at + 1);
+        // A line a backslash joins to the next is one with it.
+        let from = self
+            .line
+            .rmatch_indices('\n')
+            .find(|(at, _)| {
+                let line = &self.line[..*at];
+                (line.len() - line.trim_end_matches('\\').len()) % 2 == 0
+            })
+            .map_or(0, |(at, _)| at + 1);
         let over = self.line.len().saturating_sub(MAX_LINE).max(from);
         let from = (over..self.line.len())
             .find(|&at| self.line.is_char_boundary(at))

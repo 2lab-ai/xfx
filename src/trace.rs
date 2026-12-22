@@ -1711,7 +1711,8 @@ impl Line {
     /// What is on the line before `at`, inside the string open there.
     fn before<'t>(&self, text: &'t [u8], at: usize) -> &'t [u8] {
         let from = self.open.last().map_or(self.start, |(_, from)| *from);
-        text[from.max(self.start).max(at.saturating_sub(LINE_REACH))..at].trim_ascii()
+        let from = from.max(self.start).max(at.saturating_sub(LINE_REACH));
+        text[blanks(text, from, false).min(at)..at].trim_ascii_end()
     }
 }
 
@@ -1765,8 +1766,12 @@ pub(crate) fn field_at(text: &[u8], at: usize, line: &mut Line, fields: bool) ->
             line.to(text, at);
             let command = &text[line.command.max(at.saturating_sub(LINE_REACH))..at];
             let client = |name: &[u8]| {
-                memchr::memmem::find_iter(command, name)
-                    .any(|index| index == 0 || !is_token_byte(command[index - 1]))
+                memchr::memmem::find_iter(command, name).any(|index| {
+                    // A JSON string's tab before it is no letter of it.
+                    index == 0
+                        || !is_token_byte(command[index - 1])
+                        || (index > 1 && command[index - 2] == b'\\')
+                })
             };
             if !(client(b"mysql") || client(b"mariadb")) {
                 Field::None

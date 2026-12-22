@@ -175,6 +175,8 @@ fn tail_start(tail: &[u8]) -> usize {
         // Nothing this long is a secret: a quote or a key block nobody closed.
         .or_else(|| lines.next())
         .unwrap_or(2 * before);
+    // Nor before a secret that what is left out names.
+    let start = sanitize::past_fields(&text, start);
     // Not inside a character, or a colour whose letter would then stand
     // against the word after it.
     let inside = |at: &usize| {

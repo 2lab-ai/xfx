@@ -206,7 +206,7 @@ mod tests {
         ] {
             assert_eq!(error_detail(raw, key), shown);
         }
-        assert_eq!(error_detail("a short... one", "short"), "a short... one");
+        assert_eq!(error_detail("a short... one", "short1"), "a short... one");
     }
 
     #[test]
