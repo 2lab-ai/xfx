@@ -1304,7 +1304,8 @@ mod tests {
             key_help(38),
             "\u{2191}\u{2193} navigate  enter use  esc close"
         );
-        assert_eq!(key_help(20), "\u{2191}\u{2193} move  enter  esc");
+        assert_eq!(key_help(23), "\u{2191}\u{2193} move  enter use  esc");
+        assert_eq!(key_help(20), "enter use  esc close");
         assert_eq!(key_help(12), "enter esc");
         for cols in 9..60 {
             assert!(cells(key_help(cols)) <= usize::from(cols), "{cols}");

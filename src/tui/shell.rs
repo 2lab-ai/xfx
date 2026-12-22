@@ -5664,42 +5664,13 @@ impl Shell {
         self.full.is_open() && matches!(action, Action::ControlJ | Action::ControlK)
     }
 
-    /// `C-j` the composer takes: fx's `insert_newline`
-    /// (`app_input_runtime.zig:513-521@481104fd`). Nothing while `/skills`'
-    /// menu, `/model`'s menu or the session picker is up (`:514`); otherwise
-    /// a line break, which closes `/fork`'s and `/effort`'s menus as any edit
-    /// does ([`Self::amended`]). It syncs no catalog menu, so the catalog and
-    /// the settings menu keep their marks over the search it changed.
-    ///
-    /// What reaches here with a menu up: under the full transcript, any
-    /// ([`Self::composer_control`]); with the screen closed, two -- the
-    /// settings menu over a search that lists nothing, whose move goes on
-    /// as fx's does when `Menu.move` answers `false` (`super::settings`,
-    /// PAGE-KEYS-SETTINGS-COLUMN), so its `keep` is for that too; and a `$`
-    /// menu that shows nothing, which fx's composer gives the same line
-    /// break. The help catalog, the settings menu over a list, `/model`'s
-    /// menu and its inline column, the session picker, `/fork`'s and
-    /// `/effort`'s menus and a shown skills menu take `C-j` themselves with
-    /// the screen closed. Alt-Enter's `InsertNewline` is
-    /// still `type_character('\n')` over them (INSERT-NEWLINE-MENUS).
+    /// `C-j` and Alt-Enter the composer takes: fx's `insert_newline`, a line
+    /// break in the draft -- and nothing while a menu searches with the
+    /// composer, whose search it would break (`activeNewlineGuardMenuName`,
+    /// `app_input_runtime.zig` v0.0.21).
     fn composer_newline(&mut self) {
-        let held = self
-            .skills_menu
-            .as_ref()
-            .is_some_and(|menu| !menu.origin().is_mention())
-            || self.model_menu.is_some()
-            || self.sessions.is_some();
-        if held {
-            return;
-        }
-        let catalog = self.help_menu.as_ref().map(HelpMenu::mark);
-        let settings = self.settings_menu.as_ref().map(SettingsMenu::mark);
-        self.type_character('\n');
-        if let (Some(menu), Some(mark)) = (self.help_menu.as_mut(), catalog) {
-            menu.keep(mark);
-        }
-        if let (Some(menu), Some(mark)) = (self.settings_menu.as_mut(), settings) {
-            menu.keep(mark);
+        if !self.composer_searched() {
+            self.type_character('\n');
         }
     }
 
@@ -7543,14 +7514,20 @@ impl Shell {
         self.effort_menu = None;
         self.skills_menu = None;
         self.mcp_menu = None;
-        self.statusline_menu = None;
-        self.info_panel = None;
-        self.workspace_menu = None;
         self.close_usage();
         self.close_fork_menu();
         if searched && !self.give_back_draft() {
             self.clear_composer();
         }
+        self.close_panels();
+    }
+
+    /// Closes the panel that stands in the composer's place, whose row comes
+    /// back with what it held (`cancelCompactCommandMenu`).
+    fn close_panels(&mut self) {
+        self.statusline_menu = None;
+        self.info_panel = None;
+        self.workspace_menu = None;
         self.refit();
         self.render.request(Reason::Modal);
     }
@@ -7587,9 +7564,8 @@ impl Shell {
     /// takes only the Escape: its word is the draft's own.
     ///
     /// A key a menu takes is not the first of the two that leave xfx. fx lets
-    /// `/fork`'s list pass Ctrl-C and Ctrl-D on to its exit and its panels
-    /// take neither; here both close those too, so nobody has to know which
-    /// kind of menu they are in.
+    /// `/fork`'s list pass Ctrl-C and Ctrl-D on to its exit; here they close it
+    /// as they close every other menu.
     fn leave_menu(&mut self, action: Action) -> bool {
         let (escape, cancel) = match action {
             Action::Escape => (true, false),
@@ -7641,11 +7617,15 @@ impl Shell {
                 | Slot::Usage(_)
                 | Slot::Mcp(_)
                 | Slot::Effort(_)
-                | Slot::Fork(_)
-                | Slot::Statusline(_)
-                | Slot::Info(_)
-                | Slot::Workspace(_),
+                | Slot::Fork(_),
             ) => self.close_menus(),
+            // The panels stand in the composer's place and take neither
+            // Ctrl-C nor Ctrl-D.
+            Some(Slot::Statusline(_) | Slot::Info(_) | Slot::Workspace(_)) => {
+                if escape {
+                    self.close_panels();
+                }
+            }
             // Questions have keys of their own, and the lists under a word
             // being typed are views of the draft.
             Some(
@@ -8404,7 +8384,7 @@ impl Shell {
                     self.render.request(Reason::Modal);
                 }
             }
-            InfoAction::Close => self.close_menus(),
+            InfoAction::Close => self.close_panels(),
         }
         true
     }
@@ -13703,13 +13683,8 @@ impl Shell {
             }
             // **The one editing action that adds text**, so it goes the way a
             // typed character goes rather than the way the moves and the
-            // deletes do: through the budget. `C-j` is fx's `insert_newline`
-            // ([`Self::composer_newline`]): the same line break through the
-            // same budget, except that it adds nothing while `/skills`',
-            // `/model`'s or the session menu is up, and puts the catalog's
-            // and the settings menu's marks back after it.
-            Action::InsertNewline => self.type_character('\n'),
-            Action::ControlJ => self.composer_newline(),
+            // deletes do: through the budget.
+            Action::InsertNewline | Action::ControlJ => self.composer_newline(),
             // A backslash right before the caret is a line that goes on, not a
             // line to send (`app_input_runtime.zig:1612`): the Return turns it
             // into the line break, as one edit.
@@ -13724,9 +13699,7 @@ impl Shell {
             // While `C-p` has the composer lent to the catalog, the first
             // Ctrl-C backs out of that and gives the draft back
             // (`exitModelPickerShortcutIfActive`, `app_input_runtime.zig:1666-1676`).
-            Action::Cancel if self.lent_draft.is_some() => {
-                self.exit_model_shortcut();
-            }
+            Action::Cancel if self.exit_model_shortcut() => {}
             Action::Cancel => self.interrupt(now),
             // A lone Escape does nothing here; the second one inside its window
             // clears the composer at an idle prompt and stops the turn over
@@ -13805,9 +13778,7 @@ impl Shell {
             // While `C-p` has the composer lent, Ctrl-D backs out of that
             // rather than leaving from the empty composer the flow is using
             // (`handleSemanticCtrlD`, `app_input_runtime.zig:1745-1746`).
-            Action::Eof if self.lent_draft.is_some() => {
-                self.exit_model_shortcut();
-            }
+            Action::Eof if self.exit_model_shortcut() => {}
             Action::Eof => {
                 if self.editor.is_empty() {
                     if !self.activity.working() {
@@ -44639,7 +44610,9 @@ mod tests {
                 .and_then(HelpMenu::selected)
                 .map(|spec| spec.name)
         };
-        for (key, text) in [(0x0b, ""), (0x0a, "\n")] {
+        // Neither changes the search: a line break would break it
+        // (`activeNewlineGuardMenuName` v0.0.21).
+        for (key, text) in [(0x0b, ""), (0x0a, "")] {
             let mut shell = with_catalog(40, 120);
             shell.route_bytes(b"\x1b[B");
             assert_eq!(marked(&shell), Some("/clear"));
@@ -44648,10 +44621,18 @@ mod tests {
             assert_eq!(marked(&shell), Some("/clear"), "{key:#x} moved the mark");
             assert!(!shell.full.is_open(), "{key:#x}: the frame left it up");
         }
-        // The settings menu the same way: a catalog menu fx's line break
-        // leaves unsynced (it owns the byte, `app_input_runtime.zig:1610`,
-        // and is not one `:514` holds), so its mark stays where Down put it.
-        for (key, text) in [(0x0b, ""), (0x0a, "\n")] {
+        // The settings menu and `/effort`'s the same way.
+        for key in [0x0b, 0x0a] {
+            let root = tempfile::tempdir().expect("a root");
+            let mut effort = effort_shell(root.path());
+            effort.route_bytes(b"/effort\r\x1b[B");
+            let mark = effort.effort_menu.clone();
+            one_burst_with_ctrl_o(&mut effort, key);
+            assert_eq!(effort.effort_menu, mark, "/effort, {key:#x} moved the mark");
+            assert_eq!(effort.editor.text(), "", "/effort, {key:#x}");
+            assert!(!effort.full.is_open(), "/effort, {key:#x}: the screen stayed");
+        }
+        for (key, text) in [(0x0b, ""), (0x0a, "")] {
             let mut shell = shell(40, 120);
             shell.route_bytes(b"/settings\r\x1b[B\x1b[B");
             let mark = shell.settings_menu.as_ref().map(SettingsMenu::mark);
@@ -44801,29 +44782,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn c_j_and_c_k_in_ctrl_os_burst_over_effort_close_the_menu_and_the_screen_stays() {
-        // `/effort`'s menu the same way as `/fork`'s, on its own so that a
-        // break of `/effort`'s alone is seen failing here (CTRLO-OTHER-PICKERS
-        // round 3, opus NIT 2).
-        for (key, text) in [(0x0b, ""), (0x0a, "\n")] {
-            let root = tempfile::tempdir().expect("a root");
-            let mut effort = effort_shell(root.path());
-            effort.route_bytes(b"/effort\r\x1b[B");
-            assert!(effort.effort_menu.is_some());
-            one_burst_with_ctrl_o(&mut effort, key);
-            assert!(
-                effort.effort_menu.is_none(),
-                "/effort, {key:#x}: the menu stayed"
-            );
-            assert_eq!(effort.editor.text(), text, "/effort, {key:#x}");
-            assert!(
-                effort.full.is_open(),
-                "/effort, {key:#x}: the screen closed"
-            );
-        }
-    }
-
     // CTRLO-OTHER-PICKERS round 3. A catalog menu's mark across `C-j` in
     // Ctrl-O's burst with its window scrolled and the line break inside a
     // search word (gpt6 SHOULD 1), and `C-k` in the burst with text after the
@@ -44877,10 +44835,8 @@ mod tests {
     #[test]
     fn c_j_in_ctrl_os_burst_inside_a_search_word_keeps_a_scrolled_catalogs_mark_and_window() {
         // `e`, Home, `s`: the search `se` with the caret between the two
-        // letters, so C-j splits the word into `s` and `e` -- a different
-        // search (`helpCatalogSpecMatches`, `command_specs.zig:460`), which fx's
-        // line break syncs no menu to (`app_input_runtime.zig:513-521`): the
-        // mark and the window stay where they were, over what is listed now.
+        // letters, where a line break would make another search of it: the
+        // key does nothing there (`activeNewlineGuardMenuName` v0.0.21).
         let mut shell = with_catalog(16, 80);
         shell.route_bytes(b"e\x01s");
         assert_eq!(shell.editor.text(), "se");
@@ -44893,31 +44849,14 @@ mod tests {
         };
         let kept = scrolled_mark_at_the_windows_top(&mut shell, mark);
         one_burst_with_ctrl_o(&mut shell, 0x0a);
-        assert_eq!(shell.editor.text(), "s\ne");
+        assert_eq!(shell.editor.text(), "se");
         assert!(!shell.full.is_open(), "the frame left the transcript up");
         assert_eq!(mark(&shell), kept, "the mark or the window moved");
-        // Drawn from there: the marked command is the one at the kept index
-        // of what `s` and `e` list, and it is the window's first row.
-        let mut probe = HelpMenu::open("s\ne");
-        probe.keep((kept.0, 0));
-        let name = probe.selected().expect("a command").name;
-        let rows = menu_item_rows(&shell);
-        assert!(!rows.is_empty(), "no catalog rows in the band");
-        assert!(
-            rows[0].1,
-            "the window's first row is not the marked one: {rows:?}"
-        );
-        assert!(
-            rows[0].0.starts_with(name),
-            "the marked row is not {name}: {rows:?}"
-        );
     }
 
     #[test]
     fn c_j_in_ctrl_os_burst_inside_a_search_word_keeps_a_scrolled_settings_mark_and_window() {
-        // The settings menu the same way: its search's words are split at
-        // spaces, tabs and line breaks too (`super::settings`), and fx's line
-        // break leaves its mark and window where they were.
+        // The settings menu the same way.
         let mut shell = shell(16, 80);
         shell.route_bytes(b"/settings\r");
         assert!(shell.settings_menu.is_some(), "/settings opened no menu");
@@ -44932,15 +44871,9 @@ mod tests {
         };
         let kept = scrolled_mark_at_the_windows_top(&mut shell, mark);
         one_burst_with_ctrl_o(&mut shell, 0x0a);
-        assert_eq!(shell.editor.text(), "s\ne");
+        assert_eq!(shell.editor.text(), "se");
         assert!(!shell.full.is_open(), "the frame left the transcript up");
         assert_eq!(mark(&shell), kept, "the mark or the window moved");
-        let rows = menu_item_rows(&shell);
-        assert!(!rows.is_empty(), "no settings rows in the band");
-        assert!(
-            rows[0].1,
-            "the window's first row is not the marked one: {rows:?}"
-        );
     }
 
     #[test]
@@ -46396,7 +46329,7 @@ mod tests {
                     .and_then(|menu| menu.selected(&shell.settings_snapshot()))
             },
             false,
-            false,
+            true,
         );
         assert!(shell.settings_menu.is_some());
     }
@@ -46479,7 +46412,7 @@ mod tests {
                     .map(|spec| spec.name)
             },
             false,
-            false,
+            true,
         );
         let mut provider = shell(24, 120);
         provider.route_bytes(b"/provider ");
@@ -46505,8 +46438,8 @@ mod tests {
                     .as_ref()
                     .map(|menu| menu.selected().clone())
             },
-            true,
             false,
+            true,
         );
         // `/mcp`'s menu, the first list the check must come before: its own
         // handler takes every key while the full transcript covers it
@@ -46522,7 +46455,7 @@ mod tests {
             &mut mcp,
             &|shell: &Fixture| shell.mcp_menu.as_ref().map(|menu| menu.screen()),
             false,
-            false,
+            true,
         );
         runtime.shutdown();
         let mut fork = shell(24, 120);
@@ -54345,11 +54278,12 @@ mod tests {
     // `/usage` and `/credits`
     // -----------------------------------------------------------------------
 
-    /// The band's rows with every colour taken off.
+    /// The band's rows under the composer, with every colour taken off.
     fn usage_band(shell: &Fixture) -> Vec<String> {
         shell
             .band_rows()
             .iter()
+            .skip(1)
             .map(|row| colourless(row))
             .collect()
     }
@@ -54491,19 +54425,19 @@ mod tests {
     }
 
     #[test]
-    fn usage_opens_the_dashboard_in_place_of_the_composer_and_writes_nothing() {
-        // `new/nokey-40x120-open@481104fd`: no composer row, the dashboard
-        // between two rules, its key help on the hint row -- with xfx's own
-        // no-sign-in text.
+    fn usage_opens_the_dashboard_under_the_composer_and_writes_nothing() {
+        // `fx-p5-usage-nokey-40x120-open` v0.0.21: the composer, which is the
+        // search, the dashboard between two rules, its key help on the hint
+        // row -- with xfx's own no-sign-in text.
         let mut shell = shell(40, 120);
         shell.route_bytes(b"/usage\r");
         assert!(shell.document().is_empty(), "/usage wrote to the document");
         assert!(shell.usage_menu.is_some());
-        assert_eq!(shell.geometry.input_rows(), 0, "the composer kept its row");
+        assert_eq!(shell.geometry.input_rows(), 1, "the composer lost its row");
         assert_eq!(
             usage_band(&shell)[1..4],
             [
-                "usage: not signed in to AI Gateway",
+                "Usage: not signed in to AI Gateway",
                 "",
                 "  (set AI_GATEWAY_API_KEY)"
             ]
@@ -54608,7 +54542,7 @@ mod tests {
         shell.route_bytes(b"/usage\r");
         assert_eq!(
             usage_band(&shell)[1],
-            "usage: this provider's usage isn't shown yet"
+            "Usage: this provider's usage isn't shown yet"
         );
         assert_eq!(rig.started(), 1);
 
@@ -54625,7 +54559,7 @@ mod tests {
         });
         assert!(shell.usage_menu.is_some());
         assert_eq!(rig.started(), 2);
-        assert!(usage_band(&shell)[1].starts_with("usage: API key (AI_GATEWAY_API_KEY)"));
+        assert!(usage_band(&shell)[1].starts_with("Usage: API key (AI_GATEWAY_API_KEY)"));
     }
 
     /// S1, the resume: a session resumed onto another provider -- the replay's
@@ -54658,7 +54592,7 @@ mod tests {
         shell.route_bytes(b"/usage\r");
         assert_eq!(
             usage_band(&shell)[1],
-            "usage: this provider's usage isn't shown yet"
+            "Usage: this provider's usage isn't shown yet"
         );
         assert_eq!(rig.started(), 1);
     }
@@ -54679,41 +54613,51 @@ mod tests {
         shell.route_bytes(b"/usage\r");
         let band = usage_band(&shell);
         assert!(
-            band[1].starts_with("usage: API key (AI_GATEWAY_API_KEY)"),
+            band[1].starts_with("Usage 2  today  7d  [month]  "),
             "{band:?}"
         );
-        assert!(band[1].ends_with("updating\u{2026}"), "{band:?}");
+        assert!(
+            band[1].ends_with("  API key (AI_GATEWAY_API_KEY) \u{b7} updating\u{2026}"),
+            "{band:?}"
+        );
         assert_eq!(band[3], "period        spent  requests  tokens");
         assert_eq!(
             band[8],
-            "  model (month)                spent   share  requests  tokens"
+            "  model                        spent   share  requests  tokens"
         );
         assert!(
-            band[9].starts_with("\u{276f} anthropic/claude-opus-5"),
+            band[9].starts_with("  anthropic/claude-opus-5"),
             "{band:?}"
         );
         assert_eq!(
             band.last().map(String::as_str),
-            Some("\u{2191}\u{2193} model     enter detail     tab period     r refresh     esc close")
+            Some("\u{2191}\u{2193} navigate     tab period     enter detail     ctrl+r refresh     esc close")
         );
-        // The caret on the selected row.
-        assert_eq!(shell.cursor(), (shell.geometry.panel_first() + 8, 0));
+        // The selected row is the bright one, and the caret is the search's.
+        let bright = |shell: &Fixture, model: &str| {
+            shell
+                .band_rows()
+                .iter()
+                .any(|row| row.starts_with(&format!("  {}{model}", PALETTE.subtitle())))
+        };
+        assert!(bright(&shell, "anthropic/claude-opus-5"), "{band:?}");
+        assert_eq!(shell.cursor(), (shell.geometry.input_first, PROMPT_CELLS));
 
         shell.route_bytes(b"\x1b[B");
-        assert!(usage_band(&shell)[10].starts_with("\u{276f} openai/gpt-5.6"));
+        assert!(bright(&shell, "openai/gpt-5.6"));
         shell.route_bytes(b"\r");
         let detail = usage_band(&shell);
         assert!(
-            detail[1].starts_with("usage: openai/gpt-5.6, model 2 of 2"),
+            detail[1].starts_with("Usage: openai/gpt-5.6, model 2 of 2"),
             "{detail:?}"
         );
         assert_eq!(shell.geometry.panel, 16);
         assert_eq!(
             detail.last().map(String::as_str),
-            Some("\u{2191}\u{2193} next model     esc back     r refresh")
+            Some("\u{2191}\u{2193} next model     esc back     ctrl+r refresh")
         );
         shell.route_bytes(b"\x1b[A");
-        assert!(usage_band(&shell)[1].starts_with("usage: anthropic/claude-opus-5, model 1 of 2"));
+        assert!(usage_band(&shell)[1].starts_with("Usage: anthropic/claude-opus-5, model 1 of 2"));
         shell.route_bytes(b"\t");
         assert!(
             usage_band(&shell)[1].contains("model 1 of 2"),
@@ -54724,7 +54668,7 @@ mod tests {
             shell.usage_menu.is_some(),
             "Escape on the details closed it"
         );
-        assert!(usage_band(&shell)[9].starts_with("\u{276f} anthropic"));
+        assert!(bright(&shell, "anthropic"));
 
         for (keys, period) in [
             (&b"\t"[..], "today"),
@@ -54736,22 +54680,23 @@ mod tests {
         ] {
             shell.route_bytes(keys);
             assert!(
-                usage_band(&shell)[8].starts_with(&format!("  model ({period})")),
+                usage_band(&shell)[1].contains(&format!("  [{period}]")),
                 "{keys:?}: {:?}",
                 usage_band(&shell)
             );
         }
         shell.route_bytes(b"\n");
-        assert!(usage_band(&shell)[10].starts_with("\u{276f} openai"), "C-j");
+        assert!(bright(&shell, "openai"), "C-j");
         shell.route_bytes(&[0x0b]);
-        assert!(
-            usage_band(&shell)[9].starts_with("\u{276f} anthropic"),
-            "C-k"
-        );
+        assert!(bright(&shell, "anthropic"), "C-k");
 
-        // Everything else is swallowed: no letter reaches the hidden
-        // composer, Ctrl-D does not leave, Ctrl-C does not reach the runtime.
-        shell.route_bytes(b"abc\x7f\x04\x03");
+        // Everything else is the search's: a letter filters, Ctrl-D over it
+        // does not leave, and Ctrl-C clears it and does not reach the runtime.
+        shell.route_bytes(b"gpt\x04");
+        assert!(usage_band(&shell)[1].starts_with("Usage 1  "));
+        assert!(bright(&shell, "openai/gpt-5.6"));
+        shell.route_bytes(b"\x03");
+        assert!(shell.usage_menu.is_some());
         assert!(shell.editor.is_empty(), "{:?}", shell.editor.text());
         assert!(!shell.leaving(), "Ctrl-D left from behind the dashboard");
         assert_eq!(shell.controlled(), None);
@@ -54762,7 +54707,7 @@ mod tests {
         escape(&mut shell);
         assert!(shell.usage_menu.is_none());
         shell.route_bytes(b"/usage\r");
-        assert!(usage_band(&shell)[8].starts_with("  model (today)"));
+        assert!(usage_band(&shell)[1].contains("  [today]"));
         assert_eq!(rig.started(), 1, "reopened within the floor");
     }
 
@@ -54779,7 +54724,7 @@ mod tests {
         assert_eq!(
             band[1],
             format!(
-                "usage: API key (AI_GATEWAY_API_KEY){}couldn't reach AI Gateway",
+                "Usage: API key (AI_GATEWAY_API_KEY){}couldn't reach AI Gateway",
                 " ".repeat(120 - 35 - 25)
             )
         );
@@ -59513,7 +59458,7 @@ mod tests {
     }
 
     #[test]
-    fn an_undo_a_redo_or_a_select_all_closes_the_fork_and_effort_menus_as_an_edit_does() {
+    fn an_undo_a_redo_or_a_select_all_closes_the_fork_menu_as_an_edit_does() {
         // Upstream runs `dismissActiveMenusThenRedraw` first for each, whether
         // or not it moves anything (`.select_all`, `.undo`, `.redo`,
         // `app_input_runtime.zig:332-391@481104fd`); here an undo with nothing
@@ -59528,10 +59473,12 @@ mod tests {
             forked_menu(&mut shell, three_points());
             shell.route_bytes(key);
             assert!(shell.fork_menu.is_none(), "{name} left the fork menu up");
+            // `/effort`'s reads the composer, so none of them closes it.
             shell.route_bytes(b"/effort\r");
             assert!(shell.effort_menu.is_some());
             shell.route_bytes(key);
-            assert!(shell.effort_menu.is_none(), "{name} left /effort's menu up");
+            assert!(shell.effort_menu.is_some(), "{name} closed /effort's menu");
+            escape(&mut shell);
             fork_asked(&mut shell);
             shell.route_bytes(key);
             shell.apply(UiEvent::ForkPoints(ForkPoints::Points(three_points())));
@@ -63965,7 +63912,7 @@ mod tests {
         assert!(
             effort_text(&f)
                 .iter()
-                .any(|line| line.contains("no matching levels")),
+                .any(|line| line.contains("No levels found.")),
             "{:?}",
             effort_text(&f)
         );
@@ -64020,26 +63967,31 @@ mod tests {
     #[test]
     fn sh_m2_wire_usage_filter_selects_the_shown_name_and_keeps_it_on_clear() {
         let (mut f, rig) = wire_usage();
+        let bright = |f: &Fixture, model: &str| {
+            let marked = format!("  {}{model}", PALETTE.subtitle());
+            f.band_rows().iter().any(|row| row.starts_with(&marked))
+        };
         f.route_read(b"gpt\x1b[B");
-        let shown = usage_band(&f);
-        assert!(!shown.iter().any(|line| line.contains("anthropic/opus")));
-        assert!(
-            shown.iter().any(|line| line.starts_with("❯ openai/gpt-6")),
-            "{shown:?}"
-        );
+        assert!(!usage_band(&f)
+            .iter()
+            .any(|line| line.contains("anthropic/opus")));
+        assert!(bright(&f, "openai/gpt-6"), "{:?}", f.band_rows());
         f.route_read(b"\x7f\x7f\x7f");
         assert!(f.editor.is_empty());
-        // The table marks the selected row. Only the detail header reports
-        // its position in the unfiltered list.
-        assert!(usage_band(&f)
-            .iter()
-            .any(|row| row.starts_with("❯ openai/gpt-6")));
+        assert!(bright(&f, "openai/gpt-6"));
         f.route_read(b"\r");
         assert!(
             usage_band(&f)[1].contains("openai/gpt-6, model 3 of 3"),
             "{:?}",
             usage_band(&f)
         );
+        // Over a detail screen a search is given up the same way, and the
+        // screen stays on its model (`preserveSelectionAfterQueryClear`).
+        f.route_read(b"gpt");
+        assert!(usage_band(&f)[1].contains("openai/gpt-6, model 2 of 2"));
+        f.route_read(b"\x03");
+        assert!(f.editor.is_empty());
+        assert!(usage_band(&f)[1].contains("openai/gpt-6, model 3 of 3"));
         assert_eq!(rig.started(), 0);
         assert!(!f.leaving());
     }
@@ -64855,21 +64807,22 @@ mod tests {
     // -- leaving a menu -----------------------------------------------------
 
     /// Every menu a command opens, whether it is up, and whether what is
-    /// typed over it is its search.
-    const LEFT_MENUS: [(&str, IsOpen, bool); 13] = [
-        ("/help", |shell| shell.help_menu.is_some(), true),
-        ("/settings", |shell| shell.settings_menu.is_some(), true),
-        ("/model", |shell| shell.model_menu.is_some(), true),
-        ("/resume", |shell| shell.sessions.is_some(), true),
-        ("/skills", |shell| shell.skills_menu.is_some(), true),
-        ("/effort", |shell| shell.effort_menu.is_some(), true),
-        ("/usage", |shell| shell.usage_menu.is_some(), true),
-        ("/mcp", |shell| shell.mcp_menu.is_some(), true),
-        ("/fork", |shell| shell.fork_menu.is_some(), false),
-        ("/status", |shell| shell.info_panel.is_some(), false),
-        ("/permissions", |shell| shell.info_panel.is_some(), false),
-        ("/statusline", |shell| shell.statusline_menu.is_some(), false),
-        ("/workspace", |shell| shell.workspace_menu.is_some(), false),
+    /// typed over it is its search -- which is `None` for a panel, which
+    /// stands in the composer's place.
+    const LEFT_MENUS: [(&str, IsOpen, Option<bool>); 13] = [
+        ("/help", |shell| shell.help_menu.is_some(), Some(true)),
+        ("/settings", |shell| shell.settings_menu.is_some(), Some(true)),
+        ("/model", |shell| shell.model_menu.is_some(), Some(true)),
+        ("/resume", |shell| shell.sessions.is_some(), Some(true)),
+        ("/skills", |shell| shell.skills_menu.is_some(), Some(true)),
+        ("/effort", |shell| shell.effort_menu.is_some(), Some(true)),
+        ("/usage", |shell| shell.usage_menu.is_some(), Some(true)),
+        ("/mcp", |shell| shell.mcp_menu.is_some(), Some(true)),
+        ("/fork", |shell| shell.fork_menu.is_some(), Some(false)),
+        ("/status", |shell| shell.info_panel.is_some(), None),
+        ("/permissions", |shell| shell.info_panel.is_some(), None),
+        ("/statusline", |shell| shell.statusline_menu.is_some(), None),
+        ("/workspace", |shell| shell.workspace_menu.is_some(), None),
     ];
 
     /// `command` typed after a picture's badge, and its menu open.
@@ -64913,14 +64866,17 @@ mod tests {
 
     #[test]
     fn a_key_that_closes_a_menu_gives_the_pictures_back_and_never_leaves() {
-        for (command, open, _) in LEFT_MENUS {
+        for (command, open, searches) in LEFT_MENUS {
             for (key, name) in [(0x1b, "Escape"), (0x03, "Ctrl-C"), (0x04, "Ctrl-D")] {
                 let what = format!("{name} over {command}");
                 let mut skilled = over_a_picture(command, open);
-                if key == 0x1b {
-                    escape(&mut skilled);
-                } else {
+                if key != 0x1b {
                     skilled.route_bytes(&[key]);
+                }
+                // A panel takes neither control key (`p5-panels-keys`).
+                if key == 0x1b || searches.is_none() {
+                    assert!(open(&skilled), "{what}: the panel went");
+                    escape(&mut skilled);
                 }
                 assert!(!open(&skilled), "{what}: the menu stayed");
                 picture_is_back(&mut skilled, &what);
@@ -64931,7 +64887,7 @@ mod tests {
     #[test]
     fn a_menus_search_starts_empty_and_goes_with_the_menu() {
         for (command, open, searches) in LEFT_MENUS {
-            if !searches {
+            if searches != Some(true) {
                 continue;
             }
             for (key, name) in [(0x1b, "Escape"), (0x03, "Ctrl-C"), (0x04, "Ctrl-D")] {
