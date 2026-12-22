@@ -3380,6 +3380,7 @@ pub(crate) mod tests {
             target: action.target(),
             summary: action.summary(),
             always_scope: action.always_scope(),
+            why: None,
             diff: None,
             subject: action.subject(),
         };

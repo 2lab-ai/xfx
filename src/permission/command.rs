@@ -117,6 +117,21 @@ impl DeniedEffect {
             Self::TooLong => "it is longer than the classifier will consider",
         }
     }
+
+    /// [`Self::describe`] for the person who is asked about the command, whose
+    /// question has one row for it and who has not read the grammar.
+    pub fn in_short(self) -> &'static str {
+        match self {
+            Self::UnknownCommand | Self::UnsupportedArgument => {
+                "xfx does not know this command to be read-only"
+            }
+            Self::ExecutesProjectCode => "it compiles or runs code from the workspace",
+            Self::OperandOutsideWorkspace => "it names a path outside the workspace",
+            Self::ConfiguredHooks => "your git configuration may run a hook with it",
+            Self::RepositoryAttributes => "this repository's git attributes may run a program",
+            other => other.describe(),
+        }
+    }
 }
 
 impl fmt::Display for DeniedEffect {

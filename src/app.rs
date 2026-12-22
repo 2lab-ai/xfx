@@ -1326,13 +1326,19 @@ fn permissions_check(mode: PermissionMode) -> DoctorCheck {
             };
             DoctorCheck::new("permissions", status, detail)
         }
-        PermissionMode::Auto => DoctorCheck::new(
-            "permissions",
-            CheckStatus::Ok,
-            format!(
-                "mode=auto: bounded workspace changes and reporting commands run without asking, but nothing that compiles or runs project code; sandbox={sandbox}"
-            ),
-        ),
+        PermissionMode::Auto => {
+            let rest = match TtyPrompter::available() {
+                Some(_) => "asks for approval on this terminal",
+                None => "is refused, because this run has no terminal to ask on",
+            };
+            DoctorCheck::new(
+                "permissions",
+                CheckStatus::Ok,
+                format!(
+                    "mode=auto: bounded workspace changes and reporting commands run without asking; anything else that no rule of yours allows, such as compiling or running project code, {rest}; sandbox={sandbox}"
+                ),
+            )
+        }
         PermissionMode::Yolo => DoctorCheck::new(
             "permissions",
             CheckStatus::Warn,

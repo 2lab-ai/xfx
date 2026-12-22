@@ -11584,6 +11584,7 @@ mod tests {
             always_scope:
                 "allow every future edit_file to `notes.txt` for the rest of this session"
                     .to_string(),
+            why: None,
             diff: None,
             subject: crate::permission::ApprovalSubject::Path("notes.txt".to_string()),
         }
@@ -11611,6 +11612,7 @@ mod tests {
                 target: "readme.md".to_string(),
                 summary: "edit `readme.md`: replace \"old\" with \"new\"".to_string(),
                 always_scope: "allow every future edit_file to `readme.md`".to_string(),
+                why: None,
                 diff: None,
                 subject: crate::permission::ApprovalSubject::Path("readme.md".to_string()),
             },
@@ -11627,6 +11629,7 @@ mod tests {
                 target: "notes.txt".to_string(),
                 summary: "edit `notes.txt`: replace \"alpha\" with \"beta\"".to_string(),
                 always_scope: "allow every future edit_file to `notes.txt`".to_string(),
+                why: None,
                 diff: Some(crate::permission::ApprovalDiff {
                     before: "alpha\n".repeat(40),
                     after: "beta\n".repeat(40),

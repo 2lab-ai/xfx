@@ -23877,6 +23877,7 @@ mod tests {
             always_scope:
                 "allow every future edit_file to `notes.txt` for the rest of this session"
                     .to_string(),
+            why: None,
             diff: None,
             subject: crate::permission::ApprovalSubject::Path("notes.txt".to_string()),
         }
@@ -24051,6 +24052,7 @@ mod tests {
             target: "echo hi".to_string(),
             summary: "run `echo hi`".to_string(),
             always_scope: "allow every future run of exactly `echo hi` in .".to_string(),
+            why: None,
             diff: None,
             subject: crate::permission::ApprovalSubject::Command {
                 command: "echo hi".to_string(),

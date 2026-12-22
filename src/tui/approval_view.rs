@@ -636,11 +636,11 @@ pub(crate) fn blank() -> String {
 /// clips the path from the left and requires only its last component, and
 /// xfx's readiness rule requires the whole target ([`super::approval_readiness`]).
 ///
-/// A command's is the bold question, an empty reason row (upstream's
-/// `approvalReasonLine` has nothing to say about a command without a URL), and
-/// the command under `$`, opened by a comment naming the tool, the shell --
-/// for a command that runs in one -- and where it runs: upstream's
-/// `# shell.run profile=user shell=…` line, in xfx's terms.
+/// A command's is the bold question, its reason row -- why `auto` asks, else
+/// empty: upstream's `approvalReasonLine` has nothing to say about a command
+/// without a URL -- and the command under `$`, opened by a comment naming the
+/// tool, the shell -- for a command that runs in one -- and where it runs:
+/// upstream's `# shell.run profile=user shell=…` line, in xfx's terms.
 pub(crate) fn subject_rows(
     kind: Kind,
     request: &ApprovalRequest,
@@ -662,13 +662,15 @@ pub(crate) fn subject_rows(
                 + PATH_SEPARATOR.len()
                 + super::wrap::width(FILE_QUESTION) as usize;
             if whole <= usize::from(cols) {
-                return vec![styles.finish(
+                let mut rows = vec![styles.finish(
                     &format!(
                         "{inset}{}{PATH_SEPARATOR}{FILE_QUESTION}",
                         styles.run(styles.bold, &path)
                     ),
                     cols,
                 )];
+                rows.extend(why_rows(request, cols, styles).unwrap_or_default());
+                return rows;
             }
             let mut rows: Vec<String> = named_rows(&path, budget)
                 .iter()
@@ -680,6 +682,7 @@ pub(crate) fn subject_rows(
                 })
                 .collect();
             rows.push(styles.finish(&format!("{inset}{FILE_QUESTION}"), cols));
+            rows.extend(why_rows(request, cols, styles).unwrap_or_default());
             rows
         }
         Kind::Command => {
@@ -696,13 +699,11 @@ pub(crate) fn subject_rows(
             let shell = shell
                 .map(|shell| format!(" shell={shell}"))
                 .unwrap_or_default();
-            let mut rows = vec![
-                styles.finish(
-                    &format!("{inset}{}", styles.run(styles.bold, COMMAND_QUESTION)),
-                    cols,
-                ),
-                blank(),
-            ];
+            let mut rows = vec![styles.finish(
+                &format!("{inset}{}", styles.run(styles.bold, COMMAND_QUESTION)),
+                cols,
+            )];
+            rows.extend(why_rows(request, cols, styles).unwrap_or_else(|| vec![blank()]));
             let text = format!("# terminal.exec{shell} cwd={cwd}\n{command}");
             let segments = command_rows(&text, cols.saturating_sub(4).max(1));
             for (index, segment) in segments.iter().enumerate() {
@@ -755,13 +756,11 @@ pub(crate) fn subject_rows(
                 ApprovalSubject::Path(path) | ApprovalSubject::Call(path) => path.as_str(),
                 ApprovalSubject::Command { command, .. } => command.as_str(),
             };
-            let mut rows = vec![
-                styles.finish(
-                    &format!("{inset}{}", styles.run(styles.bold, OTHER_QUESTION)),
-                    cols,
-                ),
-                blank(),
-            ];
+            let mut rows = vec![styles.finish(
+                &format!("{inset}{}", styles.run(styles.bold, OTHER_QUESTION)),
+                cols,
+            )];
+            rows.extend(why_rows(request, cols, styles).unwrap_or_else(|| vec![blank()]));
             rows.extend(
                 named_rows(&format!("{} {path}", request.tool), budget)
                     .iter()
@@ -770,6 +769,14 @@ pub(crate) fn subject_rows(
             rows
         }
     }
+}
+
+/// Why `auto` asks, when it does: dim and under no label, as upstream draws an
+/// explanation (`approvalReasonLine`, `approval_ui.zig:2130-2140@v0.0.21`), and
+/// wrapped whole where upstream cuts it at the edge.
+fn why_rows(request: &ApprovalRequest, cols: u16, styles: &Styles) -> Option<Vec<String>> {
+    let why = request.why.as_ref()?;
+    Some(dim_rows(why, cols, styles))
 }
 
 /// The rows of one choice: the choice itself, and the rest of its draft.
@@ -929,8 +936,13 @@ pub(crate) fn split_at_cell(text: &str, at: u16) -> (&str, &str, &str) {
 /// sentence stays, dim, as upstream's own explanation rows are
 /// (`approval_ui.zig:1887-1897`).
 pub(crate) fn scope_rows(request: &ApprovalRequest, cols: u16, styles: &Styles) -> Vec<String> {
+    dim_rows(&format!("2 = {}", request.always_scope), cols, styles)
+}
+
+/// `text` under the inset in the dim grey, on as many rows as it takes.
+fn dim_rows(text: &str, cols: u16, styles: &Styles) -> Vec<String> {
     let budget = cols.saturating_sub(INSET as u16).max(1);
-    named_rows(&format!("2 = {}", request.always_scope), budget)
+    named_rows(text, budget)
         .iter()
         .map(|segment| {
             styles.finish(
@@ -1843,6 +1855,7 @@ mod tests {
             target: "echo hi in /work".into(),
             summary: "run `echo hi` in .".into(),
             always_scope: "allow every future run of exactly `echo hi` in .".into(),
+            why: None,
             diff: None,
             subject: ApprovalSubject::Command {
                 command: "echo hi > out.txt && cat out.txt".into(),
@@ -1857,6 +1870,16 @@ mod tests {
                 "",
                 "  $ # terminal.exec shell=/bin/bash cwd=.",
                 "    echo hi > out.txt && cat out.txt",
+            ]
+        );
+        // Why `auto` asks is on the row the question keeps for a reason.
+        let mut held = request.clone();
+        held.why = Some("Auto mode asks because it changes the filesystem.".into());
+        assert_eq!(
+            subject_rows(Kind::Command, &held, 120, &Styles::PLAIN)[1..3],
+            [
+                "  Auto mode asks because it changes the filesystem.",
+                "  $ # terminal.exec shell=/bin/bash cwd=.",
             ]
         );
         let mut long = request.clone();
@@ -1993,6 +2016,7 @@ mod tests {
                 target: "echo hi in /work".into(),
                 summary: "run a command in .".into(),
                 always_scope: "allow every future run of exactly this command in .".into(),
+                why: None,
                 diff: None,
                 subject: ApprovalSubject::Command {
                     command: format!("echo hi{}{tail}", hidden.to_string().repeat(120)),
@@ -2035,6 +2059,7 @@ mod tests {
             target: "the target".into(),
             summary: "the summary".into(),
             always_scope: scope.into(),
+            why: None,
             diff: None,
             subject,
         }
@@ -2068,7 +2093,13 @@ mod tests {
         let mut hidden = Vec::new();
         for (run, character, cells) in runs() {
             let text = format!("x{run}{tail}");
-            let cases: [(&str, Vec<String>); 6] = [
+            let mut held = asked("write_file", ApprovalSubject::Path("a".into()), ".");
+            held.why = Some(format!("Auto mode asks because `{text}` leads to it."));
+            let cases: [(&str, Vec<String>); 7] = [
+                (
+                    "why auto asks",
+                    subject_rows(Kind::Write, &held, 120, &Styles::PLAIN),
+                ),
                 (
                     "edit path",
                     subject_rows(

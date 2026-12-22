@@ -12,9 +12,10 @@
 //!
 //! Everything else follows from that split. `ask` with no approval channel is
 //! [`DenyCause::NoApprovalChannel`], because the only honest answer to a
-//! question nobody can be asked is no. `auto` never consults a human, so it can
-//! only admit actions whose structure already proves they are bounded and
-//! recoverable. `yolo` skips the whole thing and says so out loud
+//! question nobody can be asked is no. `auto` admits by itself only actions whose
+//! structure already proves they are bounded and recoverable; it asks about the
+//! rest as `ask` does, and with nobody to ask refuses it
+//! ([`DenyCause::NotAutoAdmissible`]). `yolo` skips the whole thing and says so out loud
 //! (`vercel-labs/fx@580a0c5d src/core/permissions/permission_gate.zig:72-107`).
 
 use std::fmt;
@@ -733,28 +734,34 @@ impl<'a> ProposedAction<'a> {
 
     /// Whether `auto` may admit this without asking anybody, and why not.
     ///
-    /// `auto` has no human to consult, so the only actions it can admit are the
-    /// ones whose *structure* already bounds them: a write of bounded size to a
+    /// The only actions it admits are the ones whose *structure* already bounds
+    /// them: a write of bounded size to a
     /// path inside a root the user put the session in -- the workspace or an
     /// added one, alike ([`super::TargetScope`]) -- that is not a file deciding what
     /// runs later ([`MutationPlan::sensitive_auto_write_target`]), or a command
     /// the grammar reduced to a read-only argv.
-    fn auto_admission(&self) -> Result<(), String> {
+    fn auto_admission(&self) -> Result<(), Held> {
         match self {
             Self::Mutation(plan) => match plan.sensitive_auto_write_target() {
-                Some(because) => Err(format!(
-                    "auto mode does not change `{}` on its own because {because}; ask the user to approve it",
-                    plan.display()
-                )),
+                Some(because) => Err(Held {
+                    refusal: format!(
+                        "auto mode does not change `{}` on its own because {because}; ask the user to approve it",
+                        plan.display()
+                    ),
+                    because,
+                }),
                 None => Ok(()),
             },
             Self::Command(plan) => match plan.effect() {
                 CommandEffect::DirectReadOnly { .. } => Ok(()),
-                CommandEffect::Denied(effect) => Err(format!(
-                    "`{}` is not admitted in auto mode because {}; ask the user to approve it, or use a command that only reads",
-                    plan.command(),
-                    effect.describe()
-                )),
+                CommandEffect::Denied(effect) => Err(Held {
+                    refusal: format!(
+                        "`{}` is not admitted in auto mode because {}; ask the user to approve it, or use a command that only reads",
+                        plan.command(),
+                        effect.describe()
+                    ),
+                    because: effect.in_short().to_string(),
+                }),
             },
             // Never consulted: a read, or a tool with no approval of its own,
             // that no rule decides is admitted before the mode is
@@ -765,12 +772,24 @@ impl<'a> ProposedAction<'a> {
             // (`resolveOrdinaryPermissionOutcome`, `tool_admission.zig:
             // 1116-1157`). xfx has no reviewer, so the call is held: nothing
             // about a server's tool bounds what it does.
-            Self::Mcp(plan) => Err(format!(
-                "the MCP tool `{}` is not admitted in auto mode because xfx cannot bound what a server's tool does; ask the user to allow it with a rule, or approve it in ask mode",
-                plan.alias
-            )),
+            Self::Mcp(plan) => Err(Held {
+                refusal: format!(
+                    "the MCP tool `{}` is not admitted in auto mode because xfx cannot bound what a server's tool does; ask the user to allow it with a rule, or approve it in ask mode",
+                    plan.alias
+                ),
+                because: "xfx cannot tell what a server's tool does".to_string(),
+            }),
         }
     }
+}
+
+/// An action `auto` does not admit by itself, for each of its two readers.
+struct Held {
+    /// What the model is told where nobody can be asked.
+    refusal: String,
+    /// Why, in a few words for the person who is asked: a clause that finishes
+    /// "because".
+    because: String,
 }
 
 /// ` with /bin/bash`, for a sentence about a command that runs in a shell.
@@ -821,7 +840,8 @@ pub enum DenyCause {
     NoApprovalChannel,
     /// The user said no.
     UserDenied,
-    /// `auto` mode, and the action is outside what it admits.
+    /// `auto` mode, the action is outside what it admits, and there is nobody
+    /// to ask.
     NotAutoAdmissible,
     /// The approval channel existed and failed.
     ApprovalChannelFailed,
@@ -864,6 +884,11 @@ pub struct ApprovalRequest {
     pub summary: String,
     /// What answering "always" would additionally allow.
     pub always_scope: String,
+    /// Why `auto` asks rather than going ahead, as a short sentence -- `None`
+    /// in `ask`, and for a rule or a control file that asks in every mode.
+    /// It can name a file of the home or the repository, so a surface makes it
+    /// safe as it does [`Self::summary`].
+    pub why: Option<String>,
     /// The whole of both sides of the change, bounded, when the action has two.
     ///
     /// Beside the summary rather than inside it: the summary is a sentence and
@@ -1006,7 +1031,7 @@ impl TtyPrompter {
 
     /// The question exactly as it is written to the terminal.
     ///
-    /// Both fields it quotes are spelled ([`spelled_for_the_terminal`]): a
+    /// Every field it quotes is spelled ([`spelled_for_the_terminal`]): a
     /// control, an escape sequence, a C1 scalar or a bidirectional override in
     /// them is shown as its name, so it can neither command the terminal --
     /// erase the line it stands on, move the cursor, conceal what follows --
@@ -1028,8 +1053,12 @@ impl TtyPrompter {
     fn question(request: &ApprovalRequest) -> String {
         let quotes_excerpts = request.tool == super::MutationKind::Write.tool()
             || request.tool == super::MutationKind::Edit.tool();
+        let why = match &request.why {
+            Some(why) => format!("  {}\n", spelled_for_the_terminal(why, true)),
+            None => String::new(),
+        };
         format!(
-            "{QUESTION_RESET}\nxfx wants to {}\n  [y] yes, once\n  [a] always -- {}\n  [n] no\n> ",
+            "{QUESTION_RESET}\nxfx wants to {}\n{why}  [y] yes, once\n  [a] always -- {}\n  [n] no\n> ",
             spelled_for_the_terminal(&request.summary, !quotes_excerpts),
             spelled_for_the_terminal(&request.always_scope, true)
         )
@@ -1463,6 +1492,18 @@ impl PermissionSession {
         action: ProposedAction<'_>,
         saved: Option<&super::session_rules::State>,
     ) -> PolicyDecision {
+        self.judge(action, saved, &mut None)
+    }
+
+    /// [`Self::evaluate_with`], leaving in `why` the reason `auto` puts the
+    /// question when it is the one that does ([`ApprovalRequest::why`]). Taken
+    /// from this judgement: a second look at a file's links could differ.
+    fn judge(
+        &self,
+        action: ProposedAction<'_>,
+        saved: Option<&super::session_rules::State>,
+        why: &mut Option<String>,
+    ) -> PolicyDecision {
         // Read once, so the places below cannot see two different modes.
         let mode = self.mode();
         let full = mode == PermissionMode::Yolo;
@@ -1611,9 +1652,14 @@ impl PermissionSession {
                 Ok(()) => PolicyDecision::Allow {
                     source: AllowSource::AutoMode,
                 },
-                Err(reason) => PolicyDecision::Deny {
+                // The question `ask` puts, where somebody can answer it.
+                Err(held) if self.prompter.is_some() => {
+                    *why = Some(format!("Auto mode asks because {}.", held.because));
+                    PolicyDecision::Prompt
+                }
+                Err(held) => PolicyDecision::Deny {
                     cause: DenyCause::NotAutoAdmissible,
-                    reason,
+                    reason: held.refusal,
                 },
             },
             PermissionMode::Ask => PolicyDecision::Prompt,
@@ -1712,8 +1758,9 @@ impl PermissionSession {
                 }
             }
         };
-        match self.evaluate_with(action, saved.as_ref()) {
-            PolicyDecision::Prompt => self.ask(action),
+        let mut why = None;
+        match self.judge(action, saved.as_ref(), &mut why) {
+            PolicyDecision::Prompt => self.ask(action, why),
             decision => Decided {
                 decision,
                 feedback: None,
@@ -1722,7 +1769,7 @@ impl PermissionSession {
     }
 
     /// Puts the question to the user, or reports that there is nobody to ask.
-    fn ask(&mut self, action: ProposedAction<'_>) -> Decided {
+    fn ask(&mut self, action: ProposedAction<'_>, why: Option<String>) -> Decided {
         let tool = action.tool();
         let target = action.target();
         let control = action.control_file().is_some();
@@ -1733,6 +1780,7 @@ impl PermissionSession {
             target: target.clone(),
             summary: action.summary(),
             always_scope: self.always_scope_for(action),
+            why,
             diff: action.diff(),
             subject: action.subject(),
         };
@@ -3025,6 +3073,7 @@ mod tests {
                       `a\r\u{1b}[2K\u{9b}2J\u{202e}b\n  [y] yes, once\u{7f}\t\u{2066}\u{200b}\u{61c}\\x0a`"
                 .to_string(),
             always_scope: "allow every future run of exactly `x\u{1b}]0;t\u{7}\\` in .".to_string(),
+            why: None,
             diff: None,
             subject: ApprovalSubject::Call("a".to_string()),
         };
@@ -3037,6 +3086,21 @@ mod tests {
              \n  [a] always -- allow every future run of exactly `x\\x1b]0;t\\x07\\\\` in .\
              \n  [n] no\
              \n> "
+        );
+        // Why `auto` asks can name a repository's file, on a row of its own.
+        let held = ApprovalRequest {
+            summary: "write it".to_string(),
+            why: Some("Auto mode asks because `a\u{1b}[2K\n\\` leads to it.".to_string()),
+            ..request
+        };
+        let question = TtyPrompter::question(&held);
+        assert!(
+            question.contains(
+                "xfx wants to write it\
+                 \n  Auto mode asks because `a\\x1b[2K\\x0a\\\\` leads to it.\
+                 \n  [y] yes, once\n"
+            ),
+            "{question:?}"
         );
     }
 
@@ -3066,6 +3130,7 @@ mod tests {
             target: "/w/a\\b.txt".to_string(),
             summary: action.summary(),
             always_scope: action.always_scope(),
+            why: None,
             diff: None,
             subject: action.subject(),
         };

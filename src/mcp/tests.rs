@@ -729,7 +729,7 @@ fn a_search_selects_the_tool_and_a_rule_or_full_access_admits_its_call() {
         r#"{"type":"function","name":"mcp_fixture_echo","description":"Echo text back through the test fixture","inputSchema":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}}"#
     );
 
-    // `auto` holds it: there is no reviewer to clear it.
+    // `auto` with nobody to ask refuses it: there is no reviewer to clear it.
     let held = call(&auto, "mcp_fixture_echo", json!({"text": "hi"}));
     assert!(!held.ok);
     assert_eq!(held.outcome, crate::tools::Outcome::Denied);
@@ -889,9 +889,9 @@ fn an_unselected_call_meets_every_admission_rule_a_selected_one_does() {
     // name is a tool at all, the questions put, and the frames sent for the
     // two calls. A deny the table holds leaves no tool; an allow sends both
     // unasked; full access sends both whatever else (an ask rule included);
-    // `auto` holds a call no rule decides; a question answered once asks
-    // each time, "always" once, "deny" refuses each time, nobody to ask
-    // refuses.
+    // `auto` asks about a call no rule decides as `ask` does; a question
+    // answered once asks each time, "always" once, "deny" refuses each time,
+    // nobody to ask refuses.
     let expected = |mode: PermissionMode, kind: Kind, answer: Option<ApprovalAnswer>| {
         let asked = |answer: Option<ApprovalAnswer>| match answer {
             None => (0, 0),
@@ -902,7 +902,6 @@ fn an_unselected_call_meets_every_admission_rule_a_selected_one_does() {
         match (kind, mode) {
             (Kind::Denies, _) => (false, 0, 0),
             (Kind::Allows, _) | (_, PermissionMode::Yolo) => (true, 0, 2),
-            (Kind::NoRule, PermissionMode::Auto) => (true, 0, 0),
             (Kind::NoRule | Kind::Asks, _) => {
                 let (questions, sent) = asked(answer);
                 (true, questions, sent)
@@ -998,8 +997,9 @@ fn an_unselected_call_meets_every_admission_rule_a_selected_one_does() {
     assert_eq!(cases, 3 * 9 * 4);
     assert!(sent_somewhere && refused_somewhere);
 
-    // The rules that matter, spelled out: `auto` holds an unselected call
-    // with no rule, as it holds a selected one; full access runs it.
+    // The rules that matter, spelled out: `auto` with nobody to ask refuses an
+    // unselected call with no rule, as it does a selected one; full access runs
+    // it.
     let held = {
         let context = context(&home, &runtime, PermissionMode::Auto, RuleSet::default());
         assert!(crate::tools::mcp::select_unselected(

@@ -308,8 +308,8 @@ pub fn is_selected(context: &ToolContext, name: &str) -> bool {
 ///
 /// **This admits nothing.** It only decides the name is a tool. The call is
 /// then judged by [`call`] exactly as a selected one is -- under its own
-/// name, a configured rule, an "always", the mode, `auto` holding it -- and
-/// that is the only way it runs. A name resolves only as `mcp_select_tool`
+/// name, a configured rule, an "always", the mode, `auto` asking about it --
+/// and that is the only way it runs. A name resolves only as `mcp_select_tool`
 /// would select it (`resolveUnselectedMcpTool`, `tool_runtime.zig:1039-
 /// 1065`: unknown, denied or oversized is no tool): on a ready server, not
 /// refused outright by the table in force, and its schema within budget.
@@ -319,7 +319,7 @@ pub fn is_selected(context: &ToolContext, name: &str) -> bool {
 /// `mcp_fixture_*` or `mcp_*`, or `*` -- and no longer a deny on
 /// `capability_search` or `mcp_select_tool`, which refuses those two and
 /// leaves a call by name to the rules of the tool it names: an ask rule still
-/// asks, `auto` still holds it. fx is the same: the lookup is handed the
+/// asks, and so does `auto`. fx is the same: the lookup is handed the
 /// table and the tool's own name and nothing about the meta-tools
 /// (`tool_runtime.zig:1042-1053`; `toolSchema`,
 /// `src/core/mcp_host/model.zig:296-318`).
