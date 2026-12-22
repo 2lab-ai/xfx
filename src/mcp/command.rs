@@ -124,7 +124,7 @@ pub enum Command {
         file: File,
         entry: Entry,
     },
-    /// `add [--project] [--header K=V]... slack`: Slack's server, to sign in
+    /// `add [--global | --project] [--header K=V]... slack`: Slack's server, to sign in
     /// to. Gated.
     AddSlack,
     Remove {
@@ -208,8 +208,13 @@ pub fn parse(args: &[String]) -> Parsed {
         let allowed = match verb {
             // `--json` is the CLI surface's only.
             Verb::List | Verb::Show => false,
-            Verb::Add => matches!(arg, "--project" | "--env" | "--header"),
-            Verb::Remove => matches!(arg, "--project" | "--profile"),
+            // `--global` is fx's name for the profile's file since v0.0.17;
+            // `--profile`, the name before it, is still taken.
+            Verb::Add => matches!(
+                arg,
+                "--project" | "--global" | "--profile" | "--env" | "--header"
+            ),
+            Verb::Remove => matches!(arg, "--project" | "--global" | "--profile"),
             Verb::Login => arg == "--no-browser",
             Verb::Approve => arg == "--all",
             Verb::Logout | Verb::Reject => false,
@@ -246,7 +251,7 @@ pub fn parse(args: &[String]) -> Parsed {
         }
         match arg {
             "--project" => project = true,
-            "--profile" => profile = true,
+            "--global" | "--profile" => profile = true,
             "--all" => all = true,
             // `--no-browser`: a sign-in is gated, so how it would wait is moot.
             _ => {}
@@ -260,6 +265,7 @@ pub fn parse(args: &[String]) -> Parsed {
         );
     }
 
+    let both = || usage(Some(verb), "Use --project or --global, not both.".into());
     match verb {
         Verb::List => {
             if !names.is_empty() {
@@ -279,6 +285,9 @@ pub fn parse(args: &[String]) -> Parsed {
                         typed(name)
                     ),
                 );
+            }
+            if project && profile {
+                return both();
             }
             let file = if project {
                 File::Project
@@ -375,7 +384,7 @@ pub fn parse(args: &[String]) -> Parsed {
         Verb::Show => Command::Show(name),
         Verb::Remove => {
             if project && profile {
-                return usage(Some(verb), "Use --project or --profile, not both.".into());
+                return both();
             }
             let file = if project {
                 Some(File::Project)
@@ -431,13 +440,14 @@ pub fn usage(verb: Option<Verb>) -> String {
         Verb::List => format!("usage: {p} list\n"),
         Verb::Show => format!("usage: {p} show NAME\n"),
         Verb::Add => format!(
-            "usage: {p} add [--project] [--header K=V]... NAME URL\n       \
-             {p} add [--project] [--env K=V]... NAME -- COMMAND [ARGS...]\n       \
-             {p} add [--project] slack\n  \
-             --project  write ./.mcp.json instead of {}\n",
+            "usage: {p} add [--global | --project] [--header K=V]... NAME URL\n       \
+             {p} add [--global | --project] [--env K=V]... NAME -- COMMAND [ARGS...]\n       \
+             {p} add [--global | --project] slack\n  \
+             --global    write {}, the default\n  \
+             --project   write ./.mcp.json\n",
             File::Profile.label()
         ),
-        Verb::Remove => format!("usage: {p} remove [--project | --profile] NAME\n"),
+        Verb::Remove => format!("usage: {p} remove [--global | --project] NAME\n"),
         Verb::Login => format!(
             "usage: {p} login [--no-browser] NAME\n  \
              --no-browser  print the address instead of opening it\n"
@@ -741,7 +751,7 @@ pub fn handle(runtime: &Arc<McpRuntime>, rest: &str) {
 }
 
 /// `/mcp`'s menu's Remove: `name` from `file`, the ones its question named,
-/// as the typed `remove NAME --profile|--project` removes them -- never
+/// as the typed `remove NAME --global|--project` removes them -- never
 /// parsed again, so a name that reads as a flag is a name -- and only its
 /// warnings said: the menu shows its result in the list
 /// (`.warnings_only`, `VerbJob.run`, `app_mcp_runtime.zig:545-560`,
@@ -1075,7 +1085,7 @@ fn remove(runtime: &McpRuntime, name: &str, only: Option<File>, said: &mut Said)
         };
     if in_profile && in_project {
         said.err = format!(
-            "{shown} is in both {} and {}. Add --profile or --project.\n",
+            "{shown} is in both {} and {}. Add --global or --project.\n",
             File::Profile.label(),
             File::Project.label()
         );

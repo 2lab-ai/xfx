@@ -211,8 +211,17 @@ fn every_mistake_is_fxs_sentence() {
             "/mcp add has no --transport flag.",
         ),
         (
+            "remove --project --global x",
+            "Use --project or --global, not both.",
+        ),
+        // `--profile`, the older name of `--global`, is still taken.
+        (
             "remove --project --profile x",
-            "Use --project or --profile, not both.",
+            "Use --project or --global, not both.",
+        ),
+        (
+            "add --global --project web https://w.test/mcp",
+            "Use --project or --global, not both.",
         ),
         (
             "approve --all x",
@@ -343,7 +352,7 @@ fn every_verb_reads_its_flags_before_the_dash_and_its_command_after_it() {
         })
     );
     assert_eq!(
-        parse(&words("remove --profile x")),
+        parse(&words("remove --global x")),
         Parsed::Command(Command::Remove {
             name: "x".into(),
             file: Some(File::Profile)
@@ -403,15 +412,16 @@ fn the_overview_and_each_usage_are_fxs_rows() {
     );
     assert_eq!(
         usage(Some(Verb::Add)),
-        "usage: /mcp add [--project] [--header K=V]... NAME URL\n\
-         \x20      /mcp add [--project] [--env K=V]... NAME -- COMMAND [ARGS...]\n\
-         \x20      /mcp add [--project] slack\n\
-         \x20 --project  write ./.mcp.json instead of ~/.xfx/mcp.json\n"
+        "usage: /mcp add [--global | --project] [--header K=V]... NAME URL\n\
+         \x20      /mcp add [--global | --project] [--env K=V]... NAME -- COMMAND [ARGS...]\n\
+         \x20      /mcp add [--global | --project] slack\n\
+         \x20 --global    write ~/.xfx/mcp.json, the default\n\
+         \x20 --project   write ./.mcp.json\n"
     );
     for (verb, text) in [
         (Verb::List, "usage: /mcp list\n"),
         (Verb::Show, "usage: /mcp show NAME\n"),
-        (Verb::Remove, "usage: /mcp remove [--project | --profile] NAME\n"),
+        (Verb::Remove, "usage: /mcp remove [--global | --project] NAME\n"),
         (
             Verb::Login,
             "usage: /mcp login [--no-browser] NAME\n  --no-browser  print the address instead of opening it\n",
@@ -548,14 +558,14 @@ fn add_and_remove_write_through_the_config_writer_and_say_fxs_sentences() {
     );
     assert_eq!(
         said(&runtime, "remove web2"),
-        ["! web2 is in both ~/.xfx/mcp.json and .mcp.json. Add --profile or --project."]
+        ["! web2 is in both ~/.xfx/mcp.json and .mcp.json. Add --global or --project."]
     );
     assert_eq!(
         said(&runtime, "remove --project web2"),
         ["* Removed web2 from .mcp.json."]
     );
     assert_eq!(
-        said(&runtime, "remove web2"),
+        said(&runtime, "remove --global web2"),
         ["* Removed web2 from ~/.xfx/mcp.json."]
     );
     assert!(runtime.server("web2").is_none());

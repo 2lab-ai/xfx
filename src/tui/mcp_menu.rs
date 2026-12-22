@@ -132,7 +132,7 @@ pub(crate) enum Run {
     Approve { name: String, digest: String },
     /// `reject NAME`.
     Reject { name: String },
-    /// `remove --profile NAME` or `remove --project NAME`: the file the
+    /// `remove --global NAME` or `remove --project NAME`: the file the
     /// question named.
     Remove { name: String, file: File },
 }
