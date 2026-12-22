@@ -34,7 +34,7 @@ use xfx::output::SessionDetailSnapshot;
 use xfx::provider::Wire;
 use xfx::session::store::DurableState;
 use xfx::session::{
-    Clock, ListFilter, ListScope, NewSession, RecordedImage, RecordedToolCall, Selector,
+    Clock, Elsewhere, ListFilter, ListScope, NewSession, RecordedImage, RecordedToolCall, Selector,
     SessionError, SessionEvent, SessionId, SessionStore, TurnConclusion, TurnStep, EVENTS_FILE,
     MANIFEST_FILE,
 };
@@ -1216,7 +1216,10 @@ fn resume_by_exact_id_restores_history_and_preferences() {
         .store()
         .resume(&Selector::Id(id("restore-me")), workspace.path())
         .expect("resume");
-    assert!(!resumed.rebound, "the same workspace is not a rebind");
+    assert!(
+        resumed.moved.is_none(),
+        "the same workspace is not a rebind"
+    );
     let state = resumed.session.state();
     assert_eq!(state.model, "test/model");
     assert_eq!(state.permission_mode, PermissionMode::Auto);
@@ -1256,7 +1259,7 @@ fn resume_last_takes_the_latest_session_of_this_workspace_and_never_crosses_one(
         .resume(&Selector::Last, here.path())
         .expect("resume last");
     assert_eq!(resumed.session.id().as_str(), "here-new");
-    assert!(!resumed.rebound);
+    assert!(resumed.moved.is_none());
 
     // A workspace with no session of its own does not silently borrow one.
     let empty = Workspace::new();
@@ -1287,11 +1290,25 @@ fn resume_by_exact_id_across_a_workspace_records_a_durable_rebind() {
     store.publish(&mut session).expect("publish");
     drop(session);
 
+    // Not on its own: the person says so.
+    let refused = profile
+        .store()
+        .resume(&Selector::Id(id("travels")), elsewhere.path());
+    assert!(
+        matches!(refused, Err(SessionError::OtherFolder { .. })),
+        "{refused:?}"
+    );
     let resumed = profile
         .store()
-        .resume(&Selector::Id(id("travels")), elsewhere.path())
+        .resume_without_waiting(
+            &Selector::Id(id("travels")),
+            elsewhere.path(),
+            Elsewhere::OpenHere,
+        )
         .expect("an exact id may move");
-    assert!(resumed.rebound, "moving a session is an explicit event");
+    let moved = resumed.moved.expect("moving a session is said");
+    assert_eq!(moved.from, origin.path().to_string_lossy());
+    assert!(!moved.gone);
     assert_eq!(
         resumed.session.state().workspace_root,
         elsewhere.path().to_string_lossy()
@@ -1301,7 +1318,7 @@ fn resume_by_exact_id_across_a_workspace_records_a_durable_rebind() {
         origin.path().to_string_lossy(),
         "the origin is remembered, not overwritten"
     );
-    drop(resumed);
+    drop(resumed.session);
 
     // The rebind is durable: a later reader sees the new binding.
     let state = profile
@@ -3231,6 +3248,8 @@ fn a_standing_mutation_grant_does_not_follow_an_exact_id_into_another_workspace(
             .expect("a utf-8 path"),
     );
 
+    // Only a session whose own folder is gone moves without a question.
+    fs::remove_dir_all(&sandbox.workspace).expect("the folder goes");
     let gateway = FakeGateway::start(write_file_turn("notes.md"));
     let url = gateway.chat_url();
     let mut env = gateway_env(&url, TEST_KEY);
@@ -3257,6 +3276,75 @@ fn a_standing_mutation_grant_does_not_follow_an_exact_id_into_another_workspace(
         "the refusal must be the permission decision: {}",
         run.stdout
     );
+}
+
+/// `sandbox` with one saved session, asked in its workspace.
+fn asked_once(sandbox: &Sandbox) -> String {
+    let gateway = FakeGateway::start(vec![Reply::Sse(content_only(&["first"]))]);
+    let url = gateway.chat_url();
+    let run = sandbox.run(&["ask", "first turn"], &gateway_env(&url, TEST_KEY));
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    sandbox.saved_ids().remove(0)
+}
+
+#[test]
+fn a_session_of_another_folder_is_refused_naming_both_folders_and_nothing_is_written() {
+    let sandbox = Sandbox::new();
+    let id = asked_once(&sandbox);
+    let second = TempDir::new().expect("a second workspace");
+    let elsewhere = second.path().canonicalize().expect("canonicalize");
+    let before = every_file(&sandbox.home);
+    let gateway = FakeGateway::start(Vec::new());
+    let url = gateway.chat_url();
+    for args in [
+        &["ask", "--resume", &id, "go on"][..],
+        &["ask", "--json", "--yolo", "--resume-id", &id, "go on"],
+        &["goal", "--resume", &id, "write the report"],
+        &["goal", "--resume", &id, "pause"],
+        &["goal", "--resume", &id, "clear"],
+    ] {
+        let run = sandbox.run_in(&elsewhere, args, &gateway_env(&url, TEST_KEY));
+        assert_ne!(run.code, Some(0), "{args:?} went on");
+        let said = format!("{}{}", run.stdout, run.stderr);
+        for folder in [&sandbox.workspace, &elsewhere] {
+            assert!(said.contains(folder.to_str().unwrap()), "{args:?}: {said}");
+        }
+        assert_eq!(every_file(&sandbox.home), before, "{args:?} wrote");
+    }
+    assert!(gateway.requests().is_empty(), "a model was asked");
+
+    // A link to the session's own folder is that folder.
+    let link = elsewhere.join("link");
+    std::os::unix::fs::symlink(&sandbox.workspace, &link).expect("a link");
+    let gateway = FakeGateway::start(vec![Reply::Sse(content_only(&["second"]))]);
+    let run = sandbox.run_in(
+        &link,
+        &["ask", "--resume", &id, "go on"],
+        &gateway_env(&gateway.chat_url(), TEST_KEY),
+    );
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+}
+
+#[test]
+fn a_session_whose_folder_is_gone_goes_on_here_and_says_so() {
+    let sandbox = Sandbox::new();
+    let id = asked_once(&sandbox);
+    let second = TempDir::new().expect("a second workspace");
+    let elsewhere = second.path().canonicalize().expect("canonicalize");
+    fs::remove_dir_all(&sandbox.workspace).expect("the folder goes");
+    let gateway = FakeGateway::start(vec![Reply::Sse(content_only(&["second"]))]);
+    let run = sandbox.run_in(
+        &elsewhere,
+        &["ask", "--resume", &id, "go on"],
+        &gateway_env(&gateway.chat_url(), TEST_KEY),
+    );
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    let said = format!(
+        "{} no longer exists \u{b7} this session now works in {}",
+        sandbox.workspace.display(),
+        elsewhere.display()
+    );
+    assert!(run.stderr.contains(&said), "{}", run.stderr);
 }
 
 #[test]
@@ -4280,7 +4368,7 @@ fn catalog_missing_counts_are_rebuilt_in_memory_until_a_locked_resume_upgrades_o
     assert_eq!(detail.manifest.total_input_tokens, 11);
     assert_eq!(detail.manifest.total_output_tokens, 7);
     assert!(store
-        .resume_without_waiting(&selector, workspace.path())
+        .resume_without_waiting(&selector, workspace.path(), Elsewhere::Refuse)
         .is_err());
     assert_eq!(
         fs::read(&path).unwrap(),

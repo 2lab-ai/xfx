@@ -74,6 +74,9 @@ pub(crate) struct Hydration {
     /// ([`super::worker::Resumption::replaces_model`]): said once, under the
     /// replay, quoting neither.
     pub(crate) model_replaced: bool,
+    /// That the session worked in another folder until now, said once under
+    /// the replay ([`crate::session::Moved::sentence`]).
+    pub(crate) moved: Option<String>,
     /// The number the next attached image takes: one past the highest the
     /// session's prompts already name, so `[Image #N]` never means two images
     /// in one conversation (upstream rebases a resumed session's ids the same
@@ -186,6 +189,7 @@ impl Hydration {
             provider: None,
             unauthenticated: None,
             model_replaced: false,
+            moved: None,
             next_image: state
                 .turns
                 .iter()

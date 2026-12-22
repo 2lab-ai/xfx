@@ -108,7 +108,7 @@ use crate::provider::model::{
 };
 use crate::provider::setup::{setup_transaction, SetupProblem};
 use crate::provider::{Bundle, ProviderId};
-use crate::session::{SessionEvent, SessionId, SessionStore, WritableSession};
+use crate::session::{Elsewhere, SessionEvent, SessionId, SessionStore, WritableSession};
 use crate::workspace::access::{self as workspace_access, WorkspaceAccess};
 use crate::workspace::{AccessScope, ProjectContext};
 
@@ -1424,9 +1424,21 @@ pub(crate) fn spawn(
 /// holds, a workspace that is not a directory. Each is reported on a terminal
 /// xfx never touched, and what reaches the runtime thread is bound without a
 /// failure path ([`bind_conversation`]).
+#[derive(Debug)]
 pub(crate) struct Resumption {
     session: WritableSession,
     scope: AccessScope,
+    /// The folder the session worked in before this resume took it here.
+    moved: Option<crate::session::Moved>,
+}
+
+/// What opening the session a launch names came to.
+#[derive(Debug)]
+pub(crate) enum Opened {
+    Session(Box<Resumption>),
+    /// The session works in another folder, which still exists: not opened,
+    /// and asked about ([`super::shell::Shell::ask_folder`]).
+    Elsewhere(super::session_picker::ListedSession),
 }
 
 impl Resumption {
@@ -1436,7 +1448,7 @@ impl Resumption {
     pub(crate) fn open(
         config: &RuntimeConfig,
         selector: &crate::session::Selector,
-    ) -> io::Result<Self> {
+    ) -> io::Result<Opened> {
         let scope = conversation_scope(config).map_err(io::Error::other)?;
         let store = open_store(config)?;
         // No home, nothing to continue: upstream's launch asks for its store
@@ -1446,13 +1458,17 @@ impl Resumption {
         if store.is_unsaved() {
             return Err(io::Error::other(HOME_NOT_SET));
         }
-        let resumed = store
-            .resume(selector, &config.workspace_root)
-            .map_err(io::Error::other)?;
-        Ok(Self {
-            session: resumed.session,
-            scope,
-        })
+        match store.resume(selector, &config.workspace_root) {
+            Ok(resumed) => Ok(Opened::Session(Box::new(Self {
+                session: resumed.session,
+                scope,
+                moved: resumed.moved,
+            }))),
+            Err(crate::session::SessionError::OtherFolder { session, .. }) => {
+                Ok(Opened::Elsewhere(bridge::inert_session((*session).into())))
+            }
+            Err(err) => Err(io::Error::other(err)),
+        }
     }
 
     /// The model the session last ran under.
@@ -1581,7 +1597,10 @@ impl Resumption {
     /// ([`bridge::inert_hydration`]): the launch hands this to the shell
     /// directly, so no channel does it on the way.
     pub(crate) fn hydration(&self) -> super::hydration::Hydration {
-        bridge::inert_hydration(super::hydration::Hydration::of(self.session.state(), None))
+        bridge::inert_hydration(super::hydration::Hydration {
+            moved: self.moved.as_ref().map(crate::session::Moved::sentence),
+            ..super::hydration::Hydration::of(self.session.state(), None)
+        })
     }
 
     /// What the launch says of a goal the session left unfinished
@@ -2545,13 +2564,7 @@ impl Runtime {
                     .into_iter()
                     .filter(|summary| summary.history_turns > 0 || summary.title.is_some())
                     .filter(|summary| active.as_deref() != Some(summary.id.as_str()))
-                    .map(|summary| super::session_picker::ListedSession {
-                        id: summary.id,
-                        title: summary.title,
-                        workspace: summary.workspace_root,
-                        updated_at_ms: summary.updated_at_ms,
-                        turns: summary.history_turns.max(1),
-                    })
+                    .map(super::session_picker::ListedSession::from)
                     .collect()
             };
         let current = read(ListScope::CurrentWorkspace(
@@ -2577,6 +2590,9 @@ impl Runtime {
     /// releases its lock; xfx writes no session before its first prompt or a
     /// `/rename`, so the one dropped here is always one worth keeping.
     ///
+    /// A session of another folder is refused with nothing written, for the
+    /// picker to ask about, unless `elsewhere` says that the person answered.
+    ///
     /// The provider and the model follow the launch's rule
     /// ([`Resumption::selection`]): the session continues on the provider it
     /// last recorded, as upstream's picker resume does (`hydrateResumedSession`
@@ -2587,6 +2603,7 @@ impl Runtime {
     fn resume_by_id(
         &mut self,
         id: &str,
+        elsewhere: Elsewhere,
         mirror: &CancelToken,
     ) -> Result<super::hydration::Hydration, super::session_picker::ResumeFailure> {
         use super::session_picker::ResumeFailure;
@@ -2597,15 +2614,18 @@ impl Runtime {
             .resume_without_waiting(
                 &crate::session::Selector::Id(id),
                 &self.config.workspace_root,
+                elsewhere,
             )
             .map_err(|err| match err {
                 crate::session::SessionError::Busy { .. } => ResumeFailure::OpenElsewhere,
+                crate::session::SessionError::OtherFolder { .. } => ResumeFailure::OtherFolder,
                 _ => ResumeFailure::Unavailable,
             })?;
         Ok(self.switch_to(
             Resumption {
                 session: resumed.session,
                 scope,
+                moved: resumed.moved,
             },
             mirror,
         ))
@@ -2717,6 +2737,7 @@ impl Runtime {
             Resumption {
                 session: fork,
                 scope,
+                moved: None,
             },
             mirror,
         );
@@ -2770,6 +2791,10 @@ impl Runtime {
             Some(self.model().to_string()),
         );
         replay.settings = Some(self.settings.clone());
+        replay.moved = resumption
+            .moved
+            .as_ref()
+            .map(crate::session::Moved::sentence);
         replay.keeps_fast_binding = keeps_fast_binding;
         // The band is on the provider it was on: told where the session
         // continues, and whether that provider can authenticate, when the
@@ -3715,17 +3740,10 @@ async fn turn_loop(
                 Ended::Turn
             }
             TurnWork::Resume(id) => {
-                match state.resume_by_id(&id, &cancel.mirror()) {
-                    Ok(replay) => {
-                        bridge::send_terminal(events, UiEvent::Resumed(replay)).await;
-                        state.say_goal_unfinished(events).await;
-                    }
-                    Err(failure) => {
-                        let failed = UiEvent::ResumeFailed { id, failure };
-                        bridge::send_terminal(events, failed).await;
-                    }
-                }
-                Ended::Turn
+                resume_picked(&mut state, id, Elsewhere::Refuse, events, &cancel).await
+            }
+            TurnWork::ResumeHere(id) => {
+                resume_picked(&mut state, id, Elsewhere::OpenHere, events, &cancel).await
             }
             TurnWork::ForkPoints => {
                 let points = state.fork_points();
@@ -3788,6 +3806,27 @@ async fn turn_loop(
             Ended::Turn => {}
         }
     }
+}
+
+/// The session `/resume` picked made the conversation, or why it was not
+/// ([`Runtime::resume_by_id`]).
+async fn resume_picked(
+    state: &mut Runtime,
+    id: String,
+    elsewhere: Elsewhere,
+    events: &Sender<UiEvent>,
+    cancel: &Cancellation,
+) -> Ended {
+    match state.resume_by_id(&id, elsewhere, &cancel.mirror()) {
+        Ok(replay) => {
+            bridge::send_terminal(events, UiEvent::Resumed(replay)).await;
+            state.say_goal_unfinished(events).await;
+        }
+        Err(failure) => {
+            bridge::send_terminal(events, UiEvent::ResumeFailed { id, failure }).await;
+        }
+    }
+    Ended::Turn
 }
 
 /// A reset, from the loop: what its stop dropped is told before the
@@ -6924,6 +6963,18 @@ mod tests {
 
     /// A configuration from a home and a workspace that exist and hold no
     /// settings.
+    /// The saved session of this workspace that `selector` names, opened as a
+    /// launch opens it.
+    fn open_saved(
+        config: &RuntimeConfig,
+        selector: &crate::session::Selector,
+    ) -> io::Result<Resumption> {
+        match Resumption::open(config, selector)? {
+            Opened::Session(resumed) => Ok(*resumed),
+            Opened::Elsewhere(session) => panic!("it works in {}", session.workspace),
+        }
+    }
+
     fn config(home: &std::path::Path, workspace: &std::path::Path) -> RuntimeConfig {
         RuntimeConfig::load_with(
             &Environment::new(Some(home.to_path_buf()), BTreeMap::new()),
@@ -8001,7 +8052,7 @@ mod tests {
         // And a resume reads exactly that.
         let id = conversation.recorder.id().clone();
         state.conversation = None;
-        let resumed = Resumption::open(&state.config, &crate::session::Selector::Id(id))
+        let resumed = open_saved(&state.config, &crate::session::Selector::Id(id))
             .expect("the saved session opens");
         assert_eq!(
             resumed.session.state().grants,
@@ -9254,7 +9305,7 @@ mod tests {
         };
 
         // The launch's (`super::super::hold`).
-        let launch = Resumption::open(&config, &crate::session::Selector::Id(id.clone()))
+        let launch = open_saved(&config, &crate::session::Selector::Id(id.clone()))
             .expect("the saved session opens")
             .hydration();
         let text = replayed_text(&launch);
@@ -9274,7 +9325,7 @@ mod tests {
         // as long as a start may take, since that start is what holds it.
         let deadline = Instant::now() + crate::process::START_PATIENCE;
         let replay = loop {
-            match state.resume_by_id(id.as_str(), &CancelToken::new()) {
+            match state.resume_by_id(id.as_str(), Elsewhere::Refuse, &CancelToken::new()) {
                 Ok(replay) => break replay,
                 Err(super::super::session_picker::ResumeFailure::OpenElsewhere)
                     if Instant::now() < deadline =>
@@ -9313,7 +9364,7 @@ mod tests {
         );
         let id = a_saved_session(&config, &grant);
 
-        let resumed = Resumption::open(&config, &crate::session::Selector::Id(id.clone()))
+        let resumed = open_saved(&config, &crate::session::Selector::Id(id.clone()))
             .expect("the saved session opens");
         assert_eq!(
             resumed.hydration().title.as_deref(),
@@ -9494,7 +9545,7 @@ mod tests {
         // fail a refusal.
         let before_tries = crate::session::store::lock_attempts_on_this_thread();
         assert_eq!(
-            state.resume_by_id(saved.as_str(), &CancelToken::new()),
+            state.resume_by_id(saved.as_str(), Elsewhere::Refuse, &CancelToken::new()),
             Err(ResumeFailure::OpenElsewhere)
         );
         assert_eq!(
@@ -9507,12 +9558,12 @@ mod tests {
 
         // A name that is not a session is the other failure.
         assert_eq!(
-            state.resume_by_id("not a session id!", &CancelToken::new()),
+            state.resume_by_id("not a session id!", Elsewhere::Refuse, &CancelToken::new()),
             Err(ResumeFailure::Unavailable)
         );
 
         let replay = state
-            .resume_by_id(saved.as_str(), &CancelToken::new())
+            .resume_by_id(saved.as_str(), Elsewhere::Refuse, &CancelToken::new())
             .expect("resumed");
         assert_eq!(replay.title.as_deref(), Some("first question alpha"));
         assert_eq!(replay.turns.len(), 1);
@@ -9536,6 +9587,55 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_session_of_another_folder_is_asked_about_and_opened_here_only_when_told_to() {
+        use super::super::session_picker::ResumeFailure;
+        let home = tempfile::tempdir().expect("a home");
+        let [theirs, here] = [(); 2].map(|()| tempfile::tempdir().expect("a workspace"));
+        let theirs = theirs.path().canonicalize().expect("a real path");
+        let here = here.path().canonicalize().expect("a real path");
+        for folder in [&theirs, &here] {
+            std::fs::create_dir_all(folder).expect("a folder");
+        }
+        let saved = a_saved_session(
+            &config(home.path(), &theirs),
+            &Grant::new("edit_file", "notes.txt".to_string()),
+        );
+        let config = config(home.path(), &here);
+        let named = crate::session::Selector::Id(saved.clone());
+        let log = || {
+            let dir = home.path().join(".xfx/sessions").join(saved.as_str());
+            ["events.jsonl", "session.json"].map(|name| std::fs::read(dir.join(name)).unwrap())
+        };
+        let before = log();
+        // A launch opens nothing, and has the row the picker asks about.
+        match Resumption::open(&config, &named).expect("read") {
+            Opened::Elsewhere(row) => {
+                assert_eq!(row.id, saved.as_str());
+                assert_eq!(row.workspace, theirs.to_str().unwrap());
+                assert_eq!(row.title.as_deref(), Some("first question alpha"));
+            }
+            Opened::Session(_) => panic!("opened in another folder"),
+        }
+        let store = open_store(&config).expect("a store");
+        let mut state = a_runtime(config, store, a_prompter(), a_questioner());
+        let refused = state.resume_by_id(saved.as_str(), Elsewhere::Refuse, &CancelToken::new());
+        assert_eq!(refused, Err(ResumeFailure::OtherFolder));
+        assert!(state.conversation.is_none());
+        assert_eq!(log(), before, "a question wrote to the session");
+
+        let replay = state
+            .resume_by_id(saved.as_str(), Elsewhere::OpenHere, &CancelToken::new())
+            .expect("opened here");
+        let moved = format!(
+            "this session worked in {} \u{b7} it now works in {}",
+            theirs.display(),
+            here.display()
+        );
+        assert_eq!(replay.moved, Some(moved));
+        assert_ne!(log(), before);
+    }
+
     /// The words of every goal notice in `seen`.
     fn goal_notices(seen: &mut mpsc::Receiver<UiEvent>) -> Vec<String> {
         std::iter::from_fn(|| seen.try_recv().ok())
@@ -9554,7 +9654,7 @@ mod tests {
         let saved = a_saved_session(&config, &Grant::new("edit_file", "notes.txt".to_string()));
         // Left active, as a process that died in the goal's turn leaves it.
         let task = crate::goal::Action::Set("write the report".to_string());
-        let opened = Resumption::open(&config, &crate::session::Selector::Id(saved.clone()))
+        let opened = open_saved(&config, &crate::session::Selector::Id(saved.clone()))
             .expect("the session opens");
         assert_eq!(opened.unfinished_goal(), None, "it has no goal yet");
         let mut recorder = crate::session::SessionRecorder::new(
@@ -9566,7 +9666,7 @@ mod tests {
         let says = "interrupted \u{b7} write the report \u{b7} /goal resume to go on";
 
         // At launch, before the band is up.
-        let opened = Resumption::open(&config, &crate::session::Selector::Id(saved.clone()))
+        let opened = open_saved(&config, &crate::session::Selector::Id(saved.clone()))
             .expect("the session opens");
         assert_eq!(
             opened.unfinished_goal(),
@@ -9799,7 +9899,7 @@ mod tests {
         let mut config = saved_under.clone();
         config.model = "another-model".to_string();
         config.permission_mode = PermissionMode::Yolo;
-        let resumed = Resumption::open(&config, &crate::session::Selector::Id(id))
+        let resumed = open_saved(&config, &crate::session::Selector::Id(id))
             .expect("the saved session opens");
         assert_eq!(resumed.model(), saved_under.model);
         let store = open_store(&config).expect("a store");
@@ -9913,7 +10013,7 @@ mod tests {
         let before = session_files(&state, &saved);
 
         state
-            .resume_by_id(saved.as_str(), &CancelToken::new())
+            .resume_by_id(saved.as_str(), Elsewhere::Refuse, &CancelToken::new())
             .expect("resumed");
         assert_eq!(session_files(&state, &saved), before, "the picker wrote");
 
@@ -9980,7 +10080,7 @@ mod tests {
         let mut state = a_runtime(config, store, a_prompter(), a_questioner());
         let before = session_files(&state, &saved);
         state
-            .resume_by_id(saved.as_str(), &CancelToken::new())
+            .resume_by_id(saved.as_str(), Elsewhere::Refuse, &CancelToken::new())
             .expect("resumed");
         let (events_tx, _events_rx) = mpsc::channel(bridge::UI_EVENTS);
         on_a_runtime(drop_conversation(&mut state, &events_tx, 0));
@@ -10153,8 +10253,7 @@ mod tests {
         later.fast_mode = false;
         later.model = "fake/model-a".to_string();
         later.sources.model = crate::config::SettingSource::ProcessOverride;
-        let resumed =
-            Resumption::open(&later, &crate::session::Selector::Id(id.clone())).expect("opens");
+        let resumed = open_saved(&later, &crate::session::Selector::Id(id.clone())).expect("opens");
         assert_eq!(resumed.settings(), Some(&chosen));
         assert_eq!(
             resumed.selection(&later, &later.model),
@@ -10165,7 +10264,7 @@ mod tests {
         let store = open_store(&later).expect("a store");
         let mut state = a_runtime(later, store, a_prompter(), a_questioner());
         state
-            .resume_by_id(id.as_str(), &CancelToken::new())
+            .resume_by_id(id.as_str(), Elsewhere::Refuse, &CancelToken::new())
             .expect("resumed");
         assert_eq!(state.settings, chosen);
         assert_eq!(state.config.permission_mode, PermissionMode::Yolo);
@@ -10645,7 +10744,7 @@ mod tests {
         let mut state = a_runtime(launched, store, a_prompter(), a_questioner());
         assert_eq!(state.settings, TurnSettings::default());
         state
-            .resume_by_id(saved.as_str(), &CancelToken::new())
+            .resume_by_id(saved.as_str(), Elsewhere::Refuse, &CancelToken::new())
             .expect("resumed");
         state
             .selector
@@ -10708,7 +10807,7 @@ mod tests {
         let saved_under = config(home.path(), workspace.path());
         let grant = Grant::new("edit_file", "notes.txt".to_string());
         let id = a_saved_session(&saved_under, &grant);
-        let resumed = Resumption::open(&saved_under, &crate::session::Selector::Id(id))
+        let resumed = open_saved(&saved_under, &crate::session::Selector::Id(id))
             .expect("the saved session opens");
         let store = open_store(&saved_under).expect("a store");
         let mut state = a_runtime(saved_under.clone(), store, a_prompter(), a_questioner());
@@ -10757,7 +10856,7 @@ mod tests {
             crate::session::Selector::Last,
             crate::session::Selector::Id(SessionId::parse("no-such-session").expect("an id")),
         ] {
-            let Err(err) = Resumption::open(&config, &selector) else {
+            let Err(err) = open_saved(&config, &selector) else {
                 panic!("{selector:?} opened a session that does not exist");
             };
             assert!(!err.to_string().is_empty(), "{selector:?}");
@@ -13835,7 +13934,7 @@ mod tests {
         };
         // At launch, through the resumption.
         let resumed =
-            Resumption::open(&config, &crate::session::Selector::Id(saved.clone())).expect("opens");
+            open_saved(&config, &crate::session::Selector::Id(saved.clone())).expect("opens");
         assert_eq!(resumed.settings(), Some(&chosen));
         drop(resumed);
         // From the picker, into a runtime in other settings.
@@ -13843,7 +13942,7 @@ mod tests {
         let mut state = a_runtime(config, store, a_prompter(), a_questioner());
         assert_eq!(state.settings, TurnSettings::default());
         let replay = state
-            .resume_by_id(saved.as_str(), &CancelToken::new())
+            .resume_by_id(saved.as_str(), Elsewhere::Refuse, &CancelToken::new())
             .expect("resumed");
         assert_eq!(state.settings, chosen);
         assert_eq!(replay.settings, Some(chosen));
@@ -13885,7 +13984,7 @@ mod tests {
             recorder.id().clone()
         };
         let opened = |id: &SessionId| {
-            Resumption::open(&config, &crate::session::Selector::Id(id.clone())).expect("opens")
+            open_saved(&config, &crate::session::Selector::Id(id.clone())).expect("opens")
         };
         let model = config.model.as_str();
 
@@ -13992,7 +14091,7 @@ mod tests {
         config.model = "zai/glm-5.2".to_string();
         config.sources.model = crate::config::SettingSource::UserGlobal;
         let opened = |config: &RuntimeConfig, id: SessionId| {
-            Resumption::open(config, &crate::session::Selector::Id(id)).expect("opens")
+            open_saved(config, &crate::session::Selector::Id(id)).expect("opens")
         };
 
         // On llmux in its own model: the profile's model is the Gateway's,
@@ -14068,7 +14167,7 @@ mod tests {
         let mut unchosen = config.clone();
         unchosen.sources.model = crate::config::SettingSource::CompiledDefault;
         let opened = |config: &RuntimeConfig, id: SessionId| {
-            Resumption::open(config, &crate::session::Selector::Id(id)).expect("opens")
+            open_saved(config, &crate::session::Selector::Id(id)).expect("opens")
         };
         // The same model, recorded by a later `PreferencesChanged` over a
         // clean start.
@@ -14228,7 +14327,7 @@ mod tests {
             a_questioner(),
         );
         let replay = state
-            .resume_by_id(saved.as_str(), &CancelToken::new())
+            .resume_by_id(saved.as_str(), Elsewhere::Refuse, &CancelToken::new())
             .expect("resumed");
         assert_eq!(state.config.provider, ProviderId::Llmux);
         assert_eq!(state.selector.provider(), ProviderId::Llmux);
@@ -14405,7 +14504,7 @@ mod tests {
         assert_eq!(undo_said(&mut events_rx), "Nothing to undo.");
 
         state
-            .resume_by_id(&id, &CancelToken::new())
+            .resume_by_id(&id, Elsewhere::Refuse, &CancelToken::new())
             .expect("the session resumes");
         on_a_runtime(run_undo(&state, &events_tx, Mark::LATEST, false));
         assert_eq!(undo_said(&mut events_rx), "Nothing to undo.");
@@ -17551,6 +17650,7 @@ mod tests {
             other.resume_without_waiting(
                 &crate::session::Selector::Id(id.clone()),
                 &state.config.workspace_root,
+                Elsewhere::Refuse,
             ),
             Err(crate::session::SessionError::Busy { .. })
         )
@@ -17690,6 +17790,7 @@ mod tests {
                 .resume_without_waiting(
                     &crate::session::Selector::Id(source.clone()),
                     &state.config.workspace_root,
+                    Elsewhere::Refuse,
                 )
                 .expect("the source is free"),
         );
@@ -20733,7 +20834,7 @@ mod tests {
         let mut tampered = crate::image::fixture::SHOT_PNG.to_vec();
         tampered[40] ^= 0xff;
         std::fs::write(&copy, &tampered).expect("tamper");
-        let resumed = Resumption::open(&state.config, &crate::session::Selector::Id(id))
+        let resumed = open_saved(&state.config, &crate::session::Selector::Id(id))
             .expect("its copy is there, so the session reads");
         state.resume(resumed, &CancelToken::new());
         let requests = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
@@ -20758,7 +20859,7 @@ mod tests {
                     .id()
                     .clone();
                 state.conversation = None;
-                let resumed = Resumption::open(&state.config, &crate::session::Selector::Id(id))
+                let resumed = open_saved(&state.config, &crate::session::Selector::Id(id))
                     .expect("its copy is whole");
                 state.resume(resumed, &CancelToken::new());
             }
@@ -20864,7 +20965,7 @@ mod tests {
                         .expect("chmod");
                 }
             }
-            let resumed = Resumption::open(&state.config, &crate::session::Selector::Id(id))
+            let resumed = open_saved(&state.config, &crate::session::Selector::Id(id))
                 .expect("its copy is a file, so the session reads");
             state.resume(resumed, &CancelToken::new());
             let requests = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
@@ -20955,7 +21056,7 @@ mod tests {
         for how in ["changed", "gone", "grown past the limit"] {
             let (_home, _workspace, mut state) = seeing_runtime();
             let (id, copy) = a_session_with_a_prompt_image(&state);
-            let resumed = Resumption::open(&state.config, &crate::session::Selector::Id(id))
+            let resumed = open_saved(&state.config, &crate::session::Selector::Id(id))
                 .expect("its copy is whole");
             state.resume(resumed, &CancelToken::new());
             let requests = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
@@ -21045,7 +21146,7 @@ mod tests {
         ] {
             let (_home, _workspace, mut state) = seeing_runtime();
             let (id, copy) = a_session_with_a_prompt_image_of(&state, &bytes);
-            let resumed = Resumption::open(&state.config, &crate::session::Selector::Id(id))
+            let resumed = open_saved(&state.config, &crate::session::Selector::Id(id))
                 .expect("its copy is whole");
             state.resume(resumed, &CancelToken::new());
             let requests = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
@@ -21102,7 +21203,7 @@ mod tests {
             .recorder
             .id()
             .clone();
-        let picked = state.resume_by_id(id.as_str(), &CancelToken::new());
+        let picked = state.resume_by_id(id.as_str(), Elsewhere::Refuse, &CancelToken::new());
         assert!(
             matches!(
                 picked,
@@ -21194,7 +21295,7 @@ mod tests {
                     .id()
                     .clone();
                 state.conversation = None;
-                let resumption = Resumption::open(&state.config, &crate::session::Selector::Id(id))
+                let resumption = open_saved(&state.config, &crate::session::Selector::Id(id))
                     .expect("a tool image's copy does not stop a resume");
                 state.resume(resumption, &CancelToken::new());
             }
@@ -21500,7 +21601,7 @@ mod tests {
         let workspace = tempfile::tempdir().expect("a workspace");
         let config = config(home.path(), workspace.path());
         let id = a_sealed_session_that_asked(&config);
-        let resumed = Resumption::open(&config, &crate::session::Selector::Id(id))
+        let resumed = open_saved(&config, &crate::session::Selector::Id(id))
             .expect("the saved session opens");
 
         let replay = resumed.hydration();

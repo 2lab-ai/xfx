@@ -1166,6 +1166,83 @@ fn a_resume_that_names_no_session_is_refused_before_the_terminal_is_taken() {
     assert_eq!(sandbox.session_ids(), Vec::<String>::new());
 }
 
+#[test]
+fn a_resume_from_another_folder_asks_where_to_open_the_session() {
+    // fx v0.0.20 (D112): a launch that names a session of another folder that
+    // still exists asks in the session picker before anything is changed.
+    let gateway = FakeGateway::start(vec![
+        support::fake_gateway::Reply::Sse(support::fake_gateway::content_only(&["MARKER-FIRST"])),
+        support::fake_gateway::Reply::Sse(support::fake_gateway::content_only(&["MARKER-SECOND"])),
+    ]);
+    let sandbox = Sandbox::new();
+    let mut ask = tui_with(&sandbox, &gateway);
+    ask.args(["ask", "first question alpha"]);
+    assert!(xfx::process::output(&mut ask)
+        .expect("ask")
+        .status
+        .success());
+    let id = sandbox.session_ids().remove(0);
+    let theirs = std::fs::canonicalize(&sandbox.workspace).expect("the workspace");
+    let folder = tempfile::tempdir().expect("another folder");
+    let here = folder.path().canonicalize().expect("canonicalize");
+    let question = format!(
+        "This session works in {}. Restart xfx there?",
+        theirs.display()
+    );
+    let log = || {
+        let dir = sandbox.sessions_dir().join(&id);
+        ["events.jsonl", "session.json"].map(|name| std::fs::read(dir.join(name)).expect("a file"))
+    };
+    let open = |cwd: &std::path::Path| {
+        let pty = Pty::open();
+        pty.resize(40, 200);
+        let mut command = tui_with(&sandbox, &gateway);
+        command.current_dir(cwd).arg("--resume").arg(&id);
+        let session = Session::spawn_without_taking_the_terminal(&pty, command);
+        session.wait_for(READY);
+        (pty, session)
+    };
+
+    // Escape goes back to the list and changes nothing.
+    let before = log();
+    let (_pty, mut session) = open(&here);
+    let screen = (40, 200);
+    session.wait_for(&question);
+    session.wait_for("enter restart there     n open here     esc back");
+    session.type_bytes(b"\x1b");
+    let list = "enter resume     esc close";
+    on_screen(&session, screen, &[list], &["Restart xfx there?"]);
+    session.type_bytes(b"\x1b");
+    on_screen(&session, screen, &[], &[list, "All workspaces"]);
+    assert_eq!(session.quit().code(), Some(0));
+    assert_eq!(log(), before, "a question nobody answered changed it");
+
+    // Enter starts xfx again in the session's folder.
+    let (_pty, mut session) = open(&here);
+    session.wait_for(&question);
+    session.type_bytes(b"\r");
+    session.wait_for("session resumed:");
+    assert_eq!(session.quit().code(), Some(0));
+    assert_eq!(log(), before, "the session moved");
+
+    // `n` opens it here, and says that it moved.
+    let (_pty, mut session) = open(&here);
+    session.wait_for(&question);
+    session.type_bytes(b"n");
+    session.wait_for("session resumed:");
+    let said = format!("this session worked in {}", theirs.display());
+    session.wait_for(&said);
+    session.type_bytes(b"second question beta\r");
+    session.wait_for("MARKER-SECOND");
+    assert_eq!(session.quit().code(), Some(0));
+    assert_ne!(log(), before);
+
+    // It works here from now on, so nothing is asked.
+    let (_pty, mut session) = open(&here);
+    session.wait_for("session resumed:");
+    assert_eq!(session.quit().code(), Some(0));
+}
+
 /// A profile fx v0.0.16 refuses stops the TUI before the terminal is
 /// taken: fx loads the startup state after its terminal check and before raw
 /// mode (`bootstrapInteractiveApp`, `app_lifecycle.zig:851-883@481104fd`),

@@ -878,9 +878,13 @@ fn a_fork_belongs_to_the_workspace_it_is_made_in() {
     drop(recorder);
     let resumed = bench
         .store
-        .resume(&Selector::Id(source.clone()), &elsewhere)
+        .resume_without_waiting(
+            &Selector::Id(source.clone()),
+            &elsewhere,
+            crate::session::Elsewhere::OpenHere,
+        )
         .expect("resumed elsewhere");
-    assert!(resumed.rebound);
+    assert!(resumed.moved.is_some());
     let mut recorder = SessionRecorder::new(bench.store.clone(), resumed.session);
     turn(&mut recorder, "three", "THREE");
     drop(recorder);
@@ -1080,10 +1084,11 @@ fn a_fork_holds_its_own_lock_until_it_is_dropped() {
 
     let mut fork = bench.fork(&source, 2).expect("forked");
     let id = fork.id().clone();
-    match bench
-        .store
-        .resume_without_waiting(&Selector::Id(id.clone()), &bench.workspace)
-    {
+    match bench.store.resume_without_waiting(
+        &Selector::Id(id.clone()),
+        &bench.workspace,
+        crate::session::Elsewhere::Refuse,
+    ) {
         Err(SessionError::Busy { id: busy }) => assert_eq!(busy, id.as_str()),
         other => panic!("a fork in hand was not busy: {other:?}"),
     }
@@ -1100,7 +1105,11 @@ fn a_fork_holds_its_own_lock_until_it_is_dropped() {
     drop(fork);
     let resumed = bench
         .store
-        .resume_without_waiting(&Selector::Id(id), &bench.workspace)
+        .resume_without_waiting(
+            &Selector::Id(id),
+            &bench.workspace,
+            crate::session::Elsewhere::Refuse,
+        )
         .expect("let go when dropped");
     let users: Vec<&str> = resumed
         .session

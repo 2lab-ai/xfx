@@ -51,6 +51,7 @@
 //! once -- the `↓ Loading more…` upstream shows while its next page is read
 //! has nothing to wait for.
 
+use super::input::{Action, Input};
 use super::picker::{cells, edge_start, pad_to};
 use super::theme::Palette;
 
@@ -94,6 +95,9 @@ const EMPTY: &str = "No sessions found.";
 /// What a compact row with a failure under it ends with (`:483`).
 const RETRY: &str = " \u{b7} retry";
 
+/// The same for one of another folder (`compact_question_text`, v0.0.21).
+const RESTART: &str = " \u{b7} restart there?";
+
 /// The row under the last loaded session while there are more (`:432`).
 const LOAD_MORE: &str = "\u{2193} Load more";
 
@@ -118,6 +122,15 @@ const KEY_HELP: [&str; 5] = [
     "enter esc",
 ];
 
+/// The same while the picker asks where to open the marked session
+/// (`folder_question_hint_variants`, `resume_menu_presentation.zig` v0.0.21).
+const FOLDER_HELP: [&str; 4] = [
+    "enter restart there     n open here     esc back",
+    "enter restart there  n open here  esc back",
+    "enter restart  n here  esc back",
+    "enter n esc",
+];
+
 /// One saved session, as the picker lists it.
 ///
 /// The store's summary less what a row does not show, and only text: the
@@ -134,6 +147,18 @@ pub(crate) struct ListedSession {
     pub(crate) workspace: String,
     pub(crate) updated_at_ms: i64,
     pub(crate) turns: u64,
+}
+
+impl From<crate::session::SessionSummary> for ListedSession {
+    fn from(summary: crate::session::SessionSummary) -> Self {
+        Self {
+            id: summary.id,
+            title: summary.title,
+            workspace: summary.workspace_root,
+            updated_at_ms: summary.updated_at_ms,
+            turns: summary.history_turns.max(1),
+        }
+    }
 }
 
 impl ListedSession {
@@ -199,6 +224,9 @@ pub(crate) enum Scope {
 pub(crate) enum ResumeFailure {
     /// Another xfx holds its writer lock.
     OpenElsewhere,
+    /// It works in another folder, which still exists, so the picker asks
+    /// where to open it ([`FolderAnswer`]): a question, and no failure.
+    OtherFolder,
     /// Anything else: gone, damaged, insecure, unreadable.
     Unavailable,
 }
@@ -211,14 +239,37 @@ impl ResumeFailure {
     /// press enter to retry.`, has no xfx counterpart: xfx's store reads
     /// exactly the bytes a manifest publishes, so a log caught mid-write is a
     /// tail the resume ignores rather than a session it refuses.
-    fn sentence(self) -> &'static str {
+    ///
+    /// A session of another folder is asked about in upstream's words
+    /// (`composeFolderQuestionRow`, v0.0.21), `folder` being the marked
+    /// session's.
+    fn sentence(self, folder: &str) -> String {
         match self {
             Self::OpenElsewhere => {
                 "This session is open in another xfx. Close it there, then press enter to retry."
+                    .into()
             }
-            Self::Unavailable => "Unable to resume this session.",
+            Self::OtherFolder => {
+                format!("This session works in {folder}. Restart xfx there?")
+            }
+            Self::Unavailable => "Unable to resume this session.".into(),
         }
     }
+}
+
+/// What a key answers the question where to open a session of another folder
+/// (D112, `routeFolderQuestionByte`, `app_input_runtime.zig` v0.0.21).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FolderAnswer {
+    /// Enter or `y`: xfx starts again in the session's folder.
+    Restart,
+    /// `n`: the session is opened here, and works here from then on.
+    Here,
+    /// Escape: back to the list.
+    Back,
+    /// No answer. The question takes no text, so what is typed or pasted at
+    /// it does not change the search, and with it the row it is about.
+    None,
 }
 
 /// Where the listing stands (`load_state`).
@@ -255,7 +306,6 @@ impl SessionAction {
     /// What an ordinary decoded action means to the picker, and `None` for the
     /// keystrokes that go on to the composer.
     pub(crate) fn of(action: super::input::Action) -> Option<Self> {
-        use super::input::Action;
         match action {
             Action::Up | Action::ControlK => Some(Self::Up),
             Action::Down | Action::ControlJ => Some(Self::Down),
@@ -318,6 +368,9 @@ pub(crate) struct SessionPicker {
     page: usize,
     /// How many of the scope's sessions are loaded: whole pages.
     loaded: usize,
+    /// The session a launch named, which works in another folder: asked about
+    /// once the listing is here.
+    asked: Option<ListedSession>,
 }
 
 impl SessionPicker {
@@ -337,6 +390,17 @@ impl SessionPicker {
             pending: None,
             page,
             loaded: page,
+            asked: None,
+        }
+    }
+
+    /// A picker on every folder's sessions that asks where to open `session`
+    /// (`pickLaunchSession`, `app_session_runtime.zig` v0.0.21).
+    pub(crate) fn asking(session: ListedSession, page: usize) -> Self {
+        Self {
+            scope: Scope::All,
+            asked: Some(session),
+            ..Self::open("", page)
         }
     }
 
@@ -347,6 +411,18 @@ impl SessionPicker {
         self.rebuild(query);
         self.loaded = self.page;
         self.reset();
+        if let (Load::Ready(listing), Some(session)) = (&mut self.load, self.asked.take()) {
+            // One a full listing leaves out is one the person named.
+            let at = listing.all.iter().position(|row| row.id == session.id);
+            let at = at.unwrap_or_else(|| {
+                listing.all.insert(0, session.clone());
+                0
+            });
+            self.rebuild(query);
+            self.loaded = self.page * (at / self.page + 1);
+            self.selected = at;
+            self.failed(session.id, ResumeFailure::OtherFolder);
+        }
     }
 
     /// Takes the composer's text as the search. A search that changed puts the
@@ -480,6 +556,39 @@ impl SessionPicker {
         items.get(self.selected).map(|session| session.id.clone())
     }
 
+    /// The session of another folder the picker asks about, and what `event`
+    /// answers. `None` when it asks nothing, or for a key that leaves the
+    /// question: a move, the other scope, the way out of the session.
+    pub(crate) fn answers(&self, event: &Input) -> Option<(String, FolderAnswer)> {
+        let Some((id, ResumeFailure::OtherFolder)) = &self.failure else {
+            return None;
+        };
+        let answer = match event {
+            Input::Action(Action::Submit) | Input::Text('y' | 'Y') => FolderAnswer::Restart,
+            Input::Text('n' | 'N') => FolderAnswer::Here,
+            Input::Action(Action::Escape) => FolderAnswer::Back,
+            Input::Action(
+                Action::Up
+                | Action::Down
+                | Action::PageUp
+                | Action::PageDown
+                | Action::Tab
+                | Action::BackTab
+                | Action::Cancel
+                | Action::Eof
+                | Action::Redraw,
+            )
+            | Input::Report(_) => return None,
+            _ => FolderAnswer::None,
+        };
+        Some((id.clone(), answer))
+    }
+
+    /// Escape at the question: the list, as it was.
+    pub(crate) fn drop_question(&mut self) {
+        self.failure = None;
+    }
+
     /// Records that the runtime has been asked to resume `id`.
     pub(crate) fn resuming(&mut self, id: String) {
         self.failure = None;
@@ -488,9 +597,15 @@ impl SessionPicker {
 
     /// The runtime could not resume `id`: the row under the header says why,
     /// and Enter may ask again.
+    ///
+    /// A question is about the marked session. One whose mark has moved on
+    /// while the runtime looked is not asked, so no key answers for a row
+    /// the person has left.
     pub(crate) fn failed(&mut self, id: String, failure: ResumeFailure) {
         self.pending = None;
-        self.failure = Some((id, failure));
+        let marked = self.items().get(self.selected).map(|row| row.id == id);
+        let asked = failure != ResumeFailure::OtherFolder || marked == Some(true);
+        self.failure = asked.then_some((id, failure));
     }
 
     /// The scope's sessions, every page.
@@ -687,7 +802,9 @@ impl SessionPicker {
             return rows;
         }
         if let (Some(row), Some((_, failure))) = (layout.feedback_row, self.failure.as_ref()) {
-            rows[usize::from(row)] = failure_row(*failure, cols, palette);
+            let marked = items.get(self.selected);
+            let folder = marked.map_or("", |session| session.workspace.as_str());
+            rows[usize::from(row)] = failure_row(*failure, folder, cols, palette);
         }
         let navigation = items.len() + usize::from(more);
         let selected = self.selected.min(navigation - 1);
@@ -718,12 +835,16 @@ impl SessionPicker {
             };
             let marked = index == selected;
             let row = if layout.feedback_inline {
-                let budget = cols.saturating_sub(u16::try_from(cells(RETRY)).unwrap_or(0));
+                let said = match self.failure {
+                    Some((_, ResumeFailure::OtherFolder)) => RESTART,
+                    _ => RETRY,
+                };
+                let budget = cols.saturating_sub(u16::try_from(cells(said)).unwrap_or(0));
                 let mut row = title_row(session, marked, self.now_ms(), &columns, budget, palette);
                 row.push_str(palette.notice_label());
                 row.push_str(super::frame::clip(
-                    RETRY,
-                    cols.min(u16::try_from(cells(RETRY)).unwrap_or(0)),
+                    said,
+                    cols.min(u16::try_from(cells(said)).unwrap_or(0)),
                 ));
                 row.push_str(palette.reset());
                 row
@@ -896,15 +1017,18 @@ fn state_row(message: &str, cols: u16, palette: Palette) -> String {
 
 /// The row that says why the last Enter did not resume, in upstream's
 /// `red_style` -- the outcome label's grey in either theme
-/// (`theme.zig:88,131`; [`Palette::notice_label`]).
-fn failure_row(failure: ResumeFailure, cols: u16, palette: Palette) -> String {
+/// (`theme.zig:88,131`; [`Palette::notice_label`]). The question where to
+/// open a session is no failure, and is written plain.
+fn failure_row(failure: ResumeFailure, folder: &str, cols: u16, palette: Palette) -> String {
     let width = usize::from(cols);
     let mut row = String::new();
     let indent = if width > 4 { INDENT.len() } else { 0 };
     row.push_str(&INDENT[..indent]);
-    row.push_str(palette.notice_label());
+    if failure != ResumeFailure::OtherFolder {
+        row.push_str(palette.notice_label());
+    }
     row.push_str(&super::picker::ellipsized(
-        failure.sentence(),
+        &one_line(&failure.sentence(folder)),
         width.saturating_sub(indent),
     ));
     row.push_str(palette.reset());
@@ -980,13 +1104,18 @@ fn age(updated_at_ms: i64, now_ms: i64) -> String {
     }
 }
 
-/// What the hint row says while the picker is up, on a screen `cols` wide.
-pub(crate) fn key_help(cols: u16) -> &'static str {
-    KEY_HELP
-        .iter()
-        .copied()
-        .find(|candidate| cells(candidate) <= usize::from(cols))
-        .unwrap_or(KEY_HELP[KEY_HELP.len() - 1])
+impl SessionPicker {
+    /// What the hint row says while the picker is up, on a screen `cols` wide.
+    pub(crate) fn key_help(&self, cols: u16) -> &'static str {
+        let rows: &[&'static str] = match self.failure {
+            Some((_, ResumeFailure::OtherFolder)) => &FOLDER_HELP,
+            _ => &KEY_HELP,
+        };
+        rows.iter()
+            .copied()
+            .find(|candidate| cells(candidate) <= usize::from(cols))
+            .unwrap_or(rows[rows.len() - 1])
+    }
 }
 
 #[cfg(test)]
@@ -1521,17 +1650,23 @@ mod tests {
     #[test]
     fn the_hint_row_gives_way_by_width_in_upstreams_order() {
         assert_eq!(
-            key_help(120),
+            SessionPicker::open("", 10).key_help(120),
             "\u{2191}\u{2193} navigate     tab scope     enter resume     esc close"
         );
         assert_eq!(
-            key_help(50),
+            SessionPicker::open("", 10).key_help(50),
             "\u{2191}\u{2193} navigate  tab scope  enter resume  esc close"
         );
-        assert_eq!(key_help(30), "\u{2191}\u{2193} move  tab scope  enter  esc");
-        assert_eq!(key_help(24), "enter resume  esc close");
-        assert_eq!(key_help(10), "enter esc");
-        assert_eq!(key_help(3), "enter esc");
+        assert_eq!(
+            SessionPicker::open("", 10).key_help(30),
+            "\u{2191}\u{2193} move  tab scope  enter  esc"
+        );
+        assert_eq!(
+            SessionPicker::open("", 10).key_help(24),
+            "enter resume  esc close"
+        );
+        assert_eq!(SessionPicker::open("", 10).key_help(10), "enter esc");
+        assert_eq!(SessionPicker::open("", 10).key_help(3), "enter esc");
     }
 
     #[test]
@@ -1583,5 +1718,60 @@ mod tests {
         assert_eq!(picker.selected().as_deref(), Some("c"));
         picker.set_query("xwk");
         assert!(picker.items().is_empty(), "a workspace is prose");
+    }
+
+    #[test]
+    fn a_session_of_another_folder_is_asked_about_on_its_own_row() {
+        let row = |id: &str, workspace: &str| ListedSession {
+            id: id.to_string(),
+            title: Some(format!("question {id}")),
+            workspace: workspace.to_string(),
+            updated_at_ms: 0,
+            turns: 1,
+        };
+        let listing = |all: Vec<ListedSession>| Listing {
+            current: Vec::new(),
+            all,
+            now_ms: 0,
+        };
+        // Named by a launch, past the first page.
+        let mut picker = SessionPicker::asking(row("s14", "/work/other"), 10);
+        assert_eq!(picker.answers(&Input::Text('n')), None, "still loading");
+        let all = (0..20).map(|at| row(&format!("s{at}"), "/work/other"));
+        picker.listed(Some(listing(all.collect())), "");
+        assert_eq!(picker.selected().as_deref(), Some("s14"));
+        let asked = "  This session works in /work/other. Restart xfx there?";
+        assert_eq!(picker.rows(120, 12, PALETTE)[1], format!("{asked}{RESET}"));
+        assert_eq!(picker.key_help(120), FOLDER_HELP[0]);
+        for (event, answer) in [
+            (Input::Action(Action::Submit), FolderAnswer::Restart),
+            (Input::Text('y'), FolderAnswer::Restart),
+            (Input::Text('n'), FolderAnswer::Here),
+            (Input::Action(Action::Escape), FolderAnswer::Back),
+            (Input::Text('x'), FolderAnswer::None),
+            (Input::Action(Action::Backspace), FolderAnswer::None),
+            (Input::Action(Action::PasteStart), FolderAnswer::None),
+        ] {
+            assert_eq!(picker.answers(&event), Some(("s14".to_string(), answer)));
+        }
+        for leaves in [Action::Down, Action::Tab, Action::Cancel, Action::Eof] {
+            assert_eq!(picker.answers(&Input::Action(leaves)), None);
+        }
+        // A move goes back to the list.
+        picker.step(true, 5);
+        assert_eq!(picker.answers(&Input::Text('n')), None);
+        // The answer came once the mark had moved on: nothing is asked.
+        picker.resuming("s14".to_string());
+        picker.failed("s14".to_string(), ResumeFailure::OtherFolder);
+        assert_eq!(picker.answers(&Input::Text('n')), None);
+        // One the listing leaves out is listed all the same.
+        let mut picker = SessionPicker::asking(row("old", "/work/old"), 10);
+        picker.listed(Some(listing(vec![row("new", "/work/new")])), "");
+        assert_eq!(picker.selected().as_deref(), Some("old"));
+        // In two rows the marked one says it.
+        assert!(picker
+            .rows(120, 2, PALETTE)
+            .iter()
+            .any(|row| row.contains(RESTART)));
     }
 }

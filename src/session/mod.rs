@@ -38,10 +38,11 @@ pub use event::{
     ToolEnding, TurnConclusion, EVENT_SCHEMA_VERSION, MAX_EVENT_FRAME_BYTES,
 };
 pub use store::{
-    turn_messages, validate_title, workspace_key, Checkpoint, Clock, DurableState, HistoryTurn,
-    ListFilter, ListScope, NewSession, Resumed, Selector, SessionDetail, SessionError, SessionId,
-    SessionList, SessionManifest, SessionRecorder, SessionStore, SessionSummary, Snapshot,
-    TitleError, TurnImage, TurnSeqs, TurnStep, TurnTiming, WritableSession, DEFAULT_LIST_LIMIT,
-    EVENTS_FILE, IMAGES_DIR, MANIFEST_FILE, MANIFEST_SCHEMA_VERSION, MAX_LIST_LIMIT,
-    MAX_RENAMED_TITLE_BYTES, SESSIONS_DIR_NAME, STAGE_SUFFIX, STORAGE_FORMAT,
+    turn_messages, validate_title, workspace_key, Checkpoint, Clock, DurableState, Elsewhere,
+    HistoryTurn, ListFilter, ListScope, Moved, NewSession, Resumed, Selector, SessionDetail,
+    SessionError, SessionId, SessionList, SessionManifest, SessionRecorder, SessionStore,
+    SessionSummary, Snapshot, TitleError, TurnImage, TurnSeqs, TurnStep, TurnTiming,
+    WritableSession, DEFAULT_LIST_LIMIT, EVENTS_FILE, IMAGES_DIR, MANIFEST_FILE,
+    MANIFEST_SCHEMA_VERSION, MAX_LIST_LIMIT, MAX_RENAMED_TITLE_BYTES, SESSIONS_DIR_NAME,
+    STAGE_SUFFIX, STORAGE_FORMAT,
 };

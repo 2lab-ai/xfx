@@ -53,6 +53,9 @@ use crate::gateway::protocol::{Message, ResultStatus, ToolCall};
 use crate::permission::Grant;
 use crate::provider::Wire;
 
+use folder::Standing;
+pub use folder::{Elsewhere, Moved};
+
 use super::event::{
     new_identifier, system_now_ms, EventEnvelope, RecordedImage, RecordedToolCall, SessionEvent,
     SteerSource, TurnConclusion, EVENT_SCHEMA_VERSION,
@@ -223,6 +226,13 @@ pub enum SessionError {
     /// which reads every prompt image's blob as it reads the conversation,
     /// `InvalidSessionFormat` or `Io` ([`read_snapshots`]).
     Unreadable { id: String, error: &'static str },
+    /// The session works in another folder than this one, `here`, and that
+    /// folder still exists: opening it here is the person's to say
+    /// ([`Elsewhere`]).
+    OtherFolder {
+        session: Box<SessionSummary>,
+        here: String,
+    },
     /// Another process holds this session open for writing.
     ///
     /// Distinct from [`Self::Corrupt`] on purpose: nothing is wrong with the
@@ -287,6 +297,16 @@ impl fmt::Display for SessionError {
                 ..
             } => f.write_str("saved session is unreadable."),
             Self::Unreadable { error, .. } => f.write_str(error),
+            // The folder is a file's words, said as `Corrupt`'s detail is.
+            Self::OtherFolder { session, here } => {
+                let theirs = crate::output::safe_one_line(&session.workspace_root, usize::MAX);
+                let id = &session.id;
+                write!(
+                    f,
+                    "session `{id}` works in {theirs}, and this is {here}; run it from {theirs}, \
+                     or open the session here with `xfx --resume {id}`"
+                )
+            }
             Self::Busy { id } => write!(
                 f,
                 "session `{id}` is already open for writing by another xfx process; \
@@ -1954,9 +1974,9 @@ pub struct NewSession {
 #[derive(Debug)]
 pub struct Resumed {
     pub session: WritableSession,
-    /// True when the session was bound to another workspace and this resume
-    /// rebound it, which is a durable event rather than a display detail.
-    pub rebound: bool,
+    /// The folder it worked in until this resume took it to another one, which
+    /// is a durable event ([`SessionEvent::WorkspaceRebound`]) and is said.
+    pub moved: Option<Moved>,
 }
 
 /// `~/.xfx/sessions`, and everything that may be done to it.
@@ -2486,12 +2506,14 @@ impl SessionStore {
     /// Reopens a session for writing, truncating any unpublished crash tail.
     ///
     /// `Selector::Last` is scoped to `workspace` and never leaves it. An exact
-    /// id may be resumed from anywhere, and doing so from a different workspace
-    /// writes a [`SessionEvent::WorkspaceRebound`] before the turn runs, so the
-    /// move is a fact in the log rather than a silent reinterpretation of every
-    /// relative path in the history.
+    /// id names a session of any folder, and one of a folder that still exists
+    /// and is not this one is refused with nothing written
+    /// ([`SessionError::OtherFolder`]). A folder that is gone leaves its
+    /// session here: a [`SessionEvent::WorkspaceRebound`] before the turn
+    /// runs, so the move is a fact in the log rather than a silent
+    /// reinterpretation of every relative path in the history.
     pub fn resume(&self, selector: &Selector, workspace: &Path) -> Result<Resumed, SessionError> {
-        self.resume_within(selector, workspace, Wait::Grace)
+        self.resume_within(selector, workspace, Wait::Grace, Elsewhere::Refuse)
     }
 
     /// [`Self::resume`], refusing at once when another process holds the
@@ -2502,12 +2524,21 @@ impl SessionStore {
     /// picking from a list is owed for a session open elsewhere is the reason,
     /// at once, on the row they picked -- and the runtime thread that asks is
     /// one a prompt typed next would otherwise wait behind.
+    ///
+    /// `elsewhere` is what the person has said of a session of another folder.
     pub fn resume_without_waiting(
         &self,
         selector: &Selector,
         workspace: &Path,
+        elsewhere: Elsewhere,
     ) -> Result<Resumed, SessionError> {
-        self.resume_within(selector, workspace, Wait::None)
+        self.resume_within(selector, workspace, Wait::None, elsewhere)
+    }
+
+    /// The folder session `id` works in, as its manifest names it.
+    pub(crate) fn folder(&self, id: &SessionId) -> Result<PathBuf, SessionError> {
+        self.verify_store_dirs()?;
+        Ok(self.read_manifest(id)?.manifest.workspace_root.into())
     }
 
     fn resume_within(
@@ -2515,6 +2546,7 @@ impl SessionStore {
         selector: &Selector,
         workspace: &Path,
         wait: Wait,
+        elsewhere: Elsewhere,
     ) -> Result<Resumed, SessionError> {
         self.require_writable()?;
         self.verify_store_dirs()?;
@@ -2537,6 +2569,15 @@ impl SessionStore {
         lock_exclusive_within(&file, &log_path, &id, wait)?;
 
         let manifest = self.read_manifest(&id)?;
+        // Before the log is read, and long before anything is written. The
+        // replay below holds the log to the folder the manifest names.
+        let standing = folder::standing(&manifest.manifest.workspace_root, workspace);
+        if standing == Standing::Elsewhere && elsewhere == Elsewhere::Refuse {
+            return Err(SessionError::OtherFolder {
+                session: Box::new(SessionSummary::from_manifest(&manifest.manifest)),
+                here: workspace_key(workspace),
+            });
+        }
         let replay = self.replay(&id, &manifest)?;
         let upgrade = manifest.incomplete();
         let manifest = replay.manifest;
@@ -2593,8 +2634,16 @@ impl SessionStore {
             poisoned: None,
         };
 
+        let mut moved = None;
         if rebound {
             let previous = session.state.workspace_root.clone();
+            // Another name for the same folder is written down and moves
+            // nothing.
+            moved = (standing != Standing::Here).then(|| Moved {
+                from: previous.clone(),
+                to: requested.clone(),
+                gone: standing == Standing::Gone,
+            });
             self.append(
                 &mut session,
                 SessionEvent::WorkspaceRebound {
@@ -2604,7 +2653,7 @@ impl SessionStore {
             )?;
             self.publish(&mut session)?;
         }
-        Ok(Resumed { session, rebound })
+        Ok(Resumed { session, moved })
     }
 
     // -- internals ----------------------------------------------------------
@@ -5693,13 +5742,14 @@ mod tests {
         assert_eq!(listed.sessions[0].title.as_deref(), Some("My Title"));
         assert_eq!(listed.sessions[0].history_turns, 0);
         let resumed = store
-            .resume_without_waiting(&Selector::Id(id.clone()), &workspace)
+            .resume_without_waiting(&Selector::Id(id.clone()), &workspace, Elsewhere::Refuse)
             .expect("resumed");
         assert_eq!(resumed.session.state().title().as_deref(), Some("My Title"));
 
         // Held now, so a second resume that does not wait is refused at once
         // as the session another process has open.
-        match store.resume_without_waiting(&Selector::Id(id.clone()), &workspace) {
+        match store.resume_without_waiting(&Selector::Id(id.clone()), &workspace, Elsewhere::Refuse)
+        {
             Err(SessionError::Busy { id: busy }) => assert_eq!(busy, id.as_str()),
             other => panic!("a held session was not refused as busy: {other:?}"),
         }
@@ -5743,10 +5793,11 @@ mod tests {
         drop(session);
 
         let resumed = store
-            .resume_without_waiting(&Selector::Id(id.clone()), &workspace)
+            .resume_without_waiting(&Selector::Id(id.clone()), &workspace, Elsewhere::Refuse)
             .expect("a closed writer's session resumes at once");
         // And the lock is the new writer's now, copy or no copy.
-        match store.resume_without_waiting(&Selector::Id(id.clone()), &workspace) {
+        match store.resume_without_waiting(&Selector::Id(id.clone()), &workspace, Elsewhere::Refuse)
+        {
             Err(SessionError::Busy { id: busy }) => assert_eq!(busy, id.as_str()),
             other => panic!("a held session was not refused as busy: {other:?}"),
         }
@@ -5771,10 +5822,11 @@ mod tests {
             serde_json::Value::String("x\u{1b}]0;pwned\u{7}\u{1b}[2J\u{9b}31m\ny".to_string());
         std::fs::write(&path, format!("{manifest}\n")).expect("rewritten");
 
-        let refusal = match store.resume_without_waiting(&Selector::Id(id), &workspace) {
-            Err(err @ SessionError::Corrupt { .. }) => err.to_string(),
-            other => panic!("a manifest that disagrees was not refused: {other:?}"),
-        };
+        let refusal =
+            match store.resume_without_waiting(&Selector::Id(id), &workspace, Elsewhere::Refuse) {
+                Err(err @ SessionError::Corrupt { .. }) => err.to_string(),
+                other => panic!("a manifest that disagrees was not refused: {other:?}"),
+            };
         assert!(refusal.contains("model="), "{refusal:?}");
         assert!(
             refusal.contains("]0;pwned"),
@@ -5895,7 +5947,7 @@ mod tests {
         );
         unavailable(
             store
-                .resume_without_waiting(&Selector::Id(id.clone()), &workspace)
+                .resume_without_waiting(&Selector::Id(id.clone()), &workspace, Elsewhere::Refuse)
                 .expect_err("nothing to resume"),
         );
         unavailable(store.fork(&id, 1, &workspace).expect_err("nothing to fork"));
@@ -6163,7 +6215,11 @@ mod tests {
                 let refused = if waiting {
                     store.resume(&Selector::Id(id.clone()), &workspace)
                 } else {
-                    store.resume_without_waiting(&Selector::Id(id.clone()), &workspace)
+                    store.resume_without_waiting(
+                        &Selector::Id(id.clone()),
+                        &workspace,
+                        Elsewhere::Refuse,
+                    )
                 };
                 match refused {
                     Err(err) => assert_eq!(
@@ -7726,3 +7782,6 @@ mod carry_tests;
 
 /// A new session that starts from an earlier prompt of another (`/fork`).
 mod fork;
+
+/// The folder a session works in, and what opening it from another one does.
+mod folder;

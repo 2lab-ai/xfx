@@ -287,7 +287,7 @@ async fn run_streams(
                 return refuse_without_home(stderr, "goal");
             };
             let selector = selector.unwrap_or(Selector::Last);
-            let result = local_goal(dir, &config.workspace_root, &selector, &action);
+            let result = local_goal(dir, &config.workspace_root, &selector, &action, stderr);
             let (id, goal) = match result {
                 Ok(value) => value,
                 Err(err) => return fail_command(stderr, &err),
@@ -383,6 +383,7 @@ fn local_goal(
     workspace: &Path,
     selector: &Selector,
     action: &crate::goal::Action,
+    stderr: &mut dyn Write,
 ) -> Result<(Option<String>, Option<crate::goal::Goal>), String> {
     let store = SessionStore::read_only(profile);
     if *action == crate::goal::Action::Show {
@@ -403,6 +404,9 @@ fn local_goal(
     let resumed = store
         .resume(selector, workspace)
         .map_err(|error| error.to_string())?;
+    if let Some(moved) = &resumed.moved {
+        let _ = writeln!(stderr, "xfx goal: {}", moved.sentence());
+    }
     let mut recorder = SessionRecorder::new(store, resumed.session);
     action.apply(&mut recorder)?;
     Ok((
@@ -569,6 +573,10 @@ async fn run_ask(
             return quiet(fail_turn(sink.as_mut(), message));
         }
     };
+
+    if let Some(moved) = &opened.moved {
+        writeln!(stderr, "xfx ask: {}", moved.sentence())?;
+    }
 
     // On a terminal the answer arrives inert: the approval question is asked
     // on the same one, after it, and must not find a state the model left
@@ -882,6 +890,9 @@ struct OpenedSession {
     copies: Vec<crate::session::store::SavedCopy>,
     restored_grants: Vec<Grant>,
     restored_model: Option<String>,
+    /// The folder the session worked in, when it has gone and the session
+    /// works in this one now.
+    moved: Option<crate::session::Moved>,
 }
 
 /// Creates or resumes the session this invocation writes to.
@@ -900,6 +911,7 @@ fn open_session(
         copies: Vec::new(),
         restored_grants: Vec::new(),
         restored_model: None,
+        moved: None,
     };
     if request.no_save {
         return Ok(empty);
@@ -928,6 +940,7 @@ fn open_session(
                 copies: replay.copies,
                 restored_grants,
                 restored_model,
+                moved: resumed.moved,
             })
         }
         None => {

@@ -1000,11 +1000,12 @@ pub(crate) fn inert_hydration(
         provider: hydration.provider,
         unauthenticated: hydration.unauthenticated,
         model_replaced: hydration.model_replaced,
+        moved: hydration.moved.map(inert_owned),
     }
 }
 
 /// One listed session with its text made inert.
-fn inert_session(
+pub(crate) fn inert_session(
     session: super::session_picker::ListedSession,
 ) -> super::session_picker::ListedSession {
     super::session_picker::ListedSession {
@@ -1451,6 +1452,9 @@ pub(crate) enum TurnWork {
     /// for it is refused while one runs, and the conversation it replaces is
     /// one a turn would be writing into.
     Resume(String),
+    /// The same for a session of another folder, which [`Self::Resume`]
+    /// refuses: the person was asked, and it is opened here.
+    ResumeHere(String),
     /// Read the prompts a `/fork` can start before
     /// ([`UiEvent::ForkPoints`]). Work rather than control for
     /// [`Self::Sessions`]' reason, and because the answer is about the
@@ -2775,6 +2779,7 @@ mod tests {
             provider: None,
             unauthenticated: None,
             model_replaced: false,
+            moved: None,
             next_image: 1,
         };
         assert_eq!(

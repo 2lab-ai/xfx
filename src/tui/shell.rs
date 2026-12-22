@@ -125,7 +125,7 @@ use super::render_request::{Reason, RenderRequest};
 use super::retry;
 use super::router::{self, CommandHandlers};
 use super::rule_confirm::RuleConfirm;
-use super::session_picker::{self, SessionAction, SessionPicker};
+use super::session_picker::{self, FolderAnswer, SessionAction, SessionPicker};
 use super::settings::{self, Setting, SettingsAction, SettingsMenu};
 use super::skills_menu::{self, Origin as SkillsOrigin, SkillsMenu};
 use super::sound::Sound;
@@ -1392,6 +1392,9 @@ pub(crate) struct Shell {
     /// catalog is back when it has been answered, as upstream's is
     /// (`surface_frame.zig:401`, `!modal_active`).
     help_menu: Option<HelpMenu>,
+    /// The session the picker's question was answered with a restart for
+    /// ([`Self::take_restart`]).
+    restart: Option<String>,
     /// The `/resume` picker, while it is up ([`super::session_picker`]).
     ///
     /// The fourth occupant of the band's elastic slot, and like the catalog a
@@ -2790,6 +2793,7 @@ impl Shell {
             pending_cut: None,
             cuts: 0,
             help_menu: None,
+            restart: None,
             sessions: None,
             wipe: false,
             model_menu: None,
@@ -3245,9 +3249,9 @@ impl Shell {
                 settings::key_help(self.geometry.cols).to_string(),
             ),
             // The picker's, in the same grey (`input_presentation.zig:834-840`).
-            Some(Slot::Sessions(_)) => self.painted(
+            Some(Slot::Sessions(sessions)) => self.painted(
                 self.palette.dim(),
-                session_picker::key_help(self.geometry.cols).to_string(),
+                sessions.key_help(self.geometry.cols).to_string(),
             ),
             // `/model`'s own, `tab provider` where the catalog's says
             // `tab category` (`composeCatalogMenuHintRow`,
@@ -4207,6 +4211,9 @@ impl Shell {
         // `docs/parity.md`).
         if replay.model_replaced {
             self.announce(notice::Notice::warning("model", MODEL_NOT_RESTORED));
+        }
+        if let Some(moved) = replay.moved {
+            self.announce(notice::Notice::neutral("session", moved));
         }
         // **A resume or a fork is activity**, as upstream's is
         // (`startResumedSessionWarmup` -> `startModelCacheWarmup`,
@@ -7229,6 +7236,10 @@ impl Shell {
     /// the search, and Enter asks the runtime for the marked session. Anything
     /// else is an edit of the search.
     fn offer_to_sessions(&mut self, event: &Input) -> bool {
+        if let Some((id, answer)) = self.sessions.as_ref().and_then(|open| open.answers(event)) {
+            self.answer_folder(id, answer);
+            return true;
+        }
         let Input::Action(action) = event else {
             return false;
         };
@@ -7473,11 +7484,84 @@ impl Shell {
         let Some(id) = self.sessions.as_ref().and_then(SessionPicker::selected) else {
             return;
         };
+        self.ask_for_session(id.clone(), TurnWork::Resume(id));
+    }
+
+    /// The answer to the picker's question where to open session `id`.
+    fn answer_folder(&mut self, id: String, answer: FolderAnswer) {
+        match answer {
+            FolderAnswer::Restart => {
+                self.restart = Some(id);
+                self.leave();
+            }
+            FolderAnswer::Here => self.ask_for_session(id.clone(), TurnWork::ResumeHere(id)),
+            FolderAnswer::Back => {
+                if let Some(sessions) = self.sessions.as_mut() {
+                    sessions.drop_question();
+                }
+                self.refit();
+                self.render.request(Reason::Modal);
+            }
+            FolderAnswer::None => {}
+        }
+    }
+
+    /// The session xfx is to start again with in the session's own folder,
+    /// once this one has given the terminal back.
+    pub(crate) fn take_restart(&mut self) -> Option<String> {
+        self.restart.take()
+    }
+
+    /// The launch's: `session`, which works in another folder, is asked about
+    /// in the picker before anything is opened.
+    pub(crate) fn ask_folder(&mut self, session: session_picker::ListedSession) {
+        let page = session_picker::page_for(self.geometry.rows);
+        self.open_sessions(SessionPicker::asking(session, page));
+    }
+
+    fn open_sessions(&mut self, picker: SessionPicker) {
+        if self.provider_work_busy() {
+            self.write_notice(&notice::Notice::neutral("session", RESUME_BUSY));
+            return;
+        }
+        if let Err(rejected) = self.work.submit(TurnWork::Sessions) {
+            self.refused(rejected);
+            return;
+        }
+        // Everything that shares the slot goes: the picker is what the user
+        // asked for.
+        self.picker = None;
+        self.help_menu = None;
+        self.model_menu = None;
+        self.effort_menu = None;
+        self.provider_picker = None;
+        self.file_picker = None;
+        self.close_fork_menu();
+        self.sessions = Some(picker);
+        // No store to list: the picker says `Unable to load sessions.` when
+        // the runtime answers, and the transcript says why, as upstream's
+        // load failure does (`writeSessionPickerError`,
+        // `app_session_runtime.zig:2436-2447@481104fd`).
+        if self.unsaved {
+            self.write_notice(&notice::Notice::error(
+                "session",
+                format!(
+                    "unable to list saved sessions: {}",
+                    crate::session::store::NO_STORE
+                ),
+            ));
+        }
+        self.refit();
+        self.render.request(Reason::Modal);
+    }
+
+    /// Asks the runtime for session `id`, the picker waiting for its answer.
+    fn ask_for_session(&mut self, id: String, work: TurnWork) {
         // A switch, as a provider switch is: Escape can take the picker down
         // before the runtime has resumed, and a prompt typed then waits for
         // the resume before it asks about its title
         // ([`super::worker::WorkHandle::submit_switch`]).
-        match self.work.submit_switch(TurnWork::Resume(id.clone())) {
+        match self.work.submit_switch(work) {
             Ok(()) => {
                 // Another session is on its way in: a fork's prompt, held
                 // under this picker or still on its way with the fork, is the
@@ -15639,42 +15723,8 @@ impl CommandHandlers for Shell {
     /// -- a `/model` being answered, a catalog loading -- is no response; the
     /// picker's listing simply runs after it.
     fn resume(&mut self) {
-        if self.provider_work_busy() {
-            self.write_notice(&notice::Notice::neutral("session", RESUME_BUSY));
-            return;
-        }
-        if let Err(rejected) = self.work.submit(TurnWork::Sessions) {
-            self.refused(rejected);
-            return;
-        }
-        // Everything that shares the slot goes: the picker is what the user
-        // asked for.
-        self.picker = None;
-        self.help_menu = None;
-        self.model_menu = None;
-        self.effort_menu = None;
-        self.provider_picker = None;
-        self.file_picker = None;
-        self.close_fork_menu();
-        self.sessions = Some(SessionPicker::open(
-            self.editor.text(),
-            session_picker::page_for(self.geometry.rows),
-        ));
-        // No store to list: the picker says `Unable to load sessions.` when
-        // the runtime answers, and the transcript says why, as upstream's
-        // load failure does (`writeSessionPickerError`,
-        // `app_session_runtime.zig:2436-2447@481104fd`).
-        if self.unsaved {
-            self.write_notice(&notice::Notice::error(
-                "session",
-                format!(
-                    "unable to list saved sessions: {}",
-                    crate::session::store::NO_STORE
-                ),
-            ));
-        }
-        self.refit();
-        self.render.request(Reason::Modal);
+        let page = session_picker::page_for(self.geometry.rows);
+        self.open_sessions(SessionPicker::open(self.editor.text(), page));
     }
 
     /// `/fork` (`commandForkSession` -> `openForkMenu`, `vercel-labs/fx@481104fd
@@ -35047,6 +35097,7 @@ mod tests {
             provider: None,
             unauthenticated: None,
             model_replaced: false,
+            moved: None,
             next_image: 1,
         }
     }
@@ -36841,6 +36892,60 @@ mod tests {
         assert!(shell.editor.is_empty(), "the search outlived the picker");
         assert!(shell.owes_wipe());
         assert_eq!(shell.geometry.panel, 0);
+    }
+
+    #[test]
+    fn the_pickers_folder_question_restarts_opens_here_or_goes_back() {
+        use super::super::session_picker::{ListedSession, Listing, ResumeFailure};
+        let row = ListedSession {
+            id: "a".to_string(),
+            title: Some("first question alpha".to_string()),
+            workspace: "/x/other".to_string(),
+            updated_at_ms: 0,
+            turns: 1,
+        };
+        let asked = || {
+            let mut shell = shell(40, 120);
+            shell.ask_folder(row.clone());
+            assert_eq!(shell.picks_up(), TurnWork::Sessions);
+            shell.work.give_back();
+            shell.apply(UiEvent::Sessions(Some(Listing {
+                current: Vec::new(),
+                all: vec![row.clone()],
+                now_ms: 0,
+            })));
+            assert!(shell
+                .band_rows()
+                .iter()
+                .any(|row| visible_text(row).contains("works in /x/other. Restart xfx there?")));
+            shell
+        };
+        // What is typed or pasted at it is no answer, and no search either.
+        let mut shell = asked();
+        shell.route_bytes(b"zz\x1b[200~n\ry\x1b[201~");
+        assert!(shell.editor.is_empty() && !shell.leaving());
+        assert!(shell.sent.try_recv().is_err(), "a paste answered");
+        // Escape: the list, then Enter asks the runtime as on any row, whose
+        // refusal asks again.
+        shell.route_bytes(b"\x1b");
+        shell.settle_input(Instant::now() + Decoder::ESC_TIMEOUT);
+        assert!(shell.sessions.is_some());
+        shell.route_bytes(b"\r");
+        assert_eq!(shell.picks_up(), TurnWork::Resume("a".to_string()));
+        shell.work.give_back();
+        shell.apply(UiEvent::ResumeFailed {
+            id: "a".to_string(),
+            failure: ResumeFailure::OtherFolder,
+        });
+        shell.route_bytes(b"n");
+        assert_eq!(shell.picks_up(), TurnWork::ResumeHere("a".to_string()));
+        assert_eq!(shell.take_restart(), None);
+
+        let mut shell = asked();
+        shell.route_bytes(b"\r");
+        assert!(shell.leaving());
+        assert_eq!(shell.take_restart().as_deref(), Some("a"));
+        assert!(shell.sent.try_recv().is_err(), "it was opened here too");
     }
 
     #[test]
