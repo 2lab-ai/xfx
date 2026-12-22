@@ -154,6 +154,7 @@ fn recorded_ending(outcome: Outcome) -> Option<ToolEnding> {
         Outcome::Denied => Some(ToolEnding::Denied),
         Outcome::Exited(code) => Some(ToolEnding::Exited { code }),
         Outcome::Signalled(signal) => Some(ToolEnding::Signalled { signal }),
+        Outcome::Running => Some(ToolEnding::Running),
         Outcome::TimedOut => Some(ToolEnding::TimedOut),
         Outcome::Cancelled => Some(ToolEnding::Cancelled),
     }
@@ -1344,7 +1345,7 @@ impl TurnMachine {
             }
 
             let shown = match spec {
-                Some(spec) => spec.shown(&call.input),
+                Some(spec) => self.request.tools.shown(spec, &call.input),
                 None => crate::tools::mcp::shown(&call.name),
             };
             events

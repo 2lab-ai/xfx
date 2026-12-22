@@ -684,6 +684,11 @@ fn command_result(output: &str) -> Option<(String, Option<String>)> {
         let (code, rest) = rest.split_once("</exit_code>\n")?;
         let code: i32 = code.parse().ok()?;
         ((code != 0).then(|| format!("exit code {code}")), rest)
+    } else if let Some(rest) = rest.strip_prefix("<session_id>") {
+        // One that was still running when its call came back.
+        let (_, rest) = rest.split_once("</session_id>\n<running_ms>")?;
+        let (_, rest) = rest.split_once("</running_ms>\n")?;
+        (Some("still running".to_string()), rest)
     } else {
         let rest = rest.strip_prefix("<signal>")?;
         let (signal, rest) = rest.split_once("</signal>\n")?;

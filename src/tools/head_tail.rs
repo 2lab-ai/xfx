@@ -83,6 +83,38 @@ impl HeadTail {
         self.tail.extend(rest);
     }
 
+    /// What has come since the last look, taken out, and how many bytes at its
+    /// end are left for the next one.
+    ///
+    /// A look is one more cut, and it falls wherever the writer happens to be:
+    /// in the middle of a token as likely as after one. So it is placed by the
+    /// same scan as the other two ([`head_end`]), and what it would split stays
+    /// here and is the start of the next look.
+    pub(crate) fn so_far(&mut self) -> (Self, usize) {
+        let mut taken = std::mem::replace(self, Self::new(self.limit));
+        let last = if taken.total <= taken.limit {
+            // Nothing has been left out, so the two ends are one text.
+            let mut whole = std::mem::take(&mut taken.head);
+            whole.extend_from_slice(taken.tail.make_contiguous());
+            let end = head_end(&whole);
+            taken = Self::of(&whole[..end], taken.limit);
+            whole.split_off(end)
+        } else {
+            let last = taken.tail.make_contiguous();
+            let end = head_end(last);
+            let last = last[end..].to_vec();
+            taken.tail.truncate(end);
+            taken.total -= last.len();
+            // The two ends are read as halves of the bound.
+            if !last.is_empty() {
+                taken.limit = 2 * end;
+            }
+            last
+        };
+        self.push(&last);
+        (taken, last.len())
+    }
+
     /// `render` of the most of it that `max` bytes hold.
     ///
     /// What a text becomes on its way to the model -- escaped, framed, put in

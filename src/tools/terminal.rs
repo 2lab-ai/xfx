@@ -1,14 +1,21 @@
-//! `terminal`: run one foreground command and return one captured result.
+//! `terminal`: run a command, wait for it, stop it.
 //!
-//! The advertised action set is `["exec"]` and nothing else. Upstream's terminal
-//! also owns durable interactive sessions -- `start`, `read`, `write`, `wait`,
-//! `monitor`, `resize`, `signal`, `close`
-//! (`vercel-labs/fx@580a0c5d src/tools/terminal/terminal.zig:180-232`) -- and
-//! every one of them is a *reference the model can hold across turns*. A session
-//! id outlives the authority that created it, which is exactly the property this
-//! release is not ready to defend, so none of those names appears in the schema
-//! at all. Advertisement is a promise; an action the model cannot see is an
-//! action it cannot be talked into using.
+//! Three actions. `exec` starts a command and answers with its result, or, when
+//! the command is still running after `yield_time_ms`, with what it has printed
+//! and an id. `wait` answers what it has printed since; `stop` ends it. Upstream
+//! v0.0.21 calls them `run`, `interact` and `stop` (`action_schema`,
+//! `vercel-labs/fx@v0.0.21 src/builtins/tools.zig:99-113`). Its `interact` also
+//! types into a command that has a terminal (`tty`, `chars`); xfx gives a
+//! command no terminal and no input, and the tool's text says so. Older
+//! upstream names -- `start`, `read`, `write`, `monitor`, `resize`, `signal`,
+//! `close` -- are not in the schema: advertisement is a promise.
+//!
+//! **An id outlives the call that made it and not the authority behind it.**
+//! What runs is decided once, at `exec`. `wait` reads output that decision
+//! already covers and `stop` ends the command, so neither asks again and
+//! neither can start anything; an id is worth something only in the
+//! conversation whose decision it came from, and ends with it
+//! ([`super::commands`]).
 //!
 //! # Two routes, one of which involves no shell
 //!
@@ -26,35 +33,48 @@
 //!
 //! # What bounds it
 //!
-//! A wall-clock ceiling, a per-stream output ceiling, and the turn's
-//! cancellation flag. Exit status and terminating signal are reported as facts
-//! rather than translated into success or failure: a compiler that exits 1 has
-//! answered the question, and a process killed by SIGSEGV has not.
+//! The output kept of each stream, the time a call waits, and the turn's
+//! cancellation flag. A command has no time limit of its own unless the call
+//! gave one (`timeout_ms`): a build that takes ten minutes is not a hang, and
+//! the call comes back long before it to say it is still running. Exit status
+//! and terminating signal are reported as facts rather than translated into
+//! success or failure: a compiler that exits 1 has answered the question, and
+//! a process killed by SIGSEGV has not.
 //!
 //! There is no OS sandbox. `status` reports `sandbox=none`, and the environment
 //! is built rather than inherited so that xfx's own Gateway credential cannot
 //! reach a child (design, "Risks and controls").
 
 use std::io::Read;
-use std::process::{Child, Stdio};
+use std::process::Child;
+#[cfg(test)]
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::gateway::CancelToken;
-use crate::permission::{CommandPlan, CommandRoute, Decided, PolicyDecision, ProposedAction};
+use crate::permission::{CommandPlan, Decided, PolicyDecision, ProposedAction};
 
+use super::commands::{Running, Stop, Waited};
 use super::head_tail::HeadTail;
 use super::spec::{
-    nonblank, object, optional_string, required_string, Activity, InputSchema,
-    Outcome as CallOutcome, PermissionKind, Presentation, Property, PropertyKind, ToolContext,
-    ToolInput, ToolResult, ToolSpec,
+    nonblank, object, optional_bool, optional_integer, optional_string, required_string, Activity,
+    InputSchema, Outcome as CallOutcome, PermissionKind, Presentation, Property, PropertyKind,
+    ToolContext, ToolInput, ToolResult, ToolSpec,
 };
 
+/// How long `exec` and `wait` wait for a command unless the call says, and the
+/// most a call may say (`default_yield_time_ms`, `max_wait_ceiling_ms`,
+/// `vercel-labs/fx@v0.0.21 src/core/execution/managed_execution_contract.zig:
+/// 6-9`). One default for both: upstream's `interact` comes back after five
+/// seconds, which spends a request on a command that is only slow.
+const DEFAULT_YIELD_MS: u64 = 30_000;
+const MAX_YIELD_MS: u64 = 300_000;
+
 /// How often a running command notices a timeout or a cancellation.
-const POLL_INTERVAL: Duration = Duration::from_millis(10);
+pub(super) const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// How long a command its turn stopped is given to end on the `SIGTERM` it is
 /// sent first, before the group is killed: upstream's
@@ -73,7 +93,7 @@ const TERMINATION_GRACE: Duration = Duration::from_millis(700);
 /// that escaped its group with `setsid` will not. Waiting forever for that pipe
 /// would turn "the command finished" into "xfx hangs", so the wait is bounded
 /// and the shortfall is disclosed in the output.
-const DRAIN_GRACE: Duration = Duration::from_millis(1_500);
+pub(super) const DRAIN_GRACE: Duration = Duration::from_millis(1_500);
 
 /// How many more times, at most, a killed command's process group is signalled
 /// once its leader has exited and before the leader is collected.
@@ -100,24 +120,40 @@ const _: () = assert!(GROUP_SETTLE_ROUNDS > 0);
 /// How long the sweep pauses between rounds.
 const GROUP_KILL_PAUSE: Duration = Duration::from_millis(2);
 
-/// The only action this build offers.
-const EXEC_ACTION: &str = "exec";
+const EXEC: &str = "exec";
+const WAIT: &str = "wait";
+const STOP: &str = "stop";
+const ACTIONS: &[&str] = &[EXEC, WAIT, STOP];
 
-const TERMINAL_DESCRIPTION: &str = "Run one command in the workspace and return its captured result: exit status, standard output, and standard error. \
-Set action to exec. \
+const TERMINAL_DESCRIPTION: &str = "Run a command in the workspace and get its captured result: exit status, standard output, and standard error. \
+Action exec starts a command. If it is still running after yield_time_ms, the result has what it printed so far and a session_id, and the command keeps running: call again with action wait to get what it prints next, or action stop to end it. Never start it again. \
+Nothing ends a command for taking long unless timeout_ms says so. \
+A command ends with everything it started, & and nohup jobs too, when it exits, when it is stopped, and when the session or xfx ends; only a process that moved to a session of its own is left. \
+To run two things at once, start each with its own exec and a short yield_time_ms, then wait for each. \
+A command has no terminal and no input: an interactive program cannot be typed into. \
 A recognized read-only command runs as an exact argument list with no shell, so quoting, globbing, variable substitution, redirection, and operators such as |, &&, ;, and > are not expanded and take the command off the automatic route. \
 Every other command runs in Bash (/bin/sh on a system without /bin/bash). \
-Every command, read-only or not, is subject to the current approval policy. \
+Every command, read-only or not, is subject to the current approval policy, once, at exec. \
 Commands that compile or run project code are never on the automatic route, even though the automatic mode may have written the files they would compile; this includes cargo test, build, check, clippy, bench, run, and fmt, because a cargo alias in .cargo/config.toml can redirect any subcommand that is not a cargo built-in. \
 The automatic cargo surface is cargo --version, cargo -V, cargo --list, and cargo metadata --no-deps. \
 Operands must be relative, must not contain .., and must not resolve outside the authorized roots. \
 Anything else is off the automatic route too. \
-Output is captured, not streamed, and is truncated past a fixed size; the command is killed if it outruns its time limit. \
+Output is captured, not streamed, and each result has only what is new since the last one, its middle left out past a fixed size. \
 There is no sandbox: an approved command runs with the invoking user's privileges. \
-When to use: build, test, lint, or inspect version control state. \
-When NOT to use: reading or searching files (use the file tools), long-lived or interactive processes, or anything that publishes, installs, deletes, or reaches the network.";
+When to use: build, test, lint, run a server or another agent beside your work, or inspect version control state. \
+When NOT to use: reading or searching files (use the file tools), interactive programs, or anything that publishes, installs, deletes, or reaches the network.";
 
-pub(crate) const BASH_ONLY_DESCRIPTION: &str = "Your only tool. Set action to exec. Run one command in the workspace. Use it to inspect, search, edit, test and verify results. When useful, write a small helper script in the workspace, test it and reuse it in later commands. Files persist across calls. Shell variables and cwd do not. Recognized read-only commands run without a shell, all others in Bash (/bin/sh on a system without /bin/bash). Every command is subject to the current approval policy. Respect refusals. Execution is time limited, output bounded and approved processes are not sandboxed.";
+pub(crate) const BASH_ONLY_DESCRIPTION: &str = "Your only tool. Action exec runs a command in the workspace. Use it to inspect, search, edit, test and verify results. When useful, write a small helper script in the workspace, test it and reuse it in later commands. Files persist across calls. Shell variables and cwd do not. If a command is still running after yield_time_ms, you get what it printed so far and a session_id, and it keeps running: action wait gets what it prints next, action stop ends it. Never start it again. To run two things at once, start each with its own exec and a short yield_time_ms, then wait for each. Nothing ends a command for taking long unless timeout_ms says so. A command ends with everything it started, & and nohup jobs too, when it exits, when it is stopped, and when the session or xfx ends. It has no terminal and no input. Recognized read-only commands run without a shell, all others in Bash (/bin/sh on a system without /bin/bash). Every command is subject to the current approval policy, once, at exec. Respect refusals. Output is bounded and approved processes are not sandboxed.";
+
+const fn property(name: &'static str, kind: PropertyKind, description: &'static str) -> Property {
+    Property {
+        name,
+        kind,
+        description,
+        allowed: &[],
+        array: None,
+    }
+}
 
 pub const TERMINAL: ToolSpec = ToolSpec::new(
     "terminal",
@@ -129,27 +165,42 @@ pub const TERMINAL: ToolSpec = ToolSpec::new(
             Property {
                 name: "action",
                 kind: PropertyKind::String,
-                description: "The only supported action is exec: run one command and capture its result.",
-                allowed: &[EXEC_ACTION],
+                description: "exec runs a command, wait waits for one that is still running, stop ends it.",
+                allowed: ACTIONS,
                 array: None,
             },
-            Property {
-                name: "command",
-                kind: PropertyKind::String,
-                description: "The command to run, as one line.",
-                allowed: &[],
-                array: None,
-            },
-            Property {
-                name: "cwd",
-                kind: PropertyKind::String,
-                description:
-                    "Directory to run in, inside an authorized root. Defaults to the workspace root.",
-                allowed: &[],
-                array: None,
-            },
+            property(
+                "command",
+                PropertyKind::String,
+                "For exec: the command to run, as one line.",
+            ),
+            property(
+                "cwd",
+                PropertyKind::String,
+                "For exec: directory to run in, inside an authorized root. Defaults to the workspace root.",
+            ),
+            property(
+                "session_id",
+                PropertyKind::String,
+                "For wait and stop: the id a result gave a command that was still running.",
+            ),
+            property(
+                "yield_time_ms",
+                PropertyKind::Integer,
+                "For exec and wait: how long to wait for the command to end before returning, up to 300000. Default 30000. For a command you expect to take longer, set a little more than its expected time.",
+            ),
+            property(
+                "timeout_ms",
+                PropertyKind::Integer,
+                "For exec: kill the command after this long. Only when asked for a deadline.",
+            ),
+            property(
+                "force",
+                PropertyKind::Boolean,
+                "For stop: kill the command at once, without asking it to end first.",
+            ),
         ],
-        required: &["action", "command"],
+        required: &["action"],
     },
     decode_terminal,
     validate_terminal,
@@ -158,35 +209,121 @@ pub const TERMINAL: ToolSpec = ToolSpec::new(
 
 /// The decoded arguments of one `terminal` call.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TerminalInput {
-    /// Always `exec` once decoding has succeeded; kept so a future action is a
-    /// decoding change rather than a silent reinterpretation of this one.
-    pub action: String,
-    pub command: String,
-    pub cwd: Option<String>,
+pub enum TerminalInput {
+    Exec {
+        command: String,
+        cwd: Option<String>,
+        yield_ms: u64,
+        /// The deadline the call asked for. There is none otherwise.
+        timeout_ms: Option<u64>,
+    },
+    Wait {
+        session_id: String,
+        yield_ms: u64,
+    },
+    Stop {
+        session_id: String,
+        force: bool,
+    },
+}
+
+impl TerminalInput {
+    /// What the call's row names: the command, or the id of one until the
+    /// session it runs in names it ([`ToolContext::shown`]).
+    pub(super) fn target(&self) -> &str {
+        match self {
+            Self::Exec { command, .. } => command,
+            Self::Wait { session_id, .. } | Self::Stop { session_id, .. } => session_id,
+        }
+    }
+
+    /// Upstream's verbs for a call about a command that already runs
+    /// (`presentation`, `vercel-labs/fx@v0.0.21 src/tools/shell/shell.zig:
+    /// 3486-3506`).
+    pub(super) fn presentation(&self) -> Option<Presentation> {
+        let verbs = |running, done| {
+            Some(Presentation::new(
+                Activity::Command,
+                running,
+                done,
+                "command",
+            ))
+        };
+        match self {
+            Self::Exec { .. } => None,
+            Self::Wait { .. } => verbs("Waiting for", "Observed"),
+            Self::Stop { .. } => verbs("Stopping", "Stopped"),
+        }
+    }
 }
 
 fn decode_terminal(input: &Value) -> Result<ToolInput, String> {
     let object = object("terminal", input)?;
     let action = required_string("terminal", object, "action")?;
-    if action != EXEC_ACTION {
+    // A field of another action is refused rather than dropped: a `wait` with
+    // a `command` in it did not run that command, and has to say so. A model
+    // held to a strict schema sends every field, empty.
+    let foreign: &[&str] = match action.as_str() {
+        EXEC => &["session_id", "force"],
+        WAIT => &["command", "cwd", "timeout_ms", "force"],
+        STOP => &["command", "cwd", "timeout_ms"],
+        _ => {
+            return Err(format!(
+                "terminal field `action` must be one of {}",
+                ACTIONS.join(", ")
+            ))
+        }
+    };
+    let given = |name: &&&str| {
+        !matches!(
+            object.get(**name),
+            None | Some(Value::Null | Value::Bool(false))
+        ) && object.get(**name).and_then(Value::as_str) != Some("")
+    };
+    if let Some(field) = foreign.iter().find(given) {
         return Err(format!(
-            "terminal field `action` must be one of {EXEC_ACTION}"
+            "terminal action {action} does not take `{field}`"
         ));
     }
-    Ok(ToolInput::Terminal(TerminalInput {
-        action,
-        command: required_string("terminal", object, "command")?,
-        cwd: optional_string("terminal", object, "cwd")?,
+    let yield_ms = || {
+        optional_integer("terminal", object, "yield_time_ms", 0)
+            .map(|ms| ms.map_or(DEFAULT_YIELD_MS, |ms| (ms as u64).min(MAX_YIELD_MS)))
+    };
+    let session_id = || required_string("terminal", object, "session_id");
+    Ok(ToolInput::Terminal(match action.as_str() {
+        EXEC => TerminalInput::Exec {
+            command: required_string("terminal", object, "command")?,
+            cwd: optional_string("terminal", object, "cwd")?,
+            yield_ms: yield_ms()?,
+            timeout_ms: optional_integer("terminal", object, "timeout_ms", 1)?.map(|ms| ms as u64),
+        },
+        WAIT => TerminalInput::Wait {
+            session_id: session_id()?,
+            yield_ms: yield_ms()?,
+        },
+        _ => TerminalInput::Stop {
+            session_id: session_id()?,
+            force: optional_bool("terminal", object, "force")?,
+        },
     }))
+}
+
+/// The id of the running command a call to `spec` is about, when it is about
+/// one.
+pub(crate) fn asked_about(spec: &ToolSpec, input: &Value) -> Option<String> {
+    let id = input.get("session_id").filter(|_| spec.name() == TERMINAL.name())?;
+    id.as_str().map(str::to_string)
 }
 
 fn validate_terminal(input: &ToolInput) -> Result<(), String> {
     let ToolInput::Terminal(input) = input else {
         return Err("terminal received arguments that belong to another tool".to_string());
     };
-    nonblank("terminal", "command", &input.command)?;
-    if let Some(cwd) = &input.cwd {
+    let TerminalInput::Exec { command, cwd, .. } = input else {
+        return nonblank("terminal", "session_id", input.target());
+    };
+    nonblank("terminal", "command", command)?;
+    if let Some(cwd) = cwd {
         nonblank("terminal", "cwd", cwd)?;
     }
     Ok(())
@@ -196,18 +333,45 @@ fn execute_terminal(input: &ToolInput, context: &ToolContext) -> ToolResult {
     let ToolInput::Terminal(input) = input else {
         return ToolResult::failure("terminal received arguments that belong to another tool");
     };
+    let (command, cwd, yield_ms, timeout_ms) = match input {
+        TerminalInput::Exec {
+            command,
+            cwd,
+            yield_ms,
+            timeout_ms,
+        } => (command, cwd.as_deref(), *yield_ms, *timeout_ms),
+        TerminalInput::Wait {
+            session_id,
+            yield_ms,
+        } => {
+            return match context.commands().find(session_id) {
+                Ok(running) => wait_for(&running, *yield_ms, context),
+                Err(unknown) => ToolResult::failure(unknown),
+            }
+        }
+        TerminalInput::Stop { session_id, force } => {
+            return match context.commands().find(session_id) {
+                Ok(running) => {
+                    running.stop(if *force { Stop::Kill } else { Stop::Ask });
+                    running.wait_for_its_end();
+                    context.commands().forget(&running);
+                    let max = context.limits().max_output_bytes;
+                    running.report().stopped(&running, max)
+                }
+                Err(unknown) => ToolResult::failure(unknown),
+            }
+        }
+    };
 
     // Preparation resolves the working directory and classifies the command. It
     // starts nothing: by the time policy sees this, the command is a value.
-    let plan = match CommandPlan::prepare(
-        &input.command,
-        context.scope(),
-        input.cwd.as_deref(),
-        context.limits(),
-    ) {
+    let plan = match CommandPlan::prepare(command, context.scope(), cwd, context.limits()) {
         Ok(plan) => plan,
         Err(reason) => return ToolResult::failure(reason),
     };
+    if let Some(full) = context.commands().full() {
+        return ToolResult::failure(full);
+    }
 
     // The guard is released by the end of this statement; minting takes the
     // same lock. `feedback` is what the user said while answering, owned by
@@ -239,12 +403,30 @@ fn execute_terminal(input: &ToolInput, context: &ToolContext) -> ToolResult {
         .command()
         .expect("a command authority carries a command plan");
 
-    match run(plan, context) {
-        Ok(outcome) => outcome
-            .into_result(plan, context.limits().max_output_bytes)
-            .with_feedback(feedback),
+    let started = context.commands().start(
+        plan,
+        context.limits().max_command_output_bytes,
+        timeout_ms.map(Duration::from_millis),
+    );
+    match started {
+        Ok(running) => wait_for(&running, yield_ms, context).with_feedback(feedback),
         Err(reason) => ToolResult::failure(format!("terminal could not run the command: {reason}"))
             .with_feedback(feedback),
+    }
+}
+
+/// Waits for `running` as long as the call asked, and answers with what is new
+/// of it. One that has ended is let go of: its result is the caller's.
+fn wait_for(running: &Arc<Running>, yield_ms: u64, context: &ToolContext) -> ToolResult {
+    let waited = running.wait(Duration::from_millis(yield_ms), context.cancel());
+    let report = running.report();
+    if !matches!(report.ending, Ending::Running { .. }) {
+        context.commands().forget(running);
+    }
+    let max = context.limits().max_output_bytes;
+    match waited {
+        Waited::Cancelled => report.cancelled(running, max),
+        _ => report.into_result(running, max),
     }
 }
 
@@ -252,21 +434,23 @@ fn execute_terminal(input: &ToolInput, context: &ToolContext) -> ToolResult {
 // execution
 // ---------------------------------------------------------------------------
 
-/// How a command stopped.
+/// How a command stands, or how it stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Ending {
+pub(super) enum Ending {
+    /// It has not: it runs, and has for this long.
+    Running {
+        ms: u64,
+    },
     Exited(i32),
     /// Killed by a signal. Reported as itself: a segfault is not "exit 139".
     Signalled(i32),
-    /// xfx killed it because it ran too long.
+    /// xfx killed it because it ran past the deadline it was given.
     TimedOut {
         ms: u64,
-        stranded: Option<Stranded>,
     },
-    /// xfx stopped it because the turn was cancelled, and how it ended:
-    /// the signal it died of, when it was one.
-    Cancelled {
-        stranded: Option<Stranded>,
+    /// xfx stopped it because it was asked to -- by the turn's cancellation or
+    /// by `stop` -- and how it ended.
+    Stopped {
         status: Option<std::process::ExitStatus>,
     },
 }
@@ -286,7 +470,7 @@ enum Ending {
 /// reporting either as a survivor told the model that a process had escaped
 /// when none had (`reconsider`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Stranded {
+pub(super) enum Stranded {
     /// A member that is not dead, not exiting, and was never sent `SIGKILL`
     /// by xfx, and that xfx may signal. Where the kernel cannot be asked
     /// member by member, `kill(-pgid, 0)` succeeding is reported as this.
@@ -301,95 +485,115 @@ enum Stranded {
     Errno(i32),
 }
 
-/// What one command produced.
-struct Outcome {
-    ending: Ending,
-    stdout: Captured,
-    stderr: Captured,
+/// Whether something still held a stream open after the command had ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Open {
+    No,
+    /// Until xfx ended it.
+    Ended,
+    /// Still, after everything xfx could do.
+    Left,
+}
+
+impl Open {
+    pub(super) fn of(held: bool, left: bool) -> Self {
+        match (held, left) {
+            (_, true) => Self::Left,
+            (true, false) => Self::Ended,
+            (false, false) => Self::No,
+        }
+    }
+}
+
+/// What one command produced since the last time it was asked, and how it
+/// stands.
+pub(super) struct Outcome {
+    pub(super) ending: Ending,
+    /// What xfx could not end of it, when it had to.
+    pub(super) stranded: Option<Stranded>,
+    pub(super) stdout: Captured,
+    pub(super) stderr: Captured,
 }
 
 impl Outcome {
-    /// The command's result in at most `max` bytes. Each stream is given half
-    /// of what the frame leaves, and one that its escaping makes longer than
-    /// that keeps less of its two ends, so the registry's own cut
-    /// ([`ToolResult::clipped`]) never falls inside the frame.
-    fn into_result(self, plan: &CommandPlan, max: usize) -> ToolResult {
+    /// The result's frame up to the status, and the two streams in what is
+    /// left of `max` bytes. Each stream is given half of what the frame leaves,
+    /// and one that its escaping makes longer than that keeps less of its two
+    /// ends, so the registry's own cut ([`ToolResult::clipped`]) never falls
+    /// inside the frame.
+    fn framed(stdout: Captured, stderr: Captured, of: &Running, max: usize) -> (String, String) {
         let mut out = String::new();
-        out.push_str(&format!("<command>{}</command>\n", framed(plan.command())));
-        out.push_str(&format!("<cwd>{}</cwd>\n", framed(plan.display_cwd())));
+        out.push_str(&format!("<command>{}</command>\n", framed(of.command())));
+        out.push_str(&format!("<cwd>{}</cwd>\n", framed(of.cwd())));
         // Twice what is written so far: a timeout's sentence says the command
         // again.
         let room = max.saturating_sub(2 * out.len() + FRAME_ROOM) / 2;
         let streams = format!(
             "<stdout>\n{}</stdout>\n<stderr>\n{}</stderr>\n",
-            self.stdout.render(room),
-            self.stderr.render(room)
+            stdout.render(room),
+            stderr.render(room)
         );
-        match self.ending {
-            Ending::Exited(code) => out.push_str(&format!("<exit_code>{code}</exit_code>\n")),
-            Ending::Signalled(signal) => out.push_str(&format!("<signal>{signal}</signal>\n")),
+        (out, streams)
+    }
+
+    /// The command's result in at most `max` bytes.
+    fn into_result(self, of: &Running, max: usize) -> ToolResult {
+        let (mut out, streams) = Self::framed(self.stdout, self.stderr, of, max);
+        let stranded = stranded_notice(self.stranded);
+        let command = of.command();
+        let (status, after, detail, outcome) = match self.ending {
+            // The time is in it so that two looks at a quiet command are two
+            // different answers: the same one twice is no progress to a goal
+            // (`crate::goal::Progress`).
+            Ending::Running { ms } => (
+                format!(
+                    "<session_id>{}</session_id>\n<running_ms>{ms}</running_ms>\n",
+                    of.id()
+                ),
+                "... [the command is still running; action wait with this session_id gets what it \
+                 prints next, action stop ends it]\n"
+                    .to_string(),
+                format!("{command} (still running)"),
+                CallOutcome::Running,
+            ),
+            Ending::Exited(code) => (
+                format!("<exit_code>{code}</exit_code>\n"),
+                stranded,
+                format!("{command} (exit {code})"),
+                CallOutcome::Exited(code),
+            ),
+            Ending::Signalled(signal) => (
+                format!("<signal>{signal}</signal>\n"),
+                stranded,
+                format!("{command} (signal {signal})"),
+                CallOutcome::Signalled(signal),
+            ),
             // Killed at once, as upstream kills one past its deadline (a
             // timeout is a force stop, `updateTerminationSignal`,
             // `vercel-labs/fx@c1db9191 src/core/execution/command_runner.zig:
             // 3395-3400`), and shown as upstream's full transcript shows it:
             // what it wrote, then `timed out` (`fx-timeout-40x120-live-ctrl-o`).
-            Ending::TimedOut { ms, stranded } => {
+            Ending::TimedOut { ms } => {
                 out.push_str("<timed_out/>\n");
                 out.push_str(&streams);
                 return ToolResult::failure(format!(
-                    "terminal timed out: `{}` ran longer than {ms} ms and was killed\n{}{}",
-                    framed(plan.command()),
-                    streams,
-                    stranded_notice(stranded)
+                    "terminal timed out: `{}` ran longer than {ms} ms and was killed\n{streams}{stranded}",
+                    framed(command),
                 ))
                 .ending(CallOutcome::TimedOut)
                 .presenting(out);
             }
-            // Stopped by the user under its turn: upstream's answer for the
-            // call, `aborted by user` and nothing of the command's output
-            // (`aborted_tool_output`, `vercel-labs/fx@c1db9191
-            // src/core/session/session.zig:64`, `:82-108`; fx's capture
-            // `fx-interrupt-next-cmd-40x120-bodies/003-completion.json`). The one
-            // thing kept is xfx's own: a group that could not be emptied is
-            // still said, because something the command started may be running.
-            //
-            // The person watching is shown what upstream's full transcript
-            // shows of it -- the output it wrote and how it ended, `signal 15`
-            // for one that stopped when asked (`fx-resume-tools-40x120-
-            // live-ctrl-o`) -- in the frame a finished command's result is
-            // in, so the screen reads it as one ([`ToolResult::presented`]).
-            Ending::Cancelled { stranded, status } => {
-                let notice = stranded_notice(stranded);
-                let output = if notice.is_empty() {
-                    crate::tools::question::ABORTED_OUTPUT.to_string()
-                } else {
-                    format!("{}\n{notice}", crate::tools::question::ABORTED_OUTPUT)
-                };
-                let result = ToolResult::failure(output).ending(CallOutcome::Cancelled);
-                let status = match status.map(ended) {
-                    Some(Ending::Exited(code)) => format!("<exit_code>{code}</exit_code>\n"),
-                    Some(Ending::Signalled(signal)) => format!("<signal>{signal}</signal>\n"),
-                    _ => return result,
-                };
-                out.push_str(&status);
-                out.push_str(&streams);
-                return result.presenting(out);
-            }
-        }
-        out.push_str(&streams);
-
-        let (detail, outcome) = match self.ending {
-            Ending::Exited(code) => (
-                format!("{} (exit {code})", plan.command()),
-                CallOutcome::Exited(code),
+            // By the end of its conversation, while a call still held it.
+            Ending::Stopped { status } => (
+                stopped_status(status).unwrap_or_default(),
+                stranded,
+                format!("{command} (stopped)"),
+                CallOutcome::Finished,
             ),
-            Ending::Signalled(signal) => (
-                format!("{} (signal {signal})", plan.command()),
-                CallOutcome::Signalled(signal),
-            ),
-            // Both are returned above.
-            Ending::TimedOut { .. } | Ending::Cancelled { .. } => unreachable!(),
         };
+        out.push_str(&status);
+        out.push_str(&streams);
+        out.push_str(&after);
         // A command that ran and reported a nonzero status answered the
         // question. Only xfx's own failures are refusals -- which is the
         // model's reading; the person watching is told the status
@@ -397,6 +601,75 @@ impl Outcome {
         // would be the screen claiming a success the command did not have.
         ToolResult::success(out, detail).ending(outcome)
     }
+
+    /// The answer to `stop`: what the command printed last and how it ended,
+    /// by itself or not.
+    fn stopped(self, of: &Running, max: usize) -> ToolResult {
+        let result = self.into_result(of, max);
+        if result.outcome == CallOutcome::TimedOut {
+            return result;
+        }
+        ToolResult {
+            detail: format!("{} (stopped)", of.command()).into(),
+            ..result.ending(CallOutcome::Finished)
+        }
+    }
+
+    /// The answer of a call whose turn was stopped under it: upstream's,
+    /// `aborted by user` and nothing of the command's output
+    /// (`aborted_tool_output`, `vercel-labs/fx@c1db9191
+    /// src/core/session/session.zig:64`, `:82-108`; fx's capture
+    /// `fx-interrupt-next-cmd-40x120-bodies/003-completion.json`). The one
+    /// thing kept is xfx's own: a group that could not be emptied is still
+    /// said, because something the command started may be running.
+    ///
+    /// The person watching is shown what upstream's full transcript shows of
+    /// it -- the output it wrote and how it ended, `signal 15` for one that
+    /// stopped when asked (`fx-resume-tools-40x120-live-ctrl-o`) -- in the
+    /// frame a finished command's result is in, so the screen reads it as one
+    /// ([`ToolResult::presented`]).
+    fn cancelled(self, of: &Running, max: usize) -> ToolResult {
+        let notice = stranded_notice(self.stranded);
+        let output = if notice.is_empty() {
+            crate::tools::question::ABORTED_OUTPUT.to_string()
+        } else {
+            format!("{}\n{notice}", crate::tools::question::ABORTED_OUTPUT)
+        };
+        let result = ToolResult::failure(output).ending(CallOutcome::Cancelled);
+        let Ending::Stopped { status } = self.ending else {
+            return result;
+        };
+        let Some(status) = stopped_status(status) else {
+            return result;
+        };
+        let (mut out, streams) = Self::framed(self.stdout, self.stderr, of, max);
+        out.push_str(&status);
+        out.push_str(&streams);
+        result.presenting(out)
+    }
+}
+
+/// How a command that was stopped ended, in the frame's words.
+fn stopped_status(status: Option<std::process::ExitStatus>) -> Option<String> {
+    match status.map(ended)? {
+        Ending::Exited(code) => Some(format!("<exit_code>{code}</exit_code>\n")),
+        Ending::Signalled(signal) => Some(format!("<signal>{signal}</signal>\n")),
+        _ => None,
+    }
+}
+
+/// The command a result of this tool is about, out of the frame it is in: what
+/// a resumed session's row of a `wait` names.
+pub(crate) fn command_in(output: &str) -> Option<String> {
+    let (command, _) = output
+        .strip_prefix("<command>")?
+        .split_once("</command>\n")?;
+    Some(
+        command
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&amp;", "&"),
+    )
 }
 
 /// What a result's tags, its status and xfx's own sentences about it take
@@ -404,10 +677,11 @@ impl Outcome {
 const FRAME_ROOM: usize = 1024;
 
 /// One captured stream, bounded in bytes and in how long xfx waited for it.
-struct Captured {
+pub(super) struct Captured {
     text: HeadTail,
-    /// Whether the stream was still open when xfx stopped waiting.
-    stalled: bool,
+    /// How many bytes at the end are held for the next result.
+    kept_back: usize,
+    open: Open,
 }
 
 /// Escapes text so it cannot close, open, or counterfeit one of xfx's own tags.
@@ -462,147 +736,68 @@ impl Captured {
                 out.push_str(&format!("[... {} bytes truncated ...]\n", kept.omitted));
                 push(&mut out, &kept.tail);
             }
-            if self.stalled {
-                out.push_str(
-                    "... [stream still open; a process outlived the command and xfx stopped waiting]\n",
-                );
+            if self.kept_back > 0 {
+                out.push_str(&format!(
+                    "... [the last {} bytes are not whole yet and come with the next result]\n",
+                    self.kept_back
+                ));
             }
+            out.push_str(match self.open {
+                Open::No => "",
+                Open::Ended => "... [stream still open; a process outlived the command and xfx ended it]\n",
+                Open::Left => "... [stream still open; a process outlived the command and xfx stopped waiting]\n",
+            });
             out
         })
     }
 }
 
-/// Runs a prepared command to completion, a timeout, or a cancellation.
-fn run(plan: &CommandPlan, context: &ToolContext) -> Result<Outcome, String> {
-    let mut command = match plan.route() {
-        CommandRoute::Direct { argv } => {
-            let mut command = crate::process::command(&argv[0]);
-            command.args(&argv[1..]);
-            command
-        }
-        CommandRoute::Shell { program, options } => {
-            let mut command = crate::process::command(program);
-            command.args(*options).arg("-c").arg(plan.command());
-            command
-        }
-    };
-    command.current_dir(plan.cwd());
-    // Built, not inherited: whatever is in xfx's environment stays there.
-    command.env_clear();
-    for (name, value) in plan.environment() {
-        command.env(name, value);
-    }
-    // A command that waits for input would otherwise wait forever; an immediate
-    // end-of-file makes it fail fast and say so.
-    command.stdin(Stdio::null());
-    command.stdout(Stdio::piped());
-    command.stderr(Stdio::piped());
-    // Its own process group, so a timeout or a cancellation can reach every
-    // process the command started and not only the one xfx forked. `sh -c 'x &'`
-    // exits immediately while `x` keeps running; without a group kill, `x`
-    // survives the turn and keeps xfx's pipe open.
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
-
-    // The program named is the one that did not start: the shell, not a word
-    // of the command it was never handed.
-    let mut child = crate::process::spawn(&mut command).map_err(|err| {
-        let program = command.get_program().to_string_lossy();
-        format!("could not start {program} in {}: {err}", plan.display_cwd())
-    })?;
-
-    let limit = context.limits().max_command_output_bytes;
-    let stdout = drain(child.stdout.take(), limit);
-    let stderr = drain(child.stderr.take(), limit);
-
-    let ending = supervise(
-        &mut child,
-        Duration::from_millis(context.limits().command_timeout_ms),
-        context.cancel(),
-    );
-
-    // Bounded: whatever has arrived by the deadline is what the model gets. A
-    // stream still held open is reported as such rather than waited on.
-    let deadline = Instant::now() + DRAIN_GRACE;
-    Ok(Outcome {
-        ending,
-        stdout: stdout.collect(deadline),
-        stderr: stderr.collect(deadline),
-    })
-}
-
-/// Waits for `child`, killing it if it outruns the deadline or the turn.
-///
-/// A poll loop rather than a blocking wait: the same loop has to notice two
-/// different reasons to stop, and neither of them arrives on the child's own
-/// file descriptors.
-fn supervise(child: &mut Child, timeout: Duration, cancel: &CancelToken) -> Ending {
-    let started = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return ended(status),
-            Ok(None) => {}
-            Err(_) => return Ending::Exited(-1),
-        }
-        if cancel.is_cancelled() {
-            // Asked first, as upstream asks (`terminationSignalPlan`,
-            // `command_runner.zig:2473-2493`: `SIGTERM` to the group for a
-            // cooperative stop, `SIGKILL` once its grace is spent), then
-            // killed as a timeout kills it, which collects how it ended.
-            terminate(child);
-            let (stranded, status) = stop_collecting(child);
-            return Ending::Cancelled { stranded, status };
-        }
-        if started.elapsed() >= timeout {
-            return Ending::TimedOut {
-                ms: timeout.as_millis() as u64,
-                stranded: stop(child),
-            };
-        }
-        std::thread::sleep(POLL_INTERVAL);
-    }
-}
-
-/// Sends the command's group `SIGTERM` and gives its leader
-/// [`TERMINATION_GRACE`] to exit, without collecting it: [`stop`]'s sweep
-/// needs the leader uncollected, and kills whatever is left either way.
-fn terminate(child: &Child) {
+/// Whether the command's process has exited. It is not collected: its id, and
+/// its place in the group, stay taken until [`stop_group`] has signalled.
+pub(super) fn has_exited(child: &mut Child) -> bool {
     #[cfg(unix)]
     {
         use rustix::process::{waitid, WaitId, WaitIdOptions};
-        let Some(group) = rustix::process::Pid::from_raw(child.id() as i32) else {
+        let Some(pid) = rustix::process::Pid::from_raw(child.id() as i32) else {
+            return true;
+        };
+        match waitid(
+            WaitId::Pid(pid),
+            WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG,
+        ) {
+            Ok(None) | Err(rustix::io::Errno::INTR) => false,
+            // There is nothing to wait for any more.
+            Ok(Some(_)) | Err(_) => true,
+        }
+    }
+    #[cfg(not(unix))]
+    !matches!(child.try_wait(), Ok(None))
+}
+
+/// Sends the group `leader` leads `SIGTERM` and gives the command
+/// [`TERMINATION_GRACE`] to exit, without collecting it: [`stop_group`]'s
+/// sweep needs both uncollected, and kills whatever is left either way.
+pub(super) fn terminate(child: &mut Child, leader: &Child) {
+    #[cfg(unix)]
+    {
+        let Some(group) = rustix::process::Pid::from_raw(leader.id() as i32) else {
             return;
         };
         if rustix::process::kill_process_group(group, rustix::process::Signal::TERM).is_err() {
             return;
         }
         let deadline = Instant::now() + TERMINATION_GRACE;
-        while Instant::now() < deadline {
-            match waitid(
-                WaitId::Pid(group),
-                WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG,
-            ) {
-                Ok(Some(_)) => return,
-                Err(rustix::io::Errno::INTR) | Ok(None) => std::thread::sleep(POLL_INTERVAL),
-                Err(_) => return,
-            }
+        while Instant::now() < deadline && !has_exited(child) {
+            std::thread::sleep(POLL_INTERVAL);
         }
     }
     #[cfg(not(unix))]
-    let _ = child;
+    let _ = (child, leader);
 }
 
-/// [`stop`], answering how the child it reaped ended as well.
-fn stop_collecting(child: &mut Child) -> (Option<Stranded>, Option<std::process::ExitStatus>) {
-    let mut status = None;
-    let stranded = stop_with(child, &mut status);
-    (stranded, status)
-}
-
-/// Kills everything the command started, and reaps the child xfx forked.
+/// Kills everything the command started, and reaps what xfx forked: the
+/// command, and the guard that leads its group ([`super::commands`]) -- or the
+/// command alone, when it leads its own.
 ///
 /// The group is signalled first, because the process holding xfx's pipe is very
 /// often not the process xfx forked. The direct kill follows as a backstop for
@@ -618,33 +813,41 @@ fn stop_collecting(child: &mut Child) -> (Option<Stranded>, Option<std::process:
 /// still be running, still holding the pipes xfx handed it, after xfx did
 /// everything it can do about it -- and the caller says so in the tool's own
 /// output.
-fn stop(child: &mut Child) -> Option<Stranded> {
-    stop_with(child, &mut None)
-}
-
-/// [`stop`], keeping the reaped child's status in `status`.
-fn stop_with(child: &mut Child, status: &mut Option<std::process::ExitStatus>) -> Option<Stranded> {
+pub(super) fn stop_group(
+    child: &mut Child,
+    mut guard: Option<&mut Child>,
+) -> (Option<Stranded>, Option<std::process::ExitStatus>) {
     #[cfg(unix)]
-    let group = rustix::process::Pid::from_raw(child.id() as i32);
+    let leader = guard.as_ref().map_or(child.id(), |guard| guard.id());
+    #[cfg(unix)]
+    let group = rustix::process::Pid::from_raw(leader as i32);
 
     #[cfg(unix)]
     if let Some(group) = group {
         let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
     }
     let _ = child.kill();
+    if let Some(guard) = guard.as_mut() {
+        let _ = guard.kill();
+    }
 
-    // After the leader has exited, before it is collected, never after: see
-    // `sweep_anchored`.
+    // After the command has exited, before anything is collected, never after:
+    // see `sweep_anchored`.
     #[cfg(unix)]
     let killed = match group {
         Some(group) => {
-            exited_uncollected(group);
+            if let Some(command) = rustix::process::Pid::from_raw(child.id() as i32) {
+                exited_uncollected(command);
+            }
             sweep_anchored(group)
         }
         None => Killed::new(),
     };
 
-    *status = child.wait().ok();
+    let status = child.wait().ok();
+    if let Some(guard) = guard.as_mut() {
+        let _ = guard.wait();
+    }
 
     #[cfg(unix)]
     let stranded = match group {
@@ -654,7 +857,7 @@ fn stop_with(child: &mut Child, status: &mut Option<std::process::ExitStatus>) -
     #[cfg(not(unix))]
     let stranded = None;
 
-    stranded
+    (stranded, status)
 }
 
 /// Blocks until the command's leader has exited, and leaves it uncollected.
@@ -1349,7 +1552,7 @@ fn stranded_notice(stranded: Option<Stranded>) -> String {
     )
 }
 
-fn ended(status: std::process::ExitStatus) -> Ending {
+pub(super) fn ended(status: std::process::ExitStatus) -> Ending {
     #[cfg(unix)]
     {
         use std::os::unix::process::ExitStatusExt;
@@ -1360,38 +1563,56 @@ fn ended(status: std::process::ExitStatus) -> Ending {
     Ending::Exited(status.code().unwrap_or(-1))
 }
 
-/// A stream being read on its own thread, up to a byte bound and a deadline.
-struct Drain {
+/// A stream being read on its own thread, up to a byte bound.
+pub(super) struct Drain {
     state: Arc<Mutex<HeadTail>>,
+    /// True once there is nothing more to read, or when there was no stream.
     finished: Arc<AtomicBool>,
-    /// True when there was no stream to read at all.
-    absent: bool,
 }
 
 impl Drain {
-    /// Everything read by `deadline`, and whether the stream was still open.
+    fn held(&self) -> std::sync::MutexGuard<'_, HeadTail> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Waits for the stream to close until `deadline`, and says whether it has.
     ///
     /// The reader thread is never joined. Joining is exactly the bug: a
     /// grandchild holding the inherited pipe keeps the thread blocked in `read`,
     /// and a join would block the turn behind it for as long as that process
     /// lives. The thread is left to exit on its own; it writes into a mutex
     /// whose contents have already been taken, so it cannot affect the result.
-    fn collect(self, deadline: Instant) -> Captured {
-        if !self.absent {
-            while !self.finished.load(Ordering::Acquire) && Instant::now() < deadline {
-                std::thread::sleep(POLL_INTERVAL);
+    pub(super) fn closed_by(&self, deadline: Instant) -> bool {
+        while !self.finished.load(Ordering::Acquire) {
+            if Instant::now() >= deadline {
+                return false;
             }
+            std::thread::sleep(POLL_INTERVAL);
         }
-        let stalled = !self.absent && !self.finished.load(Ordering::Acquire);
-        // What it goes on writing to holds nothing.
-        let text = std::mem::replace(
-            &mut *self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-            HeadTail::new(0),
-        );
-        Captured { text, stalled }
+        true
+    }
+
+    /// Everything read and not taken yet, for the last time.
+    pub(super) fn rest(&self, open: Open) -> Captured {
+        Captured {
+            // What it goes on writing to holds nothing.
+            text: std::mem::replace(&mut *self.held(), HeadTail::new(0)),
+            kept_back: 0,
+            open,
+        }
+    }
+
+    /// What has been read and not taken yet, up to a place the next look can
+    /// start at ([`HeadTail::so_far`]).
+    pub(super) fn so_far(&self) -> Captured {
+        let (text, kept_back) = self.held().so_far();
+        Captured {
+            text,
+            kept_back,
+            open: Open::No,
+        }
     }
 }
 
@@ -1401,15 +1622,11 @@ impl Drain {
 /// Reading continues past the bound rather than stopping: a child whose pipe
 /// fills up blocks forever, which would turn "too much output" into "hangs until
 /// the timeout" -- and what a command prints last is what it was run for.
-fn drain<R: Read + Send + 'static>(source: Option<R>, limit: usize) -> Drain {
+pub(super) fn drain<R: Read + Send + 'static>(source: Option<R>, limit: usize) -> Drain {
     let state = Arc::new(Mutex::new(HeadTail::new(limit)));
-    let finished = Arc::new(AtomicBool::new(false));
+    let finished = Arc::new(AtomicBool::new(source.is_none()));
     let Some(mut source) = source else {
-        return Drain {
-            state,
-            finished,
-            absent: true,
-        };
+        return Drain { state, finished };
     };
 
     let thread_state = Arc::clone(&state);
@@ -1427,11 +1644,7 @@ fn drain<R: Read + Send + 'static>(source: Option<R>, limit: usize) -> Drain {
         }
         thread_finished.store(true, Ordering::Release);
     });
-    Drain {
-        state,
-        finished,
-        absent: false,
-    }
+    Drain { state, finished }
 }
 
 #[cfg(test)]

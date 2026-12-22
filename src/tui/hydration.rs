@@ -29,7 +29,7 @@ use crate::session::{
     DurableState, HistoryTurn, LineCounts, SteerSource, TerminalReason, ToolEnding, TurnStep,
 };
 use crate::tools::question::{decode_answers, SavedAnswer, ASK_USER_QUESTION};
-use crate::tools::{LineChanges, Outcome, Registry, Shown};
+use crate::tools::{terminal, LineChanges, Outcome, Registry, Shown};
 
 /// A resumed session, ready to be written.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -252,9 +252,23 @@ fn turn(turn: &HistoryTurn) -> HydratedTurn {
                     registry
                         .spec(&call.name)
                         .filter(|spec| spec.name() != ASK_USER_QUESTION.name())
-                        .map(|spec| HydratedStep::ToolStart {
-                            id: call.id.clone(),
-                            shown: spec.shown(&call.input),
+                        .map(|spec| {
+                            let mut shown = spec.shown(&call.input);
+                            // A call about a running command was shown by
+                            // that command's name, which only its result has.
+                            if terminal::asked_about(spec, &call.input).is_some() {
+                                let named = turn.steps.iter().find_map(|step| match step {
+                                    TurnStep::ToolResult {
+                                        call_id, output, ..
+                                    } if *call_id == call.id => terminal::command_in(output),
+                                    _ => None,
+                                });
+                                shown.target = named.or(shown.target);
+                            }
+                            HydratedStep::ToolStart {
+                                id: call.id.clone(),
+                                shown,
+                            }
                         })
                 });
                 if asks {
@@ -389,6 +403,7 @@ fn outcome(ending: Option<ToolEnding>) -> Outcome {
         Some(ToolEnding::Denied) => Outcome::Denied,
         Some(ToolEnding::Exited { code }) => Outcome::Exited(code),
         Some(ToolEnding::Signalled { signal }) => Outcome::Signalled(signal),
+        Some(ToolEnding::Running) => Outcome::Running,
         Some(ToolEnding::TimedOut) => Outcome::TimedOut,
         Some(ToolEnding::Cancelled) => Outcome::Cancelled,
     }

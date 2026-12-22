@@ -15,6 +15,7 @@
 //!   [`UnadvertisedTool`] rather than inventing a result, and the turn ends
 //!   rather than continuing on a false premise.
 
+pub(crate) mod commands;
 pub(crate) mod head_tail;
 pub mod mcp;
 pub mod mutate;
@@ -156,11 +157,11 @@ pub fn prepare_rule_action(
             mutate::prepare_edit_file(input, context, mutate::Proof::NotRequired)
         }
         ToolInput::CreateFolder(input) => mutate::prepare_create_folder(input, context),
-        ToolInput::Terminal(input) => {
+        ToolInput::Terminal(terminal::TerminalInput::Exec { command, cwd, .. }) => {
             let plan = crate::permission::CommandPlan::prepare(
-                &input.command,
+                command,
                 context.scope(),
-                input.cwd.as_deref(),
+                cwd.as_deref(),
                 context.limits(),
             )?;
             let action = ProposedAction::Command(&plan);
@@ -172,6 +173,10 @@ pub fn prepare_rule_action(
                 display: action.state_display(),
                 shell: plan.shell().map(|shell| shell.into_owned()),
             });
+        }
+        // Decided when the command was started, and never again.
+        ToolInput::Terminal(_) => {
+            return Err("only `exec` is decided, when it starts a command".to_string())
         }
         ToolInput::ReadFile(_)
         | ToolInput::ListFiles(_)

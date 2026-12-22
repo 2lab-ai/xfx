@@ -22,6 +22,7 @@ use crate::gateway::CancelToken;
 use crate::permission::{ApprovalDiff, PermissionSession, ReadTracker};
 use crate::workspace::AccessScope;
 
+use super::commands::Commands;
 use super::mcp::{CapabilitySearchInput, McpSelectToolInput};
 use super::mutate::{CreateFolderInput, EditFileInput, WriteFileInput};
 use super::question::{AskUserQuestionInput, QuestionRequester};
@@ -211,7 +212,7 @@ impl ToolInput {
             Self::WriteFile(input) => Some(&input.path),
             Self::EditFile(input) => Some(&input.path),
             Self::CreateFolder(input) => Some(&input.path),
-            Self::Terminal(input) => Some(&input.command),
+            Self::Terminal(input) => Some(input.target()),
             Self::AskUserQuestion(_) => None,
             Self::Skill(input) => Some(input.target()),
             // Upstream's `label_arg_kind`s: the query, or the server it is
@@ -228,6 +229,7 @@ impl ToolInput {
     pub fn presentation(&self) -> Option<Presentation> {
         match self {
             Self::Skill(input) => input.presentation(),
+            Self::Terminal(input) => input.presentation(),
             _ => None,
         }
     }
@@ -323,7 +325,9 @@ pub enum Outcome {
     Exited(i32),
     /// A command a signal stopped.
     Signalled(i32),
-    /// A command xfx stopped for running past its ceiling.
+    /// A command that was still running when the call came back.
+    Running,
+    /// A command xfx stopped for running past the deadline it was given.
     TimedOut,
     /// A command xfx stopped because the turn was cancelled.
     Cancelled,
@@ -841,13 +845,6 @@ pub struct ToolLimits {
     /// Bytes of one command's captured output, per stream
     /// (`src/core/permissions/direct_command.zig:10`).
     pub max_command_output_bytes: usize,
-    /// How long one command may run before it is killed.
-    ///
-    /// An xfx value. Upstream's foreground executor takes an optional timeout
-    /// and its callers supply their own (`sandbox.zig:152`); a coding agent that
-    /// appears to hang is indistinguishable from a broken one, so xfx always has
-    /// a ceiling.
-    pub command_timeout_ms: u64,
 }
 
 impl Default for ToolLimits {
@@ -866,7 +863,6 @@ impl Default for ToolLimits {
             max_candidates: 100_000,
             max_mutation_bytes: 4 * 1024 * 1024,
             max_command_output_bytes: 64 * 1024,
-            command_timeout_ms: 120_000,
         }
     }
 }
@@ -894,6 +890,10 @@ pub struct ToolSession {
     /// conversation `/new` drops takes its changes with it, and a resumed one
     /// starts with none, as upstream's does.
     changes: Mutex<ChangeJournal>,
+    /// The commands this conversation started and that still run
+    /// ([`super::commands`]). Here for the reason the changes are, and the
+    /// strongest one: when the conversation goes, they end.
+    commands: Arc<Commands>,
 }
 
 impl ToolSession {
@@ -902,6 +902,7 @@ impl ToolSession {
             permissions: Mutex::new(permissions),
             reads: Mutex::new(ReadTracker::new()),
             changes: Mutex::new(ChangeJournal::new()),
+            commands: Arc::default(),
         }
     }
 }
@@ -1233,6 +1234,21 @@ impl ToolContext {
             .changes
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The commands this session started and that still run.
+    pub(crate) fn commands(&self) -> &Arc<Commands> {
+        &self.session.commands
+    }
+
+    /// `spec`'s call as a person is shown it, a call about a running command
+    /// named by that command: an id says nothing to them.
+    pub(crate) fn shown(&self, spec: &ToolSpec, input: &Value) -> Shown {
+        let mut shown = spec.shown(input);
+        if let Some(id) = super::terminal::asked_about(spec, input) {
+            shown.target = self.commands().command_of(&id).or(shown.target);
+        }
+        shown
     }
 
     /// Runs the installed interlude, if a test installed one.
