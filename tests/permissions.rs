@@ -3601,29 +3601,35 @@ fn create_folder_refuses_a_path_whose_parent_is_a_file() {
 // terminal
 // ---------------------------------------------------------------------------
 
+/// The claim moved with `wait` and `stop`: a command can outlast its call, and
+/// there is still no terminal to type into, no screen to read and no lease.
 #[test]
-fn terminal_advertises_exec_and_no_durable_action() {
+fn terminal_advertises_three_actions_and_no_way_into_a_running_command() {
     let spec = Registry::builtin()
         .spec("terminal")
         .expect("terminal is advertised");
     let schema = spec.advertisement();
+    let properties = &schema["inputSchema"]["properties"];
     assert_eq!(
-        schema["inputSchema"]["properties"]["action"]["enum"],
-        json!(["exec"])
+        properties["action"]["enum"],
+        json!(["exec", "wait", "stop"])
+    );
+    let mut fields: Vec<&String> = properties.as_object().expect("fields").keys().collect();
+    fields.sort();
+    assert_eq!(
+        fields,
+        [
+            "action",
+            "command",
+            "cwd",
+            "force",
+            "session_id",
+            "timeout_ms",
+            "yield_time_ms"
+        ]
     );
     let rendered = schema.to_string();
-    for durable in [
-        "start",
-        "session_id",
-        "monitor",
-        "resize",
-        "signal",
-        "close",
-        "wait",
-        "screen",
-        "lease",
-        "background",
-    ] {
+    for durable in ["monitor", "resize", "signal", "screen", "lease"] {
         assert!(
             !rendered.contains(durable),
             "the terminal schema mentions the durable surface `{durable}`: {rendered}"
@@ -4319,7 +4325,8 @@ fn a_stop_asks_first_and_force_does_not_and_both_take_the_whole_group() {
             json!({ "action": "stop", "session_id": session_id(&started), "force": force }),
         );
         assert!(stopped.contains(ending), "force {force}: {stopped}");
-        assert_eq!(stopped.contains("asked"), !force, "{stopped}");
+        let asked = if force { "" } else { "asked\n" };
+        assert_eq!(stream(&stopped, "stdout"), asked, "{stopped}");
         let other = fs::read_to_string(tree.root().join("other.pid")).expect("a pid");
         assert!(
             is_gone(&other),
