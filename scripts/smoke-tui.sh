@@ -9390,7 +9390,7 @@ def scenario_19(run):
     trial.send(b"\x1b[B\r")
     trial.wait_until(
         "a row with no efforts to commit at once",
-        lambda _t: trial.peek().find("* Switched to plain-model") is not None
+        lambda _t: trial.peek().find("» Switched to plain-model") is not None
         and panel_rows_text(trial.peek()) == [],
     )
     trial.grid("plain-model-chosen")
