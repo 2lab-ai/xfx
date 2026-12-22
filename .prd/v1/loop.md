@@ -35,7 +35,7 @@ machine-wide lock, and at most one of them owns `src/tui/shell.rs`.
 | V1-ISSUES | 🔴 | v1/issues | #6, #14, #16, #27 by code and test. `doctor` exit code. |
 | V1-BASH | 🟡 | v1/integration | Journey passed at `b8104173f`: helper written and used again, forged call refused before the batch ran, no terminal means refusal. Security review open. |
 | V1-REPIN | 🟡 | v1/repin | Merged. [Receipt](receipts/repin-v0.0.21/README.md). Open: the full sweep, which is the floor. |
-| V1-NOTICE | 🔴 | v1/notice | Notice marks and topic of v0.0.21, the over-limit picture sentence, the space between two picture tokens. |
+| V1-NOTICE | 🔴 | v1/notice | Notice marks and topic of v0.0.21, a changed setting answered in the status line for 5 s (8 s when refused), the over-limit picture sentence, the space between two picture tokens. |
 | V1-MENUS | 🔴 | v1/menus | Esc, Ctrl+C, Ctrl+D and Ctrl+O on every menu with a draft and an image. |
 | V1-ROWS | 🔴 | v1/rows | v0.0.21 row corpus and paired captures. |
 | V1-STREAM | 🔴 | v1/stream | Partial lines formatted, no flicker, bounded frames. |
