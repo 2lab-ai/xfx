@@ -628,6 +628,33 @@ mod tests {
     }
 
     #[test]
+    fn one_more_than_the_most_at_once_is_refused_by_name_until_one_ends() {
+        let (_dir, context) = context();
+        let commands = context.commands();
+        assert_eq!(commands.full(), None);
+        let running: Vec<_> = (0..MAX_RUNNING)
+            .map(|_| started(&context, "sleep 30"))
+            .collect();
+        let refused = commands.full().expect("one too many");
+        assert!(refused.contains("16 commands"), "{refused}");
+        assert!(refused.contains(running[0].id()), "{refused}");
+        // Refused before anyone is asked, and nothing was started.
+        let call = json!({ "action": "exec", "command": "touch started" });
+        let call = crate::gateway::protocol::ToolCall {
+            id: "c".to_string(),
+            name: "terminal".to_string(),
+            input: call,
+        };
+        let answer = crate::tools::Registry::builtin().execute(&call, &context);
+        assert!(format!("{answer:?}").contains("16 commands"), "{answer:?}");
+        assert!(!context.scope().primary().join("started").exists());
+
+        running[0].stop(Stop::Kill);
+        running[0].wait_for_its_end();
+        assert_eq!(commands.full(), None, "one ended");
+    }
+
+    #[test]
     fn a_goal_counts_a_look_at_a_quiet_command_as_progress() {
         // The same call with the same answer three times stops a goal, so two
         // looks may not read the same (`crate::goal::Progress`).
