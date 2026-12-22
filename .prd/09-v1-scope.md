@@ -50,6 +50,7 @@ None of the rows marked *new* was in the PRD. Real use and the audits found them
 | Unit | From | Result |
 |---|---|---|
 | V1-REPIN | 07 | Binary, inventory, scenarios, ledger and both sweep workflows compare with v0.0.21. A fresh full sweep is the new floor. |
+| V1-NOTICE | V1-REPIN | Notices look as in v0.0.21: `»` and `!` in front, a plain topic. In 98 of the 233 pairs that differ. A picture over the limit is named in the new sentence. |
 | V1-MENUS | SH-M1, SH-M2, M2-3, M2-4 | Leaving a menu gives the draft and images back. Ctrl+C and Ctrl+D close it and never quit xfx. Hints name keys that work. |
 | V1-ROWS | T3-2 | Tool rows say what was done, not how many calls were made. |
 | V1-STREAM | T3-6 | Text appears word by word with its formatting. |

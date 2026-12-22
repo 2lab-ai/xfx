@@ -22,23 +22,20 @@ machine-wide lock, and at most one of them owns `src/tui/shell.rs`.
 
 | ID | Status | Branch | Scope and next evidence |
 |---|---|---|---|
-| V1-TESTS | 🟡 | v1/tests | Every weakened check restored, smoke 16 and 19 on the v0.0.20 menu, hosted CI green. |
 | V1-GOAL | 🟡 | v1/goal-2 | [Goal contract](../08-v1.md#goal-contract), driven on a loopback model and reviewed. V1-STEPS is part of it. |
-| V1-TOKENS | 🟡 | v1/tokens | Counts merged per counter. Meter visible on a llmux turn. Compaction counts instructions and tools. |
-| V1-TAIL | 🟡 | v1/tail | Head and tail kept, also after resume. No half secret at a cut. |
 | V1-PROMPT | 🔴 | v1/prompt | [Base instructions](../08-v1.md#base-instructions) in the request, checked on the wire and on live models. |
 | V1-RETRY | 🔴 | v1/retry | 503 for a minute, a cut stream and a refused connection all recover. Esc and typing during a wait. |
 | V1-LONGCMD | 🔴 | v1/longcmd | A three-minute command finishes. Wait, stop, quit and hang-up leave no process behind. |
-| V1-LENGTH | 🔴 | v1/length | A 20,000-token answer arrives whole. A cut one says so in the TUI, `ask` and `--json`. |
-| V1-DRAFT | 🔴 | v1/draft-2 | [Draft contract](../08-v1.md#draft-contract), with a kill between typing and sending. |
+| V1-DRAFT | 🟡 | v1/draft-2 | [Draft contract](../08-v1.md#draft-contract), with a kill between typing and sending. |
 | V1-RESUME | 🔴 | v1/resume | Folder question, question asked again, note on calls that may have run, 100 MB log. |
 | V1-FORK | 🔴 | v1/fork | Fork after the last turn, title on demand, titles on llmux. |
-| V1-FIND | 🔴 | v1/find | Suggestions for a wrong name. A Korean query finds a described tool. |
+| V1-FIND | 🟡 | v1/find | Suggestions for a wrong name. A Korean query finds a described tool. |
 | V1-MCP | 🔴 | v1/mcp | Connecting row, left-out reasons, missing command, outside edits, five-minute limit. |
 | V1-GUARD | 🔴 | v1/guard | Control files ask in every mode. Masking corpus from v0.0.21. Security review. |
 | V1-ISSUES | 🔴 | v1/issues | #6, #14, #16, #27 by code and test. `doctor` exit code. |
 | V1-BASH | 🟡 | v1/integration | Journey passed at `b8104173f`: helper written and used again, forged call refused before the batch ran, no terminal means refusal. Security review open. |
-| V1-REPIN | 🔴 | v1/repin | v0.0.21 pin, inventory, scenarios, ledger, workflows. Full sweep as the new floor. Before every screen unit. |
+| V1-REPIN | 🟡 | v1/repin | Merged. [Receipt](receipts/repin-v0.0.21/README.md). Open: the full sweep, which is the floor. |
+| V1-NOTICE | 🔴 | v1/notice | Notice marks and topic of v0.0.21, the over-limit picture sentence, the space between two picture tokens. |
 | V1-MENUS | 🔴 | v1/menus | Esc, Ctrl+C, Ctrl+D and Ctrl+O on every menu with a draft and an image. |
 | V1-ROWS | 🔴 | v1/rows | v0.0.21 row corpus and paired captures. |
 | V1-STREAM | 🔴 | v1/stream | Partial lines formatted, no flicker, bounded frames. |
