@@ -633,6 +633,30 @@ fn a_hostile_command_is_named_in_its_entry_as_the_approval_view_names_it() {
     runtime.shutdown();
 }
 
+#[test]
+fn a_servers_answer_past_the_bound_reaches_the_model_with_its_end() {
+    let home = Home::new();
+    config::add_profile_server(&home.profile(), fixture_server("fixture")).expect("saved");
+    let runtime = home.runtime();
+    runtime.start();
+    settled(&runtime, "fixture");
+    let printed: String = (1..=40_000).map(|line| format!("line {line}\n")).collect();
+    let printed = printed + "ERROR at the end";
+    let context = context(&home, &runtime, PermissionMode::Yolo, RuleSet::default());
+    let result = call(&context, "mcp_fixture_echo", json!({"text": printed}));
+    assert!(result.ok, "{}", result.detail);
+    assert!(result.output.len() <= context.limits().max_output_bytes);
+    let answer: Value = serde_json::from_str(&result.output).expect("still JSON");
+    let text = answer["result"]["content"][0]["text"]
+        .as_str()
+        .expect("its text");
+    assert!(text.starts_with("FIXTURE_ECHO:line 1\nline 2\n"));
+    assert!(text.ends_with("\nline 40000\nERROR at the end"));
+    assert!(text.contains("\n... [tool result truncated for mcp_fixture_echo: omitted "));
+    assert_eq!(answer["result"]["truncated"], json!(true));
+    runtime.shutdown();
+}
+
 /// Every entry of the workspace file in `root` approved as it is written --
 /// what pressing `2` at its prompt saves.
 fn approving_every_entry(root: &Path) -> config::Choices {

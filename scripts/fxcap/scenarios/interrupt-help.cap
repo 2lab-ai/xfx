@@ -1,20 +1,15 @@
-# The exit hint on the /help catalog's row: a first Ctrl-C leaves the catalog
-# up and replaces its key help with the warning; the key help comes back with
-# the window.
+# Ctrl-C over the /help catalog. fx v0.0.16 left the catalog up and put the
+# exit hint in place of its key help for 3 s; since v0.0.19 the first Ctrl-C
+# closes the catalog and arms nothing. xfx still draws the older form.
 wait 2
 type /help
 key Enter
 wait 1
 snap help-open
 key C-c
-# The exit hint is snapped while it is up and once its 3 s are over, each
-# by the screen rather than by a second count against them (FLAKE-HINT4).
-until shown press ctrl+c again to exit
-wait 0.5
+# One look inside the hint's 3 s and one well past them (capfile.py TIMERS):
+# neither waits on the hint, so the script runs on either form.
+wait 0.8
 snap help-cc
-# The frame itself holds the row it is for, or the run fails: the `until
-# shown` before it was a look, and a wait came between (FLAKE-HINT4).
-expect help-cc press ctrl+c again to exit
-wait 3.5
-until gone press ctrl+c again to exit
+wait 5.7
 snap help-cc-expired

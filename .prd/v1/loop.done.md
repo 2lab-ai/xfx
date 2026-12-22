@@ -14,3 +14,32 @@ Append-only record for [the open driver](loop.md). Each measurement belongs to t
 
 R2 pushed the integration line and recorded its status. The rows it called done for the menus, the
 goal, Bash-only mode and drafts are open again in R3, because the built binary did not meet the contract.
+
+## R3 — closed units, first slice
+
+### Closed rows
+
+| ID | Status | Scope | Verification Evidence | Last Measured |
+|---|---|---|---|---|
+| V1-TESTS | ✅ | Every weakened terminal check restored, smoke 16 and 19 on the current menu | `62fdfa650`. Smoke 1,183 checks, 0 failures. Three deliberate breaks turned the restored checks red and the weakened ones stayed green. [CI](https://github.com/2lab-ai/xfx/actions/runs/51034864863) passed on both Linux targets and Intel macOS. Apple Silicon got no runner. | 2026-12-22 |
+| V1-TOKENS | ✅ | Real input counts from llmux, meter, compaction by the room left | `764dfdf84`. The meter read `4k/200k` where it was empty, a session total 8,012 where it was 0, and 0 compactions in 6 turns where it was 4. Two review points refuted from the code. | 2026-12-22 |
+| V1-TAIL | ✅ | Head and tail of long output, no half secret at a cut | `e9138a85a`. The last lines, stderr and exit code reached the next request and a resumed session. Ten secret shapes at both cuts. | 2026-12-22 |
+| V1-LENGTH | ✅ | Answers up to 64,000 tokens, a cut one says so, a cut call never runs | `a8e2a1f16`, `bf7cb44cf` and the remembered-limit fix. A refused limit used to end the turn and now goes on. llmux tests 113 passed. | 2026-12-22 |
+
+### Round section
+
+First units of the slice that #129 carries. Each was reviewed on its own branch and driven on a loopback model before it joined.
+
+## R4 — closed units, first slice, second half
+
+### Closed rows
+
+| ID | Status | Scope | Verification Evidence | Last Measured |
+|---|---|---|---|---|
+| V1-GOAL | ✅ | [Goal contract](../08-v1.md#goal-contract) with no step limit by default | `7f355fde0`, `437bd3af2`. Six end-to-end tests failed on the old code: 8 requests instead of 13, 25 steps instead of 200, 43 requests for a model that repeats itself. Driven on a loopback model outside and inside a real terminal: done, needs input, no progress, stopped, resumed. A review found that a pasted goal was kept as its placeholder and that a fork took up a goal again; both fixed with tests. | 2026-12-22 |
+| V1-BASH | ✅ | Bash-only mode, one shell for every command, grants that name it | `5552de757`, `1d699dd20`, `d82c50e11`. Helper written and used again, a forged call refused before the batch ran, no terminal means refusal, nothing of the environment reached the child. Two security reviews. Their findings on masking in `/trace` and on quoted subscripts are fixed, 155 permission tests passed. | 2026-12-22 |
+| V1-FIND | ✅ | Close names beside a missing file, tool search in any script | `ce9bc4279`. Hidden, ignored, linked, outside and denied files are never named. Two deliberate breaks turned the tests red. Review: one point refuted from the code, one sentence of the ledger corrected. | 2026-12-22 |
+
+### Round section
+
+These three close the slice that #129 carries. The hosted result at its head is recorded with V1-MERGE.

@@ -1322,7 +1322,7 @@ mod tests {
     fn a_lock_held_past_the_deadline_is_a_failure_rather_than_a_wait_for_ever() {
         let dir = crate::profile_home::temp_home();
         let path = dir.path().join("settings.json");
-        let held = lock_private(&dir.path().join("settings.lock"), std::time::Duration::ZERO)
+        let _held = lock_private(&dir.path().join("settings.lock"), std::time::Duration::ZERO)
             .expect("hold the lock");
         let err = write_preferences_within(
             &path,

@@ -27,6 +27,8 @@ pub mod protocol;
 pub mod setup;
 pub mod sse;
 
+use std::collections::HashSet;
+
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 
 use crate::gateway::protocol::{Completion, CompletionRequest, RequestOptions};
@@ -93,6 +95,10 @@ pub struct LlmuxProvider {
     /// What the session asks of every request ([`Provider::set_options`]),
     /// held as the Gateway's provider holds it.
     options: std::sync::Mutex<RequestOptions>,
+    /// The models that refused the ceiling they were asked for, asked for
+    /// [`protocol::FALLBACK_MAX_TOKENS`] at most from then on. A session keeps its
+    /// provider, so each model is refused once in it.
+    capped: std::sync::Mutex<HashSet<String>>,
 }
 
 impl LlmuxProvider {
@@ -102,6 +108,7 @@ impl LlmuxProvider {
             base: trim_base(endpoint.url()),
             cancel,
             options: std::sync::Mutex::new(RequestOptions::default()),
+            capped: std::sync::Mutex::default(),
         })
     }
 
@@ -135,6 +142,40 @@ impl LlmuxProvider {
     }
 }
 
+/// What a provider that refused the length of answer it was asked for refused
+/// it over.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Refused {
+    /// The model's own ceiling, which every request to it would pass:
+    /// `max_tokens: 64000 > 32000, which is the maximum allowed number of
+    /// output tokens for ...`.
+    Ceiling,
+    /// The window, which this prompt leaves too little of: `input length and
+    /// max_tokens exceed context limit: ...`.
+    Window,
+}
+
+/// Whether, and over what, `err` refuses the length of answer asked for.
+fn refused_length(err: &ProviderError) -> Option<Refused> {
+    let ProviderError::Status {
+        status: 400, body, ..
+    } = err
+    else {
+        return None;
+    };
+    let body = body.to_ascii_lowercase();
+    ["max_tokens", "max_output_tokens", "output tokens"]
+        .iter()
+        .any(|name| body.contains(name))
+        .then(|| {
+            if body.contains("context") {
+                Refused::Window
+            } else {
+                Refused::Ceiling
+            }
+        })
+}
+
 /// A base URL with any trailing `/` removed, so joining a path cannot double it.
 fn trim_base(url: &str) -> String {
     url.trim_end_matches('/').to_string()
@@ -152,29 +193,58 @@ impl Provider for LlmuxProvider {
         }
         // Built and validated before the socket opens, so an invalid prompt
         // never costs a round trip.
-        let options = self
+        let mut options = self
             .options
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        let body =
-            protocol::body_with(request, &options).map_err(|source| ProviderError::Request {
-                subject: SUBJECT,
-                source,
+        let capped = || {
+            self.capped
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        let mut ceiling = options.max_output_tokens.unwrap_or(protocol::MAX_TOKENS);
+        if capped().contains(&request.model) {
+            ceiling = ceiling.min(protocol::FALLBACK_MAX_TOKENS);
+        }
+        let mut over_ceiling = false;
+        let response = loop {
+            options.max_output_tokens = Some(ceiling);
+            let body = protocol::body_with(request, &options).map_err(|source| {
+                ProviderError::Request {
+                    subject: SUBJECT,
+                    source,
+                }
             })?;
 
-        let response = self
-            .client
-            .post(self.messages_url())
-            .headers(self.headers())
-            .body(body)
-            .send()
-            .await
-            .map_err(|err| transport_failure(SUBJECT, &err))?;
+            let response = self
+                .client
+                .post(self.messages_url())
+                .headers(self.headers())
+                .body(body)
+                .send()
+                .await
+                .map_err(|err| transport_failure(SUBJECT, &err))?;
 
-        if !response.status().is_success() {
-            return Err(status_error(response, SUBJECT, &self.cancel, "").await);
-        }
+            if response.status().is_success() {
+                // Only now is the lower number known to be what the model
+                // wanted: a request refused twice was refused for something
+                // else, whatever its words.
+                if over_ceiling {
+                    capped().insert(request.model.clone());
+                }
+                break response;
+            }
+            let refused = status_error(response, SUBJECT, &self.cancel, "").await;
+            // Sent once more with less, and only once: the second time there is
+            // no less to ask for.
+            let over = refused_length(&refused);
+            if ceiling <= protocol::FALLBACK_MAX_TOKENS || over.is_none() {
+                return Err(refused);
+            }
+            over_ceiling = over == Some(Refused::Ceiling);
+            ceiling = protocol::FALLBACK_MAX_TOKENS;
+        };
 
         let mut reader = AnthropicReader::with_cancel(self.cancel.clone());
         let mut stream = response.bytes_stream();

@@ -96,7 +96,7 @@ use crate::gateway::{CancelToken, DEFAULT_MAX_ATTEMPTS};
 #[cfg(test)]
 use crate::interactive::open_conversation;
 use crate::interactive::{
-    bind_conversation, conversation_scope, open_conversation_as, rename_conversation,
+    bind_conversation, carries_goal, conversation_scope, open_conversation_as, rename_conversation,
     status_snapshot, Conversation, OpenFailure,
 };
 use crate::output::{ShellSession, StatusSnapshot};
@@ -1577,6 +1577,13 @@ impl Resumption {
     pub(crate) fn hydration(&self) -> super::hydration::Hydration {
         bridge::inert_hydration(super::hydration::Hydration::of(self.session.state(), None))
     }
+
+    /// What the launch says of a goal the session left unfinished
+    /// ([`Runtime::say_goal_unfinished`]).
+    pub(crate) fn unfinished_goal(&self) -> Option<Notice> {
+        crate::goal::unfinished(self.session.state().goal.as_ref())
+            .map(|said| Notice::neutral("goal", said))
+    }
 }
 
 /// The provider a resumed session continues on, when it has nothing to
@@ -2334,7 +2341,11 @@ impl Runtime {
         }
         let Some(current) = self.conversation.as_mut() else {
             return if *action == crate::goal::Action::Show {
-                Ok(crate::goal::describe(None))
+                Ok(crate::goal::describe(
+                    None,
+                    false,
+                    crate::goal::Reader::Shell,
+                ))
             } else {
                 Err("No active session.".to_owned())
             };
@@ -2342,7 +2353,43 @@ impl Runtime {
         action.apply(&mut current.recorder)?;
         Ok(crate::goal::describe(
             current.recorder.state().goal.as_ref(),
+            // Its turn is the next thing that runs.
+            action.prompt().is_some(),
+            crate::goal::Reader::Shell,
         ))
+    }
+
+    /// Whether the turn about to run goes out with a goal, which the board
+    /// then shows active from its start.
+    fn begins_goal(&self) -> bool {
+        let carried = self.conversation.as_ref().is_some_and(carries_goal);
+        if carried {
+            if let Some(goal) = &mut self.board.lock().goal {
+                goal.status = crate::goal::Status::Active;
+            }
+        }
+        carried
+    }
+
+    /// Says what the turn left its goal at, and how to go on.
+    async fn say_goal_stopped(&mut self, events: &Sender<UiEvent>) {
+        let recorder = self.conversation.as_mut().map(|open| &mut open.recorder);
+        let said = recorder
+            .and_then(|recorder| crate::goal::stopped(recorder, crate::goal::Reader::Shell));
+        self.publish_board();
+        if let Some(said) = said {
+            let notice = UiEvent::Notice(Notice::neutral("goal", said));
+            bridge::send_terminal(events, notice).await;
+        }
+    }
+
+    /// Says, once, that the session just opened has an unfinished goal.
+    async fn say_goal_unfinished(&self, events: &Sender<UiEvent>) {
+        let state = self.conversation.as_ref().map(|open| open.recorder.state());
+        if let Some(said) = state.and_then(|state| crate::goal::unfinished(state.goal.as_ref())) {
+            let notice = UiEvent::Notice(Notice::neutral("goal", said));
+            bridge::send_terminal(events, notice).await;
+        }
     }
 
     /// Builds whatever this turn needs and does not have yet.
@@ -2756,7 +2803,9 @@ impl Runtime {
         let entry = self.selector.entry(self.selector.model());
         let mut size = Size::of(
             self.context_window(),
-            entry.and_then(|entry| entry.facts.max_output),
+            self.output_ceiling()
+                .map(u64::from)
+                .or_else(|| entry.and_then(|entry| entry.facts.max_output)),
             compact::DEFAULT_PERCENT,
         );
         size.fixed = Some(self.fixed_tokens.load(Ordering::Relaxed)).filter(|fixed| *fixed > 0);
@@ -2779,6 +2828,16 @@ impl Runtime {
                     .then(|| crate::provider::model::gateway_context_window(self.model()))
                     .flatten()
             })
+    }
+
+    /// The most output this session's requests ask for, where xfx names it: on
+    /// llmux, whose catalog publishes no model's ceiling and whose wire takes
+    /// no request without one ([`crate::llmux::protocol::ceiling`]). The same
+    /// number is the room [`Self::compaction_size`] keeps for the answer, so a
+    /// request the size lets through fits the window with its answer.
+    fn output_ceiling(&self) -> Option<u32> {
+        (self.config.provider == ProviderId::Llmux)
+            .then(|| crate::llmux::protocol::ceiling(self.context_window()))
     }
 
     /// The provider's count of the conversation's last measured request, while
@@ -3076,9 +3135,9 @@ impl Runtime {
             reasoning: self.settings.effort.for_request(entry),
             fast: !ultrafast && self.settings.fast && entry.is_some_and(|entry| entry.facts.fast),
             ultrafast,
-            // A turn's answer is never capped; only a title's is
-            // (`crate::tui::titles::options`).
-            max_output_tokens: None,
+            // On the Gateway a turn's answer is never capped; only a title's
+            // is (`crate::tui::titles::options`).
+            max_output_tokens: self.output_ceiling(),
         })
     }
 
@@ -3556,7 +3615,11 @@ async fn turn_loop(
         // anything the work holds was given ([`Runtime::overwrote`]).
         state.overwrote = Overwrote::default();
         let ended = match item {
-            TurnWork::Goal(action) => {
+            TurnWork::Goal {
+                action,
+                images,
+                skills,
+            } => {
                 let result = state.apply_goal(&action, &cancel.mirror());
                 state.publish_board();
                 let description = match &result {
@@ -3582,27 +3645,16 @@ async fn turn_loop(
                         .await;
                         Ended::Turn
                     } else {
-                        let ended = run_turn(
+                        run_turn(
                             &mut state,
                             task.to_string(),
-                            (Vec::new(), Vec::new()),
+                            (images, skills),
                             events,
                             &cancel,
                             &control,
                             &mut queue,
                         )
-                        .await;
-                        let status = state
-                            .conversation
-                            .as_ref()
-                            .and_then(|c| c.recorder.state().goal.as_ref());
-                        let description = crate::goal::describe(status);
-                        bridge::send_terminal(
-                            events,
-                            UiEvent::Notice(Notice::neutral("goal", description)),
-                        )
-                        .await;
-                        ended
+                        .await
                     }
                 } else {
                     Ended::Turn
@@ -3652,11 +3704,16 @@ async fn turn_loop(
                 Ended::Turn
             }
             TurnWork::Resume(id) => {
-                let answer = match state.resume_by_id(&id, &cancel.mirror()) {
-                    Ok(replay) => UiEvent::Resumed(replay),
-                    Err(failure) => UiEvent::ResumeFailed { id, failure },
-                };
-                bridge::send_terminal(events, answer).await;
+                match state.resume_by_id(&id, &cancel.mirror()) {
+                    Ok(replay) => {
+                        bridge::send_terminal(events, UiEvent::Resumed(replay)).await;
+                        state.say_goal_unfinished(events).await;
+                    }
+                    Err(failure) => {
+                        let failed = UiEvent::ResumeFailed { id, failure };
+                        bridge::send_terminal(events, failed).await;
+                    }
+                }
                 Ended::Turn
             }
             TurnWork::ForkPoints => {
@@ -4008,6 +4065,7 @@ async fn run_turn(
         submission: queue.taken,
     };
     let _ = bridge::send_ui(events, &turn.token, started).await;
+    let carried = state.begins_goal();
     // The title answers, held by the turn while it holds the runtime: the
     // first prompt's question is asked as it is submitted, and an answer that
     // waited for the turn to end would keep the window on the workspace's
@@ -4059,6 +4117,9 @@ async fn run_turn(
             // body returns ([`record_grants`]).
             state.publish();
             bridge::send_terminal(events, UiEvent::TurnEnded { failure }).await;
+            if carried {
+                state.say_goal_stopped(events).await;
+            }
             ended
         }
         Err(payload) => {
@@ -4241,6 +4302,7 @@ async fn compact_conversation(
             model: &model,
             fallback: state.config.provider == ProviderId::Gateway,
             efforts: &efforts,
+            max_output_tokens: state.output_ceiling(),
             spent: &spent,
             // Between turns there is no request to follow
             // (`app_agent_runtime.zig:1112-1129`).
@@ -4920,8 +4982,7 @@ impl crate::agent::StepCompactor for TurnCompactor {
             }
             return Ok(None);
         }
-        // Upstream's line, field for field (`orchestrator.zig:7323-7339`). xfx's
-        // requests ask for no output limit.
+        // Upstream's line, field for field (`orchestrator.zig:7323-7339`).
         let has_images = check.request.images.is_some();
         compaction_trace::info(
             context,
@@ -4930,7 +4991,7 @@ impl crate::agent::StepCompactor for TurnCompactor {
                 "decision=compact overflow={} request_bytes={} estimated_tokens={estimated} \
                  text_tokens={} has_images={has_images} image_baseline={} \
                  prior_input_tokens={} usable_tokens={} compact_at_tokens={} \
-                 compact_at_percent={} max_output_tokens=null",
+                 compact_at_percent={} max_output_tokens={}",
                 check.overflow,
                 check.request.bytes,
                 check.request.text_tokens,
@@ -4938,7 +4999,8 @@ impl crate::agent::StepCompactor for TurnCompactor {
                 compaction_trace::any(applicable.map(|calibration| calibration.exact)),
                 compaction_trace::any(size.usable),
                 compaction_trace::any(size.compact_at),
-                compact::DEFAULT_PERCENT
+                compact::DEFAULT_PERCENT,
+                compaction_trace::any(self.options.max_output_tokens)
             ),
         );
         let planned = match check.journal.state() {
@@ -5011,6 +5073,7 @@ impl crate::agent::StepCompactor for TurnCompactor {
                 model: &self.model,
                 fallback: self.fallback,
                 efforts: &efforts,
+                max_output_tokens: self.options.max_output_tokens,
                 spent: &self.spent,
                 // After a refusal the conversation no longer fits
                 // (`orchestrator.zig:7390-7393`).
@@ -9388,6 +9451,253 @@ mod tests {
         );
     }
 
+    /// The words of every goal notice in `seen`.
+    fn goal_notices(seen: &mut mpsc::Receiver<UiEvent>) -> Vec<String> {
+        std::iter::from_fn(|| seen.try_recv().ok())
+            .filter_map(|event| match event {
+                UiEvent::Notice(notice) if notice.topic == "goal" => Some(notice.body.to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn resuming_a_session_with_an_unfinished_goal_says_so_once_and_sends_nothing() {
+        let home = tempfile::tempdir().expect("a home");
+        let workspace = tempfile::tempdir().expect("a workspace");
+        let config = config(home.path(), workspace.path());
+        let saved = a_saved_session(&config, &Grant::new("edit_file", "notes.txt".to_string()));
+        // Left active, as a process that died in the goal's turn leaves it.
+        let task = crate::goal::Action::Set("write the report".to_string());
+        let opened = Resumption::open(&config, &crate::session::Selector::Id(saved.clone()))
+            .expect("the session opens");
+        assert_eq!(opened.unfinished_goal(), None, "it has no goal yet");
+        let mut recorder = crate::session::SessionRecorder::new(
+            open_store(&config).expect("a store"),
+            opened.session,
+        );
+        task.apply(&mut recorder).expect("the goal is kept");
+        drop(recorder);
+        let says = "interrupted \u{b7} write the report \u{b7} /goal resume to go on";
+
+        // At launch, before the band is up.
+        let opened = Resumption::open(&config, &crate::session::Selector::Id(saved.clone()))
+            .expect("the session opens");
+        assert_eq!(
+            opened.unfinished_goal(),
+            Some(Notice::neutral("goal", says))
+        );
+        drop(opened);
+
+        // And from the picker. The runtime has no provider, so a request it
+        // sent would be a turn it could not start.
+        let store = open_store(&config).expect("a store");
+        let state = a_runtime(config, store, a_prompter(), a_questioner());
+        let (work_tx, mut work_rx) = mpsc::channel::<TurnWork>(WORK_LIMIT);
+        work_tx
+            .try_send(TurnWork::Resume(saved.to_string()))
+            .expect("room");
+        drop(work_tx);
+        let (events, mut seen) = mpsc::channel::<UiEvent>(bridge::UI_EVENTS);
+        let (_changes, mut changes) = mpsc::unbounded_channel::<Change>();
+        let (_control, control) = mpsc::unbounded_channel::<TurnControl>();
+        on_a_runtime(turn_loop(
+            state,
+            &events,
+            &mut work_rx,
+            &mut changes,
+            ControlChannel::new(control),
+            Cancellation::new(CancelToken::new()),
+            &AtomicUsize::new(1),
+        ));
+        let mut told = Vec::new();
+        while let Ok(event) = seen.try_recv() {
+            match event {
+                UiEvent::Resumed(_) => told.push("resumed".to_string()),
+                UiEvent::Notice(notice) if notice.topic == "goal" => {
+                    told.push(notice.body.to_string());
+                }
+                UiEvent::TurnStarted { .. } => panic!("the resume sent something"),
+                _ => {}
+            }
+        }
+        assert_eq!(told, ["resumed", says]);
+    }
+
+    /// Answers `first` at once, and then writes `second` and never ends: the
+    /// person stops it as it is being read.
+    struct StoppedWhileAnswering {
+        asked: std::cell::Cell<usize>,
+        control: mpsc::UnboundedSender<TurnControl>,
+        cancel: CancelToken,
+    }
+
+    #[async_trait::async_trait(?Send)]
+    impl crate::gateway::Provider for StoppedWhileAnswering {
+        async fn stream(
+            &self,
+            _request: &crate::gateway::protocol::CompletionRequest,
+            deltas: &mut dyn crate::gateway::DeltaSink,
+        ) -> Result<Completion, crate::gateway::ProviderError> {
+            tokio::task::yield_now().await;
+            self.asked.set(self.asked.get() + 1);
+            if self.asked.get() == 1 {
+                return Ok(answers("one"));
+            }
+            deltas
+                .text_delta("two [goal:")
+                .map_err(crate::gateway::ProviderError::Sink)?;
+            self.control
+                .send(TurnControl::Cancel { through: 1 })
+                .expect("the turn listens");
+            while !self.cancel.is_cancelled() {
+                tokio::task::yield_now().await;
+            }
+            Err(crate::gateway::ProviderError::Cancelled)
+        }
+    }
+
+    #[test]
+    fn a_stop_ends_a_goals_turn_at_once_and_the_goal_waits_to_be_resumed() {
+        let (_home, _workspace, mut state, board) = published_runtime();
+        let cancel = Cancellation::new(CancelToken::new());
+        let (control_tx, control_rx) = mpsc::unbounded_channel();
+        let control = ControlChannel::new(control_rx);
+        let (events, mut seen) = mpsc::channel(bridge::UI_EVENTS);
+        let (_work_tx, mut work_rx) = mpsc::channel::<TurnWork>(WORK_LIMIT);
+        let outstanding = AtomicUsize::new(1);
+        let mut queue = Queue {
+            work: &mut work_rx,
+            outstanding: &outstanding,
+            taken: 1,
+            owed: 0,
+        };
+        crate::goal::Action::Set("write the report".to_string())
+            .apply(&mut state.conversation.as_mut().expect("open").recorder)
+            .expect("the goal is kept");
+        state.provider = Some(Bundle {
+            id: ProviderId::Gateway,
+            stream: Box::new(StoppedWhileAnswering {
+                asked: std::cell::Cell::new(0),
+                control: control_tx.clone(),
+                cancel: cancel.mirror(),
+            }),
+        });
+        let mut prompt = |state: &mut Runtime, text: &str| {
+            on_a_runtime(run_turn(
+                state,
+                text.to_string(),
+                (Vec::new(), Vec::new()),
+                &events,
+                &cancel,
+                &control,
+                &mut queue,
+            ))
+        };
+        assert_eq!(prompt(&mut state, "write the report"), Ended::Turn);
+        assert_eq!(
+            goal_notices(&mut seen),
+            ["interrupted \u{b7} /goal resume to go on"]
+        );
+        assert_eq!(
+            board.lock().goal.as_ref().map(|goal| goal.status),
+            Some(crate::goal::Status::Interrupted)
+        );
+
+        // The next prompt goes on with it, and says how that ended.
+        state.provider = Some(Bundle {
+            id: ProviderId::Gateway,
+            stream: Box::new(ScriptedProvider::new(vec![answers("Done [goal:complete]")])),
+        });
+        assert_eq!(prompt(&mut state, "go on"), Ended::Turn);
+        assert_eq!(goal_notices(&mut seen), ["reported complete"]);
+
+        // And one after that is an ordinary prompt.
+        state.provider = Some(Bundle {
+            id: ProviderId::Gateway,
+            stream: Box::new(ScriptedProvider::new(vec![answers("You are welcome.")])),
+        });
+        assert_eq!(prompt(&mut state, "thanks"), Ended::Turn);
+        assert_eq!(goal_notices(&mut seen), [""; 0]);
+    }
+
+    #[test]
+    fn a_goals_turn_carries_the_images_of_its_task_as_a_prompts_does() {
+        let (_home, _workspace, mut state) = recording();
+        let mut seeing = published(state.selector.model());
+        seeing.facts.image_input = true;
+        state
+            .selector
+            .set_catalog_for_test(CatalogState::Loaded(vec![seeing]));
+        state.provider = Some(Bundle {
+            id: ProviderId::Gateway,
+            stream: Box::new(ScriptedProvider::new(vec![answers("Done [goal:complete]")])),
+        });
+        let sessions = state.store.sessions_dir().to_path_buf();
+        let id = state.conversation.as_ref().expect("open").recorder.id();
+        let id = id.clone();
+        let (work_tx, mut work_rx) = mpsc::channel::<TurnWork>(WORK_LIMIT);
+        work_tx
+            .try_send(TurnWork::Goal {
+                action: crate::goal::Action::Set("[Image #1] describe it".to_string()),
+                images: vec![crate::image::Image::new(
+                    1,
+                    std::path::PathBuf::from("shot.png"),
+                    crate::image::MediaType::Png,
+                    std::sync::Arc::from(&b"png"[..]),
+                )],
+                skills: Vec::new(),
+            })
+            .expect("room");
+        drop(work_tx);
+        let (events, _seen) = mpsc::channel::<UiEvent>(bridge::UI_EVENTS);
+        let (_changes, mut changes) = mpsc::unbounded_channel::<Change>();
+        let (_control, control) = mpsc::unbounded_channel::<TurnControl>();
+        on_a_runtime(turn_loop(
+            state,
+            &events,
+            &mut work_rx,
+            &mut changes,
+            ControlChannel::new(control),
+            Cancellation::new(CancelToken::new()),
+            &AtomicUsize::new(1),
+        ));
+        assert_eq!(
+            turns_logged(&sessions, &id),
+            ["asked [Image #1] describe it", "1 image(s)", "final stop"]
+        );
+    }
+
+    #[test]
+    fn a_goal_whose_turn_never_reached_the_model_does_not_stay_active() {
+        // No credential: the turn ends before there is a request.
+        let (_home, _workspace, mut state) = recording();
+        crate::goal::Action::Set("write the report".to_string())
+            .apply(&mut state.conversation.as_mut().expect("open").recorder)
+            .expect("the goal is kept");
+        let (events, mut seen) = mpsc::channel(bridge::UI_EVENTS);
+        let (_control_tx, control_rx) = mpsc::unbounded_channel();
+        let (_work_tx, mut work_rx) = mpsc::channel::<TurnWork>(WORK_LIMIT);
+        on_a_runtime(run_turn(
+            &mut state,
+            "write the report".to_string(),
+            (Vec::new(), Vec::new()),
+            &events,
+            &Cancellation::new(CancelToken::new()),
+            &ControlChannel::new(control_rx),
+            &mut Queue {
+                work: &mut work_rx,
+                outstanding: &AtomicUsize::new(1),
+                taken: 1,
+                owed: 0,
+            },
+        ));
+        assert_eq!(
+            goal_notices(&mut seen),
+            ["stopped by an error \u{b7} /goal resume to go on"]
+        );
+    }
+
     #[test]
     fn a_resume_writes_nothing_and_its_first_turn_writes_down_what_it_runs_under() {
         // `app::run_ask`'s step, at the turn: a later resume reads what this
@@ -13299,6 +13609,46 @@ mod tests {
             state.request_options(),
             Err(ULTRAFAST_UNAVAILABLE.to_string())
         );
+    }
+
+    #[test]
+    fn what_a_llmux_request_asks_for_and_what_its_prompt_may_use_share_one_window() {
+        let (_home, _workspace, mut state) = recording();
+        state.config.provider = ProviderId::Llmux;
+        let mut planned = |window: Option<u64>| {
+            let row = crate::provider::model::CatalogEntry {
+                id: state.model().to_string(),
+                aliases: Vec::new(),
+                name: None,
+                efforts: Vec::new(),
+                max_context: window,
+                facts: crate::provider::model::ModelFacts::default(),
+            };
+            state
+                .selector
+                .set_catalog_for_test(CatalogState::Loaded(vec![row]));
+            let options = state.request_options().expect("no Ultra");
+            (options.max_output_tokens, state.compaction_size().usable)
+        };
+        for (window, asked) in [
+            (1_000_000, 64_000),
+            (256_000, 64_000),
+            (200_000, 50_000),
+            (32_000, 8_000),
+            (12_000, 3_000),
+        ] {
+            assert_eq!(
+                planned(Some(window)),
+                (Some(asked), Some(window as usize - asked as usize)),
+                "a {window} window"
+            );
+        }
+        // A window nobody published: the whole ceiling, and no room to plan.
+        assert_eq!(planned(None), (Some(64_000), None));
+        // The Gateway is asked for nothing, as before.
+        state.config.provider = ProviderId::Gateway;
+        let options = state.request_options().expect("no Ultra");
+        assert_eq!(options.max_output_tokens, None);
     }
 
     #[test]

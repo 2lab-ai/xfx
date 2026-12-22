@@ -592,20 +592,19 @@ impl ToolResult {
         }
     }
 
-    /// Attaches what the user said. Blank is absent.
-    ///
-    /// A draft of spaces is not a sentence, and an empty user message on the
-    /// wire is worse than none: it would spend a turn saying nothing.
-    /// The same result with its output cut at `limit` bytes, saying so --
-    /// the registry's backstop ([`super::Registry::execute`]) for a result
-    /// that did not come through the registry.
-    pub fn clipped(mut self, limit: usize) -> Self {
-        if let Some(kept) = clip(&self.output, limit) {
-            self.output = format!("{kept}\n... [tool output truncated at {limit} bytes]");
+    /// The same result of `tool`, its output held to `limit` bytes: its two
+    /// ends when it is longer, saying so ([`super::head_tail`]).
+    pub fn clipped(mut self, tool: &str, limit: usize) -> Self {
+        if self.output.len() > limit {
+            self.output = super::head_tail::held(tool, &self.output, limit);
         }
         self
     }
 
+    /// Attaches what the user said. Blank is absent.
+    ///
+    /// A draft of spaces is not a sentence, and an empty user message on the
+    /// wire is worse than none: it would spend a turn saying nothing.
     pub fn with_feedback(mut self, feedback: Option<String>) -> Self {
         self.feedback = feedback
             .filter(|text| !text.trim().is_empty())

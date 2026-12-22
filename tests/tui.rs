@@ -1064,6 +1064,52 @@ fn quit_after_a_conversation_names_the_session_and_resume_continues_it() {
 }
 
 #[test]
+fn quitting_a_bash_only_session_names_the_command_that_continues_it_bash_only() {
+    let gateway = FakeGateway::start(vec![
+        support::fake_gateway::Reply::Sse(support::fake_gateway::content_only(&["MARKER-FIRST"])),
+        support::fake_gateway::Reply::Sse(support::fake_gateway::content_only(&["MARKER-SECOND"])),
+    ]);
+    let sandbox = Sandbox::new();
+    let quit = |arguments: &[&str], marker: &str, conclusions: usize| {
+        let pty = Pty::open();
+        pty.resize(40, 120);
+        let mut command = tui_with(&sandbox, &gateway);
+        command.args(arguments);
+        let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
+        session.wait_for(READY);
+        session.type_bytes(b"a question\r");
+        session.wait_for(marker);
+        wait_for_conclusions(&sandbox, conclusions);
+        if conclusions == 1 {
+            // The full transcript's record of a fresh session names the tools
+            // it was given.
+            session.type_bytes(b"\x0f");
+            session.wait_for("tools: 1 advertised (terminal)");
+            session.type_bytes(b"\x0f");
+        } else {
+            // A fork names the session it left the same way.
+            open_the_fork_menu(&session);
+            session.type_bytes(b"\r");
+            session.wait_for("original session xfx --bash-only --resume ");
+            // The fork's prompt is back in the composer.
+            session.type_bytes(b"\x15");
+        }
+        session.type_bytes(b"/quit\r");
+        assert_eq!(session.wait_exit().code(), Some(0));
+        after_the_restore(&session.settled_text()).to_string()
+    };
+    let after = quit(&["--bash-only"], "MARKER-FIRST", 1);
+    let id = sandbox.session_ids().remove(0);
+    let named = format!("Continue session with: xfx --bash-only --resume {id}");
+    assert!(after.contains(&named), "{after:?}");
+    // The line is a command: given its own arguments, the same session goes
+    // on with the one tool.
+    quit(&["--bash-only", "--resume", &id], "MARKER-SECOND", 2);
+    let tools = gateway.requests()[1].json()["tools"].clone();
+    assert_eq!(tools.as_array().map(Vec::len), Some(1), "{tools}");
+}
+
+#[test]
 fn quit_before_any_prompt_names_nothing_and_keeps_no_session() {
     // `fx-misc-40x120-quit-pristine.txt`: no line, and nothing on disk.
     let sandbox = Sandbox::new();
@@ -13031,6 +13077,56 @@ fn a_session_holding_an_image_is_refused_on_a_model_nobody_vouches_for_even_with
 }
 
 #[test]
+fn an_answer_and_a_call_cut_at_the_output_limit_say_so_on_the_screen() {
+    use support::fake_llmux::{
+        anthropic_event, anthropic_start, anthropic_stop, anthropic_text_block,
+        anthropic_tool_block,
+    };
+    let cut = |blocks: String| {
+        support::fake_gateway::Reply::Sse(format!(
+            "{}{blocks}{}{}",
+            anthropic_start("claude-fake", 3),
+            anthropic_stop("max_tokens", 3, 64_000),
+            anthropic_event("message_stop", serde_json::json!({"type": "message_stop"}))
+        ))
+    };
+    let daemon = support::fake_llmux::FakeLlmux::start(vec![
+        cut(anthropic_tool_block(
+            0,
+            "toolu_1",
+            "write_file",
+            &["{\"path\":\"a.md\",\"content\":\"MARKER-HA"],
+        )),
+        cut(anthropic_text_block(0, &["MARKER-FIRST-HALF"])),
+    ]);
+    let sandbox = Sandbox::new();
+    let pty = Pty::open();
+    pty.resize(40, 120);
+    let mut session = Session::spawn_without_taking_the_terminal(&pty, {
+        let mut command = sandbox.command_with_llmux(&daemon);
+        command.env("XFX_TUI", "1");
+        command.env_remove("TMUX");
+        command
+    });
+    session.wait_for(READY);
+    session.type_bytes(b"write it\r");
+    session.wait_for("reached its output limit before this call was complete");
+    session.wait_until("the notice under the answer it is about", |text| {
+        Screen::painted(text, 40, 120).is_some_and(|screen| {
+            let answer = screen.find("MARKER-FIRST-HALF");
+            let notice =
+                screen.find("The response hit the provider's length limit and may be incomplete.");
+            answer.is_some() && notice > answer
+        })
+    });
+    wait_for_conclusions(&sandbox, 1);
+    assert_eq!(daemon.message_requests().len(), 2);
+    assert!(!sandbox.workspace.join("a.md").exists());
+    session.type_bytes(&[0x04]);
+    assert_eq!(session.wait_exit().code(), Some(0));
+}
+
+#[test]
 fn llmux_is_sent_anthropics_image_block_and_its_refusal_is_reported_as_it_said_it() {
     let daemon = support::fake_llmux::FakeLlmux::start(vec![
         support::fake_gateway::Reply::Sse(support::fake_llmux::anthropic_answer(&[
@@ -14279,6 +14375,8 @@ fn llmuxs_count_of_a_gpt_turn_says_when_the_next_request_is_compacted() {
     assert_eq!(sent.len(), 2, "{sent:?}");
     assert!(!sent[0].body.contains("<compacted_conversation>"));
     assert!(sent[1].body.contains("<compacted_conversation>"));
+    // And the answer is asked to stay in the quarter of it the prompt leaves.
+    assert_eq!(sent[1].json()["max_tokens"], 4_000);
     session.type_bytes(b"/quit\r");
     assert_eq!(session.wait_exit().code(), Some(0));
 }

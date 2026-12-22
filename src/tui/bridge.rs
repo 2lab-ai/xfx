@@ -358,6 +358,11 @@ pub(crate) enum UiEvent {
     /// band writes each one's card now, at its delivery, as upstream writes a
     /// steer's (`append_user_feedback`, `worker_runtime.zig:1233-1240`).
     Steered { ids: Vec<u64> },
+    /// The answer stopped at its output limit
+    /// ([`crate::output::Event::Final`]'s `finish_reason`). Not a
+    /// [`Self::Notice`], which goes above the line the presenter still holds:
+    /// this is about that line's missing rest, so it goes under it.
+    CutShort,
     /// A retried request got through on `attempt`
     /// (`crate::output::EventSink::recovered`): the row says so for a moment
     /// ([`super::retry::Row::Recovered`]).
@@ -531,6 +536,7 @@ impl UiEvent {
             // No text at all: what it carries is the fact that it arrived,
             // and a count.
             Self::TurnStarted { submission } => Self::TurnStarted { submission },
+            Self::CutShort => Self::CutShort,
             Self::Delta(text) => Self::Delta(sanitize::reply(&text)),
             Self::Operational(text) => Self::Operational(display(text)),
             // `call_id` and `tool` are the registry's and the provider's, and
@@ -803,8 +809,13 @@ impl UiEvent {
                         ApprovalSubject::Call(argument) => {
                             ApprovalSubject::Call(inert_owned(argument))
                         }
-                        ApprovalSubject::Command { command, cwd } => ApprovalSubject::Command {
+                        ApprovalSubject::Command {
+                            command,
+                            shell,
+                            cwd,
+                        } => ApprovalSubject::Command {
                             command: super::approval_view::command_text(&command),
+                            shell: shell.map(inert_owned),
                             cwd: inert_owned(cwd),
                         },
                     },
@@ -1394,8 +1405,13 @@ pub(crate) struct SpeedChange {
 /// band says `queued 1` for as long as it is there.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TurnWork {
-    /// Only an explicitly typed goal command enters this path.
-    Goal(crate::goal::Action),
+    /// Only an explicitly typed goal command enters this path. What a task
+    /// holds goes with it, as an [`Self::Attached`] prompt's does.
+    Goal {
+        action: crate::goal::Action,
+        images: Vec<crate::image::Image>,
+        skills: Vec<crate::skills::Binding>,
+    },
     /// Run a turn on this prompt.
     Submit(String),
     /// Run a turn on this prompt and the images its `[Image #N]` name, in the
@@ -1809,7 +1825,9 @@ impl UiEventSink {
 /// drain loop stops at the first -- before the worker has published its session
 /// log. `Final`'s text is the deltas already streamed, concatenated, so nothing
 /// is lost by dropping it; `Error`'s message is `err.to_string()`, which is the
-/// same string the worker's `TurnEnded { failure }` carries.
+/// same string the worker's `TurnEnded { failure }` carries. A `Final` that says
+/// its answer was cut is a notice under that answer, which the conclusion does
+/// not repeat.
 fn translate(event: &Event) -> Option<UiEvent> {
     match event {
         // Handled by ReplyStream before this translation.
@@ -1845,6 +1863,10 @@ fn translate(event: &Event) -> Option<UiEvent> {
             call_id: call_id.clone(),
             text: text.clone(),
         }),
+        Event::Final {
+            finish_reason: Some(_),
+            ..
+        } => Some(UiEvent::CutShort),
         Event::Final { .. } | Event::Error { .. } => None,
     }
 }
@@ -2436,6 +2458,7 @@ mod tests {
         let mut sink = UiEventSink::new(tx, CancellationToken::new());
         sink.emit(&Event::Final {
             output: "the answer".into(),
+            finish_reason: None,
         })
         .expect("accepted");
         sink.emit(&Event::Error {
@@ -2448,6 +2471,20 @@ mod tests {
             None,
             "a conclusion reached the UI twice"
         );
+    }
+
+    #[test]
+    fn an_answer_cut_at_the_output_limit_is_told_once_and_is_still_no_conclusion() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(UI_EVENTS);
+        let mut sink = UiEventSink::new(tx, CancellationToken::new());
+        sink.emit(&Event::Final {
+            output: "the first half".into(),
+            finish_reason: Some("length"),
+        })
+        .expect("accepted");
+        drop(sink);
+        assert_eq!(rx.blocking_recv(), Some(UiEvent::CutShort));
+        assert_eq!(rx.blocking_recv(), None);
     }
 
     #[test]
@@ -2635,6 +2672,7 @@ mod tests {
                     }),
                     subject: ApprovalSubject::Command {
                         command: "\x1b[2Jrm".into(),
+                        shell: Some("\x1b[2Jsh".into()),
                         cwd: "\x1b]0;.\x07".into(),
                     },
                 },
@@ -2705,6 +2743,7 @@ mod tests {
                     // character a terminal obeys.
                     subject: ApprovalSubject::Command {
                         command: "\\x1b[2Jrm".into(),
+                        shell: Some(" [2Jsh".into()),
                         cwd: " ]0;. ".into(),
                     },
                 },
@@ -2894,6 +2933,7 @@ mod tests {
         };
         let UiEvent::Approval(command) = asked(ApprovalSubject::Command {
             command: "a\x1b[2Jb\r".into(),
+            shell: None,
             cwd: ".".into(),
         }) else {
             panic!("an approval stayed an approval");
@@ -3301,6 +3341,7 @@ mod tests {
             })
             .chain([Event::Final {
                 output: chunks.concat(),
+                finish_reason: None,
             }])
         {
             sink.emit(&event).expect("live channel");
@@ -3623,6 +3664,7 @@ mod tests {
             }]);
             sink.emit(&Event::Final {
                 output: delta.into(),
+                finish_reason: None,
             })
             .unwrap();
             let mut shown = String::new();

@@ -1,0 +1,36 @@
+# /rename with no title (fx v0.0.21): nothing to name before a turn, then a
+# title written from the latest messages by a request of its own (the
+# gateway's `titled` answer), and a title of the user's over it.
+gateway resume-turns.json
+titled titles-answer.json
+wait 2
+type /rename
+wait 0.5
+key Enter
+wait 1
+snap no-turn
+key Escape
+wait 0.3
+key C-u
+wait 0.3
+type first question alpha
+key Enter
+until shown Second paragraph
+wait 1.5
+type /rename
+wait 0.5
+key Enter
+wait 2
+snap generated
+title generated
+key Escape
+wait 0.3
+key C-u
+wait 0.3
+type /rename My own title
+wait 0.5
+key Enter
+wait 1
+snap own
+title own
+gwlog

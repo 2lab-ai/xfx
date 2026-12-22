@@ -202,8 +202,8 @@ fn welcome_line_of(build: crate::BuildInfo, palette: Palette) -> String {
 /// in the dim grey, ended by a reset and a line feed. `xfx` where upstream says
 /// `fx`, because the command has to be one this binary answers: a bare
 /// `xfx --resume <id>` is the TUI on that session (`crate::cli`).
-pub(crate) fn resume_handoff(id: &str, columns: u16, palette: Palette) -> String {
-    let command = format!("{RESUME_COMMAND} {id}");
+pub(crate) fn resume_handoff(id: &str, bash_only: bool, columns: u16, palette: Palette) -> String {
+    let command = resume_command(id, bash_only);
     let one_row = RESUME_LABEL.len() + 1 + command.len();
     let separator = if one_row <= usize::from(columns) {
         " "
@@ -215,6 +215,16 @@ pub(crate) fn resume_handoff(id: &str, columns: u16, palette: Palette) -> String
         palette.dim(),
         palette.reset()
     )
+}
+
+/// The command that opens the session `id` as this one is run. A Bash-only one
+/// says so: the mode is the launch's, and no session records it.
+fn resume_command(id: &str, bash_only: bool) -> String {
+    if bash_only {
+        format!("xfx --bash-only --resume {id}")
+    } else {
+        format!("{RESUME_COMMAND} {id}")
+    }
 }
 
 /// Upstream's label for that line (`render.zig:801`).
@@ -769,6 +779,8 @@ pub(crate) struct StagedDocument {
 
 /// The UI's state: what the band shows, and what it owes the screen.
 pub(crate) struct Shell {
+    /// Whether this launch offers the model `terminal` alone (`--bash-only`).
+    bash_only: bool,
     pub(crate) geometry: Geometry,
     /// The screen's size as the terminal last reported it.
     ///
@@ -2600,6 +2612,7 @@ impl Shell {
             Box::new(|_| Err(std::io::Error::other("a test shell fetches nothing"))),
         );
         let mut shell = Self {
+            bash_only: config.bash_only,
             // Under a document of no rows: the launch pushed the shell's output
             // into scrollback, so the screen this session opens on is empty.
             geometry: geometry.floated(0),
@@ -3821,12 +3834,17 @@ impl Shell {
     /// The full transcript's record of the session a fresh launch assembled,
     /// as upstream writes one for a fresh session and none for a resumed one
     /// (`writeSessionAssemblyNotice`, `app_bootstrap_runtime.zig:640-642`).
-    /// The document is not given it (`visibility = .full_only`).
+    /// The document is not given it (`visibility = .full_only`). A Bash-only
+    /// session offers the model one tool, and the record names that one.
     pub(crate) fn session_assembled(&mut self) {
         self.full.full_detail(full_transcript::session_record(
             self.provider.label(),
             &self.model,
-            crate::tools::ADVERTISED_TOOLS,
+            if self.bash_only {
+                &["terminal"]
+            } else {
+                crate::tools::ADVERTISED_TOOLS
+            },
             &self.work.mcp().views(),
         ));
     }
@@ -3915,7 +3933,7 @@ impl Shell {
     /// under `session forked` whose body is the fork's title, then **a plain
     /// line**, no glyph and no colour, so the command in it copies whole:
     /// `original session xfx --resume <id>`, this product's own resume
-    /// spelling. The title is the window's from here on, as [`Self::resumed`]
+    /// spelling ([`resume_command`]). The title is the window's from here on, as [`Self::resumed`]
     /// makes a resumed one's.
     ///
     /// `source` is the id the runtime forked from, its own conversation's;
@@ -3930,7 +3948,8 @@ impl Shell {
             .unwrap_or_else(|| UNTITLED_SESSION.to_string());
         self.announce(notice::Notice::neutral("session forked", body));
         if let Ok(source) = crate::session::SessionId::parse(source) {
-            let line = format!("original session xfx --resume {source}");
+            let command = resume_command(source.as_str(), self.bash_only);
+            let line = format!("original session {command}");
             // An entry of the record, as upstream's raw line is one of its transcript's
             // (`appendRaw`, a `raw_bytes` entry, `resume_projection.zig:106-128@481104fd`).
             let mode = self.palette.mode;
@@ -4639,6 +4658,15 @@ impl Shell {
                     self.mark(Mark::Operational(text));
                 } else if self.keeps_late_text() {
                     self.late.push(Late::Operational(text));
+                }
+            }
+            // Under the last line of the answer it is about, which the
+            // presenter lets go of first. Not after a cancel, whose own line
+            // says why the answer ends there.
+            UiEvent::CutShort => {
+                if !self.cancelling {
+                    self.mark(Mark::EndOfLine);
+                    self.announce(notice::Notice::warning("", crate::output::CUT_SHORT));
                 }
             }
             // A request failed and the turn will try it again. Not after a
@@ -11308,7 +11336,7 @@ impl Shell {
     /// terminal last reported -- upstream measures it against its own layout's
     /// columns (`resumeHandoffColumns`, `main.zig:918-920`).
     pub(crate) fn resume_handoff(&self, id: &crate::session::SessionId) -> String {
-        resume_handoff(id.as_str(), self.screen.1, self.palette)
+        resume_handoff(id.as_str(), self.bash_only, self.screen.1, self.palette)
     }
 
     /// Ends the session, keeping the first reason it was given.
@@ -12467,11 +12495,8 @@ impl Shell {
     /// upstream's composer does when the admission fails
     /// (`input_submit_runtime.zig:872-874`).
     fn restore_draft(&mut self, before: DraftBefore) {
-        let DraftBefore { text, spans, next } = before;
-        let mut entities = Entities::new();
-        for span in spans {
-            entities.register(span);
-        }
+        let entities = before.entities();
+        let DraftBefore { text, next, .. } = before;
         self.edit_history.boundary();
         if self.editor.set_text(&text, entities) {
             self.images_next = next;
@@ -14234,11 +14259,15 @@ impl Shell {
             compaction.answer();
         }
         let mut text = self.editor.text().to_string();
-        if let Some((cut, submitted)) = self.after_badges(&text) {
-            self.run_command_after_badges(&text, cut, &submitted);
-            return;
-        }
-        let mut submitted = router::classify(&text);
+        let mut submitted = match self.after_badges(&text) {
+            // The images are the task's, as they are a prompt's.
+            Some((_, submitted)) if starts_goal(&submitted) => submitted,
+            Some((cut, submitted)) => {
+                self.run_command_after_badges(&text, cut, &submitted);
+                return;
+            }
+            None => router::classify(&text),
+        };
         // A prompt's typed image paths first, because a path that cannot be
         // attached stops the prompt before anything below records it; then
         // its badges' numbers against the ones its words say.
@@ -14304,9 +14333,11 @@ impl Shell {
                 entities.filter_map(|entity| entity.earlier(lead)).collect(),
             )
         });
+        // A goal's task is a prompt here too.
+        let prompts = matches!(submitted, Submitted::Prompt(_)) || starts_goal(&submitted);
         if !recording {
             self.history.leave();
-        } else if !matches!(submitted, Submitted::Prompt(_)) {
+        } else if !prompts {
             if let Some(entry) = entry.take() {
                 self.history.record(entry);
             }
@@ -14335,6 +14366,26 @@ impl Shell {
                 }
                 _ => self.write_notice(&notice::Notice::error("", MODEL_USAGE)),
             },
+            Submitted::Command {
+                command: interactive::Slash::Goal,
+                argument,
+            } => {
+                let carries_images = self.editor.entities().images().next().is_some();
+                if self.run_goal(argument) {
+                    self.take_draft();
+                    self.edited(None);
+                    self.gestures.submitted();
+                    if let Some(entry) = entry.take() {
+                        self.history.record(entry);
+                    }
+                    if carries_images {
+                        saved = None;
+                    }
+                } else {
+                    self.history.leave();
+                    saved = None;
+                }
+            }
             Submitted::Command { .. } => self.run_command(&submitted),
             // A line that begins with `/` and names nothing -- or names a
             // command that takes nothing, with something after it -- is a
@@ -14518,9 +14569,12 @@ impl Shell {
         // What the card's badges link to: the files these images were read
         // from, as the composer's badges did.
         let links = badge_links(images.iter().map(|image| (image.id, image.path.as_path())));
-        let asked = goal.is_none();
         let work = if let Some(action) = goal {
-            TurnWork::Goal(action)
+            TurnWork::Goal {
+                action,
+                images,
+                skills,
+            }
         } else if images.is_empty() && skills.is_empty() {
             TurnWork::Submit(prompt)
         } else {
@@ -14552,9 +14606,9 @@ impl Shell {
                 // on its hint row. The row above the divider is about the turn
                 // the runtime is *running*, so it waits for the runtime to say
                 // that this one is (`UiEvent::TurnStarted`).
-                let unsent = asked.then(|| {
-                    HistoryEntry::new(text.to_string(), self.editor.entities().snapshots())
-                });
+                // The composer's words, not `text`: a goal that goes on is
+                // sent xfx's own.
+                let unsent = self.draft_before().line();
                 self.take_draft();
                 self.edited(None);
                 let mut estimate = Estimator::default();
@@ -14585,7 +14639,7 @@ impl Shell {
                     card,
                     shown: waits,
                     queued_at_once: behind,
-                    sent: unsent,
+                    sent: Some(unsent),
                 });
                 if waits {
                     self.refit();
@@ -14942,6 +14996,98 @@ impl Shell {
         self.close_prose();
     }
 
+    /// `/goal`, and whether it was taken: one that was refused has said why,
+    /// and its line stays in the composer.
+    fn run_goal(&mut self, argument: &str) -> bool {
+        use crate::goal::Action;
+        let refusal = match Action::parse(argument) {
+            Ok(Action::Show) => {
+                let goal = self.work.goal();
+                let said = crate::goal::describe(
+                    goal.as_ref(),
+                    self.turn_pending(),
+                    crate::goal::Reader::Shell,
+                );
+                self.announce(notice::Notice::neutral("goal", said));
+                return true;
+            }
+            Err(problem) => notice::Notice::error("goal", problem),
+            Ok(_) if self.unsaved => notice::Notice::error("goal", "A goal needs a saved session."),
+            Ok(_) if self.turn_pending() => notice::Notice::warning(
+                "goal",
+                "Stop the current turn with Esc before changing its goal.",
+            ),
+            Ok(Action::Set(_)) => return self.start_goal(crate::goal::task(argument)),
+            Ok(Action::Resume) if !self.editor.entities().is_empty() => {
+                notice::Notice::warning("goal", "Finish the current draft before resuming a goal.")
+            }
+            Ok(action) => {
+                if let Some(prompt) = action.prompt().map(str::to_owned) {
+                    return self.send_request(prompt.clone(), &prompt, Some(action));
+                }
+                let work = TurnWork::Goal {
+                    action,
+                    images: Vec::new(),
+                    skills: Vec::new(),
+                };
+                match self.work.submit(work) {
+                    Ok(()) => return true,
+                    Err(error) => self.refused(error),
+                }
+                return false;
+            }
+        };
+        self.write_notice(&refusal);
+        false
+    }
+
+    /// Sends `task`, the end of the draft, as a prompt that sets the goal: the
+    /// command goes from the draft, what stands before it and in the task
+    /// stays, and the goal's text is what the draft then stands for.
+    fn start_goal(&mut self, task: &str) -> bool {
+        let typed = self.draft_before();
+        let Some(head) = typed.text.trim_end().strip_suffix(task) else {
+            return false;
+        };
+        let at = head.rfind('/').unwrap_or(head.len());
+        let cut = head.len() - at;
+        let mut entities = Entities::new();
+        for span in &typed.spans {
+            let mut span = span.clone();
+            if span.start >= head.len() {
+                span.start -= cut;
+                span.end -= cut;
+            }
+            entities.register(span);
+        }
+        let draft = format!("{}{task}", &head[..at]);
+        let sent = self.editor.set_text(&draft, entities)
+            && !matches!(self.attach_typed(&draft), Typed::Refused)
+            && {
+                self.renumber_lookalikes();
+                let text = self.editor.text().to_string();
+                let prompt = self.expanded_prompt(&text, text.trim());
+                match crate::goal::validate(&prompt) {
+                    Ok(()) => {
+                        let action = crate::goal::Action::Set(prompt.clone());
+                        self.send_request(prompt, &text, Some(action))
+                    }
+                    Err(problem) => {
+                        self.write_notice(&notice::Notice::error("goal", problem));
+                        false
+                    }
+                }
+            };
+        if !sent {
+            self.restore_draft(typed);
+        } else if let Some(waiting) = self.prompts.back_mut() {
+            // What would come back is the line, its command with it: the task
+            // alone would go out as a prompt.
+            waiting.sent = Some(typed.line());
+        }
+        sent
+    }
+
     /// One canonical command, with the rest of the line as its argument.
     ///
     /// The composer is cleared first for all of them: a command is not offered
@@ -15046,6 +15192,20 @@ fn kept_text(text: &str, entities: &Entities) -> String {
     out
 }
 
+/// Whether the line gives a goal its task, which goes out as a prompt -- or
+/// would, were it not one that is refused.
+fn starts_goal(submitted: &Submitted) -> bool {
+    use crate::goal::Action;
+    let Submitted::Command {
+        command: interactive::Slash::Goal,
+        argument,
+    } = submitted
+    else {
+        return false;
+    };
+    matches!(Action::parse(argument), Ok(Action::Set(_)) | Err(_))
+}
+
 /// What [`Shell::attach_typed`] did to a prompt's draft.
 enum Typed {
     /// Nothing: no path in it loaded, or it holds none.
@@ -15062,6 +15222,21 @@ struct DraftBefore {
     text: String,
     spans: Vec<Span>,
     next: u32,
+}
+
+impl DraftBefore {
+    fn entities(&self) -> Entities {
+        let mut entities = Entities::new();
+        for span in &self.spans {
+            entities.register(span.clone());
+        }
+        entities
+    }
+
+    /// It as a line the composer can be given again.
+    fn line(&self) -> HistoryEntry {
+        HistoryEntry::new(self.text.clone(), self.entities().snapshots())
+    }
 }
 
 /// Where the path after a pasted `/image ` or `/img ` begins, or `None` when
@@ -15346,46 +15521,7 @@ impl CommandHandlers for Shell {
     }
 
     fn goal(&mut self, argument: &str) {
-        let action = match crate::goal::Action::parse(argument) {
-            Ok(action) => action,
-            Err(problem) => {
-                self.write_notice(&notice::Notice::error("goal", problem));
-                return;
-            }
-        };
-        if action == crate::goal::Action::Show {
-            self.announce(notice::Notice::neutral(
-                "goal",
-                crate::goal::describe(self.work.goal().as_ref()),
-            ));
-            return;
-        }
-        if self.unsaved {
-            self.write_notice(&notice::Notice::error(
-                "goal",
-                "A goal needs a saved session.",
-            ));
-            return;
-        }
-        if self.turn_pending() {
-            self.write_notice(&notice::Notice::warning(
-                "goal",
-                "Stop the current turn with Esc before changing its goal.",
-            ));
-            return;
-        }
-        if let Some(prompt) = action.prompt().map(str::to_owned) {
-            if !self.editor.text().is_empty() {
-                self.write_notice(&notice::Notice::warning(
-                    "goal",
-                    "Finish the current draft before starting a goal.",
-                ));
-                return;
-            }
-            self.send_request(prompt.clone(), &prompt, Some(action));
-        } else if let Err(error) = self.work.submit(TurnWork::Goal(action)) {
-            self.refused(error);
-        }
+        self.run_goal(argument);
     }
 
     fn model(&mut self, argument: &str) {
@@ -17036,6 +17172,7 @@ impl Shell {
             | UiEvent::Retrying { .. }
             | UiEvent::Recovered { .. }
             | UiEvent::Steered { .. }
+            | UiEvent::CutShort
             | UiEvent::Usage { .. }
             | UiEvent::Output(_) => true,
             // A question the cancelled turn asked before it heard about the
@@ -23636,6 +23773,7 @@ mod tests {
             diff: None,
             subject: crate::permission::ApprovalSubject::Command {
                 command: "echo hi".to_string(),
+                shell: None,
                 cwd: ".".to_string(),
             },
         }
@@ -29537,6 +29675,37 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_cut_at_the_output_limit_says_so_under_its_last_unfinished_line() {
+        // `fx-cut-40x120-text`, fx v0.0.21: the answer's words, then the
+        // warning, then the summary.
+        let cut_short = "The response hit the provider's length limit and may be incomplete.";
+        let mut shell = running("say something");
+        shell.apply(UiEvent::Delta("MARKER-WHOLE\n\nMARKER-HA".to_string()));
+        shell.apply(UiEvent::CutShort);
+        shell.apply(UiEvent::TurnEnded { failure: None });
+        let shown = shell.released();
+        let at = |needle: &str| {
+            shown
+                .iter()
+                .position(|row| row.contains(needle))
+                .unwrap_or_else(|| panic!("{needle} not shown: {shown:?}"))
+        };
+        assert!(at("MARKER-WHOLE") < at("MARKER-HA"), "{shown:?}");
+        assert!(at("MARKER-HA") < at(cut_short), "{shown:?}");
+        assert!(at(cut_short) < at("0s"), "{shown:?}");
+        // An answer the user stopped ends where they stopped it.
+        let mut stopped = running("again");
+        stopped.route_bytes(&[0x03]);
+        stopped.apply(UiEvent::CutShort);
+        stopped.apply(UiEvent::TurnEnded { failure: None });
+        let shown = stopped.released();
+        assert!(
+            !shown.iter().any(|row| row.contains(cut_short)),
+            "{shown:?}"
+        );
+    }
+
+    #[test]
     fn operational_text_is_answer_prose_ahead_of_the_line_the_presenter_holds() {
         // `fx-fast-unconfirmed-40x120-turn`: the sentence about the tier, in
         // the answer's gutter, then the answer's unfinished line, in one block.
@@ -34233,7 +34402,7 @@ mod tests {
         // upstream's own reset and line feed (`render.zig:806-809`).
         let id = "1759800000000-0123456789abcdef";
         assert_eq!(
-            resume_handoff(id, 120, PALETTE),
+            resume_handoff(id, false, 120, PALETTE),
             format!("\u{1b}[38;5;245mContinue session with: xfx --resume {id}\u{1b}[0m\n")
         );
         // The light theme's dim grey (`theme.zig:128`).
@@ -34241,7 +34410,7 @@ mod tests {
             mode: super::super::theme::Mode::Light,
         };
         assert_eq!(
-            resume_handoff(id, 120, light),
+            resume_handoff(id, false, 120, light),
             format!("\u{1b}[38;5;247mContinue session with: xfx --resume {id}\u{1b}[0m\n")
         );
     }
@@ -34254,12 +34423,23 @@ mod tests {
         let whole = "Continue session with: xfx --resume abc".len();
         let width = u16::try_from(whole).expect("short");
         assert_eq!(
-            resume_handoff(id, width, PALETTE),
+            resume_handoff(id, false, width, PALETTE),
             "\u{1b}[38;5;245mContinue session with: xfx --resume abc\u{1b}[0m\n"
         );
         assert_eq!(
-            resume_handoff(id, width - 1, PALETTE),
+            resume_handoff(id, false, width - 1, PALETTE),
             "\u{1b}[38;5;245mContinue session with:\n  xfx --resume abc\u{1b}[0m\n"
+        );
+        // The flag of a Bash-only session is part of what has to fit.
+        let whole = "Continue session with: xfx --bash-only --resume abc".len();
+        let width = u16::try_from(whole).expect("short");
+        assert_eq!(
+            resume_handoff(id, true, width, PALETTE),
+            "\u{1b}[38;5;245mContinue session with: xfx --bash-only --resume abc\u{1b}[0m\n"
+        );
+        assert_eq!(
+            resume_handoff(id, true, width - 1, PALETTE),
+            "\u{1b}[38;5;245mContinue session with:\n  xfx --bash-only --resume abc\u{1b}[0m\n"
         );
         // Measured against the screen the session is on.
         let shell = shell(24, 40);
@@ -34328,6 +34508,70 @@ mod tests {
             "{hint}"
         );
         assert!(hint.ends_with("m-1"), "{hint}");
+    }
+
+    #[test]
+    fn a_goals_turn_reads_the_same_resumed_as_live_and_shows_no_word_of_xfxs_own() {
+        use crate::session::{SteerSource, TurnConclusion, TurnStep};
+        let answer = |text: &str| TurnStep::Assistant {
+            text: text.to_string(),
+            tool_calls: Vec::new(),
+            raw_content: Vec::new(),
+            responses_state: Vec::new(),
+            wire: None,
+            model: None,
+        };
+        let went_on = |source| TurnStep::Steered {
+            text: crate::goal::CONTINUE.to_string(),
+            source,
+        };
+        let mut live = shell(40, 120);
+        live.route_bytes(b"/goal write the report\r");
+        let _ = live.picks_up();
+        live.start_turn();
+        for text in [
+            "Half of it is written.",
+            crate::goal::BETWEEN_ANSWERS,
+            "Done.\n",
+        ] {
+            live.apply(UiEvent::Delta(text.to_string()));
+        }
+        live.apply(UiEvent::TurnEnded { failure: None });
+        let live = live.released();
+
+        let resumed = |source| {
+            let mut turn = logged_turn(
+                "write the report",
+                vec![
+                    answer("Half of it is written."),
+                    went_on(source),
+                    answer("Done.\n[goal:complete]"),
+                ],
+                TurnConclusion::Final {
+                    finish_reason: "stop".to_string(),
+                    steps: 2,
+                },
+            );
+            turn.goal = true;
+            let mut resumed = shell(40, 120);
+            resumed.hydrate(logged(vec![turn]), false);
+            resumed.released()
+        };
+        let shown = resumed(SteerSource::Goal);
+        let answers = |rows: &[String]| {
+            let from = rows.iter().position(|row| row.contains("Half of it"));
+            let to = rows.iter().position(|row| row.contains("Done."));
+            rows[from.expect("the first answer")..=to.expect("the second")].to_vec()
+        };
+        assert_eq!(answers(&shown), answers(&live), "{shown:?} {live:?}");
+        for row in shown.iter().chain(&live) {
+            assert!(!row.contains("Continue working"), "{row}");
+            assert!(!row.contains("[goal:"), "{row}");
+        }
+        // The same sentence from the person is a card of theirs.
+        assert!(resumed(SteerSource::User)
+            .iter()
+            .any(|row| row.contains("Continue working")));
     }
 
     #[test]
@@ -34806,6 +35050,7 @@ mod tests {
         crate::session::HistoryTurn {
             user: user.to_string(),
             images: Vec::new(),
+            goal: false,
             steps,
             outcome: Some(outcome),
             timing: crate::session::TurnTiming::default(),
@@ -63424,13 +63669,117 @@ mod tests {
         );
     }
 
+    /// The task a goal was handed to the runtime with, the numbers of its
+    /// images and the names of its skills.
+    fn goal_taken(shell: &mut Fixture) -> (String, Vec<u32>, Vec<String>) {
+        match shell.picks_up() {
+            TurnWork::Goal {
+                action: crate::goal::Action::Set(task),
+                images,
+                skills,
+            } => (
+                task,
+                images.iter().map(|image| image.id).collect(),
+                skills.into_iter().map(|skill| skill.name).collect(),
+            ),
+            other => panic!("not a goal's task: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_goals_task_is_the_draft_behind_the_command_with_everything_it_stands_for() {
+        // Kept as the composer shows it, a paste would be saved as the summary
+        // of itself, and the images and skills would go nowhere.
+        let mut shell = shell(24, 80);
+        let block = format!("{}\n{}", "y".repeat(900), "z".repeat(900));
+        shell.route_bytes(b"/goal fix this: ");
+        shell.route_bytes(format!("\x1b[200~{block}\x1b[201~").as_bytes());
+        shell.route_bytes(b"\r");
+        assert_eq!(
+            goal_taken(&mut shell),
+            (format!("fix this: {block}"), vec![], vec![])
+        );
+        assert!(shell.editor.is_empty());
+
+        let mut shell = skilled();
+        shell.route_bytes(b"/goal $dem");
+        shell.route_bytes(b"\r");
+        shell.route_bytes(b" run it\r");
+        assert_eq!(
+            goal_taken(&mut shell),
+            ("$demo run it".to_string(), vec![], vec!["demo".to_string()])
+        );
+
+        // An image attached before the command, and one named in the task.
+        for line in [&b" /goal describe it\r"[..], b" /goal set describe it\r"] {
+            let mut shell = attaching();
+            shell.route_bytes(b"/image shot.png\r");
+            shell.route_bytes(line);
+            assert_eq!(
+                goal_taken(&mut shell),
+                ("[Image #1] describe it".to_string(), vec![1], vec![])
+            );
+            assert!(shell.editor.is_empty());
+        }
+        let mut shell = attaching();
+        shell.route_bytes(b"/goal describe shot.png please\r");
+        assert_eq!(
+            goal_taken(&mut shell),
+            ("describe [Image #1] please".to_string(), vec![1], vec![])
+        );
+    }
+
+    #[test]
+    fn a_goal_that_is_refused_stays_in_the_composer_as_it_was_typed() {
+        let mut running = shell(24, 80);
+        turn_running(&mut running, b"a question\r");
+        let _ = running.picks_up();
+        running.route_bytes(b"/goal ");
+        running.route_bytes(format!("\x1b[200~{}\x1b[201~", "y".repeat(1200)).as_bytes());
+        let typed = running.editor.text().to_string();
+        running.route_bytes(b"\r");
+        assert!(running
+            .document()
+            .iter()
+            .any(|row| row.contains("Stop the current turn")));
+        assert_eq!(running.editor.text(), typed);
+        assert_eq!(running.editor.entities().len(), 1, "the paste is still one");
+        assert!(running.sent.try_recv().is_err());
+
+        // Longer than a goal may be, once its paste is put back.
+        let mut long = shell(24, 80);
+        long.route_bytes(b"/goal ");
+        long.route_bytes(format!("\x1b[200~{}\x1b[201~", "y".repeat(20_000)).as_bytes());
+        let typed = long.editor.text().to_string();
+        long.route_bytes(b"\r");
+        assert_eq!(long.editor.text(), typed);
+        assert!(long
+            .document()
+            .iter()
+            .any(|row| row.contains("A goal needs 1 to 16384 bytes")));
+
+        // Behind an image, too: neither it nor the words are lost.
+        let mut pictured = attaching();
+        pictured.route_bytes(b"/image shot.png\r");
+        pictured.route_bytes(format!(" /goal {}", "y".repeat(17_000)).as_bytes());
+        let typed = pictured.editor.text().to_string();
+        pictured.route_bytes(b"\r");
+        assert_eq!(pictured.editor.text(), typed);
+        assert_eq!(attached_ids(&pictured), [1]);
+
+        let mut unsaved = shell(24, 80);
+        unsaved.shell.unsaved = true;
+        unsaved.route_bytes(b"/goal write the report\r");
+        assert_eq!(unsaved.editor.text(), "/goal write the report");
+    }
+
     #[test]
     fn goal_slash_queues_a_typed_task_and_keeps_controls_local() {
         let mut f = shell(40, 120);
         f.route_bytes(b"/goal verify release\r");
         assert_eq!(
-            f.picks_up(),
-            TurnWork::Goal(crate::goal::Action::Set("verify release".to_owned()))
+            goal_taken(&mut f),
+            ("verify release".to_owned(), vec![], vec![])
         );
         assert!(f.editor.text().is_empty());
         let mut fresh = shell(40, 120);
@@ -63441,7 +63790,13 @@ mod tests {
             .any(|row| row.contains("No active goal")));
         assert!(fresh.sent.try_recv().is_err());
         fresh.route_bytes(b"/goal clear\r");
-        assert_eq!(fresh.picks_up(), TurnWork::Goal(crate::goal::Action::Clear));
+        assert!(matches!(
+            fresh.picks_up(),
+            TurnWork::Goal {
+                action: crate::goal::Action::Clear,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -64190,6 +64545,69 @@ mod tests {
         });
         shell.settle_band(Instant::now());
         assert_eq!(shell.editor.text(), "");
+    }
+
+    #[test]
+    fn a_goal_that_did_not_get_through_comes_back_as_it_was_typed_and_goes_out_again() {
+        for (typed, back) in [
+            ("/goal write the report", "/goal write the report"),
+            ("/goal set resume", "/goal set resume"),
+            // As typed: the path, not the badge it was sent as.
+            (
+                "/goal describe shot.png please",
+                "/goal describe shot.png please",
+            ),
+            // Its own words go to the model, and never to the composer.
+            ("/goal resume", "/goal resume"),
+            (
+                "/image shot.png\r /goal what is it?",
+                "[Image 2] /goal what is it?",
+            ),
+        ] {
+            let mut shell = attaching();
+            shell.route_bytes(typed.as_bytes());
+            shell.route_bytes(b"\r");
+            let TurnWork::Goal { action, .. } = shell.picks_up() else {
+                panic!("{typed}: not a goal");
+            };
+            assert!(shell.editor.is_empty(), "{typed}");
+            shell.start_turn();
+            shell.apply(UiEvent::TurnEnded {
+                failure: Some("no route to the provider".to_string()),
+            });
+            shell.settle_band(Instant::now());
+            assert_eq!(shell.editor.text(), back, "{typed}");
+            shell.work.give_back();
+            shell.route_bytes(b"\r");
+            let TurnWork::Goal { action: again, .. } = shell.picks_up() else {
+                panic!("{typed}: not a goal again");
+            };
+            let task = |action: &crate::goal::Action| match action {
+                crate::goal::Action::Set(task) => task.replace("#2]", "#1]"),
+                other => format!("{other:?}"),
+            };
+            assert_eq!(task(&again), task(&action), "{typed}");
+        }
+    }
+
+    #[test]
+    fn a_goals_follow_up_never_comes_back_to_the_composer() {
+        // A goal that has gone on: its turn was answered, and then failed on
+        // xfx's own follow-up.
+        let mut answered = shell(24, 80);
+        turn_running(&mut answered, b"/goal write the report\r");
+        answered.apply(UiEvent::Delta("a first answer".to_string()));
+        // And a turn nobody's line started.
+        let mut unasked = shell(24, 80);
+        unasked.apply(UiEvent::TurnStarted { submission: 7 });
+        for shell in [&mut answered, &mut unasked] {
+            shell.apply(UiEvent::TurnEnded {
+                failure: Some("no route to the provider".to_string()),
+            });
+            shell.settle_band(Instant::now());
+            assert_eq!(shell.editor.text(), "");
+            assert!(shell.given_back.is_empty());
+        }
     }
 
     #[test]

@@ -402,7 +402,8 @@ pub fn call(call: &ToolCall, context: &ToolContext) -> ToolResult {
         .call_tool(alias, arguments, Some(context.cancel()))
     {
         Ok((server, _, result)) => {
-            match catalog::call_answer(&server.config.name, alias, &result) {
+            let cap = context.limits().max_output_bytes;
+            match catalog::call_answer(&server.config.name, alias, &result, cap) {
                 catalog::CallAnswer::Result {
                     envelope,
                     is_error: false,

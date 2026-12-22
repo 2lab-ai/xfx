@@ -2,10 +2,10 @@
 # Fetches what the parity sweep needs in CI that the runner does not have, each
 # by sha256, and fails -- never warns -- on any mismatch:
 #
-#   fx   the reference binary: the public release vercel-labs/fx v0.0.20,
+#   fx   the reference binary: the public release vercel-labs/fx v0.0.21,
 #        asset fx-macos-aarch64.tar.gz. Both the tarball and the executable in
 #        it are checked, the tarball before anything reads it. The executable's
-#        sha256 is the ledger's `v0.0.20` [[pin]] (parity-ledger.toml), which
+#        sha256 is the ledger's `v0.0.21` [[pin]] (parity-ledger.toml), which
 #        sweep.sh checks again before and after every run.
 #   bun  the TypeScript runtime fakegw.ts and mcphttp.ts run on, the release
 #        the local captures were taken with (1.3.14), not whatever a tap holds
@@ -19,9 +19,9 @@
 # without the network. Run, it hands `fetch_tools` the pins below.
 set -euo pipefail
 
-FX_URL=https://github.com/vercel-labs/fx/releases/download/v0.0.20/fx-macos-aarch64.tar.gz
-FX_TARBALL_SHA256=b0a2a869349ddbbefd6d1002e2a80f14ee89ab9e9d4c310a400fbd6a23260b65
-FX_SHA256=76a259490ded4102280618a0b710cfc16224197c29ca22c68afc24f070a8201c
+FX_URL=https://github.com/vercel-labs/fx/releases/download/v0.0.21/fx-macos-aarch64.tar.gz
+FX_TARBALL_SHA256=a1f799cb78d43198de20aa1eca492fdbcc9a291dbfa24b2a183a2f80fa81d3eb
+FX_SHA256=1e1110a90e22f8314dd547f3178cb7bcd554682ed69fdc6ea89e45c8c2547760
 BUN_URL=https://github.com/oven-sh/bun/releases/download/bun-v1.3.14/bun-darwin-aarch64.zip
 BUN_ZIP_SHA256=d8b96221828ad6f97ac7ac0ab7e95872341af763001e8803e8267652c2652620
 
@@ -32,10 +32,10 @@ fetch_tools() {
   mkdir -p "$dir/dl" "$dir/fx" "$dir/bun" "$dir/bin"
 
   fetch "$fx_url" "$dir/dl/fx.tar.gz"
-  check "$dir/dl/fx.tar.gz" "$fx_tarball_sha" "the fx v0.0.20 tarball"
+  check "$dir/dl/fx.tar.gz" "$fx_tarball_sha" "the fx v0.0.21 tarball"
   tar -xzf "$dir/dl/fx.tar.gz" -C "$dir/fx" fx
   [[ -f $dir/fx/fx && ! -L $dir/fx/fx ]] || { echo "ci-fetch: the tarball holds no regular file fx" >&2; exit 1; }
-  check "$dir/fx/fx" "$fx_sha" "the fx v0.0.20 executable"
+  check "$dir/fx/fx" "$fx_sha" "the fx v0.0.21 executable"
 
   fetch "$bun_url" "$dir/dl/bun.zip"
   check "$dir/dl/bun.zip" "$bun_zip_sha" "the bun 1.3.14 archive"

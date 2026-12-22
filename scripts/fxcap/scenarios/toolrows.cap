@@ -1,0 +1,26 @@
+fx: gateway toolrows-fx.json
+xfx: gateway toolrows-xfx.json
+work toolgroup-ws
+fx: env FX_PERMISSION_MODE=full-access
+xfx: env XFX_PERMISSION_MODE=full-access
+until shown Full access
+until gone Full access
+type read, run and edit
+key Enter
+held
+wait 0.8
+snap pending
+release
+until shown sleep
+wait 0.8
+snap running
+until shown one command failed.
+wait 1
+snap end
+key C-o
+until shown esc close
+wait 0.5
+snap ctrlo
+key Escape
+until gone esc close
+gwlog

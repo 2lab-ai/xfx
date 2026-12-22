@@ -15,6 +15,7 @@
 use serde_json::{Map, Value};
 
 use super::runtime::{McpRuntime, McpTool, ServerView, Status};
+use crate::tools::head_tail::{self, HeadTail};
 
 /// The block's header (`model_catalog.zig:9-12`).
 const HEADER: &str = "Configured MCP servers visible to this model turn are listed below.\nA listed server is not a reason to use MCP. Use capability_search only when the task clearly needs a capability not already available locally. Pass the task and an optional exact server name. Call tools advertised after search directly. Use mcp_select_tool when a relevant result is not yet callable. Use returned identities and refine the query when needed.\n<mcp_servers>\n";
@@ -266,33 +267,59 @@ struct Document {
     stable_key: String,
 }
 
-/// The query's distinct alphanumeric tokens, case-insensitively
-/// (`prepare`, `lexical_relevance.zig:48-71`).
+/// Whether `c` is part of a word: an ASCII letter or digit, or anything past
+/// ASCII but the spaces and punctuation of Latin-1, General Punctuation and the
+/// CJK and full-width blocks (`charAt` and `isSeparator`, `vercel-labs/fx@v0.0.21
+/// src/core/shared/lexical_relevance.zig:124-161`).
+fn in_word(c: char) -> bool {
+    if c.is_ascii() {
+        return c.is_ascii_alphanumeric();
+    }
+    !matches!(c,
+        '\u{80}'..='\u{bf}' | '\u{d7}' | '\u{f7}'
+        | '\u{2000}'..='\u{206f}'
+        | '\u{3000}'..='\u{303f}'
+        | '\u{fe10}'..='\u{fe1f}' | '\u{fe30}'..='\u{fe6f}'
+        | '\u{ff01}'..='\u{ff0f}' | '\u{ff1a}'..='\u{ff20}'
+        | '\u{ff3b}'..='\u{ff40}' | '\u{ff5b}'..='\u{ff65}')
+}
+
+fn words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c| !in_word(c)).filter(|word| !word.is_empty())
+}
+
+/// The query's distinct words, ASCII case aside (`prepare`,
+/// `lexical_relevance.zig:41-68@v0.0.21`). A run of a script written without
+/// spaces is one word, as upstream's is: nothing here knows where a Japanese
+/// word ends.
 fn tokens(query: &str) -> Vec<&str> {
     let mut tokens: Vec<&str> = Vec::new();
-    for token in query.split(|c: char| !c.is_ascii_alphanumeric()) {
-        if token.is_empty() || tokens.iter().any(|seen| seen.eq_ignore_ascii_case(token)) {
-            continue;
+    for token in words(query) {
+        if !tokens.iter().any(|seen| seen.eq_ignore_ascii_case(token)) {
+            tokens.push(token);
         }
-        tokens.push(token);
     }
     tokens
 }
 
-/// Occurrences of `token` in `text` as a whole alphanumeric token
-/// (`termFrequency`, `capability_retrieval.zig:381-394`).
+/// Occurrences of the word `token` in `text`, ASCII case aside
+/// (`wordFrequency` and `joins`, `lexical_relevance.zig:84-112@v0.0.21`). Only
+/// an ASCII letter or digit on both sides of an edge joins the two: `log` is
+/// not in `changelog`, and a word of a script written without spaces, or with
+/// endings on its words, is in the longer run that holds it.
 fn term_frequency(text: &str, token: &str) -> usize {
     let (text, token) = (text.as_bytes(), token.as_bytes());
-    if token.is_empty() || token.len() > text.len() {
+    let joins = |left: u8, right: u8| left.is_ascii_alphanumeric() && right.is_ascii_alphanumeric();
+    let (Some(&first), Some(&last)) = (token.first(), token.last()) else {
         return 0;
-    }
+    };
     let mut count = 0;
     let mut start = 0;
     while start + token.len() <= text.len() {
         let end = start + token.len();
         let whole = text[start..end].eq_ignore_ascii_case(token)
-            && (start == 0 || !text[start - 1].is_ascii_alphanumeric())
-            && (end == text.len() || !text[end].is_ascii_alphanumeric());
+            && (start == 0 || !joins(text[start - 1], first))
+            && (end == text.len() || !joins(last, text[end]));
         if whole {
             count += 1;
             start = end;
@@ -304,9 +331,7 @@ fn term_frequency(text: &str, token: &str) -> usize {
 }
 
 fn token_count(text: &str) -> usize {
-    text.split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|token| !token.is_empty())
-        .count()
+    words(text).count()
 }
 
 fn is_identity_byte(byte: u8) -> bool {
@@ -562,6 +587,7 @@ fn rank(query: &str, documents: &[Document], server_scoped: bool) -> Vec<usize> 
             || contains_identity(query, &[document.primary[0].as_str()]);
         let mut primary_hits = 0usize;
         let mut secondary_hits = 0usize;
+        let mut held = false;
         let mut score = 0.0;
         for (position, token) in query_tokens.iter().enumerate() {
             let ptf = primary_tf(document, token);
@@ -582,15 +608,18 @@ fn rank(query: &str, documents: &[Document], server_scoped: bool) -> Vec<usize> 
             if ptf == 0 && stf == 0 {
                 continue;
             }
+            held = true;
             let idf = (1.0 + (n as f64 - df as f64 + 0.5) / (df as f64 + 0.5)).ln();
             score += idf
                 * (PRIMARY_WEIGHT * bm25(ptf, primary_len(document), primary_average)
                     + bm25(stf, secondary_len(document), secondary_average));
         }
         let inventory = query.is_empty();
-        let clear = exact
-            || (query_tokens.len() == 1 && primary_hits > 0)
-            || primary_hits + secondary_hits >= 2;
+        // One word is the whole of what was asked for, so it is enough
+        // wherever it is; one of several is not (`clearMatch`,
+        // `capability_retrieval.zig:476-491@v0.0.21`).
+        let clear =
+            exact || (query_tokens.len() == 1 && held) || primary_hits + secondary_hits >= 2;
         if inventory || clear {
             ranked.push((index, exact, score, primary_hits));
         }
@@ -691,7 +720,9 @@ pub enum CallAnswer {
 /// or an `isError` that is not a boolean, is no tool result: fx ends the call
 /// as malformed, saying the tool may have run (`copyCall`,
 /// `src/core/mcp_host/runtime.zig:2363-2378`; `ended`, `model.zig:855-878`).
-pub fn call_answer(server: &str, alias: &str, result: &Value) -> CallAnswer {
+/// One whose envelope is longer than `cap` keeps its text's two ends
+/// ([`cut_answer`]).
+pub fn call_answer(server: &str, alias: &str, result: &Value, cap: usize) -> CallAnswer {
     let content = result.get("content").filter(|content| content.is_array());
     let is_error = match result.get("isError") {
         None => Some(false),
@@ -709,14 +740,77 @@ pub fn call_answer(server: &str, alias: &str, result: &Value) -> CallAnswer {
         read.insert("structuredContent".into(), structured.clone());
     }
     read.insert("isError".into(), Value::Bool(is_error));
+    let whole = enveloped(server, alias, &read);
+    CallAnswer::Result {
+        envelope: if whole.len() <= cap {
+            whole
+        } else {
+            cut_answer(server, alias, &read, whole.len(), cap)
+        },
+        is_error,
+    }
+}
+
+fn enveloped(server: &str, alias: &str, result: &Map<String, Value>) -> String {
     let mut envelope = Map::new();
     envelope.insert("server".into(), Value::from(server));
     envelope.insert("tool".into(), Value::from(alias));
-    envelope.insert("result".into(), Value::Object(read));
-    CallAnswer::Result {
-        envelope: Value::Object(envelope).to_string(),
-        is_error,
+    envelope.insert("result".into(), Value::Object(result.clone()));
+    Value::Object(envelope).to_string()
+}
+
+/// The envelope of an answer longer than `cap`: the start and the end of its
+/// text, cut before it is quoted so that what the model reads is still JSON
+/// (`serialize_cut`, `write_truncated_envelope`, `vercel-labs/fx@v0.0.21
+/// src/core/mcp/tool_result.zig:843-921`, `:1047-1066`).
+fn cut_answer(
+    server: &str,
+    alias: &str,
+    result: &Map<String, Value>,
+    original_bytes: usize,
+    cap: usize,
+) -> String {
+    let mut text = String::new();
+    append_text(&mut text, &result["content"]);
+    // A server that has structured content sends it as text too. Where the
+    // text is too short to be that copy, fx's cut answer loses the content.
+    if let Some(structured) = result.get("structuredContent").map(Value::to_string) {
+        if structured.len() > text.len() {
+            append_line(&mut text, &structured);
+        }
     }
+    HeadTail::of(text.as_bytes(), cap).fitted(cap, |kept| {
+        let mut cut = Map::new();
+        cut.insert(
+            "content".into(),
+            serde_json::json!([{"type": "text", "text": kept.marked(alias, cap)}]),
+        );
+        cut.insert("truncated".into(), Value::Bool(true));
+        cut.insert("original_bytes".into(), Value::from(original_bytes));
+        cut.insert("cap_bytes".into(), Value::from(cap));
+        enveloped(server, alias, &cut)
+    })
+}
+
+/// Every text an answer's `content` holds, one after another
+/// (`append_text_strings`, `tool_result.zig:985-1020@v0.0.21`).
+fn append_text(out: &mut String, value: &Value) {
+    match value {
+        Value::String(text) => append_line(out, text),
+        Value::Array(items) => items.iter().for_each(|item| append_text(out, item)),
+        Value::Object(fields) => fields
+            .iter()
+            .filter(|(name, _)| matches!(name.as_str(), "text" | "data" | "blob" | "content"))
+            .for_each(|(_, value)| append_text(out, value)),
+        _ => {}
+    }
+}
+
+fn append_line(out: &mut String, text: &str) {
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out.push_str(text);
 }
 
 /// The most bytes of a JSON-RPC error's message fx reads as one
@@ -724,8 +818,8 @@ pub fn call_answer(server: &str, alias: &str, result: &Value) -> CallAnswer {
 /// src/core/mcp/features/tools.zig:18`).
 const MAX_PROTOCOL_MESSAGE_BYTES: usize = 64 * 1024;
 
-/// The most bytes of a tool's result the model is sent, fx's default
-/// (`default_max_tool_result_bytes`, `vercel-labs/fx@481104fd
+/// The most bytes of a server's error the model is sent, fx's default for any
+/// result (`default_max_tool_result_bytes`, `vercel-labs/fx@481104fd
 /// src/core/tooling/tool_result_limits.zig:7`; xfx has no setting for it).
 const MAX_TOOL_RESULT_BYTES: usize = 64 * 1024;
 
@@ -754,7 +848,8 @@ const MAX_TOOL_RESULT_BYTES: usize = 64 * 1024;
 /// 64 KiB is no error fx reads: `MCP protocol failure: InvalidEnvelope`
 /// (`parseProtocolError`, `features/tools.zig:293-313`; `extract`,
 /// `tool_result.zig:29-53`). Then the whole of it is held to the tool result
-/// cap as fx holds it ([`model_output`]).
+/// cap as fx v0.0.21 holds it, its two ends kept ([`head_tail::held`];
+/// `render_owned_protocol_error`, `tool_result.zig:533-573@v0.0.21`).
 pub fn protocol_error(alias: &str, code: i64, message: &str) -> String {
     let raw = if message.len() > MAX_PROTOCOL_MESSAGE_BYTES {
         "MCP protocol failure: InvalidEnvelope".to_string()
@@ -766,34 +861,7 @@ pub fn protocol_error(alias: &str, code: i64, message: &str) -> String {
     } else {
         format!("MCP protocol error {code}: {message}")
     };
-    model_output(alias, &raw, MAX_TOOL_RESULT_BYTES)
-}
-
-/// `raw` as fx hands a tool's text to the model (`prepareModelOutput`,
-/// `vercel-labs/fx@481104fd src/core/tooling/tool_result_limits.zig:30-69`;
-/// `truncateText`, `:126-143`): text with a NUL is replaced, and one over
-/// `max_bytes` keeps the longest prefix, on a character boundary, that
-/// leaves room for the marker, then the marker. `raw` is a `&str`, so the
-/// UTF-8 half of `sanitizeModelText` holds already.
-fn model_output(tool: &str, raw: &str, max_bytes: usize) -> String {
-    if raw.contains('\0') {
-        return format!(
-            "binary or non-utf8 tool output omitted ({} bytes)",
-            raw.len()
-        );
-    }
-    if raw.len() <= max_bytes {
-        return raw.to_string();
-    }
-    let marker = format!(
-        "\n... [tool result truncated for {tool}: original {} bytes; cap is {max_bytes} bytes]\n",
-        raw.len()
-    );
-    let mut keep = max_bytes.saturating_sub(marker.len());
-    while !raw.is_char_boundary(keep) {
-        keep -= 1;
-    }
-    format!("{}{marker}", &raw[..keep])
+    head_tail::held(alias, &raw, MAX_TOOL_RESULT_BYTES)
 }
 
 /// A call that could not run because its stopped server would not start
@@ -896,6 +964,78 @@ mod tests {
     }
 
     #[test]
+    fn a_search_finds_words_of_any_script() {
+        let documents = [
+            document("shop", "order_history", "고객의 주문 내역을 조회합니다."),
+            document("shop", "cancel_order", "주문을 취소합니다."),
+            document("mail", "send_note", "Slack チャンネルに通知を送信します。"),
+            document("mail", "find_mail", "受信箱のメールを検索します。"),
+            document("desk", "open_ticket", "Создаёт заявку для клиента."),
+            document("desk", "book_room", "Fait une réservation d'hôtel."),
+            document("files", "to_page", "문서를 PDF변환합니다."),
+        ];
+        for (query, found) in [
+            // One word, inside the longer run a description writes it in.
+            ("조회", &[0][..]),
+            ("주문", &[1, 0]),
+            ("通知", &[2]),
+            ("заявку", &[4]),
+            ("réservation", &[5]),
+            // Up against a word of another script, on either side.
+            ("변환", &[6]),
+            ("pdf", &[6]),
+            // Two, apart by a space or punctuation of any script.
+            ("주문 내역", &[0]),
+            ("주문·취소", &[1]),
+            ("メール\u{3000}検索", &[3]),
+            ("「通知」、送信。", &[2]),
+            ("клиента «заявку»", &[4]),
+            // Two scripts in one query.
+            ("Slack 通知", &[2]),
+            ("reservation hôtel", &[]),
+            // One word of two is no clear match here either.
+            ("날씨 조회", &[]),
+            // Nothing cuts a run up: a sentence written without spaces is one
+            // word, and a word with another ending is another word.
+            ("受信箱からメールを検索する", &[]),
+            ("내역 조회해줘", &[]),
+        ] {
+            assert_eq!(rank(query, &documents, false), found, "{query}");
+        }
+    }
+
+    #[test]
+    fn one_word_finds_a_tool_by_its_description_after_the_tools_named_by_it() {
+        let documents = [
+            document("files", "convert", "Turn one page into a PDF."),
+            document("files", "count", "Count the pdfs of a folder."),
+            document("files", "pdf_merge", "Join files into one."),
+        ];
+        // Whole words only, and a short or common one is enough alone.
+        assert_eq!(rank("pdf", &documents, false), [2, 0]);
+        assert_eq!(rank("folder", &documents, false), [1]);
+        assert_eq!(rank("one", &documents, false), [2, 0]);
+        assert_eq!(rank("fold", &documents, false), [0usize; 0]);
+        // Among others it is not.
+        assert_eq!(rank("folder weather", &documents, false), [0usize; 0]);
+    }
+
+    #[test]
+    fn an_exact_name_comes_first_whatever_script_is_around_it() {
+        let documents = [
+            document("shop", "order_history", "고객의 주문 내역을 조회합니다."),
+            document("shop", "cancel_order", "주문을 취소합니다."),
+        ];
+        for query in [
+            "cancel_order로 주문 내역을 조회",
+            "주문 내역을 조회(cancel_order)",
+        ] {
+            assert_eq!(rank(query, &documents, false), [1, 0], "{query}");
+        }
+        assert_eq!(rank("주문 내역을 조회", &documents, false), [0]);
+    }
+
+    #[test]
     fn the_combined_answer_is_upstreams_shape() {
         let tool = McpTool {
             name: "echo".into(),
@@ -919,6 +1059,9 @@ mod tests {
         );
     }
 
+    /// The registry's bound on one result.
+    const CAP: usize = 256 * 1024;
+
     #[test]
     fn a_call_answer_is_v0016s_content_structured_content_and_is_error() {
         use serde_json::json;
@@ -928,7 +1071,8 @@ mod tests {
             call_answer(
                 "fixture",
                 "mcp_fixture_echo",
-                &json!({"content": [{"type": "text", "text": "LEGACY_MCP_TOOL_RESULT:hi"}]})
+                &json!({"content": [{"type": "text", "text": "LEGACY_MCP_TOOL_RESULT:hi"}]}),
+                CAP
             ),
             CallAnswer::Result {
                 envelope: r#"{"server":"fixture","tool":"mcp_fixture_echo","result":{"content":[{"type":"text","text":"LEGACY_MCP_TOOL_RESULT:hi"}],"isError":false}}"#.into(),
@@ -941,7 +1085,8 @@ mod tests {
             call_answer(
                 "s",
                 "mcp_s_t",
-                &json!({"_meta": {"k": 1}, "isError": true, "structuredContent": {"n": 2}, "content": [], "extra": "x"})
+                &json!({"_meta": {"k": 1}, "isError": true, "structuredContent": {"n": 2}, "content": [], "extra": "x"}),
+                CAP
             ),
             CallAnswer::Result {
                 envelope: r#"{"server":"s","tool":"mcp_s_t","result":{"content":[],"structuredContent":{"n":2},"isError":true}}"#.into(),
@@ -958,7 +1103,103 @@ mod tests {
             json!({"content": [], "isError": "false"}),
             json!({"content": null}),
         ] {
-            assert_eq!(call_answer("s", "mcp_s_t", &result), malformed, "{result}");
+            assert_eq!(
+                call_answer("s", "mcp_s_t", &result, CAP),
+                malformed,
+                "{result}"
+            );
+        }
+    }
+
+    /// The envelope of `result` over `cap`, read back: its text, and the rest
+    /// of what it says.
+    fn cut_answer(result: &Value, cap: usize) -> (String, Value) {
+        let CallAnswer::Result { envelope, .. } = call_answer("srv", "mcp_srv_build", result, cap)
+        else {
+            panic!("not a result");
+        };
+        assert!(envelope.len() <= cap, "{} of {cap}", envelope.len());
+        let mut envelope: Value = serde_json::from_str(&envelope).expect("still JSON");
+        let text = envelope["result"]["content"][0]["text"].take();
+        (text.as_str().expect("its text").to_string(), envelope)
+    }
+
+    #[test]
+    fn an_answer_over_the_cap_is_still_json_and_keeps_both_ends_of_its_text() {
+        use serde_json::json;
+        // `serialize_cut` and `write_truncated_envelope`,
+        // `src/core/mcp/tool_result.zig@v0.0.21`: the text of the answer cut
+        // before it is quoted, so no escape is split and the envelope closes.
+        let log: String = (1..=40_000)
+            .map(|line| format!("line \"{line}\"\n"))
+            .collect();
+        let printed = format!("{log}ERROR at the end\n");
+        let answer = json!({"content": [
+            {"type": "text", "text": "BUILD LOG"},
+            {"type": "text", "text": printed},
+        ]});
+        let whole = call_answer("srv", "mcp_srv_build", &answer, usize::MAX);
+        let CallAnswer::Result {
+            envelope: whole, ..
+        } = whole
+        else {
+            panic!("not a result");
+        };
+        let (text, envelope) = cut_answer(&answer, CAP);
+        assert!(text.len() > CAP / 2, "{}", text.len());
+        assert!(
+            text.starts_with("BUILD LOG\nline \"1\"\n"),
+            "{:?}",
+            &text[..80]
+        );
+        assert!(text.ends_with("line \"40000\"\nERROR at the end\n"));
+        let original = "BUILD LOG\n".len() + printed.len();
+        let (head, rest) = text
+            .split_once("\n... [tool result truncated for mcp_srv_build: omitted ")
+            .expect("the marker");
+        let (omitted, tail) = rest
+            .split_once(&format!(
+                " bytes; original {original} bytes; cap is {CAP} bytes]\n"
+            ))
+            .expect("the marker's end");
+        assert_eq!(
+            head.len() + omitted.parse::<usize>().unwrap() + tail.len(),
+            original
+        );
+        assert_eq!(
+            envelope,
+            json!({"server": "srv", "tool": "mcp_srv_build", "result": {
+                "content": [{"type": "text", "text": null}],
+                "truncated": true, "original_bytes": whole.len(), "cap_bytes": CAP,
+            }})
+        );
+
+        // Escaping can make a text the cap would hold longer than it.
+        let quoted = json!({"content": [{"type": "text", "text": "\"\u{1}\n".repeat(2000)}]});
+        let (text, _) = cut_answer(&quoted, 12_000);
+        assert!(text.len() < 6000 && text.len() > 2000, "{}", text.len());
+    }
+
+    #[test]
+    fn a_cut_answer_keeps_the_structured_content_its_text_does_not_repeat() {
+        use serde_json::json;
+        // The usual server sends the same thing twice, and one of them is
+        // enough. One whose text only introduces the structured content would
+        // be cut to the introduction (fx v0.0.21's is).
+        let rows: Vec<Value> = (0..4000).map(|row| json!({"row": row})).collect();
+        let structured = json!({"rows": rows, "last": "the end"});
+        let copied = json!({
+            "content": [{"type": "text", "text": serde_json::to_string_pretty(&structured).unwrap()}],
+            "structuredContent": structured,
+        });
+        let (text, _) = cut_answer(&copied, 20_000);
+        assert!(text.starts_with("{\n  \"rows\"") && text.ends_with("\"the end\"\n}"));
+        for lead in [json!([]), json!([{"type": "text", "text": "4000 rows"}])] {
+            let answer = json!({"content": lead, "structuredContent": structured});
+            let (text, _) = cut_answer(&answer, 20_000);
+            assert!(text.contains(r#"{"rows":[{"row":0}"#), "{:?}", &text[..80]);
+            assert!(text.ends_with(r#""last":"the end"}"#));
+            assert_eq!(text.starts_with("4000 rows\n"), lead != json!([]));
         }
     }
 
@@ -968,24 +1209,25 @@ mod tests {
         // the cap`, `vercel-labs/fx@481104fd
         // src/core/tooling/tool_result_limits.zig:189-203`): one ASCII byte,
         // then two-byte characters, so one of two caps a byte apart puts the
-        // cut inside a character.
+        // cut inside a character -- at the start's end and at the end's start.
         let text = format!("x{}", "\u{e9}".repeat(300));
-        let mut inside = 0;
-        for cap in [128, 129] {
-            let marker = format!(
-                "\n... [tool result truncated for grep_files: original {} bytes; cap is {cap} bytes]\n",
-                text.len()
-            );
-            inside += usize::from(!text.is_char_boundary(cap - marker.len()));
-            let output = model_output("grep_files", &text, cap);
+        for cap in 128..132 {
+            let output = head_tail::held("grep_files", &text, cap);
             assert!(output.len() <= cap, "{cap}: {}", output.len());
-            let prefix = output.strip_suffix(&marker).expect("ends with the marker");
-            assert!(
-                prefix.starts_with('x') && prefix.ends_with('\u{e9}'),
-                "{cap}: {prefix:?}"
-            );
+            let (head, rest) = output
+                .split_once("\n... [tool result truncated for grep_files: omitted ")
+                .expect("the marker");
+            let (omitted, tail) = rest
+                .split_once(&format!(
+                    " bytes; original 601 bytes; cap is {cap} bytes]\n"
+                ))
+                .expect("the marker's end");
+            assert!(head.starts_with("x\u{e9}"), "{cap}: {head:?}");
+            assert!(!tail.is_empty(), "{cap}");
+            assert!(head[1..].chars().chain(tail.chars()).all(|c| c == '\u{e9}'));
+            let omitted: usize = omitted.parse().expect("a count");
+            assert_eq!(head.len() + omitted + tail.len(), text.len(), "{cap}");
         }
-        assert_eq!(inside, 1, "one of the two caps must cut inside a character");
     }
 
     #[test]
@@ -1009,24 +1251,29 @@ mod tests {
             "MCP protocol failure: InvalidEnvelope"
         );
         // A message fx reads whole can still make the sentence longer than
-        // the result cap: the sentence is cut there, fx's marker after it
-        // (`tool_result_limits.zig:44-69`, `:126-143`).
-        let longest = protocol_error("mcp_s_t", -1, &"x".repeat(MAX_PROTOCOL_MESSAGE_BYTES));
-        let marker = format!(
-            "\n... [tool result truncated for mcp_s_t: original {} bytes; cap is 65536 bytes]\n",
-            "MCP protocol error -1: ".len() + MAX_PROTOCOL_MESSAGE_BYTES
-        );
-        assert_eq!(longest.len(), MAX_TOOL_RESULT_BYTES);
-        assert!(longest.starts_with("MCP protocol error -1: xxx"));
-        assert!(longest.ends_with(&marker));
-        // ... and on a character, never inside one.
-        let wide = protocol_error(
-            "mcp_s_t",
-            -1,
-            &"\u{e9}".repeat(MAX_PROTOCOL_MESSAGE_BYTES / 2),
-        );
-        assert!(wide.len() <= MAX_TOOL_RESULT_BYTES);
-        assert!(wide.contains("\u{e9}\n... [tool result truncated for mcp_s_t: original"));
+        // the result cap: the sentence keeps its two ends there, fx's marker
+        // between them, and neither cut is inside a character
+        // (`prepareModelOutputHeadTailWithTruncation`,
+        // `tool_result_limits.zig:96-156@v0.0.21`).
+        for (character, count) in [("x", 1), ("\u{e9}", 2)] {
+            let message = character.repeat(MAX_PROTOCOL_MESSAGE_BYTES / count - 8) + "the end";
+            let longest = protocol_error("mcp_s_t", -1, &message);
+            assert!(longest.len() <= MAX_TOOL_RESULT_BYTES, "{}", longest.len());
+            assert!(
+                longest.len() > MAX_TOOL_RESULT_BYTES * 3 / 4,
+                "{}",
+                longest.len()
+            );
+            assert!(longest.starts_with("MCP protocol error -1: "));
+            assert!(longest.ends_with(&format!("{character}the end")));
+            assert!(longest.contains(&format!(
+                "{character}\n... [tool result truncated for mcp_s_t: omitted "
+            )));
+            assert!(longest.contains(&format!(
+                " bytes; original {} bytes; cap is 65536 bytes]\n{character}",
+                "MCP protocol error -1: ".len() + message.len()
+            )));
+        }
     }
 
     #[test]

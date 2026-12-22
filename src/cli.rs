@@ -106,6 +106,10 @@ pub enum Command {
     Goal {
         action: crate::goal::Action,
         resume: Option<Selector>,
+        /// As [`Command::Ask`]'s, for a goal that runs.
+        add_dirs: Vec<PathBuf>,
+        /// As [`Command::Ask`]'s, for a goal that runs.
+        mode: Option<PermissionMode>,
         bash_only: bool,
         json: bool,
     },
@@ -249,10 +253,7 @@ impl RawCli {
                 prompt,
                 json,
                 no_save,
-                add_dir,
-                auto,
-                full_access,
-                yolo,
+                reach,
                 resume,
                 resume_id,
             }) => {
@@ -266,15 +267,6 @@ impl RawCli {
                             .to_string(),
                     };
                 }
-                // clap already rejects any two mode flags together, so at most
-                // one is set here; the `else` order is not a precedence rule.
-                let mode = if yolo || full_access {
-                    Some(PermissionMode::Yolo)
-                } else if auto {
-                    Some(PermissionMode::Auto)
-                } else {
-                    None
-                };
                 let resume = match resume_selector(resume.as_deref(), resume_id.as_deref()) {
                     Ok(resume) => resume,
                     Err(message) => return Command::Rejected { message },
@@ -284,8 +276,8 @@ impl RawCli {
                     prompt,
                     json,
                     no_save,
-                    add_dirs: add_dir,
-                    mode,
+                    mode: reach.mode(),
+                    add_dirs: reach.add_dir,
                     resume,
                 }
             }
@@ -329,6 +321,7 @@ impl RawCli {
                 clear,
                 json,
                 resume,
+                reach,
             }) => {
                 let joined = text.join(" ");
                 if !text.is_empty() && joined.trim().is_empty() {
@@ -345,9 +338,17 @@ impl RawCli {
                     Ok(value) => value,
                     Err(message) => return Command::Rejected { message },
                 };
+                let mode = reach.mode();
+                if action.prompt().is_none() && (mode.is_some() || !reach.add_dir.is_empty()) {
+                    return Command::Rejected {
+                        message: "xfx goal: --auto, --full-access, --yolo and --add-dir are for a goal that runs: a new task or resume".into(),
+                    };
+                }
                 Command::Goal {
                     action,
                     resume,
+                    add_dirs: reach.add_dir,
+                    mode,
                     json,
                     bash_only: self.bash_only,
                 }
@@ -411,6 +412,51 @@ fn resume_selector(
     parsed.map(Some).map_err(|err| format!("xfx: {err}"))
 }
 
+/// What a run may reach and change, for the two commands that run a turn. An
+/// override for one run, not a way to rewrite settings.
+#[derive(Debug, clap::Args)]
+struct Reach {
+    // Repeatable, and off by default. Without it the read tools see the
+    // workspace and nothing else; upstream spells the same authority
+    // `--add-dir` (`vercel-labs/fx@580a0c5d src/core/cli/cli_surface.zig:391-415`).
+    // Not a global one, because it only means something for a turn --
+    // `status` and `doctor` read no files.
+    /// Let this turn's read tools also read PATH (repeatable)
+    #[arg(long = "add-dir", value_name = "PATH", action = ArgAction::Append)]
+    add_dir: Vec<PathBuf>,
+    // The two mode flags are `conflicts_with` rather than an enum-valued
+    // option because that is the spelling upstream uses
+    // (`cli_surface.zig:61`), and because `--yolo` should be a word a user
+    // has to type deliberately rather than a value they could mistype into.
+    // fx v0.0.16 spells the third `--full-access` or `--yolo`, exactly
+    // (`cli_ask.zig:3582`), and lists them as two lines, the second an alias
+    // (`commands.zig:35-37@481104fd`): two flags here, so the help does too.
+    // Any second mode flag is refused (`cli_ask.zig:3580`, `:3583`).
+    /// Run bounded reversible workspace changes and read-only commands without asking
+    #[arg(long, conflicts_with_all = ["yolo", "full_access"])]
+    auto: bool,
+    /// Disable xfx permission checks
+    #[arg(long = "full-access", conflicts_with = "yolo")]
+    full_access: bool,
+    /// Alias for --full-access
+    #[arg(long)]
+    yolo: bool,
+}
+
+impl Reach {
+    fn mode(&self) -> Option<PermissionMode> {
+        // clap already rejects any two mode flags together, so at most one is
+        // set here; the `else` order is not a precedence rule.
+        if self.yolo || self.full_access {
+            Some(PermissionMode::Yolo)
+        } else if self.auto {
+            Some(PermissionMode::Auto)
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum RawCommand {
     /// Ask the model one question and stream the answer
@@ -432,31 +478,8 @@ enum RawCommand {
         /// Continue exactly this session, even if it is called `last`
         #[arg(long = "resume-id", value_name = "ID")]
         resume_id: Option<String>,
-        // Repeatable, and off by default. Without it the read tools see the
-        // workspace and nothing else; upstream spells the same authority
-        // `--add-dir` (`vercel-labs/fx@580a0c5d src/core/cli/cli_surface.zig:391-415`).
-        // It is an `ask` flag rather than a global one because it only means
-        // something for a turn -- `status` and `doctor` read no files.
-        /// Let this turn's read tools also read PATH (repeatable)
-        #[arg(long = "add-dir", value_name = "PATH", action = ArgAction::Append)]
-        add_dir: Vec<PathBuf>,
-        // The two mode flags are `conflicts_with` rather than an enum-valued
-        // option because that is the spelling upstream uses
-        // (`cli_surface.zig:61`), and because `--yolo` should be a word a user
-        // has to type deliberately rather than a value they could mistype into.
-        // fx v0.0.16 spells the third `--full-access` or `--yolo`, exactly
-        // (`cli_ask.zig:3582`), and lists them as two lines, the second an alias
-        // (`commands.zig:35-37@481104fd`): two flags here, so the help does too.
-        // Any second mode flag is refused (`cli_ask.zig:3580`, `:3583`).
-        /// Run bounded reversible workspace changes and read-only commands without asking
-        #[arg(long, conflicts_with_all = ["yolo", "full_access"])]
-        auto: bool,
-        /// Disable xfx permission checks
-        #[arg(long = "full-access", conflicts_with = "yolo")]
-        full_access: bool,
-        /// Alias for --full-access
-        #[arg(long)]
-        yolo: bool,
+        #[command(flatten)]
+        reach: Reach,
         /// The question. Everything after `--`, and everything after the first
         /// prompt word, is prompt text rather than a flag. A leading `-` before
         /// the prompt is still an unknown flag, so a typo is reported instead
@@ -464,7 +487,12 @@ enum RawCommand {
         #[arg(trailing_var_arg = true, num_args = 1..)]
         prompt: Vec<String>,
     },
-    /// Read, set, or clear the durable user goal.
+    /// Read, set, or clear the durable user goal
+    ///
+    /// Exits 0 when the goal is complete, and 1 when it needs input, was
+    /// interrupted, failed, reached the step limit or made no progress in three
+    /// follow-ups. The step limit is 200 steps unless max_agent_steps or
+    /// XFX_MAX_AGENT_STEPS is set; 0 is no limit.
     Goal {
         /// Forget the objective of the selected session
         #[arg(long, conflicts_with = "text")]
@@ -475,6 +503,8 @@ enum RawCommand {
         /// Print JSON for local actions or stream JSONL when running a goal
         #[arg(long)]
         json: bool,
+        #[command(flatten)]
+        reach: Reach,
         /// Give a new task, or use status, pause, resume or clear
         #[arg(value_name = "TEXT|ACTION", trailing_var_arg = true)]
         text: Vec<String>,
@@ -821,8 +851,36 @@ mod tests {
                 "{args:?} must be rejected"
             );
         }
-        // The mode flags belong to `ask`; `status` and `doctor` change nothing.
+        // The mode flags belong to a turn; `status` and `doctor` change nothing.
         for args in [vec!["status", "--auto"], vec!["doctor", "--yolo"]] {
+            assert!(
+                matches!(parse(&args), Command::Rejected { .. }),
+                "{args:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn a_goal_that_runs_takes_the_flags_of_an_ask_and_a_look_at_one_takes_none() {
+        let reach = |args: &[&str]| match parse(args) {
+            Command::Goal { mode, add_dirs, .. } => (mode, add_dirs),
+            other => panic!("{args:?} must be a goal: {other:?}"),
+        };
+        assert_eq!(reach(&["goal", "fix it"]), (None, Vec::new()));
+        assert_eq!(
+            reach(&["goal", "--yolo", "--add-dir", "/one", "fix it"]),
+            (Some(PermissionMode::Yolo), vec![PathBuf::from("/one")])
+        );
+        assert_eq!(
+            reach(&["goal", "--auto", "resume"]),
+            (Some(PermissionMode::Auto), Vec::new())
+        );
+        for args in [
+            vec!["goal", "--yolo", "status"],
+            vec!["goal", "--add-dir", "/one", "pause"],
+            vec!["goal", "--auto", "--clear"],
+            vec!["goal", "--auto", "--yolo", "fix it"],
+        ] {
             assert!(
                 matches!(parse(&args), Command::Rejected { .. }),
                 "{args:?} must be rejected"

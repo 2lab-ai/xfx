@@ -23,9 +23,9 @@ until gone Generating (
 snap answer
 wire answer
 key C-o
-until shown full detail
+until shown esc close
 snap ctrlo
 wire ctrlo
 key C-o
-until gone full detail
+until gone esc close
 gwlog

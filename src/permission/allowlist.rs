@@ -21,7 +21,7 @@ use serde_json::{Map, Value};
 use super::rules::{
     canonical_web_fetch_domain_pattern, is_canonical_web_fetch_domain_pattern,
     permission_name_for_tool, web_fetch_rule_warning_count, ConfiguredRule, RuleAction, RuleSet,
-    BASH, URL, WEB_FETCH, WEB_SEARCH,
+    BASH, COMMAND_TOOL, URL, WEB_FETCH, WEB_SEARCH,
 };
 use crate::config::{PermissionTables, PERMISSION_KEY};
 
@@ -220,6 +220,20 @@ impl Request {
         }
         Self::Usage(USAGE)
     }
+}
+
+/// Whether `/allowlist add command <command>`, with this command typed as it
+/// is, makes a rule that admits it. No allow covers a `*` or a `?` beside
+/// shell syntax, and one line spells no command of several.
+pub fn admits_exactly(command: &str) -> bool {
+    let line = format!("add command {command}");
+    let Request::Add(_, target) = Request::parse(&line, |_| false) else {
+        return false;
+    };
+    let rule = ConfiguredRule::new(target.category, target.pattern, RuleAction::Allow);
+    !command.contains(['\n', '\r'])
+        && RuleSet::new(vec![rule]).decide(BASH, Some(COMMAND_TOOL), command.as_bytes())
+            == Some(RuleAction::Allow)
 }
 
 /// `splitFirstWord` (`:1397-1410`): the first word, and the rest with its

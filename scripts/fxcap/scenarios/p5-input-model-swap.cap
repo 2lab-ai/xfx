@@ -15,7 +15,7 @@ modelsdelay 4000
 wait 2
 type /model
 key Enter
-until shown Models 7  [All]
+until shown openai/gpt-5
 wait 0.5
 snap first
 key Escape

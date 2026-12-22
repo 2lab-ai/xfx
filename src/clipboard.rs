@@ -59,15 +59,17 @@ pub const COPY_FAILED: &str = "Failed to copy to clipboard.";
 /// whose last step was only calls, still yields the text the model wrote
 /// before them, as upstream's history walk does. Not trimmed: the bytes are
 /// the model's, and a reply that ended without a line break is copied without
-/// one.
+/// one. Only the marker that closes a goal is left out, as it is on the screen.
 pub fn last_reply(state: &DurableState) -> Option<&str> {
     state
         .turns
         .iter()
         .rev()
-        .flat_map(|turn| turn.steps.iter().rev())
-        .find_map(|step| match step {
-            TurnStep::Assistant { text, .. } if !text.is_empty() => Some(text.as_str()),
+        .flat_map(|turn| turn.steps.iter().rev().map(move |step| (turn, step)))
+        .find_map(|(turn, step)| match step {
+            TurnStep::Assistant { text, .. } => {
+                Some(turn.shown(text)).filter(|text| !text.is_empty())
+            }
             _ => None,
         })
 }

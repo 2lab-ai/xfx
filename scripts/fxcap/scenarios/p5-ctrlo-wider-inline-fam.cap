@@ -36,11 +36,11 @@ until gone Generating (
 snap prompt
 wire prompt
 key C-o
-until shown full detail
+until shown esc close
 snap ctrlo
 wire ctrlo
 key C-o
-until gone full detail
+until gone esc close
 type ☝☝☝☝wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwTAIL
 key C-j
 type wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww☝TAIL
@@ -56,9 +56,9 @@ xfx: wait 2
 snap resized
 wire resized
 key C-o
-until shown full detail
+until shown esc close
 snap ctrlo-resized
 wire ctrlo-resized
 key C-o
-until gone full detail
+until gone esc close
 gwlog
