@@ -157,9 +157,9 @@ pub trait Provider {
 
 Invariants it carries:
 
-- **One call is one transport attempt.** An implementation must not retry internally, because only
-  the turn knows whether an answer already reached the user. Retry is the turn's decision; the
-  transport reports whether a failed attempt provably delivered nothing.
+- **One call is one transport attempt.** An implementation must not retry internally: the wait, the
+  person's words in it and the answer that starts over are the turn's. The transport reports what
+  went wrong and whether it can pass (`ProviderError::trouble`).
 - **Two implementations, one shape.** `GatewayProvider` (HTTPS, bearer credential, Gateway wire) and
   `LlmuxProvider` (loopback HTTP, no credential, Anthropic Messages wire). A test drives a scripted
   stream through the same trait, which is why protocol assertions are about bytes rather than about a

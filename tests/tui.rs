@@ -8528,7 +8528,12 @@ fn a_request_that_fails_goes_again_until_it_is_answered_and_the_screen_says_so()
     // A stop ends a wait of half a minute at once, asks nothing and sends
     // nothing.
     session.type_bytes(b"third\r");
-    on_screen(&session, SIZE, &["(try 2)"], &[]);
+    on_screen(
+        &session,
+        SIZE,
+        &["third", "\u{26a0} Gateway error \u{b7} retrying in"],
+        &[],
+    );
     session.type_bytes(&[0x03]);
     wait_for_conclusions(&sandbox, 3);
     on_screen(

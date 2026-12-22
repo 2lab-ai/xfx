@@ -586,11 +586,13 @@ impl ProviderError {
         }
     }
 
-    /// Whether the request was refused here, before a byte of it was written.
+    /// Whether the request was refused here, before a byte of it was written,
+    /// for something about this process rather than about the prompt: a bad
+    /// image copy is said as a request that failed, as upstream says it.
     pub fn never_left(&self) -> bool {
         matches!(
             self,
-            Self::Endpoint(_) | Self::Request { .. } | Self::InvalidHeader { .. } | Self::Image(_)
+            Self::Endpoint(_) | Self::Request { .. } | Self::InvalidHeader { .. }
         )
     }
 

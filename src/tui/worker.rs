@@ -6430,7 +6430,7 @@ async fn one_turn(
     // request leaves (`visionPolicy`, `orchestrator.zig:5971-5986`, `:7147-7158`).
     if carries_images && !turn.token.is_cancelled() {
         if let Some(refusal) = image_refusal(state, events, turn).await {
-            return not_sent(events, turn, refusal).await;
+            return Some(refusal);
         }
     }
     // Project instructions are read now rather than remembered, so editing
@@ -6475,7 +6475,7 @@ async fn one_turn(
         // Stopped: nothing will be sent, so nothing is asked for, and the
         // machine ends the turn as the stop (above).
         Err(_) if turn.token.is_cancelled() => crate::gateway::protocol::RequestOptions::default(),
-        Err(refusal) => return not_sent(events, turn, refusal).await,
+        Err(refusal) => return Some(refusal),
     };
     // Fast asked for and dropped because the catalog is down: said once, at
     // the top of the answer, as upstream says it before the request.
