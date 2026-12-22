@@ -604,8 +604,8 @@ impl ToolGroup {
     }
 
     /// Whether a command is among the calls that have not returned: the one
-    /// kind of call a stop reaches while it runs (`crate::tools::terminal`'s
-    /// supervisor polls the turn's flag), so the one a keystroke may settle.
+    /// kind of call a stop reaches while it runs (a call that waits for one
+    /// polls the turn's flag), so the one a keystroke may settle.
     pub(crate) fn running_command(&self) -> bool {
         self.calls.iter().any(|call| {
             call.state == State::Running && call.shown.presentation.activity == Activity::Command

@@ -808,10 +808,12 @@ pub(super) fn terminate(child: &mut Child, leader: &Child) {
 /// The group is signalled first, because the process holding xfx's pipe is very
 /// often not the process xfx forked. The direct kill follows as a backstop for
 /// the case where the group could not be signalled at all. Then xfx waits for
-/// the leader to exit without collecting it, and signals the group again --
+/// the command to exit without collecting it, and signals the group again --
 /// see `sweep_anchored` for why once is not enough and why the wait comes
-/// first -- and only after that is the leader collected and the group asked
-/// whether it is gone.
+/// first -- and only after that are both collected and the group asked whether
+/// it is gone. What `sweep_anchored` says of the leader holds of the two: the
+/// command is the one whose forks have to be over, and the guard, whose id the
+/// group's is, is as uncollected as it is until every signal has been sent.
 ///
 /// Returns `None` when the group is gone or holds nothing that can run again,
 /// and otherwise the kernel's reason for saying something might. That answer
@@ -1411,7 +1413,7 @@ fn linger(mut read: impl FnMut() -> Reading) -> Option<Stranded> {
 /// member xfx killed answers `Ok` until it is scheduled to act on the signal,
 /// and members that have begun to exit or are zombies answer `EPERM` until
 /// their reaper collects them; on Linux a zombie answers `Ok`. With 144 forking
-/// commands stopped at once on 18 cores, `stop` reported a stranded group in 3
+/// commands stopped at once on 18 cores, `stop_group` reported a stranded group in 3
 /// to 10 of 1152 stops in each of six runs (40 of 6912), both `Running` and
 /// `Unsignalable`, and nothing in any of them outlived the kill.
 ///
@@ -2437,7 +2439,7 @@ mod tests {
     }
 
     /// The kernel's listing, on the platforms that have one, names a live
-    /// group's members, and finds nothing that can run once `stop` is done.
+    /// group's members, and finds nothing that can run once `stop_group` is done.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn the_kernel_lists_a_groups_members_and_nothing_live_after_a_stop() {
@@ -2463,7 +2465,7 @@ mod tests {
         assert_eq!(live.len(), 2, "the shell and its sleep: {listed:?}");
 
         assert_eq!(stop_group(&mut child, None).0, None);
-        // What `stop` killed may take a while to say so on a loaded machine;
+        // What `stop_group` killed may take a while to say so on a loaded machine;
         // it may not stay live.
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
@@ -2575,7 +2577,7 @@ mod tests {
     }
 
     /// A shell that spends milliseconds forking children into its own process
-    /// group, spawned exactly the way `run` spawns one.
+    /// group, spawned as a command is.
     ///
     /// The fork loop is the whole point: the escape being tested for happens
     /// when the group is signalled *while* a member is being forked, so the
@@ -2608,7 +2610,7 @@ mod tests {
     /// Kills this test's own children when it goes out of scope, one pid at a
     /// time.
     ///
-    /// **By pid, never by process group.** `stop` has already collected the
+    /// **By pid, never by process group.** `stop_group` has already collected the
     /// leader by the time a test cleans up, so the group id may since have been
     /// recycled -- signalling it is exactly the hazard the product code goes
     /// out of its way to avoid, and test code does not get to reintroduce it. A
@@ -2703,11 +2705,11 @@ mod tests {
 
     /// Whether `group` still holds a process that was never killed.
     ///
-    /// Right after `stop` returns, `kill(-pgid, 0)` answering `Ok` means a
+    /// Right after `stop_group` returns, `kill(-pgid, 0)` answering `Ok` means a
     /// member that is not yet a zombie, and that is one of two things: a
     /// process that escaped every signal, or one that received `SIGKILL` and
     /// has not finished exiting. Under load the second is common -- with 144
-    /// forking commands stopped at once on 18 cores, `stop` returned with such
+    /// forking commands stopped at once on 18 cores, `stop_group` returned with such
     /// a member in up to 24 of 1152 stops -- each one `ps` still listed a
     /// forked shell in state `U` or `E`, reparented to launchd, and every group
     /// gone 1.5 seconds later -- and that is not an escape. So the question is asked until the group is
@@ -2746,7 +2748,7 @@ mod tests {
         crate::process::spawn(&mut command).expect("spawn a shell")
     }
 
-    /// `stop` must leave the command's process group empty, even when the
+    /// `stop_group` must leave the command's process group empty, even when the
     /// signal lands while the command is still forking.
     ///
     /// **This is a bounded statistical test, and deliberately so.** The escape
@@ -2765,7 +2767,7 @@ mod tests {
     /// 51 times, and 160 cancellations 40ms into a 300-child loop escaped 91
     /// times; with the group signalled until it is empty, both were 0. At the
     /// shape below one round escaped about 29% of the time, so 16 rounds fail
-    /// with probability ~0.996 against a single-signal `stop` -- and must be
+    /// with probability ~0.996 against a single-signal `stop_group` -- and must be
     /// exactly 0 against this one.
     #[cfg(unix)]
     #[test]
@@ -2784,7 +2786,7 @@ mod tests {
             let mut child = a_forking_shell(&tag, 50);
             let group = rustix::process::Pid::from_raw(child.id() as i32).expect("a group");
             // Calibrated, not guaranteed: at this delay one round escaped about
-            // 29% of the time against a single-signal `stop` on this machine.
+            // 29% of the time against a single-signal `stop_group` on this machine.
             // Nothing here can observe a fork in progress, and the guarantee
             // under test does not depend on catching one.
             std::thread::sleep(Duration::from_millis(10));
@@ -2818,10 +2820,10 @@ mod tests {
     /// commands per core, all stopped at once, eight times each -- 1152 stops in
     /// about two and a half seconds on 18 cores. Each command is the same
     /// leader-only fork loop as above, because for that shape zero is a
-    /// guarantee rather than a rate: its only forker is the leader, and `stop`
+    /// guarantee rather than a rate: its only forker is the leader, and `stop_group`
     /// waits for the leader's exit before it sweeps.
     ///
-    /// Measured on 18 cores at an ambient load of 50 to 80: against the `stop`
+    /// Measured on 18 cores at an ambient load of 50 to 80: against the `stop_group`
     /// that swept on a clock, 6 of 6 runs failed, with 7, 2, 2, 6, 3 and 3 of
     /// 1152 stops leaving a child that was never killed -- 23 of 6912, 0.33% a
     /// stop. A run of 1152 stops passes against that at
