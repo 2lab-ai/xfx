@@ -2650,8 +2650,10 @@ fn failure_words(step: Step, error: &McpError, exit: Option<Exit>, stderr: Optio
 /// writes to its standard error is the server's, and reaches the screen only
 /// spelled -- a control byte, a line break or a bidirectional override is
 /// named rather than obeyed. fx writes such a byte as `?`; xfx spells it,
-/// as it does every name a server supplies.
+/// as it does every name a server supplies. A secret it prints, as one that
+/// repeats its environment does, is masked before anything is cut.
 pub(crate) fn stderr_tail(stderr: &str) -> Option<String> {
+    let stderr = &*crate::trace::mask_secrets(stderr);
     let mut lines: Vec<&str> = stderr.split('\n').collect();
     // What follows the last line break is a line only when it holds text.
     if lines.last().is_some_and(|last| last.is_empty()) {
@@ -2999,6 +3001,20 @@ mod tests {
         let tail = stderr_tail(&lines).expect("a tail");
         assert_eq!(tail.len(), STDERR_TAIL_MAX_BYTES);
         assert!(tail.ends_with(&"z".repeat(100)), "{tail}");
+    }
+
+    #[test]
+    fn a_secret_a_server_writes_to_stderr_is_masked_whole() {
+        let token = format!("ghp_{}", "A1b2".repeat(9));
+        let long = "x".repeat(STDERR_TAIL_MAX_BYTES - 20);
+        for wrote in [
+            format!("bad token {token}\n"),
+            // The cut would fall inside it.
+            format!("{long} {token} was refused\nbye\n"),
+        ] {
+            let tail = stderr_tail(&wrote).expect("a tail");
+            assert!(!tail.contains("A1b2"), "{tail}");
+        }
     }
 
     #[test]
