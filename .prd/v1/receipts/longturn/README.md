@@ -15,7 +15,8 @@ is lost, and what scrolled off is left as it is.
 |---|---|
 | Before | the 1.0 line at `2386d237a`, without this branch |
 | After, the cost | this branch at `37341ab4b` |
-| After, the screens, the real terminal and the quiet runs | this branch at `044a719d6`. The one commit between them is about a resize only |
+| After, the quiet runs | this branch at `044a719d6`, which adds to a resize only |
+| After, the screens and the real terminal | this branch at `000e0009c`. What it adds is late answers, and the blank row over a first paragraph |
 
 ## What the numbers asked for
 
@@ -23,7 +24,7 @@ is lost, and what scrolled off is left as it is.
 |---|---|---|
 | A key while six commands print | 0.2 to 0.9 ms at 10, 100 and 500 finished rows, 0.3 to 13 ms at the 95th percentile | Nothing |
 | A key while an answer streams | 0.2 to 0.9 ms, 0.3 to 10 ms | Nothing |
-| A key while a call arrives every 50 ms, 500 rows in one group | 4.3 and 5.2 ms at the 95th percentile on a quiet machine, over 16 ms in 4 of 7 runs beside other work | A changed file is found by its name: 1.5 and 2.9 ms, over in 2 of 7 |
+| A key while a call arrives every 50 ms, 500 rows in one group | 4.3 and 5.2 ms at the 95th percentile on a quiet machine, over 16 ms in 6 of 9 runs beside other work | A changed file is found by its name: 1.5 and 2.9 ms, over in 3 of 9 |
 | Page Up and Page Down on Ctrl+O | 2 to 3 ms of the screen thread at 100, 2,000 and 10,000 entries | Nothing |
 | Ctrl+O on a 256 KiB result | 6 to 9 ms to open, 2 to 4 ms a page | Nothing |
 | A window that changes size | Up to eleven lines of an answer lost for good, the rest cut or run on | The document on the screen is written again |
@@ -37,26 +38,36 @@ is lost, and what scrolled off is left as it is.
 | `p5-input-at-resize` | 1 | 5 | 6 | The `@` list's window, one row, on the first Up after a shrink |
 | `question-markdown` | 4 | 8 | 8 | |
 | `question-tall` | 6 | 11 | 11 | |
-| `resize-document`, new | 1 | 10 | 12 | A closed menu's rows; the blank row over a first paragraph |
+| `resize-document`, new | 1 | 11 | 12 | A closed menu's rows |
 | `p5-transcript-question` | 2 | 3 | 5 | The Ctrl+O page: the size of the system prompt and the names of the tools |
 | `p5-transcript-records` | 1 | 1 | 4 | The same |
 | `p5-transcript-resize` | 1 | 1 | 14 | The same page's edge, two rows for each command on it (`v21-page-edge`) |
 | `p5-transcript-tallfirst` | 2 | 2 | 2 | |
 | `p5-ctrlo-wider-inline-fam` | 0 | 0 | 7 | Glyphs a terminal draws wider are named on xfx. `resized` differs in nothing else now |
 | `status-version-stats` | 1 | 1 | 8 | Each product's own bytes; the rows of `/status` |
-| **All** | **20** | **45** | **80** | |
+| **All** | **20** | **46** | **80** | |
 
 "Before" is the 1.0 line without this branch, captured within two hours of the other. `v21-main-b2883e25` kept its
 scoreboards and no screens: there `h1-resize` had 1 of 3, `p5-input-at-resize` 1 of 6, `p5-transcript-question` 0 of 5,
 `p5-transcript-resize` 1 of 14 and `p5-transcript-tallfirst` 2 of 2.
+
+The scenarios of an answer that streams, which the blank row over a paragraph could have moved, are as the stream unit left
+them: `streaming` 2 of 2, `interrupt` 12 of 12, `p5-submit-preview-full` 8 of 8, `p5-transcript-cancel` 6 of 7,
+`notice-midstream` 1 of 4, `interrupt2` 9 of 9. That last one had 8, and once 2, on a loaded machine, where its second
+Escape comes too late: the base had the same 2 then, and 9 when the after had 9.
 
 `resize-document` is new: prose, a list, a table, a code panel and a rule, taller than the screen. It goes narrower,
 shorter, wider and back, idle, under a menu, inside an answer whose stream is held, and under a question.
 
 The two causes that named this unit, `resize-document-repaint` and `at-resize-band-at-the-bottom`, are out of the
 [ledger](../../../../scripts/fxcap/parity-ledger.toml). What they covered besides has a name of its own now, and none of
-it is a row for an old width: `at-list-window-after-a-shrink`, `menu-closed-rows`, `first-paragraph-gap`. All three
-are on the base as well.
+it is a row for an old width: `at-list-window-after-a-shrink` and `menu-closed-rows`. Both are on the base as well.
+
+A third difference of `resize-document` was traced and fixed: an answer whose first paragraph came whole, on a full
+screen, stood directly under the prompt. The document was moved out of the band's way before the band was placed for the
+rows about to be written, and since `c8ae49478` (2026-12-23) a turn's band has a blank row of its own there. A person saw
+it in any answer with a short first paragraph. The band is placed first now
+(`a_first_paragraph_that_comes_whole_leaves_the_blank_row_over_it`, which failed before).
 
 ## A real terminal
 
@@ -67,10 +78,10 @@ scrollback.
 |---|---|---|---|
 | 24, 30, 20, 40, 30 rows | 11 lines (30 to 40) | none | none |
 | 30 to 20 and back, a row at a time | 4 | none | none |
-| 30 to 20 and back at once | 3 to 5 lines, 16 of 16 times | none, 40 times | none |
-| Dragged, a new height every few milliseconds | 2 to 6 lines, 6 of 6 times | none, 30 times | none |
+| 30 to 20 and back at once | 3 to 5 lines, 16 of 16 times | none, 60 times | none |
+| Dragged, a new height every few milliseconds | 2 to 6 lines, 6 of 6 times | none, 45 times | none |
 | 80, 60, 120, 160, 120 columns | none | none | 6 (29 to 34) |
-| Four sizes while an answer streams | 8 | none | 4 |
+| Four sizes while an answer streams | 8 | none | 3 or 4 |
 | Taller over 60 rows of the shell's | all 4 of a short answer, 2 of the shell's | none | none |
 
 "At once" and "dragged" were found late, on builds of this branch that passed everything else:
@@ -109,15 +120,16 @@ millions, and the CPU of the screen thread a frame. The floor is the same measur
 The row the brief asks about is 500 rows in one group with calls arriving. Its paired runs, 95th percentile of a key, the
 two quiet ones first:
 
-| Load at the start | 4 | 5 | 26 | 31 | 32 | 39 | 61 | 68 | 72 |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| Before | 5.2 ms | 4.3 ms | 11.3 ms | 9.7 ms | 19.5 ms | 53.4 ms | 151.1 ms | 18.6 ms | 4.7 ms |
-| After | 2.9 ms | 1.5 ms | 6.3 ms | 6.1 ms | 8.9 ms | 22.0 ms | 105.4 ms | 9.2 ms | 3.4 ms |
-| Work before | 65 M | 54 M | 73 M | 61 M | 64 M | 66 M | 234 M | 77 M | 67 M |
-| Work after | 43 M | 37 M | 47 M | 43 M | 42 M | 40 M | 106 M | 48 M | 44 M |
+| Load at the start | 4 | 5 | 26 | 31 | 32 | 39 | 59 | 59 | 61 | 68 | 72 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Before | 5.2 ms | 4.3 ms | 11.3 ms | 9.7 ms | 19.5 ms | 53.4 ms | 40.3 ms | 25.5 ms | 151.1 ms | 18.6 ms | 4.7 ms |
+| After | 2.9 ms | 1.5 ms | 6.3 ms | 6.1 ms | 8.9 ms | 22.0 ms | 27.3 ms | 13.0 ms | 105.4 ms | 9.2 ms | 3.4 ms |
+| Work before | 65 M | 54 M | 73 M | 61 M | 64 M | 66 M | 67 M | 61 M | 234 M | 77 M | 67 M |
+| Work after | 43 M | 37 M | 47 M | 43 M | 42 M | 40 M | 38 M | 42 M | 106 M | 48 M | 44 M |
 
-The load does not order them: it is a mean over a minute, and what a key meets is the moment. The seven busy runs are
-of four pairs of builds, each with the units that had joined the 1.0 line by then in both.
+The load does not order them: it is a mean over a minute, and what a key meets is the moment. The nine busy runs are
+of five pairs of builds. The two at 59 are of the last one, `000e0009c`: the quiet runs were made two commits before it, and
+the work of a key is the same.
 
 At a load of 970 the build this branch started from showed no key within 20 s. What is left is even: a profile of the
 screen thread has it asleep 91 % of the time, and the rest spread over the text of the rows. A group is laid out on each of
@@ -157,7 +169,8 @@ So the walk over every entry (`measure`) is about 3 M instructions of a key at 1
 - **The terminal is asked** how large it is and where its cursor is (`CSI 18t`, `CSI 6n`; `src/tui/resized.rs`). The rows
   of the band are known, so what is over it is the document's or the scrollback's: rows not in the scrollback are written
   into it, rows a taller window took out go back.
-- **It is asked again behind the rows**, without waiting (`Proof`).
+- **It is asked again behind the rows**, without waiting (`Proof`). An answer is held to its own question however late it
+  comes, and rows whose answer has not come when the size changes again are written again.
 - **It is waited for 250 ms**, and 250 more for a size xfx has not been told of. One that never answers gets every row
   that was on the old screen: some twice, none lost.
 - **A changed file is found by its name.** A turn that changes many files asked every row of its group for each of them:
@@ -183,13 +196,14 @@ So the walk over every entry (`measure`) is about 3 M instructions of a key at 1
 - A terminal that did not answer at launch is not asked, and one that does not say its size is believed to have the one xfx
   was told.
 - tmux is the one real terminal this was driven on. Ghostty and others were not run.
+- One answer that never comes ends the asking for that session: then every row that was on the old screen is written again,
+  some twice, none lost.
 - Found here and on the base as well, not touched: a menu that closes over a full screen leaves its rows blank under the
-  band; an answer whose first paragraph arrives whole on a full screen loses the blank row under the prompt; a slow answer of
-  paragraphs just as wide as the screen gets two blank rows between some of them.
+  band until the next row or the next size; a paragraph whose last space falls past the margin has two blank rows under it.
 
 ## Checks
 
-At `044a719d6`: `cargo fmt --check` and `cargo clippy --locked --all-targets -- -D warnings` are clean, 3,708 tests of
+At `521bd46cb`: `cargo fmt --check` and `cargo clippy --locked --all-targets -- -D warnings` are clean, 3,711 tests of
 `tui::` pass (5 ignored, as before), 17 tests of `tests/tui.rs` by name pass, `check-no-stubs` and `check-xfx-identity`
 pass. The full suite, the full sweep and the smoke did not run here.
 
@@ -200,6 +214,9 @@ not, every row is the one a session of that size shows.
 The deliberate break: the document is not written again after a resize. Six tests go red, that one and
 `no_size_a_window_goes_through_loses_a_line_of_the_document` among them. With the terminal's own size ignored,
 `a_size_the_terminal_has_left_already_is_not_written_for` does. Both were put back.
+
+Two cases of an answer that is late failed first and pass now: `a_late_answer_is_not_taken_for_a_later_questions` (a line
+was lost) and `a_late_answer_does_not_take_a_size_that_is_still_owed_to_the_screen` (the old width stayed on the screen).
 
 The harness and its raw numbers are outside the repository.
 
