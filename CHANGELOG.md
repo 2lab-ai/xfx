@@ -39,6 +39,10 @@ upstream `fx`.** What is and is not implemented lives in
   again, and `/mcp approve` first says what it runs now.
 - `/mcp add` and `/mcp remove` take `--global` for `~/.xfx/mcp.json`. `--profile`
   still works.
+- `NO_COLOR`, set to anything, opens a session without colors. Bold, reverse and
+  links stay. `xfx ask` takes `--no-color`; its answer is plain text either way.
+- A command the model runs is told by `COLORFGBG` whether your terminal is light
+  or dark, when the terminal said so.
 
 ### Fixed
 
@@ -110,6 +114,8 @@ upstream `fx`.** What is and is not implemented lives in
 
 ### Changed
 
+- On `TERM=dumb` a bare `xfx` says that it needs a terminal that moves its cursor
+  and exits 1. It drew a session there that nobody could read.
 - `auto`, the default mode, asks you instead of refusing. What it does not run by
   itself, such as your tests, is the question `ask` puts, with a line that says
   why, so a `/goal` can finish in the default mode. It runs nothing new by
