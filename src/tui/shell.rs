@@ -4203,6 +4203,13 @@ impl Shell {
             Reopened::Resumed => self.resumed(replay.title),
             Reopened::Forked { source } => self.forked(replay.title, &source),
         }
+        if replay.cut {
+            self.announce(notice::Notice::new(
+                notice::Tone::Information,
+                "session",
+                crate::session::store::TOO_LARGE_TO_LOAD,
+            ));
+        }
         for turn in replay.turns {
             stamp = self.replay_turn(turn, stamp);
         }
@@ -35164,6 +35171,7 @@ mod tests {
             unauthenticated: None,
             model_replaced: false,
             moved: None,
+            cut: false,
             context_used: None,
             next_image: 1,
         }
@@ -35486,6 +35494,7 @@ mod tests {
             provider: None,
             permission_mode: PermissionMode::Ask,
             turns,
+            in_log: 0,
             grants: Vec::new(),
             total_input_tokens: 0,
             total_output_tokens: 0,
@@ -64884,6 +64893,26 @@ mod tests {
         shell.route_bytes(b"\x15");
         drafts_settled(&mut shell, after(901));
         assert_eq!(drafts_on_disk(home.path()), []);
+    }
+
+    #[test]
+    fn a_session_too_large_to_load_says_so_above_the_turns_it_shows() {
+        let mut shell = shell(24, 160);
+        let mut replay = logged(vec![logged_turn(
+            "asked last",
+            Vec::new(),
+            crate::session::TurnConclusion::left(),
+        )]);
+        replay.cut = true;
+        shell.hydrate(replay, false);
+        let document = shell.document();
+        let at = |needle: &str| {
+            let row = document.iter().position(|row| row.contains(needle));
+            row.unwrap_or_else(|| panic!("{needle}: {document:?}"))
+        };
+        let said = "i session: This session is too large to load whole: xfx shows the newest \
+                    20 MB of turns. Older turns stay saved.";
+        assert!(at("session resumed") < at(said) && at(said) < at("asked last"));
     }
 
     #[test]

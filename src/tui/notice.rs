@@ -27,7 +27,6 @@ pub(crate) enum Tone {
     /// A fact: `/version`, a model in force, a setting that changed.
     Neutral,
     /// Something worth reading that is not a result.
-    #[cfg_attr(not(test), allow(dead_code))]
     Information,
     /// Something the user asked for that happened.
     #[cfg_attr(not(test), allow(dead_code))]

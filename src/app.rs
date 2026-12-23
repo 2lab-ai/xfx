@@ -577,6 +577,13 @@ async fn run_ask(
     if let Some(moved) = &opened.moved {
         writeln!(stderr, "xfx ask: {}", moved.sentence())?;
     }
+    if opened
+        .recorder
+        .as_ref()
+        .is_some_and(|open| open.state().left_out() > 0)
+    {
+        writeln!(stderr, "xfx ask: {}", crate::session::store::NOT_ALL_READ)?;
+    }
 
     // On a terminal the answer arrives inert: the approval question is asked
     // on the same one, after it, and must not find a state the model left

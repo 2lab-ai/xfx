@@ -1005,6 +1005,7 @@ pub(crate) fn inert_hydration(
         model_replaced: hydration.model_replaced,
         moved: hydration.moved.map(inert_owned),
         context_used: hydration.context_used,
+        cut: hydration.cut,
     }
 }
 
@@ -2788,6 +2789,7 @@ mod tests {
             unauthenticated: None,
             model_replaced: false,
             moved: None,
+            cut: false,
             context_used: None,
             next_image: 1,
         };

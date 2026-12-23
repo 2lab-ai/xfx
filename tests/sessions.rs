@@ -1868,6 +1868,96 @@ fn a_prompt_the_provider_never_answered_is_not_told_to_the_model_after_a_resume(
 }
 
 #[test]
+fn a_session_too_large_to_load_goes_on_from_its_newest_turns_and_says_so() {
+    let gateway = FakeGateway::start(vec![Reply::Sse(content_only(&["and on"]))]);
+    let sandbox = Sandbox::new();
+    let store = SessionStore::open(&sandbox.profile_dir()).expect("a store");
+    let mut session = store
+        .create(id("large"), new_session(&sandbox.workspace))
+        .expect("create");
+    let mut write = |event| store.append(&mut session, event).expect("append");
+    let said = |text: &str, tool_calls| SessionEvent::AssistantMessage {
+        text: text.to_string(),
+        tool_calls,
+        raw_content: Vec::new(),
+        responses_state: Vec::new(),
+        wire: None,
+        model: None,
+    };
+    let asked = |text: &str| SessionEvent::UserMessage {
+        text: text.to_string(),
+    };
+    let concluded = || SessionEvent::TurnConcluded {
+        outcome: TurnConclusion::Final {
+            finish_reason: "stop".to_string(),
+            steps: 1,
+        },
+    };
+    // The first turn read 22 files of a megabyte: more than an open holds.
+    write(asked("read them all"));
+    for file in 0..22 {
+        let call = RecordedToolCall {
+            id: format!("c{file}"),
+            name: "read_file".to_string(),
+            input: serde_json::json!({"path": format!("{file}.txt")}),
+        };
+        write(said("", vec![call]));
+        write(SessionEvent::ToolResult {
+            call_id: format!("c{file}"),
+            tool: "read_file".to_string(),
+            ok: true,
+            output: "x".repeat(1_000_000),
+            ending: None,
+            lines: None,
+            change: None,
+        });
+    }
+    write(said("READ THEM", Vec::new()));
+    write(concluded());
+    write(asked("and then"));
+    write(said("THEN", Vec::new()));
+    write(concluded());
+    store.publish(&mut session).expect("publish");
+    drop(session);
+
+    let url = gateway.chat_url();
+    let run = sandbox.run(
+        &["ask", "--resume", "large", "go on"],
+        &gateway_env(&url, TEST_KEY),
+    );
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert!(
+        run.stderr.contains(
+            "xfx ask: This session is too large to load whole: the model reads the newest 20 MB \
+             of turns. Older turns stay saved.\n"
+        ),
+        "{}",
+        run.stderr
+    );
+    assert_eq!(
+        said_in(&gateway),
+        [
+            "user:Older turns of this conversation were not loaded because they are too large. \
+             Ask the person if you need them.",
+            "user:and then",
+            "assistant:THEN",
+            "user:go on",
+        ]
+    );
+    // The log has all of it, and the new turn behind it.
+    let shown = store
+        .detail(&Selector::Id(id("large")), &sandbox.workspace)
+        .expect("a session");
+    let steps: Vec<usize> = shown
+        .state
+        .turns
+        .iter()
+        .map(|turn| turn.steps.len())
+        .collect();
+    assert_eq!(steps, [45, 1, 1]);
+}
+
+#[test]
 fn the_model_is_told_which_calls_of_a_turn_its_process_left_may_have_run() {
     // A crash in the middle of a step: the first call came back, the second
     // was running and the third had not begun.

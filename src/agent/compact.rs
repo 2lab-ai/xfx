@@ -1426,6 +1426,8 @@ struct Listing<'a> {
 pub struct Plan {
     /// The compaction in force, which this one carries on.
     earlier: Compacted,
+    /// How many turns come before the first of [`Self::turns`].
+    numbered: usize,
     /// Whether there is one: the first compaction of a session has none.
     has_earlier: bool,
     turns: Vec<Prepared>,
@@ -1513,15 +1515,35 @@ fn plan_of(
     };
     let mut combined: Vec<&HistoryTurn> = history.to_vec();
     combined.extend(active);
-    let earlier = state
+    let mut earlier = state
         .checkpoint
         .as_ref()
         .map(|checkpoint| checkpoint.compacted.clone())
         .unwrap_or_default();
+    let mut left_out = state.left_out();
+    // The turn it cut inside of is one of those not loaded: what it holds of
+    // that turn is all there will be, and no later turn's.
+    if let Some(open) = earlier.open.take_if(|_| left_out > 0) {
+        let asked = &state.turns[state.in_log - left_out].user;
+        earlier.turn_count += 1;
+        left_out -= 1;
+        earlier.turns.push(CompactedTurn {
+            number: earlier.turn_count,
+            users: std::iter::once(asked.clone()).chain(open.users).collect(),
+            work: format!("{}\n{}", open.work, crate::session::store::NOT_LOADED),
+            final_reply: String::new(),
+            first_tool: open.first_tool,
+            last_tool: open.last_tool,
+            tools: open.tools,
+        });
+    }
     let mut next_tool = earlier.tool_count + 1;
     let mut continued = earlier.open.clone();
     let mut prepared: Vec<Prepared> = Vec::new();
-    for (number, turn) in (earlier.turn_count + 1..).zip(&combined[..window.cut.turns]) {
+    // Numbered past the turns that were not loaded, which it covers unread
+    // ([`crate::session::checkpoint::render`] says so where they are missing).
+    let numbered = earlier.turn_count + left_out;
+    for (number, turn) in (numbered + 1..).zip(&combined[..window.cut.turns]) {
         prepared.push(prepare(
             number,
             turn,
@@ -1568,6 +1590,7 @@ fn plan_of(
         covers_through_seq,
         active_exchanges,
         earlier,
+        numbered,
         has_earlier: state.checkpoint.is_some(),
         open: window.splits(),
         turns: prepared,
@@ -1662,7 +1685,7 @@ impl Plan {
             tools: tool_lines(turn, written),
         });
         compacted.entries.extend(written.entries.iter().cloned());
-        compacted.turn_count = self.earlier.turn_count + self.complete().len();
+        compacted.turn_count = self.numbered + self.complete().len();
         compacted.tool_count = self
             .turns
             .iter()
@@ -3801,6 +3824,77 @@ mod tests {
                 exchanges: 0
             }
         );
+    }
+
+    #[test]
+    fn a_compaction_numbers_past_the_turns_that_were_not_loaded_and_says_they_are_missing() {
+        let not_loaded = crate::session::store::NOT_LOADED;
+        // Four turns, the first two in the log alone.
+        let partly = || {
+            let mut state = state(vec![
+                said("one", "ONE", 2),
+                said("two", "TWO", 6),
+                said("three", "THREE", 10),
+                said("four", "FOUR", 14),
+            ]);
+            for turn in &mut state.turns[..2] {
+                turn.steps.clear();
+                turn.seqs.steps.clear();
+            }
+            state.in_log = 2;
+            state
+        };
+        let compacted = |state: &DurableState| {
+            let plan = plan(state, &Size::default(), Context::default());
+            let SessionEvent::ContextCheckpoint {
+                compacted,
+                covers_through_seq,
+            } = plan.expect("plans").expect("older turns").local()
+            else {
+                panic!("a checkpoint");
+            };
+            (compacted, covers_through_seq)
+        };
+        let (first, through) = compacted(&partly());
+        assert_eq!(first.turn_count, 3);
+        assert_eq!(through, 12, "the turns before it are covered with it");
+        let text = crate::session::checkpoint::render(&first);
+        assert_eq!(text.matches(not_loaded).count(), 1, "{text}");
+        assert!(
+            text.contains(&format!("{not_loaded}\n\nTurn 3\n")),
+            "{text}"
+        );
+
+        // The part an earlier compaction held of one of them stays that
+        // turn's, and is no later one's.
+        let mut cut = partly();
+        cut.checkpoint = Some(crate::session::Checkpoint {
+            covers_through_seq: 3,
+            covered_turns: 0,
+            covered_steps: 1,
+            compacted: Compacted {
+                open: Some(OpenTurn {
+                    work: "looked around.".to_string(),
+                    first_tool: 1,
+                    last_tool: 1,
+                    ..OpenTurn::default()
+                }),
+                tool_count: 1,
+                ..Compacted::default()
+            },
+            count: 1,
+        });
+        let (second, _) = compacted(&cut);
+        assert!(second.open.is_none());
+        let numbers: Vec<usize> = second.turns.iter().map(|turn| turn.number).collect();
+        assert_eq!(numbers, [1, 3]);
+        assert_eq!(second.turns[0].users, ["one"]);
+        assert_eq!(
+            second.turns[0].work,
+            format!("looked around.\n{not_loaded}")
+        );
+        assert_eq!(second.turns[1].work, "");
+        assert_eq!(second.turn_count, 3);
     }
 
     #[test]

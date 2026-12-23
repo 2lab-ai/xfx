@@ -74,6 +74,9 @@ pub(crate) struct Hydration {
     /// ([`super::worker::Resumption::replaces_model`]): said once, under the
     /// replay, quoting neither.
     pub(crate) model_replaced: bool,
+    /// Whether older turns stay in the log, unread: said above the first one
+    /// shown ([`crate::session::store::TOO_LARGE_TO_LOAD`]).
+    pub(crate) cut: bool,
     /// What the context meter shows until the next turn is counted
     /// ([`DurableState::context_used`]).
     pub(crate) context_used: Option<u64>,
@@ -185,7 +188,8 @@ impl Hydration {
     pub(crate) fn of(state: &DurableState, model: Option<String>) -> Self {
         Self {
             title: state.title(),
-            turns: state.turns.iter().map(turn).collect(),
+            turns: state.loaded_turns().iter().map(turn).collect(),
+            cut: state.in_log > 0,
             model,
             settings: None,
             keeps_fast_binding: true,
@@ -463,6 +467,7 @@ mod tests {
             provider: None,
             permission_mode: crate::config::PermissionMode::Auto,
             turns: vec![turn],
+            in_log: 0,
             grants: Vec::new(),
             total_input_tokens: 0,
             total_output_tokens: 0,

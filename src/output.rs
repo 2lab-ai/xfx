@@ -795,7 +795,7 @@ impl DoctorSnapshot {
 // ---------------------------------------------------------------------------
 
 /// How many turns `session` shows before it says it stopped.
-const MAX_DETAIL_TURNS: usize = 50;
+pub(crate) const MAX_DETAIL_TURNS: usize = 50;
 
 /// How many bytes of one recorded text `session` shows.
 ///
@@ -2223,6 +2223,7 @@ mod tests {
             grants: Vec::new(),
             context_sources: vec!["/w/AGENTS.md".to_string()],
             turns,
+            in_log: 0,
             renamed: None,
             goal: None,
             turn_settings: None,

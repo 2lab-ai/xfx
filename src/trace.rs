@@ -965,6 +965,9 @@ impl Report<'_> {
             }
             out.push('\n');
             block(out, "user", &turn.user);
+            if index < state.in_log {
+                out.push_str("  (its steps are in the log, not loaded)\n");
+            }
             for step in &turn.steps {
                 match step {
                     TurnStep::Assistant {

@@ -39,8 +39,7 @@ use super::{
     apply, create_private_dir, create_private_file, ensure_private_dir, io_error, lock_exclusive,
     read_snapshot, read_snapshots, set_private_dir_mode, sync_directory, validate_title,
     verify_private, workspace_key, Disk, DurableState, SessionError, SessionId, SessionStore,
-    TurnStep, WritableSession, EVENTS_FILE, IMAGES_DIR, MAX_EVENT_LOG_BYTES,
-    MAX_RENAMED_TITLE_BYTES,
+    TurnStep, WritableSession, EVENTS_FILE, IMAGES_DIR, MAX_RENAMED_TITLE_BYTES,
 };
 use crate::permission::session_rules;
 use crate::session::event::{
@@ -129,21 +128,22 @@ impl SessionStore {
             .ok_or_else(|| refused("there is no turn 0 to fork before".to_string()))?;
 
         let manifest = self.read_manifest(source)?;
-        let replay = self.replay(source, &manifest)?;
+        let replay = self.replay(source, &manifest, self.load())?;
         let through = fork_point(&replay.state, kept).map_err(refused)?;
         let corrupt = |detail: String| SessionError::Corrupt {
             id: source.as_str().to_string(),
             detail,
         };
-        let text = std::str::from_utf8(&replay.bytes)
-            .map_err(|_| corrupt("the published bytes are not UTF-8".to_string()))?;
-        let frames = text
-            .lines()
-            .take(usize::try_from(through).unwrap_or(usize::MAX))
-            .map(EventEnvelope::decode)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|err| corrupt(err.to_string()))?;
-        let images = kept_images(&replay.state, kept);
+        // Off the log again rather than the state, which holds the steps of
+        // the newest turns alone.
+        let mut frames = Vec::new();
+        let published = &manifest.manifest;
+        self.read_log(source, published, &mut || false, &mut |_, frame| {
+            if frame.seq <= through {
+                frames.push(frame);
+            }
+            Ok(())
+        })?;
         // Before anything is made: a store that cannot be read refuses the
         // fork, as it refuses every call the source makes -- a deny in it
         // must not lapse in the fork because its file broke.
@@ -215,6 +215,7 @@ impl SessionStore {
             };
             log.push(at, event)?;
         }
+        let images = kept_images(&log.state, kept);
         // A kept turn its process left is over in the fork too.
         if log.state.open_turn().is_some() {
             log.push(
@@ -363,6 +364,11 @@ impl SessionStore {
         // and the fork, which is complete, is left where a reader finds it,
         // as upstream leaves a published one (`session.zig:578`).
         sync_directory(&self.sessions_dir)?;
+        // A large one is held as a resume of it would be.
+        if session.written_bytes > self.loaded_bytes {
+            let manifest = self.read_manifest(&id)?;
+            session.state = self.replay(&id, &manifest, self.load())?.state;
+        }
         // Its images read back from its own copies, as a resume reads them.
         // Each was carried whole just now (`carry_image`), so none makes the
         // fork unreadable; one gone since is the request's to fail
@@ -567,11 +573,6 @@ impl Log {
             event,
         };
         let line = envelope.encode().map_err(|err| corrupt(err.to_string()))?;
-        if (self.bytes.len() + line.len()) as u64 > MAX_EVENT_LOG_BYTES {
-            return Err(corrupt(format!(
-                "the fork's event log would exceed its {MAX_EVENT_LOG_BYTES}-byte limit"
-            )));
-        }
         apply(&mut self.state, &envelope).map_err(corrupt)?;
         self.bytes.extend_from_slice(line.as_bytes());
         self.event_ids.insert(envelope.event_id);

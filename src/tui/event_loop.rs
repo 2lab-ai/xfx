@@ -5060,6 +5060,7 @@ mod tests {
             unauthenticated: None,
             model_replaced: false,
             moved: None,
+            cut: false,
             context_used: None,
             next_image: 1,
         }
@@ -7319,6 +7320,7 @@ mod tests {
                 unauthenticated: None,
                 model_replaced: false,
                 moved: None,
+                cut: false,
                 context_used: None,
                 next_image: 1,
             },

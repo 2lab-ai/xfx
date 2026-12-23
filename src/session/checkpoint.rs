@@ -207,9 +207,21 @@ pub fn replaced_ids(text: &str) -> Vec<String> {
 /// unconfirmed (`appendCheckNote` returns on none).
 pub fn render(compacted: &Compacted) -> String {
     let mut text = String::from(OPENING);
+    // Turns a compaction covered without having them: the session was too
+    // large to load whole. Their numbers are missing.
+    let mut told = 0;
+    let mut missing = |text: &mut String, before: usize| {
+        if before > told + 1 {
+            text.push_str(super::store::NOT_LOADED);
+            text.push_str("\n\n");
+        }
+        told = told.max(before);
+    };
     for turn in &compacted.turns {
+        missing(&mut text, turn.number);
         render_turn(&mut text, turn);
     }
+    missing(&mut text, compacted.turn_count + 1);
     if let Some(open) = &compacted.open {
         // `checkpoint.zig:290-295`.
         text.push_str("Turn in progress, whose first user message follows this:\n");

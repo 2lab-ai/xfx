@@ -6469,7 +6469,7 @@ async fn one_turn(
             conversation
                 .recorder
                 .state()
-                .turns
+                .loaded_turns()
                 .iter()
                 .any(|turn| !turn.images.is_empty() && !turn.answered_nothing())
         });
@@ -17795,7 +17795,7 @@ mod tests {
         ));
         assert_eq!(points(&state).len(), 2, "the menu opens");
         let source = conversation_id(&state);
-        // A frame past the log's 64 MiB limit: refused before a byte is
+        // A frame past the log's frame limit: refused before a byte is
         // written, and the recorder stops (`SessionStore::append`).
         state
             .conversation
@@ -17803,7 +17803,7 @@ mod tests {
             .expect("open")
             .recorder
             .commit(SessionEvent::UserMessage {
-                text: "x".repeat(64 * 1024 * 1024),
+                text: "x".repeat(crate::session::event::MAX_EVENT_FRAME_BYTES),
             });
         assert!(state
             .conversation
