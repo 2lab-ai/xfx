@@ -108,6 +108,7 @@ use crate::provider::model::{
 };
 use crate::provider::setup::{setup_transaction, SetupProblem};
 use crate::provider::{Bundle, ProviderId};
+use crate::session::store::left::stopped_turn;
 use crate::session::{Elsewhere, SessionEvent, SessionId, SessionStore, WritableSession};
 use crate::workspace::access::{self as workspace_access, WorkspaceAccess};
 use crate::workspace::{AccessScope, ProjectContext};
@@ -1671,6 +1672,10 @@ struct Runtime {
     store: SessionStore,
     conversation: Option<Conversation>,
     provider: Option<Bundle>,
+    /// The session just opened was left at a question of the model's
+    /// ([`crate::session::DurableState::stopped_question`]): asked again before
+    /// any other work.
+    left_at_question: bool,
     /// The way to ask the person at the terminal, cloned into each
     /// conversation's authority. Held here rather than made per turn -- see the
     /// module header on what "always" is worth.
@@ -1919,6 +1924,7 @@ impl Runtime {
             conversation_lineage: None,
             pending_title: None,
             unrecorded_resume: None,
+            left_at_question: false,
             next_session,
             session_refused: false,
             opened: None,
@@ -2952,6 +2958,7 @@ impl Runtime {
             mirror,
         );
         self.unrecorded_resume = Some(conversation.recorder.id().clone());
+        self.left_at_question = conversation.recorder.state().stopped_question();
         self.opened = Some(conversation.recorder.id().clone());
         self.conversation = Some(conversation);
         self.conversation_lineage = Some(self.titles.lineage());
@@ -3511,7 +3518,13 @@ async fn turn_loop(
         // The select borrows `work` for its own branch, so the cancellation arm
         // cannot drain the queue where it is decided; it says so and the drain
         // happens below, outside that borrow.
-        let next = tokio::select! {
+        let next = if state.left_at_question {
+            // A place of its own among what is in hand, given back below like
+            // any piece of work's.
+            queue.outstanding.fetch_add(1, Ordering::AcqRel);
+            Taken::AskAgain
+        } else {
+            tokio::select! {
             biased;
             message = control.recv() => match message {
                 // The session is over, or the UI is gone with its sender.
@@ -3569,6 +3582,7 @@ async fn turn_loop(
             // be writing that log itself.
             titled = next_title(&mut state.title_answers) => Taken::Title(titled),
             item = queue.work.recv() => Taken::Work(item),
+            }
         };
         let item = match next {
             Taken::Abandon(through) => {
@@ -3646,6 +3660,7 @@ async fn turn_loop(
             // one.
             Taken::Work(None) => return settled(state, changes),
             Taken::Work(Some(item)) => queue.took(item),
+            Taken::AskAgain => TurnWork::AskAgain,
         };
         // What this thread wrote before this work began was written before
         // anything the work holds was given ([`Runtime::overwrote`]).
@@ -3695,6 +3710,25 @@ async fn turn_loop(
                 } else {
                     Ended::Turn
                 }
+            }
+            TurnWork::AskAgain => {
+                let turns = state
+                    .conversation
+                    .as_ref()
+                    .map(|open| &open.recorder.state().turns);
+                let asked = turns
+                    .and_then(|turns| turns.last())
+                    .map(|turn| turn.user.clone());
+                run_turn(
+                    &mut state,
+                    asked.unwrap_or_default(),
+                    (Vec::new(), Vec::new()),
+                    events,
+                    &cancel,
+                    &control,
+                    &mut queue,
+                )
+                .await
             }
             TurnWork::Submit(prompt) => {
                 run_turn(
@@ -3922,6 +3956,9 @@ fn settled(mut state: Runtime, changes: &mut UnboundedReceiver<Change>) -> Optio
 enum Taken {
     /// Work to do, or a closed channel.
     Work(Option<TurnWork>),
+    /// The question the session was left at, which is asked before anything
+    /// else is taken.
+    AskAgain,
     /// The user interrupted, having submitted this many things by then.
     /// Anything waiting from among them is dropped.
     Abandon(usize),
@@ -5625,19 +5662,43 @@ async fn change_model(
 /// `execution_memory.zig:449-452`), so a resumed session must not replay the
 /// user's own refusal of a call they never decided. What the model was told
 /// is unchanged: only the row's half of the result is rewritten.
+///
+/// And with the turn left where it was when the session ends at a question of
+/// the model's: nobody has said no to it, so the log keeps it unanswered, as a
+/// kill leaves it, and the next open asks it again
+/// ([`crate::session::store::left`]).
 struct StoppedAtApproval<'a> {
     inner: &'a mut dyn TurnJournal,
     control: &'a ControlChannel,
+    /// The session is ending at a question: nothing more of the turn is
+    /// written.
+    left: bool,
+}
+
+impl<'a> StoppedAtApproval<'a> {
+    fn new(inner: &'a mut dyn TurnJournal, control: &'a ControlChannel) -> Self {
+        Self {
+            inner,
+            control,
+            left: false,
+        }
+    }
 }
 
 impl TurnJournal for StoppedAtApproval<'_> {
     fn record(&mut self, mut event: SessionEvent) {
-        if let SessionEvent::ToolResult { ending, .. } = &mut event {
+        if let SessionEvent::ToolResult { tool, ending, .. } = &mut event {
+            self.left |= tool == crate::tools::question::ASK_USER_QUESTION.name()
+                && *ending == Some(crate::session::ToolEnding::Cancelled)
+                && self.control.leaving();
             if *ending == Some(crate::session::ToolEnding::Denied) && self.control.stopping() {
                 *ending = Some(crate::session::ToolEnding::Cancelled);
             }
         }
-        self.inner.record(event);
+        // The goal is the session's and not the turn's.
+        if !self.left || matches!(event, SessionEvent::GoalChanged { .. }) {
+            self.inner.record(event);
+        }
     }
 
     fn change_made(&mut self, call_id: &str, change: &crate::permission::ApprovalDiff) {
@@ -6385,6 +6446,9 @@ async fn one_turn(
     control: &ControlChannel,
 ) -> Option<String> {
     let going_on = left.take();
+    // Read once: a turn that is refused below is not asked about again.
+    let stopped = std::mem::take(&mut state.left_at_question);
+    let fresh = going_on.is_none() && !stopped;
     let (images, bindings) = attached;
     // The matrix row for a panic on the thread that owns nothing. It is taken
     // here, inside the caught body, because what is being measured is that a
@@ -6507,7 +6571,7 @@ async fn one_turn(
             state.context_window(),
         )
     };
-    if going_on.is_none() {
+    if fresh {
         say_skills(&skills, events, turn).await;
     }
     let options = match state.request_options() {
@@ -6568,7 +6632,7 @@ async fn one_turn(
         state.config.permission_mode,
         provider_id,
     );
-    if going_on.is_none() {
+    if fresh {
         conversation
             .recorder
             .commit(SessionEvent::ProjectContextRecorded {
@@ -6583,14 +6647,22 @@ async fn one_turn(
 
     let wire = state.config.provider.wire();
     let log = conversation.recorder.state();
-    let replay = match going_on {
-        None => log.history_messages(wire, &model),
+    let replay = if fresh {
+        log.history_messages(wire.clone(), &model)
+    } else {
         // The turn's own messages are the machine's.
-        Some(_) => log.history_messages_before_open(wire, &model),
+        log.history_messages_before_open(wire.clone(), &model)
     };
     // An earlier run of this session may have heard from the model.
     let answered = answered || log.answered_by(&model);
-    let replay_copies = replay.copies;
+    let mut replay_copies = replay.copies;
+    let going_on = going_on.or_else(|| {
+        let left = stopped
+            .then(|| stopped_turn(log, &wire, &model))
+            .flatten()?;
+        replay_copies.extend(left.copies.iter().cloned());
+        Some(crate::agent::Left::stopped(left))
+    });
 
     let request = TurnRequest {
         images,
@@ -6626,10 +6698,7 @@ async fn one_turn(
     );
     // And a refusal the stop answered is recorded as the stop
     // ([`StoppedAtApproval`]).
-    let mut journal = StoppedAtApproval {
-        inner: &mut teed,
-        control,
-    };
+    let mut journal = StoppedAtApproval::new(&mut teed, control);
     // And each request the turn settles, as the full transcript's `» network:`
     // record (`super::full_transcript::Networked`).
     let provider = super::full_transcript::Networked::new(
@@ -11607,17 +11676,9 @@ mod tests {
         let (_tx, rx) = mpsc::unbounded_channel();
         let control = ControlChannel::new(rx);
         let mut kept = Kept::default();
-        StoppedAtApproval {
-            inner: &mut kept,
-            control: &control,
-        }
-        .record(refused());
+        StoppedAtApproval::new(&mut kept, &control).record(refused());
         control.give_back(TurnControl::Cancel { through: 1 });
-        StoppedAtApproval {
-            inner: &mut kept,
-            control: &control,
-        }
-        .record(refused());
+        StoppedAtApproval::new(&mut kept, &control).record(refused());
         let endings: Vec<_> = kept
             .0
             .iter()
@@ -11641,10 +11702,7 @@ mod tests {
         );
         // Everything else the turn hands its journal goes through unchanged:
         // a default left in the wrapper would be the recorder's work undone.
-        let mut wrapper = StoppedAtApproval {
-            inner: &mut kept,
-            control: &control,
-        };
+        let mut wrapper = StoppedAtApproval::new(&mut kept, &control);
         wrapper.change_made("w", &crate::permission::ApprovalDiff::of("a\n", "b\n"));
         wrapper.presented("w", "write_file", "shown");
         // The directory the images were copied into is the recorder's
@@ -11683,6 +11741,63 @@ mod tests {
             Some(TurnControl::Cancel { through: 1 })
         );
         assert!(!control.stopping());
+    }
+
+    #[test]
+    fn a_session_that_ends_at_a_question_leaves_it_unanswered_in_the_log() {
+        #[derive(Default)]
+        struct Kept(Vec<&'static str>);
+        impl TurnJournal for Kept {
+            fn record(&mut self, event: SessionEvent) {
+                self.0.push(event.kind());
+            }
+            fn change_made(&mut self, _: &str, _: &crate::permission::ApprovalDiff) {}
+            fn presented(&mut self, _: &str, _: &str, _: &str) {}
+            fn attach_images(&mut self, _: &[crate::image::Image]) -> Option<std::path::PathBuf> {
+                None
+            }
+            fn attach_tool_images(&mut self, _: &str, _: &[crate::image::ToolImage]) {}
+            fn state(&self) -> Option<&crate::session::DurableState> {
+                None
+            }
+        }
+        // What the turn writes as it ends.
+        let ends = || {
+            [
+                SessionEvent::ToolResult {
+                    call_id: "q".to_string(),
+                    tool: "ask_user_question".to_string(),
+                    ok: false,
+                    output: crate::tools::question::ABORTED_OUTPUT.to_string(),
+                    ending: Some(crate::session::ToolEnding::Cancelled),
+                    lines: None,
+                    change: None,
+                },
+                SessionEvent::GoalChanged { goal: None },
+                SessionEvent::TurnConcluded {
+                    outcome: crate::session::TurnConclusion::Interrupted {
+                        reason: crate::agent::TurnError::Cancelled.to_string(),
+                        terminal_reason: Some(crate::session::TerminalReason::Cancelled),
+                        cancellation_origin: crate::session::CancellationOrigin::Turn,
+                    },
+                },
+            ]
+        };
+        let written = |stop: TurnControl| {
+            let (_tx, rx) = mpsc::unbounded_channel();
+            let control = ControlChannel::new(rx);
+            control.give_back(stop);
+            let mut kept = Kept::default();
+            let mut journal = StoppedAtApproval::new(&mut kept, &control);
+            ends().into_iter().for_each(|event| journal.record(event));
+            kept.0
+        };
+        assert_eq!(written(TurnControl::Shutdown), ["goal_changed"]);
+        assert_eq!(
+            written(TurnControl::Cancel { through: 1 }),
+            ["tool_result", "goal_changed", "turn_concluded"],
+            "the person's own stop is an answer"
+        );
     }
 
     /// The log of the session `id` names, under `home`.

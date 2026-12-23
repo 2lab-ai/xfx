@@ -1239,8 +1239,58 @@ pub fn turn_messages(
     turn: &HistoryTurn,
     active: &Wire,
     model: &str,
-    mut copies: Option<&mut Vec<SavedCopy>>,
+    copies: Option<&mut Vec<SavedCopy>>,
 ) -> Vec<Message> {
+    let Replayed {
+        mut out,
+        pending,
+        awaiting,
+        named,
+        finished,
+        stopped,
+        ..
+    } = replay_steps(turn, active, model, copies);
+    if matches!(turn.outcome, Some(TurnConclusion::Interrupted { .. })) {
+        let stopped_under = stopped || !awaiting.is_empty();
+        close_interrupted(
+            &mut out,
+            1,
+            pending,
+            &awaiting,
+            &named,
+            &finished,
+            stopped_under,
+        );
+    }
+    out
+}
+
+/// A turn's steps as messages, before anything closes it.
+struct Replayed {
+    /// The user message, then every step whose calls all came back.
+    out: Vec<Message>,
+    /// The step still waiting for results.
+    pending: Vec<Message>,
+    /// The calls it waits for, by id.
+    awaiting: Vec<String>,
+    /// Every call of the turn, by id, with its tool.
+    named: Vec<(String, String)>,
+    /// The tools that returned, in order.
+    finished: Vec<String>,
+    /// Whether the last step holds a call that was stopped rather than
+    /// finished.
+    stopped: bool,
+    /// How many messages of the turn's own there are after each step.
+    after: Vec<usize>,
+}
+
+/// [`turn_messages`], less what closes a turn that did not finish.
+fn replay_steps(
+    turn: &HistoryTurn,
+    active: &Wire,
+    model: &str,
+    mut copies: Option<&mut Vec<SavedCopy>>,
+) -> Replayed {
     let mut out = Vec::new();
     // Every image the prompt carried goes with it again, as upstream
     // re-sends the history's images on every request
@@ -1287,6 +1337,7 @@ pub fn turn_messages(
         Message::user_with_images(turn.user.clone(), images)
     });
     let opened = out.len();
+    let mut after = Vec::with_capacity(turn.steps.len());
     let mut pending: Vec<Message> = Vec::new();
     let mut awaiting: Vec<String> = Vec::new();
     // The calls of the step being answered, by id, for the aborted
@@ -1313,6 +1364,7 @@ pub fn turn_messages(
                     && raw_content.is_empty()
                     && responses_state.is_empty()
                 {
+                    after.push(out.len() - opened + pending.len());
                     continue;
                 }
                 let calls: Vec<ToolCall> = tool_calls
@@ -1451,20 +1503,17 @@ pub fn turn_messages(
         if awaiting.is_empty() {
             out.append(&mut pending);
         }
+        after.push(out.len() - opened + pending.len());
     }
-    if matches!(turn.outcome, Some(TurnConclusion::Interrupted { .. })) {
-        let stopped_under = stopped || !awaiting.is_empty();
-        close_interrupted(
-            &mut out,
-            opened,
-            pending,
-            &awaiting,
-            &named,
-            &finished,
-            stopped_under,
-        );
+    Replayed {
+        out,
+        pending,
+        awaiting,
+        named,
+        finished,
+        stopped,
+        after,
     }
-    out
 }
 
 /// Closes a turn that did not finish, as upstream's history does
@@ -7785,3 +7834,6 @@ mod fork;
 
 /// The folder a session works in, and what opening it from another one does.
 mod folder;
+
+/// A turn its process left, and the question it may have been left at.
+pub(crate) mod left;

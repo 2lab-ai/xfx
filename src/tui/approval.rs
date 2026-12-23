@@ -1080,6 +1080,13 @@ impl ControlChannel {
         })
     }
 
+    /// Whether what a parked reader handed back is the end of the session.
+    pub(crate) fn leaving(&self) -> bool {
+        let held = self.put_back.guarded();
+        held.iter()
+            .any(|held| matches!(held, TurnControl::Shutdown))
+    }
+
     /// What is waiting, for a test that asks rather than awaits.
     #[cfg(test)]
     pub(crate) fn waiting(&self) -> Option<TurnControl> {

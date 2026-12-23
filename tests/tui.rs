@@ -5467,6 +5467,80 @@ fn the_request_after_a_cancelled_question_answers_it_aborted_as_upstreams_does()
     assert_eq!(prompt[4]["content"][0]["text"], "next", "{body:#}");
 }
 
+#[test]
+fn a_question_nobody_answered_is_asked_again_and_its_answer_goes_on_with_the_turn() {
+    // fx v0.0.21 (`askStoppedQuestionsAgain`, `orchestrator.zig`, D118): the
+    // question of a turn its process left is asked again when the session is
+    // opened, before any request. A kill, a stop and a closed window all leave
+    // the log at the question.
+    use support::fake_gateway::{finish, sse_body, tool_call, Reply};
+    let size = (24, 80);
+    for signal in [Signal::KILL, Signal::TERM, Signal::HUP] {
+        let gateway = FakeGateway::start(vec![
+            Reply::Sse(sse_body(&[
+                tool_call(
+                    "q1",
+                    "ask_user_question",
+                    serde_json::json!({ "questions": [{
+                        "question": "Deploy now?",
+                        "options": [{ "label": "Ship it" }, { "label": "Wait" }],
+                    }] }),
+                ),
+                finish("tool-calls"),
+            ])),
+            Reply::Sse(support::fake_gateway::content_only(&["MARKER-NEXT"])),
+        ]);
+        let sandbox = Sandbox::new();
+        let open = |resume: Option<&str>| {
+            let pty = Pty::open();
+            pty.resize(size.0 as u16, size.1 as u16);
+            let mut command = tui_with(&sandbox, &gateway);
+            if let Some(id) = resume {
+                command.arg("--resume").arg(id);
+            }
+            let session = Session::spawn_without_taking_the_terminal(&pty, command);
+            session.wait_for(READY);
+            (pty, session)
+        };
+        let (_pty, mut first) = open(None);
+        first.type_bytes(b"ask me\r");
+        let panel = ["Deploy now?", "1) Ship it", "2) Wait"];
+        on_screen(&first, size, &panel, &[]);
+        first.signal(signal);
+        first.wait_exit();
+        let id = sandbox.session_ids().remove(0);
+
+        // Twice, for the second one is left as the first was.
+        let (_pty, mut left) = open(Some(&id));
+        on_screen(&left, size, &panel, &[]);
+        left.signal(signal);
+        left.wait_exit();
+        let (_pty, mut again) = open(Some(&id));
+        on_screen(&again, size, &panel, &[]);
+        assert_eq!(gateway.request_count(), 1, "sent before the answer");
+        again.type_bytes(b"2");
+        again.wait_for("MARKER-NEXT");
+        wait_for_conclusions(&sandbox, 1);
+        assert_eq!(again.quit().code(), Some(0));
+
+        // The turn went on as the same one, with the answer as the result.
+        let requests = gateway.requests();
+        assert_eq!(requests.len(), 2);
+        let body = requests[1].json();
+        assert_eq!(user_messages(&body), ["ask me"], "{body:#}");
+        let output = tool_output(&body, "q1");
+        assert_eq!(
+            output["value"], "[{\"question\":\"Deploy now?\",\"answer\":\"Wait\"}]",
+            "{body:#}"
+        );
+        // And it is over: opened again, nothing is asked.
+        let (_pty, mut after) = open(Some(&id));
+        on_screen(&after, size, &["MARKER-NEXT"], &["2) Wait"]);
+        assert_eq!(after.quit().code(), Some(0));
+        assert_eq!(gateway.request_count(), 2);
+    }
+}
+
 /// `count` questions of two described choices each, `Pick N?` with `Keep N`
 /// and `Change N`: the batch `p5-input-question20` asks.
 fn question_batch(count: usize) -> serde_json::Value {
@@ -16890,6 +16964,57 @@ mod unsent_text {
         wait_for_conclusions(&sandbox, 1);
         back.type_bytes(b"/quit\r");
         assert_eq!(back.wait_exit().code(), Some(0));
+        kept(&sandbox, &[]);
+    }
+
+    #[test]
+    fn a_goal_left_at_its_question_keeps_the_question_the_draft_and_the_goal() {
+        use support::fake_gateway::{finish, sse_body, tool_call};
+        let question = serde_json::json!({ "questions": [{
+            "question": "Which report?",
+            "options": [{ "label": "Weekly" }, { "label": "Yearly" }],
+        }] });
+        let (asks, release) = Reply::held(Reply::Sse(sse_body(&[
+            tool_call("q1", "ask_user_question", question),
+            finish("tool-calls"),
+        ])));
+        let gateway = FakeGateway::start(vec![
+            asks,
+            Reply::Sse(content_only(&["MARKER-DONE\n[goal:complete]"])),
+        ]);
+        let sandbox = Sandbox::new();
+        let (_pty, first) = open(tui_with(&sandbox, &gateway));
+        first.type_bytes(b"/goal write the report\r");
+        first.wait_for("Thinking");
+        first.type_bytes(b"half a thought");
+        kept(&sandbox, &["half a thought"]);
+        release.store(true, std::sync::atomic::Ordering::SeqCst);
+        on_screen(&first, SIZE, &["Which report?", "2) Yearly"], &[]);
+        killed(first);
+
+        let id = sandbox.session_ids().remove(0);
+        let mut command = tui_with(&sandbox, &gateway);
+        command.arg("--resume").arg(&id);
+        let (_pty, mut back) = open(command);
+        on_screen(&back, SIZE, &["Which report?", "2) Yearly"], &[]);
+        // Escape stops the turn as it does live: nothing is sent, and the
+        // draft is in the composer it was under.
+        back.type_bytes(b"\x1b");
+        on_screen(&back, SIZE, &["\u{2503} half a thought"], &["2) Yearly"]);
+        wait_for_conclusions(&sandbox, 1);
+        assert_eq!(gateway.request_count(), 1, "a question nobody answered");
+        kept(&sandbox, &["half a thought"]);
+        // The next prompt goes with the goal, which was not lost with it.
+        back.type_bytes(b"\r");
+        back.wait_for("MARKER-DONE");
+        let said = user_messages(&gateway.requests()[1].json());
+        assert_eq!(said.last().map(String::as_str), Some("half a thought"));
+        assert!(
+            said.iter().any(|said| said.contains("Active user goal")),
+            "{said:?}"
+        );
+        wait_for_conclusions(&sandbox, 2);
+        assert_eq!(back.quit().code(), Some(0));
         kept(&sandbox, &[]);
     }
 

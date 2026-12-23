@@ -1446,6 +1446,10 @@ pub(crate) enum TurnWork {
     /// ([`UiEvent::Sessions`]). Work because it reads the store, which the
     /// thread holding the terminal does not.
     Sessions,
+    /// Ask the question the session was left at again, and go on with its turn
+    /// (`crate::session::store::left`). The runtime's own, once a session it
+    /// has opened was left so: nobody submits it.
+    AskAgain,
     /// Make the saved session with this id the conversation
     /// ([`UiEvent::Resumed`], or [`UiEvent::ResumeFailed`]). Work rather than
     /// control because it must happen *between* turns: the picker that asks
