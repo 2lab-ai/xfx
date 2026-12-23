@@ -108,6 +108,9 @@ upstream `fx`.** What is and is not implemented lives in
   dropped; one that was written stays.
 - `xfx ask --json` writes `assistant_restarted` when an answer was cut and starts
   over. Its `discarded` is the text to drop. `final` holds only the whole answer.
+- While xfx compacts, the row says how far it has come and for how long, as in
+  `Compacting 23% (53s)`, and one line in the transcript says how long it took.
+  A turn's own time no longer counts it.
 - A turn has no step limit unless `max_agent_steps` or `XFX_MAX_AGENT_STEPS`
   sets one. The default was 25. A goal run from the command line stops after 200
   steps when neither is set.
