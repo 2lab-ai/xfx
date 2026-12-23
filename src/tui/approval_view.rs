@@ -714,15 +714,23 @@ pub(crate) fn subject_rows(
                     (request.target.as_str(), None, ".")
                 }
             };
-            let shell = shell
-                .map(|shell| format!(" shell={shell}"))
-                .unwrap_or_default();
             let mut rows = vec![styles.finish(
                 &format!("{inset}{}", styles.run(styles.bold, COMMAND_QUESTION)),
                 cols,
             )];
             rows.extend(why_rows(request, cols, styles).unwrap_or_else(|| vec![blank()]));
-            let text = format!("# terminal.exec{shell} cwd={cwd}\n{command}");
+            // In words, as upstream's (`writeApprovalDisplay`,
+            // `command_environment.zig:284-292@1790ba8e6`), and only a folder
+            // that is not the workspace's own is named.
+            let runs = match shell {
+                Some(shell) => format!("in {shell}"),
+                None => "without a shell".to_string(),
+            };
+            let folder = match cwd {
+                "." => String::new(),
+                cwd => format!(", in the folder {cwd}"),
+            };
+            let text = format!("# runs {runs}{folder}\n{command}");
             let segments = command_rows(&text, cols.saturating_sub(4).max(1));
             for (index, segment) in segments.iter().enumerate() {
                 let lead = if index == 0 { "  $ " } else { "    " };
@@ -1602,14 +1610,12 @@ fn names_code_point(code: u32) -> bool {
 /// * **The longest run of tokens that fits** (`prefixTerminalSafeByWidth`,
 ///   `text_utils.zig:294-310`): a `\xNN` or `\u{…}` is one token, so a
 ///   spelled control is never split across two rows; it goes down whole.
-/// * **Cut back to the last space inside the width, when that is shorter**
-///   (`wrapCutIgnoringAnsi`, `display_width.zig:354-374`) -- and not a space
-///   at the row's very start. The width is measured to the margin, not to the
-///   end of the tokens that fit, so a word that ends exactly at the margin
-///   goes down with the space before it when another space is in front of it.
-/// * **Every blank after the cut is dropped** (`trimBreakWhitespace`), so a
-///   continuation row never begins with one; the blanks before the cut stay on
-///   the row they end, painted as the command is.
+/// * **Cut back to the last word that is whole on the row**
+///   (`wrapCutIgnoringAnsi`, `display_width.zig:809-844@1790ba8e6`): one that
+///   ends exactly at the margin stays, and a space at the row's very start is
+///   no cut.
+/// * **The blanks at the cut are on neither row**, so a continuation row never
+///   begins with one.
 ///
 /// A token wider than the whole row is a row of its own (upstream refuses such
 /// a command, `error.CommandDoesNotFit`; the narrowest band xfx lays out
@@ -1628,7 +1634,7 @@ pub(crate) fn command_rows(text: &str, content: u16) -> Vec<String> {
             let hard = token_prefix(rest, content);
             let segment = if hard < rest.len() {
                 match soft_cut(rest, content) {
-                    soft if soft > 0 && soft < hard => soft,
+                    soft if soft > 0 && soft <= hard => soft,
                     _ => hard,
                 }
             } else {
@@ -1689,10 +1695,11 @@ fn token_len(text: &str) -> usize {
 }
 
 /// Where `line` is cut by its spaces within `content` cells
-/// (`wrapCutIgnoringAnsi`, `display_width.zig:354-374`): the prefix that fits
-/// is measured cluster by cluster to the margin, and the cut is before the
-/// last space in it when that space is past the first byte -- else the prefix
-/// itself, or the whole line when all of it fits.
+/// (`wrapCutIgnoringAnsi`, `display_width.zig:809-844@1790ba8e6`): the prefix
+/// that fits is measured cluster by cluster to the margin, and the cut is after
+/// the word that ends there, or after the last word before a space in it when
+/// that space is past the first byte -- else the prefix itself, or the whole
+/// line when all of it fits.
 fn soft_cut(line: &str, content: u16) -> usize {
     let mut used = 0u16;
     let mut fits = line.len();
@@ -1700,20 +1707,23 @@ fn soft_cut(line: &str, content: u16) -> usize {
     for painted in super::wrap::painting(line) {
         let at = painted.end - painted.cluster.len();
         let cells = super::wrap::cluster_width(painted.cluster);
+        if matches!(painted.cluster.as_bytes().first(), Some(b' ' | b'\t')) {
+            space = Some(at);
+        }
         // `used` never passes `content`: a cluster is only counted when it fits.
         if cells > content - used {
             fits = at;
             break;
         }
         used += cells;
-        if matches!(painted.cluster.as_bytes().first(), Some(b' ' | b'\t')) {
-            space = Some(at);
-        }
     }
     if fits == line.len() {
         return fits;
     }
-    space.filter(|at| *at > 0).unwrap_or(fits)
+    match space.map(|at| line[..at].trim_end_matches([' ', '\t']).len()) {
+        Some(word) if word > 0 => word,
+        _ => fits,
+    }
 }
 
 #[cfg(test)]
@@ -1887,7 +1897,7 @@ mod tests {
             [
                 "  Would you like to run the following command?",
                 "",
-                "  $ # terminal.exec shell=/bin/bash cwd=.",
+                "  $ # runs in /bin/bash",
                 "    echo hi > out.txt && cat out.txt",
             ]
         );
@@ -1898,7 +1908,21 @@ mod tests {
             subject_rows(Kind::Command, &held, 120, &Styles::PLAIN)[1..3],
             [
                 "  Auto mode asks because it changes the filesystem.",
-                "  $ # terminal.exec shell=/bin/bash cwd=.",
+                "  $ # runs in /bin/bash",
+            ]
+        );
+        // One in no shell, and one in another folder than the workspace's.
+        let mut plain = request.clone();
+        plain.subject = ApprovalSubject::Command {
+            command: "ls".into(),
+            shell: None,
+            cwd: "sub/dir".into(),
+        };
+        assert_eq!(
+            subject_rows(Kind::Command, &plain, 120, &Styles::PLAIN)[2..],
+            [
+                "  $ # runs without a shell, in the folder sub/dir",
+                "    ls"
             ]
         );
         let mut long = request.clone();
@@ -1913,15 +1937,16 @@ mod tests {
     }
 
     #[test]
-    fn a_command_word_that_ends_at_the_margin_goes_down_with_the_space_before_it() {
-        // `CommandSegmentIterator` (`approval_ui.zig:290-330`): the tokens
-        // that fit end at the margin, the cut is back at the last space inside
-        // the width, and the word that filled the row starts the next one --
-        // fx's `cmd-wrap` receipt, `... past the margin` / `eeeeeeeeeeeee goes
-        // down`. The composer's wrap kept the word and hung the space.
-        assert_eq!(command_rows("aa bbbbbbbbb cc", 12), ["aa", "bbbbbbbbb cc"]);
-        // Every blank after the cut is dropped, and the one before it kept.
-        assert_eq!(command_rows("aaaa    bbbb", 6), ["aaaa ", "bbbb"]);
+    fn a_command_word_that_ends_at_the_margin_stays_on_its_row() {
+        // `CommandSegmentIterator` (`approval_ui.zig:335-363@1790ba8e6`): fx's
+        // `cmd-wrap` receipt, `... past the margin eeeeeeeeeeeee` / `goes down`.
+        assert_eq!(command_rows("aa bbbbbbbbb cc", 12), ["aa bbbbbbbbb", "cc"]);
+        assert_eq!(
+            command_rows("aa bbbbbbbbbb cc", 12),
+            ["aa", "bbbbbbbbbb", "cc"]
+        );
+        // The blanks at the cut are on neither row.
+        assert_eq!(command_rows("aaaa    bbbb", 6), ["aaaa", "bbbb"]);
         // A space at the row's very start is not a cut.
         assert_eq!(command_rows(" bbbbbbb", 6), [" bbbbb", "bb"]);
     }
