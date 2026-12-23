@@ -112,11 +112,20 @@ source = [".prd/tui-phase4/receipts/f5/README.md:38", ".prd/tui-phase4/receipts/
 
 [[normalization]]
 id = "transcript-clock"
-fx = '^(  (?:(?:Turn|Error) · |  )?(?:(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (?:[1-9]|[12]\d|3[01]) )?)(?:(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d)(?=$| · (?:session: provider: |session resumed: |Gateway error · retrying \(try \d+\)$|[\w./:-]+(?: via [^·\n]+)? · (?:\d+\.\d s|\d+m \d+s|\d+h \d+m) · (?:in \d|out \d|recovered on try \d|no gen ID returned|gen_)))|^(  (?:Turn|Error) · (?:(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (?:[1-9]|[12]\d|3[01]) )?)(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?= · )'
-xfx = '^(  (?:(?:Turn|Error) · |  )?(?:(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (?:[1-9]|[12]\d|3[01]) )?)(?:(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d)(?=$| · (?:session: provider: |session resumed: |Gateway error · retrying \(try \d+\)$|[\w./:-]+(?: via [^·\n]+)? · (?:\d+\.\d s|\d+m \d+s|\d+h \d+m) · (?:in \d|out \d|recovered on try \d|no gen ID returned|gen_)))|^(  (?:Turn|Error) · (?:(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (?:[1-9]|[12]\d|3[01]) )?)(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?= · )'
+fx = '^(  (?:(?:Turn|Error) · |  )?(?:(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (?:[1-9]|[12]\d|3[01]) )?)(?:(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d)(?=$| · (?:session: provider: |session resumed: |version: \d|(?:Gateway error|Connection lost|Offline|Rate limited|Unreadable reply) · retrying \(try \d+\)$|[\w./:-]+(?: via [^·\n]+)? · (?:\d+\.\d s|\d+m \d+s|\d+h \d+m) · (?:in \d|out \d|recovered on try \d|cancelled$|no gen ID returned|gen_)))|^(  (?:Turn|Error) · (?:(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (?:[1-9]|[12]\d|3[01]) )?)(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?= · )'
+xfx = '^(  (?:(?:Turn|Error) · |  )?(?:(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (?:[1-9]|[12]\d|3[01]) )?)(?:(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d)(?=$| · (?:session: provider: |session resumed: |version: \d|(?:Gateway error|Connection lost|Offline|Rate limited|Unreadable reply) · retrying \(try \d+\)$|[\w./:-]+(?: via [^·\n]+)? · (?:\d+\.\d s|\d+m \d+s|\d+h \d+m) · (?:in \d|out \d|recovered on try \d|cancelled$|no gen ID returned|gen_)))|^(  (?:Turn|Error) · (?:(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (?:[1-9]|[12]\d|3[01]) )?)(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?= · )'
 replace = '\1\2XXXXXXXX'
 why = "fx v0.0.20 prints Ctrl+O clocks on their own lines, in Turn and Error headers, or before a session, retry or model-call record (full_transcript_screen.zig:6398-6401,6432-6435,6524,6538@1da8221ca). A clock followed by arbitrary text, such as a meeting location, stays literal."
 source = [".prd/tui-phase6/research/transcript-tables-and-questions.md:61-64", ".prd/tui-phase6/research/transcript-tables-and-questions.md:108"]
+
+[[normalization]]
+id = "transcript-version"
+fx = '(?<=^  X{8} · version: )\d+\.\d+\.\d+$'
+xfx = '(?<=^  X{8} · version: )\d+\.\d+\.\d+(?:-\S+| \([a-z]+(?: \S+)?\))?$'
+replace = "<build>"
+attrs = "none"
+why = "The same answer to `/version` on the Ctrl+O page, where its clock stands before it: the value only, and without its colour, for the reason `panel-build` gives."
+source = ["docs/parity.md:247"]
 
 [[normalization]]
 id = "transcript-date"
@@ -177,8 +186,8 @@ source = ["docs/parity.md:107", ".prd/tui-phase6/research/transcript-tables-and-
 
 [[normalization]]
 id = "network-ms"
-fx = '^([*»] network: .* · )\d+ms$|^(  (?:<date> )?X{8} · [\w./:-]+(?: via [^·\n]+)? · )(?:\d+\.\d s|\d+m \d+s|\d+h \d+m)(?= · (?:in \d|out \d|recovered on try \d|no gen ID returned|gen_))'
-xfx = '^([*»] network: .* · )\d+ms$|^(  (?:<date> )?X{8} · [\w./:-]+(?: via [^·\n]+)? · )(?:\d+\.\d s|\d+m \d+s|\d+h \d+m)(?= · (?:in \d|out \d|recovered on try \d|no gen ID returned|gen_))'
+fx = '^([*»] network: .* · )\d+ms$|^(  (?:<date> )?X{8} · [\w./:-]+(?: via [^·\n]+)? · )(?:\d+\.\d s|\d+m \d+s|\d+h \d+m)(?= · (?:in \d|out \d|recovered on try \d|cancelled$|no gen ID returned|gen_))'
+xfx = '^([*»] network: .* · )\d+ms$|^(  (?:<date> )?X{8} · [\w./:-]+(?: via [^·\n]+)? · )(?:\d+\.\d s|\d+m \d+s|\d+h \d+m)(?= · (?:in \d|out \d|recovered on try \d|cancelled$|no gen ID returned|gen_))'
 replace = '\1\2<ms>'
 why = "A network record's last field is how long that run's request took against the fake gateway. Ctrl+O shows a settled model call after its clock (full_transcript_metadata.zig:41-48,104-121@1da8221ca). Only its duration varies. Keep model, route, tokens, attempt, generation ID and outcome."
 source = [".prd/tui-phase4/receipts/f5/README.md:38", ".prd/tui-phase6/research/transcript-tables-and-questions.md:61-64"]
@@ -777,9 +786,9 @@ kind = "unit"
 owner = "V1-RETRY"
 scenarios = ["interrupt-recovered", "interrupt-retry", "p5-lifecycle-retry"]
 snaps = ["*"]
-fx_row = '^⚠ (?:Gateway error|Connection lost) · retrying in (?:\d+s|<s>) \(try \d+\)$|^▪ Cancelled$|^  (?:<date> )?X{8} · (?:Gateway error · retrying \(try \d+\)|model-a · <ms> · in [\d,]+ · out [\d,]+ · recovered on try \d+ · no gen ID returned)$'
+fx_row = '^⚠ (?:Gateway error|Connection lost) · retrying in (?:\d+s|<s>) \(try \d+\)$|^▪ Cancelled$'
 xfx_row = '^✓ recovered · attempt \d+$|^⚠ Provider unavailable · HTTP 50[02]\b|^✗ system: the Gateway returned HTTP 50[02]: '
-why = "fx retries the request with its try count and Esc ends the wait with Cancelled (delta-v0.0.20.md:52-53). The recovered attempt appears in Ctrl+O (full_transcript_metadata.zig:118@1da8221ca). xfx still shows an inline notice or exhausts its budget."
+why = "fx retries the request with its try count and Esc ends the wait with Cancelled (delta-v0.0.20.md:52-53). xfx still shows an inline notice or exhausts its budget."
 
 [[cause]]
 id = "p6-retired-slash"
@@ -846,8 +855,8 @@ kind = "scenario"
 owner = "T-U6"
 scenarios = ["p5-transcript-diffctl"]
 snaps = ["*"]
-fx_row = '^● 1 tool call · 1 edit$|^  <wall> \(↑3 ↓80\)$'
-xfx_row = '^● 2 tool calls · 1 read · 1 edit$|^├ Read ctl\.txt$|^│  [1-3] {4}|^  X+ [A-Z]+ · Tool$|^  <wall> \(↑3 ↓120\)$'
+fx_row = '^● Edited ctl\.txt \+1/-1$|(?:^|· )<wall> \(↑3 ↓80\)$|^  1 file changed \+1 -1 · <wall> \(↑3 ↓80\)$|^$'
+xfx_row = '^● Edited a file, read a file$|^├ Read ctl\.txt$|^└ Edited ctl\.txt \+1/-1$|^● Read ctl\.txt$|^    [1-3] {4}|^    X{8}$|^  X{8} · model-a · <ms> · in 1,200 · out 40$|(?:^|· )<wall> \(↑3 ↓120\)$|^  1 file changed \+1 -1 · <wall> \(↑3 ↓120\)$|^$'
 fix = "fx's turns read `ctl.txt` first as xfx's do (`p5-transcript-diffctl-xfx.json`'s first step), so the two binaries are given the same turns"
 why = "xfx's `edit_file` refuses a file it has not read in full (docs/parity.md:158), so T-U6 gave xfx its own turns, which read `ctl.txt` before the edit, and left fx's as they were (the .cap's header): xfx's group counts a read fx's has not, shows its `Read ctl.txt` row and, on Ctrl-O, its entry and its three read rows, and its turn's summary counts the longer answer (`↓120` against fx's `↓80`). The summary row was covered by the wildcard `stream-position` until #75 deleted it, which is not where a stream stands but a different turn, so no hold makes it the same; the rows a scenario compares (the diff rows, Ctrl-O's spelling) are T-U6's `check.py` claims (.prd/tui-phase5/receipts/transcript-receipts/README.md)."
 
@@ -1061,71 +1070,14 @@ why = "fx's command tool is `shell` (`action: run`, run in the user's shell prof
 [[cause]]
 id = "session-record"
 kind = "defect"
-owner = "unowned (S1 item 2 owns the skill notices, not this record)"
+owner = "unowned (each product's own prompt and tools)"
 scenarios = ["*"]
 snaps = ["*"]
-fx_row = '^  (?:system prompt: |skills: |tools: \d+ advertised|mcp: none$)|^  more\)$|^  (?:(?:[a-z]+_[a-z_]+|shell|subagent|terminal|skill), )*(?:(?:[a-z]+_[a-z_]+|shell|subagent|terminal|skill),|\+\d+ more\))$'
-xfx_row = '^  tools: \d+ advertised|^  (?:(?:[a-z]+_[a-z_]+|shell|subagent|terminal|skill), )*(?:(?:[a-z]+_[a-z_]+|shell|subagent|terminal|skill),|\+\d+ more\))$'
-xfx = ["src/tui/shell.rs:51043"]
-fx = ["src/core/app/app_bootstrap_runtime.zig:71@c1db9191", "src/core/app/app_bootstrap_runtime.zig:90@c1db9191"]
-why = "Ctrl-O's `* session:` record: fx's has `system prompt: ready · N bytes`, `skills: loading` and 15 tools (shell, subagent, capability_search, …), xfx's 13 tools and neither line (docs/parity.md:238). The tool list's later rows are matched at any width: rows of tool names alone, each ending `,` or `+N more)` (`  write_file, shell, …, +6 more)` at 80 columns, `p5-transcript-tools`; `  edit_file, write_file, shell, subagent, capability_search,` / `  +6 more)` at 60, `p5-transcript-question`)."
-
-[[cause]]
-id = "session-record-page-bottom"
-kind = "defect"
-owner = "unowned (follows session-record)"
-scenarios = ["p5-transcript-md", "p5-transcript-md-light", "p5-modified-page-keys"]
-snaps = ["full-pgup"]
-rows = ["34-36"]
-xfx_row = '^  A list that starts at nine:$'
-xfx = ["src/tui/shell.rs:51043"]
-fx = ["src/core/app/app_bootstrap_runtime.zig:71@c1db9191", "src/core/app/app_bootstrap_runtime.zig:90@c1db9191"]
-why = "The document's head page, a page up from the tail (`full-pgup`): fx's `* session:` record is two rows taller (`system prompt:` and `skills:`, `session-record`), so the page holds two rows fewer of the answer, and xfx's ends with the blank and `A list that starts at nine:` that fx's has below its last row. Named by FULLTRANSCRIPT-RESPONSE-HEADER, whose sweep left these two rows of each pair the only ones no cause covered, at its base and at its head alike (`.prd/tui-phase5/receipts/fulltranscript-response-header/`); MODIFIED-PAGE-KEYS saw them first (its README, Sweep, round 2)."
-
-[[cause]]
-id = "transcript-page-offset"
-kind = "defect"
-owner = "unowned (follows tool-schema and session-record)"
-scenarios = ["p5-transcript-anchor", "p5-transcript-anchormid", "p5-transcript-resize", "p5-transcript-records", "p5-transcript-question"]
-snaps = ["full-*"]
-rows = ["1-2", "35-37"]
-xfx = ["src/tui/approval_view.rs:685", "src/tui/shell.rs:51043"]
-fx = ["src/core/execution/command_environment.zig:128@c1db9191", "src/core/app/app_bootstrap_runtime.zig:71@c1db9191"]
-why = "Rows only one side has push the other side's rows off a Ctrl-O page by two: fx's command entry has two argument rows xfx's `terminal` has not (`tool-schema`), so a page counted from the tail starts two rows later on fx; fx's `* session:` record has two lines xfx's has not (`session-record`), so a page counted from the top ends two rows earlier, and a record shorter than the screen leaves xfx two more blank rows. Only the two rows at each edge of the record (and the footer's blank row under it); every other row of these pages is compared, cell by cell with its styles, against the other side's document joined from its windows (.prd/tui-phase5/receipts/transcript-wrap/check.py)."
-
-[[cause]]
-id = "toolgroup-ctrlo-record-short"
-kind = "defect"
-owner = "unowned (follows tool-schema and session-record)"
-scenarios = ["p5-toolgroup-ctrlo", "p5-toolgroup-ctrlo-tc"]
-snaps = ["full-*"]
-rows = ["34-37"]
-xfx_row = '^\s*$'
-xfx = ["src/tui/approval_view.rs:685", "src/tui/shell.rs:51043"]
-fx = ["src/core/execution/command_environment.zig:128@c1db9191", "src/core/app/app_bootstrap_runtime.zig:71@c1db9191"]
-why = "TG-REDRAW's Ctrl-O pages hold the whole record, read from the top: fx's `* session:` record has two lines xfx's has not (`session-record`) and its command entry two argument rows (`tool-schema`), so xfx's record ends four rows higher and leaves rows 34-37 blank where fx's turn summary still stands. xfx's blank rows there only (`xfx_row`): no fx row and no xfx row with text is this cause's, and every other row of these pages is compared, the tool group's two rows among them (.prd/tui-phase5/receipts/toolgroup-redraw/)."
-
-[[cause]]
-id = "safe-page-edge"
-kind = "defect"
-owner = "unowned (follows tool-schema and session-record)"
-scenarios = ["p5-transcript-safe", "p5-transcript-safetab"]
-snaps = ["full", "full-pgup"]
-rows = ["1-2", "33-36"]
-xfx = ["src/tui/approval_view.rs:685", "src/tui/shell.rs:51043"]
-fx = ["src/core/execution/command_environment.zig:128@c1db9191", "src/core/app/app_bootstrap_runtime.zig:71@c1db9191"]
-why = "`transcript-page-offset` for `p5-transcript-safe` and `p5-transcript-safetab`, four rows deep: fx's `* session:` record has two lines xfx's has not (`session-record`) and its command entry two argument rows (`tool-schema`), so the tail page starts later on fx (xfx's top rows, the record's `+5 more)` and `mcp: none`, are above fx's) and the page at the top ends four rows earlier (xfx's rows 33-36, the read's heading and its two rows and the blank under them, are below fx's). The read's rows are compared on the tail page."
-
-[[cause]]
-id = "cancel-page-edge"
-kind = "defect"
-owner = "session-record and tool-schema's owners: the page offset those two causes make, closed when both are"
-scenarios = ["p5-transcript-cancel"]
-snaps = ["full"]
-rows = ["1-2"]
-xfx = ["src/tui/approval_view.rs:685", "src/tui/shell.rs:51043"]
-fx = ["src/core/execution/command_environment.zig:128@c1db9191", "src/core/app/app_bootstrap_runtime.zig:71@c1db9191"]
-why = "`transcript-page-offset` for `p5-transcript-cancel`'s Ctrl-O page, read from the tail: fx's `* session:` record has two lines xfx's has not (`session-record`) and its command entry two argument rows (`action: run`, `yield_time_ms: 30000`; `tool-schema`), so xfx's page starts at its record's `* session:` row where fx's starts lower in its record (`skills: loading`). Every other row of the page is compared. Named by T-U4, which gave the scenario xfx's own turns (.prd/tui-phase5/receipts/cancel-marker/README.md)."
+fx_row = '^    system prompt: \d+ bytes$|^    tools the model can use: \d+ \(|^    (?:(?:[a-z]+_[a-z_]+|shell|monitor|subagent|terminal|skill), )*(?:(?:[a-z]+_[a-z_]+|shell|monitor|subagent|terminal|skill),|\+\d+(?: more\))?)$|^    more\)$'
+xfx_row = '^    system prompt: \d+ bytes$|^    tools the model can use: \d+ \(|^    (?:(?:[a-z]+_[a-z_]+|shell|monitor|subagent|terminal|skill), )*(?:(?:[a-z]+_[a-z_]+|shell|monitor|subagent|terminal|skill),|\+\d+(?: more\))?)$|^    more\)$'
+xfx = ["src/tui/full_transcript.rs:156"]
+fx = ["src/core/app/app_bootstrap_runtime.zig:71@c1db9191"]
+why = "Ctrl+O's first entry says how long the system prompt is and which tools the model has: each product's own prompt, and its own tools under its own names (docs/parity.md, the tool rows). The list's later rows are matched at any width: rows of tool names alone."
 
 [[cause]]
 id = "amendment-card-after-stop"
@@ -1220,17 +1172,6 @@ whole_snap = true
 xfx = ["docs/parity.md:63"]
 fx = ["src/builtins/commands.zig:257-260@c1db9191"]
 why = "The scenario records what fx v0.0.16 prints for `fx update --help`, `fx upgrade --help` and `fx help update` -- `update` is the alias 0.0.16 gave `upgrade` (`src/builtins/commands.zig:242@481104fd`) -- so that the deferred `upgrade` row can say it (L-U4, .prd/tui-phase5/receipts/cli-ledger/README.md, whose captures are fx's alone). xfx has no `upgrade` and refuses both names as it refuses any name it has never heard of (`error: unrecognized subcommand`, exit 1; `tests/parity.rs` `every_deferred_command_and_alias_is_refused_like_an_unknown_name`), so every snap is that refusal against fx's help."
-
-[[cause]]
-id = "full-transcript-shift"
-kind = "defect"
-owner = "unowned (follows session-record and tool-schema)"
-scenarios = ["fulltranscript", "fulltranscript-notice", "links", "read-failures", "resume-tools", "timeout"]
-snaps = ["*ctrl-o*", "full*"]
-whole_snap = true
-xfx = ["src/tui/shell.rs:51043", "src/tui/approval_view.rs:685"]
-fx = ["src/core/app/app_bootstrap_runtime.zig:71@c1db9191", "src/core/execution/command_environment.zig:128@c1db9191"]
-why = "Every Ctrl-O row under fx's taller session record and its shell calls' argument rows stands lower than xfx's, so a page shows other entries; what else differs on these pages is read only once those two are fixed. Its scenarios are named rather than `fulltranscript*` since FULLTRANSCRIPT-RESPONSE-HEADER: `fulltranscript-response-split`'s tail pages show no session record and no shell call, so this cause has nothing to say of them, and as a whole-snap cause it would have hidden every row of them (at that unit's base it took all six of its full snaps)."
 
 [[cause]]
 id = "sound-max"
@@ -1489,24 +1430,47 @@ why = "Escape, then the two-character draft deleted, inside the window. fx's Bac
 # row keeps it.
 
 [[cause]]
-id = "v21-call-records"
-kind = "unit"
-owner = "V1-CALLS"
-scenarios = ["*"]
-snaps = ["*"]
-fx_row = '^  (?:(?:Turn|Error) · )?(?:<date> )?X{8}(?: · |$)|^    X{8}$|^  esc close · pgup/pgdn scroll$|^    (?:system prompt|tools the model can use|skills|MCP servers): '
-xfx_row = '^  X{23} \S+ · |^┃ full detail · ctrl\+o close · '
-why = "Ctrl+O closes with one line of keys, starts with what the session loaded and has one row per model call with its time and tokens. xfx heads each entry with a full date and has no row for a call."
+id = "v21-page-edge"
+kind = "defect"
+owner = "unowned (follows tool-schema: the two argument rows of fx's `shell`)"
+scenarios = ["fulltranscript", "p5-call-row-safe", "p5-toolgroup-ctrlo", "p5-toolgroup-ctrlo-tc", "p5-transcript-anchor", "p5-transcript-anchormid", "p5-transcript-resize", "p5-transcript-safe", "p5-transcript-safetab", "p5-transcript-tools", "resume-tools", "timeout"]
+snaps = ["full*", "*ctrl-o*"]
+rows = ["1-6", "35-39"]
+xfx = ["src/tools/terminal.rs:4"]
+fx = ["src/tools/shell/shell.zig:94@1790ba8e6"]
+why = "A Ctrl+O page holds two rows more of the record on xfx for each command on it: fx's `shell` lists `action: run` and `yield_time_ms` under its line, which xfx's `terminal` has not (`tool-schema`). So the page starts or ends that many rows elsewhere, and a record shorter than the screen leaves blank rows there. The rows at its edges only: every other row is compared."
 
 [[cause]]
-id = "v21-call-page"
-kind = "unit"
-owner = "V1-CALLS"
-scenarios = ["fulltranscript", "p5-call-row-safe", "p5-mcp-live", "p5-toolgroup-ctrlo", "p5-transcript-tools", "read-failures", "resume-tools", "search-roots", "toolrows"]
-snaps = ["full*", "*ctrl-o*", "ctrlo"]
-fx_row = '^[●▪] \S|^    \S|^  │ '
-xfx_row = '^[●▪│] |^  │ |^  <wall> \(↑'
-why = "What Ctrl+O has under a call's line: fx sets its arguments, its time and its result four columns in with no rail, writes a failed edit's whole answer on the line itself, and lists a call the model has only named (`Preparing to read a.txt`). xfx has a rail and no time there, says the row's few words on the line with the whole answer under it, and lists a call once it begins. The lines themselves read the same, so where a page holds different ones it starts at another row."
+id = "v21-page-marks"
+kind = "decision"
+owner = "V1-QA: renew or drop the approvals of v0.0.16 (T-U1-SAFE, WIDTH-DISPUTED), which lapsed on 2026-12-04"
+scenarios = ["p5-transcript-safe", "p5-transcript-diffwide2"]
+snaps = ["full*"]
+fx_row = '^    a\u202e?b|^    X$|[\U0001f3fb-\U0001f3ff]|^    L5678$|^  │     5678$'
+xfx_row = '^    a\\u\{202e\}b|^    X$|[\U0001f3fb-\U0001f3ff]'
+why = "On Ctrl+O xfx names the direction marks and the zero-width characters of a command's output, which fx hands to the terminal, and counts a skin tone after no emoji as the cells a terminal draws, where fx counts none and its row runs past the margin. Both were approved for v0.0.16 (`ctrl-o-command-marks`, `filler-modifier-count`), and an approval does not carry to a new pin."
+
+[[cause]]
+id = "v21-read-carriage-return"
+kind = "defect"
+owner = "unowned (xfx's `read_file` ends a line at its CRLF, fx's keeps the carriage return in the result)"
+scenarios = ["p5-transcript-safe", "p5-transcript-diffodd"]
+snaps = ["full*"]
+fx_row = '^    \d+    .*\\x0d$'
+xfx_row = '^    \d+    (?:crlf line|a\\u\{202e\}b.*\\u\{2067\}i)$'
+xfx = ["src/tools/read.rs:1"]
+fx = ["src/ui/full_transcript_screen.zig:10440@1790ba8e6"]
+why = "What a read returned of a line that ends in CRLF: the page shows each tool's own result."
+
+[[cause]]
+id = "v21-failed-edit-page"
+kind = "decision"
+owner = "decided for 1.0 (docs/parity.md, the full transcript): the line says the row's few words and the whole answer stands under it"
+scenarios = ["toolrows"]
+snaps = ["ctrlo"]
+fx_row = "^● Couldn't edit b\\.txt: old_string not found in file\\. |^    already applied, do not retry this edit\\.$|^    edit_file failed: |^    dy applied, do not retry this edit\\.$|^    one$"
+xfx_row = "^● Couldn't edit b\\.txt: text not found$|^    old_string: not in the file$|^    new_string: x$|^    edit_file made no change: |^  X{8} · model-a · <ms> · |^● Ran sleep 4; echo one$|^    one$|^$"
+why = "An edit whose text is not in the file. fx writes the tool's whole answer on the call's line and again under it, and not what the edit was asked to do, which it had not recorded when the edit was refused; after a resume it has it. xfx says `text not found` on the line, as the transcript's row does, then what was to be replaced by what, then the answer. That page and the two argument rows of fx's `shell` (`tool-schema`) make it start at another row."
 
 [[cause]]
 id = "v21-call-row-spelled"
@@ -1514,8 +1478,8 @@ kind = "decision"
 owner = "V1-QA: renew or drop the approvals of v0.0.16 (CALLROW-SAFE), which lapsed on 2026-12-04"
 scenarios = ["p5-call-row-safe"]
 snaps = ["*"]
-fx_row = '^[●├└] (?:Matched|Couldn.t read) '
-xfx_row = '^[●├└] (?:Matched|Couldn.t read) '
+fx_row = '^[●├└] (?:Matched|Couldn.t read) |^    Path not found: m'
+xfx_row = '^[●├└] (?:Matched|Couldn.t read) |^    Path not found: m'
 why = "xfx names every control character of a pattern or a path in its row (`p\\x1b[2Jq\\x09r`), as both products do in a command's. fx drops an escape and a tab there without a word and ends the row at a carriage return. It was approved for v0.0.16 (`call-row-raw-argument`), and an approval does not carry to a new pin."
 
 [[cause]]
@@ -1524,9 +1488,9 @@ kind = "scenario"
 owner = "V1-QA: a script that calls MCP tools as v0.0.21 names them"
 scenarios = ["p5-mcp-live", "p5-mcp-turn"]
 snaps = ["*"]
-fx_row = '^[●├└] .*(?:calls? failed|Couldn.t (?:run capability_search|use (?:Web|Fixture) to echo))|^  it failed\.$|^  <wall> \(↑'
-xfx_row = '^[●├└] .*(?:[Uu]s(?:ed|ing) (?:an )?MCP tools?|[Ss]earched skills and tools|(?:Us(?:ed|ing)|Cancelled using|Couldn.t use) (?:Web|Fixture) to echo)|^▪ Cancelled using Web to echo · |^  <wall> \(↑'
-why = "The scripted model calls `capability_search` and then `mcp_web_echo`, which xfx has. fx v0.0.21 reaches both through `toolbox`, so on fx every one of these calls fails and the turn it would have waited on ends."
+fx_row = '^[●├└] .*(?:calls? failed|Couldn.t (?:run capability_search|use (?:Web|Fixture) to echo))|^  it failed\.$|^  <wall> \(↑|^    MCP servers: web \(idle, 0 tools\)$|^    query: echo text through the web server$|^    Unsupported tool: capability_search$|^    Web to echo wasn.t in this request.s tools'
+xfx_row = '^[●├└] .*(?:[Uu]s(?:ed|ing) (?:an )?MCP tools?|[Ss]earched skills and tools|(?:Us(?:ed|ing)|Cancelled using|Couldn.t use) (?:Web|Fixture) to echo)|^▪ Cancelled using Web to echo · |^  <wall> \(↑|^    MCP servers: web \(connecting\)$|^    \{"(?:skills|server)":|^    e\)","purpose":|^    ls":1\}|^    e\}\}$'
+why = "The scripted model calls `capability_search` and then `mcp_web_echo`, which xfx has. fx v0.0.21 reaches both through `toolbox`, so on fx every one of these calls fails and the turn it would have waited on ends. Ctrl+O shows what each call returned, and that fx connects to a server when it is first used, where xfx connects at launch (decided for 1.0, docs/parity.md, the MCP client)."
 fix = "give fx a script of its own, with `toolbox` calls for the same server and tool"
 
 [[cause]]
