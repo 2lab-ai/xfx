@@ -1440,6 +1440,7 @@ impl TurnMachine {
                     detail: result.detail.to_string(),
                     outcome: result.outcome,
                     changes: None,
+                    end: Default::default(),
                 };
                 events.emit(&back).map_err(TurnError::Sink)?;
                 result
