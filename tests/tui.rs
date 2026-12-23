@@ -71,7 +71,7 @@ fn menu_on_screen(session: &Session, (rows, cols): (usize, usize), menu: &[&str]
     session.wait_until(&format!("the menu to be {menu:?} over {keys:?}"), |text| {
         Screen::painted(text, rows, cols).is_some_and(|screen| {
             screen.menu().is_some_and(|shown| shown == menu)
-                && screen.row_text(screen.hint_row()).contains(keys)
+                && screen.row_text(screen.hint_row()).trim() == keys
         })
     });
 }
@@ -81,9 +81,12 @@ fn menu_on_screen(session: &Session, (rows, cols): (usize, usize), menu: &[&str]
 const SLASH_KEYS: &str = "\u{2191}\u{2193} navigate     enter use     esc close";
 const MODEL_KEYS: &str = "\u{2191}\u{2193} navigate     tab provider     enter use     esc close";
 
-/// The same menu's with no model in it to choose
-/// (`fx-model-reask-40x120-menu-failed` v0.0.21).
-const EMPTY_MODEL_KEYS: &str = "tab provider     esc close";
+/// The same menu's while no list could be read: nothing to use and no
+/// provider to change to (`fx-model-reask-40x120-menu-failed` v0.0.21).
+const EMPTY_MODEL_KEYS: &str = "esc close";
+
+/// The same menu's over the models of one provider.
+const ONE_PROVIDER_KEYS: &str = "\u{2191}\u{2193} navigate     enter use     esc close";
 const SKILL_KEYS: &str = "\u{2191}\u{2193} navigate     tab source     enter use     esc close";
 
 /// [`on_screen`] for a notice that names a path: the notice is found
@@ -1120,7 +1123,7 @@ fn quitting_a_bash_only_session_names_the_command_that_continues_it_bash_only() 
     };
     let after = quit(&["--bash-only"], "MARKER-FIRST", 1);
     let id = sandbox.session_ids().remove(0);
-    let named = format!("Continue session with: xfx --bash-only --resume {id}");
+    let named = format!("Resume this session with:\r\nxfx --bash-only --resume {id}");
     assert!(after.contains(&named), "{after:?}");
     // The line is a command: given its own arguments, the same session goes
     // on with the one tool.
@@ -1143,7 +1146,7 @@ fn quit_before_any_prompt_names_nothing_and_keeps_no_session() {
         assert_eq!(session.wait_exit().code(), Some(0), "{quit}");
         let text = session.settled_text();
         assert!(
-            !text.contains("Continue session with"),
+            !text.contains("Resume this session with"),
             "{quit} named a session nobody asked anything in: {text:?}"
         );
         assert_eq!(sandbox.session_ids(), Vec::<String>::new(), "{quit}");
@@ -6348,8 +6351,8 @@ fn every_slash_command_is_answered_by_the_session_rather_than_by_the_model() {
     session.type_bytes(b"/version\r");
     session.wait_for("version:");
     session.type_bytes(b"/model\r");
-    // `/model`'s menu, which only it opens: its key help says `tab provider`,
-    // and -- with nothing listed to use -- no more than that and `esc close`.
+    // `/model`'s menu, which only it opens. With no list read its key help
+    // says `esc close` and no more.
     // This fake publishes no catalog, so the menu says the load failed -- and
     // the catalog request is not a turn ([`FakeGateway::catalog_requests`]).
     menu_on_screen(
@@ -6361,7 +6364,7 @@ fn every_slash_command_is_answered_by_the_session_rather_than_by_the_model() {
     // Escape takes it down; the hint row painted back is what says it settled,
     // a lone ESC being the Escape key only after 50 ms of quiet.
     session.type_bytes(&[0x1b]);
-    on_screen(&session, (24, 80), &["glm-5.2"], &["tab provider"]);
+    on_screen(&session, (24, 80), &["glm-5.2"], &["esc close"]);
     // Bare, so it opens the provider column without switching anything --
     // which still proves the name is answered by the session, and still costs
     // the provider nothing. The column's second row is the needle: no answer
@@ -6588,7 +6591,7 @@ fn a_slash_word_opens_a_menu_that_completes_without_taking_the_caret() {
         EMPTY_MODEL_KEYS,
     );
     session.type_bytes(&[0x1b]);
-    on_screen(&session, (24, 80), &["glm-5.2"], &["tab provider"]);
+    on_screen(&session, (24, 80), &["glm-5.2"], &["esc close"]);
 
     // A partial word and a Return runs the command the menu marked for it,
     // in that one Return (`input_submit_runtime.zig:1087-1089`).
@@ -11622,7 +11625,7 @@ fn the_model_menu_lists_the_daemons_models_and_a_choice_is_saved_for_the_next_la
             "  claude-fable-5[1m]   1M context",
             "  plain-model",
         ],
-        MODEL_KEYS,
+        ONE_PROVIDER_KEYS,
     );
 
     // Down to the second row and Enter: that model, applied at once.

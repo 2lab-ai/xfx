@@ -3829,10 +3829,11 @@ SUMMARY_ROW = re.compile(
 )
 
 
-# The line a session with a conversation leaves under its document on the way
-# out, naming the command that resumes it (`src/tui/shell.rs`'s `RESUME_LABEL`;
-# `.prd/tui-phase4/receipts/c5`: `Continue session with: xfx --resume <id>`).
-RESUME_HANDOFF = re.compile(r"^Continue session with: xfx --resume \S+$")
+# The two rows a session with a conversation leaves under its document on the
+# way out: a label, and the command that resumes it on a row to itself
+# (`src/tui/shell.rs`'s `RESUME_LABEL`; fx v0.0.21's `formatResumeHandoff`).
+RESUME_LABEL = "Resume this session with:"
+RESUME_HANDOFF = re.compile(r"^xfx --resume \S+$")
 
 
 def grid_row_blank(grid, row):
@@ -6482,21 +6483,21 @@ def scenario_8(run):
     # two-column indent and the dim summary row, and nothing else: a second
     # answer, a truncated one, a lost card or a band row left behind fails.
     #
-    # **And the session's own name, last** (`.prd/tui-phase4/receipts/c5`,
-    # `quit`: the band's top row erased and `Continue session with: … --resume
-    # <id>` on the row after it, upstream's `render.zig:801-802`): a session
-    # that had a conversation names itself on the way out, Ctrl-D as much as
-    # `/quit`. One row, after everything the turn left.
+    # **And the session's own name, last** (`fx-quit-40x120-quit` v0.0.21: the
+    # band erased, `Resume this session with:` on its top row and the command
+    # on the next): a session that had a conversation names itself on the way
+    # out, Ctrl-D as much as `/quit`. Two rows, after everything the turn left.
     remaining = [
         text for text in (grid.row_text(row) for row in range(grid.rows)) if text.strip()
     ]
     run.require(
-        len(remaining) == 5
+        len(remaining) == 6
         and is_welcome(remaining[0])
         and remaining[1] == RAIL + " " + ordinary_prompt
         and remaining[2] == "  answer: " + ordinary_marker
         and SUMMARY_ROW.match(remaining[3]) is not None
-        and RESUME_HANDOFF.match(remaining[4]) is not None,
+        and remaining[4] == RESUME_LABEL
+        and RESUME_HANDOFF.match(remaining[5]) is not None,
         "a completed turn left the welcome line, its card, its answer once, its summary and "
         "the session's name: %r" % (remaining,),
     )
@@ -8959,12 +8960,12 @@ def concluded_turns(home):
 
 
 def resume_handoff(trial):
-    """The id the exit's `Continue session with: xfx --resume <id>` row names, or `None`."""
+    """The id the exit's `xfx --resume <id>` row names, under its label, or `None`."""
     grid = trial.grid("left")
-    for row in range(grid.rows):
-        text = grid.row_text(row).strip()
-        if RESUME_HANDOFF.match(text):
-            return text.rsplit(" ", 1)[1]
+    rows = [grid.row_text(row).rstrip() for row in range(grid.rows)]
+    for label, command in zip(rows, rows[1:]):
+        if label == RESUME_LABEL and RESUME_HANDOFF.match(command):
+            return command.rsplit(" ", 1)[1]
     return None
 
 
@@ -8973,7 +8974,7 @@ def scenario_17b(run):
 
     The restart half of the program's behaviour list
     (`.prd/07-fx-parity-program.md` § Phase 4 close-out, Receipt). The exit
-    names the session (`receipts/c5`, `quit`: `Continue session with: xfx
+    names the session (`Resume this session with:` and, under it, `xfx
     --resume <id>`), and the command it names is the one this row runs: the
     saved turn comes back on the screen -- its card and its answer, under the
     resume notice and with no welcome line, as upstream replays one
@@ -9176,11 +9177,14 @@ def scenario_18(run):
     daemon.stop()
 
 
-# `/model`'s key help while it has a model to use (`fx-model-24x80-open`).
+# `/model`'s key help over the models of several providers, and over one's
+# (`fx-model-40x120-open` v0.0.21, and its `ModelMenu` with one tab).
 MODEL_MENU_KEYS = "\u2191\u2193 navigate     tab provider     enter use     esc close"
+ONE_PROVIDER_KEYS = "\u2191\u2193 navigate     enter use     esc close"
 
 # The catalog `fx-model-24x80-open` was captured on
-# (`scripts/fxcap/scenarios/models.json`), and what fx v0.0.20 shows of it.
+# (`scripts/fxcap/scenarios/models.json`), and what fx v0.0.21 shows of it: one
+# mark for a speed, whichever the model offers.
 GATEWAY_CATALOG = {
     "object": "list",
     "data": [
@@ -9209,8 +9213,8 @@ GATEWAY_CATALOG = {
 GATEWAY_MENU_24X80 = [
     "models   < All >",
     "",
-    "  openai/gpt-6-astra      400K context   128K output   Fast mode, Ultrafast mode",
-    "  anthropic/\u2026ude-opus-5     1M context    64K output   Fast mode",
+    "  openai/gpt-6-astra        400K context   128K output   \u26a1\ufe0e",
+    "  anthropic/claude-opus-5     1M context    64K output   \u26a1\ufe0e",
     "  fake/model-a",
     "  xai/grok-4.7",
     "",
@@ -9327,7 +9331,7 @@ def scenario_19(run):
         "an absent window is not rendered as an absence: %r" % rows,
     )
     run.require(
-        hint_text(browsed) == MODEL_MENU_KEYS,
+        hint_text(browsed) == ONE_PROVIDER_KEYS,
         "the hint row is not the menu's key help: %r" % hint_text(browsed),
     )
     # The catalog alone is a denominator with no numerator, and that is not a
@@ -9421,11 +9425,11 @@ def scenario_19(run):
 
     # --- the Gateway's catalog fills the output and speed columns too --------
     #
-    # `scripts/fxcap/scenarios/models.json`, the catalog the real fx v0.0.20 was
-    # captured on, and that capture's own rows at 24x80 (`fx-model-24x80-open`):
-    # the featured order, an id cut in its middle to leave the columns room,
-    # both numbers ending where the widest does, and nothing on a row that
-    # published nothing. The embedding model the catalog also holds is no row.
+    # `scripts/fxcap/scenarios/models.json`, the catalog the real fx was captured
+    # on, and that capture's own rows (`fx-model-40x120-open` v0.0.21): the
+    # featured order, both numbers ending where the widest does, and nothing on
+    # a row that published nothing. The embedding model the catalog also holds
+    # is no row.
     gateway = start_fixture(run, [], name="catalog-gateway", catalog=GATEWAY_CATALOG)
     trial = run.trial("browse-gateway", gateway=gateway).settled()
     from_a_known_composer(run, trial, "browse-gateway")
