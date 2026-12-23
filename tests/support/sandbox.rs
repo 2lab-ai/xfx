@@ -150,7 +150,7 @@ impl Sandbox {
     /// somewhere else" and "the prompt went nowhere" look the same.
     ///
     /// The llmux url is written into the profile the way `xfx setup llmux`
-    /// writes it, so `/setup llmux` finds this daemon rather than discovering
+    /// writes it, so `/provider llmux` finds this daemon rather than discovering
     /// whatever is on the developer's own loopback port -- which on a real
     /// machine is a live daemon and would make the test's answer depend on
     /// whether it happened to be running.
