@@ -299,7 +299,7 @@ impl Kind {
 type Colours = RefCell<HashMap<(String, bool), String>>;
 
 /// The calls of one group, in the order they started.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct ToolGroup {
     calls: Vec<Call>,
     /// The rows last handed to the transcript, or empty while the group has no
@@ -336,7 +336,7 @@ enum Stage {
     TurnOver,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Call {
     id: String,
     shown: Shown,
@@ -2308,7 +2308,7 @@ impl ToolGroup {
     }
 
     /// The group's own rows, each with how it is drawn in either mode.
-    fn block(&self, palette: Palette) -> Block {
+    pub(crate) fn block(&self, palette: Palette) -> Block {
         let other = self.lines(Palette {
             mode: match palette.mode {
                 Mode::Dark => Mode::Light,

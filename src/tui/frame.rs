@@ -271,6 +271,10 @@ pub(crate) struct Band {
     /// way to reach a grid the band did not plan.
     #[cfg(test)]
     taint: Option<fn(&mut Grid, &Geometry)>,
+    /// How many rows of the footer the frame last built writes: every one of a
+    /// whole repaint, and else each one that changed (`footerRowsWritten`,
+    /// `render_engine/terminal_diff.zig:2484@v0.0.21`). What `/stats` counts.
+    footer_rows: u64,
     /// What the document's writers had found when an update that carries them
     /// began ([`Self::save_document`]), while it is being assembled and has not
     /// been written.
@@ -281,6 +285,62 @@ pub(crate) struct Band {
     /// vector they are written into lands, none of that is true of the
     /// terminal, and this is what [`Self::restore_document`] gives back.
     saved: Option<SavedDocument>,
+}
+
+/// What this band had on a screen when it changed size: enough to tell, from
+/// where the terminal says its cursor is now, how much of the document that
+/// screen still holds ([`Band::left`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Left {
+    /// The row and column a frame left the caret at, counted from one, unless
+    /// something has moved it since.
+    caret: Option<(u16, u16)>,
+    /// The columns written on in each row of the band above the caret's.
+    above: Vec<u16>,
+    /// The rows of the screen over the band.
+    document: u16,
+}
+
+impl Left {
+    #[cfg(test)]
+    pub(crate) fn new(caret: (u16, u16), above: Vec<u16>, document: u16) -> Self {
+        Self {
+            caret: Some(caret),
+            above,
+            document,
+        }
+    }
+
+    /// How many rows over the band the screen had.
+    pub(crate) fn document(&self) -> usize {
+        usize::from(self.document)
+    }
+
+    /// Whether where the cursor is now says anything about the rows.
+    pub(crate) fn says_where(&self) -> bool {
+        self.caret.is_some()
+    }
+
+    /// Whether the caret is where the last frame put it.
+    pub(crate) fn still_at(&self, cursor: (u16, u16)) -> bool {
+        self.caret == Some(cursor)
+    }
+
+    /// How many rows are over the band on a screen that is `cols` wide now and
+    /// says that its cursor is on `row`: the ones over that row, less the
+    /// band's own, each run on over as many as it needs. `None` when the caret
+    /// was not where a frame left it.
+    pub(crate) fn over_the_band(&self, row: u16, cols: u16) -> Option<usize> {
+        let cols = cols.max(1);
+        let (_, column) = self.caret?;
+        let band: usize = self
+            .above
+            .iter()
+            .map(|filled| usize::from(filled.div_ceil(cols).max(1)))
+            .sum::<usize>()
+            + usize::from(column.saturating_sub(1) / cols);
+        Some(usize::from(row.saturating_sub(1)).saturating_sub(band))
+    }
 }
 
 /// The band's record of the screen as [`Band::save_document`] found it: exactly
@@ -413,6 +473,7 @@ impl Band {
             tamper: None,
             #[cfg(test)]
             taint: None,
+            footer_rows: 0,
             saved: None,
         }
     }
@@ -921,6 +982,24 @@ impl Band {
         self.shown_title = None;
     }
 
+    /// What is on the screen, asked before a new size makes it unknown.
+    pub(crate) fn left(&self) -> Left {
+        let Some(top) = self.painted.filter(|_| !self.damaged) else {
+            return Left::default();
+        };
+        let caret = self
+            .caret
+            .filter(|(row, _)| *row >= top)
+            .map(|(row, cells)| (row, cells.saturating_add(1)));
+        Left {
+            caret,
+            above: caret.map_or(Vec::new(), |(row, _)| {
+                (top..row).map(|line| self.shadow.filled(line)).collect()
+            }),
+            document: top.saturating_sub(1),
+        }
+    }
+
     /// Forces the next [`commit`](Self::commit) to be a real write, and
     /// nothing else [`invalidate`](Self::invalidate) also resets.
     ///
@@ -1236,6 +1315,10 @@ impl Band {
         //   makes the sizes agree and `commit` is the primary plane's emitter.
         //   They are kept so that the day either stops holding, the diff falls
         //   back instead of skipping rows whose equality nothing proves.
+        self.footer_rows = geometry
+            .footer()
+            .filter(|line| self.damaged || self.shadow.differs(*line, &self.target))
+            .count() as u64;
         let first_row = if !self.damaged
             && matches!(self.showing, super::shell::ScreenOwner::Primary)
             && self.shadow.rows() == geometry.rows
@@ -1312,6 +1395,11 @@ impl Band {
         )
         .map_err(Emit::rejected)?;
         Ok(Built::Frame)
+    }
+
+    /// See [`Self::footer_rows`], for the frame last built.
+    pub(crate) fn footer_rows(&self) -> u64 {
+        self.footer_rows
     }
 
     /// The frame [`Self::build_frame`] left in the band's buffer.
@@ -2084,6 +2172,71 @@ impl Band {
         // The vector left the caret where its last step put it, which is not
         // where any frame left it: the next frame owes a `CUP`.
         self.caret = None;
+        Ok(())
+    }
+
+    /// Blanks a screen that has changed size, for the document's rows to be
+    /// written on it again. The first `foreign` rows go into the scrollback
+    /// they came out of ([`super::transcript::Again::foreign`]).
+    ///
+    /// Row by row: tmux puts a screen that is erased whole into its history
+    /// (`scroll-on-clear`), and every row of this one is about to be written
+    /// again.
+    pub(crate) fn start_again(
+        &mut self,
+        out: &mut impl Sink,
+        foreign: u16,
+        geometry: &Geometry,
+    ) -> Result<(), Emit> {
+        let rows = geometry.rows;
+        self.shadow.resize(rows, geometry.cols);
+        self.target.resize(rows, geometry.cols);
+        self.caret = None;
+        let seed = self
+            .seed(check::PlaneKind::Primary, geometry)
+            .map_err(Emit::rejected)?;
+        let mut script = check::Script::new(geometry);
+        self.buffer.clear();
+        for _ in 0..foreign {
+            scroll_one(&mut self.buffer, geometry);
+            script.scroll();
+        }
+        for line in 1..=rows {
+            cup(&mut self.buffer, line, 1);
+            self.buffer.extend_from_slice(ERASE_LINE.as_bytes());
+            script.erase(line);
+        }
+        #[cfg(test)]
+        if let Some(tamper) = self.tamper {
+            tamper(&mut self.buffer);
+        }
+        check::preflight(
+            &seed,
+            &self.buffer,
+            &check::Declared::new(
+                check::Intent::Document {
+                    script: &script,
+                    caret: Some((rows, 1)),
+                    cursor_visible: None,
+                    title: self.shown_title.as_deref(),
+                },
+                check::Footprint::new(
+                    check::PlaneKind::Primary,
+                    vec![
+                        check::Seg::Scroll {
+                            rows: u32::from(foreign),
+                        },
+                        check::Seg::Erase(1..=rows),
+                    ],
+                ),
+            ),
+        )
+        .map_err(Emit::rejected)?;
+        out.emit(&self.buffer)?;
+        self.painted = None;
+        self.painted_on = None;
+        self.document_bottom = None;
+        self.damaged = false;
         Ok(())
     }
 

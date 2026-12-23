@@ -544,6 +544,19 @@ impl Grid {
         self.cells.get(span.start + usize::from(column - 1))
     }
 
+    /// How many columns of row `line` have been written on.
+    pub(crate) fn filled(&self, line: u16) -> u16 {
+        self.span(line).map_or(0, |span| {
+            u16::try_from(filled(&self.cells[span])).unwrap_or(u16::MAX)
+        })
+    }
+
+    /// Whether row `line` holds other cells here than in `other`.
+    pub(crate) fn differs(&self, line: u16, other: &Grid) -> bool {
+        let cells = |grid: &Grid| grid.span(line).map(|span| grid.cells[span].to_vec());
+        cells(self) != cells(other)
+    }
+
     /// Blanks one row, as `EL` from its first column does.
     pub(crate) fn erase_row(&mut self, line: u16) {
         let Some(span) = self.span(line) else {

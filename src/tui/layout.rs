@@ -161,6 +161,12 @@ impl Geometry {
         }
     }
 
+    /// The rows that are the footer's: the band but for what stands at its top
+    /// in the document's place ([`Self::previewed`]).
+    pub(crate) fn footer(&self) -> std::ops::RangeInclusive<u16> {
+        self.band_top() + self.preview..=self.hint
+    }
+
     /// The most rows [`Self::previewed`] has room for.
     pub(crate) fn preview_room(&self) -> u16 {
         let anchored = self.floated(u32::MAX);

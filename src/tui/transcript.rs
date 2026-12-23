@@ -5,10 +5,11 @@
 //! there **once** -- scrolled in with a literal newline so that when it leaves
 //! the top of the screen it is in the terminal's native scrollback, where the
 //! user's wheel and the user's `less` can still reach it, and where it stays
-//! after xfx exits. Nothing here ever rewrites one -- **including on a
-//! resize**: a terminal that changed size re-wrapped its own document by rules
-//! xfx does not model, and the one text this module still holds is the
-//! unfinished line ([`Transcript::resize_unfinished`]).
+//! after xfx exits. Nothing here rewrites one but a **resize**: a terminal that
+//! changed size re-wrapped the rows it had by rules xfx does not model, so the
+//! ones still on its screen are laid out again at the new width and written over
+//! them, from the lines kept for exactly that ([`written`]). What has scrolled
+//! off is left as it is.
 //!
 //! That is what the state here is for. A stream of text does not arrive one
 //! finished line at a time: a delta can be three characters that lengthen a row
@@ -19,8 +20,8 @@
 //! grew without wrapping scrolls nothing and is simply written again a little
 //! longer.
 //!
-//! Once a line is finished it is gone from here. There is nothing to remember
-//! about it, because nothing will ever repaint it.
+//! Once a line is finished nothing here writes over it. It is remembered for a
+//! screen of another size, and for nothing else.
 //!
 //! # Text is held as text until it lands
 //!
@@ -50,6 +51,11 @@ use super::notice::Tone;
 use super::prose::{self, Continuation, Opening, ProseRow};
 use super::theme::{DocumentRow, Mode, Palette, Redraw};
 use super::wrap;
+
+mod written;
+
+pub(crate) use written::{run_on, Laid, Layout, View};
+use written::{Open, Written};
 
 /// What a text *is*, which is what decides the colour the document row carrying
 /// it is written in.
@@ -518,6 +524,7 @@ impl Gutter {
 /// the stream is gone by the time the rows are measured. Nothing here knows how
 /// wide the screen is; that question is asked once, at the moment the terminal
 /// is offered the rows ([`Transcript::emit_front`]).
+#[derive(Clone)]
 enum Op {
     /// This text arrived, and what it is. Never empty: an operation that adds
     /// no bytes would ask the terminal for nothing and is not queued at all.
@@ -550,6 +557,9 @@ enum Op {
     /// Lines from here on are rows of this kind ([`Transcript::queue_kind`]).
     /// Queued only at a line boundary, like a gutter.
     Kind(DocumentRow),
+    /// The lines from here to the `None` are what this layout makes, or the
+    /// open block is ([`Transcript::queue_layout`]).
+    Layout(Option<Layout>),
 }
 
 /// The unfinished line, what the screen already shows of it, and the text that
@@ -670,6 +680,11 @@ pub(crate) struct Transcript {
     /// is on the terminal, and a vector the screen refused must leave them
     /// owed exactly as a refused append always did ([`Landed::None`]).
     staged: Option<Staged>,
+    /// What the terminal has been given, for a screen of another size
+    /// ([`Self::lay_again`]).
+    written: Written,
+    /// The mode the session was in at the last write.
+    mode: Mode,
     /// The long rows the last write of a block cut, and the ones this write
     /// has cut so far, each with the width it was cut for and what it was cut
     /// to ([`Self::cut_for_screen`]).
@@ -717,6 +732,25 @@ impl KeptRow {
     }
 }
 
+/// How much of the document a screen still had when its size had changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Held {
+    /// This many of the terminal's rows, as it has them now: it was asked.
+    Measured(usize),
+    /// This many rows as they were written, on a screen that has `grown` by so
+    /// many, and what the terminal did with them is not known.
+    Written { rows: usize, grown: usize },
+}
+
+/// What a screen of another size is given ([`Transcript::lay_again`]).
+pub(crate) struct Again {
+    /// How many rows at the top of the screen are not the document's: what was
+    /// in the scrollback over it, which a terminal that grows gives back.
+    pub(crate) foreign: usize,
+    /// The document's rows, for an erased screen.
+    pub(crate) append: Append,
+}
+
 /// The committed state [`Transcript::stage`] saved, and the operations taken
 /// off the queue since, oldest first.
 ///
@@ -761,6 +795,8 @@ impl Transcript {
             kept: false,
             block_open: false,
             staged: None,
+            written: Written::new(),
+            mode: Mode::Dark,
             kept_rows: RefCell::default(),
             #[cfg(test)]
             cut_long: std::cell::Cell::new(0),
@@ -1126,6 +1162,7 @@ impl Transcript {
         emit: impl FnOnce(&Append) -> Landed<E>,
     ) -> Option<Result<(), E>> {
         let prepared = self.prepare_front(palette)?;
+        self.mode = palette.mode;
         if prepared.append.is_nothing() {
             self.commit(prepared);
             return Some(Ok(()));
@@ -1173,7 +1210,7 @@ impl Transcript {
             Op::Block(rows, kinds, redraws, painted) => {
                 Some(self.prepare_block(rows, kinds, redraws, *painted, palette))
             }
-            Op::Anchor => Some(self.unchanged(Append::nothing())),
+            Op::Anchor | Op::Layout(_) => Some(self.unchanged(Append::nothing())),
             Op::TakeBack => {
                 let gone = self.since_anchor.unwrap_or(0);
                 Some(self.unchanged(Append {
@@ -1455,9 +1492,12 @@ impl Transcript {
     /// frame is being assembled ([`Self::stage`]), so a frame that never lands
     /// can put it back.
     fn take_front(&mut self) {
-        let taken = self.queue.pop_front();
-        if let (Some(staged), Some(op)) = (&mut self.staged, taken) {
-            staged.taken.push(op);
+        let Some(op) = self.queue.pop_front() else {
+            return;
+        };
+        match &mut self.staged {
+            Some(staged) => staged.taken.push(op),
+            None => self.written.take(op, self.cols, self.mode, self.kept),
         }
     }
 
@@ -1490,9 +1530,12 @@ impl Transcript {
     }
 
     /// The vector the staged operations were written into landed: they are
-    /// the terminal's, and nothing is kept.
+    /// the terminal's, and are remembered as such.
     pub(crate) fn settle(&mut self) {
-        self.staged = None;
+        let taken = self.staged.take().map(|staged| staged.taken);
+        for op in taken.into_iter().flatten() {
+            self.written.take(op, self.cols, self.mode, self.kept);
+        }
     }
 
     /// The vector did not land, so none of its rows is on the terminal: the
@@ -1517,15 +1560,97 @@ impl Transcript {
         }
     }
 
+    /// Queues that what is written until the next call, or the block that is
+    /// open, is what `layout` makes of it at this width, for a screen of
+    /// another ([`Self::lay_again`]). `None` ends it.
+    pub(crate) fn queue_layout(&mut self, layout: Option<Layout>) {
+        self.queue.push_back(Op::Layout(layout));
+    }
+
+    /// The document for a screen of another size: what was on the old one --
+    /// its last rows, as `held` says -- laid out at `to`, everything queued
+    /// with it, and at least `room` rows of it where there are that many.
+    ///
+    /// Inside a staged frame, whose rows these are: the queue is taken as if
+    /// it had been written, up to a half answer taken back, which the next
+    /// write decides on its own.
+    pub(crate) fn lay_again(&mut self, held: Held, from: View, to: View, room: usize) -> Again {
+        let before = self.written.rows(from);
+        let mut written = self.written.clone();
+        while !matches!(self.queue.front(), None | Some(Op::TakeBack)) {
+            if let (Some(op), Some(staged)) = (self.queue.pop_front(), &mut self.staged) {
+                written.take(op.clone(), to.cols, to.palette.mode, self.kept);
+                staged.taken.push(op);
+            }
+        }
+        self.mode = to.palette.mode;
+        let mut after = written.rows(to);
+        // The first row of `before` that was still on the old screen, and the
+        // rows over the document that were on it too.
+        let (first, foreign) = match held {
+            // The rows a terminal gives back to a taller screen are let go
+            // again rather than written over, whether it gave any or not.
+            Held::Written { rows, grown } => (
+                before.len().saturating_sub(rows),
+                if written.whole() && rows >= before.len() {
+                    grown
+                } else {
+                    0
+                },
+            ),
+            Held::Measured(rows) => {
+                let mut left = rows;
+                let mut first = before.len();
+                while left > 0 && first > 0 {
+                    first -= 1;
+                    left = left.saturating_sub(run_on(&before[first].laid.text, to.cols));
+                }
+                (first, if written.whole() { left } else { 0 })
+            }
+        };
+        let first = self.written.find(&before, first, &after, from, to);
+        let since_anchor = written.since_anchor(&after);
+        let Open {
+            mut text,
+            mut roles,
+            mut rows,
+            block,
+            gutter,
+            kind,
+        } = written.open_line(to);
+        self.gutter = gutter;
+        self.block_frozen = 0;
+        if block {
+            (self.block_frozen, rows) = freeze_block(0, rows);
+        } else if let Some(gutter) = freeze(
+            &mut text,
+            &mut roles,
+            &mut rows,
+            inner(to.cols, gutter),
+            gutter,
+        ) {
+            self.gutter = gutter;
+        }
+        (self.tail, self.roles, self.painted) = (text, roles, rows);
+        (self.block, self.kind, self.since_anchor) = (block, kind, since_anchor);
+        let rows = after.split_off(first.min(after.len().saturating_sub(room)));
+        Again {
+            foreign,
+            append: Append {
+                scroll: rows.len(),
+                kinds: rows.iter().map(|row| row.laid.kind).collect(),
+                redraws: rows.iter().map(|row| row.laid.redraw.clone()).collect(),
+                rows: rows.into_iter().map(|row| row.laid.text).collect(),
+                release: 0,
+            },
+        }
+    }
+
     /// Re-wraps the unfinished line for a screen that changed width.
     ///
-    /// **The only thing on this side of the divider a resize may touch**, and
-    /// the boundary is what the whole module is built on. Every finished line
-    /// was written into the terminal's own document once and is in its native
-    /// scrollback now, where the terminal re-wrapped it by rules xfx does not
-    /// model and no repaint of this phase's could reach it. The tail is the one
-    /// text still held here, and the rows it occupies are what the **next**
-    /// append measures its scroll against: left at the old width
+    /// The rows it occupies are what the **next** append measures its scroll
+    /// against, until the screen has been written again
+    /// ([`Self::lay_again`]): left at the old width
     /// they would be too few after a narrowing -- the renderer would treat rows
     /// nobody painted as settled, which is the silent loss this path counts in
     /// `usize` to avoid -- and too many after a widening, which scrolls a row

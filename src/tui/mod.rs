@@ -500,9 +500,11 @@ fn hold(
     } else {
         probe::STARTUP_BODY_ROWS
     };
+    let answered_where = std::cell::Cell::new(false);
     let screen = settle_screen(
         || {
             let reply = cursor.read_reply(ask_background, Instant::now() + probe::DEADLINE)?;
+            answered_where.set(reply.is_some());
             let (rows, columns) = term::window_size();
             let cursor_row = reply.map(|(row, column)| probe::start_row(row, column, rows));
             Ok(Screen {
@@ -572,6 +574,9 @@ fn hold(
         colorterm.as_deref(),
         term_program.as_deref(),
     ));
+    if answered_where.get() {
+        shell.answers_where_the_cursor_is();
+    }
     open(&mut shell, config, replay, goal);
     if let Some(session) = elsewhere {
         shell.ask_folder(session);
@@ -929,6 +934,7 @@ mod provider_picker;
 mod question;
 mod recall;
 mod render_request;
+mod resized;
 mod retry;
 mod router;
 mod rule_confirm;

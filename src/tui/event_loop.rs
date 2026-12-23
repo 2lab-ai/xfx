@@ -1042,15 +1042,16 @@ fn resolve_resize(
 /// is a scroll, and what it pushes into native scrollback at coordinates that
 /// mean nothing can never be taken back.
 fn resolve_resize_on_exit(shell: &mut Shell, band: &mut Band, size: impl FnOnce() -> (u16, u16)) {
-    if !shell.render.force_resize() {
-        return;
+    if shell.render.force_resize() {
+        adopt_resize(shell, band, size);
     }
-    adopt_resize(shell, band, size);
+    shell.waits_for_no_cursor();
 }
 
 /// Measures the screen and re-solves the band from it.
 fn adopt_resize(shell: &mut Shell, band: &mut Band, size: impl FnOnce() -> (u16, u16)) {
     let (rows, cols) = size();
+    let (left, primary) = (band.left(), !band.on_alternate());
     let resized = shell.resize(rows, cols);
     // `/stats`'s `debounced_resizes`: one burst, answered once, at a size that
     // is really new -- whether or not a band fits on it, because the screen
@@ -1058,12 +1059,17 @@ fn adopt_resize(shell: &mut Shell, band: &mut Band, size: impl FnOnce() -> (u16,
     if !matches!(resized, Resize::Unchanged) {
         shell.metrics.debounced_resizes += 1;
     }
-    if let Resize::Repaint(geometry) = resized {
+    match resized {
         // A terminal that changed size re-wrapped its own document by rules xfx
         // does not model, so every cell the shadow describes is a claim about a
         // screen that no longer exists.
-        band.invalidate(geometry.rows, geometry.cols);
-        shell.damage_told();
+        Resize::Repaint(geometry) => {
+            band.invalidate(geometry.rows, geometry.cols);
+            shell.damage_told();
+            shell.screen_left(left, primary);
+        }
+        Resize::Unchanged => shell.screen_came_back(left, primary),
+        Resize::TooSmall => {}
     }
 }
 
@@ -1172,6 +1178,25 @@ fn commit_frame_led(
                     shell.restore_theme_query();
                     Ok(())
                 }
+            };
+        }
+    }
+    // Where the cursor is, for the document of a screen that changed size
+    // ([`super::resized`]): above the exits for the reason the theme query is,
+    // and disposed of as it is, but for a prefix, which is asked again.
+    if !band.on_alternate() && shell.asks_where_the_cursor_is(now) {
+        let query = super::probe::QUERY.as_bytes();
+        if let Err(emit) = check_cursor_query(query)
+            .map_err(Emit::rejected)
+            .and_then(|()| out.emit(query))
+        {
+            shell.cursor_query_refused();
+            if matches!(emit, Emit::Partial { .. }) {
+                return recover_tear(emit, failures, now, "cursor query", || write_cleanup(out));
+            }
+            return match disposed(emit, failures, now) {
+                Some(fatal) => Err(fatal),
+                None => Ok(()),
             };
         }
     }
@@ -1751,6 +1776,20 @@ fn check_theme_query(bytes: &[u8], on_alternate: bool) -> io::Result<()> {
     Ok(())
 }
 
+/// [`check_theme_query`], for the question where the cursor is.
+fn check_cursor_query(bytes: &[u8]) -> io::Result<()> {
+    let plane = super::check::PlaneKind::Primary;
+    super::check::preflight(
+        &super::check::TerminalModel::seed_modes(1, 1, super::check::ModeSet::fresh(), 0, plane),
+        bytes,
+        &super::check::Declared::new(
+            super::check::Intent::Queries(&[super::check::QueryId::CursorPosition]),
+            super::check::Footprint::none(plane),
+        ),
+    )?;
+    Ok(())
+}
+
 /// The band's own frame on the **primary** plane: the rows the session wants
 /// under the document, and nothing else.
 ///
@@ -1796,6 +1835,8 @@ struct BandAttempt {
     /// attempt could be handed back, because the tick that lands it is the one
     /// `/stats` counts.
     damaged: bool,
+    /// How many rows of the footer it writes ([`Band::footer_rows`]).
+    footer: u64,
     /// The rows and caret it was built from, which are what a recovery from a
     /// tear rebuilds ([`Band::recover_primary`]).
     rows: Vec<String>,
@@ -1875,6 +1916,7 @@ fn prepare_band(
         Ok(built) => Ok(Prepared::Ready(BandAttempt {
             attempt,
             damaged,
+            footer: band.footer_rows(),
             rows,
             cursor,
             built,
@@ -1917,6 +1959,9 @@ fn landed_band(shell: &mut Shell, failures: &mut FrameFailures, ready: &BandAtte
     // it, so a screen that refused three times is still one repaint.
     if ready.damaged {
         shell.metrics.redraws += 1;
+    }
+    if ready.built == Built::Frame {
+        shell.metrics.footer_updates += ready.footer;
     }
     // Only a frame that actually went out re-verifies the screen. An unchanged
     // frame wrote nothing -- on an ordinary tick that is fine, the screen
@@ -2005,12 +2050,13 @@ fn write_cleanup(out: &mut impl Sink) -> Result<(), Emit> {
 }
 
 /// Whether this tick owes the document anything that writes: a resume's
-/// reset, a recolour, a collapse, rows a grown band must carry off, or an
+/// reset, the rows a screen of another size had, a recolour, a collapse, rows a grown band must carry off, or an
 /// operation the transcript has queued. Asked before an update is assembled,
 /// so a tick that owes none of them -- most ticks -- saves nothing and writes
 /// the band alone.
 fn owes_document_write(shell: &Shell, band: &Band) -> bool {
     shell.owes_wipe()
+        || shell.owes_again()
         || shell.owes_retint()
         || shell.owes_collapse()
         || shell.owes_document()
@@ -2115,6 +2161,18 @@ fn commit_primary(
             };
         }
         shell.wiped();
+    }
+    // The document on a screen that changed size, which is blanked for it: what
+    // was on the old one, at this width, so that no row of that one stays.
+    if shell.owes_again() {
+        if let Err(emit) = lay_document_again(shell, band, &mut assembly) {
+            shell.unstage_document(staged);
+            band.restore_document();
+            return match disposed(emit, failures, now) {
+                Some(fatal) => Err(fatal),
+                None => Ok(false),
+            };
+        }
     }
     let wiped = assembly.0.len() > BEGIN_FRAME.len();
     let mut recoloured = assembly.0.len();
@@ -2460,6 +2518,19 @@ fn write_append(
     Ok(reached.saturating_sub(u32::from(released)))
 }
 
+/// The rows [`Shell::lay_again`] gives, on a screen blanked for them. The ones
+/// that have no room go into the scrollback, as an append's do.
+fn lay_document_again(shell: &mut Shell, band: &mut Band, out: &mut impl Sink) -> Result<(), Emit> {
+    let Some((foreign, append)) = shell.lay_again() else {
+        return Ok(());
+    };
+    let geometry = shell.geometry;
+    band.start_again(out, foreign, &geometry)?;
+    let rows = write_append(band, out, &append, &geometry, 0)?;
+    shell.document_landed(rows);
+    Ok(())
+}
+
 /// Writes the open block's next rewrite when it only gives rows back and the
 /// band is about to grow over the document: under a band of the smallest size,
 /// since the one on the screen still sits right below those rows. Anything
@@ -2709,6 +2780,7 @@ fn paint_alternate(
             match out.emit(frame.bytes()) {
                 Ok(()) => {
                     band.frame_landed(&frame, &shell.geometry, cursor);
+                    shell.metrics.footer_updates += shell.geometry.footer().count() as u64;
                     debug_assert!(!band.on_alternate());
                     // The band on the primary plane is now exactly what this
                     // frame painted, so whatever asked for a frame has had one
@@ -8833,6 +8905,42 @@ mod tests {
     }
 
     #[test]
+    fn stats_counts_the_footers_rows_a_frame_wrote_and_the_pieces_of_a_reply() {
+        let mut shell = shell();
+        let mut band = Band::new();
+        let mut failures = FrameFailures::default();
+        let mut out = screen();
+        counted_tick(&mut shell, &mut band, &mut out, &mut failures).expect("the first frame");
+        let footer = shell.geometry.footer().count() as u64;
+        assert_eq!(shell.metrics.footer_updates, footer, "a whole repaint");
+        // One row changed: the composer's.
+        shell.route_bytes(b"x");
+        counted_tick(&mut shell, &mut band, &mut out, &mut failures).expect("a key's frame");
+        assert_eq!(shell.metrics.footer_updates, footer + 1);
+        // A frame the terminal refused wrote none, and one with nothing to say
+        // is no frame.
+        shell.route_bytes(b"y");
+        out.refusals = 1;
+        for _ in 0..3 {
+            counted_tick(&mut shell, &mut band, &mut out, &mut failures).expect("the frame owed");
+        }
+        assert_eq!(shell.metrics.footer_updates, footer + 2);
+
+        assert_eq!(shell.metrics.stream_chunks, 0);
+        shell.start_turn();
+        shell.apply(UiEvent::Delta(
+            "One.\n\n```\ncode\n```\n\n| a |\n| --- |\n| b |\n\n---\n\n".to_string(),
+        ));
+        shell.flush_paced();
+        let live = shell.metrics.stream_chunks;
+        assert!(live >= 4, "text, a panel, a table and a rule: {live}");
+        // A session read back is not a reply that came.
+        shell.hydrate(one_saved_turn(), true);
+        shell.flush_paced();
+        assert_eq!(shell.metrics.stream_chunks, live);
+    }
+
+    #[test]
     fn stats_counts_a_burst_of_winches_as_one_resize_and_a_no_change_as_none() {
         let mut shell = shell();
         let mut band = Band::new();
@@ -10412,12 +10520,27 @@ mod tests {
                     }
                 }
             }
-            for line in &mut self.lines {
-                line.truncate(cols);
+            // A row that is too long runs on over the next, as in every
+            // terminal that keeps what it cannot show, and pushes what is over
+            // it off the top.
+            let mut lines = Vec::new();
+            for (row, line) in self.lines.drain(..).enumerate() {
+                if row == self.row {
+                    self.row = lines.len() + self.col / cols;
+                    self.col %= cols;
+                }
+                match line.len() {
+                    0 => lines.push(line),
+                    _ => lines.extend(line.chunks(cols).map(<[char]>::to_vec)),
+                }
             }
+            for line in lines.drain(..lines.len() - rows) {
+                self.history.push(line.into_iter().collect());
+                self.row = self.row.saturating_sub(1);
+            }
+            self.lines = lines;
             self.rows = rows;
             self.cols = cols;
-            self.col = self.col.min(cols - 1);
         }
 
         /// The history and then the screen, each row as its text.
@@ -11017,6 +11140,267 @@ mod tests {
         let at = screen.iter().position(|row| row == "  Stop here mi");
         let at = at.unwrap_or_else(|| panic!("the line went: {screen:#?}"));
         assert!(screen[at + 2].contains("Cancelled"), "{screen:#?}");
+    }
+
+    /// What is on the screen while its size changes.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Over {
+        Nothing,
+        /// An answer that has stopped inside a line.
+        Stream,
+        Menu,
+        Question,
+        Approval,
+    }
+
+    /// A session on a screen of this size with everything a document is made
+    /// of in it, and `over`.
+    fn with_a_document(rows: u16, cols: u16, over: Over) -> Streamed {
+        let mut it = Streamed::new(rows, cols);
+        it.stream(STREAMED, usize::MAX);
+        for id in ["1", "2"] {
+            it.shell.apply(UiEvent::ToolStart {
+                call_id: id.to_string(),
+                tool: "terminal".to_string(),
+                shown: crate::tools::terminal::TERMINAL.shown(&serde_json::json!({
+                    "action": "exec",
+                    "command": format!("printf '{}' | wc -c", id.repeat(70)),
+                })),
+            });
+            it.shell.apply(UiEvent::ToolResult {
+                call_id: id.to_string(),
+                tool: "terminal".to_string(),
+                ok: id == "1",
+                detail: String::new(),
+                outcome: crate::tools::Outcome::Exited(i32::from(id != "1")),
+                changes: None,
+                file: None,
+            });
+        }
+        it.frame();
+        it.stream(
+            "\n\nAnd what it comes to, in more words than one row of a narrow screen has \
+                   room for.\n\n",
+            usize::MAX,
+        );
+        match over {
+            Over::Stream => it.stream("It goes on, and has not come to the end of this line", 5),
+            Over::Question => {
+                it.shell
+                    .apply(UiEvent::Question(super::super::question::QuestionRequest {
+                        id: super::super::question::QuestionId(1),
+                        entries: vec![crate::tools::question::QuestionEntry {
+                            question: "Which of the two is it to be, the first or the second one?"
+                                .to_string(),
+                            options: ["The first", "The second"]
+                                .map(|label| crate::tools::question::QuestionOption {
+                                    label: label.to_string(),
+                                    description: None,
+                                })
+                                .to_vec(),
+                        }],
+                    }))
+            }
+            Over::Approval => it.shell.apply(asked_inline()),
+            Over::Nothing | Over::Menu => {
+                it.shell.apply(UiEvent::TurnEnded { failure: None });
+                if over == Over::Menu {
+                    it.shell.route_bytes(b"/");
+                }
+            }
+        }
+        for _ in 0..3 {
+            it.frame();
+        }
+        it
+    }
+
+    impl Streamed {
+        /// Its window becomes this one. The terminal says where its cursor is
+        /// when it is asked.
+        fn resize(&mut self, rows: u16, cols: u16) {
+            self.terminal.resize(rows, cols);
+            adopt_resize(&mut self.shell, &mut self.band, || (rows, cols));
+            self.answer();
+            self.frame();
+        }
+
+        fn answer(&mut self) {
+            let asked = self.out.written.len();
+            self.frame();
+            if self.out.written[asked..].ends_with(b"\x1b[6n") {
+                let (row, col) = (self.terminal.row + 1, self.terminal.col + 1);
+                self.shell
+                    .route_bytes(format!("\x1b[{row};{col}R").as_bytes());
+            }
+        }
+    }
+
+    #[test]
+    fn a_screen_of_another_size_holds_what_one_of_that_size_from_the_start_does() {
+        // Every row: none that was painted for the old width, and none short of
+        // what a document laid out for this one shows.
+        for over in [
+            Over::Nothing,
+            Over::Stream,
+            Over::Menu,
+            Over::Question,
+            Over::Approval,
+        ] {
+            for (rows, cols) in [(24, 50), (24, 120), (14, 80), (45, 80), (16, 44), (60, 130)] {
+                let wanted = with_a_document(rows, cols, over).screen();
+                for says in [true, false] {
+                    let mut it = with_a_document(24, 80, over);
+                    it.shell.says_cursor = says;
+                    it.resize(rows, cols);
+                    assert_eq!(it.screen(), wanted, "{over:?} {rows}x{cols}, {says}");
+                    // And back: what the smaller screen had is not all it has.
+                    it.resize(24, 80);
+                    assert_eq!(
+                        it.screen(),
+                        with_a_document(24, 80, over).screen(),
+                        "{over:?} back from {rows}x{cols}, {says}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// `count` numbered paragraphs, each of two rows at eighty columns.
+    fn numbered(count: usize) -> String {
+        (1..=count)
+            .map(|n| format!("L{n:02} {}\n\n", "of the words of this line ".repeat(4)))
+            .collect()
+    }
+
+    /// The numbers of the paragraphs that are not on `terminal` or over it, and
+    /// of the ones that are there more than once.
+    fn lost_and_twice(terminal: &Terminal, count: usize) -> (Vec<usize>, Vec<usize>) {
+        let all = terminal.everything();
+        let times = |n: usize| {
+            let head = format!("  L{n:02} ");
+            all.iter().filter(|row| row.starts_with(&head)).count()
+        };
+        (
+            (1..=count).filter(|n| times(*n) == 0).collect(),
+            (1..=count).filter(|n| times(*n) > 1).collect(),
+        )
+    }
+
+    #[test]
+    fn no_size_a_window_goes_through_loses_a_line_of_the_document() {
+        let down_and_up: Vec<(u16, u16)> = (14..24).rev().chain(15..=24).map(|r| (r, 80)).collect();
+        for (what, sizes) in [
+            ("a row at a time", down_and_up),
+            ("shorter", vec![(12, 80), (24, 80), (18, 80)]),
+            ("taller", vec![(40, 80), (24, 80), (50, 80), (24, 80)]),
+            ("narrower", vec![(24, 60), (24, 40), (24, 80)]),
+            ("wider", vec![(24, 120), (24, 80), (30, 100)]),
+        ] {
+            for says in [true, false] {
+                let mut it = Streamed::new(24, 80);
+                it.shell.says_cursor = says;
+                it.stream(&numbered(20), usize::MAX);
+                it.shell.apply(UiEvent::TurnEnded { failure: None });
+                it.frame();
+                for (rows, cols) in &sizes {
+                    it.resize(*rows, *cols);
+                    let (lost, twice) = lost_and_twice(&it.terminal, 20);
+                    assert_eq!(lost, [0; 0], "{what}, {rows}x{cols}, {says}");
+                    // A height moves whole rows, and a terminal that says where
+                    // its cursor is says how many.
+                    if says && *cols == 80 && !what.ends_with("er") {
+                        assert_eq!(twice, [0; 0], "{what}, {rows}x{cols}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn what_a_taller_window_gives_back_from_before_the_session_goes_back() {
+        // Rows the shell printed before xfx ran are in the scrollback, and a
+        // window that grows shows them over the document. They are not the
+        // document's to write over.
+        for says in [true, false] {
+            let mut it = Streamed::new(14, 80);
+            it.shell.says_cursor = says;
+            it.terminal
+                .history
+                .extend((0..30).map(|n| format!("shell {n}")));
+            it.stream("A short answer.", usize::MAX);
+            it.shell.apply(UiEvent::TurnEnded { failure: None });
+            it.frame();
+            for rows in [30, 14, 20] {
+                it.resize(rows, 80);
+                let all = it.terminal.everything();
+                for n in 0..30 {
+                    let row = format!("shell {n}");
+                    assert_eq!(
+                        all.iter().filter(|r| **r == row).count(),
+                        1,
+                        "{row}, {says}"
+                    );
+                }
+                assert!(
+                    it.screen().iter().all(|row| !row.starts_with("shell")),
+                    "{rows}, {says}: {:#?}",
+                    it.screen()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_window_that_went_to_another_size_and_back_is_written_again() {
+        // The signal is all there is to say so: its size is the one it was.
+        let mut it = Streamed::new(24, 80);
+        it.shell.says_cursor = true;
+        it.stream(&numbered(20), usize::MAX);
+        it.shell.apply(UiEvent::TurnEnded { failure: None });
+        it.frame();
+        let before = it.screen();
+        it.terminal.resize(12, 80);
+        it.terminal.resize(24, 80);
+        assert_ne!(it.screen(), before, "the terminal moved nothing");
+        adopt_resize(&mut it.shell, &mut it.band, || (24, 80));
+        it.answer();
+        it.frame();
+        assert_eq!(it.screen(), before);
+        assert_eq!(lost_and_twice(&it.terminal, 20), (vec![], vec![]));
+
+        // And one that never left, a font that changed, costs the question.
+        let quiet = it.out.written.len();
+        adopt_resize(&mut it.shell, &mut it.band, || (24, 80));
+        it.answer();
+        it.frame();
+        assert_eq!(it.out.written[quiet..], *b"\x1b[6n");
+    }
+
+    #[test]
+    fn an_answer_that_never_comes_holds_the_screen_no_longer_than_its_time() {
+        let mut it = Streamed::new(24, 80);
+        it.shell.says_cursor = true;
+        it.frame();
+        it.terminal.resize(30, 60);
+        adopt_resize(&mut it.shell, &mut it.band, || (30, 60));
+        let asked = it.out.written.len();
+        it.frame();
+        assert_eq!(it.out.written[asked..], *b"\x1b[6n", "written blind");
+        it.now += Duration::from_secs(1);
+        it.frame();
+        assert!(it.out.written.len() > asked + 100, "nothing after the wait");
+        assert_eq!(it.screen()[29], "", "{:#?}", it.screen());
+        // It is not asked again until it has answered.
+        let quiet = it.out.written.len();
+        it.resize(24, 80);
+        assert!(!it.out.written[quiet..].ends_with(b"\x1b[6n"));
+        it.shell.route_bytes(b"\x1b[3;3R");
+        let quiet = it.out.written.len();
+        it.terminal.resize(30, 60);
+        adopt_resize(&mut it.shell, &mut it.band, || (30, 60));
+        it.frame();
+        assert_eq!(it.out.written[quiet..], *b"\x1b[6n");
     }
 
     #[test]
