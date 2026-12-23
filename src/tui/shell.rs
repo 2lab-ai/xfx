@@ -675,9 +675,9 @@ const MODEL_ID_UNUSABLE: &str = "that catalog entry is not a usable model id";
 /// `fast`, and nothing changed.
 const NO_FAST_MODE: &str = "This model does not come with a fast mode.";
 
-/// `/ultrafast on` for a model whose row offers no Ultra mode
-/// (`applyUltrafastMode`, `session_commands.zig:802-815`): a **warning**, not
-/// an error, topic `ultrafast`, and nothing changed.
+/// What `/ultrafast` says of a model whose row offers none
+/// (`ultrafast_unavailable_notice`, `session_commands.zig:896` v0.0.21):
+/// neutral, topic `ultrafast`, and nothing changed.
 const NO_ULTRA_MODE: &str = "This model does not come with an Ultrafast mode.";
 
 /// `/ultrafast` with anything but `on`, `off` or `status`
@@ -11271,10 +11271,8 @@ impl Shell {
         self.leave_by(Leaving::Quit);
     }
 
-    /// The line that names `id` as the session to come back to
-    /// ([`resume_handoff`]), in this session's palette and at the width the
-    /// terminal last reported -- upstream measures it against its own layout's
-    /// columns (`resumeHandoffColumns`, `main.zig:918-920`).
+    /// What the exit says of the session `id`, once the terminal has been
+    /// given back ([`resume_handoff`]).
     pub(crate) fn resume_handoff(&self, id: &crate::session::SessionId) -> String {
         resume_handoff(id.as_str(), self.bash_only, self.palette)
     }
