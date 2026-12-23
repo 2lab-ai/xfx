@@ -17999,7 +17999,7 @@ mod unsent_text {
         };
         let (_pty, first) = open(yolo());
         first.type_bytes(b"first question\r");
-        on_screen(&first, SIZE, &["Running for n in"], &[]);
+        on_screen(&first, SIZE, &["Running seq, sleep"], &[]);
         // Two prompts for the turn that runs, which takes them once the
         // command is over, and words not sent at all.
         first.type_bytes(b"also the tests\r");
@@ -18060,7 +18060,7 @@ mod unsent_text {
         let sandbox = Sandbox::new();
         let (_pty, first) = open(tui_with(&sandbox, &gateway));
         first.type_bytes(b"/goal write the report\r");
-        first.wait_for("Thinking");
+        first.wait_for("Working");
         first.type_bytes(b"half a thought");
         kept(&sandbox, &["half a thought"]);
         release.store(true, std::sync::atomic::Ordering::SeqCst);
