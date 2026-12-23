@@ -64999,13 +64999,11 @@ mod tests {
         replay.cut = true;
         shell.hydrate(replay, false);
         let document = shell.document();
-        let at = |needle: &str| {
-            let row = document.iter().position(|row| row.contains(needle));
-            row.unwrap_or_else(|| panic!("{needle}: {document:?}"))
-        };
         let said = "i session: This session is too large to load whole: xfx shows the newest \
                     20 MB of turns. Older turns stay saved.";
-        assert!(at("session resumed") < at(said) && at(said) < at("asked last"));
+        let top = ["\u{bb} session resumed: asked last", "", said, ""];
+        assert_eq!(document[..4], top, "{document:?}");
+        assert!(document[4].contains("asked last"), "{document:?}");
     }
 
     #[test]
