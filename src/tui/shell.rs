@@ -15927,12 +15927,12 @@ impl CommandHandlers for Shell {
     /// conversation's last reply onto the clipboard, raw.
     ///
     /// The reply is the one the runtime last published
-    /// ([`WorkHandle::last_reply`]) -- read at once, so a `/copy` typed while a
+    /// ([`WorkHandle::replies`]) -- read at once, so a `/copy` typed while a
     /// turn is running copies the reply before it, as upstream's does, rather
     /// than waiting for that turn. "Nothing to copy" is said here; how the
     /// copy went is said when its thread says so ([`Self::settle_copies`]).
     fn copy(&mut self) {
-        let Some(reply) = self.work.last_reply() else {
+        let Some(reply) = self.work.replies().first().cloned() else {
             self.announce(notice::Notice::neutral(
                 clipboard::TOPIC,
                 clipboard::NO_REPLY,
@@ -30463,7 +30463,7 @@ mod tests {
         let tool = crate::clipboard::fake::FakeTool::keeping();
         let mut shell = shell(24, 80);
         shell.copies = Copies::new(tool.clipboard());
-        shell.work.replied(reply);
+        shell.work.replied(&[reply]);
         shell.route_bytes(b"/copy\r");
         assert_eq!(
             copy_settled(&mut shell),
@@ -30483,7 +30483,7 @@ mod tests {
         tool.fail();
         let mut shell = shell(24, 80);
         shell.copies = Copies::new(tool.clipboard());
-        shell.work.replied("reply");
+        shell.work.replied(&["reply"]);
         shell.route_bytes(b"/copy\r");
         assert_eq!(
             copy_settled(&mut shell),
@@ -30499,7 +30499,7 @@ mod tests {
         // A test's shell reaches no clipboard at all (`super::copy::NOWHERE`),
         // which is also what a machine without the tool looks like.
         let mut shell = shell(24, 80);
-        shell.work.replied("reply");
+        shell.work.replied(&["reply"]);
         shell.route_bytes(b"/copy\r");
         assert_eq!(
             copy_settled(&mut shell),
@@ -30517,7 +30517,7 @@ mod tests {
         let tool = crate::clipboard::fake::FakeTool::keeping();
         let mut shell = shell(24, 80);
         shell.copies = Copies::new(tool.clipboard());
-        shell.work.replied("reply");
+        shell.work.replied(&["reply"]);
         shell.route_bytes(b"/copy now\r");
         assert_eq!(
             shell.document(),
@@ -30547,7 +30547,7 @@ mod tests {
         shell.route_bytes(b"second\r");
         assert_eq!(shell.work.outstanding(), super::super::worker::WORK_LIMIT);
         let _ = shell.document();
-        shell.work.replied("the answer before these two");
+        shell.work.replied(&["the answer before these two"]);
         shell.route_bytes(b"/copy\r");
         assert_eq!(
             copy_settled(&mut shell),
@@ -51668,7 +51668,7 @@ mod tests {
     fn an_answers_characters_a_terminal_draws_wider_are_named_on_the_screen_and_kept_as_written() {
         // Display only: the document's row and Ctrl-O's Response row name
         // them; the reply `/copy` puts on the clipboard is the model's text,
-        // byte for byte (`WorkHandle::last_reply`, the journal's). Written
+        // byte for byte (`WorkHandle::replies`, the journal's). Written
         // raw, the rows lose glyphs on tmux 3.7b and libghostty-vt
         // (.prd/tui-phase5/receipts/ctrlo-wider/, `measure.txt`).
         let tool = crate::clipboard::fake::FakeTool::keeping();
@@ -51711,7 +51711,7 @@ mod tests {
             "{screen:#?}"
         );
         shell.route_bytes(b"\x0f");
-        shell.work.replied(FAMILY_RAW);
+        shell.work.replied(&[FAMILY_RAW]);
         shell.route_bytes(b"/copy\r");
         let _ = copy_settled(&mut shell);
         assert_eq!(

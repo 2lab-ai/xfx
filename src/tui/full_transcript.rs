@@ -3083,7 +3083,7 @@ fn terminal_safe_line(line: &str) -> String {
 /// here, an answer -- prose, a code panel, a table's cells, operational text
 /// -- in the document and on this screen, and a prompt's row on this screen
 /// ([`shown_event`]; `super::shell`'s `present`). What is kept is the text as
-/// written: the journal, the reply `/copy` copies (`WorkHandle::last_reply`)
+/// written: the journal, the reply `/copy` copies (`WorkHandle::replies`)
 /// and the events this screen records (`FullTranscript::presented`) are untouched,
 /// and only the rows drawn from them name. An escape sequence the presenter
 /// wrote (a colour, an OSC 8 link) is passed over whole, so a link's target is

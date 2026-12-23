@@ -52,26 +52,39 @@ pub const COPIED: &str = "Copied to clipboard.";
 /// something the user can act on from inside a session.
 pub const COPY_FAILED: &str = "Failed to copy to clipboard.";
 
-/// The last thing the model said in `state`, as it said it.
-///
-/// The newest assistant step whose text is not empty, searched from the end
-/// of the newest turn backwards -- so a turn that ended on a tool call, or one
-/// whose last step was only calls, still yields the text the model wrote
-/// before them, as upstream's history walk does. Not trimmed: the bytes are
-/// the model's, and a reply that ended without a line break is copied without
-/// one. Only the marker that closes a goal is left out, as it is on the screen.
+/// How many of the newest replies `/copy` offers the blocks of
+/// (`max_copy_replies`, `src/core/input/picker_state.zig:47@1790ba8e6`).
+const RECENT_REPLIES: usize = 3;
+
+/// The last thing the model said in `state`, as it said it: the newest of
+/// [`replies`].
 pub fn last_reply(state: &DurableState) -> Option<&str> {
+    replies(state).next()
+}
+
+/// The newest replies of `state`, newest first and [`RECENT_REPLIES`] at most
+/// (`copyReplies`, `src/core/session/session.zig:1958@1790ba8e6`).
+///
+/// A turn's reply is its newest assistant step whose text is not empty -- so a
+/// turn that ended on a tool call, or one whose last step was only calls, still
+/// yields the text the model wrote before them -- and a turn with none has no
+/// reply. Not trimmed: the bytes are the model's, and a reply that ended
+/// without a line break is copied without one. Only the marker that closes a
+/// goal is left out, as it is on the screen.
+pub fn replies(state: &DurableState) -> impl Iterator<Item = &str> {
     state
         .turns
         .iter()
         .rev()
-        .flat_map(|turn| turn.steps.iter().rev().map(move |step| (turn, step)))
-        .find_map(|(turn, step)| match step {
-            TurnStep::Assistant { text, .. } => {
-                Some(turn.shown(text)).filter(|text| !text.is_empty())
-            }
-            _ => None,
+        .filter_map(|turn| {
+            turn.steps.iter().rev().find_map(|step| match step {
+                TurnStep::Assistant { text, .. } => {
+                    Some(turn.shown(text)).filter(|text| !text.is_empty())
+                }
+                _ => None,
+            })
         })
+        .take(RECENT_REPLIES)
 }
 
 /// The tool this system copies with, and its arguments
@@ -122,6 +135,12 @@ const FILE_SCRIPT: &str = r#"function run(argv) {
 /// failure (`copy_file_to_clipboard`'s five seconds, `native.zig:201-205`).
 const FILE_DEADLINE: Duration = Duration::from_secs(5);
 
+/// How long the tool may take over a text before it is killed and the copy is a
+/// failure. fx gives it two seconds (`clipboard_child_timeout_seconds`,
+/// `src/core/hosts/native.zig:256@1790ba8e6`); a machine slow enough to need
+/// longer loses the copy there.
+const TEXT_DEADLINE: Duration = Duration::from_secs(5);
+
 /// How long the tool may take to write the clipboard's image
 /// (`default_timeout`, `src/core/images/clipboard_read.zig:39` at v0.0.21).
 const IMAGE_DEADLINE: Duration = Duration::from_secs(5);
@@ -136,9 +155,9 @@ pub struct Clipboard {
     /// fake `pbcopy` first without touching the environment every other test
     /// in the process is reading.
     search: Option<OsString>,
-    /// How long [`Self::copy_file`] and [`Self::read_image`] wait, when it is
-    /// not [`FILE_DEADLINE`] or [`IMAGE_DEADLINE`]: a test of the deadline
-    /// should not cost five seconds.
+    /// How long a tool gets, when it is not [`FILE_DEADLINE`],
+    /// [`TEXT_DEADLINE`] or [`IMAGE_DEADLINE`]: a test of the deadline should
+    /// not cost five seconds.
     deadline: Option<Duration>,
 }
 
@@ -156,8 +175,8 @@ impl Clipboard {
         }
     }
 
-    /// The same clipboard, giving a file copy or an image `deadline` rather
-    /// than five seconds.
+    /// The same clipboard, giving each tool `deadline` rather than five
+    /// seconds.
     #[cfg(test)]
     pub(crate) fn waiting(mut self, deadline: Duration) -> Self {
         self.deadline = Some(deadline);
@@ -192,24 +211,19 @@ impl Clipboard {
             .args(["-l", "JavaScript", "-e", FILE_SCRIPT])
             .arg(path)
             .stdin(Stdio::null());
-        self.run(
-            command,
-            None,
-            Some(self.deadline.unwrap_or(FILE_DEADLINE)),
-            stop,
-        )
+        self.run(command, &[], FILE_DEADLINE, stop)
     }
 
     /// Puts `text` on the clipboard, byte for byte, and says whether it worked.
     ///
-    /// **Blocks until the tool exits.** That is upstream's contract too
-    /// (`copyToClipboard` waits for the child), and it is why the TUI never
-    /// calls this on its UI thread ([`Self::copy_until`]).
+    /// **Blocks until the tool exits**, or [`TEXT_DEADLINE`] passes and it is
+    /// killed, and that is why the TUI never calls this on its UI thread
+    /// ([`Self::copy_until`]).
     ///
     /// Everything that is not "the tool took every byte and exited 0" is
     /// `false`: a system with no tool, a tool that is not on the path, a pipe
-    /// it closed before the bytes were through, and any end but an exit status
-    /// of 0 -- a signal included (`copySucceeded`, `native.zig:237-242`). Standard output and
+    /// it closed before the bytes were through, one it did not read in time,
+    /// and any end but an exit status of 0 -- a signal included (`copySucceeded`, `native.zig:237-242`). Standard output and
     /// error go nowhere, because the only thing the tool is asked is its exit
     /// status -- and because the TUI owns the terminal they would land on.
     pub fn copy(&self, text: &str) -> bool {
@@ -224,11 +238,11 @@ impl Clipboard {
         };
         let mut command = crate::process::command(program);
         command.args(args).stdin(Stdio::piped());
-        self.run(command, Some(text.as_bytes()), None, stop)
+        self.run(command, text.as_bytes(), TEXT_DEADLINE, stop)
     }
 
-    /// Runs one clipboard tool to its end: fed `input` when there is some, and
-    /// waited for until it exits, `deadline` passes or `stop` is given up.
+    /// Runs one clipboard tool to its end: fed `input` on its standard input,
+    /// and waited for until it exits, `limit` passes or `stop` is given up.
     ///
     /// Work already given up is refused before the tool is started, not
     /// started and then killed: a kill that lands a moment after the start
@@ -236,15 +250,10 @@ impl Clipboard {
     ///
     /// The child is held by `stop` while it runs ([`Stop::stop`]), and is only
     /// ever reaped under that hold -- so a kill from another thread always
-    /// reaches this tool and never a process that has since taken its id. A
-    /// write the tool is not reading blocks here until the kill closes its end.
-    fn run(
-        &self,
-        mut command: Command,
-        input: Option<&[u8]>,
-        deadline: Option<Duration>,
-        stop: &Stop,
-    ) -> bool {
+    /// reaches this tool and never a process that has since taken its id. The
+    /// write takes what fits the pipe and never waits for the tool to read it,
+    /// so the time counts for one that does not.
+    fn run(&self, mut command: Command, input: &[u8], limit: Duration, stop: &Stop) -> bool {
         command.stdout(Stdio::null()).stderr(Stdio::null());
         if let Some(search) = &self.search {
             command.env("PATH", search);
@@ -264,23 +273,33 @@ impl Clipboard {
         else {
             return false;
         };
-        let stdin = child.stdin.take();
+        let mut stdin = child.stdin.take();
         if !stop.hold(child) {
             return false;
         }
-        // Dropped at the end of the statement: the tool sees its end of input
-        // there, and only then can it exit. A write that failed still drops it,
-        // so the wait below cannot be a wait for input that is never coming.
-        let written = match (stdin, input) {
-            (Some(mut stdin), Some(bytes)) => stdin.write_all(bytes).is_ok(),
-            (_, None) => true,
-            (None, Some(_)) => false,
-        };
-        let deadline = deadline.map(|limit| Instant::now() + limit);
+        if let Some(stdin) = &stdin {
+            // A write that could wait would wait past the deadline.
+            if rustix::io::ioctl_fionbio(stdin, true).is_err() {
+                stop.stop();
+            }
+        }
+        let until = Instant::now() + self.deadline.unwrap_or(limit);
+        let mut left = input;
         loop {
-            let exited = stop.settle(|| deadline.is_some_and(|at| Instant::now() >= at));
-            if let Some(exited) = exited {
-                return written && exited;
+            while let Some(pipe) = &mut stdin {
+                match pipe.write(left) {
+                    // Nothing left: dropped, for the tool sees its end of input
+                    // there, and only then can it exit.
+                    Ok(0) => stdin = None,
+                    Ok(taken) => left = &left[taken..],
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                    // It will read no more of it.
+                    Err(_) => stdin = None,
+                }
+            }
+            if let Some(exited) = stop.settle(|| Instant::now() >= until) {
+                return left.is_empty() && exited;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -733,6 +752,30 @@ mod tests {
     }
 
     #[test]
+    fn the_newest_three_replies_are_one_of_each_turn_that_has_one() {
+        // `copyReplies` (`src/core/session/session.zig:1958@1790ba8e6`): the
+        // newest first, and past a turn that said nothing.
+        let recorded = Recorded::new()
+            .asked()
+            .said("one", false)
+            .asked()
+            .said("two", false)
+            .asked()
+            .said("let me look", true)
+            .ran()
+            .said("three", false)
+            .asked()
+            .said("", true)
+            .ran()
+            .asked()
+            .said("four", false);
+        let found: Vec<&str> = replies(recorded.recorder.state()).collect();
+        assert_eq!(found, ["four", "three", "two"]);
+        assert_eq!(recorded.reply(), Some("four"));
+        assert_eq!(replies(Recorded::new().recorder.state()).count(), 0);
+    }
+
+    #[test]
     fn the_clipboard_reads_path_is_one_string_in_its_script_or_none() {
         // Upstream's script, with the path as one AppleScript string
         // (`image_attachments.zig:1998-2006@481104fd`): a `"` or `\` in it
@@ -867,6 +910,39 @@ mod tests {
             tool.fail();
             assert!(!tool.clipboard().copy("reply"));
             assert_eq!(tool.copied(), None, "the failing tool kept the bytes");
+        }
+
+        #[test]
+        fn a_tool_that_never_takes_the_text_is_killed_at_the_deadline() {
+            // Run once first and left alone: macOS assesses a fresh script, for
+            // longer than the deadline here.
+            let tool = FakeTool::running(
+                "[ -f \"${0%/*}/warm\" ] || { : > \"${0%/*}/warm\"; exit 0; }\n\
+                 echo $$ > \"${0%/*}/hung\"\nexec sleep 30",
+            );
+            assert!(tool.clipboard().copy(""));
+            let soon = tool
+                .clipboard()
+                .waiting(std::time::Duration::from_millis(500));
+            // More than a pipe holds, so the write is what waits; and a tool
+            // that has it all and does not exit.
+            for text in ["x".repeat(1 << 20), "x".to_string()] {
+                let began = std::time::Instant::now();
+                assert!(!soon.copy(&text), "{} bytes", text.len());
+                let took = began.elapsed();
+                assert!(took < std::time::Duration::from_secs(25), "{took:?}");
+                let pid = tool.hung().expect("the tool said who it is");
+                until(|| !FakeTool::alive(pid));
+                let _ = std::fs::remove_file(tool.path("hung"));
+            }
+        }
+
+        #[test]
+        fn a_tool_that_is_slow_to_read_gets_every_byte() {
+            let tool = FakeTool::running("sleep 0.3\ncat > \"${0%/*}/copied\"");
+            let text: String = (0..200_000).map(|index| format!("{index} ")).collect();
+            assert!(tool.clipboard().copy(&text));
+            assert_eq!(tool.copied().as_deref(), Some(text.as_bytes()));
         }
 
         #[test]
