@@ -27,6 +27,7 @@
 
 use std::io;
 use std::os::fd::{BorrowedFd, RawFd};
+use std::time::{Duration, Instant};
 
 /// What became of a vector that did not go out whole.
 #[derive(Debug)]
@@ -254,6 +255,52 @@ impl RawWrite for RawTty {
 impl Sink for RawTty {
     fn emit(&mut self, bytes: &[u8]) -> Result<(), Emit> {
         emit_counted(self, bytes)
+    }
+}
+
+/// Whether the terminal at `fd` takes bytes, now or within `patience`.
+///
+/// A terminal that reads nothing -- a frozen window, a dead link -- blocks a
+/// `write` for as long as it reads nothing. This is what is asked first by
+/// whoever may not wait that long. A descriptor that cannot be asked is
+/// answered for by the `write` itself.
+///
+/// `select(2)`, which a signal handler may call, and which macOS answers for
+/// a terminal where its `poll(2)` need not.
+pub(crate) fn has_room(fd: RawFd, patience: Duration) -> bool {
+    // `FD_SET` on a descriptor at or past `FD_SETSIZE` writes outside the set.
+    if fd < 0 || fd as usize >= libc::FD_SETSIZE {
+        return true;
+    }
+    let deadline = Instant::now() + patience;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let mut timeout = libc::timeval {
+            tv_sec: libc::time_t::try_from(left.as_secs()).unwrap_or(libc::time_t::MAX),
+            // Under a million by construction, on both of the field's widths.
+            tv_usec: left.subsec_micros() as libc::suseconds_t,
+        };
+        // SAFETY: `writable` is zeroed before use and `fd` was just
+        // range-checked; `timeout` is owned here and lives across the call;
+        // the null read and error sets mean "not interested".
+        let waited = unsafe {
+            let mut writable: libc::fd_set = std::mem::zeroed();
+            libc::FD_ZERO(&mut writable);
+            libc::FD_SET(fd, &mut writable);
+            libc::select(
+                fd + 1,
+                std::ptr::null_mut(),
+                &mut writable,
+                std::ptr::null_mut(),
+                &mut timeout,
+            )
+        };
+        if waited >= 0 {
+            return waited > 0;
+        }
+        if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            return true;
+        }
     }
 }
 

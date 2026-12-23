@@ -71,6 +71,15 @@ pub fn should_run(cli: &Cli) -> bool {
 
 /// Runs the TUI on the calling thread, which must be the process's main thread.
 pub fn run_blocking(cli: Cli) -> ExitCode {
+    /// Runs last, after whatever a session or its failure still had to say on
+    /// the terminal, and on a panic's way out as well.
+    struct LetGo;
+    impl Drop for LetGo {
+        fn drop(&mut self) {
+            term::let_go();
+        }
+    }
+    let _last = LetGo;
     let (resume, bash_only) = match cli.command {
         Command::Interactive { resume, bash_only } => (resume, bash_only),
         _ => (None, false),

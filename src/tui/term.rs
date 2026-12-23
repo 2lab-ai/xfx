@@ -19,11 +19,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use std::thread::ThreadId;
 
-use super::deliver::{Emit, RawTty, Sink};
+use std::time::{Duration, Instant};
+
+use super::deliver::{has_room, Emit, RawTty, Sink};
 
 use rustix::termios::{
-    tcgetattr, tcgetwinsize, tcsetattr, ControlModes, InputModes, LocalModes, OptionalActions,
-    SpecialCodeIndex, Termios, Winsize,
+    tcflush, tcgetattr, tcgetpgrp, tcgetwinsize, tcsetattr, ControlModes, InputModes, LocalModes,
+    OptionalActions, QueueSelector, SpecialCodeIndex, Termios, Winsize,
 };
 
 /// The modes the TUI turns on when it takes the terminal.
@@ -222,7 +224,7 @@ pub(crate) fn raw_from(saved: &Termios) -> Termios {
 /// without a trace. Kept, those bytes are the first the composer reads, as a
 /// keyboard's are; a line the cooked terminal already ended reaches it as the
 /// line feed the line discipline made of its Return. The way **out**
-/// ([`restore_attrs`]) still flushes, as upstream's `disableRawMode` does
+/// ([`restore_attrs`]) still drops them, as upstream's `disableRawMode` does
 /// (`:135`): what was typed at xfx is not the shell's next command.
 pub(crate) fn enter_raw(fd: BorrowedFd<'_>, saved: &Termios) -> io::Result<()> {
     tcsetattr(fd, OptionalActions::Now, &raw_from(saved)).map_err(io::Error::from)
@@ -261,31 +263,130 @@ pub(crate) fn ui_thread() -> Option<ThreadId> {
 /// The single place the line discipline is restored, so "the restore targets
 /// the input descriptor" is one fact in one function rather than a convention
 /// each exit path has to remember.
+///
+/// **The mode is set at once and what was typed is dropped**, in two calls and
+/// not as `TCSAFLUSH`, which does both but first waits for the terminal to
+/// take the output. A macOS pty queues output, so on a terminal that read
+/// nothing every way out of xfx waited there (upstream's `setTerminalMode`,
+/// `src/core/shared/io.zig:2320-2334@v0.0.21`). What is queued stays queued.
+/// In this order, because on macOS a mode set at once also marks the unread
+/// keys as still to be read again (`PENDIN`), a bit the terminal did not have
+/// before, and the drop takes the mark with the keys.
 fn restore_attrs(owned: &Owned) -> io::Result<()> {
     // SAFETY: the fd is the one this process captured at entry; `borrow_raw`
     // does not take ownership and the descriptor outlives the call.
     let fd = unsafe { BorrowedFd::borrow_raw(owned.input) };
-    tcsetattr(fd, OptionalActions::Flush, &owned.termios).map_err(io::Error::from)
+    let set = tcsetattr(fd, OptionalActions::Now, &owned.termios);
+    // A terminal that will not drop its input has gone, which `set` says.
+    let _ = tcflush(fd, QueueSelector::IFlush);
+    set.map_err(io::Error::from)
 }
 
-/// The restore pair, from a context that may allocate nothing.
+/// How long an end waits, at each of its two waits, for a terminal that takes
+/// nothing: long enough for one that is only behind, and well inside the two
+/// seconds a signal has to end the process ([`super::signals`]'s limit on the
+/// whole of it).
+const PATIENCE: Duration = Duration::from_millis(300);
+
+/// The restore pair, from a context that may allocate nothing, and whether its
+/// bytes went out.
 ///
 /// Escape bytes restore *screen* state and go to the output descriptor; only
 /// `tcsetattr` restores the line discipline, on the input descriptor, and POSIX
-/// lists it among the async-signal-safe functions. Both return values are
-/// ignored on purpose: there is no one left to report to.
+/// lists it among the async-signal-safe functions. There is no one left to
+/// report a failure of either to.
+///
+/// **Nothing here waits on a terminal that reads nothing.** The line
+/// discipline goes first, since it needs no room. The bytes need some: a
+/// terminal with none is given [`PATIENCE`], and then what it was owed -- a
+/// frame of a session that is ending or stopping -- is thrown away for them.
+///
+/// **And nothing at all is done from the background.** A job its shell stopped
+/// gave the terminal back when it stopped, and the shell has it now; setting
+/// its mode from there is answered with `SIGTTOU`, which stopped a job in the
+/// very handler that `kill` had woken it to die in.
 // Called from the signal handlers and from the panic hook. It is written here
 // because it is the half of the restore contract that reads what `adopt`
 // recorded, and the two belong to one another.
-pub(crate) fn restore_pair() {
-    let Some(owned) = OWNED.get() else { return };
-    let bytes = abnormal_restore(TMUX.load(Ordering::Acquire)).as_bytes();
-    // SAFETY: `write` is async-signal-safe, the fd was recorded at entry and is
-    // owned by the process for its whole life, and the buffer is 'static.
-    unsafe {
-        libc::write(owned.output, bytes.as_ptr().cast(), bytes.len());
+pub(crate) fn restore_pair() -> bool {
+    OWNED
+        .get()
+        .is_some_and(|owned| restore_pair_over(owned, TMUX.load(Ordering::Acquire)))
+}
+
+fn restore_pair_over(owned: &Owned, tmux: bool) -> bool {
+    if in_the_background(owned) {
+        return false;
     }
     let _ = restore_attrs(owned);
+    if !has_room(owned.output, PATIENCE) {
+        discard_output(owned);
+    }
+    let bytes = abnormal_restore(tmux).as_bytes();
+    // SAFETY: `write` is async-signal-safe, the fd was recorded at entry and is
+    // owned by the process for its whole life, and the buffer is 'static.
+    let took = unsafe { libc::write(owned.output, bytes.as_ptr().cast(), bytes.len()) };
+    usize::try_from(took) == Ok(bytes.len())
+}
+
+/// Whether another process group has the terminal. A terminal that is not
+/// this process's controlling one has no groups to ask about, and is ours.
+fn in_the_background(owned: &Owned) -> bool {
+    // SAFETY: as in [`restore_attrs`].
+    let fd = unsafe { BorrowedFd::borrow_raw(owned.input) };
+    tcgetpgrp(fd).is_ok_and(|group| group != rustix::process::getpgrp())
+}
+
+/// Throws away what the terminal has not taken yet.
+fn discard_output(owned: &Owned) {
+    // SAFETY: the fd is the one this process writes its screen to, and it
+    // outlives the call; `borrow_raw` takes no ownership.
+    let fd = unsafe { BorrowedFd::borrow_raw(owned.output) };
+    let _ = tcflush(fd, QueueSelector::OFlush);
+}
+
+/// Lets the process be gone when it ends: the last thing done with the
+/// terminal on every way out of a session, by a signal or not.
+///
+/// The kernel has a wait of its own. On macOS a process that **leads its
+/// session** -- one a terminal started with no shell between -- is not gone,
+/// killed or not, before the terminal took everything it wrote, and on a
+/// terminal that reads nothing that is never. So such a process gives its
+/// last bytes [`PATIENCE`] to be read, and then throws them away. For any
+/// other, and on Linux, whose pty holds nothing back (`TIOCOUTQ` is 0), they
+/// stay queued for whoever reads next.
+pub(crate) fn let_go() {
+    let Some(owned) = OWNED.get() else { return };
+    // SAFETY: neither call takes an argument that could be wrong.
+    if unsafe { libc::getsid(0) != libc::getpid() } {
+        return;
+    }
+    let deadline = Instant::now() + PATIENCE;
+    while unread_output(owned) > 0 {
+        if Instant::now() >= deadline {
+            return discard_output(owned);
+        }
+        let mut pause = libc::timeval {
+            tv_sec: 0,
+            tv_usec: 5_000,
+        };
+        let none = std::ptr::null_mut();
+        // SAFETY: a `select` on nothing is a sleep a signal handler may take.
+        unsafe { libc::select(0, none, none, none, &mut pause) };
+    }
+}
+
+/// How much output the terminal has not taken; 0 for one that will not say.
+fn unread_output(owned: &Owned) -> libc::c_int {
+    let mut unread = 0;
+    // SAFETY: the fd is as in [`discard_output`], and `unread` is the integer
+    // this request fills.
+    let asked = unsafe { libc::ioctl(owned.output, libc::TIOCOUTQ, &mut unread) };
+    if asked == 0 {
+        unread
+    } else {
+        0
+    }
 }
 
 /// The bytes a panic and both death signals write, whichever plane was on the
@@ -1122,6 +1223,33 @@ mod tests {
             output_before,
             "the restore was stamped onto the output terminal"
         );
+    }
+
+    /// `TCSAFLUSH` waits for the terminal to take the output before it sets
+    /// anything, and a terminal that reads nothing held an exit there for as
+    /// long as it read nothing (macOS, whose pty queues output).
+    #[test]
+    fn the_mode_goes_back_and_unread_keys_are_dropped_while_output_waits() {
+        let (master, slave) = open_pty();
+        let saved = tcgetattr(&slave).expect("read the terminal");
+        enter_raw(slave.as_fd(), &saved).expect("enter raw mode");
+        rustix::io::write(&slave, &[b'x'; 200]).expect("output nobody reads");
+        rustix::io::write(&master, b"rm -rf typed at xfx\n").expect("type");
+
+        let owned = owned_over(&slave, &slave, saved.clone());
+        let (done, told) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(restore_attrs(&owned)));
+        let restored = told.recv_timeout(std::time::Duration::from_secs(10));
+        // Read whatever came of it, so a restore still waiting ends here.
+        let mut unread = [0u8; 256];
+        let took = rustix::io::read(&master, &mut unread).expect("the output");
+        restored
+            .expect("the restore waited for the terminal to read")
+            .expect("restore");
+
+        assert_eq!(took, 200, "the restore threw output away");
+        assert_eq!(live(slave.as_fd()), words(&saved));
+        assert_eq!(rustix::io::ioctl_fionread(&slave).expect("unread keys"), 0);
     }
 
     #[test]

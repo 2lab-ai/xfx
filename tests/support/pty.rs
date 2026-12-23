@@ -615,6 +615,16 @@ impl Session {
         self.text()
     }
 
+    /// Reads nothing more off the terminal, and closes nothing: what a frozen
+    /// window, a stopped relay or a dead link is to the program on it. Keys
+    /// still reach the child.
+    pub fn stop_reading(&mut self) {
+        self.reading.store(false, Ordering::SeqCst);
+        if let Some(reader) = self.reader.take() {
+            reader.join().expect("join the pty reader");
+        }
+    }
+
     /// Exits through `/quit` and requires a clean status.
     pub fn quit(&mut self) -> ExitStatus {
         self.type_line("/quit");
@@ -626,7 +636,16 @@ impl Drop for Session {
     fn drop(&mut self) {
         if self.exited.is_none() {
             let _ = self.child.kill();
-            let _ = self.child.wait();
+            // Read while it dies: on macOS a process that leads its session is
+            // not gone, killed or not, before the terminal took what it wrote,
+            // and a case that stopped reading ([`Session::stop_reading`]) left
+            // that here.
+            let mut unread = [0u8; 4096];
+            while matches!(self.child.try_wait(), Ok(None)) {
+                if !matches!((&*self.master).read(&mut unread), Ok(read) if read > 0) {
+                    thread::sleep(IDLE_POLL);
+                }
+            }
         }
         self.reading.store(false, Ordering::SeqCst);
         if let Some(reader) = self.reader.take() {

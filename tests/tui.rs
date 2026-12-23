@@ -1952,6 +1952,128 @@ fn sigterm_restores_the_line_discipline_and_dies_by_the_signal() {
     nothing_reported_after(&session.text(), ABNORMAL_RESTORE);
 }
 
+/// Types until the frames `session` draws have nowhere to go: the terminal
+/// takes nothing more, and the UI thread is inside a frame's `write`.
+///
+/// macOS queues a pty's output on the terminal, 1024 bytes of it, and says how
+/// much waits (`TIOCOUTQ`), so there the full queue is what is waited for.
+/// Linux moves it straight to the reader's 64 KiB buffer, reports none and
+/// waits for none -- not in `tcsetattr`, not in a process's exit -- so there
+/// the frames only have to have been asked for.
+fn fill_the_terminal(session: &Session, pty: &Pty) {
+    session.type_bytes("word ".repeat(160).as_bytes());
+    if cfg!(target_os = "macos") {
+        let deadline = Instant::now() + WAIT;
+        while unread_output(pty) < 1000 {
+            assert!(Instant::now() < deadline, "the terminal never filled");
+            std::thread::sleep(IDLE_POLL);
+        }
+    }
+}
+
+/// The output the terminal has not taken yet (`TIOCOUTQ`).
+fn unread_output(pty: &Pty) -> libc::c_int {
+    use std::os::fd::AsRawFd;
+
+    let slave = pty.slave.as_ref().expect("the harness holds the slave");
+    let mut queued = 0;
+    // SAFETY: `slave` is open and `queued` is the integer the request fills.
+    let asked = unsafe { libc::ioctl(slave.as_raw_fd(), libc::TIOCOUTQ, &mut queued) };
+    assert_eq!(asked, 0, "{}", std::io::Error::last_os_error());
+    queued
+}
+
+/// A session on a terminal that takes nothing dies by the signal it is sent,
+/// as any other does, and leaves the line discipline as it found it. It
+/// stayed for as long as the terminal read nothing: in `tcsetattr`, whose
+/// `TCSAFLUSH` waits for the output, in the restore's own `write`, and -- a
+/// process that leads its session -- in the kernel's exit.
+#[test]
+fn a_terminal_that_reads_nothing_does_not_hold_a_death_by_signal() {
+    for signal in [Signal::TERM, Signal::HUP] {
+        for (leads, full) in [(false, false), (false, true), (true, false), (true, true)] {
+            let sandbox = Sandbox::new();
+            let pty = Pty::open();
+            let before = modes(&pty);
+            let mut session = if leads {
+                Session::spawn(&pty, tui(&sandbox))
+            } else {
+                in_its_own_process_group(&sandbox, &pty)
+            };
+            session.wait_for(READY);
+            session.wait_for(FRAME_END);
+            session.stop_reading();
+            if full {
+                fill_the_terminal(&session, &pty);
+            }
+            session.signal(signal);
+            assert_eq!(
+                session.wait_state(
+                    &format!("{signal:?}, leads: {leads}, full: {full}"),
+                    |state| !matches!(state, Wait::Running)
+                ),
+                Wait::Signalled(signal.as_raw())
+            );
+            // A leader's terminal is revoked with it, so only the other can say.
+            if !leads {
+                assert_eq!(before, modes(&pty), "{signal:?}, full: {full}");
+            }
+        }
+    }
+}
+
+/// And a stop stops it, with the terminal's mode given back.
+#[test]
+fn a_terminal_that_reads_nothing_does_not_hold_a_stop() {
+    let sandbox = Sandbox::new();
+    let pty = Pty::open();
+    let before = modes(&pty);
+    let mut session = started(&sandbox, &pty);
+    session.stop_reading();
+    assert_eq!(
+        session.stop_with(Signal::TSTP, "the child to stop"),
+        Wait::Stopped(Signal::STOP.as_raw())
+    );
+    assert_eq!(before, modes(&pty), "a stopped job left the terminal raw");
+}
+
+/// `kill %1` on a session its shell has stopped ends it. The terminal is the
+/// shell's then: a handler that set its mode from the background was stopped
+/// again by `SIGTTOU`, and the signal looked ignored.
+#[test]
+fn a_stopped_job_dies_by_the_signal_it_wakes_to() {
+    struct KillGroup(rustix::process::Pid);
+    impl Drop for KillGroup {
+        fn drop(&mut self) {
+            let _ = rustix::process::kill_process_group(self.0, Signal::KILL);
+        }
+    }
+
+    let sandbox = Sandbox::new();
+    let pty = Pty::open();
+    let xfx = tui(&sandbox);
+    let mut shell = Command::new("/bin/sh");
+    shell.arg("-i");
+    shell.current_dir(xfx.get_current_dir().expect("the sandbox's workspace"));
+    shell.env_clear();
+    shell.envs(
+        xfx.get_envs()
+            .filter_map(|(name, value)| Some((name, value?))),
+    );
+    let session = Session::spawn(&pty, shell);
+    session.type_line(&format!("'{}'", env!("CARGO_BIN_EXE_xfx")));
+    session.wait_for(READY);
+    session.wait_for(FRAME_END);
+    let job = rustix::termios::tcgetpgrp(&*session.master).expect("the foreground job");
+    assert_ne!(job, session.pid(), "the shell gave xfx no job of its own");
+    let _job = KillGroup(job);
+    rustix::process::kill_process_group(job, Signal::TSTP).expect("stop the job");
+    session.wait_for("Stopped");
+    // Not every `kill` wakes the job it sends a `TERM` to.
+    session.type_line("kill %1; kill -s CONT %1; wait %1; echo \"ended $?.\"");
+    session.wait_for("ended 143.");
+}
+
 /// Requires that no program status report follows the last `restore` on the
 /// wire: the restore's clear is the last word the terminal has about this
 /// session.
