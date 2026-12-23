@@ -839,6 +839,15 @@ fn after_the_restore(text: &str) -> &str {
     &text[text.rfind(RESTORE).expect("the restore")..]
 }
 
+/// Waits until the screen, too, takes the turn for over: the log can say so
+/// first, and a Ctrl-D while a turn runs leaves nothing.
+fn at_rest(session: &Session) {
+    session.wait_until("the last turn to end on the screen", |text| {
+        let last = text.rfind("]7501;state=").map(|at| &text[at..]);
+        last.is_some_and(|last| !last.starts_with("]7501;state=working"))
+    });
+}
+
 /// Waits until the session log holds `count` concluded turns.
 ///
 /// [`wait_for_the_turn_to_conclude`] answers on the first one, which a resumed
@@ -1047,6 +1056,7 @@ fn quit_after_a_conversation_names_the_session_and_resume_continues_it() {
     // Ctrl-D leaves the same way and names the same session
     // (`handleSemanticCtrlD`, `app_input_runtime.zig:1745-1754`).
     wait_for_conclusions(&sandbox, 2);
+    at_rest(&second);
     second.type_bytes(&[0x04]);
     assert_eq!(second.wait_exit().code(), Some(0));
     let text = second.settled_text();
@@ -2223,8 +2233,14 @@ fn a_stopped_job_dies_by_the_signal_it_wakes_to() {
     rustix::process::kill_process_group(job, Signal::TSTP).expect("stop the job");
     session.wait_for("Stopped");
     // Not every `kill` wakes the job it sends a `TERM` to.
-    session.type_line("kill %1; kill -s CONT %1; wait %1; echo \"ended $?.\"");
-    session.wait_for("ended 143.");
+    session.type_line("kill %1; kill -s CONT %1");
+    // A shell says how a job ended before its next prompt.
+    let until = Instant::now() + WAIT;
+    while !session.text().contains("Terminated") {
+        assert!(Instant::now() < until, "still there: {}", session.text());
+        session.type_line(":");
+        std::thread::sleep(IDLE_POLL);
+    }
 }
 
 /// Requires that no program status report follows the last `restore` on the
@@ -11603,6 +11619,7 @@ fn a_provider_switch_keeps_the_conversation_and_the_next_request_carries_it_in_t
     session.type_bytes(b"and now?\r");
     session.wait_for("MARKER-THE-DAEMON-ANSWERED");
     wait_for_conclusions(&sandbox, 2);
+    at_rest(&session);
     session.type_bytes(&[0x04]);
     assert_eq!(session.wait_exit().code(), Some(0));
 
@@ -11738,6 +11755,7 @@ fn a_switch_off_llmux_sends_its_text_and_calls_and_leaves_the_signed_thinking_be
     session.type_bytes(b"once more\r");
     session.wait_for("MARKER-THE-GATEWAY-AGAIN");
     wait_for_conclusions(&sandbox, 3);
+    at_rest(&session);
     session.type_bytes(&[0x04]);
     assert_eq!(session.wait_exit().code(), Some(0));
 
@@ -11873,6 +11891,7 @@ fn after_a_model_change_on_llmux_no_block_the_earlier_model_signed_is_sent() {
     session.type_bytes(b"once more\r");
     session.wait_for("MARKER-M2-AGAIN");
     wait_for_conclusions(&sandbox, 3);
+    at_rest(&session);
     session.type_bytes(&[0x04]);
     assert_eq!(session.wait_exit().code(), Some(0));
 
@@ -11956,6 +11975,7 @@ fn a_session_switched_to_llmux(
     session.type_bytes(b"second question\r");
     session.wait_for("MARKER-DAEMON-SECOND");
     wait_for_conclusions(sandbox, 2);
+    at_rest(&session);
     session.type_bytes(&[0x04]);
     assert_eq!(session.wait_exit().code(), Some(0));
     let ids = sandbox.session_ids();
@@ -12029,6 +12049,7 @@ fn a_session_that_switched_provider_resumes_on_the_provider_it_recorded_whatever
     second.type_bytes(b"third question\r");
     second.wait_for("MARKER-DAEMON-RESUMED");
     wait_for_conclusions(&sandbox, 3);
+    at_rest(&second);
     second.type_bytes(&[0x04]);
     assert_eq!(second.wait_exit().code(), Some(0));
 
@@ -12979,8 +13000,13 @@ fn the_speed_column_and_the_switches_ride_as_upstreams_provider_options() {
     on_screen(
         &session,
         (40, 120),
-        &["  Ultrafast was requested, but Gateway did not confirm it was served;"],
-        &[],
+        &[
+            "  Ultrafast was requested, but Gateway did not confirm it was served;",
+            // The turn is over: what is sent before that joins it, on the
+            // speed it began with.
+            "s (\u{2191}",
+        ],
+        &["Generating"],
     );
     session.type_bytes(b"/fast\r");
     on_screen(
@@ -13311,6 +13337,7 @@ fn a_reply_a_terminal_draws_wider_is_named_on_the_screen_and_kept_as_written_eve
         "the history the model was sent"
     );
     wait_for_conclusions(&sandbox, 2);
+    at_rest(&second);
     second.type_bytes(&[0x04]);
     assert_eq!(second.wait_exit().code(), Some(0));
 }
@@ -13393,6 +13420,7 @@ fn a_code_panels_label_a_terminal_draws_wider_is_named_on_the_screen_and_kept_as
         "the history the model was sent"
     );
     wait_for_conclusions(&sandbox, 2);
+    at_rest(&second);
     second.type_bytes(&[0x04]);
     assert_eq!(second.wait_exit().code(), Some(0));
 }
@@ -13483,6 +13511,7 @@ fn an_attached_image_is_a_file_part_on_the_gateway_and_rides_with_the_history_ev
     session.type_bytes(b"and now?\r");
     session.wait_for("MARKER-AGAIN");
     wait_for_conclusions(&sandbox, 2);
+    at_rest(&session);
     session.type_bytes(&[0x04]);
     assert_eq!(session.wait_exit().code(), Some(0));
 
@@ -13564,6 +13593,7 @@ fn an_attached_image_is_a_file_part_on_the_gateway_and_rides_with_the_history_ev
     second.type_bytes(b"third\r");
     second.wait_for("MARKER-RESUMED");
     wait_for_conclusions(&sandbox, 3);
+    at_rest(&second);
     second.type_bytes(&[0x04]);
     assert_eq!(second.wait_exit().code(), Some(0));
     assert_eq!(
@@ -13728,6 +13758,7 @@ fn read_file_of_an_image_shows_it_to_the_model_on_every_later_request() {
     session.type_bytes(b"and now?\r");
     session.wait_for("MARKER-AGAIN");
     wait_for_conclusions(&sandbox, 2);
+    at_rest(&session);
     session.type_bytes(&[0x04]);
     assert_eq!(session.wait_exit().code(), Some(0));
 
@@ -13778,6 +13809,7 @@ fn a_model_the_catalog_lists_without_vision_is_told_why_the_tool_image_is_not_th
     session.type_bytes(b"what is in the picture?\r");
     session.wait_for("MARKER-SEEN");
     wait_for_conclusions(&sandbox, 1);
+    at_rest(&session);
     session.type_bytes(&[0x04]);
     assert_eq!(session.wait_exit().code(), Some(0));
     let requests = gateway.requests();
@@ -13941,6 +13973,7 @@ fn a_session_holding_an_image_is_refused_on_a_model_nobody_vouches_for_even_with
     session.type_bytes(b" look\r");
     session.wait_for("MARKER-WITH-IMAGE");
     wait_for_conclusions(&sandbox, 1);
+    at_rest(&session);
     session.type_bytes(&[0x04]);
     assert_eq!(session.wait_exit().code(), Some(0));
     let ids = sandbox.session_ids();
@@ -14022,6 +14055,7 @@ fn an_answer_and_a_call_cut_at_the_output_limit_say_so_on_the_screen() {
     wait_for_conclusions(&sandbox, 1);
     assert_eq!(daemon.message_requests().len(), 2);
     assert!(!sandbox.workspace.join("a.md").exists());
+    at_rest(&session);
     session.type_bytes(&[0x04]);
     assert_eq!(session.wait_exit().code(), Some(0));
 }
@@ -16773,6 +16807,7 @@ fn a_dollar_token_sends_upstreams_catalog_and_the_skills_whole_instructions() {
         &[],
     );
     wait_for_conclusions(&sandbox, 1);
+    at_rest(&session);
     session.type_bytes(&[0x04]);
     assert_eq!(session.wait_exit().code(), Some(0));
 

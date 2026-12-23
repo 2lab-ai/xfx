@@ -19360,6 +19360,8 @@ mod tests {
             finished
                 .recv_timeout(Duration::from_secs(60))
                 .expect("the reload did not finish within a minute");
+            // One asked for while another still ran is that one's next pass.
+            self.runtime.wait_reloaded(Duration::from_secs(60));
         }
 
         /// Every row the shell has written into the transcript since the
