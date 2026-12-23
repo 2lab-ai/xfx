@@ -860,6 +860,9 @@ impl QuestionPanel {
                 let shape = self.shape(cols, terminal_rows);
                 self.typed(character, shape)
             }
+            // An empty custom answer, or one of blanks alone, answers nothing
+            // (`advanceOnDecision`, `question_prompt.zig@v0.0.21`).
+            Act::Submit if drafting && self.entry_mut().draft.is_blank() => Answered::Nothing,
             Act::Submit => {
                 self.paste.reset();
                 let taken = self.entry_mut().choice();
@@ -1796,20 +1799,28 @@ mod tests {
     }
 
     #[test]
-    fn other_takes_unicode_text_and_an_empty_draft_is_still_an_answer() {
+    fn other_takes_unicode_text_and_a_blank_draft_answers_nothing() {
         let mut typed: Vec<Act> = vec![Act::Text('3')];
         typed.extend("네—ok".chars().map(Act::Text));
         typed.extend([Act::Submit, Act::Text('1')]);
         assert_eq!(submitted(&mut two(), &typed, 60, 40)[0], "네—ok");
+        // Nothing typed, and blanks alone.
+        for blank in ["", "  ", " \n "] {
+            let mut panel = two();
+            panel.apply(Act::Text('3'), 60, 40);
+            paste(&mut panel, blank, 60, 40);
+            assert_eq!(panel.apply(Act::Submit, 60, 40), Answered::Nothing);
+            assert_eq!(panel.draft(), Some(blank), "the field stays open");
+            assert!(panel.hint_text(120, false).ends_with("Question 1 of 2"));
+        }
+        // Nor does a blank take the place of an answer already given.
+        let mut panel = two();
+        for act in [Act::Text('2'), Act::Tab, Act::Text('3'), Act::Submit] {
+            panel.apply(act, 60, 40);
+        }
         assert_eq!(
-            submitted(
-                &mut two(),
-                &[Act::Text('3'), Act::Submit, Act::Text('1')],
-                60,
-                40
-            )[0],
-            "",
-            "upstream accepts an empty freeform"
+            submitted(&mut panel, &[Act::Tab, Act::Text('1')], 60, 40),
+            ["Quick", "Yes"]
         );
     }
 
