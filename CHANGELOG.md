@@ -104,6 +104,12 @@ upstream `fx`.** What is and is not implemented lives in
   never answered left a process waiting for ever.
 - `xfx ask`, `xfx goal` and the line shell ran the answers of two steps together.
   One blank line stands between them now, in `--json` too.
+- A table on a narrow screen keeps its words whole. It drops its frame when that
+  is enough and else shows each row as labelled lines. It cut words into columns
+  of three cells before. A path breaks after a `/` or `-` rather than inside a
+  name, and `<br>` starts a new line in a cell.
+- The numbers of a list line up from 1 to 999, what is nested in an item moves
+  with its number, and a wrapped list item in a quote continues under its text.
 
 ### Changed
 

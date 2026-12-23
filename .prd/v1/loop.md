@@ -30,7 +30,6 @@ machine-wide lock, and at most one of them owns `src/tui/shell.rs`.
 | V1-START | 🟡 | v1/start | Shell output above the launch stays. Late cursor answer. Title. |
 | V1-COMPACT | 🟡 | v1/compact | Percentage, own clock and final time, manual and automatic. |
 | V1-QUESTION | 🟡 | v1/question | Markdown, line breaks, resize, blank answer. |
-| V1-TABLES | 🟡 | v1/tables | Boxed, borderless and card layouts. `9.` and `10.` aligned. |
 | V1-COLOR | 🔴 | v1/color | `NO_COLOR`, `--no-color`, `TERM=dumb`, child `COLORFGBG`. |
 | V1-THEME | 🔴 | v1/theme | Shipped and user themes, live preview, rollback, tables repainted. |
 | V1-COPY | 🔴 | v1/copy | Targets and picker. Text paste. |

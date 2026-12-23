@@ -5,7 +5,9 @@ use super::ansi::{self, Styles};
 use super::block_parse as bp;
 use super::display_width;
 use super::inline_render::{self, RenderContext};
-use super::payload::{CodeBlockPayload, TableColumnAlign, TablePayload, TableRow};
+use super::payload::{
+    CodeBlockPayload, TableColumnAlign, TablePayload, TableRow, TABLE_CELL_LINE_BREAK,
+};
 use super::text_util as tu;
 
 pub(super) fn write_heading(
@@ -66,7 +68,7 @@ fn write_quoted_block_content(
         write_heading(cx, header.level, header.content, out);
         return;
     }
-    if write_list_line(cx, content, line_has_lf, out) {
+    if write_list_line(cx, content, line_has_lf, OrderedMarkers::AsWritten, out) {
         return;
     }
     inline_render::write_inline(
@@ -77,12 +79,34 @@ fn write_quoted_block_content(
     );
 }
 
+/// Where [`write_list_line`] puts an ordered item's number.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum OrderedMarkers {
+    /// Where the source has it: in a quote, whose lines do not say which item
+    /// they are nested in.
+    AsWritten,
+    /// Moved right by [`ordered_marker_pad`]. The caller moves the lines
+    /// nested in the item as far.
+    RightAligned,
+}
+
+/// The numbers of an ordered list end in this column, so the text of items 1
+/// to 999 starts in one.
+const ORDERED_NUMBER_COLUMNS: usize = 3;
+
+/// The blanks in front of `marker`, such as `1.` or `12)`: none for a longer
+/// number.
+pub(super) fn ordered_marker_pad(marker: &[u8]) -> usize {
+    ORDERED_NUMBER_COLUMNS.saturating_sub(marker.len() - 1)
+}
+
 /// Renders an unordered, ordered, or task list line without a trailing
 /// newline. False when `line` is not a list item.
 pub(super) fn write_list_line(
     cx: &mut RenderContext<'_>,
     line: &[u8],
     line_has_lf: bool,
+    markers: OrderedMarkers,
     out: &mut Vec<u8>,
 ) -> bool {
     if let Some(parsed) = bp::parse_unordered_list(line) {
@@ -108,6 +132,9 @@ pub(super) fn write_list_line(
     }
     if let Some(parsed) = bp::parse_ordered_list(line) {
         out.extend_from_slice(parsed.indent);
+        if markers == OrderedMarkers::RightAligned {
+            out.resize(out.len() + ordered_marker_pad(parsed.marker), b' ');
+        }
         ansi::write_dim(out, parsed.marker);
         out.push(b' ');
         if let Some(task) = bp::parse_task_list_item(parsed.content) {
@@ -166,58 +193,8 @@ fn write_task_list_marker(styles: &Styles, out: &mut Vec<u8>, task: bp::ParsedTa
     out.extend_from_slice(ansi::DIM_CLOSE.as_bytes());
 }
 
-/// A rendered cell; its width excludes ANSI escape bytes so table dividers
-/// stay aligned.
-struct RenderedCell {
-    bytes: Vec<u8>,
-    width: usize,
-}
-
 pub(super) fn render_table(cx: &mut RenderContext<'_>, buf: &[u8], out: &mut Vec<u8>) {
-    let table = parse_and_render_rows(cx, buf);
-
-    let col_count = table.iter().map(Vec::len).max().unwrap_or(0);
-    if table.is_empty() || col_count == 0 {
-        return;
-    }
-
-    let mut widths = vec![0usize; col_count];
-    for row in &table {
-        for (col, cell) in row.iter().enumerate() {
-            widths[col] = widths[col].max(cell.width);
-        }
-    }
-
-    let mut alignments = vec![TableColumnAlign::Left; col_count];
-    parse_column_alignments(buf, &mut alignments);
-
-    for (row_idx, row) in table.iter().enumerate() {
-        let is_header = row_idx == 0;
-        write_table_row(row, &widths, &alignments, is_header, out);
-        if is_header {
-            write_table_separator(&widths, out);
-        }
-    }
-}
-
-fn parse_and_render_rows(cx: &mut RenderContext<'_>, buf: &[u8]) -> Vec<Vec<RenderedCell>> {
-    let mut table = Vec::new();
-    for (line_idx, line) in table_lines(buf).enumerate() {
-        if line_idx == 1 {
-            continue;
-        }
-        let row = split_cells(line)
-            .into_iter()
-            .map(|raw_cell| {
-                let mut bytes = Vec::new();
-                inline_render::write_inline(cx, raw_cell, &mut bytes, false);
-                let width = display_width::visible_width_ignoring_ansi(&bytes);
-                RenderedCell { bytes, width }
-            })
-            .collect();
-        table.push(row);
-    }
-    table
+    render_table_payload(&parse_table_payload(cx, buf), out);
 }
 
 /// The `\n`-separated lines of a pipe buffer, without the empty piece after a
@@ -254,38 +231,6 @@ fn split_cells(line: &[u8]) -> Vec<&[u8]> {
         }
     }
     cells
-}
-
-/// ANSI escape bytes do not contribute to table column width.
-fn write_table_row(
-    cells: &[RenderedCell],
-    widths: &[usize],
-    alignments: &[TableColumnAlign],
-    is_header: bool,
-    out: &mut Vec<u8>,
-) {
-    for (col, &col_width) in widths.iter().enumerate() {
-        if col > 0 {
-            out.extend_from_slice(ansi::TABLE_COLUMN_SEP.as_bytes());
-        }
-        let col_align = if is_header {
-            TableColumnAlign::Left
-        } else {
-            alignments[col]
-        };
-        match cells.get(col) {
-            Some(cell) => write_padded_cell(
-                &cell.bytes,
-                cell.width,
-                col_width,
-                col_align,
-                is_header,
-                out,
-            ),
-            None => out.resize(out.len() + col_width, b' '),
-        }
-    }
-    out.push(b'\n');
 }
 
 fn write_padded_cell(
@@ -375,9 +320,10 @@ pub fn render_table_payload(table: &TablePayload, out: &mut Vec<u8>) {
 
     let mut widths = vec![0usize; table.column_count];
     for row in &table.rows {
-        for (col, cell) in row.cells.iter().enumerate() {
-            widths[col] =
-                widths[col].max(display_width::visible_width_ignoring_ansi(cell.as_bytes()));
+        for (cell, width) in row.cells.iter().zip(&mut widths) {
+            for line in cell_lines(cell) {
+                *width = (*width).max(display_width::visible_width_ignoring_ansi(line));
+            }
         }
     }
 
@@ -390,6 +336,11 @@ pub fn render_table_payload(table: &TablePayload, out: &mut Vec<u8>) {
     }
 }
 
+fn cell_lines(cell: &str) -> impl Iterator<Item = &[u8]> {
+    cell.as_bytes().split(|&byte| byte == TABLE_CELL_LINE_BREAK)
+}
+
+/// A row is as many lines as its tallest cell has.
 fn write_table_payload_row(
     cells: &[String],
     widths: &[usize],
@@ -397,25 +348,31 @@ fn write_table_payload_row(
     is_header: bool,
     out: &mut Vec<u8>,
 ) {
-    for (col, &col_width) in widths.iter().enumerate() {
-        if col > 0 {
-            out.extend_from_slice(ansi::TABLE_COLUMN_SEP.as_bytes());
-        }
-        let col_align = if is_header {
-            TableColumnAlign::Left
-        } else {
-            alignments[col]
-        };
-        match cells.get(col) {
-            Some(cell) => {
-                let cell = cell.as_bytes();
-                let width = display_width::visible_width_ignoring_ansi(cell);
-                write_padded_cell(cell, width, col_width, col_align, is_header, out);
+    let cells: Vec<Vec<&[u8]>> = cells
+        .iter()
+        .map(|cell| cell_lines(cell).collect())
+        .collect();
+    let height = cells.iter().map(Vec::len).max().unwrap_or(1);
+    for line in 0..height {
+        for (col, &col_width) in widths.iter().enumerate() {
+            if col > 0 {
+                out.extend_from_slice(ansi::TABLE_COLUMN_SEP.as_bytes());
             }
-            None => out.resize(out.len() + col_width, b' '),
+            let col_align = if is_header {
+                TableColumnAlign::Left
+            } else {
+                alignments[col]
+            };
+            match cells.get(col).and_then(|lines| lines.get(line)) {
+                Some(cell) => {
+                    let width = display_width::visible_width_ignoring_ansi(cell);
+                    write_padded_cell(cell, width, col_width, col_align, is_header, out);
+                }
+                None => out.resize(out.len() + col_width, b' '),
+            }
         }
+        out.push(b'\n');
     }
-    out.push(b'\n');
 }
 
 /// Parses a pipe buffer into a payload whose cells are already rendered.
@@ -429,7 +386,7 @@ pub(super) fn parse_table_payload(cx: &mut RenderContext<'_>, buf: &[u8]) -> Tab
             .into_iter()
             .map(|raw_cell| {
                 let mut rendered = Vec::new();
-                inline_render::write_inline(cx, raw_cell, &mut rendered, false);
+                inline_render::write_table_cell_inline(cx, raw_cell, &mut rendered);
                 tu::into_string(rendered)
             })
             .collect();

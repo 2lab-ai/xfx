@@ -316,7 +316,7 @@ impl Stop {
         if let Some(child) = self.lock().as_mut() {
             // Not reaped yet -- only `settle` reaps, under this lock -- so the
             // id is still this tool's.
-            let _ = child.kill();
+            end(child);
         }
     }
 
@@ -330,7 +330,7 @@ impl Stop {
     fn hold(&self, mut child: Child) -> bool {
         let mut slot = self.lock();
         if self.stopped() {
-            let _ = child.kill();
+            end(&mut child);
             let _ = child.wait();
             return false;
         }
@@ -350,7 +350,7 @@ impl Stop {
             // Given up, past its deadline, or a wait that failed: either way
             // the tool is not answering, and it is not left running.
             _ => {
-                let _ = child.kill();
+                end(child);
                 let _ = child.wait();
                 Some(false)
             }
@@ -364,6 +364,23 @@ impl Stop {
     fn lock(&self) -> MutexGuard<'_, Option<Child>> {
         self.0.child.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+/// Starts the tool that reads an image at the head of a process group of its
+/// own, for [`end`].
+fn start(command: &mut Command) -> std::io::Result<Child> {
+    use std::os::unix::process::CommandExt;
+    crate::process::spawn(command.process_group(0))
+}
+
+/// Kills a tool nobody has reaped, and with one of [`start`]'s whatever it
+/// started: what is on the path can be a script around the tool, and the tool
+/// itself would then go on, and go on writing.
+fn end(tool: &mut Child) {
+    if let Some(group) = rustix::process::Pid::from_raw(tool.id() as i32) {
+        let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+    }
+    let _ = tool.kill();
 }
 
 /// Why the clipboard gave no image.
@@ -499,7 +516,7 @@ impl Clipboard {
             .map_err(failed)?;
         let path = dir.join("clipboard.png");
         let read = tool(self, &path)
-            .and_then(|mut command| crate::process::spawn(&mut command))
+            .and_then(|mut command| start(&mut command))
             .map_err(failed)
             .and_then(|child| self.image_written(child, &path, stop));
         // Gone whichever way it went: what the clipboard held is the session's
@@ -922,7 +939,9 @@ mod tests {
 
         #[test]
         fn a_tool_that_writes_more_than_an_image_holds_is_not_waited_for() {
-            let tool = FakeTool::running("cat /dev/zero");
+            // A script around the tool, which must not outlive it either: it
+            // writes for as long as it lives.
+            let tool = FakeTool::running("cat /dev/zero &\necho $! > \"${0%/*}/hung\"\nwait");
             let read = tool
                 .clipboard()
                 .read_image_through(super::super::Clipboard::xclip, &Default::default());
@@ -930,6 +949,8 @@ mod tests {
                 read,
                 Err(super::super::ImageReadError::Failed("ImageTooLarge"))
             );
+            let pid = tool.hung().expect("the tool said who it is");
+            until(|| !FakeTool::alive(pid));
         }
 
         /// The capture harness's shim: `osascript` that exits 0 and writes

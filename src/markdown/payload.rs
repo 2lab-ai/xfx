@@ -12,9 +12,15 @@ pub enum TableColumnAlign {
     Center,
 }
 
+/// Where a rendered cell starts a new line: a model's `<br>`. A cell holds no
+/// other control outside its escapes, but for a tab.
+pub(crate) const TABLE_CELL_LINE_BREAK: u8 = b'\n';
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TableRow {
-    /// Each cell already rendered: inline markdown is ANSI, links are OSC 8.
+    /// Each cell already rendered: inline markdown is ANSI, links are OSC 8,
+    /// and each [`TABLE_CELL_LINE_BREAK`] starts a line that needs no style
+    /// from the one before it.
     pub cells: Vec<String>,
 }
 
