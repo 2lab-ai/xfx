@@ -58,29 +58,6 @@ impl StatusLine {
     }
 }
 
-/// The continuation a row of the expanded group wraps under, chosen by the
-/// tree glyph it starts with -- read past any colour it opens with, since
-/// xfx's header is painted before its `●` where upstream styles it after
-/// choosing (`expandedContinuationPrefix`, `tool_group_projection.zig:
-/// 1094-1100@481104fd`).
-pub(super) fn continuation_prefix(row: &str) -> &'static str {
-    let mut rest = row;
-    while let Some(len) = crate::tui::pacer::escape_at(rest) {
-        rest = &rest[len..];
-    }
-    if rest.starts_with('\u{251c}') || rest.starts_with('\u{2502}') {
-        "\u{2502} "
-    } else {
-        "  "
-    }
-}
-
-/// One row of the expanded group, fitted to `cols` without hiding any of it
-/// (`materializeExpandedOverride`, `tool_group_projection.zig:1064-1092@481104fd`).
-pub(super) fn expanded_rows(row: &str, cols: u16) -> Vec<String> {
-    wrap(row, cols, continuation_prefix(row))
-}
-
 /// `wrapFullToolStatus` (`transcript_blocks.zig:912-958@481104fd`): `text`
 /// word-wrapped to `cols`, each continuation row under `prefix` in the default
 /// style and then the attributes and foreground in force at the break.
@@ -528,18 +505,6 @@ mod tests {
     }
 
     #[test]
-    fn the_header_and_the_last_row_indent_past_their_glyph_and_the_others_keep_the_rail() {
-        // `expandedContinuationPrefix`, `tool_group_projection.zig:1097-1100@481104fd`.
-        assert_eq!(continuation_prefix("\u{251c} Read a.txt"), "\u{2502} ");
-        assert_eq!(continuation_prefix("\u{2502} more"), "\u{2502} ");
-        assert_eq!(continuation_prefix("\u{2514} Ran ls"), "  ");
-        assert_eq!(
-            continuation_prefix("\x1b[38;5;255m\u{25cf}\x1b[0m 2 tool calls"),
-            "  "
-        );
-    }
-
-    #[test]
     fn a_line_break_ends_a_row_and_a_trailing_one_leaves_an_empty_row() {
         // `scanToolStatusLine`'s hard break, and `wrapFullToolStatus`'s
         // trailing one (`transcript_blocks.zig:526-531,955@481104fd`).
@@ -612,7 +577,6 @@ mod tests {
             "\u{2514} Ran \x1b\u{65e5}\u{672c}\u{8a9e} words words words",
             "\x1b[38;5;250m\x1b\u{20ac}\u{20ac}\u{20ac} tail\x1b[39m",
         ] {
-            assert_eq!(continuation_prefix(text), "  ");
             for cols in 1u16..=12 {
                 let rows = wrap(text, cols, "\u{2502} ");
                 for row in &rows {

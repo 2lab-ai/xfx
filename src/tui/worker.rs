@@ -5298,6 +5298,10 @@ impl crate::agent::StepCompactor for TurnCompactor {
         self.spent.take()
     }
 
+    fn calls(&mut self) -> Vec<crate::session::ModelCall> {
+        self.spent.calls()
+    }
+
     fn stopped(&self) -> Option<String> {
         (self.ended.get() == Some(Feedback::Cancelled))
             .then(|| Feedback::Cancelled.label().to_string())
@@ -5739,6 +5743,12 @@ impl TurnJournal for StoppedAtApproval<'_> {
     // method added to it stops this from compiling until it is).
     fn presented(&mut self, call_id: &str, tool: &str, text: &str) {
         self.inner.presented(call_id, tool, text);
+    }
+
+    fn called(&mut self, call: &crate::session::ModelCall) {
+        if !self.left {
+            self.inner.called(call);
+        }
     }
 
     fn attach_images(&mut self, images: &[crate::image::Image]) -> Option<std::path::PathBuf> {
@@ -6730,25 +6740,18 @@ async fn one_turn(
     // way: the view is best effort and the record is not.
     let mut teed = super::full_transcript::Teed::new(
         &mut conversation.recorder,
+        provider_id.label(),
         events.clone(),
         turn.token.clone(),
     );
     // And a refusal the stop answered is recorded as the stop
     // ([`StoppedAtApproval`]).
     let mut journal = StoppedAtApproval::new(&mut teed, control);
-    // And each request the turn settles, as the full transcript's `» network:`
-    // record (`super::full_transcript::Networked`).
-    let provider = super::full_transcript::Networked::new(
-        provider,
-        provider_id.label(),
-        events.clone(),
-        turn.token.clone(),
-    );
     // And each request's images read again from the session's copies, so a
     // changed one fails it before the network hears of it, after the turn's
     // prompt is recorded ([`crate::session::store::CopiesChecked`]).
     let provider = crate::session::store::CopiesChecked {
-        inner: &provider,
+        inner: provider,
         copies: replay_copies,
         failed: Default::default(),
     };
@@ -7063,7 +7066,7 @@ mod tests {
     };
     use crate::provider::effort::TurnSettings;
     use crate::provider::Wire;
-    use crate::session::TurnConclusion;
+    use crate::session::{CallEnd, ModelCall, Resent, TurnConclusion};
     use crate::tools::undo::Mark;
 
     /// A configuration from a home and a workspace that exist and hold no
@@ -9290,6 +9293,28 @@ mod tests {
             SessionEvent::UserMessage {
                 text: format!("prompt {HOSTILE}"),
             },
+            SessionEvent::UsageRecorded {
+                input_tokens: None,
+                output_tokens: None,
+                turn_output_tokens: None,
+                counted: None,
+                call: Some(Box::new(ModelCall {
+                    at_ms: 1,
+                    model: format!("m {HOSTILE}"),
+                    served_by: Some(format!("s {HOSTILE}")),
+                    generation_id: Some(format!("g {HOSTILE}")),
+                    end: CallEnd::Failed {
+                        failure: format!("f {HOSTILE}"),
+                        detail: Some(format!("TOKEN=FICTIONAL {HOSTILE}")),
+                        retry_after_s: None,
+                        resent: Some(Resent {
+                            on_try: 2,
+                            cause: format!("c {HOSTILE}"),
+                        }),
+                    },
+                    ..ModelCall::default()
+                })),
+            },
             SessionEvent::AssistantMessage {
                 text: format!("looking {HOSTILE}"),
                 tool_calls: vec![crate::session::RecordedToolCall {
@@ -9376,13 +9401,38 @@ mod tests {
                         all.push_str(shown.target.as_deref().unwrap_or(""));
                     }
                     HydratedStep::ToolResult { id, .. } => all.push_str(id),
-                    HydratedStep::Answered(answers) => {
+                    HydratedStep::Answered { id, answers } => {
+                        all.push_str(id);
                         for saved in answers {
                             all.push_str(&saved.question);
                             all.push_str(&saved.answer);
                         }
                     }
-                    HydratedStep::Asked => {}
+                    HydratedStep::Asked { id } => all.push_str(id),
+                    // Each of its words as it is: a debug form would spell
+                    // the bytes this looks for.
+                    HydratedStep::Called(call) => {
+                        let CallEnd::Failed {
+                            failure,
+                            detail,
+                            resent,
+                            ..
+                        } = &call.end
+                        else {
+                            panic!("the session's one call failed: {call:?}");
+                        };
+                        for word in [
+                            Some(&call.provider),
+                            Some(&call.model),
+                            call.served_by.as_ref(),
+                            call.generation_id.as_ref(),
+                            Some(failure),
+                            detail.as_ref(),
+                            resent.as_ref().map(|resent| &resent.cause),
+                        ] {
+                            all.push_str(word.expect("every word of the call"));
+                        }
+                    }
                 }
             }
             for (id, detail) in &turn.details {
@@ -9418,6 +9468,9 @@ mod tests {
         // The answered batch's question and answer, decoded and made inert.
         assert!(text.contains("q x ]0;pwned y [2Jz 31m"), "{text:?}");
         assert!(text.contains("a x ]0;pwned y [2Jz 31m"), "{text:?}");
+        // And a request's words, the provider's masked.
+        assert!(text.contains("m x ]0;pwned y [2Jz 31m"), "{text:?}");
+        assert!(!text.contains("FICTIONAL"), "{text:?}");
         assert_eq!(obeyed(&text), Vec::<char>::new(), "{text:?}");
 
         // The picker's, across the channel as the runtime sends it.
@@ -11685,6 +11738,9 @@ mod tests {
             fn presented(&mut self, call_id: &str, _tool: &str, _text: &str) {
                 self.1.push(format!("presented {call_id}"));
             }
+            fn called(&mut self, call: &crate::session::ModelCall) {
+                self.1.push(format!("called {}", call.model));
+            }
             fn attach_images(
                 &mut self,
                 images: &[crate::image::Image],
@@ -11791,6 +11847,9 @@ mod tests {
             }
             fn change_made(&mut self, _: &str, _: &crate::permission::ApprovalDiff) {}
             fn presented(&mut self, _: &str, _: &str, _: &str) {}
+            fn called(&mut self, _: &crate::session::ModelCall) {
+                self.0.push("called");
+            }
             fn attach_images(&mut self, _: &[crate::image::Image]) -> Option<std::path::PathBuf> {
                 None
             }
@@ -16114,6 +16173,7 @@ mod tests {
             wire: Wire::VercelGateway,
             billing: None,
             service_tier: None,
+            served: None,
         }
     }
 
@@ -16129,6 +16189,7 @@ mod tests {
             wire: Wire::VercelGateway,
             billing: None,
             service_tier: None,
+            served: None,
         }
     }
 
@@ -21762,7 +21823,7 @@ mod tests {
         let answered: Vec<_> = steps
             .iter()
             .filter_map(|step| match step {
-                HydratedStep::Answered(answers) => Some(answers.clone()),
+                HydratedStep::Answered { answers, .. } => Some(answers.clone()),
                 _ => None,
             })
             .collect();
@@ -21775,7 +21836,9 @@ mod tests {
             "{steps:?}"
         );
         assert!(
-            !steps.iter().any(|step| matches!(step, HydratedStep::Asked)),
+            !steps
+                .iter()
+                .any(|step| matches!(step, HydratedStep::Asked { .. })),
             "{steps:?}"
         );
 

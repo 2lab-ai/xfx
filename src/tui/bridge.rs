@@ -200,11 +200,12 @@ pub(crate) enum UiEvent {
         call_id: String,
         detail: super::full_transcript::Detail,
     },
-    /// A record only the full transcript shows: one provider request the turn
-    /// settled (`super::full_transcript::Networked`), as upstream's
-    /// `full_detail_record` event carries its `» network:` notice
-    /// (`orchestrator.zig:4251-4280`).
+    /// A notice only the full transcript shows, where the stream had got to
+    /// when it was said: what a turn's skills left out.
     FullDetail(super::notice::Notice),
+    /// A request to a model settled, for its line on the full transcript
+    /// (upstream's `model_call` event).
+    Called(crate::session::ModelCall),
     /// A question only the person at the terminal can answer (Task 17).
     ///
     /// Carries the id it was asked under
@@ -643,6 +644,7 @@ impl UiEvent {
                 topic: inert_owned(notice.topic),
                 body: display(notice.body),
             }),
+            Self::Called(call) => Self::Called(inert_call(call)),
             // The provider is an enum this crate wrote; the model id is a
             // string that came out of a settings file or a daemon's catalog,
             // and is therefore exactly as foreign as a delta.
@@ -1025,6 +1027,45 @@ pub(crate) fn inert_hydration(
     }
 }
 
+/// A request with its words made safe to show: the model is a settings file's,
+/// what failed the provider's, and all of it any log's that is replayed. Each
+/// is a part of one line, which none of them is long enough to push off it.
+pub(crate) fn inert_call(call: crate::session::ModelCall) -> crate::session::ModelCall {
+    use crate::session::{CallEnd, ModelCall, Resent};
+    let clean = |text: String| {
+        let line = crate::output::safe_one_line(&sanitize::mask(&text), 256);
+        sanitize::terminal_safe(&line)
+    };
+    ModelCall {
+        provider: clean(call.provider),
+        model: clean(call.model),
+        served_by: call.served_by.map(clean),
+        generation_id: call.generation_id.map(clean),
+        end: match call.end {
+            CallEnd::Answered { finish, on_try } => CallEnd::Answered {
+                finish: clean(finish),
+                on_try,
+            },
+            CallEnd::Failed {
+                failure,
+                detail,
+                retry_after_s,
+                resent,
+            } => CallEnd::Failed {
+                failure: clean(failure),
+                detail: detail.map(clean),
+                retry_after_s,
+                resent: resent.map(|resent| Resent {
+                    cause: clean(resent.cause),
+                    ..resent
+                }),
+            },
+            end => end,
+        },
+        ..call
+    }
+}
+
 /// One listed session with its text made inert.
 pub(crate) fn inert_session(
     session: super::session_picker::ListedSession,
@@ -1067,16 +1108,20 @@ fn inert_step(step: super::hydration::HydratedStep) -> super::hydration::Hydrate
         // A saved document's questions and answers, as the panel's own
         // entries would have crossed: the rows that show them tame them again
         // (`super::question`'s `resolution_rows`).
-        HydratedStep::Answered(answers) => HydratedStep::Answered(
-            answers
+        HydratedStep::Answered { id, answers } => HydratedStep::Answered {
+            id: inert_owned(id),
+            answers: answers
                 .into_iter()
                 .map(|saved| crate::tools::question::SavedAnswer {
                     question: inert_owned(saved.question),
                     answer: inert_owned(saved.answer),
                 })
                 .collect(),
-        ),
-        HydratedStep::Asked => HydratedStep::Asked,
+        },
+        HydratedStep::Asked { id } => HydratedStep::Asked {
+            id: inert_owned(id),
+        },
+        HydratedStep::Called(call) => HydratedStep::Called(Box::new(inert_call(*call))),
         HydratedStep::Feedback(text) => HydratedStep::Feedback(inert_owned(text)),
         HydratedStep::Steer(text) => HydratedStep::Steer(inert_owned(text)),
     }
@@ -1105,6 +1150,7 @@ fn display_detail(mut detail: super::full_transcript::Detail) -> super::full_tra
             }
         }
         Detail::Result(text) => clean(text),
+        Detail::At(_) => {}
         Detail::Change(diff) => {
             clean(&mut diff.before);
             clean(&mut diff.after);
@@ -2020,7 +2066,7 @@ impl EventSink for UiEventSink {
     }
 
     /// The row that counts down to the next try, told as the event it is drawn
-    /// from, and the full transcript's record of the failure behind it.
+    /// from.
     ///
     /// Through the same permit every other event waits for, and its failure
     /// dropped: a turn that was cancelled or a UI that is gone is told so by
@@ -2033,7 +2079,6 @@ impl EventSink for UiEventSink {
             wants_model: resend.refused.is_some(),
             delay: resend.delay,
         });
-        let _ = self.send(UiEvent::FullDetail(super::retry::record(resend)));
     }
 
     /// Which of the band's steers the turn took.
@@ -2152,7 +2197,7 @@ mod tests {
     }
 
     #[test]
-    fn a_wait_is_the_rows_event_and_then_the_full_transcripts_record_of_the_failure() {
+    fn a_wait_is_the_rows_event_alone() {
         let (tx, mut rx) = tokio::sync::mpsc::channel(UI_EVENTS);
         let mut sink = UiEventSink::new(tx, CancellationToken::new());
         let error = crate::gateway::ProviderError::Status {
@@ -2178,15 +2223,8 @@ mod tests {
                 delay: Duration::from_secs(2),
             })
         );
-        let Some(UiEvent::FullDetail(record)) = rx.blocking_recv() else {
-            panic!("the failure left no record");
-        };
-        assert_eq!(record.topic, "recovery");
-        assert_eq!(
-            record.body,
-            "m 1 refused: HTTP 503: busy  [2J \u{b7} retrying in 2s (try 4)\n\
-             the Gateway returned HTTP 503: busy \\x1b[2J"
-        );
+        // What failed is the request's own line, which the journal tells
+        // (`super::super::full_transcript::Teed`).
         assert_eq!(rx.blocking_recv(), None);
     }
 
@@ -3596,6 +3634,75 @@ mod tests {
         assert_eq!(
             notice.body,
             "network\n  tokens: 1,200 in · 40 out\n  password=[redacted] end"
+        );
+    }
+
+    #[test]
+    fn a_calls_line_is_inert_masked_and_one_line_wherever_its_words_came_from() {
+        // A model's name is a settings file's or a gateway's, a failure's words
+        // the provider's, and a replayed log's anybody's.
+        use crate::session::{CallEnd, ModelCall, Resent};
+        let hostile = |name: &str| format!("{name}\u{1b}[2J\nTOKEN=FICTIONAL \u{202e}x");
+        let safe = |shown: &str| {
+            !shown.contains("FICTIONAL")
+                && !shown
+                    .chars()
+                    .any(|c| c.is_control() || matches!(c, '\u{202a}'..='\u{202e}'))
+        };
+        let call = ModelCall {
+            provider: hostile("p"),
+            model: hostile("m"),
+            served_by: Some(hostile("s")),
+            generation_id: Some(hostile("g")),
+            end: CallEnd::Failed {
+                failure: hostile("f"),
+                detail: Some(hostile("d")),
+                retry_after_s: None,
+                resent: Some(Resent {
+                    on_try: 2,
+                    cause: hostile("c"),
+                }),
+            },
+            ..ModelCall::default()
+        };
+        let UiEvent::Called(shown) = UiEvent::Called(call.clone()).made_inert() else {
+            panic!("another event");
+        };
+        assert_eq!(inert_call(call.clone()), shown, "a replayed one");
+        let CallEnd::Failed {
+            failure,
+            detail,
+            resent,
+            ..
+        } = &shown.end
+        else {
+            panic!("another end");
+        };
+        for text in [
+            &shown.provider,
+            &shown.model,
+            shown.served_by.as_ref().expect("who served it"),
+            shown.generation_id.as_ref().expect("its id"),
+            failure,
+            detail.as_ref().expect("the provider's words"),
+            &resent.as_ref().expect("the next try").cause,
+        ] {
+            assert!(safe(text), "{text:?}");
+            assert!(text.contains("[redacted]"), "{text:?}");
+        }
+        let answered = ModelCall {
+            end: CallEnd::Answered {
+                finish: hostile("stop"),
+                on_try: None,
+            },
+            model: "m".repeat(4_000),
+            ..call
+        };
+        let shown = inert_call(answered);
+        assert!(shown.model.len() <= 260, "{}", shown.model.len());
+        assert!(
+            matches!(&shown.end, CallEnd::Answered { finish, .. } if safe(finish)),
+            "{shown:?}"
         );
     }
 

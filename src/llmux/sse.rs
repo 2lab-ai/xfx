@@ -334,6 +334,7 @@ impl AnthropicReader {
                 // bill names one: the provider adds it ([`super::bill`]).
                 billing: None,
                 service_tier: None,
+                served: None,
             }),
             None => Err(SseError::MissingFinish),
         }

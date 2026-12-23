@@ -9109,9 +9109,8 @@ fn a_change_too_big_for_the_band_is_reviewed_on_a_screen_of_its_own_and_the_band
     drop(gateway);
 }
 
-/// The full transcript's footer (`src/tui/full_transcript.rs`, upstream's
-/// `paint_plan.zig:1003`).
-const FULL_FOOTER: &str = "full detail \u{b7} ctrl+o close";
+/// The full transcript's keys (`src/tui/full_transcript.rs`).
+const FULL_FOOTER: &str = "esc close \u{b7} pgup/pgdn scroll";
 
 #[test]
 fn a_request_that_fails_goes_again_until_it_is_answered_and_the_screen_says_so() {
@@ -9177,35 +9176,52 @@ fn a_request_that_fails_goes_again_until_it_is_answered_and_the_screen_says_so()
     assert!(!asked[2].json().to_string().contains("and this"));
     assert!(asked[3].json().to_string().contains("and this"));
 
-    // What the provider said is on the full transcript.
+    // Each request is on the full transcript: the ones that failed, and under
+    // its text the one that got through, on which try. The half that was taken
+    // back is not there either.
     session.type_bytes(&[0x0f]);
-    let text = session.wait_until("the failure on the full transcript", |text| {
+    let text = session.wait_until("the calls on the full transcript", |text| {
         last_hidden_frame(text)
-            .is_some_and(|frame| frame.contains(FULL_FOOTER) && frame.contains("HALL-FULL"))
+            .is_some_and(|frame| frame.contains(FULL_FOOTER) && frame.contains("MARKER-JOINED"))
     });
-    let frame = without_colour(last_hidden_frame(&text).expect("a complete frame"));
-    assert!(
-        frame.contains("! recovery: Gateway error \u{b7} retrying in 1s (try 2)"),
-        "{frame:?}"
-    );
-    // The answer's two halves are apart there too, as on the screen.
     let shown = Screen::of(SIZE.0, SIZE.1, &text);
-    let half = shown.find("MARKER-HALF").expect("the half");
-    let rows = |from: usize, count: usize| -> Vec<String> {
-        (from..from + count)
-            .map(|row| shown.row_text(row))
-            .collect()
+    let rows: Vec<String> = (1..=SIZE.0).map(|row| shown.row_text(row)).collect();
+    // What stands after the time, which is the first of a line's parts.
+    let said = |row: &str| -> String {
+        let row = row.trim_start();
+        row.split_once(" \u{b7} ")
+            .map_or(row, |(_, said)| said)
+            .to_string()
     };
+    let at = |text: &str| {
+        rows.iter()
+            .position(|row| row.trim() == text)
+            .unwrap_or_else(|| panic!("no {text:?} in {rows:#?}"))
+    };
+    let whole = at("MARKER-WHOLE");
     assert_eq!(
-        rows(half, 5),
-        [
-            "  MARKER-HALF",
-            "",
-            "  \u{21bb} Restarted the answer",
-            "",
-            "  MARKER-WHOLE"
-        ]
+        said(&rows[whole - 3]),
+        "Connection lost \u{b7} retrying (try 2)",
+        "{rows:#?}"
     );
+    assert!(
+        rows[whole + 1].ends_with(" \u{b7} recovered on try 2"),
+        "{rows:#?}"
+    );
+    let joined = at("MARKER-JOINED");
+    assert!(
+        rows[joined + 1].ends_with(" \u{b7} recovered on try 2"),
+        "{rows:#?}"
+    );
+    assert!(
+        rows[whole..joined]
+            .iter()
+            .any(|row| said(row) == "Gateway error \u{b7} retrying (try 2)"),
+        "{rows:#?}"
+    );
+    for gone in ["MARKER-HALF", "Restarted the answer"] {
+        assert!(!rows.iter().any(|row| row.contains(gone)), "{rows:#?}");
+    }
     // Closed before the next keys, so they reach the composer as keys rather
     // than an Escape that prefixes them.
     session.type_bytes(&[0x0f]);
@@ -9336,11 +9352,8 @@ fn ctrl_o_shows_what_a_tool_read_on_the_other_plane_and_gives_the_band_back_with
         Reply::Sse(content_only(&["the read is done"])),
     ]);
     pty.resize(24, 80);
-    // The header reads the local zone (v0.0.16's c9bc4876): UTC, whatever
-    // this machine's is.
-    let mut command = tui_with(&sandbox, &gateway);
-    command.env("TZ", "UTC");
-    let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
+    let mut session =
+        Session::spawn_without_taking_the_terminal(&pty, tui_with(&sandbox, &gateway));
     session.wait_for(READY);
     session.type_bytes(b"read the notes\r");
     session.wait_for("the read is done");
@@ -9362,10 +9375,6 @@ fn ctrl_o_shows_what_a_tool_read_on_the_other_plane_and_gives_the_band_back_with
     assert!(
         frame.contains("Read notes.txt"),
         "the call's row: {frame:?}"
-    );
-    assert!(
-        frame.contains(" UTC \u{b7} Tool"),
-        "the call's header: {frame:?}"
     );
 
     // Escape closes it, and the band comes back with the draft in it.
@@ -9403,12 +9412,10 @@ fn zone_file(name: &[u8], offset_s: i32) -> Vec<u8> {
 }
 
 #[test]
-fn ctrl_o_reads_its_headers_in_the_local_zone_and_never_prints_a_zone_files_escapes() {
-    // v0.0.16 (c9bc4876): an entry's header is read in the zone `TZ` names,
-    // and its abbreviation is shown only when it is a plain token
-    // (`local_time.zig:102-124@481104fd`). `TZ` may name any file; this
-    // one's abbreviation is an OSC that would retitle the terminal. The
-    // header shows the offset instead, and the name's bytes nowhere.
+fn ctrl_o_reads_its_times_in_the_local_zone_and_never_prints_a_zone_files_escapes() {
+    // A time is read in the zone `TZ` names (`local_time.zig@v0.0.21`), and
+    // `TZ` may name any file: this one's abbreviation is an OSC that would
+    // retitle the terminal, and its bytes are nowhere on the page.
     use support::fake_gateway::{content_only, finish, sse_body, tool_call, Reply};
     let sandbox = Sandbox::new();
     let pty = Pty::open();
@@ -9439,11 +9446,25 @@ fn ctrl_o_reads_its_headers_in_the_local_zone_and_never_prints_a_zone_files_esca
         last_hidden_frame(text)
             .is_some_and(|frame| frame.contains(FULL_FOOTER) && frame.contains("Read notes.txt"))
     });
-    let frame = last_hidden_frame(&text).expect("the wait returns on a complete frame");
-    assert!(
-        frame.contains(" +0530 \u{b7} Tool"),
-        "the call's header: {frame:?}"
-    );
+    // Half past or half to: the minutes under the call are not UTC's.
+    let shown = Screen::of(24, 80, &text);
+    let row = shown.find("Read notes.txt").expect("the call") + 1;
+    let time = shown.row_text(row);
+    let minutes = |clock: &str| -> i64 {
+        let parts: Vec<i64> = clock
+            .trim()
+            .split(':')
+            .map(|part| part.parse().expect("a number"))
+            .collect();
+        parts[0] * 60 + parts[1]
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("a clock")
+        .as_secs();
+    let local = i64::try_from(now / 60).expect("minutes") + 5 * 60 + 30;
+    let ago = (local - minutes(&time)).rem_euclid(24 * 60);
+    assert!(ago < 5, "{ago} minutes from {time:?} at +05:30");
     assert!(
         !text.contains("XQZ"),
         "the zone's name reached the terminal: {text:?}"
@@ -14700,7 +14721,8 @@ fn compact_replaces_the_older_turn_in_every_later_request_and_a_resume_keeps_it(
     // The notes request writes no frame of its own: the local usage ledger
     // that kept its cost is retired (US-U5), as upstream's is (`a41fc2d4`).
     // The checkpoint follows the second turn's conclusion, and the log holds
-    // one `usage_recorded` per turn.
+    // one `usage_recorded` per turn, beside the one that each of its three
+    // requests has for Ctrl-O. The notes were no turn's, and have none.
     let frames = session_frames(&sandbox);
     let at = frames
         .iter()
@@ -14712,13 +14734,12 @@ fn compact_replaces_the_older_turn_in_every_later_request_and_a_resume_keeps_it(
         "{}",
         frames[at - 1]
     );
-    assert_eq!(
-        frames
-            .iter()
-            .filter(|frame| frame["event"]["kind"] == "usage_recorded")
-            .count(),
-        2
-    );
+    let (requests, turns): (Vec<_>, Vec<_>) = frames
+        .iter()
+        .map(|frame| &frame["event"])
+        .filter(|event| event["kind"] == "usage_recorded")
+        .partition(|event| event["call"].is_object());
+    assert_eq!((requests.len(), turns.len()), (3, 2));
 
     // The checkpoint covers the first turn and keeps its exact texts.
     let frame = checkpoints(&sandbox).remove(0);
@@ -15534,6 +15555,7 @@ fn session_recorded_at_nought(sandbox: &Sandbox, reply: &str) -> String {
             output_tokens: Some(5),
             turn_output_tokens: Some(5),
             counted: None,
+            call: None,
         },
         SessionEvent::TurnConcluded {
             outcome: TurnConclusion::Final {
@@ -16361,15 +16383,19 @@ fn ctrl_c_stops_an_automatic_compaction_and_its_turn_and_the_log_says_the_turn_s
         .iter()
         .position(|frame| frame["event"]["text"] == "second question")
         .expect("the stopped turn's prompt was recorded");
-    // The notes request was stopped after it was sent, so it may have reached
-    // a model (`ambiguous_delivery`, `session_usage.zig:43-53@c1db9191`): the
-    // turn writes its frame -- no totals, its summary row's output -- and,
+    // The notes request was stopped after it was sent: its own frame, then,
+    // since it may have reached
+    // a model (`ambiguous_delivery`, `session_usage.zig:43-53@c1db9191`), the
+    // turn's -- no totals, its summary row's output -- and,
     // with the ledger retired (US-U5), nothing about what it cost.
-    let usage = &frames[asked + 1]["event"];
+    let call = &frames[asked + 1]["event"]["call"];
+    assert_eq!(call["notes"], true, "{call}");
+    assert_eq!(call["end"]["kind"], "stopped", "{call}");
+    let usage = &frames[asked + 2]["event"];
     assert_eq!(usage["kind"], "usage_recorded", "{usage}");
     assert!(usage.get("unaccounted").is_none(), "{usage}");
     assert!(usage["turn_output_tokens"].is_u64(), "{usage}");
-    let concluded = &frames[asked + 2]["event"];
+    let concluded = &frames[asked + 3]["event"];
     assert_eq!(concluded["kind"], "turn_concluded", "{concluded}");
     assert_eq!(concluded["outcome"]["kind"], "interrupted");
     // The sentence the user was shown, and whose stop it was in a field of

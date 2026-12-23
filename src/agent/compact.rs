@@ -63,7 +63,9 @@ use crate::session::checkpoint::{
     REPLACED_MARK,
 };
 use crate::session::store::TURN_ABORTED;
-use crate::session::{turn_messages, DurableState, HistoryTurn, SessionEvent, SteerSource};
+use crate::session::{
+    turn_messages, DurableState, HistoryTurn, ModelCall, SessionEvent, SteerSource,
+};
 
 /// The notes request's system message (`summarize.zig:159-162`).
 pub const SYSTEM_PROMPT: &str = "You write compaction notes on an AI coding assistant's work \
@@ -3007,12 +3009,18 @@ pub struct Caller<'a> {
 #[derive(Debug, Default)]
 pub struct Spent {
     asked: Cell<bool>,
+    calls: RefCell<Vec<ModelCall>>,
 }
 
 impl Spent {
     /// Whether one was since it was last asked, emptying it.
     pub fn take(&self) -> bool {
         self.asked.replace(false)
+    }
+
+    /// Every notes request since it was last asked, in order.
+    pub(crate) fn calls(&self) -> Vec<ModelCall> {
+        self.calls.take()
     }
 }
 
@@ -3165,7 +3173,15 @@ async fn send(
         counter: &asked.counter,
         progress: caller.progress,
     };
+    let sent = super::call::Asked::now();
     let outcome = caller.provider.stream(request, &mut counting).await;
+    if let Some(call) = sent.settled(model, Some(&outcome)) {
+        let call = ModelCall {
+            notes: true,
+            ..call
+        };
+        caller.spent.calls.borrow_mut().push(call);
+    }
     // What the provider reported the request used; the cache counts come
     // with a bill, when the provider sent one (`text_completion.zig:272-275`).
     let (usage, cached) = match &outcome {
@@ -3529,6 +3545,7 @@ mod tests {
                 opened: seq,
                 last: seq + 2,
                 steps: vec![seq + 1],
+                ..TurnSeqs::default()
             },
         }
     }
@@ -3578,6 +3595,7 @@ mod tests {
                 opened: seq,
                 last: seq + 4,
                 steps: vec![seq + 1, seq + 2, seq + 3],
+                ..TurnSeqs::default()
             },
         }
     }
@@ -3649,6 +3667,7 @@ mod tests {
             wire: Wire::VercelGateway,
             billing: None,
             service_tier: None,
+            served: None,
         })
     }
 
@@ -3886,6 +3905,7 @@ mod tests {
                 opened: seq,
                 last,
                 steps: step_seqs,
+                ..TurnSeqs::default()
             },
         }
     }
