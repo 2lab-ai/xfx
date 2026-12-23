@@ -559,12 +559,14 @@ async fn run_ask(
     // session that does not exist must fail before a token is spent.
     // Upstream's `ask` has no sentence for a session a prompt image's blob is
     // gone from, nor for a request such an image fails: the error goes up and
-    // its name is printed, `fx: <Error>`, or with `--json` is the error
+    // its name is printed, `fx: <Error>`, or with `--json` is the error. xfx
+    // has one for the first, and `--json` keeps the name
     // (`askErrorNotice`, `cli_ask.zig:1189-1197@481104fd`; `:1306-1326`,
     // `:1802-1823`; `tryWriteErrorMessage`, `app_entry_runtime.zig:563-567`).
     let failure = match open_session(config, &request, mode) {
         Ok(opened) => Ok(opened),
-        Err(SessionError::Unreadable { error, .. }) => Err(named(request.json, error)),
+        Err(SessionError::Unreadable { error, .. }) if request.json => Err(error.to_string()),
+        Err(err @ SessionError::Unreadable { .. }) => Err(format!("xfx: {err}")),
         Err(err) => Err(err.to_string()),
     };
     let mut opened = match failure {

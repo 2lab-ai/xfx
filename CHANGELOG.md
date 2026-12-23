@@ -113,6 +113,8 @@ fx v0.0.21.
   what xfx refuses.
 - Escape twice clears the draft only when nothing was typed in between.
 - xfx says at launch when a session cannot be saved because `HOME` is not set.
+- A session whose images are missing or cannot be read says so. It said `xfx: Io` or
+  `xfx: InvalidSessionFormat`, which `--json` still does.
 - `/settings` finds a model by its name.
 - `/model` says `effort: default` for a model that has no effort levels. It named the
   level of the model before, which was not sent.

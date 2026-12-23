@@ -300,18 +300,20 @@ impl fmt::Display for SessionError {
                 "session `{id}` cannot be trusted and was not read: {}",
                 crate::output::safe_one_line(detail, usize::MAX)
             ),
-            // Upstream's launch line (`app_entry_runtime.zig:278-285@481104fd`)
-            // up to its two pointers, `Run \`fx doctor\`; if it is recoverable,
-            // use \`fx session recover <id>\`.`: xfx's `doctor` reads no image
-            // and xfx has no `session recover` (`docs/parity.md`, `/image`).
-            // Upstream's launch has a sentence for the one and prints the
-            // other's name (`app_entry_runtime.zig:278-301@481104fd`,
-            // `formatUnexpectedError`, `:537-539`).
-            Self::Unreadable {
-                error: "InvalidSessionFormat",
-                ..
-            } => f.write_str("saved session is unreadable."),
-            Self::Unreadable { error, .. } => f.write_str(error),
+            // Upstream says `saved session is unreadable` for the first and
+            // prints the name of the other, `fx: io`
+            // (`app_entry_runtime.zig:278-301@481104fd`). Both are about the
+            // session's images here, so both say so. `--json` keeps the name.
+            Self::Unreadable { id, error } => {
+                let why = match *error {
+                    "InvalidSessionFormat" => "an image it holds is missing from",
+                    _ => "xfx cannot read the images in",
+                };
+                write!(
+                    f,
+                    "session `{id}` cannot be opened: {why} its `images` folder"
+                )
+            }
             // The folder is a file's words, said as `Corrupt`'s detail is.
             Self::OtherFolder { session, here } => {
                 let theirs = crate::output::safe_one_line(&session.workspace_root, usize::MAX);
@@ -6599,7 +6601,10 @@ mod tests {
                 match refused {
                     Err(err) => assert_eq!(
                         err.to_string(),
-                        "saved session is unreadable.",
+                        format!(
+                            "session `{id}` cannot be opened: an image it holds is missing from \
+                             its `images` folder"
+                        ),
                         "{how}, waiting: {waiting}"
                     ),
                     Ok(_) => panic!("{how}, waiting: {waiting}: the resume went on"),
@@ -7286,12 +7291,15 @@ mod tests {
         let dir = store.session_dir(&id);
         let folder = dir.join(IMAGES_DIR);
         let before = every_file(&dir);
+        let cannot_read = format!(
+            "session `{id}` cannot be opened: xfx cannot read the images in its `images` folder"
+        );
         for bits in [0o000, 0o100, 0o400] {
             mode(&folder, bits);
             let refused = store.resume(&Selector::Id(id.clone()), &workspace);
             mode(&folder, 0o700);
             match refused {
-                Err(err) => assert_eq!(err.to_string(), "Io", "{bits:o}"),
+                Err(err) => assert_eq!(err.to_string(), cannot_read, "{bits:o}"),
                 Ok(_) => panic!("{bits:o}: a copy the resume cannot stat let it go on"),
             }
             assert_eq!(
@@ -7307,7 +7315,7 @@ mod tests {
         std::fs::remove_file(&folder).expect("unlink");
         std::fs::rename(&moved, &folder).expect("move back");
         match refused {
-            Err(err) => assert_eq!(err.to_string(), "Io", "a linked folder"),
+            Err(err) => assert_eq!(err.to_string(), cannot_read, "a linked folder"),
             Ok(_) => panic!("a linked folder let it go on"),
         }
         let copy = folder.join(shot(1).snapshot_name());

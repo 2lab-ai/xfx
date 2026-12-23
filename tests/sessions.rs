@@ -2394,7 +2394,18 @@ fn ask_resume_of_a_session_a_prompt_images_copy_is_gone_from_is_refused_as_upstr
                     run.stdout
                 );
             } else {
-                assert_eq!(run.stderr, format!("xfx: {name}\n"), "{how}");
+                // Where fx prints the name, xfx says what is wrong.
+                let why = match how {
+                    "gone" => "an image it holds is missing from",
+                    _ => "xfx cannot read the images in",
+                };
+                assert_eq!(
+                    run.stderr,
+                    format!(
+                        "xfx: session `lost-image` cannot be opened: {why} its `images` folder\n"
+                    ),
+                    "{how}"
+                );
             }
             assert_eq!(
                 gateway.request_count(),

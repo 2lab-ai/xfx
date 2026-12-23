@@ -1376,7 +1376,7 @@ fn a_profile_that_goes_bad_after_the_launch_is_a_panel_row_not_a_refusal() {
 }
 
 #[test]
-fn a_resume_of_a_session_a_prompt_images_copy_is_gone_from_is_refused_in_upstreams_words() {
+fn a_resume_of_a_session_a_prompt_images_copy_is_gone_from_is_refused_and_says_why() {
     // Upstream's launch reads the conversation, finds a prompt image's blob
     // gone -- `InvalidSessionFormat` (`decodeUser`,
     // `session_adapter.zig:2871-2893@481104fd`) -- and says
@@ -1480,8 +1480,11 @@ fn a_resume_of_a_session_a_prompt_images_copy_is_gone_from_is_refused_in_upstrea
     assert_eq!(launched.wait_exit().code(), Some(1));
     let text = launched.settled_text();
     assert!(
-        text.contains("xfx: saved session is unreadable.\r\n"),
-        "the refusal is not upstream's: {text:?}"
+        text.contains(
+            "session `gone-image` cannot be opened: an image it holds is missing from its \
+             `images` folder"
+        ),
+        "the refusal does not say why: {text:?}"
     );
     assert_no_mode_bytes(&text);
     assert_eq!(

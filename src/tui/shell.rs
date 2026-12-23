@@ -9009,6 +9009,10 @@ impl Shell {
                 self.workspace_menu = None;
                 self.edit_history.boundary();
                 self.edited(None);
+                // The choice is made: no list of the word it wrote, until the
+                // text changes.
+                self.mcp_args = None;
+                self.dismissed.dismiss(Trigger::Slash);
                 self.refit();
                 self.render.request(Reason::Modal);
             }
@@ -50196,6 +50200,7 @@ mod tests {
             assert_eq!(shell.editor.text(), command);
             assert!(shell.sent.try_recv().is_err(), "{command} ran");
             assert!(shell.document().is_empty(), "{command} said something");
+            assert_eq!(shell.geometry.panel, 0, "{command} opened a list");
             assert!(
                 shell.band_rows().contains(&composer_row(&command)),
                 "{command}: {:?}",
