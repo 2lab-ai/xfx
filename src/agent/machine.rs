@@ -727,7 +727,8 @@ impl TurnMachine {
             .mcp()
             .map(|link| crate::mcp::catalog::servers_block(&link.runtime))
             .unwrap_or_default();
-        let history = request.history.clone();
+        // Moved, for a long conversation is megabytes.
+        let history = std::mem::take(&mut request.history);
         let user = user_message(&request, None);
         let tools = Registry::builtin().advertisement_for(&request.tools);
         let base = super::instructions::base(request.tools.bash_only() && !tools.is_empty());
@@ -3735,11 +3736,13 @@ mod tests {
     #[test]
     fn a_new_machine_starts_from_history_plus_the_user_prompt() {
         let (_dir, tools) = tools();
+        let history = vec![Message::user("before")];
+        let handed = history.as_ptr();
         let machine = TurnMachine::new(TurnRequest {
             images: Vec::new(),
             model: "m".to_string(),
             prompt: "now".to_string(),
-            history: vec![Message::user("before")],
+            history,
             max_steps: 1,
             resend_for: Some(Duration::ZERO),
             cancel: crate::gateway::CancelToken::new(),
@@ -3747,6 +3750,9 @@ mod tests {
         });
         assert_eq!(conversation(&machine.messages()), ["before", "now"]);
         assert_eq!(machine.steps(), 0);
+        // The messages it was handed, and no copy of them.
+        assert!(std::ptr::eq(machine.history.as_ptr(), handed));
+        assert!(machine.request.history.is_empty());
     }
 
     #[test]
