@@ -34,9 +34,11 @@ wait 1
 key Down
 wait 0.6
 key Enter
+until shown theme: geist
 wait 1
 snap enter
 home after-enter
+until gone theme: geist
 key C-u
 wait 0.3
 type /theme nosuch

@@ -1,0 +1,28 @@
+# A theme file that hides what it draws: fx's colours for a dark screen on a
+# background of white. The review of an edit and the question about a command
+# are asked in it. fx v0.0.21 writes both white on white; xfx keeps every word
+# at 3 to 1 with its background (docs/parity.md, `/theme`), so these pairs
+# differ in colour on purpose.
+fx: gateway approvals-fx.json
+xfx: gateway approvals-xfx.json
+work approvals-ws
+themefile hidden.json v1-theme-hidden.json
+fx: seed approvals-fx-settings.json
+fx: env FX_PERMISSION_MODE=ask
+xfx: env XFX_PERMISSION_MODE=ask
+wait 3
+type /theme hidden
+key Enter
+until shown theme: hidden
+until gone theme: hidden
+type edit the files
+key Enter
+wait 3
+snap edit
+key Enter
+wait 2.5
+key C-c
+wait 1.25
+absent press ctrl+c again to exit
+wait 1.25
+snap command

@@ -1115,6 +1115,7 @@ pub(crate) fn key_help(models_open: bool, cols: u16) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::theme::Drawn as _;
 
     use super::super::theme::Mode;
 
@@ -1201,7 +1202,9 @@ mod tests {
     fn the_bare_menu_is_upstreams_rows_less_the_settings_xfx_has_nothing_behind() {
         // `cap/fx-settings-40x120-bare.ansi` rows 5-20, with `Sound level`
         // cycling `off  on`.
-        let rows = SettingsMenu::open("").rows(&launched(), 120, 40, PALETTE);
+        let rows = SettingsMenu::open("")
+            .rows(&launched(), 120, 40, PALETTE)
+            .drawn();
         let tab = |label: &str| format!("  {DIM}{label}{RESET}");
         let mut expected = vec![
             format!(
@@ -1501,15 +1504,17 @@ mod tests {
             ["Status line workspace"]
         );
         // `fx-settings2-40x120-filter-none`: one dim row and the header.
-        let rows = SettingsMenu::open("souzzz").rows(
-            &Snapshot {
-                search: "souzzz",
-                ..snapshot
-            },
-            120,
-            40,
-            PALETTE,
-        );
+        let rows = SettingsMenu::open("souzzz")
+            .rows(
+                &Snapshot {
+                    search: "souzzz",
+                    ..snapshot
+                },
+                120,
+                40,
+                PALETTE,
+            )
+            .drawn();
         assert_eq!(
             rows,
             [
@@ -1616,7 +1621,7 @@ mod tests {
             ..custom
         };
         let menu = SettingsMenu::open("sound");
-        let rows = menu.rows(&custom, 120, 40, PALETTE);
+        let rows = menu.rows(&custom, 120, 40, PALETTE).drawn();
         assert!(
             rows[2].ends_with(&format!("{DIM}off{RESET}  {DIM}on{RESET}")),
             "{:?}",
@@ -1687,7 +1692,7 @@ mod tests {
         };
         let menu = SettingsMenu::open("reasoning");
         assert_eq!(
-            menu.rows(&glm, 120, 40, PALETTE)[2],
+            menu.rows(&glm, 120, 40, PALETTE).drawn()[2],
             format!(
                 "  {BRIGHT}Reasoning effort{RESET}    {BRIGHT}default{RESET}  {DIM}low{RESET}  {DIM}high{RESET}"
             )
@@ -1732,7 +1737,7 @@ mod tests {
             }
         };
         assert_eq!(
-            menu.rows(&carried, 120, 40, PALETTE)[2],
+            menu.rows(&carried, 120, 40, PALETTE).drawn()[2],
             format!("  {BRIGHT}Reasoning effort{RESET}    {DIM}default{RESET}")
         );
         assert_eq!(

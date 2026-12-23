@@ -240,6 +240,9 @@ pub(crate) struct Band {
     /// nothing else -- for the same reason the shadow is: a surface that was
     /// only built is on no screen.
     alternate: Option<(Vec<String>, Caret)>,
+    /// The look those rows were written in (`super::theme::turn`): they name
+    /// slots, so a change of theme leaves them equal and the screen wrong.
+    alternate_turn: u64,
     /// The screen [`Self::painted`] is a row of: the geometry it was recorded
     /// from, kept beside it so the exit cannot measure one against the other.
     painted_on: Option<(u16, u16)>,
@@ -468,6 +471,7 @@ impl Band {
             // it comes back to.
             showing: super::shell::ScreenOwner::Primary,
             alternate: None,
+            alternate_turn: 0,
             painted_on: None,
             #[cfg(test)]
             tamper: None,
@@ -599,7 +603,8 @@ impl Band {
         };
         let mut bytes = Vec::new();
         let mut surface = None;
-        if self.alternate.as_ref() != Some(&(rows.to_vec(), cursor)) {
+        let recoloured = self.alternate_turn != super::theme::turn();
+        if recoloured || self.alternate.as_ref() != Some(&(rows.to_vec(), cursor)) {
             self.paint_alternate(&mut bytes, rows, geometry, cursor);
             surface = Some((rows.to_vec(), cursor));
         }
@@ -903,6 +908,7 @@ impl Band {
             self.landed(geometry, cursor);
         } else if let Some(surface) = &frame.surface {
             self.alternate = Some(surface.clone());
+            self.alternate_turn = super::theme::turn();
         }
     }
 
@@ -2614,7 +2620,6 @@ impl Band {
     pub(crate) fn retint_document(
         &mut self,
         out: &mut impl Sink,
-        palette: &super::theme::Palette,
         geometry: &Geometry,
     ) -> Result<Retint, Emit> {
         if self.damaged
@@ -2634,7 +2639,7 @@ impl Band {
             .seed(check::PlaneKind::Primary, geometry)
             .map_err(Emit::rejected)?;
         self.target.clone_from(&self.shadow);
-        if self.target.retint_document(last, palette, geometry) == 0 {
+        if self.target.retint_document(last, geometry) == 0 {
             return Ok(Retint::Settled(Commit::NoChange));
         }
         self.buffer.clear();
@@ -2721,7 +2726,6 @@ impl Band {
         &mut self,
         out: &mut impl Sink,
         geometry: &Geometry,
-        mode: super::theme::Mode,
         open: u16,
     ) -> Result<Collapse, Emit> {
         if self.damaged
@@ -2750,7 +2754,7 @@ impl Band {
                 .redraw(line)
                 .and_then(super::theme::Redraw::folded);
             if let Some(folded) = folded {
-                self.target.place_row(line, folded.drawn(mode), geometry);
+                self.target.place_row(line, folded.drawn(), geometry);
                 self.target
                     .record(line, super::theme::DocumentRow::ToolGroup, Some(folded));
             }
@@ -2809,7 +2813,6 @@ impl Band {
         &mut self,
         out: &mut impl Sink,
         rows: &[(super::theme::Redraw, super::theme::Redraw)],
-        mode: super::theme::Mode,
         geometry: &Geometry,
     ) -> Result<bool, Emit> {
         if self.damaged
@@ -2829,7 +2832,7 @@ impl Band {
                 .rev()
                 .find(|&line| self.target.redraw(line) == Some(from));
             if let Some(line) = found {
-                self.target.place_row(line, to.drawn(mode), geometry);
+                self.target.place_row(line, to.drawn(), geometry);
                 self.target
                     .record(line, super::theme::DocumentRow::ToolGroup, Some(to.clone()));
             }
@@ -3156,14 +3159,11 @@ fn tamed(row: &str, colours: bool) -> String {
     // Whether a link this function kept is open, so a close with nothing to
     // close is not kept.
     let mut linked = false;
+    let mut pen = super::theme::Pen::default();
     while !rest.is_empty() {
         if let Some(len) = super::pacer::colour_at(rest) {
             let (sequence, after) = rest.split_at(len);
-            if colours {
-                out.push_str(sequence);
-            } else {
-                out.push_str(&super::pacer::sgr_without_colour(sequence));
-            }
+            pen.write(sequence, colours, &mut out);
             rest = after;
             continue;
         }
@@ -3240,6 +3240,7 @@ mod tests {
     use super::*;
 
     use super::super::deliver::RawWrite;
+    use super::super::theme::{under, Mode, Slot};
 
     fn geometry() -> Geometry {
         crate::tui::layout::solve(24, 80, 1).expect("a band")
@@ -3745,11 +3746,9 @@ mod tests {
         // into a space, because the wrap that placed this row counted it at no
         // cells and a space is one.
         //
-        // `\x1b[31m` is in the dropped set and is the interesting member of it:
-        // it is a well-formed SGR that no painter here writes, and Task 15
-        // narrowed the allowlist from "any attribute" to "the palette's own"
-        // for exactly that reason.
-        let row = "a\u{1b}[2Jb\u{1b}[?1049hc\u{1b}]0;title\u{7}d\u{1b}[31me\u{1b}[38;5;240mf\u{7}g";
+        // `\x1b[5m` is in the dropped set and is the interesting member of it:
+        // it is a well-formed SGR that no painter here writes.
+        let row = "a\u{1b}[2Jb\u{1b}[?1049hc\u{1b}]0;title\u{7}d\u{1b}[5me\u{1b}[38;5;240mf\u{7}g";
         assert_eq!(row_text(row, 80), "abcde\u{1b}[38;5;240mfg");
     }
 
@@ -3972,7 +3971,7 @@ mod tests {
                 "an OSC title left a fragment at {cols} columns"
             );
             assert_eq!(
-                painted("ab\u{1b}[31mcd", cols),
+                painted("ab\u{1b}[5mcd", cols),
                 "abcd",
                 "an attribute outside the palette left a fragment at {cols} columns"
             );
@@ -6859,13 +6858,7 @@ mod tests {
         assert_eq!(band.painted_top(), None);
         assert!(band.owes_primary_frame());
         assert!(matches!(
-            band.retint_document(
-                &mut Counted::default(),
-                &super::super::theme::Palette {
-                    mode: super::super::theme::Mode::Light,
-                },
-                &geometry()
-            ),
+            band.retint_document(&mut Counted::default(), under(Mode::Light, &geometry()),),
             Ok(Retint::Settled(Commit::NoChange))
         ));
         assert!(matches!(
@@ -7336,27 +7329,16 @@ mod tests {
     // do is narrow -- colours, above the band, no scroll, nothing created --
     // and these say so at the level the bytes are decided.
 
-    /// The document's two owned greys, dark and light. Spelled out rather than
-    /// asked of `theme`: a test built from the accessor it is checking passes
-    /// for whatever that accessor says.
-    const BODY_DARK: &str = "\u{1b}[38;5;255m";
+    /// Two slots the document's rows name, and what fx's own theme draws them
+    /// in on a light screen. Spelled out rather than asked of `theme`: a test
+    /// built from the accessor it is checking passes for whatever that
+    /// accessor says.
+    const BODY: &str = Slot::Hint.tag();
     const BODY_LIGHT: &str = "\u{1b}[38;5;235m";
-    const NOTICE_DARK: &str = "\u{1b}[38;5;250m";
+    const NOTICE: &str = Slot::NoticeText.tag();
     const NOTICE_LIGHT: &str = "\u{1b}[38;5;241m";
     /// What ends either of them.
     const ENDED: &str = "\u{1b}[0m";
-
-    fn dark_palette() -> super::super::theme::Palette {
-        super::super::theme::Palette {
-            mode: super::super::theme::Mode::Dark,
-        }
-    }
-
-    fn light_palette() -> super::super::theme::Palette {
-        super::super::theme::Palette {
-            mode: super::super::theme::Mode::Light,
-        }
-    }
 
     /// A band whose shadow holds one answer row, one of xfx's own lines and
     /// the echo of a prompt, with the caret where the last frame left it.
@@ -7374,8 +7356,8 @@ mod tests {
             3,
             &[
                 "hello".to_string(),
-                format!("{BODY_DARK}an answer{ENDED}"),
-                format!("{NOTICE_DARK}[tool] ran{ENDED}"),
+                format!("{BODY}an answer{ENDED}"),
+                format!("{NOTICE}[tool] ran{ENDED}"),
             ],
             geometry,
         )
@@ -7430,7 +7412,7 @@ mod tests {
         let writes = screen.writes;
 
         assert_eq!(
-            band.collapse_groups(&mut screen, &geometry, super::super::theme::Mode::Dark, 0)
+            band.collapse_groups(&mut screen, &geometry, 0)
                 .expect("a screen that takes everything"),
             Collapse::Settled(2)
         );
@@ -7459,7 +7441,7 @@ mod tests {
         // nothing to take.
         screen.written.clear();
         assert_eq!(
-            band.collapse_groups(&mut screen, &geometry, super::super::theme::Mode::Dark, 0)
+            band.collapse_groups(&mut screen, &geometry, 0)
                 .expect("the second pass"),
             Collapse::Settled(0)
         );
@@ -7473,7 +7455,7 @@ mod tests {
         // transcript's to rewrite, and nothing is taken out of them.
         let (mut band, mut screen) = a_group_this_band_painted(&geometry);
         assert_eq!(
-            band.collapse_groups(&mut screen, &geometry, super::super::theme::Mode::Dark, 5)
+            band.collapse_groups(&mut screen, &geometry, 5)
                 .expect("nothing to write"),
             Collapse::Settled(0)
         );
@@ -7481,7 +7463,7 @@ mod tests {
         // A damaged band does not know what is on those rows.
         band.invalidate(geometry.rows, geometry.cols);
         assert_eq!(
-            band.collapse_groups(&mut screen, &geometry, super::super::theme::Mode::Dark, 0)
+            band.collapse_groups(&mut screen, &geometry, 0)
                 .expect("nothing to write"),
             Collapse::Deferred
         );
@@ -7492,7 +7474,7 @@ mod tests {
     fn a_collapse_the_screen_refused_is_owed_again_rather_than_recorded_as_done() {
         let geometry = geometry();
         let (mut band, _) = a_group_this_band_painted(&geometry);
-        band.collapse_groups(&mut Refuses, &geometry, super::super::theme::Mode::Dark, 0)
+        band.collapse_groups(&mut Refuses, &geometry, 0)
             .expect_err("a screen that refuses everything");
         assert_eq!(
             band.document_bottom,
@@ -7501,7 +7483,7 @@ mod tests {
         );
         let mut screen = Counted::default();
         assert_eq!(
-            band.collapse_groups(&mut screen, &geometry, super::super::theme::Mode::Dark, 0)
+            band.collapse_groups(&mut screen, &geometry, 0)
                 .expect("the retry"),
             Collapse::Settled(2),
             "the refused collapse was recorded as if it had landed"
@@ -7520,7 +7502,7 @@ mod tests {
         let writes = screen.writes;
 
         assert_eq!(
-            band.retint_document(&mut screen, &light_palette(), &geometry)
+            band.retint_document(&mut screen, under(Mode::Light, &geometry))
                 .expect("a screen that takes everything"),
             Retint::Settled(Commit::Painted)
         );
@@ -7556,9 +7538,7 @@ mod tests {
         band.append_document(
             &mut screen,
             1,
-            &[format!(
-                "{BODY_DARK}see {DOCS_OPEN}docs{LINK_CLOSE} now{ENDED}"
-            )],
+            &[format!("{BODY}see {DOCS_OPEN}docs{LINK_CLOSE} now{ENDED}")],
             geometry,
         )
         .expect("a linked row passes the output check");
@@ -7605,7 +7585,7 @@ mod tests {
         let geometry = geometry();
         let (mut band, mut screen) = a_linked_document(&geometry);
         assert_eq!(
-            band.retint_document(&mut screen, &light_palette(), &geometry)
+            band.retint_document(&mut screen, under(Mode::Light, &geometry))
                 .expect("a retint of a linked row passes the output check"),
             Retint::Settled(Commit::Painted)
         );
@@ -7660,23 +7640,21 @@ mod tests {
 
     #[test]
     fn a_second_report_finds_the_screen_already_holding_what_it_asks_for() {
-        // The way back costs nothing, and it is the mapping that makes it so:
-        // both greys map onto the mode in force, so a session reported light
-        // and then dark again is a session whose cells are already dark.
+        // The way back is a recolour, and saying it twice costs nothing.
         let geometry = geometry();
         let (mut band, mut screen) = a_document_this_band_painted(&geometry);
-        band.retint_document(&mut screen, &light_palette(), &geometry)
+        band.retint_document(&mut screen, under(Mode::Light, &geometry))
             .expect("the way out");
         screen.written.clear();
 
         assert_eq!(
-            band.retint_document(&mut screen, &dark_palette(), &geometry)
+            band.retint_document(&mut screen, under(Mode::Dark, &geometry))
                 .expect("the way back"),
             Retint::Settled(Commit::Painted)
         );
         screen.written.clear();
         assert_eq!(
-            band.retint_document(&mut screen, &dark_palette(), &geometry)
+            band.retint_document(&mut screen, under(Mode::Dark, &geometry))
                 .expect("the same palette again"),
             Retint::Settled(Commit::NoChange),
             "a report that said what the screen already shows wrote bytes"
@@ -7692,12 +7670,12 @@ mod tests {
         let geometry = geometry();
         let (mut band, _) = a_document_this_band_painted(&geometry);
 
-        band.retint_document(&mut Refuses, &light_palette(), &geometry)
+        band.retint_document(&mut Refuses, under(Mode::Light, &geometry))
             .expect_err("a screen that refuses everything");
 
         let mut screen = Counted::default();
         assert_eq!(
-            band.retint_document(&mut screen, &light_palette(), &geometry)
+            band.retint_document(&mut screen, under(Mode::Light, &geometry))
                 .expect("the retry"),
             Retint::Settled(Commit::Painted),
             "the refused recolour was recorded as if it had landed"
@@ -7724,7 +7702,7 @@ mod tests {
         });
 
         let refused = band
-            .retint_document(&mut screen, &light_palette(), &geometry)
+            .retint_document(&mut screen, under(Mode::Light, &geometry))
             .expect_err("a recolour that strayed onto the band");
         assert!(
             refused.to_string().contains("outside the footprint")
@@ -7748,7 +7726,7 @@ mod tests {
         let (mut band, mut screen) = a_document_this_band_painted(&geometry);
         band.invalidate(geometry.rows, geometry.cols);
         assert_eq!(
-            band.retint_document(&mut screen, &light_palette(), &geometry)
+            band.retint_document(&mut screen, under(Mode::Light, &geometry))
                 .expect("a damaged band"),
             Retint::Deferred
         );
@@ -7758,7 +7736,7 @@ mod tests {
         let mut fresh = Band::new();
         assert_eq!(
             fresh
-                .retint_document(&mut screen, &light_palette(), &geometry)
+                .retint_document(&mut screen, under(Mode::Light, &geometry))
                 .expect("a band that has written nothing"),
             Retint::Deferred
         );
@@ -7773,7 +7751,7 @@ mod tests {
         screen.written.clear();
         assert_eq!(
             painted
-                .retint_document(&mut screen, &light_palette(), &geometry)
+                .retint_document(&mut screen, under(Mode::Light, &geometry))
                 .expect("a band with no document of its own"),
             Retint::Settled(Commit::NoChange)
         );
@@ -8627,13 +8605,13 @@ mod tests {
     // written together (`wrap::width`).
 
     /// A tool group's call row whose `☀` has its selector split off by the
-    /// highlighter's colour, as the group draws it in a mode: `grey` is the
-    /// statusline's, `word` the colour the selector is written under. `pad`
-    /// cells of `x` stand between `echo ` and the glyph, and `tail` after it.
-    fn split_call_row(mark: char, pad: usize, tail: &str, grey: u8, word: u8) -> String {
+    /// highlighter's colour, as the group draws it. `pad` cells of `x` stand
+    /// between `echo ` and the glyph, and `tail` after it.
+    fn split_call_row(mark: char, pad: usize, tail: &str) -> String {
+        let grey = Slot::Statusline.tag();
+        let word = Slot::Function.tag();
         format!(
-            "\u{1b}[38;5;{grey}m{mark} Ran echo {}\u{2600}\u{1b}[38;5;{word}m\u{fe0f}\
-             \u{1b}[38;5;{grey}m{tail}\u{1b}[0m",
+            "{grey}{mark} Ran echo {}\u{2600}{word}\u{fe0f}{grey}{tail}\u{1b}[0m",
             "x".repeat(pad)
         )
     }
@@ -8641,23 +8619,14 @@ mod tests {
     #[test]
     fn a_tool_rows_split_selector_cell_is_drawn_again_split_anchored_and_accepted() {
         use super::super::grid::{Cell, Grid};
-        use super::super::theme::{DocumentRow::ToolGroup, Redraw};
+        use super::super::theme::DocumentRow::ToolGroup;
         let geometry = geometry();
         // Mid-row (`☀` in column 12, ` x` after it), and in the last column
         // (68 `x`: the glyph is column 80, the row exactly the screen's width).
         let rows: Vec<(char, usize, &str)> = vec![('\u{251c}', 0, " x"), ('\u{2514}', 68, "")];
-        let drawings: Vec<Redraw> = rows
+        let drawings: Vec<String> = rows
             .iter()
-            .map(|&(mark, pad, tail)| {
-                Redraw::new(
-                    split_call_row(mark, pad, tail, 245, 252),
-                    split_call_row(mark, pad, tail, 241, 238),
-                )
-            })
-            .collect();
-        let dark: Vec<String> = drawings
-            .iter()
-            .map(|redraw| redraw.drawn(super::super::theme::Mode::Dark).to_string())
+            .map(|&(mark, pad, tail)| split_call_row(mark, pad, tail))
             .collect();
         let mut band = Band::new();
         let mut screen = Counted::default();
@@ -8666,10 +8635,10 @@ mod tests {
         band.append_floating(
             &mut screen,
             2,
-            &dark,
+            &drawings,
             Recorded {
                 kinds: &[ToolGroup, ToolGroup],
-                redraws: &drawings.iter().cloned().map(Some).collect::<Vec<_>>(),
+                redraws: &[],
             },
             &geometry,
             0,
@@ -8696,14 +8665,14 @@ mod tests {
                 band.shadow().cell(*line, column)
             );
         }
-        for (palette, grey) in [(light_palette(), 241u8), (dark_palette(), 245)] {
+        for (mode, grey) in [(Mode::Light, 241u8), (Mode::Dark, 245)] {
             screen.written.clear();
             assert_eq!(
-                band.retint_document(&mut screen, &palette, &geometry)
+                band.retint_document(&mut screen, under(mode, &geometry))
                     .expect("the check accepts the redrawn split cells"),
                 Retint::Settled(Commit::Painted),
                 "{:?}",
-                palette.mode
+                mode
             );
             let written = String::from_utf8(screen.written.clone()).expect("text and escapes");
             let pen = format!("\u{1b}[38;5;{grey}m");
@@ -8712,7 +8681,7 @@ mod tests {
             assert!(
                 written.contains(&format!("\u{2600}{pen}\u{fe0f}\u{1b}[13G")),
                 "{:?}: {written:?}",
-                palette.mode
+                mode
             );
             // In the last column: split the same way, no bracket (one cell)
             // and no anchor (nothing after it on the screen).
@@ -8722,18 +8691,18 @@ mod tests {
                 !written[at + last.len()..].starts_with("\u{1b}[81G")
                     && !written.contains("\u{1b}[?7h"),
                 "{:?}: {written:?}",
-                palette.mode
+                mode
             );
             // And the rows are what a fresh paint of the drawing in that mode
             // leaves.
-            for (line, redraw) in lines.iter().zip(&drawings) {
+            for (line, drawing) in lines.iter().zip(&drawings) {
                 let mut fresh = Grid::blank(geometry.rows, geometry.cols);
-                fresh.place_row(*line, redraw.drawn(palette.mode), &geometry);
+                fresh.place_row(*line, drawing, &geometry);
                 for column in 1..=geometry.cols {
                     assert!(
                         band.shadow().cell(*line, column) == fresh.cell(*line, column),
                         "{:?} row {line} column {column}: {:?} against {:?}",
-                        palette.mode,
+                        mode,
                         band.shadow().cell(*line, column),
                         fresh.cell(*line, column)
                     );

@@ -17,9 +17,9 @@
 use std::collections::VecDeque;
 use std::rc::Rc;
 
-use super::super::theme::{DocumentRow, Mode, Palette, Redraw};
+use super::super::theme::{DocumentRow, Palette, Redraw};
 use super::super::wrap;
-use super::{ellipsized, inner, recoloured, texts, Gutter, Op, Role, Roles};
+use super::{ellipsized, inner, texts, Gutter, Op, Role, Roles};
 
 /// How many rows are kept: several of the tallest screens, so that one that
 /// grows much wider, on which the same lines take fewer rows, is still filled.
@@ -37,8 +37,8 @@ pub(crate) struct View {
 /// How rows that are laid out before they are queued are laid out again.
 pub(crate) type Layout = Rc<dyn Fn(View) -> Vec<Laid>>;
 
-/// One row a [`Layout`] makes: its text, what it is, and how its writer draws
-/// it in either mode when it does.
+/// One row a [`Layout`] makes: its text, what it is, and what finds it again
+/// when it is a tool group's.
 #[derive(Clone)]
 pub(crate) struct Laid {
     pub(crate) text: String,
@@ -67,8 +67,6 @@ struct Line {
     body: Body,
     gutter: Gutter,
     kind: DocumentRow,
-    /// The mode its own colours are spelled in.
-    painted: Mode,
 }
 
 /// A line, or every line of one [`Layout`].
@@ -124,28 +122,27 @@ impl Written {
     ///
     /// `kept` is whether the rows an [`Op::TakeBack`] was for stayed
     /// ([`super::Transcript::kept`]).
-    pub(super) fn take(&mut self, op: Op, cols: u16, mode: Mode, kept: bool) {
+    pub(super) fn take(&mut self, op: Op, cols: u16, kept: bool) {
         match op {
             Op::Push(text, role) => {
                 let mut roles = Roles::default();
                 roles.extend(text.len(), role);
-                self.text(&text, &roles, cols, mode);
+                self.text(&text, &roles, cols);
             }
-            Op::Runs(text, roles) => self.text(&text, &roles, cols, mode),
+            Op::Runs(text, roles) => self.text(&text, &roles, cols),
             Op::EndLine => {
                 if self.open.is_none() {
-                    self.begin(mode);
+                    self.begin();
                 }
                 self.finish(cols);
             }
             Op::Gutter(gutter) => self.gutter = gutter,
             Op::Kind(kind) => self.kind = kind,
-            Op::Block(rows, kinds, redraws, painted) => {
+            Op::Block(rows, kinds, redraws) => {
                 self.open = Some(Line {
                     body: Body::Block(rows, kinds, redraws),
                     gutter: self.gutter,
                     kind: self.kind,
-                    painted,
                 });
             }
             Op::Layout(layout) => self.layout = layout.map(|layout| (layout, false)),
@@ -169,7 +166,6 @@ impl Written {
                         body: Body::Text(text, roles),
                         gutter: Gutter::Indent,
                         kind: self.kind,
-                        painted: mode,
                     });
                     self.finish(cols);
                 }
@@ -177,14 +173,14 @@ impl Written {
         }
     }
 
-    fn text(&mut self, text: &str, roles: &Roles, cols: u16, mode: Mode) {
+    fn text(&mut self, text: &str, roles: &Roles, cols: u16) {
         let mut at = 0;
         for (index, segment) in text.split('\n').enumerate() {
             if index > 0 {
                 self.finish(cols);
             }
             if self.open.is_none() {
-                self.begin(mode);
+                self.begin();
             }
             if let Some(Line {
                 body: Body::Text(open, spans),
@@ -198,12 +194,11 @@ impl Written {
         }
     }
 
-    fn begin(&mut self, painted: Mode) {
+    fn begin(&mut self) {
         self.open = Some(Line {
             body: Body::Text(String::new(), Roles::default()),
             gutter: self.gutter,
             kind: self.kind,
-            painted,
         });
     }
 
@@ -410,7 +405,7 @@ impl Laid {
 
     fn drawn(redraw: &Redraw, kind: DocumentRow, view: View) -> Laid {
         Laid {
-            text: ellipsized(redraw.drawn(view.palette.mode), view.cols),
+            text: ellipsized(redraw.drawn(), view.cols),
             kind,
             redraw: Some(redraw.map(|row| ellipsized(row, view.cols))),
         }
@@ -419,19 +414,11 @@ impl Laid {
 
 impl Line {
     fn rows(&self, view: View) -> Vec<Laid> {
-        let palette = view.palette;
-        let painted = |text: String, kind: DocumentRow| {
-            if self.painted == palette.mode {
-                text
-            } else {
-                recoloured(&text, kind, palette)
-            }
-        };
         match &self.body {
-            Body::Text(text, roles) => texts(text, roles, view.cols, self.gutter, palette)
+            Body::Text(text, roles) => texts(text, roles, view.cols, self.gutter, view.palette)
                 .into_iter()
                 .map(|text| Laid {
-                    text: painted(text, self.kind),
+                    text,
                     kind: self.kind,
                     redraw: None,
                 })
@@ -443,11 +430,7 @@ impl Line {
                     let kind = kinds.get(index).copied().unwrap_or_default();
                     match redraws.get(index).and_then(Option::as_ref) {
                         Some(redraw) => Laid::drawn(redraw, kind, view),
-                        None => Laid {
-                            text: ellipsized(&painted(row.clone(), kind), view.cols),
-                            kind,
-                            redraw: None,
-                        },
+                        None => Laid::plain(&ellipsized(row, view.cols), kind),
                     }
                 })
                 .collect(),
@@ -468,8 +451,9 @@ mod tests {
     use super::super::{Held, Landed, Transcript};
     use super::*;
 
-    const DARK: Palette = Palette { mode: Mode::Dark };
-    const LIGHT: Palette = Palette { mode: Mode::Light };
+    const DARK: Palette = Palette {
+        mode: super::super::super::theme::Mode::Dark,
+    };
 
     fn view(cols: u16) -> View {
         View {
@@ -540,7 +524,7 @@ mod tests {
         transcript.queue_gutter(Gutter::None);
         let block = |rows: &[&str]| rows.iter().map(ToString::to_string).collect::<Vec<_>>();
         for rows in [block(&["one"]), block(&["one", &"two ".repeat(20), ""])] {
-            transcript.queue_block(rows, Vec::new(), Vec::new(), Mode::Dark);
+            transcript.queue_block(rows, Vec::new(), Vec::new());
         }
         transcript.queue_end_line();
         transcript.queue_gutter(Gutter::Rail);
@@ -661,21 +645,6 @@ mod tests {
             Some(&*format!("line {}", 3 * KEPT_ROWS - 1))
         );
         assert!(!transcript.written.whole());
-    }
-
-    #[test]
-    fn a_row_is_laid_out_again_in_the_colours_of_now() {
-        let mut transcript = Transcript::new(20);
-        let grey = |palette: Palette| format!("{}quiet{}", palette.dim(), palette.reset());
-        transcript.queue_push(&grey(DARK), Role::Plain);
-        transcript.queue_end_line();
-        land(&mut transcript, &mut Vec::new());
-        let light = View {
-            palette: LIGHT,
-            ..view(20)
-        };
-        let rows = transcript.written.rows(light);
-        assert_eq!(rows[0].laid.text, grey(LIGHT));
     }
 
     #[test]

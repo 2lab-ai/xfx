@@ -92,6 +92,7 @@ pub const SLASH_COMMANDS: &[&str] = &[
     "/ultrafast",
     "/statusline",
     "/sound",
+    "/theme",
     "/workspace",
     "/version",
     "/quit",
@@ -471,6 +472,15 @@ pub const SLASH_REGISTRY: &[SlashSpec] = &[
         has_args: true,
     },
     SlashSpec {
+        command: Slash::Theme,
+        name: "/theme",
+        aliases: &[],
+        // Upstream's row whole (`commands.zig:1093@v0.0.21`).
+        summary: "choose the color theme",
+        category: "Appearance",
+        has_args: true,
+    },
+    SlashSpec {
         command: Slash::Workspace,
         name: "/workspace",
         aliases: &[],
@@ -616,6 +626,10 @@ pub const STATS_ON_THE_LINE_SHELL: &str = "xfx: /stats counts the frames the ful
 /// conversation the user cannot watch being compacted.
 pub const COMPACT_ON_THE_LINE_SHELL: &str = "xfx: /compact runs in the full-screen shell, which \
      shows its progress; without XFX_TUI=0, xfx opens the full-screen one";
+
+/// What `/theme` says on this surface, which draws in no colours of its own.
+pub const THEME_ON_THE_LINE_SHELL: &str = "xfx: /theme colors the full-screen shell, which \
+     shows each one as you choose; without XFX_TUI=0, xfx opens the full-screen one";
 
 /// What `/usage` says on this surface.
 ///
@@ -926,6 +940,8 @@ pub enum Slash {
     /// Upstream's sound switch, which here is the terminal bell
     /// ([`crate::sound`]).
     Sound,
+    /// `/theme [name]`: the colours the full-screen interface draws in.
+    Theme,
     /// What the terminal writer has done this session: upstream's five render
     /// counters.
     Stats,
@@ -1843,6 +1859,9 @@ pub async fn run(
                     Slash::Sound => {
                         sound =
                             apply_sound(&argument, sound, config.user_settings_path.as_deref())?;
+                    }
+                    Slash::Theme => {
+                        writeln!(io::stderr(), "{THEME_ON_THE_LINE_SHELL}")?;
                     }
                     Slash::Skills => skills_on_the_line(
                         &argument,
@@ -2999,8 +3018,9 @@ mod tests {
         // `/skills`, thirty-two since `/alias`, thirty-three since `/fork`,
         // and thirty-four since `/effort` (fx 0.0.16); `/provider` took
         // `/setup`'s place rather than adding one, and `/models` stays
-        // deferred. The 35th command is the xfx goal extension.
-        assert_eq!(SLASH_COMMANDS.len(), 35);
+        // deferred. The 35th command is the xfx goal extension, and the 36th
+        // is `/theme` (fx 0.0.21).
+        assert_eq!(SLASH_COMMANDS.len(), 36);
         let mut sorted = SLASH_COMMANDS.to_vec();
         sorted.sort_unstable();
         sorted.dedup();
@@ -3308,6 +3328,7 @@ mod tests {
                     | "/allowlist"
                     | "/statusline"
                     | "/sound"
+                    | "/theme"
                     | "/rename"
                     | "/goal"
                     | "/ultrafast"

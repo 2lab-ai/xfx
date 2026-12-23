@@ -76,6 +76,7 @@
 
 use std::borrow::Cow;
 
+use super::theme::Slot;
 use super::wrap::{self, Row};
 
 /// How many bytes of zero-width units one literal row takes before it starts
@@ -96,11 +97,12 @@ const BULLET: &str = "\u{2022}";
 const RULE: &str = "\u{2502}";
 const PENDING: &str = "\u{2610}";
 const COMPLETED: &str = "\u{2713}";
-/// The completed task marker's colours: the dark and the light built-in
-/// theme's (`crate::markdown::theme`), which are upstream's two built-ins
-/// (`:1123`). Upstream also takes a custom theme's; xfx has none.
-const COMPLETED_OPENS: [&str; 2] = ["\u{1b}[38;5;252m", "\u{1b}[38;5;238m"];
-const COMPLETED_CLOSE: &str = "\u{1b}[39m";
+/// The colours of a list's marker, a quote's rail and a completed task's box,
+/// by the slots' names (`super::theme::answer`), and what closes one.
+const LIST_COLOUR: &str = Slot::ListMarker.tag();
+const QUOTE_COLOUR: &str = Slot::Quote.tag();
+const COMPLETED_OPEN: &str = Slot::TaskCompleted.tag();
+const COLOUR_CLOSE: &str = "\u{1b}[39m";
 
 /// What the rows after a line's first one begin with
 /// (`AssistantContinuation`, `:48-54`).
@@ -144,10 +146,9 @@ impl Continuation {
             } => {
                 let mut lead = " ".repeat(indent);
                 for _ in 0..depth {
-                    lead.push_str(DIM_OPEN);
-                    lead.push_str(RULE);
-                    lead.push(' ');
-                    lead.push_str(DIM_CLOSE);
+                    for part in [DIM_OPEN, QUOTE_COLOUR, RULE, " ", COLOUR_CLOSE, DIM_CLOSE] {
+                        lead.push_str(part);
+                    }
                 }
                 lead.push_str(&" ".repeat(list));
                 lead
@@ -895,8 +896,11 @@ fn byte_is(bytes: &[u8], i: usize, wanted: u8) -> bool {
 
 /// Past every pacer reassertion at `i` (`skipPacerDimReassertions`).
 fn skip_reassertions(bytes: &[u8], mut i: usize) -> usize {
-    while holds(bytes, i, REASSERT) {
-        i += REASSERT.len();
+    // A marker's own colour, a slot's name, is drawn inside its dim run
+    // (`crate::markdown`'s `write_mark`).
+    let inside = [REASSERT, LIST_COLOUR, QUOTE_COLOUR, COLOUR_CLOSE];
+    while let Some(step) = inside.iter().find(|step| holds(bytes, i, step)) {
+        i += step.len();
     }
     i
 }
@@ -1122,18 +1126,18 @@ fn task_marker_width(bytes: &[u8], start: usize) -> Option<usize> {
     if holds(bytes, start, DIM_OPEN) {
         return dim_task_marker_width(bytes, start + DIM_OPEN.len());
     }
-    let open = COMPLETED_OPENS
-        .iter()
-        .find(|open| holds(bytes, start, open))?;
-    let mut i = start + open.len();
+    if !holds(bytes, start, COMPLETED_OPEN) {
+        return None;
+    }
+    let mut i = start + COMPLETED_OPEN.len();
     if !holds(bytes, i, COMPLETED) {
         return None;
     }
     i += COMPLETED.len();
-    if !holds(bytes, i, COMPLETED_CLOSE) {
+    if !holds(bytes, i, COLOUR_CLOSE) {
         return None;
     }
-    i += COMPLETED_CLOSE.len();
+    i += COLOUR_CLOSE.len();
     Some(if byte_is(bytes, i, b' ') { 2 } else { 1 })
 }
 
@@ -1398,7 +1402,7 @@ mod tests {
                 "\u{2610} alpha beta\n  gamma delta",
             ),
             (
-                "\u{1b}[38;5;252m\u{2713}\u{1b}[39m alpha beta gamma delta",
+                "\u{1b}[38;9;24m\u{2713}\u{1b}[39m alpha beta gamma delta",
                 18,
                 "\u{2713} alpha beta\n  gamma delta",
             ),
@@ -1408,7 +1412,7 @@ mod tests {
                 "12. \u{2610} alpha beta\n      gamma",
             ),
             (
-                "  \u{1b}[38;5;252m\u{2713}\u{1b}[39m abcdefghij",
+                "  \u{1b}[38;9;24m\u{2713}\u{1b}[39m abcdefghij",
                 10,
                 "  \u{2713} abcdef\n    ghij",
             ),
@@ -1514,7 +1518,7 @@ mod tests {
         );
         assert_eq!(
             rows[1].lead.map(Continuation::lead).as_deref(),
-            Some("\u{1b}[2m\u{2502} \u{1b}[22m\u{1b}[2m\u{2502} \u{1b}[22m")
+            Some("\u{1b}[2m\u{1b}[38;9;26m\u{2502} \u{1b}[39m\u{1b}[22m".repeat(2)).as_deref()
         );
     }
 
@@ -1607,7 +1611,7 @@ mod tests {
             "<https://example.com/a>\nnext",
         ] {
             let mut processor = MarkdownProcessor::with_styles(markdown::ansi::Styles::new(
-                markdown::theme::builtin(false),
+                super::super::theme::answer(),
             ));
             let mut events = processor.feed(source);
             events.extend(processor.finish());

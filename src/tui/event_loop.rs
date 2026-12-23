@@ -977,6 +977,8 @@ fn adopt_resume(shell: &mut Shell, band: &mut Band, plane_restored: bool) {
         // cleared nothing, and the record still says what it said. Owed to
         // this tick's frame, and written after it ([`commit_tick`]).
         shell.owe_program_status_resume();
+        // And with it the terminal's own colours.
+        shell.colours_given_back();
     }
     // Through the shell's own door rather than by asking for the reason
     // directly: a resume is not only a frame the band owes, it is the moment
@@ -1148,37 +1150,15 @@ fn commit_frame_led(
     // stops being worth anything.
     if shell.take_theme_query() {
         let query = super::theme::MODE_QUERY.as_bytes();
-        if let Err(emit) = check_theme_query(query, band.on_alternate())
-            .map_err(Emit::rejected)
-            .and_then(|()| out.emit(query))
-        {
-            // The same disposal `/clear` gets, for the same reasons.
-            // `Rejected` and `ZeroProgress` moved no byte, so the question is
-            // handed back and offered again next tick under the existing
-            // budget. A prefix asked nothing either, and moved no cell: the
-            // cleanup's `CAN` ends the sequence it left open, and the whole
-            // query goes once more in this same call ([`recover_tear`]). The
-            // cleanup shows the caret too, so a frame is owed.
-            //
-            // **And a query that lands does not mend the budget.** A frame is
-            // what proves the screen is taking bytes; seven bytes with no cells
-            // behind them are not, and calling `succeeded` here would let a
-            // session that has refused every frame for `FRAME_BUDGET` reset the
-            // run each time a resync happened to slip through.
-            if matches!(emit, Emit::Partial { .. }) {
-                shell.render.request(Reason::Footer);
-                return recover_tear(emit, failures, now, "theme query", || {
-                    write_cleanup(out)?;
-                    out.emit(query)
-                });
-            }
-            return match disposed(emit, failures, now) {
-                Some(fatal) => Err(fatal),
-                None => {
-                    shell.restore_theme_query();
-                    Ok(())
-                }
-            };
+        let checked = check_aside(
+            query,
+            super::check::Intent::Queries(&[super::check::QueryId::ThemeMode]),
+            band.on_alternate(),
+        );
+        if let Err(emit) = checked.and_then(|()| out.emit(query)) {
+            return aside_refused(shell, out, failures, now, emit, query, "theme query", |s| {
+                s.restore_theme_query();
+            });
         }
     }
     // Where the cursor is, for the document of a screen that changed size
@@ -1199,6 +1179,35 @@ fn commit_frame_led(
                 None => Ok(()),
             };
         }
+    }
+    // The terminal's own text and background, where the theme sets them, for
+    // the same reasons in the same place: ahead of the frame that is painted
+    // for them. Said before they are written, because a signal that lands
+    // between the two has to give them back (`super::term::abnormal_restore`).
+    if let Some((was, orders)) = shell.take_colour_orders() {
+        let told = shell.coloured_terminal();
+        let before = was.map(|colour| colour.is_some());
+        super::term::recoloured([before[0] || told[0], before[1] || told[1]]);
+        let bytes = super::theme::spelled_orders(&orders);
+        let intent = super::check::Intent::Colours(&orders);
+        let checked = check_aside(bytes.as_bytes(), intent, band.on_alternate());
+        if let Err(emit) = checked.and_then(|()| out.emit(bytes.as_bytes())) {
+            // It took none of them, so it shows what it showed.
+            if !matches!(emit, Emit::Partial { .. }) {
+                super::term::recoloured(before);
+            }
+            return aside_refused(
+                shell,
+                out,
+                failures,
+                now,
+                emit,
+                bytes.as_bytes(),
+                "terminal colours",
+                |shell| shell.restore_colour_orders(was),
+            );
+        }
+        super::term::recoloured(told);
     }
     // `/resume`'s terminal reset is not written here: it is the first part of
     // the primary plane's update ([`commit_primary`]), ahead of the replay it
@@ -1743,23 +1752,25 @@ fn check_bells(bytes: &[u8], rings: u16) -> io::Result<()> {
     Ok(())
 }
 
-/// What the theme query says it does: **nothing at all** except ask.
+/// A vector ahead of the frame that moves no cell, no caret and no mode -- the
+/// theme query, the terminal's own colours -- against `intent`, which is the
+/// whole of what it does.
 ///
-/// One query, no cell, no caret and no mode. The screen is one cell because a
-/// vector with no footprint needs no more: a query that moved a cell is refused
-/// by the emptiness check whatever size the model is, which is the same
-/// argument [`super::probe`]'s launch queries make.
+/// The screen is one cell because a vector with no footprint needs no more: one
+/// that moved a cell is refused by the emptiness check whatever size the model
+/// is, which is the same argument [`super::probe`]'s launch queries make.
 ///
-/// **The plane is the one the terminal is really on, and this is the one vector
-/// where that cannot be proved by anything being refused.** `Intent::Queries`
-/// licenses no row on *either* buffer and holds the caret to the one the seed
-/// had, so seven bytes that touch neither are accepted against either seed --
-/// the plane is passed because it is the true statement about where these bytes
-/// land, not because a wrong one would be caught here. Stated rather than left
-/// implied, and asserted as independence rather than as a guard
-/// (`a_theme_query_is_accepted_on_either_plane_and_moves_no_cell_on_either`), so
-/// that nobody reads a passing check as proof the plane was considered.
-fn check_theme_query(bytes: &[u8], on_alternate: bool) -> io::Result<()> {
+/// **The plane is the one the terminal is really on, and nothing here proves
+/// that.** These intents license no row on *either* buffer and hold the caret
+/// to the one the seed had, so bytes that touch neither are accepted against
+/// either seed; it is passed because it is the true statement about where they
+/// land, not because a wrong one would be caught
+/// (`a_theme_query_is_accepted_on_either_plane_and_moves_no_cell_on_either`).
+fn check_aside(
+    bytes: &[u8],
+    intent: super::check::Intent<'_>,
+    on_alternate: bool,
+) -> Result<(), Emit> {
     let plane = if on_alternate {
         super::check::PlaneKind::Alternate
     } else {
@@ -1768,12 +1779,51 @@ fn check_theme_query(bytes: &[u8], on_alternate: bool) -> io::Result<()> {
     super::check::preflight(
         &super::check::TerminalModel::seed_modes(1, 1, super::check::ModeSet::fresh(), 0, plane),
         bytes,
-        &super::check::Declared::new(
-            super::check::Intent::Queries(&[super::check::QueryId::ThemeMode]),
-            super::check::Footprint::none(plane),
-        ),
-    )?;
-    Ok(())
+        &super::check::Declared::new(intent, super::check::Footprint::none(plane)),
+    )
+    .map(|_| ())
+    .map_err(Emit::rejected)
+}
+
+/// What becomes of such a vector the terminal did not take whole.
+///
+/// The same disposal `/clear` gets, for the same reasons. `Rejected` and
+/// `ZeroProgress` moved no byte, so what it said is handed back (`owed`) and
+/// offered again next tick under the existing budget. A prefix said nothing
+/// either, and moved no cell: the cleanup's `CAN` ends the sequence it left
+/// open, and the whole vector goes once more in this same call
+/// ([`recover_tear`]). The cleanup shows the caret too, so a frame is owed.
+///
+/// **And one that lands does not mend the budget.** A frame is what proves the
+/// screen is taking bytes; a few bytes with no cells behind them are not, and
+/// calling `succeeded` for them would let a session that has refused every
+/// frame for `FRAME_BUDGET` reset the run each time one happened to slip
+/// through.
+#[allow(clippy::too_many_arguments)]
+fn aside_refused(
+    shell: &mut Shell,
+    out: &mut impl Sink,
+    failures: &mut FrameFailures,
+    now: Instant,
+    emit: Emit,
+    bytes: &[u8],
+    what: &'static str,
+    owed: impl FnOnce(&mut Shell),
+) -> io::Result<()> {
+    if matches!(emit, Emit::Partial { .. }) {
+        shell.render.request(Reason::Footer);
+        return recover_tear(emit, failures, now, what, || {
+            write_cleanup(out)?;
+            out.emit(bytes)
+        });
+    }
+    match disposed(emit, failures, now) {
+        Some(fatal) => Err(fatal),
+        None => {
+            owed(shell);
+            Ok(())
+        }
+    }
 }
 
 /// [`check_theme_query`], for the question where the cursor is.
@@ -2342,8 +2392,7 @@ fn commit_primary(
                     shell.render.request(Reason::Transcript);
                     recover_tear(emit, failures, now, "recolour", || {
                         write_cleanup(out)?;
-                        let palette = shell.palette();
-                        let replayed = band.retint_document(out, &palette, &shell.geometry)?;
+                        let replayed = band.retint_document(out, &shell.geometry)?;
                         if matches!(replayed, Retint::Settled(_)) {
                             shell.retint_paid();
                         }
@@ -2459,7 +2508,7 @@ fn commit_recolour(
     if !shell.owes_retint() {
         return Ok(true);
     }
-    match band.retint_document(out, &shell.palette(), &shell.geometry) {
+    match band.retint_document(out, &shell.geometry) {
         // Settled: the cells were repainted, or the screen already held
         // them, or this session owns no document row on it.
         Ok(Retint::Settled(_)) => shell.retint_paid(),
@@ -2611,8 +2660,7 @@ fn commit_document(
     // above: settled is paid, deferred stands and the tick goes on, refused is
     // still owed.
     if shell.owes_collapse() {
-        let mode = shell.palette().mode;
-        match band.collapse_groups(out, &shell.geometry, mode, shell.open_document_rows()) {
+        match band.collapse_groups(out, &shell.geometry, shell.open_document_rows()) {
             Ok(Collapse::Settled(rows)) => shell.document_collapsed(rows),
             Ok(Collapse::Deferred) => {}
             Err(emit) => {
@@ -2708,8 +2756,7 @@ fn commit_document(
     // appends, which may be what puts it on the screen; under the rules of the
     // collapse above.
     if !shell.owes_reword().is_empty() {
-        let mode = shell.palette().mode;
-        match band.reword_rows(out, shell.owes_reword(), mode, &geometry) {
+        match band.reword_rows(out, shell.owes_reword(), &geometry) {
             Ok(true) => shell.reworded(),
             Ok(false) => {}
             Err(emit) => {
@@ -3085,6 +3132,7 @@ impl FrameFailures {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::theme::Drawn as _;
 
     /// When the runtime would say the catalog is next owed a read: `after`
     /// from now on the catalog's clock.
@@ -4651,7 +4699,7 @@ mod tests {
             vectors[0].starts_with(OPENS) && vectors[0].ends_with("\u{1b}[?2026l"),
             "the handoff is an update of its own that leaves the caret hidden: {vectors:?}"
         );
-        let welcome = super::super::shell::welcome_line(shell.palette());
+        let welcome = super::super::shell::welcome_line(shell.palette()).drawn();
         one_update(&vectors[1], &welcome, shell.geometry.band_top());
     }
 
@@ -5262,7 +5310,7 @@ mod tests {
         );
         // The change itself is in the status line.
         assert!(landed.contains("\u{1b}[38;5;245mfast: on"), "{landed:?}");
-        let welcome = super::super::shell::welcome_line(shell.palette());
+        let welcome = super::super::shell::welcome_line(shell.palette()).drawn();
         assert!(!landed.contains(&welcome), "{landed:?}");
         assert!(shell.owes_handoff());
         let carried = shell.document_rows();
@@ -5306,7 +5354,7 @@ mod tests {
         );
         assert!(text.starts_with(&handoff), "{text:?}");
         let rest = &text[handoff.len()..];
-        let welcome = super::super::shell::welcome_line(shell.palette());
+        let welcome = super::super::shell::welcome_line(shell.palette()).drawn();
         let welcome_at = rest
             .find(&format!("\u{1b}[1;1H{welcome}"))
             .unwrap_or_else(|| panic!("the welcome line is not on row 1: {rest:?}"));
@@ -6217,21 +6265,29 @@ mod tests {
         // What the declaration can and cannot prove, asserted rather than
         // implied. These bytes touch no cell on the primary buffer and none on
         // the borrowed one, so the output check accepts them against a seed
-        // that names either -- which is why `check_theme_query`'s plane is a
+        // that names either -- which is why `check_aside`'s plane is a
         // true statement about where the bytes land rather than a guard. A
         // future edit that gave this vector a cell would find exactly one of
         // these two accepting it.
         for on_alternate in [false, true] {
-            check_theme_query(THEME_QUERY.as_bytes(), on_alternate)
-                .unwrap_or_else(|err| panic!("on_alternate={on_alternate}: {err}"));
+            check_aside(
+                THEME_QUERY.as_bytes(),
+                super::super::check::Intent::Queries(&[super::super::check::QueryId::ThemeMode]),
+                on_alternate,
+            )
+            .unwrap_or_else(|err| panic!("on_alternate={on_alternate}: {err}"));
         }
         // And the emptiness is what carries it: a vector that placed a cell is
         // refused on both, so "accepted on either" is a statement about *this*
         // vector and not about the intent being lax.
         for on_alternate in [false, true] {
             let with_a_cell = format!("{THEME_QUERY}\u{1b}[1;1Hx");
-            check_theme_query(with_a_cell.as_bytes(), on_alternate)
-                .expect_err("a query vector that wrote a cell");
+            check_aside(
+                with_a_cell.as_bytes(),
+                super::super::check::Intent::Queries(&[super::super::check::QueryId::ThemeMode]),
+                on_alternate,
+            )
+            .expect_err("a query vector that wrote a cell");
         }
     }
 
@@ -6321,6 +6377,213 @@ mod tests {
             1,
             "the query was forgotten, or asked twice: {text:?}"
         );
+    }
+
+    /// A session whose `/theme night` sets the terminal's own two colours, and
+    /// what that is on the wire.
+    fn a_session_with_a_night_theme() -> (tempfile::TempDir, Fixture) {
+        a_session_with_a_theme(
+            r##"{"background": "#0B3D0B", "colors": {"foreground": "#e08cff"}}"##,
+        )
+    }
+
+    /// A session on a dark terminal whose profile holds `night`.
+    fn a_session_with_a_theme(night: &str) -> (tempfile::TempDir, Fixture) {
+        let home = tempfile::tempdir().expect("a home");
+        let themes = home.path().join(".xfx/themes");
+        std::fs::create_dir_all(&themes).expect("a folder");
+        std::fs::write(themes.join("night.json"), night).expect("a theme");
+        use std::os::unix::fs::PermissionsExt as _;
+        let private = std::fs::Permissions::from_mode(0o700);
+        std::fs::set_permissions(home.path().join(".xfx"), private).expect("a private one");
+        let config = crate::config::RuntimeConfig::load_with(
+            &crate::config::Environment::new(
+                Some(home.path().to_path_buf()),
+                std::collections::BTreeMap::new(),
+            ),
+            home.path(),
+        )
+        .expect("a configuration");
+        let dark = Some(super::super::theme::Mode::Dark);
+        let (themes, _) =
+            super::super::theme_command::Themes::launch(&config, None, (dark, None), true);
+        let mut shell = shell();
+        shell.dress(themes);
+        (home, shell)
+    }
+
+    const NIGHT: &str = "\u{1b}]10;#e08cff\u{1b}\\\u{1b}]11;#0b3d0b\u{1b}\\";
+    const DAY: &str = "\u{1b}]110\u{1b}\\\u{1b}]111\u{1b}\\";
+
+    #[test]
+    fn a_themes_text_and_background_are_set_once_ahead_of_its_frame_and_given_back() {
+        let (_home, mut shell) = a_session_with_a_night_theme();
+        let mut band = Band::new();
+        let first = vectors_of(&mut shell, &mut band);
+        assert!(
+            !first.iter().any(|vector| vector.contains("\u{1b}]1")),
+            "a theme with no colours for it told the terminal some: {first:?}"
+        );
+        shell.route_bytes(b"/theme night\r");
+        let vectors = vectors_of(&mut shell, &mut band);
+        assert_eq!(vectors[0], NIGHT);
+        assert!(vectors[1].starts_with(OPENS), "{vectors:?}");
+        assert_eq!(shell.coloured_terminal(), [true; 2]);
+        assert!(super::super::term::abnormal_restore(false).ends_with(DAY));
+        // Not again for a frame that follows.
+        shell.route_bytes(b"x");
+        let next = vectors_of(&mut shell, &mut band);
+        assert!(!next.concat().contains("\u{1b}]1"), "{next:?}");
+        // Another stop's restore gave them back: set again.
+        adopt_resume(&mut shell, &mut band, true);
+        assert_eq!(vectors_of(&mut shell, &mut band)[0], NIGHT);
+        shell.route_bytes(b"\x15/theme fx\r");
+        assert_eq!(vectors_of(&mut shell, &mut band)[0], DAY);
+        assert_eq!(
+            super::super::term::abnormal_restore(false),
+            super::super::term::ABNORMAL_RESTORE,
+            "a terminal with its user's colours is told to reset them"
+        );
+    }
+
+    #[test]
+    fn a_death_gives_back_only_the_colour_a_theme_set() {
+        // The other one is the user's own, set from their shell for all xfx
+        // knows, and a reset would take it from them.
+        for (theme, set, back) in [
+            (
+                r##"{"colors": {"foreground": "#e08cff"}}"##,
+                "\u{1b}]10;#e08cff\u{1b}\\",
+                "\u{1b}]110\u{1b}\\",
+            ),
+            (
+                r##"{"background": "#0b3d0b"}"##,
+                "\u{1b}]11;#0b3d0b\u{1b}\\",
+                "\u{1b}]111\u{1b}\\",
+            ),
+        ] {
+            let (_home, mut shell) = a_session_with_a_theme(theme);
+            let mut band = Band::new();
+            shell.route_bytes(b"/theme night\r");
+            assert_eq!(vectors_of(&mut shell, &mut band)[0], set);
+            use super::super::term::{abnormal_restore, ABNORMAL_RESTORE, ABNORMAL_RESTORE_TMUX};
+            assert_eq!(
+                abnormal_restore(false),
+                format!("{ABNORMAL_RESTORE}{back}"),
+                "{theme}"
+            );
+            assert_eq!(
+                abnormal_restore(true),
+                format!("{ABNORMAL_RESTORE_TMUX}{back}"),
+                "{theme}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_dark_theme_on_white_hides_no_word_of_an_answer_or_an_approval() {
+        // The review's own case: every colour the file leaves out is fx's for
+        // a dark screen, and the terminal's own text is white. What an
+        // approval asks about is not to be white on white.
+        use super::super::theme::unreadable;
+        const WHITE: [u8; 3] = [0xff; 3];
+        const BLACK: [u8; 3] = [0; 3];
+        for asked in [asked_inline(), a_change_too_big_for_the_band()] {
+            let (_home, mut shell) =
+                a_session_with_a_theme(r##"{"type": "dark", "background": "#ffffff"}"##);
+            let mut band = Band::new();
+            shell.route_bytes(b"/theme night\r");
+            let mut written = vectors_of(&mut shell, &mut band).concat();
+            shell.start_turn();
+            shell.apply(UiEvent::Delta(
+                "Plain, **bold** and `code`.\n\n> quoted\n\n- item\n\n".to_string(),
+            ));
+            shell.flush_paced();
+            shell.apply(asked);
+            written.push_str(&vectors_of(&mut shell, &mut band).concat());
+            written.push_str(&vectors_of(&mut shell, &mut band).concat());
+            assert!(written.contains("notes.txt"), "{written:?}");
+            assert!(written.contains("Plain"), "{written:?}");
+            assert_eq!(unreadable(&written, WHITE, BLACK), [""; 0], "{written:?}");
+        }
+    }
+
+    #[test]
+    fn in_tmux_a_themes_background_is_not_taken_for_the_terminals_mode() {
+        // tmux answers for a pane by the pane's background, which is the
+        // theme's own while it is set (`theme_monitor.zig:279-281@v0.0.21`).
+        for tmux in [false, true] {
+            let (_home, mut shell) = a_session_with_a_night_theme();
+            shell.themes_in_tmux(tmux);
+            let mut band = Band::new();
+            shell.route_bytes(b"/theme night\r");
+            let _ = vectors_of(&mut shell, &mut band);
+            shell.route_bytes(WENT_LIGHT);
+            shell.route_bytes(b"/theme fx\r");
+            let _ = vectors_of(&mut shell, &mut band);
+            let light = super::super::theme::Mode::Light;
+            assert_eq!(shell.palette().mode == light, !tmux);
+            // And is asked again once its own is back.
+            let next = vectors_of(&mut shell, &mut band).concat();
+            assert_eq!(next.contains(THEME_QUERY), tmux, "{next:?}");
+        }
+    }
+
+    #[test]
+    fn a_preview_sets_the_terminals_colours_and_its_end_gives_them_back() {
+        let (_home, mut shell) = a_session_with_a_night_theme();
+        let mut band = Band::new();
+        let _ = vectors_of(&mut shell, &mut band);
+        shell.route_bytes(b"/theme ni");
+        shell.settle_band(Instant::now());
+        assert_eq!(vectors_of(&mut shell, &mut band)[0], NIGHT);
+        shell.route_bytes(b"\x15");
+        shell.settle_band(Instant::now());
+        assert_eq!(vectors_of(&mut shell, &mut band)[0], DAY);
+    }
+
+    #[test]
+    fn refused_terminal_colours_are_still_owed_and_no_exit_resets_what_was_not_set() {
+        let (_home, mut shell) = a_session_with_a_night_theme();
+        let mut band = Band::new();
+        let mut failures = FrameFailures::default();
+        let start = Instant::now();
+        let _ = vectors_of(&mut shell, &mut band);
+        shell.route_bytes(b"/theme night\r");
+        shell.settle_band(start);
+        let mut out = FlakyScreen {
+            refusals: 1,
+            kind: io::ErrorKind::BrokenPipe,
+            written: Vec::new(),
+        };
+        commit_frame(
+            &mut shell,
+            &mut band,
+            &mut out,
+            &mut failures,
+            start,
+            Reconciled,
+        )
+        .expect("a refusal is not fatal");
+        assert!(out.written.is_empty());
+        assert_eq!(
+            super::super::term::abnormal_restore(false),
+            super::super::term::ABNORMAL_RESTORE,
+            "the terminal took no byte of them"
+        );
+        let retried = at(start, 8);
+        commit_frame(
+            &mut shell,
+            &mut band,
+            &mut out,
+            &mut failures,
+            retried,
+            Reconciled,
+        )
+        .expect("the retry");
+        let text = String::from_utf8_lossy(&out.written).to_string();
+        assert!(text.starts_with(NIGHT), "{text:?}");
+        assert!(super::super::term::abnormal_restore(false).ends_with(DAY));
     }
 
     #[test]
@@ -7526,27 +7789,18 @@ mod tests {
     }
 
     /// Dark to light: what [`stopped_and_notice`] reads once a block queued
-    /// dark has landed light -- fx's token table for the stopped line (dark
-    /// 245 is light 247), the notice's and the rail's own greys.
-    const STOPPED_LIGHT: [u8; 7] = [241, 238, 235, 247, 238, 241, 235];
-    /// Light to dark: the stopped line drawn light keeps its name's 245, which
-    /// is in no pair of upstream's table.
+    /// dark has landed light. What the stopped line names is 245 on either
+    /// screen (`tool_stdout_style`, `theme.zig:144,189@v0.0.21`).
+    const STOPPED_LIGHT: [u8; 7] = [241, 238, 235, 245, 238, 241, 235];
+    /// And light to dark.
     const STOPPED_DARK: [u8; 7] = [245, 252, 255, 245, 252, 250, 255];
 
     #[test]
     fn a_stopped_call_and_a_notice_queued_before_a_report_land_in_the_palette_the_report_set() {
-        // The rows of a group's block that are not drawn again -- the stopped
-        // call's own line and the lines written under the open group -- are
-        // painted when they are queued. fx rewrites those entries' bytes
-        // through its token table at the switch (`retintEntriesForTheme`,
-        // `app_render_runtime.zig:499`, `store.zig:3743-3750@481104fd`) before
-        // it asks for the build (`:511`), so whatever it draws after a switch
-        // is in the new theme. Here the recolour a report owes is paid before
-        // the tick's appends (`commit_document`): a block queued before the
-        // report and landing after it must be recoloured too, by the same
-        // rules -- the token table's pairs for the stopped line (dark 245 is
-        // 247 on light, not the 245 a fresh light drawing gives) and the
-        // notice's own greys.
+        // The recolour a report owes is paid before the tick's appends
+        // (`commit_document`), so a block queued before the report and landing
+        // after it is never on the screen to be recoloured: it lands in the
+        // new theme because its rows name slots.
         //
         // Dark to light.
         let mut shell = shell();
@@ -7956,14 +8210,82 @@ mod tests {
     }
 
     #[test]
-    fn a_tables_cells_keep_the_colours_they_were_drawn_in_across_a_report() {
-        // fx v0.0.16 leaves a table out of a theme switch's rewrite
-        // (`store.zig:3758`) and draws it again from cells styled when it was
-        // added (`renderTableForTranscript` takes no theme,
-        // `transcript_blocks.zig:980-984`; the cells are rendered at parse
-        // time, `block_render.zig:458`). So a table's inline code keeps the
-        // shade it was drawn in, while the prose beside it follows the switch
-        // (`p5-inline-code-table`).
+    fn a_report_recolours_the_page_on_the_other_plane_once() {
+        // `p5-toolgroup-ctrlo` `full-light`: Ctrl-O's page is up while the
+        // terminal goes light. Its rows name their slots, so they are the same
+        // rows, and only the theme says that the screen does not hold them.
+        let mut shell = shell();
+        let mut band = Band::new();
+        let mut failures = FrameFailures::default();
+        let mut out = screen();
+        let now = Instant::now();
+        a_turn_under_way(&mut shell, &mut band, &mut out, &mut failures, now);
+        shell.route_bytes(b"\x0f");
+        let page = tick(&mut shell, &mut band, &mut out, &mut failures, now);
+        assert!(band.on_alternate(), "Ctrl-O did not take the plane");
+        assert_eq!(fg_of(&page, "esc close"), Some(245), "{page:?}");
+        for (report, grey) in [(WENT_LIGHT, 241), (WENT_DARK, 245)] {
+            shell.route_bytes(report);
+            let page = tick(&mut shell, &mut band, &mut out, &mut failures, now);
+            assert_eq!(fg_of(&page, "esc close"), Some(grey), "{page:?}");
+            let again = tick(&mut shell, &mut band, &mut out, &mut failures, now);
+            assert_eq!(again, "", "the page was written twice");
+        }
+    }
+
+    #[test]
+    fn a_theme_that_is_picked_repaints_what_is_on_the_screen() {
+        // Each kind of row the document holds: prose, a table's cell and its
+        // rules, a quote, a list, code, and a tool group's rows.
+        let mut shell = shell();
+        let mut band = Band::new();
+        let mut failures = FrameFailures::default();
+        let mut out = screen();
+        let now = Instant::now();
+        a_turn_under_way(&mut shell, &mut band, &mut out, &mut failures, now);
+        shell.apply(UiEvent::Delta(
+            "Run `zig build`.\n\n| Step | Command |\n|---|---|\n| test | `zig test` |\n\n\
+             > quoted\n\n- item\n\n"
+                .to_string(),
+        ));
+        a_change_running(&mut shell);
+        shell.apply(UiEvent::TurnEnded { failure: None });
+        shell.flush_paced();
+        let _ = tick(&mut shell, &mut band, &mut out, &mut failures, now);
+        let picks = |name: &str| format!("/theme {name}\r").into_bytes();
+        shell.route_bytes(&picks("geist"));
+        let written = tick(&mut shell, &mut band, &mut out, &mut failures, now);
+        // `geist-dark.json`: inline_code, divider (a rule and a quote's rail),
+        // list_marker, statusline (a call's row) and user_card_marker (a
+        // group's mark).
+        for (ink, text) in [
+            ("161;161;161", "zig build"),
+            ("161;161;161", "zig test"),
+            ("135;135;135", "\u{250c}"),
+            ("135;135;135", "\u{2502} \u{1b}"),
+            ("161;161;161", "\u{2022} "),
+            ("10;199;180", "\u{25cf}"),
+        ] {
+            // Behind the last colour before it, whatever moved between them.
+            let at = written.find(text).expect(text);
+            let colour = written[..at].rfind("\u{1b}[38;").expect("a colour");
+            assert!(
+                written[colour..].starts_with(&format!("\u{1b}[38;2;{ink}m")),
+                "{text:?} is not in {ink}: {written:?}"
+            );
+        }
+        // And back: nothing of it stays.
+        shell.route_bytes(&picks("fx"));
+        let written = tick(&mut shell, &mut band, &mut out, &mut failures, now);
+        assert_eq!(fg_of(&written, "zig test"), Some(255), "{written:?}");
+        assert!(!written.contains("38;2;"), "{written:?}");
+    }
+
+    #[test]
+    fn a_tables_cells_follow_a_report_as_the_prose_beside_it_does() {
+        // fx v0.0.21 rewrites a table's cells on a switch
+        // (`retintEntriesForTheme`, `store.zig:4675-4684`), where v0.0.16 left
+        // them in the shade they were drawn in (`p5-inline-code-table`).
         let mut shell = shell();
         let mut band = Band::new();
         let mut failures = FrameFailures::default();
@@ -7983,13 +8305,10 @@ mod tests {
         shell.route_bytes(WENT_LIGHT);
         let written = tick(&mut shell, &mut band, &mut out, &mut failures, now);
         assert_eq!(fg_of(&written, "zig build"), Some(235), "{written:?}");
-        assert!(
-            !written.contains("zig test"),
-            "the table's inline code was recoloured, which upstream's is not: {written:?}"
-        );
+        assert_eq!(fg_of(&written, "zig test"), Some(235), "{written:?}");
         assert_eq!(fg_of(&written, "0s ("), Some(247), "{written:?}");
 
-        // And a table drawn light keeps its light shade on a dark screen.
+        // And a table drawn light goes dark with the screen.
         shell.route_bytes(b"again\r");
         shell.start_turn();
         shell.apply(UiEvent::Delta(
@@ -8001,10 +8320,7 @@ mod tests {
         assert_eq!(fg_of(&landed, "zig fmt"), Some(235), "{landed:?}");
         shell.route_bytes(WENT_DARK);
         let back = tick(&mut shell, &mut band, &mut out, &mut failures, now);
-        assert!(
-            !back.contains("zig fmt") && !back.contains("zig test"),
-            "a table's cells were recoloured on the way back: {back:?}"
-        );
+        assert_eq!(fg_of(&back, "zig fmt"), Some(255), "{back:?}");
     }
 
     #[test]
@@ -8293,10 +8609,10 @@ mod tests {
         // screen is repainted -- the report's recolour was dropped with it
         // (`Shell::external_damage`). The block's own rows are written in the
         // palette in force regardless. Both ways: the mark of the stopped
-        // group's line, the file it names and the notice's body as a report
-        // leaves them in that palette.
+        // group's line, the file it names -- one grey in both -- and the
+        // notice's body.
         for (light_first, report, wanted) in [
-            (false, WENT_LIGHT, [238, 247, 241]),
+            (false, WENT_LIGHT, [238, 245, 241]),
             (true, WENT_DARK, [252, 245, 250]),
         ] {
             let mut shell = shell();
@@ -11011,6 +11327,27 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_theme_picked_while_a_line_is_unfinished_repaints_that_line_too() {
+        let mut streamed = Streamed::new(24, 80);
+        streamed.stream("Run `zig build` and", 3);
+        let ink_of = |streamed: &mut Streamed, name: &str| {
+            let from = streamed.out.written.len();
+            let line = format!("/theme {name}\r");
+            streamed.shell.route_bytes(line.as_bytes());
+            streamed.frame();
+            let written = String::from_utf8_lossy(&streamed.out.written[from..]).into_owned();
+            let at = written.find("zig build").expect("the line");
+            let ink = written[..at].rfind("\u{1b}[38;").expect("a colour");
+            written[ink..at].to_string()
+        };
+        assert_eq!(ink_of(&mut streamed, "geist"), "\u{1b}[38;2;161;161;161m");
+        // And the rest of it goes on in that theme, then back in fx's own.
+        streamed.stream(" then `zig test`", 3);
+        assert!(streamed.screen().join("\n").contains("zig test"));
+        assert_eq!(ink_of(&mut streamed, "fx"), "\u{1b}[38;5;255m");
     }
 
     #[test]
@@ -20791,7 +21128,7 @@ mod tests {
                 text.push_str(rest);
                 let at = text.find("items/f-")?;
                 let path = text.get(at..at + PATH)?.to_string();
-                Some((path, row.contains("\u{1b}[48;5;239m")))
+                Some((path, row.contains(shell.palette().selected().as_str())))
             })
             .collect()
     }

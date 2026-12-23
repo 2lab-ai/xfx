@@ -734,6 +734,7 @@ pub(crate) fn completed(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::theme::Drawn as _;
 
     #[test]
     fn a_move_past_either_end_lands_on_the_other_end() {
@@ -1161,7 +1162,7 @@ mod tests {
     #[test]
     fn a_bare_slash_has_five_commands_and_the_remaining_count() {
         let picker = Picker::open("/", &[]).unwrap();
-        let rows = picker.rows(120, 40, 0, PALETTE, true);
+        let rows = picker.rows(120, 40, 0, PALETTE, true).drawn();
         assert_eq!(rows.len(), 8);
         assert_eq!(rows[0], format!("{DIM}commands{RESET}"));
         assert_eq!(rows[1], "");
@@ -1179,7 +1180,7 @@ mod tests {
 
     #[test]
     fn the_marked_row_is_bright_and_the_rest_are_dim() {
-        let rows = walked("/", 2).rows(120, 40, 0, PALETTE, true);
+        let rows = walked("/", 2).rows(120, 40, 0, PALETTE, true).drawn();
         assert!(rows[4].starts_with(&format!("{MARKED}  /new ")));
         assert!(rows[4].ends_with(&format!("Session{RESET}")));
         assert!(rows[4].contains("start a fresh session"));
@@ -1200,7 +1201,7 @@ mod tests {
         assert_eq!(picker.layout(40, 0).window, Window { start: 0, end: 5 });
         picker.apply(PickerAction::Down);
         assert_eq!(picker.layout(40, 0).window, Window { start: 1, end: 6 });
-        let rows = picker.rows(120, 40, 0, PALETTE, true);
+        let rows = picker.rows(120, 40, 0, PALETTE, true).drawn();
         assert!(rows[6].starts_with(MARKED));
         assert!(plain(&rows[6]).starts_with(&format!("  {}", SLASH_REGISTRY[5].name)));
         assert_eq!(
@@ -1209,7 +1210,7 @@ mod tests {
         );
         picker.apply(PickerAction::Up);
         assert_eq!(picker.layout(40, 0).window, Window { start: 1, end: 6 });
-        assert!(picker.rows(120, 40, 0, PALETTE, true)[5].starts_with(MARKED));
+        assert!(picker.rows(120, 40, 0, PALETTE, true).drawn()[5].starts_with(MARKED));
         let last = SLASH_REGISTRY.len() - 1;
         while picker.selected < last {
             picker.apply(PickerAction::Down);
@@ -1221,7 +1222,7 @@ mod tests {
                 end: last + 1
             }
         );
-        let rows = picker.rows(120, 40, 0, PALETTE, true);
+        let rows = picker.rows(120, 40, 0, PALETTE, true).drawn();
         assert!(plain(&rows[6]).starts_with("  /quit"));
         assert!(rows[7].is_empty());
         picker.apply(PickerAction::Down);
@@ -1250,7 +1251,7 @@ mod tests {
     #[test]
     fn a_filtered_menu_keeps_its_height_with_blank_rows() {
         let picker = Picker::open("/q", &[]).expect("one command");
-        let rows = picker.rows(120, 40, 0, PALETTE, true);
+        let rows = picker.rows(120, 40, 0, PALETTE, true).drawn();
         assert_eq!(rows.len(), 8, "the menu shrank with the list");
         // No `type to filter` once something is typed, and no range while
         // everything fits.
@@ -1267,7 +1268,7 @@ mod tests {
     #[test]
     fn a_screen_with_two_rows_or_fewer_drops_the_header() {
         let picker = Picker::open("/", &[]).expect("every command");
-        let rows = picker.rows(80, 12, 0, PALETTE, true);
+        let rows = picker.rows(80, 12, 0, PALETTE, true).drawn();
         assert_eq!(rows.len(), 2);
         assert!(rows[0].starts_with(MARKED), "{rows:?}");
         assert!(plain(&rows[0]).starts_with("  /help"), "{rows:?}");
@@ -1275,10 +1276,10 @@ mod tests {
             plain(&rows[1]),
             format!("  ↓ {} more", SLASH_REGISTRY.len() - 1)
         );
-        let rows = picker.rows(80, 11, 0, PALETTE, true);
+        let rows = picker.rows(80, 11, 0, PALETTE, true).drawn();
         assert_eq!(rows.len(), 1);
         assert!(plain(&rows[0]).starts_with("  /help"));
-        let rows = picker.rows(80, 13, 0, PALETTE, true);
+        let rows = picker.rows(80, 13, 0, PALETTE, true).drawn();
         assert_eq!(rows.len(), 3);
         assert_eq!(plain(&rows[0]), "commands");
         assert_eq!(rows[1], "");
@@ -1303,8 +1304,8 @@ mod tests {
         // (`fx-settings-cats-40x120-popup-off`: `  /help     show available
         // slash commands` and nothing at the right).
         let picker = Picker::open("/", &[]).expect("all");
-        let shown = picker.rows(120, 40, 0, PALETTE, true);
-        let hidden = picker.rows(120, 40, 0, PALETTE, false);
+        let shown = picker.rows(120, 40, 0, PALETTE, true).drawn();
+        let hidden = picker.rows(120, 40, 0, PALETTE, false).drawn();
         assert_eq!(shown[0], hidden[0], "the header does not change");
         assert!(
             plain(&shown[2]).trim_end().ends_with("General"),

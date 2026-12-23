@@ -41,7 +41,7 @@ use std::io::Write as _;
 use super::frame::cup;
 use super::layout::Geometry;
 use super::pacer::SgrState;
-use super::theme::{DocumentRow, Palette, Redraw};
+use super::theme::{DocumentRow, Redraw};
 
 /// Erase from the cursor to the end of the row it is on.
 const ERASE_LINE: &str = "\u{1b}[K";
@@ -470,6 +470,8 @@ struct Laid {
     text: std::sync::Arc<str>,
     cols: u16,
     screen: u16,
+    /// The theme it was laid under (`super::theme::turn`).
+    turn: u64,
 }
 
 /// How [`Grid::row_holds`] found a row holding a text: from what it was laid
@@ -635,6 +637,7 @@ impl Grid {
                 text: std::sync::Arc::from(row),
                 cols,
                 screen,
+                turn: super::theme::turn(),
             });
         }
     }
@@ -644,9 +647,16 @@ impl Grid {
     /// asks what it was laid from.
     fn put_row(&mut self, line: u16, row: &str, geometry: &Geometry) {
         self.erase_row(line);
+        self.lay(line, row, geometry);
+    }
+
+    /// `row`'s cells in place of row `line`'s, and what its writer said about
+    /// it kept.
+    fn lay(&mut self, line: u16, row: &str, geometry: &Geometry) {
         let Some(span) = self.span(line) else {
             return;
         };
+        self.cells[span.clone()].fill(Cell::Empty);
         let cols = self.cols;
         let cells = &mut self.cells[span];
         tokenize_row(row, cols, geometry, |placed| match placed {
@@ -746,7 +756,10 @@ impl Grid {
         let span = self.span(line)?;
         let laid = self.records[usize::from(line - 1)].laid.as_ref();
         if laid.is_some_and(|laid| {
-            laid.cols == self.cols && laid.screen == geometry.cols && *laid.text == *row
+            laid.cols == self.cols
+                && laid.screen == geometry.cols
+                && laid.turn == super::theme::turn()
+                && *laid.text == *row
         }) {
             return Some(Found::Known);
         }
@@ -758,152 +771,40 @@ impl Grid {
         (self.cells[span] == scratch.cells[scratch_span]).then_some(Found::Placed)
     }
 
-    /// Repaints the document's own cells on rows `1..=last` in `palette`, and
-    /// says how many of them moved.
+    /// Lays the document's rows `1..=last` again from the text each was laid
+    /// from ([`Laid`]), and says how many of their cells changed: what a new
+    /// theme does to a row, whose text names slots and not colours
+    /// (`super::theme::Slot`).
     ///
     /// **A candidate, and never the shadow.** The caller builds this out of a
     /// copy of what the terminal is holding and adopts it only if the bytes
     /// land ([`super::frame::Band`]), which is the same discipline every other
     /// target grid is under.
     ///
-    /// A row is repainted one of two ways, by what its writer recorded:
-    ///
-    /// * **Drawn again**, when the writer recorded how it draws the row in
-    ///   each mode ([`Redraw`] -- a tool group's rows, which upstream projects
-    ///   again in the new theme rather than recolouring,
-    ///   `tool_group_projection.zig:558-640@481104fd`). Each cell takes the
-    ///   attributes the drawing in `palette`'s mode gives it, whole -- a
-    ///   fresh paint of the drawing, which for a tool row is its foreground
-    ///   alone -- and only when the drawing is the text the row holds, cell
-    ///   for cell ([`Self::redraw_row`]); a row that is not is left as it is.
-    /// * **Recoloured**, every other row: a cell's colour is asked of the
-    ///   palette within the kind of row it was recorded as.
-    ///
-    /// Three things make it narrow enough to be safe on rows nobody repaints:
-    ///
-    /// * **Only a [`Cell::Lead`] this crate drew.** Recoloured, the colour is
-    ///   asked of the cell, within the kind of row it was recorded on when
-    ///   it was written -- an answered question's answer shares one dark grey
-    ///   with a turn's summary and they part ways on a light screen
-    ///   ([`DocumentRow`]) -- and [`Palette::document_retint_in`] answers
-    ///   `None` for every one it did not paint; drawn again, only a row whose
-    ///   writer recorded the drawing, and only while the row still holds its
-    ///   text. So an [`Cell::Empty`] cell, a continuation, the user's own
-    ///   echo and whatever the terminal was holding before xfx ran are all
-    ///   left exactly as they are. Nothing here can *create* a cell, which is
-    ///   what stops a repaint reconstructing history.
-    /// * **Only the attributes.** Recoloured, [`SgrState::observe`] replaces
-    ///   the one slot the sequence names and leaves the rest of them, in the
-    ///   order they were opened, so a bold or underlined answer row stays bold
-    ///   and underlined; drawn again, the cell's attributes are the drawing's.
-    /// * **Nothing else about the cell.** The grapheme, its width and the
-    ///   continuation behind it are untouched, so the count this returns is a
-    ///   count of attribute changes and the row is the same shape it was.
-    ///
-    /// A cell whose attribute slot cannot be read is skipped rather than
-    /// guessed at: it is one the checker would refuse the whole vector for
-    /// (`super::check::CellState::of`), and one this crate did not write.
-    pub(crate) fn retint_document(
-        &mut self,
-        last: u16,
-        palette: &Palette,
-        geometry: &Geometry,
-    ) -> usize {
+    /// A row laid from no text this grid knows -- what the terminal held
+    /// before xfx ran, a row of a screen another width -- is left as it is, so
+    /// a repaint cannot reconstruct history.
+    pub(crate) fn retint_document(&mut self, last: u16, geometry: &Geometry) -> usize {
+        let turn = super::theme::turn();
         let mut moved = 0usize;
-        let mut scratch: Option<Grid> = None;
         for line in 1..=last {
             let Some(span) = self.span(line) else {
                 continue;
             };
-            let mut here = 0usize;
-            if let Some(redraw) = self.redraw(line).cloned() {
-                let cols = self.cols;
-                let scratch = scratch.get_or_insert_with(|| Grid::blank(1, cols));
-                here = self.redraw_row(line, redraw.drawn(palette.mode), geometry, scratch);
-            } else {
-                // What its writer recorded the row as ([`DocumentRow`]), not
-                // what its first cell looks like: an answer row and a summary
-                // open with the same painted blank.
-                let row = self.kind(line);
-                for cell in &mut self.cells[span] {
-                    let Cell::Lead { sgr, .. } = cell else {
-                        continue;
-                    };
-                    let Ok(colour) = sgr.color() else {
-                        continue;
-                    };
-                    let Some(wanted) = palette.document_retint_in(row, colour) else {
-                        continue;
-                    };
-                    sgr.observe(wanted);
-                    here += 1;
-                }
+            let Some(laid) = self.slot(line).and_then(|slot| slot.laid.clone()) else {
+                continue;
+            };
+            if laid.turn == turn || laid.cols != self.cols || laid.screen != geometry.cols {
+                continue;
             }
-            // A cell moved, so the row is no longer what its text lays.
-            if here > 0 {
-                if let Some(slot) = self.slot(line) {
-                    slot.laid = None;
-                }
-            }
-            moved += here;
-        }
-        moved
-    }
-
-    /// Row `line` with each of its cells given the attributes `drawing` puts
-    /// on it, when `drawing` is the text the row holds -- every cell the same
-    /// grapheme at the same width, every empty cell and continuation where
-    /// the drawing has one -- and how many cells that changed. Zero, and the
-    /// row as it was, when it is not: a drawing is a claim about what its
-    /// writer put on the row, and a row that holds something else is not one
-    /// to draw a claim onto.
-    ///
-    /// `scratch` is one row of this grid's width, reused across rows: the
-    /// drawing is placed there by the one tokenizer ([`Self::put_row`]),
-    /// so what a cell is given is what a fresh paint of the drawing would
-    /// leave in it.
-    fn redraw_row(
-        &mut self,
-        line: u16,
-        drawing: &str,
-        geometry: &Geometry,
-        scratch: &mut Grid,
-    ) -> usize {
-        let (Some(span), Some(drawn)) = (self.span(line), scratch.span(1)) else {
-            return 0;
-        };
-        if scratch.cols != self.cols {
-            return 0;
-        }
-        scratch.put_row(1, drawing, geometry);
-        let same_text = self.cells[span.clone()]
-            .iter()
-            .zip(&scratch.cells[drawn.clone()])
-            .all(|pair| match pair {
-                (Cell::Empty, Cell::Empty) | (Cell::Continuation, Cell::Continuation) => true,
-                (
-                    Cell::Lead {
-                        grapheme, width, ..
-                    },
-                    Cell::Lead {
-                        grapheme: drawn_grapheme,
-                        width: drawn_width,
-                        ..
-                    },
-                ) => grapheme == drawn_grapheme && width == drawn_width,
-                _ => false,
-            });
-        if !same_text {
-            return 0;
-        }
-        let mut moved = 0usize;
-        for (cell, fresh) in self.cells[span].iter_mut().zip(&scratch.cells[drawn]) {
-            if let (Cell::Lead { sgr, .. }, Cell::Lead { sgr: fresh, .. }) = (cell, fresh) {
-                if sgr.reopen() != fresh.reopen() {
-                    sgr.clone_from(fresh);
-                    moved += 1;
-                }
-            }
+            let was = self.cells[span.clone()].to_vec();
+            self.lay(line, &laid.text, geometry);
+            moved += was
+                .iter()
+                .zip(&self.cells[span])
+                .filter(|(was, is)| was != is)
+                .count();
+            self.remember(line, &laid.text, geometry);
         }
         moved
     }
@@ -1374,6 +1275,7 @@ mod tests {
     use super::*;
 
     use crate::tui::layout::Geometry;
+    use crate::tui::theme::{self, Mode, Slot};
 
     /// A 256-colour foreground, and the reset that ends it. Spelled out rather
     /// than imported from [`crate::tui::theme`]: a test that read the palette
@@ -1697,130 +1599,64 @@ mod tests {
 
     // -- Grid::retint_document (P3-THEME, the document's visible cells) --
 
-    /// The two palettes a retint case moves between.
-    fn dark() -> Palette {
-        Palette {
-            mode: crate::tui::theme::Mode::Dark,
-        }
+    /// Puts fx's own theme for `mode` in force, as a terminal's report does.
+    fn show(mode: Mode) {
+        theme::show(theme::Look::of(&theme::Theme::own(mode), false, true));
     }
 
-    fn light() -> Palette {
-        Palette {
-            mode: crate::tui::theme::Mode::Light,
-        }
-    }
-
-    /// The document's two owned greys, dark and light, spelled out.
+    /// The slots a document's rows name, and what the two themes draw them in,
+    /// spelled out.
+    const BODY: &str = Slot::Hint.tag();
+    const NOTICE: &str = Slot::NoticeText.tag();
+    const SUMMARY: &str = Slot::Dim.tag();
     const BODY_DARK: &str = "\u{1b}[38;5;255m";
     const BODY_LIGHT: &str = "\u{1b}[38;5;235m";
-    const NOTICE_DARK: &str = "\u{1b}[38;5;250m";
     const NOTICE_LIGHT: &str = "\u{1b}[38;5;241m";
-    const SUMMARY_DARK: &str = "\u{1b}[38;5;245m";
     const SUMMARY_LIGHT: &str = "\u{1b}[38;5;247m";
-    const ANSWER_LIGHT: &str = "\u{1b}[38;5;241m";
-    const LABEL_DARK: &str = "\u{1b}[38;5;252m";
-    const LABEL_LIGHT: &str = "\u{1b}[38;5;238m";
 
     #[test]
-    fn a_retinted_row_is_the_row_a_fresh_paint_in_the_new_palette_would_leave() {
-        // Both roles, and the whole claim in one comparison: what the cells
-        // hold afterwards is what placing the same text in the other palette
-        // would have put there -- so the text, its columns and everything but
-        // the foreground are untouched.
+    fn a_retinted_row_is_the_row_a_fresh_paint_in_the_new_theme_would_leave() {
+        // The whole claim in one comparison: what the cells hold afterwards is
+        // what placing the same text under the other theme would have put
+        // there -- so the text, its columns and everything but the colours are
+        // untouched. A code block's comment and a turn's summary are one grey
+        // in the dark, 245, and two in the light: the row says which it is.
         let geometry = geometry();
+        let comment = Slot::Comment.tag();
         let mut grid = Grid::blank(geometry.rows, geometry.cols);
-        grid.place_row(3, &format!("{BODY_DARK}an answer{RESET}"), &geometry);
-        grid.place_row(4, &format!("{NOTICE_DARK}[tool] ran{RESET}"), &geometry);
-        assert_eq!(
-            grid.retint_document(10, &light(), &geometry),
-            "an answer[tool] ran".len()
+        grid.place_row(3, &format!("{BODY}an answer{RESET}"), &geometry);
+        grid.place_row(4, &format!("{NOTICE}[tool] ran{RESET}"), &geometry);
+        grid.place_row(
+            5,
+            &format!("{SUMMARY}5s{RESET} {comment}# x{RESET}"),
+            &geometry,
         );
+        let mut dark = Grid::blank(geometry.rows, geometry.cols);
+        dark.place_row(
+            5,
+            "\u{1b}[38;5;245m5s\u{1b}[0m \u{1b}[38;5;245m# x\u{1b}[0m",
+            &geometry,
+        );
+        assert!((1..=6).all(|column| grid.cell(5, column) == dark.cell(5, column)));
+
+        show(Mode::Light);
+        // A blank the comment colours changes with it.
+        let changed = "an answer[tool] ran5s# x".len();
+        assert_eq!(grid.retint_document(10, &geometry), changed);
 
         let mut expected = Grid::blank(geometry.rows, geometry.cols);
         expected.place_row(3, &format!("{BODY_LIGHT}an answer{RESET}"), &geometry);
         expected.place_row(4, &format!("{NOTICE_LIGHT}[tool] ran{RESET}"), &geometry);
+        expected.place_row(
+            5,
+            &format!("{SUMMARY_LIGHT}5s{RESET} \u{1b}[38;5;243m# x{RESET}"),
+            &geometry,
+        );
         assert_eq!(
             diffed(&grid, &expected),
             "",
-            "the retinted rows are not the rows the other palette would paint"
+            "the retinted rows are not the rows the other theme would paint"
         );
-    }
-
-    #[test]
-    fn a_row_is_retinted_as_what_its_writer_recorded_it_as() {
-        // An answered question's answer and a turn's summary are the same dark
-        // grey, 245, and part on a light screen -- 241 and 247 -- and both open
-        // with a painted blank, so only the record the writer left with the
-        // row can tell them apart.
-        let geometry = geometry();
-        let mut grid = Grid::blank(geometry.rows, geometry.cols);
-        grid.place_row(3, &format!("{SUMMARY_DARK}     SQLite{RESET}"), &geometry);
-        grid.set_kind(3, DocumentRow::Answer);
-        grid.place_row(4, &format!("{SUMMARY_DARK}  5s (3 4){RESET}"), &geometry);
-        // A question's `▪ Cancelled`: the mark in the outcome grey is not a
-        // tool group's stopped call, whatever its first cell looks like.
-        grid.place_row(
-            5,
-            &format!("{LABEL_DARK}\u{25aa}{RESET} Cancelled {SUMMARY_DARK}x{RESET}"),
-            &geometry,
-        );
-        assert_eq!(grid.kind(3), DocumentRow::Answer);
-        assert_eq!(grid.kind(5), DocumentRow::Plain);
-        grid.retint_document(10, &light(), &geometry);
-
-        let mut expected = Grid::blank(geometry.rows, geometry.cols);
-        expected.place_row(3, &format!("{ANSWER_LIGHT}     SQLite{RESET}"), &geometry);
-        expected.place_row(4, &format!("{SUMMARY_LIGHT}  5s (3 4){RESET}"), &geometry);
-        expected.place_row(
-            5,
-            &format!("{LABEL_LIGHT}\u{25aa}{RESET} Cancelled {SUMMARY_LIGHT}x{RESET}"),
-            &geometry,
-        );
-        assert_eq!(diffed(&grid, &expected), "");
-    }
-
-    #[test]
-    fn a_code_blocks_comment_is_retinted_as_a_comment_and_a_summary_as_a_summary() {
-        // A code block's comment and a turn's summary are the same dark grey,
-        // 245, and part on a light screen -- 243 and 247 -- because fx v0.0.16
-        // draws the block again in the light palette rather than mapping its
-        // bytes (`transcript_blocks.zig:2023-2029`). The writer's record of
-        // the row is what tells them apart, both ways.
-        const COMMENT_DARK: &str = "\u{1b}[38;5;245m";
-        const COMMENT_LIGHT: &str = "\u{1b}[38;5;243m";
-        let geometry = geometry();
-        let mut grid = Grid::blank(geometry.rows, geometry.cols);
-        grid.place_row(3, &format!("  {COMMENT_DARK}# build it{RESET}"), &geometry);
-        grid.set_kind(3, DocumentRow::Code);
-        grid.place_row(
-            4,
-            &format!("  {LABEL_DARK}zig{RESET} build {NOTICE_DARK}--summary{RESET}"),
-            &geometry,
-        );
-        grid.set_kind(4, DocumentRow::Code);
-        grid.place_row(5, &format!("{SUMMARY_DARK}  5s (3 4){RESET}"), &geometry);
-        grid.retint_document(10, &light(), &geometry);
-
-        let mut expected = Grid::blank(geometry.rows, geometry.cols);
-        expected.place_row(3, &format!("  {COMMENT_LIGHT}# build it{RESET}"), &geometry);
-        expected.place_row(
-            4,
-            &format!("  {LABEL_LIGHT}zig{RESET} build {NOTICE_LIGHT}--summary{RESET}"),
-            &geometry,
-        );
-        expected.place_row(5, &format!("{SUMMARY_LIGHT}  5s (3 4){RESET}"), &geometry);
-        assert_eq!(diffed(&grid, &expected), "");
-
-        grid.retint_document(10, &dark(), &geometry);
-        let mut back = Grid::blank(geometry.rows, geometry.cols);
-        back.place_row(3, &format!("  {COMMENT_DARK}# build it{RESET}"), &geometry);
-        back.place_row(
-            4,
-            &format!("  {LABEL_DARK}zig{RESET} build {NOTICE_DARK}--summary{RESET}"),
-            &geometry,
-        );
-        back.place_row(5, &format!("{SUMMARY_DARK}  5s (3 4){RESET}"), &geometry);
-        assert_eq!(diffed(&grid, &back), "");
     }
 
     /// A grid holding `rows` from row 1 down, each with its writer's record.
@@ -1931,11 +1767,11 @@ mod tests {
         let geometry = geometry();
         let mut grid = Grid::blank(geometry.rows, geometry.cols);
         grid.place_row(3, "answer", &geometry);
-        grid.set_kind(3, DocumentRow::Answer);
+        grid.set_kind(3, DocumentRow::ToolStopped);
         grid.scroll_up(1);
         assert_eq!(
             grid.kind(2),
-            DocumentRow::Answer,
+            DocumentRow::ToolStopped,
             "the record stayed behind"
         );
         assert_eq!(grid.kind(3), DocumentRow::Plain);
@@ -1947,85 +1783,18 @@ mod tests {
         grid.set_kind(2, DocumentRow::ToolGroup);
         grid.erase_row(2);
         assert_eq!(grid.kind(2), DocumentRow::Plain);
-        grid.set_kind(2, DocumentRow::Answer);
+        grid.set_kind(2, DocumentRow::ToolStopped);
         grid.resize(geometry.rows, geometry.cols);
         assert_eq!(grid.kind(2), DocumentRow::Plain);
         // Nothing to record outside the grid, and nothing to read there.
-        grid.set_kind(0, DocumentRow::Answer);
-        grid.set_kind(geometry.rows + 1, DocumentRow::Answer);
+        grid.set_kind(0, DocumentRow::ToolStopped);
+        grid.set_kind(geometry.rows + 1, DocumentRow::ToolStopped);
         assert_eq!(grid.kind(0), DocumentRow::Plain);
     }
 
-    /// A tool group's call row as its writer draws it in each mode
-    /// (`super::super::toolgroup`, `p5-toolgroup-retint`): the statusline
-    /// grey, a word in the highlighter's, a string, and a comment.
+    /// A tool group's call row as its writer draws it.
     fn call_row() -> Redraw {
-        let drawn = |statusline: u8, word: u8, string: u8, comment: u8| {
-            format!(
-                "\u{1b}[38;5;{statusline}m\u{2514} Ran \u{1b}[38;5;{word}mecho\u{1b}[39m\
-                 \u{1b}[38;5;{statusline}m \u{1b}[38;5;{string}m\"hi\"\u{1b}[39m\
-                 \u{1b}[38;5;{statusline}m \u{1b}[38;5;{comment}m# note\u{1b}[39m{RESET}"
-            )
-        };
-        Redraw::new(drawn(245, 252, 250, 245), drawn(241, 238, 241, 243))
-    }
-
-    #[test]
-    fn a_row_drawn_again_is_what_a_fresh_paint_of_its_drawing_leaves() {
-        // Upstream projects a tool group again in the new theme
-        // (`tool_group_projection.zig:558-640,742-784@481104fd`), so its rows
-        // are put back as their writer draws them in the mode reported -- the
-        // cells' attributes whole, as a paint of the drawing leaves them --
-        // not recoloured: the light string's 241 and the dark comment's 245
-        // are the statusline's greys in that mode, and come back as the
-        // highlighter's 250 and 243, which no colour rule could give them.
-        let geometry = geometry();
-        let redraw = call_row();
-        for (from, to) in [(dark(), light()), (light(), dark())] {
-            let mut grid = Grid::blank(geometry.rows, geometry.cols);
-            grid.place_row(3, redraw.drawn(from.mode), &geometry);
-            grid.record(3, DocumentRow::ToolGroup, Some(redraw.clone()));
-            assert!(grid.retint_document(10, &to, &geometry) > 0);
-            let mut fresh = Grid::blank(geometry.rows, geometry.cols);
-            fresh.place_row(3, redraw.drawn(to.mode), &geometry);
-            for column in 1..=geometry.cols {
-                assert!(
-                    grid.cell(3, column) == fresh.cell(3, column),
-                    "{:?} -> {:?}, column {column}: {:?} against {:?}",
-                    from.mode,
-                    to.mode,
-                    grid.cell(3, column),
-                    fresh.cell(3, column)
-                );
-            }
-            // The mode it is already in moves nothing.
-            assert_eq!(grid.retint_document(10, &to, &geometry), 0);
-        }
-    }
-
-    #[test]
-    fn a_drawing_that_is_not_the_rows_text_is_not_put_on_it() {
-        // A drawing is its writer's claim about what it put on the row. A row
-        // that holds anything else -- another text, one cell more or less --
-        // is not drawn over, nor recoloured: a tool group's row answers no
-        // colour ([`Palette::document_retint_in`]), so it is left exactly as
-        // it is, and nothing is created on it.
-        let geometry = geometry();
-        let redraw = call_row();
-        for held in [
-            format!("{BODY_DARK}\u{2514} Ran echo \"ho\" # note{RESET}"),
-            format!("{BODY_DARK}\u{2514} Ran echo \"hi\" # note!{RESET}"),
-            format!("{BODY_DARK}\u{2514} Ran echo \"hi\" # not{RESET}"),
-        ] {
-            let mut grid = Grid::blank(geometry.rows, geometry.cols);
-            grid.place_row(3, &held, &geometry);
-            grid.record(3, DocumentRow::ToolGroup, Some(redraw.clone()));
-            let before = grid.clone();
-            assert_eq!(grid.retint_document(10, &light(), &geometry), 0, "{held:?}");
-            for column in 1..=geometry.cols {
-                assert!(grid.cell(3, column) == before.cell(3, column), "{held:?}");
-            }
-        }
+        Redraw::new("\u{2514} Ran echo")
     }
 
     #[test]
@@ -2074,9 +1843,10 @@ mod tests {
         // colour whatever it is painted in.
         let geometry = geometry();
         let mut grid = Grid::blank(geometry.rows, geometry.cols);
-        grid.place_row(3, &format!("{BODY_DARK}above{RESET}"), &geometry);
-        grid.place_row(5, &format!("{BODY_DARK}below{RESET}"), &geometry);
-        assert_eq!(grid.retint_document(4, &light(), &geometry), "above".len());
+        grid.place_row(3, &format!("{BODY}above{RESET}"), &geometry);
+        grid.place_row(5, &format!("{BODY}below{RESET}"), &geometry);
+        show(Mode::Light);
+        assert_eq!(grid.retint_document(4, &geometry), "above".len());
 
         let mut expected = Grid::blank(geometry.rows, geometry.cols);
         expected.place_row(3, &format!("{BODY_LIGHT}above{RESET}"), &geometry);
@@ -2087,14 +1857,14 @@ mod tests {
     #[test]
     fn the_same_palette_twice_moves_no_cell_at_all() {
         // What a session reported dark, then light, then dark again before any
-        // of it reached the terminal must cost: nothing. The mapping is onto
-        // the mode in force rather than from the last one, so the second
-        // report finds every cell already where it belongs.
+        // of it reached the terminal must cost: nothing.
         let geometry = geometry();
         let mut grid = Grid::blank(geometry.rows, geometry.cols);
-        grid.place_row(3, &format!("{BODY_DARK}an answer{RESET}"), &geometry);
+        grid.place_row(3, &format!("{BODY}an answer{RESET}"), &geometry);
         let untouched = grid.clone();
-        assert_eq!(grid.retint_document(10, &dark(), &geometry), 0);
+        show(Mode::Light);
+        show(Mode::Dark);
+        assert_eq!(grid.retint_document(10, &geometry), 0);
         assert_eq!(diffed(&untouched, &grid), "", "a no-op retint wrote cells");
     }
 
@@ -2107,11 +1877,10 @@ mod tests {
         let mut grid = Grid::blank(geometry.rows, geometry.cols);
         grid.place_row(3, "hello", &geometry);
         grid.place_row(4, "\u{1b}[38;5;31mnot ours\u{1b}[0m", &geometry);
-        // The band's divider grey, which this emitter may not touch either.
-        grid.place_row(5, "\u{1b}[38;5;240mrule\u{1b}[0m", &geometry);
         let untouched = grid.clone();
 
-        assert_eq!(grid.retint_document(10, &light(), &geometry), 0);
+        show(Mode::Light);
+        assert_eq!(grid.retint_document(10, &geometry), 0);
         assert_eq!(
             diffed(&untouched, &grid),
             "",
@@ -2121,13 +1890,11 @@ mod tests {
 
     #[test]
     fn a_retint_keeps_the_other_attributes_a_cell_was_painted_under() {
-        // `SgrState` replays a whole state, so a retint that rebuilt the slot
-        // list would drop whatever else the row had open -- and the answer
-        // would come back in the new grey with its emphasis gone.
         let geometry = geometry();
         let mut grid = Grid::blank(geometry.rows, geometry.cols);
-        grid.place_row(3, &format!("\u{1b}[1m{BODY_DARK}bold{RESET}"), &geometry);
-        assert_eq!(grid.retint_document(10, &light(), &geometry), "bold".len());
+        grid.place_row(3, &format!("\u{1b}[1m{BODY}bold{RESET}"), &geometry);
+        show(Mode::Light);
+        assert_eq!(grid.retint_document(10, &geometry), "bold".len());
 
         let mut expected = Grid::blank(geometry.rows, geometry.cols);
         expected.place_row(3, &format!("\u{1b}[1m{BODY_LIGHT}bold{RESET}"), &geometry);
@@ -2206,13 +1973,11 @@ mod tests {
         let mut grid = Grid::blank(geometry.rows, geometry.cols);
         grid.place_row(
             3,
-            &format!("{BODY_DARK}see {DOCS_OPEN}docs{LINK_CLOSE}{RESET}"),
+            &format!("{BODY}see {DOCS_OPEN}docs{LINK_CLOSE}{RESET}"),
             &geometry,
         );
-        assert_eq!(
-            grid.retint_document(10, &light(), &geometry),
-            "see docs".len()
-        );
+        show(Mode::Light);
+        assert_eq!(grid.retint_document(10, &geometry), "see docs".len());
 
         let mut expected = Grid::blank(geometry.rows, geometry.cols);
         expected.place_row(
@@ -2235,9 +2000,10 @@ mod tests {
         let geometry = geometry();
         let text = format!("{FAMILY}\u{d55c}e\u{301}x");
         let mut grid = Grid::blank(geometry.rows, geometry.cols);
-        grid.place_row(3, &format!("{BODY_DARK}{text}{RESET}"), &geometry);
+        grid.place_row(3, &format!("{BODY}{text}{RESET}"), &geometry);
+        show(Mode::Light);
         assert_eq!(
-            grid.retint_document(10, &light(), &geometry),
+            grid.retint_document(10, &geometry),
             4,
             "a continuation cell was counted as a cell of its own"
         );
@@ -2438,29 +2204,18 @@ mod tests {
 
     #[test]
     fn a_retint_leaves_a_row_that_answers_as_a_fresh_placement() {
-        // A theme report moves a row's colours without placing it: recoloured
-        // or drawn again, the row holds other cells than its text lays, and
-        // asking about the text must say so.
+        // A row laid under one theme does not hold what its text lays under
+        // another, and once it is laid again it does.
         let geometry = geometry();
         let marks = "\u{301}".repeat(64 * 1024);
-        let notice = format!("{NOTICE_DARK}[tool] a{marks}{RESET}");
+        let notice = format!("{NOTICE}[tool] a{marks}{RESET}");
         let mut grid = painted(3, &notice);
-        let drawing = call_row();
-        let drawn = format!("{}{marks}", drawing.drawn(crate::tui::theme::Mode::Dark));
-        let drawing = Redraw::new(
-            drawn.clone(),
-            format!("{}{marks}", drawing.drawn(crate::tui::theme::Mode::Light)),
-        );
-        grid.place_row(4, &drawn, &geometry);
-        grid.record(4, DocumentRow::ToolGroup, Some(drawing));
-        // Nothing moved: what the rows were laid from still holds.
-        assert_eq!(grid.retint_document(10, &dark(), &geometry), 0);
         assert!(matches(&grid, 3, &notice, &geometry));
-        assert!(matches(&grid, 4, &drawn, &geometry));
 
-        assert!(grid.retint_document(10, &light(), &geometry) > 0);
-        assert!(!matches(&grid, 3, &notice, &geometry), "recoloured");
-        assert!(!matches(&grid, 4, &drawn, &geometry), "drawn again");
+        show(Mode::Light);
+        assert!(!matches(&grid, 3, &notice, &geometry), "not laid again yet");
+        assert!(grid.retint_document(10, &geometry) > 0);
+        assert!(matches(&grid, 3, &notice, &geometry), "laid again");
     }
 
     #[test]

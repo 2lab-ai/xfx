@@ -58,6 +58,14 @@ why = "Each product's first transcript row names the product and its version: fx
 source = [".prd/tui-phase4/ssot.md:26", "src/tui/shell.rs:183-191", ".prd/tui-phase4/receipts/m1/README.md:49-50"]
 
 [[normalization]]
+id = "own-theme-name"
+fx = "(?<=^ {9})fx(?= )|(?<= )fx(?='s own colors, the default)|(?<=choose off, )fx(?=, light, dark)|(?<=theme: )fx$"
+xfx = "(?<=^ {9})fx(?= )|(?<= )fx(?='s own colors, the default)|(?<=choose off, )fx(?=, light, dark)|(?<=theme: )fx$"
+mask = "X"
+why = "`fx` is a value of the `theme` setting, fx's own default theme's name, and stays that in xfx (Settled invariants, Identity). The next rule reads every other `fx` as the product's, so the value is masked on both sides before it."
+source = [".prd/tui-phase6/ssot.md:75"]
+
+[[normalization]]
 id = "product-name"
 fx = '\bfx\b'
 replace = "xfx"
@@ -585,13 +593,23 @@ source = ["src/tui/frame.rs:2765", "docs/parity.md:237"]
 # causes, so a row an older cause explains keeps it.
 
 [[cause]]
-id = "v21-theme"
-kind = "unit"
-owner = "V1-THEME"
-scenarios = ["theme"]
+id = "no-theme-hides-a-word"
+kind = "decision"
+owner = "V1-THEME: xfx's own on purpose (docs/parity.md, the `/theme` row); a user decision would make it a divergence"
+scenarios = ["v1-theme-hidden"]
 snaps = ["*"]
 whole_snap = true
-why = "/theme opens a picker, repaints the whole screen in the marked theme at each move, goes back on Escape and saves on Enter. xfx has no /theme: the name is an unknown command and, with an argument, a prompt."
+why = "The theme file draws fx's near-white text on a white background. fx v0.0.21 writes what the file says, so an approval asks about a command nobody can read. xfx gives each word a contrast of 3 to 1 with its background, or black or white."
+
+[[cause]]
+id = "chosen-row-without-colours"
+kind = "decision"
+owner = "V1-THEME: xfx's own on purpose (docs/parity.md, the colour row); a user decision would make it a divergence"
+scenarios = ["v1-no-color"]
+snaps = ["at"]
+fx_row = '^  \S+$'
+xfx_row = '^  \S+$'
+why = "Under NO_COLOR fx v0.0.21 leaves nothing on the chosen row of the `@` list, which it marks by two colours alone, so nobody can see what Enter takes. xfx draws it bold there, as every other list's is."
 
 [[cause]]
 id = "v21-resend"
@@ -1438,16 +1456,6 @@ fx_row = '^[●├└] .*(?:calls? failed|Couldn.t (?:run capability_search|use 
 xfx_row = '^[●├└] .*(?:[Uu]s(?:ed|ing) (?:an )?MCP tools?|[Ss]earched skills and tools|(?:Us(?:ed|ing)|Cancelled using|Couldn.t use) (?:Web|Fixture) to echo)|^▪ Cancelled using Web to echo · |^  <wall> \(↑|^    MCP servers: web \(connecting\)$|^    \{"(?:skills|server)":|^    e\)","purpose":|^    ls":1\}|^    e\}\}$'
 why = "The scripted model calls `capability_search` and then `mcp_web_echo`, which xfx has. fx v0.0.21 reaches both through `toolbox`, so on fx every one of these calls fails and the turn it would have waited on ends. Ctrl+O shows what each call returned, and that fx connects to a server when it is first used, where xfx connects at launch (decided for 1.0, docs/parity.md, the MCP client)."
 fix = "give fx a script of its own, with `toolbox` calls for the same server and tool"
-
-[[cause]]
-id = "v21-label-colour"
-kind = "unit"
-owner = "V1-THEME"
-scenarios = ["allowlist-remember", "p5-panels*", "p5-permissions*", "p5-usage*"]
-snaps = ["*"]
-fx_row = '^  [A-Z][A-Za-z ]{2,18} {2,}\S'
-xfx_row = '^  [A-Z][A-Za-z ]{2,18} {2,}\S'
-why = "The label slot of fx's own theme is one step brighter, 255 on a dark screen and 235 on a light one (fx 01fb023342), so the labels of a panel differ in colour and not in text."
 
 [[cause]]
 id = "v21-drawn-wider"

@@ -49,6 +49,7 @@ use deliver::Sink;
 use std::os::fd::{AsFd, AsRawFd};
 use std::process::ExitCode;
 use std::time::Instant;
+use theme_command::Themes;
 
 use crate::cli::{Cli, Command};
 
@@ -481,18 +482,12 @@ fn hold(
     // once rather than twice ([`theme::QUERY`]).
     //
     // Read here rather than inside the closure because the answer decides
-    // whether the *question* is asked at all: a user who set `XFX_THEME` has
-    // decided, and a decided session must not spend a deadline -- or put a
-    // query on a terminal -- to be told something it will ignore.
+    // whether the *question* is asked at all: a user whose theme is `light` or
+    // `dark` has decided, and a decided session must not spend a deadline -- or
+    // put a query on a terminal -- to be told something it will ignore. Every
+    // other theme is one for each kind of terminal.
     let env_theme = process_env!("tui::hold", var(theme::ENV)).ok();
-    // The same answer twice over, which is why it is read once: a session the
-    // user decided for asks the terminal nothing at launch **and** ignores what
-    // the terminal volunteers afterwards. The second half travels to the shell
-    // as a constructor argument rather than as a variable the shell reads for
-    // itself, so `super::shell` touches no environment and a case about a
-    // locked session sets no global.
-    let theme_locked = theme::decided(env_theme.as_deref());
-    let ask_background = !theme_locked;
+    let ask_background = !Themes::decided(config, env_theme.as_deref());
     let mut cursor = probe::CursorProbe::new();
     // What the launch keeps free under its start: a resume has no welcome.
     let reserve = if replay.is_some() {
@@ -539,18 +534,24 @@ fn hold(
     // indices in (`theme_detection.zig:31`).
     let colorfgbg = env_exception!(var("COLORFGBG")).ok();
     // The variable a terminal claims 24-bit colour in
-    // (`theme_protocol.zig:44-48`), which reaches the Ultra mark alone
-    // (`theme::ultra_marker`).
+    // (`theme_protocol.zig:44-48`), which decides how a theme's colours and the
+    // Ultra mark are written (`theme::truecolor`).
     let colorterm = env_exception!(var("COLORTERM")).ok();
     // The variable a terminal names itself in (`theme_protocol.zig:49-51`).
     let term_program = env_exception!(var("TERM_PROGRAM")).ok();
-    let answered = cursor.background().and_then(theme::parse_osc11);
-    let (pinned, exported) = (env_theme.as_deref(), colorfgbg.as_deref());
-    if let Some(mode) = theme::measured(pinned, answered, exported) {
-        crate::process::terminal_background(mode == theme::Mode::Light);
-    }
+    let truecolor = theme::truecolor(colorterm.as_deref(), term_program.as_deref());
+    let reply = cursor.background();
+    let terminal = theme::measured(reply.and_then(theme::parse_osc11), colorfgbg.as_deref());
+    let reported = reply.and_then(theme::reported_background);
+    let (mut themes, refused) = Themes::launch(
+        config,
+        env_theme.as_deref(),
+        (terminal, reported),
+        truecolor,
+    );
+    themes.tmux = tmux;
     let palette = theme::Palette {
-        mode: theme::detect(pinned, answered, exported),
+        mode: themes.mode(),
     };
 
     // The window title is the shell's to decide (`Shell::take_title`) and
@@ -565,19 +566,20 @@ fn hold(
     // would find nothing on row 1 to recolour.
     band.invalidate(geometry.rows, geometry.cols);
 
-    let mut shell = shell::Shell::new(config, geometry, palette, theme_locked, worker.handle());
+    let mut shell = shell::Shell::new(config, geometry, palette, false, worker.handle());
+    shell.dress(themes);
     // The rows above the session's first are the shell's, and the band floats
     // under them (`initViewportWithReservedRows`,
     // `app_lifecycle.zig:875@v0.0.21`).
     shell.document_landed(u32::from(origin(&screen, reserve).row - 1));
-    shell.set_ultra_marker(theme::ultra_marker(
-        colorterm.as_deref(),
-        term_program.as_deref(),
-    ));
+    shell.set_ultra_marker(theme::ultra_marker(truecolor));
     if answered_where.get() {
         shell.answers_where_the_cursor_is();
     }
     open(&mut shell, config, replay, goal);
+    if let Some(refused) = refused {
+        shell.apply(bridge::UiEvent::Notice(refused).made_inert());
+    }
     if let Some(session) = elsewhere {
         shell.ask_folder(session);
     }
@@ -914,6 +916,7 @@ mod info_panel;
 mod inline_completion;
 mod input;
 mod layout;
+mod legible;
 mod marks;
 mod mcp_args;
 mod mcp_menu;
@@ -951,6 +954,9 @@ mod status_note;
 pub(crate) mod statusline;
 mod term;
 mod theme;
+mod theme_colours;
+mod theme_command;
+mod theme_files;
 mod titles;
 mod toolgroup;
 mod trace;

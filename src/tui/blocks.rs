@@ -28,10 +28,11 @@
 
 use std::borrow::Cow;
 
+use super::theme::Slot;
 use crate::markdown::code_highlight::{self, Variant};
 use crate::markdown::code_highlight_languages as languages;
 use crate::markdown::display_width as dw;
-use crate::markdown::theme::{sgr_has_param, Theme};
+use crate::markdown::theme::{closing_for, sgr_has_param, Theme};
 use crate::markdown::{
     write_table_header_cell, CodeBlockPayload, TableColumnAlign, TablePayload,
     TABLE_CELL_LINE_BREAK,
@@ -42,14 +43,6 @@ const DIM_OPEN: &[u8] = b"\x1b[2m";
 const DIM_CLOSE: &[u8] = b"\x1b[22m";
 const RESET: &[u8] = b"\x1b[0m";
 const RULE: &[u8] = "\u{2500}".as_bytes();
-
-/// Upstream's `ui_render.diff_added_marker_style` and
-/// `diff_removed_marker_style` (`render.zig:40-41`): empty until a theme is
-/// pinned by name or variant (`render.zig:93-105`), which leaves `+`/`-` lines
-/// monochrome. xfx has no theme pin yet, so the empty default is the one
-/// upstream state there is to port.
-const DIFF_ADDED_MARKER: &str = "";
-const DIFF_REMOVED_MARKER: &str = "";
 
 // ---------------------------------------------------------------------------
 // Gutter (`assistant_wrap.zig:386-407,790-805`)
@@ -127,7 +120,7 @@ fn first_visible_width(text: &[u8]) -> Option<usize> {
 /// less the gutter, then indented by it.
 pub(crate) fn table_row_bytes(table: &TablePayload, cols: u16) -> String {
     let gutter = gutter_width(cols);
-    let rendered = render_table(table, cols.saturating_sub(gutter));
+    let rendered = render_table(table, cols.saturating_sub(gutter), Slot::Rule.tag());
     prefix_structural_rows(&rendered, gutter)
 }
 
@@ -144,8 +137,8 @@ pub(crate) fn code_block_row_bytes(block: &CodeBlockPayload, cols: u16, theme: &
 // ---------------------------------------------------------------------------
 
 /// A dim rule across the assistant's width, its gutter included and no line
-/// feed after it.
-pub(crate) fn render_thematic_rule(cols: u16) -> String {
+/// feed after it; `colour` is a theme's for a rule, or nothing.
+pub(crate) fn render_thematic_rule(cols: u16, colour: &str) -> String {
     if cols == 0 {
         return String::new();
     }
@@ -153,11 +146,9 @@ pub(crate) fn render_thematic_rule(cols: u16) -> String {
     let rule_width = cols.saturating_sub(gutter);
     let mut out = Vec::new();
     out.resize(usize::from(gutter), b' ');
-    out.extend_from_slice(DIM_OPEN);
-    for _ in 0..rule_width {
-        out.extend_from_slice(RULE);
-    }
-    out.extend_from_slice(DIM_CLOSE);
+    append_dim(&mut out, colour, |out| {
+        append_rule(out, usize::from(rule_width));
+    });
     into_string(out)
 }
 
@@ -200,8 +191,8 @@ pub(crate) fn render_code_block(block: &CodeBlockPayload, cols: u16, theme: &The
             code_highlight::highlight_diff(
                 &block.code,
                 variant,
-                DIFF_ADDED_MARKER,
-                DIFF_REMOVED_MARKER,
+                &theme.added_marker_open,
+                &theme.removed_marker_open,
                 theme,
             )
         } else {
@@ -219,9 +210,9 @@ pub(crate) fn render_code_block(block: &CodeBlockPayload, cols: u16, theme: &The
 
     let panel_width = code_panel_width(max_code_width, language.as_bytes(), cols);
     if language.is_empty() {
-        append_code_panel_rule(&mut out, panel_width);
+        append_code_panel_rule(&mut out, panel_width, &theme.rule_open);
     } else {
-        append_code_panel_header(&mut out, panel_width, language.as_bytes());
+        append_code_panel_header(&mut out, panel_width, language.as_bytes(), &theme.rule_open);
     }
 
     let mut start = 0;
@@ -238,7 +229,7 @@ pub(crate) fn render_code_block(block: &CodeBlockPayload, cols: u16, theme: &The
     if !emitted_line {
         append_code_panel_line(&mut out, b"", panel_width);
     }
-    append_code_panel_rule(&mut out, panel_width);
+    append_code_panel_rule(&mut out, panel_width, &theme.rule_open);
     into_string(out)
 }
 
@@ -348,7 +339,7 @@ fn code_panel_width(max_code_width: usize, language: &[u8], cols: u16) -> usize 
 }
 
 /// `─ label ───`, the label cut to fit (`transcript_blocks.zig:1221-1238`).
-fn append_code_panel_header(out: &mut Vec<u8>, panel_width: usize, language: &[u8]) {
+fn append_code_panel_header(out: &mut Vec<u8>, panel_width: usize, language: &[u8], colour: &str) {
     let label_limit = panel_width - 4;
     let label_prefix = dw::prefix_by_width(language, label_limit);
     let label: &[u8] = if label_prefix.is_empty() {
@@ -358,25 +349,35 @@ fn append_code_panel_header(out: &mut Vec<u8>, panel_width: usize, language: &[u
     };
     let label_width = dw::visible_width(label);
 
-    out.extend_from_slice(DIM_OPEN);
-    out.extend_from_slice(RULE);
-    out.push(b' ');
-    out.extend_from_slice(label);
-    out.push(b' ');
-    for _ in 0..panel_width.saturating_sub(3 + label_width) {
+    append_dim(out, colour, |out| {
         out.extend_from_slice(RULE);
-    }
-    out.extend_from_slice(DIM_CLOSE);
+        out.push(b' ');
+        out.extend_from_slice(label);
+        out.push(b' ');
+        append_rule(out, panel_width.saturating_sub(3 + label_width));
+    });
     out.push(b'\n');
 }
 
-fn append_code_panel_rule(out: &mut Vec<u8>, panel_width: usize) {
-    out.extend_from_slice(DIM_OPEN);
-    for _ in 0..panel_width {
-        out.extend_from_slice(RULE);
-    }
-    out.extend_from_slice(DIM_CLOSE);
+fn append_code_panel_rule(out: &mut Vec<u8>, panel_width: usize, colour: &str) {
+    append_dim(out, colour, |out| append_rule(out, panel_width));
     out.push(b'\n');
+}
+
+/// What `write` writes, dim and in `colour`, a theme's or nothing: the TUI's
+/// pen lifts the dim from under a colour (`super::theme::Pen`).
+fn append_dim(out: &mut Vec<u8>, colour: &str, write: impl FnOnce(&mut Vec<u8>)) {
+    out.extend_from_slice(DIM_OPEN);
+    append_coloured(out, colour, write);
+    out.extend_from_slice(DIM_CLOSE);
+}
+
+fn append_coloured(out: &mut Vec<u8>, colour: &str, write: impl FnOnce(&mut Vec<u8>)) {
+    out.extend_from_slice(colour.as_bytes());
+    write(out);
+    if !colour.is_empty() {
+        out.extend_from_slice(closing_for(colour).as_bytes());
+    }
 }
 
 /// One source line, wrapped to the panel (`transcript_blocks.zig:1251-1292`).
@@ -559,8 +560,9 @@ const CARD_INDENT: usize = 2;
 
 /// A table in the first form that keeps its words whole at `cols`: a boxed
 /// grid, a grid without its frame, or a card a row. At two columns or fewer
-/// each field is one cut line.
-pub(crate) fn render_table(table: &TablePayload, cols: u16) -> String {
+/// each field is one cut line. `rule` is the colour of its rules, a theme's or
+/// nothing.
+pub(crate) fn render_table(table: &TablePayload, cols: u16, rule: &str) -> String {
     if table.column_count == 0 || table.rows.is_empty() {
         return String::new();
     }
@@ -573,9 +575,9 @@ pub(crate) fn render_table(table: &TablePayload, cols: u16) -> String {
     }
     let columns = measure_table_columns(table);
     match choose_table_layout(&columns, cols) {
-        TableLayout::Boxed(widths) => render_boxed_grid(table, &widths, &mut out),
-        TableLayout::Borderless(widths) => render_borderless_grid(table, &widths, &mut out),
-        TableLayout::Cards => render_cards(table, cols, &mut out),
+        TableLayout::Boxed(widths) => render_boxed_grid(table, &widths, rule, &mut out),
+        TableLayout::Borderless(widths) => render_borderless_grid(table, &widths, rule, &mut out),
+        TableLayout::Cards => render_cards(table, cols, rule, &mut out),
     }
     into_string(out)
 }
@@ -894,15 +896,19 @@ impl TableFit<'_> {
     }
 }
 
-fn append_table_border(out: &mut Vec<u8>, left: &str, middle: &str, right: &str, widths: &[usize]) {
-    out.extend_from_slice(left.as_bytes());
-    for (index, &width) in widths.iter().enumerate() {
-        if index > 0 {
-            out.extend_from_slice(middle.as_bytes());
+/// `ends` is what stands at the left, between two columns and at the right.
+fn append_table_border(out: &mut Vec<u8>, ends: [&str; 3], widths: &[usize], rule: &str) {
+    let [left, middle, right] = ends;
+    append_coloured(out, rule, |out| {
+        out.extend_from_slice(left.as_bytes());
+        for (index, &width) in widths.iter().enumerate() {
+            if index > 0 {
+                out.extend_from_slice(middle.as_bytes());
+            }
+            append_rule(out, width + 2);
         }
-        append_rule(out, width + 2);
-    }
-    out.extend_from_slice(right.as_bytes());
+        out.extend_from_slice(right.as_bytes());
+    });
     out.push(b'\n');
 }
 
@@ -912,40 +918,44 @@ fn append_rule(out: &mut Vec<u8>, cells: usize) {
     }
 }
 
-fn render_boxed_grid(table: &TablePayload, widths: &[usize], out: &mut Vec<u8>) {
-    append_table_border(out, "┌", "┬", "┐", widths);
+fn render_boxed_grid(table: &TablePayload, widths: &[usize], rule: &str, out: &mut Vec<u8>) {
+    let bar = |out: &mut Vec<u8>| {
+        append_coloured(out, rule, |out| out.extend_from_slice("│".as_bytes()));
+    };
+    append_table_border(out, ["┌", "┬", "┐"], widths, rule);
     for row in 0..table.rows.len() {
         if row > 0 {
-            append_table_border(out, "├", "┼", "┤", widths);
+            append_table_border(out, ["├", "┼", "┤"], widths, rule);
         }
         let cells = wrap_table_row(table, row, widths);
         for line in 0..row_height(&cells) {
-            out.extend_from_slice("│".as_bytes());
+            bar(out);
             for (col, (cell, &width)) in cells.iter().zip(widths).enumerate() {
                 out.push(b' ');
                 let alignment = cell_alignment(table, row, col);
                 append_grid_cell(out, cell.get(line), width, alignment, row == 0, true);
-                out.extend_from_slice(" │".as_bytes());
+                out.push(b' ');
+                bar(out);
             }
             out.push(b'\n');
         }
     }
-    append_table_border(out, "└", "┴", "┘", widths);
+    append_table_border(out, ["└", "┴", "┘"], widths, rule);
 }
 
 /// A grid whose columns stand two cells apart, with a dim rule under its
 /// header. A blank line goes between the rows of its body once one of them
 /// wraps, so that the lines of a row stay together.
-fn render_borderless_grid(table: &TablePayload, widths: &[usize], out: &mut Vec<u8>) {
+fn render_borderless_grid(table: &TablePayload, widths: &[usize], rule: &str, out: &mut Vec<u8>) {
     append_borderless_row(out, table, 0, widths);
-    out.extend_from_slice(DIM_OPEN);
-    for (col, &width) in widths.iter().enumerate() {
-        if col > 0 {
-            out.extend_from_slice(BORDERLESS_GAP);
+    append_dim(out, rule, |out| {
+        for (col, &width) in widths.iter().enumerate() {
+            if col > 0 {
+                out.extend_from_slice(BORDERLESS_GAP);
+            }
+            append_rule(out, width);
         }
-        append_rule(out, width);
-    }
-    out.extend_from_slice(DIM_CLOSE);
+    });
     out.push(b'\n');
 
     let mut wraps = false;
@@ -1035,7 +1045,7 @@ fn append_grid_cell(
 /// Each row of the body as fields, a dim rule between two rows. A field is
 /// `Label: value` where that is one line, and else its value stands under its
 /// label. A table with no body shows its labels.
-fn render_cards(table: &TablePayload, width: usize, out: &mut Vec<u8>) {
+fn render_cards(table: &TablePayload, width: usize, rule: &str, out: &mut Vec<u8>) {
     let columns = 0..table.column_count;
     if table.rows.len() == 1 {
         for col in columns {
@@ -1045,9 +1055,7 @@ fn render_cards(table: &TablePayload, width: usize, out: &mut Vec<u8>) {
     }
     for row in 1..table.rows.len() {
         if row > 1 {
-            out.extend_from_slice(DIM_OPEN);
-            append_rule(out, width);
-            out.extend_from_slice(DIM_CLOSE);
+            append_dim(out, rule, |out| append_rule(out, width));
             out.push(b'\n');
         }
         for col in columns.clone() {
@@ -1668,6 +1676,7 @@ mod tests {
     //! byte, and over this presenter's cells as the text a reader sees.
 
     use super::*;
+    use crate::tui::theme::Drawn as _;
 
     use crate::markdown::theme::{FX_DARK, FX_LIGHT};
     use crate::markdown::{parse_table_payload, Styles};
@@ -2021,7 +2030,7 @@ mod tests {
 
     #[test]
     fn table_reasserts_bold_after_an_inline_strong_header_span() {
-        let out = render_table(&table(BOLD_SRC), 80);
+        let out = render_table(&table(BOLD_SRC), 80, "");
         assert!(out.contains("\x1b[1mprefix \x1b[1mstrong\x1b[22m\x1b[1m suffix\x1b[22m"));
     }
 
@@ -2044,7 +2053,7 @@ mod tests {
     #[test]
     fn table_wraps_long_cells_inside_the_grid_instead_of_stacking_fields() {
         let cols = 100;
-        let out = render_table(&table(DECISION_SRC), cols);
+        let out = render_table(&table(DECISION_SRC), cols, "");
 
         assert!(out.starts_with("┌───┬"));
         assert!(!out.contains("Choice: "));
@@ -2068,7 +2077,7 @@ mod tests {
     #[test]
     fn table_closes_and_reopens_inline_styles_across_wrapped_cell_lines() {
         let cols = 30;
-        let out = render_table(&table(LINK_SRC), cols);
+        let out = render_table(&table(LINK_SRC), cols, "");
         assert!(expect_grid_lines(&out, cols) > 5);
 
         let inline_code = FX_DARK.inline_code_open.as_bytes();
@@ -2515,7 +2524,7 @@ mod tests {
         // The borders take ten cells; `#` needs one, Choice 16, and the
         // consequences 14.
         for cols in 3..=120 {
-            let out = render_table(&decision, cols);
+            let out = render_table(&decision, cols, "");
             assert_eq!(cols >= 41, out.contains('┬'), "{cols}");
             if cols >= 41 {
                 expect_grid_lines(&out, cols);
@@ -2527,7 +2536,7 @@ mod tests {
     fn every_line_of_a_table_closes_the_styles_and_links_it_opens() {
         for (fx, parsed) in FX_TABLES.iter().zip(fixture_tables()) {
             for cols in 1..=120 {
-                for line in render_table(&parsed, cols).lines() {
+                for line in render_table(&parsed, cols, "").lines() {
                     let (mut style, mut link) = (CellSgr::default(), None);
                     track_table_cell_escapes(line.as_bytes(), &mut style, &mut link);
                     assert!(!style.is_active(), "{line:?} of {:?}", fx.source);
@@ -2558,7 +2567,7 @@ mod tests {
                 })
                 .collect();
             for cols in 24..=120 {
-                let shown = plain(&render_table(&parsed, cols));
+                let shown = plain(&render_table(&parsed, cols, ""));
                 for word in &words {
                     assert!(
                         shown.lines().any(|line| line.contains(word.as_str())),
@@ -2582,7 +2591,7 @@ mod tests {
             "\u{1F469}\u{200D}\u{1F4BB}",
         ] {
             let source = format!("| S |\n|---|\n| {sequence} |\n");
-            let out = render_table(&table(&source), 3);
+            let out = render_table(&table(&source), 3, "");
             assert!(out.contains(sequence), "{sequence:?}");
             assert_rows_within(&out, 3, sequence);
         }
@@ -2600,10 +2609,10 @@ mod tests {
         let mut no_rows = ragged.clone();
         no_rows.rows.clear();
         for cols in 0..=20 {
-            assert!(cols == 0 || render_table(&ragged, cols).contains('a'));
-            assert_rows_within(&render_table(&empty_rows, cols), cols, "no cells");
-            assert_eq!(render_table(&no_rows, cols), "");
-            assert_eq!(render_table(&TablePayload::default(), cols), "");
+            assert!(cols == 0 || render_table(&ragged, cols, "").contains('a'));
+            assert_rows_within(&render_table(&empty_rows, cols, ""), cols, "no cells");
+            assert_eq!(render_table(&no_rows, cols, ""), "");
+            assert_eq!(render_table(&TablePayload::default(), cols, ""), "");
         }
     }
 
@@ -2613,9 +2622,9 @@ mod tests {
 
     #[test]
     fn thematic_rule_fills_the_assistant_width_after_its_gutter() {
-        assert_eq!(render_thematic_rule(0), "");
+        assert_eq!(render_thematic_rule(0, ""), "");
         for cols in [1, 2, 3, 48, 80, 120] {
-            let out = render_thematic_rule(cols);
+            let out = render_thematic_rule(cols, "");
             assert!(!out.contains('\n'));
             assert_eq!(width(&out), usize::from(cols));
             assert!(out.ends_with("\x1b[22m"));
@@ -2624,9 +2633,9 @@ mod tests {
                 usize::from(cols - gutter_width(cols))
             );
         }
-        assert_eq!(render_thematic_rule(1), "\x1b[2m─\x1b[22m");
-        assert_eq!(render_thematic_rule(2), " \x1b[2m─\x1b[22m");
-        assert_eq!(render_thematic_rule(3), "  \x1b[2m─\x1b[22m");
+        assert_eq!(render_thematic_rule(1, ""), "\x1b[2m─\x1b[22m");
+        assert_eq!(render_thematic_rule(2, ""), " \x1b[2m─\x1b[22m");
+        assert_eq!(render_thematic_rule(3, ""), "  \x1b[2m─\x1b[22m");
     }
 
     // -----------------------------------------------------------------------
@@ -2670,12 +2679,12 @@ mod tests {
         }
         for (fx, parsed) in FX_TABLES.iter().zip(fixture_tables()) {
             for cols in 0..=120 {
-                assert_rows_within(&render_table(&parsed, cols), cols, fx.source);
+                assert_rows_within(&render_table(&parsed, cols, ""), cols, fx.source);
                 assert_rows_within(&table_row_bytes(&parsed, cols), cols, fx.source);
             }
         }
         for cols in 0..=120 {
-            assert_eq!(width(&render_thematic_rule(cols)), usize::from(cols));
+            assert_eq!(width(&render_thematic_rule(cols, "")), usize::from(cols));
         }
     }
 
@@ -2730,7 +2739,7 @@ mod tests {
             "code_unlabeled" => render_code_block(&code("", UNLABELED_SRC), cols, &FX_DARK),
             "code_empty" => render_code_block(&code("zig", ""), cols, &FX_DARK),
             "rows_code_short" => code_block_row_bytes(&code("zig", SHORT_ZIG), cols, &FX_DARK),
-            "rule" => render_thematic_rule(cols),
+            "rule" => render_thematic_rule(cols, ""),
             "prefix" => prefix_structural_rows(PREFIX_SRC, cols),
             _ => panic!("unknown case {name}"),
         }
@@ -2811,7 +2820,7 @@ mod tests {
         }
         let mut rules = Fnv::new();
         for cols in 0..=120 {
-            rules.feed(&render_thematic_rule(cols));
+            rules.feed(&render_thematic_rule(cols, ""));
         }
         let got = [panels, code_rows, rules];
         for ((name, hash, count), sweep) in UPSTREAM_SWEEPS.iter().zip(got) {
@@ -2830,11 +2839,12 @@ mod tests {
             let table = payload_from_dump(fx.cells);
             let mut tables = Fnv::new();
             for cols in 3..=120 {
-                tables.feed(&render_table(&table, cols));
+                tables.feed(&render_table(&table, cols, ""));
             }
             let mut rows = Fnv::new();
             for cols in 5..=120 {
-                rows.feed(&table_row_bytes(&table, cols));
+                // The rules' slot, which fx's own theme leaves empty.
+                rows.feed(&table_row_bytes(&table, cols).drawn());
             }
             assert_eq!(tables.hash, fx.table, "table of {:?}", fx.source);
             assert_eq!(rows.hash, fx.rows, "rows of {:?}", fx.source);
@@ -2847,7 +2857,7 @@ mod tests {
         for (fx, table) in FX_TABLES.iter().zip(fixture_tables()) {
             let mut text = Fnv::new();
             for cols in 0..=120 {
-                text.feed(&plain(&render_table(&table, cols)));
+                text.feed(&plain(&render_table(&table, cols, "")));
             }
             assert_eq!(text.hash, fx.plain, "text of {:?}", fx.source);
         }
@@ -2856,7 +2866,7 @@ mod tests {
     #[test]
     fn tables_match_fx_row_by_row() {
         for &(source, cols, expected) in FX_TABLE_ROWS {
-            let got = plain(&render_table(&table(source), cols));
+            let got = plain(&render_table(&table(source), cols, ""));
             assert_eq!(
                 got, expected,
                 "{source:?} at {cols}\n{got}\nfx:\n{expected}"

@@ -316,8 +316,14 @@ fn set_preferences(document: &mut Map<String, Value>, preferences: &[(&[&str], V
         let (last, parents) = key_path
             .split_last()
             .expect("every key path was checked above");
+        // The status line under the name this file has it by.
+        let renamed = document.contains_key(crate::config::STATUS_LINE_ALIAS);
         let mut object = &mut *document;
         for key in parents {
+            let key = match *key {
+                crate::config::STATUS_LINE_KEY if renamed => &crate::config::STATUS_LINE_ALIAS,
+                _ => key,
+            };
             let slot = object
                 .entry((*key).to_string())
                 .or_insert_with(|| Value::Object(Map::new()));
@@ -1138,6 +1144,34 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(&path).expect("read")).expect("json");
         assert_eq!(written["statusLine"]["session"], json!(false));
         assert_eq!(written["statusLine"]["context"], json!(true));
+    }
+
+    #[test]
+    fn a_status_line_item_is_written_under_the_name_the_file_has() {
+        // The newer name wins on reading, so an item written under the older
+        // one beside it would be saved and never seen.
+        let dir = crate::profile_home::temp_home();
+        let path = dir.path().join("settings.json");
+        for (seed, wanted) in [
+            (
+                json!({"status_line": {"context": false}}),
+                json!({"status_line": {"context": false, "session": true}}),
+            ),
+            (
+                json!({"statusLine": {"context": false}}),
+                json!({"statusLine": {"context": false, "session": true}}),
+            ),
+            (
+                json!({"status_line": {}, "statusLine": {"context": false}}),
+                json!({"status_line": {"session": true}, "statusLine": {"context": false}}),
+            ),
+        ] {
+            fs::write(&path, seed.to_string()).expect("seed");
+            write_preference(&path, &["statusLine", "session"], json!(true)).expect("write");
+            let written = fs::read_to_string(&path).expect("read");
+            let written: Value = serde_json::from_str(&written).expect("json");
+            assert_eq!(written, wanted);
+        }
     }
 
     #[test]

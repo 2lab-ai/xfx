@@ -18,6 +18,12 @@ upstream `fx`.** What is and is not implemented lives in
 - `/rename` with no title has a model name the session from its newest messages.
 - Sessions on llmux get a title from a model too: one request to the session's own
   model at its lowest effort. `/settings` turns it off with `Session titles`.
+- `/theme` chooses the colors: xfx's default, your terminal's own (`off`), `light`
+  or `dark`, and four that ship, `geist`, `breadbin`, `dotmatrix` and `beige`. The
+  screen shows each one as you move through the list. Enter keeps it, Esc goes back.
+- Your own themes go in `~/.xfx/themes`, in fx's format or VS Code's. An edit shows
+  within two seconds, and one xfx cannot read says what is wrong and changes nothing.
+  Text a theme would hide in its background is drawn in black or white.
 - An answer shows word by word, with its bold, code and links, while the line is
   still being written. A paragraph appeared only when it ended.
 - `/goal` and `xfx goal` keep working on a task until the model closes it, needs
