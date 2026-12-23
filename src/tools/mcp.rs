@@ -28,16 +28,20 @@
 //! description does not offer skills or a `skill` tool, because this build has
 //! neither and the description is a promise (`CONTRIBUTING.md`, rule 1).
 
+use std::sync::Arc;
+
 use serde_json::{Map, Value};
 
 use super::spec::{
-    Activity, InputSchema, PermissionKind, Presentation, Property, PropertyKind, Shown,
+    Activity, InputSchema, McpLink, PermissionKind, Presentation, Property, PropertyKind, Shown,
     ToolContext, ToolInput, ToolResult, ToolSpec,
 };
 use crate::gateway::protocol::ToolCall;
 use crate::mcp::catalog;
+use crate::mcp::runtime::{McpTool, Server};
+use crate::mcp::transport::TOO_DEEP;
 use crate::mcp::McpError;
-use crate::permission::{McpCallPlan, PolicyDecision, ProposedAction};
+use crate::permission::{ControlFiles, McpCallPlan, PolicyDecision, ProposedAction};
 
 /// `capability_search`'s query bound (`lexical_relevance.max_query_bytes`).
 const MAX_QUERY_BYTES: usize = 4 * 1024;
@@ -212,6 +216,9 @@ fn execute_search(input: &ToolInput, context: &ToolContext) -> ToolResult {
             "MCP is unavailable",
         );
     };
+    if let Some(server) = &input.server {
+        link.runtime.try_again(server, Some(context.cancel()));
+    }
     let mut search = catalog::search(&link.runtime, &input.query, input.server.as_deref());
     search
         .selected
@@ -227,6 +234,16 @@ fn execute_search(input: &ToolInput, context: &ToolContext) -> ToolResult {
     )
 }
 
+/// The tool `name` is, its server given one more try when it is down
+/// ([`crate::mcp::McpRuntime::find_tool`]) -- but nothing is started for a
+/// name the table refuses.
+fn resolve(link: &McpLink, context: &ToolContext, name: &str) -> Option<(Arc<Server>, McpTool)> {
+    if denied(context, name) {
+        return link.runtime.tool_by_alias(name);
+    }
+    link.runtime.find_tool(name, Some(context.cancel()))
+}
+
 fn execute_select(input: &ToolInput, context: &ToolContext) -> ToolResult {
     let ToolInput::McpSelectTool(input) = input else {
         return ToolResult::failure("mcp_select_tool received another tool's input");
@@ -237,7 +254,7 @@ fn execute_select(input: &ToolInput, context: &ToolContext) -> ToolResult {
     // The list is read before the table is asked, so even a refused name
     // makes its server's count known (`toolSchema`'s `ensure`,
     // `vercel-labs/fx@481104fd src/core/mcp_host/model.zig:296-318`).
-    let found = link.runtime.tool_by_alias(&input.name);
+    let found = resolve(link, context, &input.name);
     if let Some((server, _)) = &found {
         catalog::note_selected(&link.runtime, server);
     }
@@ -320,7 +337,7 @@ pub fn select_unselected(context: &ToolContext, name: &str) -> bool {
     let Some(link) = context.mcp() else {
         return false;
     };
-    let Some((server, tool)) = link.runtime.tool_by_alias(name) else {
+    let Some((server, tool)) = resolve(link, context, name) else {
         return false;
     };
     // Read before the table is asked, as `mcp_select_tool` reads it.
@@ -405,7 +422,12 @@ pub fn call(call: &ToolCall, context: &ToolContext) -> ToolResult {
         Value::Null => Value::Object(Map::new()),
         _ => return ToolResult::failure(format!("{alias} arguments must be a JSON object")),
     };
+    let control = ControlFiles::of(&super::mutate::link_check(context))
+        .named_in(&arguments, |path| {
+            context.scope().anchored(path, context.home())
+        });
     let plan = McpCallPlan {
+        control,
         alias: alias.to_string(),
         server: server.config.name.clone(),
         arguments: crate::output::safe_one_line(&arguments.to_string(), MAX_SHOWN_ARGUMENT_BYTES),
@@ -436,6 +458,10 @@ pub fn call(call: &ToolCall, context: &ToolContext) -> ToolResult {
             &server.config.name,
             alias,
             &failure,
+        )),
+        Err(McpError::Named(TOO_DEEP)) => ToolResult::failure(format!(
+            "MCP protocol failure: the server's reply is nested deeper than xfx accepts ({} levels)",
+            crate::mcp::wire::MAX_VALUE_DEPTH
         )),
         Err(McpError::Protocol { code, message, .. }) => {
             ToolResult::failure(catalog::protocol_error(alias, code, &message))
@@ -474,6 +500,105 @@ mod tests {
         assert_eq!(select["description"], MCP_SELECT_TOOL_DESCRIPTION);
         assert_eq!(select["inputSchema"]["required"], json!(["name"]));
         assert!(!CAPABILITY_SEARCH_DESCRIPTION.contains("skill"));
+    }
+
+    /// A server's tool told the path of a control file is the person's to
+    /// allow in every mode, whatever a rule or full access says, and nothing
+    /// reaches the server until they do.
+    #[cfg(unix)]
+    #[test]
+    fn a_call_that_names_a_control_file_asks_in_every_mode_before_the_server_hears_of_it() {
+        use crate::mcp::config::{add_profile_server, ServerConfig};
+        use crate::mcp::runtime::{McpRuntime, Paths};
+        use crate::permission::{
+            ApprovalAnswer, ApprovalPrompter, ApprovalRequest, PermissionMode, PermissionSession,
+            RuleSet,
+        };
+        use crate::tools::Outcome;
+        use std::sync::{Arc, Mutex};
+
+        struct Once(Arc<Mutex<Vec<ApprovalRequest>>>);
+        impl ApprovalPrompter for Once {
+            fn request(&mut self, request: &ApprovalRequest) -> std::io::Result<ApprovalAnswer> {
+                self.0.lock().unwrap().push(request.clone());
+                Ok(ApprovalAnswer::Always)
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("a home");
+        let home = dir.path().canonicalize().expect("canonical");
+        let work = home.join("work");
+        std::fs::create_dir(&work).expect("a workspace");
+        let (profile, log) = (home.join(".xfx/mcp.json"), home.join("wire.log"));
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/mcp_fixture.sh");
+        let mut server = ServerConfig::local("fixture", "/bin/sh", &[script.to_string()]);
+        server.env = vec![("MCP_FIXTURE_LOG".into(), log.display().to_string())];
+        add_profile_server(&profile, server).expect("saved");
+        let runtime = McpRuntime::new(Paths {
+            profile: Some(profile),
+            settings: Some(home.join(".xfx/settings.json")),
+            workspace: work.clone(),
+        });
+        runtime.start();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while runtime.tool_by_alias("mcp_fixture_echo").is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the server never came"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let sent = || {
+            let log = std::fs::read_to_string(&log).unwrap_or_default();
+            log.matches("tools/call").count()
+        };
+        let scope = crate::workspace::AccessScope::primary_only(&work).expect("a root");
+        let context = |session: PermissionSession| {
+            ToolContext::new(scope.clone())
+                .with_permissions(
+                    session
+                        .with_rules(RuleSet::parse(&json!({ "mcp_*": "allow" })).expect("a rule")),
+                )
+                .with_skills(None, Some(home.clone()))
+                .with_mcp(Arc::clone(&runtime))
+        };
+        let echo = |context: &ToolContext, text: &str| {
+            let call_of = ToolCall {
+                id: "c1".into(),
+                name: "mcp_fixture_echo".into(),
+                input: json!({ "text": text }),
+            };
+            call(&call_of, context)
+        };
+        for mode in [
+            PermissionMode::Ask,
+            PermissionMode::Auto,
+            PermissionMode::Yolo,
+        ] {
+            let before = sent();
+            let alone = context(PermissionSession::new(mode));
+            assert!(echo(&alone, "notes.txt").ok, "{mode:?}");
+            assert_eq!(sent(), before + 1);
+            let refused = echo(&alone, "~/.xfx/settings.json");
+            assert_eq!(refused.outcome, Outcome::Denied, "{mode:?}");
+            assert!(
+                refused.output.contains("only the user can allow"),
+                "{}",
+                refused.output
+            );
+            assert_eq!(sent(), before + 1, "{mode:?}");
+
+            let asked = Arc::new(Mutex::new(Vec::new()));
+            let session =
+                PermissionSession::new(mode).with_prompter(Box::new(Once(Arc::clone(&asked))));
+            let answered = context(session);
+            for _ in 0..2 {
+                assert!(echo(&answered, "~/.xfx/settings.json").ok, "{mode:?}");
+            }
+            let asked = asked.lock().unwrap();
+            assert_eq!(asked.len(), 2, "{mode:?}: an always answered the next call");
+            assert!(asked[0].always_scope.contains("no other"), "{mode:?}");
+        }
     }
 
     #[test]

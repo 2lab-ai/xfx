@@ -5580,6 +5580,77 @@ fn six_questions_open_the_panel_and_twenty_one_or_none_are_refused_in_upstreams_
 }
 
 #[test]
+fn a_command_that_outlasts_its_turn_is_on_the_screen_and_ends_with_the_session() {
+    // The answer is over and a command of its goes on: the row says so, a
+    // notice says so once, and the hint row keeps saying it with its time.
+    // `/new` ends it, and so does the terminal going away, where the handler
+    // only restores the screen (red before: the command ran on under pid 1).
+    use support::fake_gateway::{content_only, finish, sse_body, tool_call, Reply};
+    for end in ["/new", "hangup"] {
+        let gateway = FakeGateway::start(vec![
+            Reply::Sse(sse_body(&[
+                tool_call(
+                    "call-0",
+                    "terminal",
+                    serde_json::json!({
+                        "action": "exec",
+                        "command": "sleep 60 & echo $! > it.pid; wait",
+                        "yield_time_ms": 1000,
+                    }),
+                ),
+                finish("tool-calls"),
+            ])),
+            Reply::Sse(content_only(&["MARKER-DONE"])),
+        ]);
+        let sandbox = Sandbox::new();
+        let pty = Pty::open();
+        pty.resize(24, 100);
+        let mut command = tui_with(&sandbox, &gateway);
+        command.env("XFX_PERMISSION_MODE", "yolo");
+        let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
+        session.wait_for(READY);
+        session.type_bytes(b"start it\r");
+        session.wait_for("MARKER-DONE");
+        on_screen(
+            &session,
+            (24, 100),
+            &[
+                "\u{2514} Still running sleep 60 & echo $! > it.pid; wait",
+                "still running: sleep 60 & echo $! > it.pid; wait (",
+                "\u{b7} it ends with this session",
+                "running sleep 60 & echo",
+            ],
+            &[],
+        );
+        let pid = std::fs::read_to_string(sandbox.workspace.join("it.pid")).expect("a pid");
+        let pid = pid.trim().parse().expect("a number");
+        let pid = rustix::process::Pid::from_raw(pid).expect("a pid");
+        assert!(rustix::process::test_kill_process(pid).is_ok(), "it runs");
+
+        if end == "/new" {
+            session.type_bytes(b"/new\r");
+        } else {
+            session.signal(Signal::HUP);
+        }
+        let ended_at = std::time::Instant::now();
+        while rustix::process::test_kill_process(pid).is_ok() {
+            if ended_at.elapsed() > std::time::Duration::from_secs(20) {
+                let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+                panic!("{end}: the command outlived its session");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        if end == "/new" {
+            on_screen(&session, (24, 100), &[], &["running sleep"]);
+            session.type_bytes(b"/quit\r");
+            assert_eq!(session.wait_exit().code(), Some(0));
+        } else {
+            session.wait_exit();
+        }
+    }
+}
+
+#[test]
 fn escape_twice_stops_a_running_command_and_its_group_at_once_as_upstreams_does() {
     // Upstream kills a running command at the keystroke
     // (`fx-interrupt-cmd-40x120-cmd-cc`: `└ Cancelled sleep 6` and the call's

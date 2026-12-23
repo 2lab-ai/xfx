@@ -162,6 +162,7 @@ fn recorded_ending(outcome: Outcome) -> Option<ToolEnding> {
         Outcome::Denied => Some(ToolEnding::Denied),
         Outcome::Exited(code) => Some(ToolEnding::Exited { code }),
         Outcome::Signalled(signal) => Some(ToolEnding::Signalled { signal }),
+        Outcome::Running => Some(ToolEnding::Running),
         Outcome::TimedOut => Some(ToolEnding::TimedOut),
         Outcome::Cancelled => Some(ToolEnding::Cancelled),
     }
@@ -728,6 +729,7 @@ impl TurnMachine {
     /// The same machine, taking the prompts the person sends into it while
     /// it runs, at upstream's boundaries ([`crate::agent::steering`]).
     pub fn with_steering(mut self, steering: Steering) -> Self {
+        self.request.tools = self.request.tools.with_steering(steering.clone());
         self.steering = Some(steering);
         self
     }
@@ -1435,7 +1437,7 @@ impl TurnMachine {
             }
 
             let shown = match spec {
-                Some(spec) => spec.shown(&call.input),
+                Some(spec) => self.request.tools.shown(spec, &call.input),
                 None => crate::tools::mcp::shown_in(&self.request.tools, &call.name),
             };
             events
@@ -2117,7 +2119,7 @@ impl DeltaSink for StepDeltas<'_> {
 
     fn tool_call(&mut self, id: &str, name: &str, input: &serde_json::Value) {
         let shown = match Registry::builtin().spec(name) {
-            Some(spec) => spec.shown(input),
+            Some(spec) => self.tools.shown(spec, input),
             None if name.starts_with("mcp_") => crate::tools::mcp::shown_in(self.tools, name),
             None => return,
         };
@@ -3081,6 +3083,84 @@ mod tests {
             .messages
             .iter()
             .any(|message| message.text() == context)
+    }
+
+    /// Runs a long command, then says it is done.
+    struct RunsLong(std::cell::RefCell<Vec<CompletionRequest>>);
+
+    #[async_trait::async_trait(?Send)]
+    impl Provider for RunsLong {
+        async fn stream(
+            &self,
+            request: &CompletionRequest,
+            _deltas: &mut dyn DeltaSink,
+        ) -> Result<Completion, ProviderError> {
+            self.0.borrow_mut().push(request.clone());
+            if self.0.borrow().len() > 1 {
+                return answer("done");
+            }
+            let mut completion = answer("")?;
+            completion.finish_reason = FinishReason::ToolCalls;
+            completion.tool_calls = vec![crate::gateway::protocol::ToolCall {
+                id: "long".to_string(),
+                name: "terminal".to_string(),
+                input: serde_json::json!({
+                    "action": "exec", "command": "sleep 60", "yield_ms": 60_000
+                }),
+            }];
+            Ok(completion)
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn words_sent_while_a_command_runs_reach_the_model_and_leave_it_running() {
+        let (_dir, tools) = tools();
+        let tools = tools.with_permissions(crate::permission::PermissionSession::new(
+            crate::permission::PermissionMode::Yolo,
+        ));
+        let steering = Steering::new();
+        steering.open();
+        let person = std::thread::spawn({
+            let steering = steering.clone();
+            move || {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                steering.offer(1, "use the other branch".to_string())
+            }
+        });
+        let provider = RunsLong(std::cell::RefCell::default());
+        let began = std::time::Instant::now();
+        TurnMachine::new(TurnRequest {
+            images: Vec::new(),
+            model: "m".to_string(),
+            prompt: "build it".to_string(),
+            history: Vec::new(),
+            max_steps: 5,
+            resend_for: None,
+            cancel: CancelToken::new(),
+            tools: tools.clone(),
+        })
+        .with_steering(steering)
+        .run(&provider, &mut Both::default())
+        .await
+        .expect("the turn");
+        assert!(person.join().expect("the person"), "the turn took no words");
+        assert!(
+            began.elapsed() < std::time::Duration::from_secs(20),
+            "the words waited {:?}",
+            began.elapsed()
+        );
+        let told: Vec<String> = provider.0.borrow()[1]
+            .messages
+            .iter()
+            .map(Message::text)
+            .collect();
+        assert!(
+            told.last()
+                .is_some_and(|last| last.contains("the other branch")),
+            "{told:?}"
+        );
+        assert_eq!(tools.commands().live().len(), 1, "the command was stopped");
     }
 
     #[tokio::test]

@@ -53,7 +53,9 @@ use crate::markdown::{code_highlight_languages, theme as syntax};
 use crate::mcp::words::{self, Stand};
 use crate::tools::row::About;
 use crate::tools::short_command::{self, Named, Steps};
-use crate::tools::{mcp, mutate, read, skill, Activity, LineChanges, Outcome, Presentation, Shown};
+use crate::tools::{
+    mcp, mutate, read, skill, terminal, Activity, LineChanges, Outcome, Presentation, Shown,
+};
 
 use super::hyperlink;
 use super::theme::{DocumentRow, Mode, Palette, Redraw, CANCELLED_MARK};
@@ -363,6 +365,8 @@ enum State {
     /// A command that ran to this status. Zero is a success.
     Exited(i32),
     Signalled(i32),
+    /// The call has come back and its command has not ended.
+    StillRunning,
     TimedOut,
     Denied,
     Cancelled,
@@ -484,6 +488,24 @@ impl Call {
         match &self.file {
             Some(file) => Some(file.into()),
             None => self.target().map(normalized),
+        }
+    }
+
+    /// Whether it is about a command an earlier call started: it waits for one
+    /// or stops one, and runs none.
+    fn follows_up(&self) -> bool {
+        self.kind == Kind::Command && self.shown.presentation != terminal::TERMINAL.presentation()
+    }
+
+    /// Whether it looks whether a command has ended.
+    fn checks(&self) -> bool {
+        self.follows_up() && self.shown.presentation.running == "Waiting for"
+    }
+
+    fn command_key(&self) -> Option<u64> {
+        match &self.shown.about {
+            About::Command { key, .. } => Some(*key),
+            _ => None,
         }
     }
 
@@ -620,6 +642,8 @@ enum Same<'a> {
     Command(u64),
     /// Commands one after the other that ran: one row names their steps.
     Commands,
+    /// Every call about one command that runs, by that command.
+    Session(u64),
     /// Every file read, wherever it is in the group.
     Read,
     Skill,
@@ -647,7 +671,11 @@ impl<'a> Same<'a> {
                     if !call.never_ran()
                         && !matches!(call.state, State::Denied | State::Cancelled) =>
                 {
-                    Self::Command(*key)
+                    if call.follows_up() {
+                        Self::Session(*key)
+                    } else {
+                        Self::Command(*key)
+                    }
                 }
                 _ => Self::Alone,
             },
@@ -674,6 +702,7 @@ impl<'a> Same<'a> {
                 // One still running has only the path it named.
                 file == other || row.named.iter().any(|name| name == named)
             }
+            (Self::Session(key), same) => *same == Self::Session(*key) || row.session == Some(*key),
             (one, other) => one == other,
         }
     }
@@ -697,6 +726,10 @@ struct Row<'a> {
     folders: Vec<&'a str>,
     /// The commands of a [`Same::Commands`] row.
     commands: Vec<&'a Call>,
+    /// The command of it that goes on after its call.
+    goes_on: Option<u64>,
+    /// The command of it that later calls are about.
+    session: Option<u64>,
     /// The lines its changes add up to.
     changes: LineChanges,
     writes: usize,
@@ -715,6 +748,8 @@ struct Row<'a> {
     ends_turn: bool,
     /// Its group's last row, while the model may still add to it.
     open: bool,
+    /// Its turn has ended.
+    turn_over: bool,
 }
 
 impl<'a> Row<'a> {
@@ -730,6 +765,8 @@ impl<'a> Row<'a> {
             names: Vec::new(),
             folders: Vec::new(),
             commands: Vec::new(),
+            goes_on: None,
+            session: None,
             changes: LineChanges::default(),
             writes: 0,
             failed_changes: 0,
@@ -740,6 +777,7 @@ impl<'a> Row<'a> {
             covered: None,
             ends_turn: false,
             open: false,
+            turn_over: false,
         }
     }
 
@@ -765,10 +803,12 @@ impl<'a> Row<'a> {
     /// neither is anything after a command run twice.
     fn takes_step(&self, call: &Call) -> bool {
         let single = matches!(self.same, Same::Command(_)) && self.calls == 1 && self.failures == 0;
-        let running = call.state == State::Running;
+        let running = matches!(call.state, State::Running | State::StillRunning);
         (self.same == Same::Commands || single)
             && match self.call.state {
-                State::Running => running,
+                // The row says how its latest call stands, so one that has
+                // ended would say it of the command that goes on.
+                State::Running | State::StillRunning => running,
                 _ => self.call.state.completed() && (running || call.state.completed()),
             }
     }
@@ -778,6 +818,9 @@ impl<'a> Row<'a> {
         self.calls += 1;
         self.preparing += usize::from(call.state == State::Pending);
         self.failures += usize::from(call.command_failed());
+        if call.state == State::StillRunning && !call.follows_up() {
+            self.goes_on = call.command_key();
+        }
         // One that finishes first does not hide a change that still runs.
         let unfinished = matches!(self.same, Same::Change { .. } | Same::Skill)
             && !self.call.state.settled()
@@ -852,6 +895,23 @@ fn rows<'a>(calls: &'a [Call], retries: &Retries, open: bool, reviewing: bool) -
             rows[at].add(call, index, tries);
             continue;
         }
+        // The first call about a command that goes on joins the row of the call
+        // that started it.
+        if let Same::Session(key) = same {
+            let started = rows
+                .iter()
+                .rposition(|row| row.goes_on == Some(key) && row.session.is_none());
+            if let Some(at) = started {
+                let row = &mut rows[at];
+                row.session = Some(key);
+                if row.same == Same::Commands {
+                    // The command it is about is the newest step it ran.
+                    row.commands.push(call);
+                }
+                row.add(call, index, tries);
+                continue;
+            }
+        }
         let runs = matches!(same, Same::Command(_)) && call.state != State::Pending;
         if let Some(last) = rows.last_mut().filter(|last| runs && last.takes_step(call)) {
             if last.same != Same::Commands {
@@ -859,6 +919,9 @@ fn rows<'a>(calls: &'a [Call], retries: &Retries, open: bool, reviewing: bool) -
                 last.commands.push(last.call);
             }
             last.commands.push(call);
+            if call.state == State::StillRunning {
+                last.goes_on = call.command_key();
+            }
             last.calls += 1;
             last.call = call;
             last.index = index;
@@ -888,6 +951,9 @@ fn hidden(call: &Call, reviewing: bool) -> bool {
 /// The row a command that has not begun waits on.
 fn waits_on<'a>(rows: &[Row<'a>], same: &Same<'a>) -> Option<usize> {
     let last = rows.last()?;
+    if matches!(same, Same::Session(_)) {
+        return rows.iter().position(|row| same.joins(row));
+    }
     let again = rows.iter().position(|row| {
         matches!(same, Same::Command(_)) && row.same == *same && !row.call.state.failed()
     });
@@ -983,7 +1049,12 @@ fn repeat_key(row: &Row<'_>, open: bool) -> Option<String> {
         Same::Alone => named && !matches!(row.call.kind, Kind::Command | Kind::Write | Kind::Edit),
         _ => false,
     };
-    if !mine || row.failures > 0 || row.tries > 1 || row.call.state.failed() {
+    if !mine
+        || row.session.is_some()
+        || row.failures > 0
+        || row.tries > 1
+        || row.call.state.failed()
+    {
         return None;
     }
     let said = row.text(&Paint::PLAIN, u16::MAX).body;
@@ -1304,6 +1375,7 @@ impl Row<'_> {
     fn label(&self) -> String {
         let presentation = self.call.shown.presentation;
         match self.call.state {
+            State::Pending if self.call.follows_up() => presentation.running.to_string(),
             State::Pending => "Writing a command:".to_string(),
             State::Exited(code) if code != 0 => format!("Exited {code}"),
             State::Signalled(signal) => format!("Signaled {signal}"),
@@ -1311,8 +1383,17 @@ impl Row<'_> {
             State::Denied => "Denied".to_string(),
             State::Cancelled => "Cancelled".to_string(),
             State::Failed => "Couldn't run".to_string(),
+            // A check says how its command stands, so that the row keeps one
+            // verb while that runs.
+            State::StillRunning if !self.call.checks() => "Still running".to_string(),
+            State::StillRunning if self.turn_over => "Waited for".to_string(),
+            State::Exited(_) if self.call.checks() => {
+                let run = terminal::TERMINAL.presentation();
+                if self.open { run.running } else { run.done }.to_string()
+            }
+            State::Running | State::StillRunning => presentation.running.to_string(),
+            _ if self.call.follows_up() => presentation.done.to_string(),
             // The model may add the next command to this row.
-            State::Running => presentation.running.to_string(),
             _ if self.open => presentation.running.to_string(),
             _ => presentation.done.to_string(),
         }
@@ -1327,7 +1408,7 @@ impl Row<'_> {
         match call.kind {
             Kind::Command => {
                 let steps = call.steps();
-                if call.state == State::Pending {
+                if call.state == State::Pending && !call.follows_up() {
                     return match steps.and_then(Steps::preview) {
                         Some(named) => format!("{} {}", self.label(), paint.steps(&named)),
                         None => "Writing a command".to_string(),
@@ -1470,6 +1551,8 @@ impl Row<'_> {
             };
         }
         match self.same {
+            _ if self.session.is_some() => format!(" \u{b7} {} calls", self.calls),
+            Same::Session(_) => format!(" \u{b7} {} calls", self.calls),
             Same::Command(_) if self.failures > 0 && self.call.state.completed() => {
                 format!(
                     " \u{d7}{} \u{b7} passed on the {} run",
@@ -1641,6 +1724,7 @@ fn keeping_tail(body: &str, tail: &str, cols: u16, base: &str) -> String {
 enum Work {
     Changes,
     Commands,
+    Sessions,
     Mcp,
     Loads,
     Skills,
@@ -1650,9 +1734,10 @@ enum Work {
     Folders,
 }
 
-const WORK: [Work; 9] = [
+const WORK: [Work; 10] = [
     Work::Changes,
     Work::Commands,
+    Work::Sessions,
     Work::Mcp,
     Work::Loads,
     Work::Skills,
@@ -1675,6 +1760,10 @@ struct Tally {
     lists: usize,
     commands: usize,
     commands_running: usize,
+    /// Commands that go on after their calls.
+    commands_going_on: usize,
+    /// The commands that calls were about that ran none.
+    followed: HashSet<u64>,
     /// Whether the latest command that ended failed: where the work ended, and
     /// not every try on the way.
     last_failed: Option<bool>,
@@ -1724,12 +1813,18 @@ impl Tally {
                     self.lines.removed = self.lines.removed.saturating_add(changes.removed);
                 }
             }
+            Kind::Command if call.follows_up() => {
+                self.followed.extend(call.command_key());
+                if !running {
+                    self.last_failed = Some(call.state.failed());
+                }
+            }
             Kind::Command => {
                 self.commands += 1;
-                if running {
-                    self.commands_running += 1;
-                } else {
-                    self.last_failed = Some(call.state.failed());
+                match call.state {
+                    State::Running => self.commands_running += 1,
+                    State::StillRunning => self.commands_going_on += 1,
+                    _ => self.last_failed = Some(call.state.failed()),
                 }
             }
             Kind::Read => {
@@ -1761,6 +1856,9 @@ impl Tally {
                 files => files,
             },
             Work::Commands => self.commands,
+            // What was done to the group's own commands is part of them.
+            Work::Sessions if self.commands > 0 => 0,
+            Work::Sessions => self.followed.len(),
             Work::Mcp => self.mcp,
             Work::Loads => self.loads,
             Work::Skills => self.skills,
@@ -1787,6 +1885,7 @@ impl Tally {
                 pick("running a command", "running commands")
             }
             Work::Commands => pick("ran a command", "ran commands"),
+            Work::Sessions => pick("checked a shell session", "checked shell sessions"),
             Work::Mcp => pick("used an MCP tool", "used MCP tools"),
             Work::Loads if self.loading == self.loads => pick("loading a tool", "loading tools"),
             Work::Loads => pick("loaded a tool", "loaded tools"),
@@ -1835,14 +1934,16 @@ impl Tally {
             }
             let named = rest.len().min(HEADER_KINDS - 1);
             for (index, work) in rest[..named].iter().enumerate() {
-                if *work == Work::Commands {
+                if matches!(work, Work::Commands | Work::Sessions) {
                     commands_in = Some(index);
                 }
                 parts.push(format!(", {}", self.words(*work)));
             }
             if rest.len() > named {
                 parts.push(", and more".to_string());
-                folded = rest[named..].contains(&Work::Commands);
+                folded = rest[named..]
+                    .iter()
+                    .any(|work| matches!(work, Work::Commands | Work::Sessions));
             }
         } else if self.other_failures > 0 {
             let calls = if self.other_failures == 1 {
@@ -1865,7 +1966,9 @@ impl Tally {
         }
         let mark = match self.last_failed {
             Some(true) if !folded => format!(" {}", paint.failed("\u{2717}")),
-            Some(false) if !folded && self.commands_running == 0 && !open => {
+            Some(false)
+                if !folded && self.commands_running + self.commands_going_on == 0 && !open =>
+            {
                 " \u{2713}".to_string()
             }
             _ => String::new(),
@@ -2004,6 +2107,7 @@ impl Call {
             Outcome::Denied => State::Denied,
             Outcome::Exited(code) => State::Exited(code),
             Outcome::Signalled(signal) => State::Signalled(signal),
+            Outcome::Running => State::StillRunning,
             Outcome::TimedOut => State::TimedOut,
             Outcome::Cancelled => State::Cancelled,
             Outcome::Finished if finished.ok => State::Done(finished.changes),
@@ -2136,8 +2240,8 @@ impl ToolGroup {
     }
 
     /// Whether a command is among the calls that have not returned: the one
-    /// kind of call a stop reaches while it runs (`crate::tools::terminal`'s
-    /// supervisor polls the turn's flag), so the one a keystroke may settle.
+    /// kind of call a stop reaches while it runs (a call that waits for one
+    /// polls the turn's flag), so the one a keystroke may settle.
     pub(crate) fn running_command(&self) -> bool {
         self.calls.iter().any(|call| {
             call.state == State::Running && call.shown.presentation.activity == Activity::Command
@@ -2350,6 +2454,7 @@ impl ToolGroup {
         endings.pending = tally.pending;
         let last_call = self.calls.len().checked_sub(1);
         for row in rows.iter_mut() {
+            row.turn_over = self.stage == Stage::TurnOver;
             row.ends_turn = self.stage == Stage::TurnOver
                 && row.call.state.failed()
                 && Some(row.index) == last_call;

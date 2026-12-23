@@ -22,6 +22,7 @@ use crate::gateway::CancelToken;
 use crate::permission::{ApprovalDiff, PermissionSession, ReadTracker};
 use crate::workspace::AccessScope;
 
+use super::commands::Commands;
 use super::mcp::{CapabilitySearchInput, McpSelectToolInput};
 use super::mutate::{CreateFolderInput, EditFileInput, WriteFileInput};
 use super::question::{AskUserQuestionInput, QuestionRequester};
@@ -211,7 +212,7 @@ impl ToolInput {
             Self::WriteFile(input) => Some(&input.path),
             Self::EditFile(input) => Some(&input.path),
             Self::CreateFolder(input) => Some(&input.path),
-            Self::Terminal(input) => Some(&input.command),
+            Self::Terminal(input) => Some(input.target()),
             Self::AskUserQuestion(_) => None,
             Self::Skill(input) => Some(input.target()),
             // Upstream's `label_arg_kind`s: the query, or the server it is
@@ -232,7 +233,7 @@ impl ToolInput {
             },
             Self::GlobFiles(input) => folder(&input.path),
             Self::GrepFiles(input) => folder(&input.path),
-            Self::Terminal(input) => About::command(&input.command),
+            Self::Terminal(input) => About::command(input.target()),
             Self::McpSelectTool(input) => About::Mcp(crate::mcp::words::guessed(&input.name, None)),
             _ => About::Nothing,
         }
@@ -245,6 +246,7 @@ impl ToolInput {
     pub fn presentation(&self) -> Option<Presentation> {
         match self {
             Self::Skill(input) => input.presentation(),
+            Self::Terminal(input) => input.presentation(),
             _ => None,
         }
     }
@@ -319,6 +321,17 @@ pub struct Shown {
     pub about: super::row::About,
 }
 
+impl Shown {
+    /// A call about a command that already runs, named by that command.
+    pub(crate) fn of_command(self, command: String) -> Self {
+        Self {
+            about: super::row::About::command(&command),
+            target: Some(command),
+            ..self
+        }
+    }
+}
+
 /// How a call ended, for the person watching it -- beside [`ToolResult::ok`],
 /// which is the same question answered for the model.
 ///
@@ -342,7 +355,9 @@ pub enum Outcome {
     Exited(i32),
     /// A command a signal stopped.
     Signalled(i32),
-    /// A command xfx stopped for running past its ceiling.
+    /// A command that was still running when the call came back.
+    Running,
+    /// A command xfx stopped for running past the deadline it was given.
     TimedOut,
     /// A command xfx stopped because the turn was cancelled.
     Cancelled,
@@ -872,13 +887,6 @@ pub struct ToolLimits {
     /// Bytes of one command's captured output, per stream
     /// (`src/core/permissions/direct_command.zig:10`).
     pub max_command_output_bytes: usize,
-    /// How long one command may run before it is killed.
-    ///
-    /// An xfx value. Upstream's foreground executor takes an optional timeout
-    /// and its callers supply their own (`sandbox.zig:152`); a coding agent that
-    /// appears to hang is indistinguishable from a broken one, so xfx always has
-    /// a ceiling.
-    pub command_timeout_ms: u64,
 }
 
 impl Default for ToolLimits {
@@ -897,7 +905,6 @@ impl Default for ToolLimits {
             max_candidates: 100_000,
             max_mutation_bytes: 4 * 1024 * 1024,
             max_command_output_bytes: 64 * 1024,
-            command_timeout_ms: 120_000,
         }
     }
 }
@@ -925,6 +932,10 @@ pub struct ToolSession {
     /// conversation `/new` drops takes its changes with it, and a resumed one
     /// starts with none, as upstream's does.
     changes: Mutex<ChangeJournal>,
+    /// The commands this conversation started and that still run
+    /// ([`super::commands`]). Here for the reason the changes are, and the
+    /// strongest one: when the conversation goes, they end.
+    commands: Arc<Commands>,
 }
 
 impl ToolSession {
@@ -933,6 +944,7 @@ impl ToolSession {
             permissions: Mutex::new(permissions),
             reads: Mutex::new(ReadTracker::new()),
             changes: Mutex::new(ChangeJournal::new()),
+            commands: Arc::default(),
         }
     }
 }
@@ -984,6 +996,9 @@ pub struct ToolContext {
     /// Whether this turn deliberately exposes only the terminal tool. The
     /// mode is a capability projection, never an authority grant.
     bash_only: bool,
+    /// What the person sends into the turn while it runs: a call that waits
+    /// for a command returns for it. Absent where nobody can.
+    steering: Option<crate::agent::Steering>,
 }
 
 /// A context's view of the session's MCP servers.
@@ -1042,6 +1057,7 @@ impl ToolContext {
             git_environment: crate::permission::GitEnvironment::default(),
             mcp: None,
             bash_only: false,
+            steering: None,
         }
     }
 
@@ -1058,6 +1074,19 @@ impl ToolContext {
     pub fn with_cancel(mut self, cancel: CancelToken) -> Self {
         self.cancel = cancel;
         self
+    }
+
+    /// The same context, in a turn that takes `steering`.
+    pub fn with_steering(mut self, steering: crate::agent::Steering) -> Self {
+        self.steering = Some(steering);
+        self
+    }
+
+    /// Whether the person has sent something the turn has not taken yet.
+    pub(super) fn steered(&self) -> bool {
+        self.steering
+            .as_ref()
+            .is_some_and(crate::agent::Steering::pending)
     }
 
     /// The same context with a [`RaceInterlude`] installed. Tests only.
@@ -1212,6 +1241,16 @@ impl ToolContext {
         &self.scope
     }
 
+    /// How far a file tool's path may lead under the mode in force now:
+    /// anywhere in full access, the roots otherwise. Policy judges the path
+    /// again by the mode of the decision itself.
+    pub(crate) fn reach(&self) -> crate::workspace::Reach<'_> {
+        crate::workspace::Reach {
+            home: self.home(),
+            anywhere: self.permissions().mode() == crate::permission::PermissionMode::Yolo,
+        }
+    }
+
     /// Puts the conversation in `scope` from its next tool call on: what a
     /// `/workspace` change does to a conversation already open.
     ///
@@ -1264,6 +1303,22 @@ impl ToolContext {
             .changes
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The commands this session started and that still run.
+    pub(crate) fn commands(&self) -> &Arc<Commands> {
+        &self.session.commands
+    }
+
+    /// `spec`'s call as a person is shown it, a call about a running command
+    /// named by that command: an id says nothing to them.
+    pub(crate) fn shown(&self, spec: &ToolSpec, input: &Value) -> Shown {
+        let mut shown = spec.shown(input);
+        if let Some(id) = super::terminal::asked_about(spec, input) {
+            let command = self.commands().command_of(&id);
+            shown = shown.of_command(command.unwrap_or_else(|| super::terminal::unnamed(&id)));
+        }
+        shown
     }
 
     /// Runs the installed interlude, if a test installed one.
@@ -1509,6 +1564,18 @@ pub(crate) fn optional_enum(
 }
 
 /// Rejects a field that is present but blank once trimmed.
+/// An optional path, an empty one being the workspace as fx reads it (`if
+/// (path.len == 0) "." else path`, `vercel-labs/fx@v0.0.21
+/// src/tools/filesystem/glob_files.zig:56`, `grep_files.zig:110`): `.` from
+/// here on, so the call is judged and remembered as one.
+pub(crate) fn optional_path(
+    tool: &str,
+    object: &Map<String, Value>,
+) -> Result<Option<String>, String> {
+    let path = optional_string(tool, object, "path")?;
+    Ok(path.map(|path| if path.is_empty() { ".".into() } else { path }))
+}
+
 pub(crate) fn nonblank(tool: &str, key: &str, value: &str) -> Result<(), String> {
     if value.trim().is_empty() {
         return Err(format!("{tool} field `{key}` must not be empty"));

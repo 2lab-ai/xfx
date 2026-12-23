@@ -35,9 +35,11 @@ use super::command::CommandEffect;
 /// The warning `yolo` prints before anything runs.
 ///
 /// It names all three things that are off, because "yolo mode" alone reads as a
-/// speed setting rather than as the removal of every check.
+/// speed setting rather than as the removal of every check -- and what is left,
+/// which is the file tools' alone and nothing a command cannot walk around.
 pub const YOLO_WARNING: &str =
-    "xfx: yolo mode is on -- tool calls run with no permission check, no approval prompt, and no sandbox.";
+    "xfx: yolo mode is on -- tool calls run with no permission check, no approval prompt, and no sandbox. \
+     Two things hold, for the file tools and not for a command: your deny rules, and a question before a change to xfx's own settings, its MCP servers or your ~/.xfx/AGENTS.md.";
 
 // ---------------------------------------------------------------------------
 // rules and grants
@@ -131,9 +133,12 @@ pub struct ReadPlan {
     tool: &'static str,
     target: std::path::PathBuf,
     display: String,
-    candidate: Vec<u8>,
+    /// What a rule is matched against: the target, and for one outside every
+    /// root the path as it was written too.
+    candidates: Vec<Vec<u8>>,
     argument: String,
     binding: Vec<u8>,
+    outside: bool,
 }
 
 impl ReadPlan {
@@ -157,10 +162,23 @@ impl ReadPlan {
             tool,
             target,
             display,
-            candidate,
+            candidates: vec![candidate],
             argument,
             binding,
+            outside: false,
         }
+    }
+
+    /// The same read, of a path in no root, which only full access opens. A
+    /// deny there is about the path as the person wrote it -- `/etc/hosts`,
+    /// where the file is `/private/etc/hosts` -- as much as about the file, so
+    /// `written` is judged beside it.
+    pub fn outside(mut self, written: Vec<u8>) -> Self {
+        self.outside = true;
+        if !self.candidates.contains(&written) {
+            self.candidates.push(written);
+        }
+        self
     }
 
     pub fn tool(&self) -> &'static str {
@@ -280,6 +298,10 @@ pub struct McpCallPlan {
     /// exactly this call is keyed by. Never the bounded line above, which two
     /// calls that differ past its bound would share.
     pub key: String,
+    /// Why the call is the person's to allow in every mode, when an argument
+    /// names a file xfx keeps its permissions or its servers in
+    /// ([`super::links::ControlFiles::named_in`]).
+    pub control: Option<String>,
 }
 
 impl<'a> ProposedAction<'a> {
@@ -334,7 +356,7 @@ impl<'a> ProposedAction<'a> {
             Self::Read(plan) => (
                 super::rules::permission_name_for_tool(plan.tool),
                 plan.tool,
-                Some(vec![plan.candidate.clone()]),
+                Some(plan.candidates.clone()),
             ),
             // Its own name is its category, and its own name its one target
             // (`permissions.zig:226`) -- a skill's, the skill (`:181-185`).
@@ -678,6 +700,37 @@ impl<'a> ProposedAction<'a> {
         }
     }
 
+    /// Whether this is a call of one of the seven file tools. A deny rule
+    /// about one holds in full access too: the path is known, so the rule can
+    /// be kept, where a command or a server's tool could walk around it.
+    fn is_file_tool(&self) -> bool {
+        matches!(self, Self::Mutation(_) | Self::Read(_))
+    }
+
+    /// Why this is the person's to allow in every permission mode, when it
+    /// would change a file xfx keeps its permissions or its servers in
+    /// ([`super::links::ControlFiles`]) -- as a clause the refusal and the
+    /// question build on.
+    ///
+    /// The seven file tools and an MCP call that names such a file. A command
+    /// is not judged by this: nothing about its text says what it opens.
+    fn control_file(&self) -> Option<&'a str> {
+        match *self {
+            Self::Mutation(plan) => plan.control_file(),
+            Self::Mcp(plan) => plan.control.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Whether the file is in no root the session may use.
+    fn is_outside(&self) -> bool {
+        match self {
+            Self::Mutation(plan) => plan.scope() == super::TargetScope::Outside,
+            Self::Read(plan) => plan.outside,
+            _ => false,
+        }
+    }
+
     /// Whether `auto` may admit this without asking anybody, and why not.
     ///
     /// `auto` has no human to consult, so the only actions it can admit are the
@@ -772,6 +825,8 @@ pub enum DenyCause {
     NotAutoAdmissible,
     /// The approval channel existed and failed.
     ApprovalChannelFailed,
+    /// The file is in no root, and the mode is not full access.
+    OutsideWorkspace,
 }
 
 /// What policy concluded.
@@ -792,6 +847,10 @@ pub enum PolicyDecision {
 // ---------------------------------------------------------------------------
 // the approval channel
 // ---------------------------------------------------------------------------
+
+/// How the always-scope of a question about a control file starts: "always" is
+/// a yes to that change and to no other.
+pub(crate) const THIS_CHANGE_ALONE: &str = "allow this change and no other";
 
 /// One question put to the user.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1275,6 +1334,12 @@ impl PermissionSession {
 
     /// What an "always" answer buys, in this session's terms.
     fn always_scope_for(&self, action: ProposedAction<'_>) -> String {
+        if let Some(because) = action.control_file() {
+            return format!(
+                "{THIS_CHANGE_ALONE}: {because}, and xfx asks before each {} there, in every permission mode",
+                action.tool()
+            );
+        }
         match &self.durable_session {
             Some(id) => format!(
                 "{}, and in every later `xfx ask --resume-id {id}` of this saved session",
@@ -1378,9 +1443,10 @@ impl PermissionSession {
     /// Judges `action` against everything already known, and nothing else.
     ///
     /// Pure: no I/O, no prompt, no recorded state. The order is deliberate --
-    /// an explicit denial outranks an explicit allowance, which outranks a
-    /// session grant, which outranks whatever the mode would have said -- so a
-    /// user who wrote a rule is never overruled by a default.
+    /// an explicit denial outranks the question a control file always is,
+    /// which outranks an explicit allowance, which outranks a session grant,
+    /// which outranks whatever the mode would have said -- so a user who wrote
+    /// a rule is never overruled by a default.
     pub fn evaluate(&self, action: ProposedAction<'_>) -> PolicyDecision {
         self.evaluate_with(action, None)
     }
@@ -1397,11 +1463,16 @@ impl PermissionSession {
         action: ProposedAction<'_>,
         saved: Option<&super::session_rules::State>,
     ) -> PolicyDecision {
-        // Read once, so the two places below cannot see two different modes.
+        // Read once, so the places below cannot see two different modes.
         let mode = self.mode();
-        // `yolo` is documented as skipping policy, so it skips policy. Honoring
-        // rules here would make the flag mean something narrower than it says.
-        if mode == PermissionMode::Yolo {
+        let full = mode == PermissionMode::Yolo;
+        // `yolo` skips policy, but for what the file tools can still keep: a
+        // rule that denies one of their paths, and xfx's own control files.
+        // Upstream's full access reads past the first
+        // (`authorizePreparedFileMutationTargets`, `permissions.zig:640-660
+        // @v0.0.21`).
+        let control = action.control_file().is_some();
+        if full && !action.is_file_tool() && !control {
             return PolicyDecision::Allow {
                 source: AllowSource::Yolo,
             };
@@ -1409,12 +1480,29 @@ impl PermissionSession {
 
         let tool = action.tool();
         let target = action.target();
+        // Before any rule or grant: outside full access the roots are the
+        // bound, and the mode may have moved since the path was resolved.
+        if !full && action.is_outside() {
+            return PolicyDecision::Deny {
+                cause: DenyCause::OutsideWorkspace,
+                reason: format!(
+                    "`{target}` is outside the workspace; {}",
+                    crate::workspace::OUTSIDE_HELP
+                ),
+            };
+        }
         let granted = self
             .grants()
             .iter()
             .any(|grant| grant.matches(tool, &target));
 
-        let verdict = self.rule_verdict(action, granted);
+        // The table that stands in for one that did not read is nobody's
+        // rule, and full access is where the person repairs it.
+        let verdict = if full && self.rules.current().stands_in() {
+            RuleVerdict::Undecided
+        } else {
+            self.rule_verdict(action, granted)
+        };
         if let RuleVerdict::Denied(candidate) = verdict {
             return PolicyDecision::Deny {
                 cause: DenyCause::ConfiguredRule,
@@ -1443,12 +1531,26 @@ impl PermissionSession {
                         ),
                     }
                 }
-                Verdict::Allow => {
+                Verdict::Allow if !control => {
                     return PolicyDecision::Allow {
                         source: AllowSource::SavedSessionRule,
                     }
                 }
-                Verdict::Unresolved => {}
+                Verdict::Allow | Verdict::Unresolved => {}
+            }
+        }
+        if verdict != RuleVerdict::Unresolved {
+            // Only the person changes these, in every mode: no rule, grant or
+            // saved allow stands in for their answer
+            // (`preflightPreparedFileMutation`, `tool_admission.zig:693-697,
+            // 830-840@v0.0.21`).
+            if control {
+                return PolicyDecision::Prompt;
+            }
+            if full {
+                return PolicyDecision::Allow {
+                    source: AllowSource::Yolo,
+                };
             }
         }
         match verdict {
@@ -1559,13 +1661,15 @@ impl PermissionSession {
     }
 
     /// The saved-session rules as they stand now: `None` for a session that
-    /// keeps none, and in full access, which consults none.
+    /// keeps none. A store that does not read refuses the call, except in full
+    /// access, which only a deny that can be read stops.
     fn saved_rules(&self) -> Result<Option<super::session_rules::State>, String> {
-        match &self.session_rules {
-            Some(path) if self.mode() != PermissionMode::Yolo => {
-                super::session_rules::load(path).map(Some)
-            }
-            _ => Ok(None),
+        let Some(path) = &self.session_rules else {
+            return Ok(None);
+        };
+        match super::session_rules::load(path) {
+            Err(_) if self.mode() == PermissionMode::Yolo => Ok(None),
+            read => read.map(Some),
         }
     }
 
@@ -1621,6 +1725,7 @@ impl PermissionSession {
     fn ask(&mut self, action: ProposedAction<'_>) -> Decided {
         let tool = action.tool();
         let target = action.target();
+        let control = action.control_file().is_some();
         // Built before the prompter is borrowed: the question depends on the
         // session's durable scope, and the answer is what mutates the session.
         let request = ApprovalRequest {
@@ -1637,7 +1742,12 @@ impl PermissionSession {
             // `--auto` does not answer it.
             let configured = self.mode() != PermissionMode::Ask
                 || self.rule_verdict(action, false) == RuleVerdict::Ask;
-            let reason = if configured {
+            let reason = if let Some(because) = action.control_file() {
+                // `noPersonRefusal`, `control_file_targets.zig:478-505@v0.0.21`.
+                format!(
+                    "{because}, so only the user can allow `{tool}` on `{target}`, in every permission mode, and no one can answer a permission prompt here. xfx did not run it; ask the user to make this change"
+                )
+            } else if configured {
                 format!(
                     "a configured permission rule asks before `{tool}` on `{target}`, and this run has no approval channel; rerun in a terminal, or change the rule"
                 )
@@ -1683,6 +1793,11 @@ impl PermissionSession {
             Ok(ApprovalResponse { answer, feedback }) => {
                 let decision = match answer {
                     ApprovalAnswer::Once => PolicyDecision::Allow {
+                        source: AllowSource::InteractiveOnce,
+                    },
+                    // Asked about every time, so this is a yes to this change
+                    // alone, as the question said.
+                    ApprovalAnswer::Always if control => PolicyDecision::Allow {
                         source: AllowSource::InteractiveOnce,
                     },
                     ApprovalAnswer::Always => {
@@ -2188,13 +2303,24 @@ mod tests {
             "secret",
             RuleAction::Deny,
         )]));
-        assert_eq!(
+        assert!(matches!(
             session.evaluate(ProposedAction::Mutation(&plan)),
-            PolicyDecision::Allow {
-                source: AllowSource::Yolo
-            },
-            "yolo consults no rule"
-        );
+            PolicyDecision::Deny { ref reason, .. } if reason.ends_with("for `secret`")
+        ));
+        // Full access reads past an ask, and past the table that stands in for
+        // one that did not read: that is nobody's deny.
+        for rules in [
+            table(&[("edit", "secret", RuleAction::Ask)]),
+            RuleSet::refusing_everything(),
+        ] {
+            let session = PermissionSession::new(PermissionMode::Yolo).with_rules(rules);
+            assert_eq!(
+                session.evaluate(ProposedAction::Mutation(&plan)),
+                PolicyDecision::Allow {
+                    source: AllowSource::Yolo
+                }
+            );
+        }
         let asking = PermissionSession::new(PermissionMode::Ask).with_rules(table(&[(
             "edit",
             "secret",
@@ -2402,7 +2528,7 @@ mod tests {
     }
 
     #[test]
-    fn a_read_is_free_unless_a_rule_denies_or_asks_in_every_mode_but_full_access() {
+    fn a_read_is_free_unless_a_rule_denies_or_outside_full_access_asks() {
         let rows = [
             ("read", "secrets/*", RuleAction::Deny),
             ("grep", "*", RuleAction::Ask),
@@ -2453,12 +2579,13 @@ mod tests {
             "*",
             RuleAction::Deny,
         )]));
-        assert_eq!(
+        assert!(matches!(
             yolo.evaluate(ProposedAction::Read(&read("read_file", "secrets/key"))),
-            PolicyDecision::Allow {
-                source: AllowSource::Yolo
+            PolicyDecision::Deny {
+                cause: DenyCause::ConfiguredRule,
+                ..
             }
-        );
+        ));
     }
 
     fn tool_call(tool: &'static str, label: &str, arguments: &str) -> ToolCallPlan {
@@ -2568,6 +2695,7 @@ mod tests {
         // (`session_rules::MAX_IDENTITY_BYTES`).
         let long = "x".repeat(3000);
         let mcp = |tail: &str| McpCallPlan {
+            control: None,
             alias: "mcp_s_t".to_string(),
             server: "s".to_string(),
             arguments: crate::output::safe_one_line(&format!(r#"{{"a":"{long}{tail}"}}"#), 2048),

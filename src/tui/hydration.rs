@@ -33,7 +33,7 @@ use crate::session::{
 };
 use crate::tools::question::{decode_answers, SavedAnswer, ASK_USER_QUESTION};
 use crate::tools::row::{reason, End};
-use crate::tools::{LineChanges, Outcome, Registry, Shown};
+use crate::tools::{terminal, LineChanges, Outcome, Registry, Shown};
 
 /// A resumed session, ready to be written.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -259,7 +259,15 @@ fn turn(turn: &HistoryTurn) -> HydratedTurn {
                     .filter_map(|call| {
                         let output = answered.get(call.id.as_str()).copied().unwrap_or("");
                         let shown = match registry.spec(&call.name) {
-                            Some(spec) => spec.shown(&call.input),
+                            // A call about a running command was shown by
+                            // that command's name, which only its result has.
+                            Some(spec) => match terminal::asked_about(spec, &call.input) {
+                                Some(id) => spec.shown(&call.input).of_command(
+                                    terminal::command_in(output)
+                                        .unwrap_or_else(|| terminal::unnamed(&id)),
+                                ),
+                                None => spec.shown(&call.input),
+                            },
                             None if call.name.starts_with("mcp_") => {
                                 crate::tools::mcp::shown_with(&call.name, output)
                             }
@@ -408,6 +416,7 @@ fn outcome(ending: Option<ToolEnding>) -> Outcome {
         Some(ToolEnding::Denied) => Outcome::Denied,
         Some(ToolEnding::Exited { code }) => Outcome::Exited(code),
         Some(ToolEnding::Signalled { signal }) => Outcome::Signalled(signal),
+        Some(ToolEnding::Running) => Outcome::Running,
         Some(ToolEnding::TimedOut) => Outcome::TimedOut,
         Some(ToolEnding::Cancelled) => Outcome::Cancelled,
     }
@@ -874,6 +883,82 @@ mod tests {
             named(&super::turn(&turn)),
             ["result r1", "asked", "start r1"]
         );
+    }
+
+    #[test]
+    fn a_call_about_a_running_command_replays_under_the_commands_name() {
+        let framed = |status: &str| {
+            format!(
+                "<command>npm test &amp;&amp; echo ok</command>\n<cwd>.</cwd>\n{status}\
+                 <stdout>\n</stdout>\n<stderr>\n</stderr>\n"
+            )
+        };
+        let running = framed("<session_id>cmd-1</session_id>\n<running_ms>9</running_ms>\n");
+        let ended = framed("<exit_code>0</exit_code>\n");
+        let came_back = |id: &str, ok: bool, output: &str, ending| TurnStep::ToolResult {
+            images: Vec::new(),
+            call_id: id.to_string(),
+            tool: "terminal".to_string(),
+            ok,
+            output: output.to_string(),
+            ending,
+            lines: None,
+            change: None,
+        };
+        let turn = concluded(
+            "test it",
+            vec![
+                asked(
+                    "",
+                    vec![
+                        call(
+                            "e",
+                            "terminal",
+                            json!({ "action": "exec", "command": "npm test && echo ok" }),
+                        ),
+                        call(
+                            "w",
+                            "terminal",
+                            json!({ "action": "wait", "session_id": "cmd-1" }),
+                        ),
+                        call(
+                            "x",
+                            "terminal",
+                            json!({ "action": "stop", "session_id": "cmd-2" }),
+                        ),
+                    ],
+                ),
+                came_back("e", true, &running, Some(ToolEnding::Running)),
+                came_back("w", true, &ended, Some(ToolEnding::Exited { code: 0 })),
+                came_back("x", false, "terminal knows no running command", None),
+            ],
+            TurnTiming::default(),
+        );
+        let steps = super::turn(&turn).steps;
+        let rows: Vec<(&str, Option<&str>)> = steps
+            .iter()
+            .filter_map(|step| match step {
+                HydratedStep::ToolStart { shown, .. } => {
+                    Some((shown.presentation.done, shown.target.as_deref()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("Ran", Some("npm test && echo ok")),
+                ("Observed", Some("npm test && echo ok")),
+                ("Stopped", Some("session cmd-2")),
+            ]
+        );
+        assert!(steps.iter().any(|step| matches!(
+            step,
+            HydratedStep::ToolResult {
+                outcome: Outcome::Running,
+                ..
+            }
+        )));
     }
 
     #[test]

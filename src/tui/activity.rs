@@ -309,8 +309,19 @@ pub(crate) fn compact_tokens(tokens: u64) -> String {
 ///
 /// Half a cycle lit and half dark, measured in phases so that the blink is the
 /// animation tick's multiple rather than a second clock that drifts against it.
-fn lit(phase: u8) -> bool {
+pub(crate) fn lit(phase: u8) -> bool {
     ((phase % PHASES) / BLINK_PHASES).is_multiple_of(2)
+}
+
+/// The marker in front of something that loads, and the space after it: the
+/// activity row's, blinking with it, two columns when it is dark too
+/// (`appendLoadingMarker`, `src/ui/footer/row_text.zig:289-310@v0.0.21`).
+pub(crate) fn loading_marker(phase: u8, palette: super::theme::Palette) -> String {
+    if lit(phase) {
+        format!("{}{MARKER}{} ", palette.activity(), palette.reset())
+    } else {
+        format!("{DARK} ")
+    }
 }
 
 /// How a duration is said on the row: `5s`, `18m0s`, `1h2m3s` -- leading units
@@ -319,7 +330,7 @@ fn lit(phase: u8) -> bool {
 /// Whole seconds. The phase this row is drawn from moves on every 50 ms, and a
 /// row is repainted whenever its **text** changes, so a finer clock would be a
 /// repaint of the band for a digit nobody reads at that speed.
-fn spoken(elapsed: Duration) -> String {
+pub(crate) fn spoken(elapsed: Duration) -> String {
     let seconds = elapsed.as_secs();
     let (hours, minutes, seconds) = (seconds / 3600, (seconds / 60) % 60, seconds % 60);
     if hours > 0 {
