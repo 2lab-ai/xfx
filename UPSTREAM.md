@@ -113,13 +113,13 @@ Each of these is a decision, not an omission.
    menu, and five classes of owner that may take the alternate screen
    (`AGENTS.md:265-278`, `src/ui/shell_runtime.zig`). xfx's shell appends lines
    to the terminal it was given: it uses the kernel's own canonical mode, never
-   enters raw mode, never takes the alternate screen, and leaves the line
-   discipline byte-identical. The cost is real and is recorded as the deferred
+   takes the alternate screen, and leaves the line discipline byte-identical. It
+   sets two things and puts both back: line editing off for the instant in which
+   it drops what waits before a question, and paste marks while a turn runs, as
+   `fx ask` does (`src/core/cli/decision_line.zig@v0.0.21`). The cost is real and is recorded as the deferred
    `prompt history` row -- no recall, no arrow-key editing, no completion menu.
    The benefit is that scrollback survives, output is pipeable in the parts that
-   are meant to be, and "xfx left your terminal as it found it" is a property
-   with nothing to restore rather than a cleanup path that has to be right on
-   every exit.
+   are meant to be, and there is little to restore on an exit.
 7. **The shell owns six slash commands, not forty.** Upstream registers about
    forty (`src/builtins/commands.zig:414-457`). xfx answers `/help`, `/new`,
    `/clear`, `/model`, `/version`, and `/quit`, and refuses everything else by

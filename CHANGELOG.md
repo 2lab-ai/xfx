@@ -99,6 +99,9 @@ upstream `fx`.** What is and is not implemented lives in
 
 ### Security
 
+- Only a line you type after a permission question shows answers it, in the line
+  shell, `xfx ask` and `xfx goal`. A `y` typed ahead is dropped, and a paste
+  counts as no.
 - A file tool or an MCP call that would change xfx's own settings, approvals, MCP
   servers or your `~/.xfx/AGENTS.md` asks you every time, in full access too and
   whatever your rules allow. A command is not covered.

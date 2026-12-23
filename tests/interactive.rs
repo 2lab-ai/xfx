@@ -19,6 +19,9 @@ use std::fs::{self, OpenOptions};
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
 
 use rustix::process::{Pid, Signal};
 use rustix::termios::{ControlModes, InputModes, LocalModes, OutputModes};
@@ -28,7 +31,9 @@ use support::fake_clipboard::FakeClipboard;
 use support::fake_gateway::{content_only, sent, sse_body, text_delta, FakeGateway, Reply};
 use support::fake_llmux::FakeLlmux;
 use support::profiles;
-use support::pty::{modes, try_modes, wait_state, Pty, Session, TerminalState, Wait};
+use support::pty::{
+    modes, try_modes, wait_state, Pty, Session, TerminalState, Wait, IDLE_POLL, WAIT,
+};
 use support::sandbox::{
     edit_then_finish, edit_then_finish_called, with_notes, Sandbox, TEST_KEY, UNREADABLE_PROVIDER,
 };
@@ -42,6 +47,15 @@ fn start(sandbox: &Sandbox, pty: &Pty, command: Command) -> Session {
     session.wait_for(PROMPT);
     let _ = sandbox;
     session
+}
+
+/// Leaves the line shell, or waits for `xfx ask` to end by itself.
+fn leave(session: &mut Session, shell: bool) -> Option<i32> {
+    if shell {
+        session.quit().code()
+    } else {
+        session.wait_exit().code()
+    }
 }
 
 /// Types `line` and waits for the answer `reply`, received **once more than
@@ -2166,16 +2180,190 @@ fn json_output_on_a_terminal_asks_nobody_unless_the_run_is_in_ask_mode() {
     }
 }
 
+/// A turn in the line shell, or of `xfx ask`, whose model has not answered yet.
+struct HeldTurn {
+    gateway: FakeGateway,
+    sandbox: Sandbox,
+    session: Session,
+    /// Set, the model asks to run `touch marker`.
+    asks: Arc<AtomicBool>,
+    /// Set, the model ends the turn after the command's result.
+    ends: Arc<AtomicBool>,
+    _pty: Pty,
+}
+
+fn a_held_turn(shell: bool) -> HeldTurn {
+    let (question, asks) = Reply::held(Reply::Sse(sse_body(&[
+        support::fake_gateway::tool_call(
+            "exec-0",
+            "terminal",
+            serde_json::json!({ "action": "exec", "command": "touch marker" }),
+        ),
+        support::fake_gateway::finish("tool-calls"),
+    ])));
+    let (answer, ends) = Reply::held(Reply::Sse(content_only(&["MARKER-DONE"])));
+    let gateway = FakeGateway::start(vec![question, answer]);
+    let sandbox = Sandbox::new();
+    let pty = Pty::open();
+    let mut command = sandbox.command_with(&gateway);
+    let session = if shell {
+        let session = start(&sandbox, &pty, command);
+        session.type_line("run it");
+        session
+    } else {
+        command.args(["ask", "--no-save", "run it"]);
+        Session::spawn(&pty, command)
+    };
+    let deadline = Instant::now() + WAIT;
+    while gateway.requests().is_empty() {
+        assert!(Instant::now() < deadline, "the turn made no request");
+        std::thread::sleep(IDLE_POLL);
+    }
+    HeldTurn {
+        gateway,
+        sandbox,
+        session,
+        asks,
+        ends,
+        _pty: pty,
+    }
+}
+
+/// Types `bytes` and waits for the terminal to echo them, `echo` last, so they
+/// are waiting before the question is asked.
+fn type_ahead(session: &Session, bytes: &str, echo: &str) {
+    session.type_bytes(bytes.as_bytes());
+    session.wait_until(&format!("the echo of {bytes:?}"), |text| {
+        text.ends_with(echo)
+    });
+}
+
+#[test]
+fn a_yes_typed_before_the_question_showed_does_not_answer_it() {
+    for shell in [true, false] {
+        for (early, echo) in [("y\n", "y\r\n"), ("y", "y")] {
+            let mut turn = a_held_turn(shell);
+            type_ahead(&turn.session, early, echo);
+            turn.asks.store(true, Ordering::SeqCst);
+            turn.session.wait_for("[n] no");
+            // An empty line is a no: with the "y" kept it would be a yes.
+            turn.session.type_line("");
+            turn.ends.store(true, Ordering::SeqCst);
+            turn.session.wait_for("MARKER-DONE");
+            assert!(
+                !turn.sandbox.workspace.join("marker").exists(),
+                "shell={shell} {early:?}: a line typed before the question approved it"
+            );
+            assert_eq!(leave(&mut turn.session, shell), Some(0));
+        }
+    }
+}
+
+#[test]
+fn a_yes_typed_after_the_question_showed_answers_it_whatever_was_typed_before() {
+    for shell in [true, false] {
+        let mut turn = a_held_turn(shell);
+        type_ahead(&turn.session, "no\n", "no\r\n");
+        turn.asks.store(true, Ordering::SeqCst);
+        turn.session.wait_for("[n] no");
+        turn.session.type_line("y");
+        turn.ends.store(true, Ordering::SeqCst);
+        turn.session.wait_for("MARKER-DONE");
+        assert!(
+            turn.sandbox.workspace.join("marker").exists(),
+            "shell={shell}"
+        );
+        assert_eq!(leave(&mut turn.session, shell), Some(0));
+    }
+}
+
+#[test]
+fn a_paste_never_answers_a_question_wherever_it_starts() {
+    let counts_as_no = "Input from a paste was still arriving, so this counts as no.";
+    for shell in [true, false] {
+        // What the terminal sends before the question, and after it showed: a
+        // paste a terminal marks, one it does not, and one the question lands
+        // in the middle of.
+        for (before, after) in [
+            ("", "\u{1b}[200~y\nsecond line\nthird line\n\u{1b}[201~"),
+            ("", "\u{1b}[200~y\u{1b}[201~\n"),
+            ("", "y\nsecond line\nthird line\n"),
+            ("\u{1b}[200~first line\n", "y\n\u{1b}[201~\n"),
+        ] {
+            let mut turn = a_held_turn(shell);
+            if !before.is_empty() {
+                type_ahead(&turn.session, before, "first line\r\n");
+            }
+            turn.asks.store(true, Ordering::SeqCst);
+            turn.session.wait_for("[n] no");
+            turn.session.type_bytes(after.as_bytes());
+            turn.session.wait_for(counts_as_no);
+            turn.ends.store(true, Ordering::SeqCst);
+            turn.session.wait_for("MARKER-DONE");
+            assert!(
+                !turn.sandbox.workspace.join("marker").exists(),
+                "shell={shell} {before:?} {after:?}: a paste approved it"
+            );
+            // Nor is what is left of it the shell's next prompt.
+            assert_eq!(turn.gateway.requests().len(), 2, "shell={shell} {before:?}");
+            assert_eq!(leave(&mut turn.session, shell), Some(0));
+        }
+    }
+}
+
+#[test]
+fn a_turn_that_ends_in_any_way_leaves_the_terminal_marking_no_paste() {
+    for ending in ["answered", "SIGTERM", "two Ctrl-C"] {
+        let mut turn = a_held_turn(false);
+        turn.session.wait_for(MARK_PASTES);
+        match ending {
+            "SIGTERM" => {
+                let pid = Pid::from_child(&turn.session.child);
+                rustix::process::kill_process(pid, Signal::TERM).expect("send the signal");
+            }
+            "two Ctrl-C" => {
+                turn.session.type_bytes(&[0x03]);
+                turn.session.wait_for("interrupted");
+                turn.session.type_bytes(&[0x03]);
+            }
+            _ => {
+                turn.asks.store(true, Ordering::SeqCst);
+                turn.session.wait_for("[n] no");
+                turn.session.type_line("n");
+                turn.ends.store(true, Ordering::SeqCst);
+            }
+        }
+        let ended = turn.session.wait_exit();
+        match ending {
+            "SIGTERM" => assert_eq!(ended.signal(), Some(Signal::TERM.as_raw()), "{ended:?}"),
+            "two Ctrl-C" => assert_eq!(ended.code(), Some(130), "{ended:?}"),
+            _ => assert_eq!(ended.code(), Some(0), "{ended:?}"),
+        }
+        let text = turn.session.wait_for(LEAVE_PASTES);
+        assert!(
+            text.rfind(LEAVE_PASTES) > text.rfind(MARK_PASTES),
+            "{ending}: {text:?}"
+        );
+    }
+}
+
 /// What xfx writes immediately before every line-mode question: attributes
 /// off, then the scroll region reset with the cursor saved and restored
 /// around it (`DECSTBM` homes the cursor). Whatever another writer left in
 /// force -- a relay, a JSONL stream, an earlier turn -- is cleared there.
 const QUESTION_RESET: &str = "\u{1b}[0m\u{1b}7\u{1b}[r\u{1b}8";
 
-/// No control reached the terminal in `text` but xfx's own reset before each
-/// question, and that reset sits right before the question.
+/// What asks the terminal to mark a paste while a turn runs, and to stop.
+const MARK_PASTES: &str = "\u{1b}[?2004h";
+const LEAVE_PASTES: &str = "\u{1b}[?2004l";
+
+/// No control reached the terminal in `text` but xfx's own: what asks it to mark
+/// a paste, and the reset before each question, right before it.
 fn assert_no_foreign_control(text: &str) {
-    let foreign = text.replace(QUESTION_RESET, "");
+    let foreign = text
+        .replace(QUESTION_RESET, "")
+        .replace(MARK_PASTES, "")
+        .replace(LEAVE_PASTES, "");
     for (character, name) in [
         ('\u{1b}', "an ESC"),
         ('\u{9b}', "the C1 CSI"),

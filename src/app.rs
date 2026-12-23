@@ -640,6 +640,9 @@ async fn run_ask(
     } else {
         permission_session(mode, rules)
     };
+    let _marks = permissions
+        .has_prompter()
+        .then(crate::permission::decision_line::mark_pastes);
     // The prompt has to state the scope it is actually selling. When this turn
     // is being recorded, an "always" answer outlives the process and will be
     // reused by any later `ask --resume-id <id>`, so the id goes into the
@@ -972,6 +975,7 @@ fn watch_for_interrupt(cancel: CancelToken) {
         if cancel.is_cancelled() {
             // Asked twice. The first request is still being honored somewhere;
             // the user has decided not to wait for it.
+            crate::permission::decision_line::leave_paste_marks();
             std::process::exit(INTERRUPTED_EXIT_CODE);
         }
         cancel.cancel();

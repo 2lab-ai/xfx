@@ -19,7 +19,7 @@
 //! out loud (`vercel-labs/fx@580a0c5d src/core/permissions/permission_gate.zig:72-107`).
 
 use std::fmt;
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, IsTerminal};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 
@@ -1124,28 +1124,23 @@ fn spelled_for_the_terminal(text: &str, double_backslashes: bool) -> String {
 
 impl ApprovalPrompter for TtyPrompter {
     fn request(&mut self, request: &ApprovalRequest) -> io::Result<ApprovalAnswer> {
-        let mut stderr = io::stderr();
         let question = Self::question(request);
         loop {
-            stderr.write_all(question.as_bytes())?;
-            stderr.flush()?;
-
-            let mut answer = String::new();
-            // Zero bytes means the terminal went away mid-question. Treating
-            // that as "no answer" rather than as an empty answer keeps the loop
-            // from spinning on a closed stdin.
-            if io::stdin().read_line(&mut answer)? == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "the terminal closed before answering",
-                ));
-            }
-            match answer.trim().to_ascii_lowercase().as_str() {
-                "y" | "yes" => return Ok(ApprovalAnswer::Once),
-                "a" | "always" => return Ok(ApprovalAnswer::Always),
+            // Only what was typed after the question showed, and no paste.
+            let Some(answer) = super::decision_line::ask(&question)? else {
+                return Ok(ApprovalAnswer::Deny);
+            };
+            let yes = match answer.trim().to_ascii_lowercase().as_str() {
+                "y" | "yes" => ApprovalAnswer::Once,
+                "a" | "always" => ApprovalAnswer::Always,
                 "n" | "no" | "" => return Ok(ApprovalAnswer::Deny),
                 _ => continue,
-            }
+            };
+            return Ok(if super::decision_line::followed() {
+                ApprovalAnswer::Deny
+            } else {
+                yes
+            });
         }
     }
 }
