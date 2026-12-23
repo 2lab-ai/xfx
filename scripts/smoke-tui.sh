@@ -3588,6 +3588,20 @@ class Trial:
             timeout=timeout,
         )
 
+    def wait_for_answer(self, needle):
+        """`needle`, the answer, and then the end of the turn that wrote it.
+
+        An answer shows while it is being written, and a key typed under a turn
+        that still runs is another key: a prompt is a steer, and Ctrl-D leaves
+        nothing.
+        """
+        self.wait_for(needle)
+        return self.wait_until(
+            "the turn that said %r to be over" % needle,
+            lambda text: not text.rpartition("\x1b]7501;state=")[2].startswith("working")
+            and wire_ends_on_a_frame(self),
+        )
+
     def wait_until(self, what, ready, timeout=pty.WAIT):
         return self.session.wait_until(what, ready, timeout=timeout)
 
@@ -3717,7 +3731,7 @@ def discriminate(run, trial, fixture, marker, label="discriminator", prompt=None
     and a screen can be blank.
     """
     trial.send((prompt or ("say " + run.nonce)) + "\r")
-    trial.wait_for(marker)
+    trial.wait_for_answer(marker)
     sent = fixture.bodies()
     run.require(
         any(run.nonce in body for body in sent),
@@ -5008,7 +5022,7 @@ def recovered_discriminate(run, trial, fixture, marker, after, label, prompt=Non
     screen not blank -- is unchanged.
     """
     trial.send((prompt or ("say " + run.nonce)) + "\r")
-    trial.wait_for(marker)
+    trial.wait_for_answer(marker)
     sent = fixture.bodies()
     run.require(
         any(run.nonce in body for body in sent),
@@ -5368,7 +5382,7 @@ def scenario_3e(run):
         lambda _t: bytes(control.session.captured).find(FRAME_END_BYTES, asked) >= 0,
     )
     control.send(b"1")
-    control.wait_for(marker)
+    control.wait_for_answer(marker)
     run.require(
         any(run.nonce in body for body in control_fixture.bodies()),
         "control: the nonce this run minted is in the request xfx sent",
@@ -5494,7 +5508,7 @@ def scenario_3e(run):
 
     # -- still answerable, and the session goes on --------------------------
     trial.send(b"1")
-    trial.wait_for(marker)
+    trial.wait_for_answer(marker)
     run.require(ALTERNATE_LEAVE in trial.text(), "recovery: the answer gave the plane back")
     run.require(read(trial.notes) == after + "\n", "recovery: `1` let the edit through")
     trial.wait_until(
@@ -5857,6 +5871,7 @@ def scenario_3g(run):
         "(gone %.2fs after the second Escape, deadline %.1fs)" % (lived, IGNORED_STOP_DEADLINE),
     )
     trial.send("next " + run.nonce + "\r")
+    trial.wait_for_answer(marker)
     grid = on_the_grid(trial, marker, "the answer after the stopped command")
     grid = trial.grid("after-the-stop")
     bodies = fixture.bodies()
@@ -6269,7 +6284,7 @@ def scenario_7(run):
     )
 
     trial.send(b"\x0d")
-    trial.wait_for(marker)
+    trial.wait_for_answer(marker)
     run.require(fixture.request_count() == 1, "one paste became exactly one prompt")
     # The **last** user message: a request carries the conversation's history,
     # so a comparison against the whole of it would be a claim about the
@@ -6534,6 +6549,7 @@ def scenario_8(run):
         "the nonce this run minted is in the request the Escapes stopped",
     )
     escaped.send("after " + run.nonce + "\r")
+    escaped.wait_for_answer(after_escape)
     on_the_grid(escaped, after_escape, "the next prompt's answer after the cancel")
     run.require(
         escape_fixture.request_count() == 2
@@ -6796,7 +6812,7 @@ def scenario_9(run):
         "up %.1fs, %r after it" % (before, waited, after),
     )
     answered.set()
-    frozen.wait_for(marker)
+    frozen.wait_for_answer(marker)
     run.require(
         any(run.nonce in body for body in fixture.bodies()),
         "the nonce reached the provider in the request xfx sent",
@@ -6867,7 +6883,7 @@ def scenario_10(run):
     )
     run.require(not grid.unknown, "xfx emitted only the sequences it declares: %r" % grid.unknown)
     yes.send(b"1")
-    yes.wait_for(marker)
+    yes.wait_for_answer(marker)
     run.require(read(yes.notes) == "beta\n", "`1` let the edit through")
     run.require(
         any(run.nonce in body for body in fixture.bodies()),
@@ -6891,7 +6907,7 @@ def scenario_10(run):
     # `2`: yes, and stop asking for this file.
     fixture, always = ask("answer-always")
     always.send(b"2")
-    always.wait_for(marker)
+    always.wait_for_answer(marker)
     run.require(read(always.notes) == "beta\n", "`2` let the edit through as well")
     always.send(b"\x04")
     always.session.wait_exit()
@@ -6900,7 +6916,7 @@ def scenario_10(run):
     # `3`: no.
     fixture, no = ask("answer-no")
     no.send(b"3")
-    no.wait_for(marker)
+    no.wait_for_answer(marker)
     run.require(read(no.notes) == "alpha\n", "`3` left the file alone")
     grid = no.grid("refused")
     run.require(
@@ -6924,7 +6940,7 @@ def scenario_10(run):
     arrows.wait_until("the marker to move to the third choice", lambda _t: caret_on(arrows, DONT_APPLY))
     arrows.grid("caret")
     arrows.send(b"\r")
-    arrows.wait_for(marker)
+    arrows.wait_for_answer(marker)
     run.require(read(arrows.notes) == "alpha\n", "the arrows chose, and Enter took the choice")
     arrows.send(b"\x04")
     arrows.session.wait_exit()
@@ -6963,7 +6979,7 @@ def scenario_10(run):
     # running answer.
     fixture, cancelled = ask("answer-ctrl-c")
     cancelled.send(b"\x03")
-    cancelled.wait_for(marker)
+    cancelled.wait_for_answer(marker)
     run.require(read(cancelled.notes) == "alpha\n", "Ctrl-C refused the call")
     grid = cancelled.grid("refused-by-ctrl-c")
     run.require(
@@ -7077,7 +7093,7 @@ def scenario_10b(run):
     run.require(read(trial.notes) == "alpha\n", "the edit ran before it was approved")
 
     trial.send(b"1")
-    trial.wait_for(marker)
+    trial.wait_for_answer(marker)
     run.require(
         read(trial.notes) == "beta\n",
         "the answer reached the runtime past the prompt the session had sent it",
@@ -7138,6 +7154,7 @@ def scenario_10b(run):
     over.send(first + "\r")
     over.wait_for("FIRST-TURN-RUNNING")
     over.send("second\r")
+    over.wait_for_answer(steered_marker)
     grid = on_the_grid(over, steered_marker, "the steered turn's own answer")
     grid = over.grid("steered")
     run.require(
@@ -9015,6 +9032,7 @@ def scenario_17b(run):
     )
     second_prompt = "second " + run.nonce
     resumed.send(second_prompt + "\r")
+    resumed.wait_for_answer(second_marker)
     on_the_grid(resumed, second_marker, "the resumed session's own answer")
     run.require(
         fixture.request_count() == 2
@@ -9775,7 +9793,7 @@ def scenario_20(run):
     )
 
     trial.send(b"1")
-    trial.wait_for(marker)
+    trial.wait_for_answer(marker)
     # A `require` rather than a wait, so a session that answers the question and
     # never gives the plane back fails on a named claim instead of on a timeout
     # whose message is about the harness.
@@ -9882,7 +9900,7 @@ def scenario_20(run):
     )
 
     trial.send(b"1")
-    trial.wait_for(written_marker)
+    trial.wait_for_answer(written_marker)
     run.require(
         read(trial.notes) == written,
         "`1` did not let the write through: %r" % read(trial.notes)[:60],
@@ -9987,7 +10005,7 @@ def scenario_20(run):
         )
 
     trial.send(b"1")
-    trial.wait_for(spelled_marker)
+    trial.wait_for_answer(spelled_marker)
     run.require(
         read(trial.notes) == spelled,
         "`1` did not let the collision write through: %r" % read(trial.notes)[:60],
@@ -10076,7 +10094,7 @@ def scenario_20(run):
     )
 
     trial.send(b"1")
-    trial.wait_for(control_marker)
+    trial.wait_for_answer(control_marker)
     run.require(
         read(trial.notes) == "\x1b" * 161,
         "`1` did not let the control write through",
@@ -10709,6 +10727,7 @@ def scenario_23(run):
     )
     trial.send(b"\r")
 
+    trial.wait_for_answer(marker)
     grid = on_the_grid(trial, marker, "the turn to carry on past the answered batch")
     grid = trial.grid("answered")
     carried = carried_results(fixture, "call-0")
@@ -10811,6 +10830,7 @@ def scenario_23b(run):
     )
     after = run.nonce + "-AFTER"
     trial.send("now say it " + after + "\r")
+    trial.wait_for_answer(marker)
     grid = on_the_grid(trial, marker, "the fresh turn after the cancelled question")
     grid = trial.grid("next-turn")
     run.require(
@@ -10849,6 +10869,7 @@ def scenario_23b(run):
     answered.send("go on then " + run.nonce + "\r")
     on_the_grid(answered, "Proceed?", "the question the answered run takes")
     answered.send(b"1")
+    answered.wait_for_answer(answered_marker)
     on_the_grid(answered, answered_marker, "the answered turn to reach its conclusion")
     answered.grid("answered")
     written = os.path.join(answered.workspace, fixtures.QUESTION_FOLLOWER_PATH)
@@ -10902,6 +10923,7 @@ def scenario_23b(run):
     # rather than at any absence above.
     after = run.nonce + "-AFTER"
     stopped.send("now say it " + after + "\r")
+    stopped.wait_for_answer(stopped_marker)
     grid = on_the_grid(stopped, stopped_marker, "the fresh turn after the interrupt")
     grid = stopped.grid("after-interrupt")
     run.require(
@@ -10969,6 +10991,7 @@ def scenario_24(run):
     )
     trial.grid("disclosed")
     trial.send(b"1")
+    trial.wait_for_answer(marker)
     on_the_grid(trial, marker, "the turn to carry on past the granted call")
     run.require(
         carried_results(fixture, "call-0") != [],
@@ -11009,6 +11032,7 @@ def scenario_24(run):
     resized.grid("revoked")
     on_the_grid(resized, ALWAYS_WORDING, "the repaint on the new screen")
     resized.send(b"1")
+    resized.wait_for_answer(marker)
     on_the_grid(resized, marker, "the turn to carry on once the frame had landed")
     run.require(
         read(resized.notes) == "beta\n",
@@ -11110,6 +11134,7 @@ def scenario_25(run):
     run.require(during.is_raw(), "the terminal is raw while a draft has the keys")
 
     allowed.send(b"\r")
+    allowed.wait_for_answer(marker)
     on_the_grid(allowed, marker, "the turn to carry on past the amended approval")
     # **The transcript, not the draft.** The draft row came down with the panel;
     # what has to survive is the sentence the model was really told, written when
@@ -11190,6 +11215,7 @@ def scenario_25(run):
     run.require(refused.modes().is_raw(), "the terminal is raw while the deny draft has the keys")
 
     refused.send(b"\r")
+    refused.wait_for_answer(marker)
     on_the_grid(refused, marker, "the turn to carry on past the amended refusal")
     on_the_grid(
         refused,
@@ -11250,6 +11276,7 @@ def scenario_25(run):
     )
     cancelled.grid("filled")
     cancelled.send(b"\x03")
+    cancelled.wait_for_answer(marker)
     grid = on_the_grid(cancelled, marker, "the turn to go on past the call Ctrl-C refused")
     grid = cancelled.grid("after-ctrl-c")
     run.require(
@@ -11567,6 +11594,7 @@ def scenario_26(run):
     )
 
     trial.send(b"3")  # deny
+    trial.wait_for_answer(edit_marker)
     grid = on_the_grid(trial, edit_marker, "the turn's own marker past the refused call")
     # The marker lands while the turn still owns the band, and on a floating
     # band its line can sit where the activity row was until the next frame
@@ -11792,6 +11820,7 @@ def scenario_26b(run):
     )
 
     trial.send(b"3")  # deny
+    trial.wait_for_answer(finish_marker)
     grid = on_the_grid(trial, finish_marker, "the turn's own marker past the refused call")
     # The marker alone is not proof the band has finished settling back down --
     # it arrives while the turn can still own the document's last row
@@ -12354,41 +12383,20 @@ def scenario_27(run):
     run.require(locked.session.wait_exit() == ("exited", 0), "the locked session left at 0")
     locked_fixture.stop()
 
-    # --- a report while the rest of the answer is still inside xfx -----------
+    # --- a report while a line is still being written ------------------------
     #
-    # Head and tail are in **one** `text-delta`, which is what makes the pending
-    # text a fact rather than a name: the fixture writes that event in a single
-    # chunk and only then holds the stream open, so a screen showing the head
-    # is a session that has already parsed the whole event -- and the tail it is
-    # not showing is held by the product, not by the producer. Which of the
-    # product's own buffers holds it is not readable from a screen; the pacer's
-    # timing has its own proof in `src/tui/pacer.rs`'s unit tests, and
-    # `8-streaming-render` makes the same release claim about the same shape --
-    # in paragraphs, each ended by a blank line, because a prose line is shown
-    # only once the presenter has seen what follows it (`3efe232`).
-    #
-    # **Restated for the plain answer** (`3efe232`): the claim used to be that
-    # the head was re-tinted in place and the tail painted in the light body
-    # grey. Prose has no palette colour now, so the head and the tail are each
-    # asserted **plain** -- which no palette can tell apart -- and the two
-    # palette halves of the claim move to the rows that carry one: what is
-    # already on the screen (the card's rail and the welcome line) is re-tinted
-    # while the tail is still inside the product, and xfx's own line written
-    # **after** the report -- the cancelled line the interrupt leaves
-    # (`receipts/f4`), its `▪` in the warning grey and its word in the body
-    # grey (`src/tui/shell.rs`'s `cancelled_line`) -- is in the light palette's,
-    # the palette now in force. It used to be a `stopping the turn` notice in
-    # the notice grey; the claim is the same, read on fx's line.
+    # A stream held open inside a line, in a code span nothing has closed: the
+    # line is on the screen, its words plain and its code in the body grey
+    # (`5e32bce2`), and none of it is in the document yet. The report must move
+    # it with the rows that are, and so must xfx's own line written **after**
+    # the report -- the cancelled line the interrupt leaves (`receipts/f4`), its
+    # `▪` in the warning grey and its word in the body grey
+    # (`src/tui/shell.rs`'s `cancelled_line`), in the palette now in force.
     head, tail = run.marker("head"), run.marker("tail")
-    paced = (
-        head
-        + "\n\n"
-        + "".join(("xx " * 33).rstrip() + "\n\n" for _ in range(3))
-        + tail
-        + "\n\n"
-    )
     pending_fixture = start_fixture(
-        run, [fixtures.hang(fixtures.text_delta("a", paced))], name="pending"
+        run,
+        [fixtures.hang(fixtures.text_delta("a", head + "\n\n" + tail + " and `half of a co"))],
+        name="pending",
     )
     pending = run.trial("pending-stream", gateway=pending_fixture, answer_probes=False)
     pending.wait_for(pty.THEME_PROBE)
@@ -12396,35 +12404,30 @@ def scenario_27(run):
     pending.settled()
     from_a_known_composer(run, pending, "pending-stream")
     pending.send("stream " + run.nonce + "\r")
-    pending.wait_for(head)
+    on_the_grid(pending, tail + " and half of a co", "the line that has not ended")
+    holding = pending.grid("stream-dark")
     run.require(
-        tail not in pending.text(),
-        "the head of the delta was on the screen and its tail had not been written at all",
-    )
-    holding = pending.grid("stream-dark-head")
-    run.require(
-        plain_marker(holding, head),
-        "what is already released carries no palette colour (%r)" % cell_attribute(holding, head),
+        plain_marker(holding, head) and plain_marker(holding, tail),
+        "what the answer says carries no palette colour (%r / %r)"
+        % (cell_attribute(holding, head), cell_attribute(holding, tail)),
     )
     run.require(
-        set(rail_attributes(holding)) == {RETINT_DARK_BODY},
-        "and the card above it is in the dark body grey (%r)" % rail_attributes(holding),
+        set(rail_attributes(holding)) == {RETINT_DARK_BODY}
+        and cell_attribute(holding, "half of a co") == RETINT_DARK_BODY,
+        "and the card above it and the code in it are in the dark body grey (%r / %r)"
+        % (rail_attributes(holding), cell_attribute(holding, "half of a co")),
     )
 
     pending.send(WENT_LIGHT)
     pending.wait_until(
         "what is on the screen to be recoloured mid-stream",
-        lambda _t: set(rail_attributes(pending.peek())) == {RETINT_LIGHT_BODY},
+        lambda _t: set(rail_attributes(pending.peek())) == {RETINT_LIGHT_BODY}
+        and cell_attribute(pending.peek(), "half of a co") == RETINT_LIGHT_BODY,
     )
-    run.require(
-        tail not in pending.text(),
-        "the tail was still inside the product when the screen was re-tinted",
-    )
-    pending.wait_for(tail)
-    final = pending.grid("stream-final")
+    final = pending.grid("stream-light")
     run.require(
         plain_marker(final, head) and plain_marker(final, tail),
-        "the head and the tail released after the report are both plain (%r / %r)"
+        "the answer is plain after the report too (%r / %r)"
         % (cell_attribute(final, head), cell_attribute(final, tail)),
     )
     run.require(
@@ -12433,8 +12436,7 @@ def scenario_27(run):
     )
     run.require(
         final.text().count(tail) == 1,
-        "the fixture's own end marker is on the screen exactly once (%d)"
-        % final.text().count(tail),
+        "the unfinished line is on the screen exactly once (%d)" % final.text().count(tail),
     )
     run.require(
         any(run.nonce in body for body in pending_fixture.bodies()),

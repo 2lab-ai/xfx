@@ -1545,37 +1545,13 @@ impl Band {
         // rows a row above where the next diff believes they are, for the rest
         // of the session.
         self.target.clone_from(&self.shadow);
-        // Never more rows than this append adds: `room` is a promise about
-        // new rows, and a settled row is never placed by it.
-        let room = room.min(u16::try_from(scroll.min(rows.len())).unwrap_or(u16::MAX));
-        let anchor = geometry.band_top().saturating_sub(room);
-        // The new rows the band has already drawn where they go: the line that
-        // was still being written until now (`super::shell::Shell`'s
-        // `partial`). Such a row is neither erased nor written again, on the
-        // facts a settled row is reused on, below. A blank one is.
-        let in_place = !self.damaged
-            && self.painted_on == Some((geometry.rows, geometry.cols))
-            && self.painted == Some(anchor)
-            && scroll <= rows.len();
-        let drawn: Vec<bool> = (0..room)
-            .map(|index| {
-                let row = &rows[rows.len() - scroll.min(rows.len()) + usize::from(index)];
-                in_place
-                    && !row.is_empty()
-                    && self
-                        .target
-                        .row_holds(anchor + index, row, geometry, &mut self.scratch)
-            })
-            .collect();
         // Before anything scrolls. The rows a shrinking band gave back are at
         // the numbers they were painted at only until the first linefeed of
         // this append moves the whole screen up, and a stale composer row that
         // scrolled into the document is a row nothing will ever repaint.
-        for line in self.released_rows(geometry) {
-            let index = usize::from(line.saturating_sub(anchor));
-            if !drawn.get(index).is_some_and(|&drawn| drawn) {
-                cup(&mut self.buffer, line, 1);
-                self.buffer.extend_from_slice(ERASE_LINE.as_bytes());
+        self.release(geometry);
+        if let Some(top) = self.painted {
+            for line in top..geometry.band_top() {
                 self.target.erase_row(line);
             }
         }
@@ -1586,6 +1562,10 @@ impl Band {
                 check::Script::new(geometry),
             );
         }
+        // Never more rows than this append adds: `room` is a promise about
+        // new rows, and a settled row is never placed by it.
+        let room = room.min(u16::try_from(scroll.min(rows.len())).unwrap_or(u16::MAX));
+        let anchor = geometry.band_top().saturating_sub(room);
         // Everything above the band's top row is the document; the band's own
         // rows belong to `render`, and nothing here may write at or below it --
         // the activity row included, which is why this is the band's top rather
@@ -1701,10 +1681,8 @@ impl Band {
                     geometry.band_top().saturating_sub(1)
                 }
             };
-            if !drawn.get(index).is_some_and(|&drawn| drawn) {
-                place(&mut self.buffer, line, row, geometry);
-                self.target.place_row(line, row, geometry);
-            }
+            place(&mut self.buffer, line, row, geometry);
+            self.target.place_row(line, row, geometry);
             self.target
                 .record(line, kind(settled + index), redraw(settled + index));
         }
@@ -2188,15 +2166,13 @@ impl Band {
     /// which is what [`Self::top`] keeps true, and what makes the failure a
     /// repaint rather than a document permanently holding a dead composer row.
     fn release(&mut self, geometry: &Geometry) {
-        for line in self.released_rows(geometry) {
+        let Some(top) = self.painted else {
+            return;
+        };
+        for line in top..geometry.band_top() {
             cup(&mut self.buffer, line, 1);
             self.buffer.extend_from_slice(ERASE_LINE.as_bytes());
         }
-    }
-
-    /// The rows [`Self::release`] gives back.
-    fn released_rows(&self, geometry: &Geometry) -> std::ops::Range<u16> {
-        self.painted.map_or(0..0, |top| top..geometry.band_top())
     }
 
     /// The topmost row this band has begun writing on, given where its top row
@@ -2766,9 +2742,7 @@ impl Band {
             .map_err(Emit::rejected)?;
         let (appended, footprint, script) =
             self.render_append_recorded(scroll, rows, recorded, geometry, room);
-        // Rows the band had drawn where they go write nothing, and are the
-        // document's from here on all the same.
-        if appended.is_empty() && rows.is_empty() {
+        if appended.is_empty() {
             return Ok(());
         }
         #[cfg(test)]
@@ -2811,9 +2785,7 @@ impl Band {
             &mut self.replays,
         )
         .map_err(Emit::rejected)?;
-        if !appended.is_empty() {
-            out.emit(&appended)?;
-        }
+        out.emit(&appended)?;
         // The release rode along at the head of those bytes, so the same rule
         // applies: delivered, and only then is the band's top its divider.
         std::mem::swap(&mut self.shadow, &mut self.target);

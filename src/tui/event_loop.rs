@@ -10887,29 +10887,6 @@ mod tests {
     }
 
     #[test]
-    fn a_line_that_ends_is_not_written_again() {
-        // Its cells are on the screen where the document has it now. Under a
-        // short document, and on a screen the answer has filled.
-        for before in [0, 30] {
-            let mut streamed = Streamed::new(24, 80);
-            streamed.stream(&"row\n\n".repeat(before), usize::MAX);
-            streamed.stream("One **whole line** of words\n", 5);
-            streamed.out.written.clear();
-            streamed.terminal.fed = 0;
-            streamed.stream("\n", 5);
-            assert!(!streamed.shell.holds_answer(), "still held");
-            streamed.stream("next", 5);
-            let written = String::from_utf8_lossy(&streamed.out.written).into_owned();
-            assert!(!written.contains("whole line"), "{before}: {written:?}");
-            let kept = streamed.screen();
-            assert!(
-                kept.iter().any(|row| row == "  One whole line of words"),
-                "{kept:#?}"
-            );
-        }
-    }
-
-    #[test]
     fn a_count_that_moved_with_text_waiting_for_its_frame_waits_with_it() {
         let mut streamed = Streamed::new(24, 80);
         streamed.stream("some words of an answer ", 5);
