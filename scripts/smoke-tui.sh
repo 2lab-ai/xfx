@@ -3831,8 +3831,9 @@ ACTIVITY_ROW = re.compile(
 # The dim row a cleanly ended turn writes under its answer (`3efe232`,
 # `shell.rs`'s `Tally::line`): two columns in, the elapsed time as
 # `formatDurationCompact` says it, and the token counts once either is non-zero.
+# What the turn did leads it (`Explored 1 file · `, `1 file changed +1 -1 · `).
 SUMMARY_ROW = re.compile(
-    r"^  (?:\d+s|\d+m \d+s|\d+h \d{2}m)(?: \(\u2191\d+(?:\.\d)?k? \u2193\d+(?:\.\d)?k?\))?$"
+    r"^  (?:(?:Explored \d+|Ran \d+|\d+ files? changed) .*\S \u00b7 )?(?:\d+s|\d+m \d+s|\d+h \d{2}m)(?: \(\u2191\d+(?:\.\d)?k? \u2193\d+(?:\.\d)?k?\))?$"
 )
 
 
@@ -6942,7 +6943,7 @@ def scenario_10(run):
     escaped.grid("escaped")
     run.require(read(escaped.notes) == "alpha\n", "Esc refused the call")
     run.require(
-        grid.find("● Cancelled notes.txt") is not None
+        grid.find("└ Cancelled notes.txt") is not None
         and grid.find("▪ Cancelled notes.txt · What can xfx do differently?") is not None,
         "the call's row and the turn's cancelled line say the turn was stopped: %r" % grid.text(),
     )

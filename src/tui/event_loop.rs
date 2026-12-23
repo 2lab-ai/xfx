@@ -77,10 +77,11 @@ use super::deliver::{Counted, Emit, RawTty, Sink, Stalled};
 use super::frame::{
     Band, Built, Collapse, Recorded, Retint, BEGIN_FRAME, END_FRAME, END_FRAME_HIDDEN,
 };
+use super::layout::{self, Geometry};
 use super::render_request::Reason;
 use super::shell::{Resize, Shell};
 use super::signals::{self, Held, Wakeup};
-use super::transcript::Landed;
+use super::transcript::{Append, Landed};
 use super::worker::{self, Worker};
 
 /// The fixed tick. A turn that nothing woke still comes round this often, which
@@ -2415,6 +2416,98 @@ fn commit_recolour(
     Ok(true)
 }
 
+/// Writes one append under a document `document` rows tall, on a band solved
+/// as `geometry`, and answers how far down the screen the document reaches
+/// then.
+fn write_append(
+    band: &mut Band,
+    out: &mut impl Sink,
+    append: &Append,
+    geometry: &Geometry,
+    document: u32,
+) -> Result<u32, Emit> {
+    let before = geometry.floated(document);
+    let reached = document.saturating_add(u32::try_from(append.scroll).unwrap_or(u32::MAX));
+    let after = geometry.floated(reached);
+    let room = after.band_top().saturating_sub(before.band_top());
+    band.append_floating(
+        out,
+        append.scroll,
+        &append.rows,
+        Recorded {
+            kinds: &append.kinds,
+            redraws: &append.redraws,
+        },
+        &after,
+        room,
+    )?;
+    // **On the screen, not in the transcript.** Under a band that is already
+    // on the bottom row the rows past `room` scrolled the screen, and what
+    // they carried off the top is the terminal's scrollback now: the document
+    // ends on the row above the band, whatever the append's own count says.
+    // Counting those rows as still on it is how a band that later shrinks -- a
+    // question answered, a menu closed -- floats back down by them and leaves
+    // blank rows over the turn's own.
+    let reached = reached.min(u32::from(after.content_bottom));
+    if append.release == 0 {
+        return Ok(reached);
+    }
+    // A block that shrank wrote its old rows blank, and they are the band's
+    // again: the document ends above them.
+    let released = u16::try_from(append.release).unwrap_or(u16::MAX);
+    band.document_released(released);
+    Ok(reached.saturating_sub(u32::from(released)))
+}
+
+/// Writes the open block's next rewrite when it only gives rows back and the
+/// band is about to grow over the document: under a band of the smallest size,
+/// since the one on the screen still sits right below those rows. Anything
+/// else at the front of the queue is left for [`commit_document`]'s own turn.
+fn take_back_before_carry(
+    shell: &mut Shell,
+    band: &mut Band,
+    out: &mut impl Sink,
+) -> Result<(), Emit> {
+    if !band.owes_carry(&shell.geometry) {
+        return Ok(());
+    }
+    let document = shell.document_rows();
+    let Some(small) = layout::solve(shell.geometry.rows, shell.geometry.cols, 1)
+        .map(|small| small.floated(document))
+        .filter(|small| u32::from(small.band_top()) == document.saturating_add(1))
+    else {
+        return Ok(());
+    };
+    loop {
+        // Not asked about an operation that writes nothing, which is done.
+        let mut asked = false;
+        let mut reached = document;
+        let offered = shell.emit_document_front(|append| {
+            asked = true;
+            if append.release == 0 || append.scroll > 0 || append.takes_back() {
+                return Landed::None(None);
+            }
+            match write_append(band, out, append, &small, document) {
+                Ok(rows) => {
+                    reached = rows;
+                    Landed::All
+                }
+                Err(emit @ Emit::Partial { .. }) => Landed::Prefix(Some(emit)),
+                Err(emit) => Landed::None(Some(emit)),
+            }
+        });
+        match offered {
+            Some(Ok(())) if !asked => {}
+            Some(Ok(())) => {
+                shell.document_landed(reached);
+                return Ok(());
+            }
+            Some(Err(Some(emit))) => return Err(emit),
+            Some(Err(None)) | None => return Ok(()),
+        }
+    }
+}
+
 /// What the **document** is owed: the rows a growing band pushed up, and the
 /// appends the session has not written yet.
 ///
@@ -2452,6 +2545,15 @@ fn commit_document(
                 }
             }
         }
+    }
+    // Rows the open block gives back go before the carry: a review that opens
+    // takes the row its change had in the tool group, and only then scrolls
+    // the document for what it still needs.
+    if let Err(emit) = take_back_before_carry(shell, band, out) {
+        return match disposed(emit, failures, now) {
+            Some(fatal) => Err(fatal),
+            None => Ok(false),
+        };
     }
     match band.carry_document(out, &shell.geometry) {
         Ok(carried) => shell.document_carried(carried),
@@ -2502,38 +2604,9 @@ fn commit_document(
         if append.takes_back() && u32::try_from(append.release).is_ok_and(|rows| rows > document) {
             return Landed::Kept;
         }
-        let before = geometry.floated(document);
-        let reached = document.saturating_add(u32::try_from(append.scroll).unwrap_or(u32::MAX));
-        let after = geometry.floated(reached);
-        let room = after.band_top().saturating_sub(before.band_top());
-        match band.append_floating(
-            out,
-            append.scroll,
-            &append.rows,
-            Recorded {
-                kinds: &append.kinds,
-                redraws: &append.redraws,
-            },
-            &after,
-            room,
-        ) {
-            Ok(()) => {
-                // **On the screen, not in the transcript.** Under a band that
-                // is already on the bottom row the rows past `room` scrolled
-                // the screen, and what they carried off the top is the
-                // terminal's scrollback now: the document ends on the row
-                // above the band, whatever the append's own count says.
-                // Counting those rows as still on it is how a band that later
-                // shrinks -- a question answered, a menu closed -- floats back
-                // down by them and leaves blank rows over the turn's own.
-                document = reached.min(u32::from(after.content_bottom));
-                // A block that shrank wrote its old rows blank, and they are
-                // the band's again: the document ends above them.
-                if append.release > 0 {
-                    let released = u16::try_from(append.release).unwrap_or(u16::MAX);
-                    document = document.saturating_sub(u32::from(released));
-                    band.document_released(released);
-                }
+        match write_append(band, out, append, &geometry, document) {
+            Ok(reached) => {
+                document = reached;
                 Landed::All
             }
             Err(emit) => {
@@ -7049,6 +7122,52 @@ mod tests {
                 assert_eq!(on_screen(&band, row, "Path not found"), Some(247));
             }
         }
+    }
+
+    #[test]
+    fn a_review_takes_the_rows_its_changes_group_gave_up_before_it_scrolls_the_document() {
+        // `fx-toolgroup-24x120-edit-ask`: the change's own row goes when its
+        // review opens, and the review ends on the screen's last row. Scrolled
+        // for the taller group, the document lost two rows and left them blank
+        // under the review.
+        let mut shell = shell();
+        let mut band = Band::new();
+        let mut failures = FrameFailures::default();
+        let mut out = screen();
+        let now = Instant::now();
+        a_turn_under_way(&mut shell, &mut band, &mut out, &mut failures, now);
+        shell.apply(UiEvent::Delta(
+            "one\n\ntwo\n\nthree\n\nfour\n\n".to_string(),
+        ));
+        shell.flush_paced();
+        for event in a_call("1", "a.txt") {
+            shell.apply(event);
+        }
+        shell.apply(UiEvent::ToolWritten {
+            call_id: "2".to_string(),
+            shown: crate::tools::mutate::EDIT_FILE.shown(&serde_json::json!({
+                "path": "notes.txt",
+                "old_string": "a",
+                "new_string": "b",
+            })),
+        });
+        tick(&mut shell, &mut band, &mut out, &mut failures, now);
+        assert!(row_on_screen(&band, "\u{2514} Writing an edit for notes.txt").is_some());
+        shell.apply(asked_inline());
+        let written = tick(&mut shell, &mut band, &mut out, &mut failures, now);
+        assert!(row_on_screen(&band, "\u{25cf} Read a.txt").is_some());
+        let grid = band.shadow();
+        let row = |line: u16| -> String {
+            (1..=grid.cols())
+                .filter_map(|column| match grid.cell(line, column) {
+                    Some(super::super::grid::Cell::Lead { grapheme, .. }) => Some(grapheme.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let last = (1..=grid.rows()).rev().find(|&line| !row(line).is_empty());
+        assert_eq!(last, Some(grid.rows()), "{written:?}");
+        assert!(row(grid.rows()).contains("esc cancel"));
     }
 
     #[test]

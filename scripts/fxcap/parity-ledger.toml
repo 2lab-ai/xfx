@@ -1574,7 +1574,7 @@ owner = "V1-CALLS"
 scenarios = ["fulltranscript", "p5-call-row-safe", "p5-mcp-live", "p5-toolgroup-ctrlo", "p5-transcript-tools", "read-failures", "resume-tools", "search-roots", "toolrows"]
 snaps = ["full*", "*ctrl-o*", "ctrlo"]
 fx_row = '^[●▪] \S|^    \S|^  │ '
-xfx_row = '^[●▪│] |^  │ '
+xfx_row = '^[●▪│] |^  │ |^  <wall> \(↑'
 why = "What Ctrl+O has under a call's line: fx sets its arguments, its time and its result four columns in with no rail, writes a failed edit's whole answer on the line itself, and lists a call the model has only named (`Preparing to read a.txt`). xfx has a rail and no time there, says the row's few words on the line with the whole answer under it, and lists a call once it begins. The lines themselves read the same, so where a page holds different ones it starts at another row."
 
 [[cause]]
@@ -1594,7 +1594,7 @@ owner = "V1-QA: a script that calls MCP tools as v0.0.21 names them"
 scenarios = ["p5-mcp-live", "p5-mcp-turn"]
 snaps = ["*"]
 fx_row = '^[●├└] .*(?:calls? failed|Couldn.t (?:run capability_search|use (?:Web|Fixture) to echo))|^  it failed\.$|^  <wall> \(↑'
-xfx_row = '^[●├└] .*(?:[Uu]s(?:ed|ing) (?:an )?MCP tools?|[Ss]earched skills and tools|(?:Us(?:ed|ing)|Cancelled using|Couldn.t use) (?:Web|Fixture) to echo)|^▪ Cancelled using Web to echo · '
+xfx_row = '^[●├└] .*(?:[Uu]s(?:ed|ing) (?:an )?MCP tools?|[Ss]earched skills and tools|(?:Us(?:ed|ing)|Cancelled using|Couldn.t use) (?:Web|Fixture) to echo)|^▪ Cancelled using Web to echo · |^  <wall> \(↑'
 why = "The scripted model calls `capability_search` and then `mcp_web_echo`, which xfx has. fx v0.0.21 reaches both through `toolbox`, so on fx every one of these calls fails and the turn it would have waited on ends."
 fix = "give fx a script of its own, with `toolbox` calls for the same server and tool"
 
