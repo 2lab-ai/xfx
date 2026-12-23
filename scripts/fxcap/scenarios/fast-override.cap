@@ -1,7 +1,6 @@
-# /fast under a process override of the model: the save's report -- a layer
-# above the profile still decides a fresh session's model -- is the line
-# above `* fast: on`, as fx persists before it announces
-# (`applyFastMode`, `session_commands.zig:781-797`).
+# /fast under a process override of the model: the model is this run's choice,
+# so neither it nor its speed is saved, and only the status line says a word
+# (`savesModeChange`, `session_commands.zig:1674-1682@v0.0.21`).
 models models.json
 seed fast-seed-opus.json
 env FX_MODEL=anthropic/claude-opus-5 XFX_MODEL=anthropic/claude-opus-5

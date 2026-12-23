@@ -7004,18 +7004,12 @@ fn every_slash_command_is_answered_by_the_session_rather_than_by_the_model() {
 }
 
 #[test]
-fn alias_is_offered_under_extensions_and_answers_every_form_with_upstreams_notice() {
-    // fx c1db919's `/alias` (`commands.zig:489`, `commandHandleAlias`,
-    // `app_commands.zig:2043-2050`): the popup files it under Extensions after
-    // `/allowlist` and before `/balance`, which `al` finds inside its name as
-    // fx's popup does, and bare, with a name, and with a name and a command it
-    // is one neutral notice -- never a prompt, so the scripted marker is a
-    // reply nobody may see. The frame, and the `/allowlist` and `/balance`
-    // rows but for their gaps, are fx v0.0.20's at 40x120
-    // (`scripts/fxcap/scenarios/alias.cap`, `popup-al`); fx took `/alias` out
-    // in that release, and that row and `/goal`'s are xfx's.
+fn the_retired_names_are_in_no_list_and_setup_says_what_to_use() {
+    // fx v0.0.20 took `/alias` out and v0.0.21 answers `/setup` with where to
+    // go (`scripts/fxcap/scenarios/alias.cap`, `provider.cap`). The rows but
+    // `/goal`'s, which is xfx's own, are fx's.
     let gateway = FakeGateway::start(vec![support::fake_gateway::Reply::Sse(
-        support::fake_gateway::content_only(&["MARKER-AN-ALIAS-WAS-ASKED"]),
+        support::fake_gateway::content_only(&["MARKER-A-RETIRED-NAME-WAS-ASKED"]),
     )]);
     let sandbox = Sandbox::new();
     let pty = Pty::open();
@@ -7025,9 +7019,6 @@ fn alias_is_offered_under_extensions_and_answers_every_form_with_upstreams_notic
     session.wait_for(READY);
 
     session.type_bytes(b"/al");
-    // The whole list, and nothing under it: the two names `al` begins, then
-    // the two it is inside of, the last by its alias. Each column starts six
-    // cells past the widest entry of the one before it.
     menu_on_screen(
         &session,
         (40, 120),
@@ -7035,7 +7026,6 @@ fn alias_is_offered_under_extensions_and_answers_every_form_with_upstreams_notic
             "commands",
             "",
             "  /allowlist      manage trusted commands, tools, and URLs           Security",
-            "  /alias          show alias availability                            Extensions",
             "  /goal           start, inspect, pause, resume or clear a goal      Session",
             "  /balance        show gateway credits balance                       Account",
         ],
@@ -7043,14 +7033,25 @@ fn alias_is_offered_under_extensions_and_answers_every_form_with_upstreams_notic
     );
     session.type_bytes(b"\x15");
 
-    let said = "» aliases: Aliases are not yet configurable.";
-    for (line, times) in [
-        (b"/alias\r".as_slice(), 1),
-        (b"/alias build\r", 2),
-        (b"/alias build zig build\r", 3),
+    for (line, said, times) in [
+        (
+            b"/setup\r".as_slice(),
+            "\u{2717} command: /setup was removed; use /provider",
+            1,
+        ),
+        (
+            b"/setup llmux\r",
+            "\u{2717} command: /setup was removed; use /provider",
+            2,
+        ),
+        (
+            b"/alias\r",
+            "\u{2717} command: Unknown command. Try /help.",
+            1,
+        ),
     ] {
         session.type_bytes(line);
-        session.wait_until(&format!("the notice {times} time(s)"), |text| {
+        session.wait_until(&format!("{said:?} {times} time(s)"), |text| {
             Screen::painted(text, 40, 120).is_some_and(|screen| {
                 (1..=40).filter(|row| screen.row_text(*row) == said).count() == times
             })
@@ -7062,9 +7063,8 @@ fn alias_is_offered_under_extensions_and_answers_every_form_with_upstreams_notic
     assert_eq!(
         gateway.request_count(),
         0,
-        "an /alias line was sent to the provider as a prompt"
+        "a retired name was sent to the provider as a prompt"
     );
-    assert!(!session.settled_text().contains("MARKER-AN-ALIAS-WAS-ASKED"));
 }
 
 #[test]
@@ -8416,7 +8416,7 @@ fn a_tool_a_global_deny_covers_is_left_out_of_the_request_until_allowlist_lets_i
     on_screen(
         &session,
         (40, 120),
-        &["added tool edit: \"*\" (scope=local)"],
+        &["added tool edit: \"*\" (scope=workspace)"],
         &[],
     );
     session.type_bytes(b"again\r");
@@ -11831,7 +11831,7 @@ fn switching_provider_sends_the_next_prompt_only_to_the_new_fixture() {
         "gateway"
     );
 
-    session.type_bytes(b"/setup llmux\r");
+    session.type_bytes(b"/provider llmux\r");
     // The line the switch is *finished* on (`» provider: Switched to llmux
     // with …`): it is sent after the file was written and the configuration
     // re-read from it, so waiting for it is waiting for the reload rather than
@@ -11929,7 +11929,7 @@ fn a_provider_switch_keeps_the_conversation_and_the_next_request_carries_it_in_t
     session.wait_for_answer("MARKER-GATEWAY-READ-IT");
     wait_for_conclusions(&sandbox, 1);
 
-    session.type_bytes(b"/setup llmux\r");
+    session.type_bytes(b"/provider llmux\r");
     session.wait_for("Switched to llmux with");
     session.type_bytes(b"and now?\r");
     session.wait_for_answer("MARKER-THE-DAEMON-ANSWERED");
@@ -12062,7 +12062,7 @@ fn a_switch_off_llmux_sends_its_text_and_calls_and_leaves_the_signed_thinking_be
     session.wait_for_answer("MARKER-THE-DAEMON-READ-IT");
     wait_for_conclusions(&sandbox, 1);
 
-    session.type_bytes(b"/setup gateway\r");
+    session.type_bytes(b"/provider gateway\r");
     session.wait_for("Switched to Vercel AI Gateway with");
     session.type_bytes(b"and now?\r");
     session.wait_for_answer("MARKER-THE-GATEWAY-ANSWERED");
@@ -12150,7 +12150,7 @@ fn after_a_switch_the_context_meter_keeps_the_tokens_against_the_new_providers_w
     wait_for_conclusions(&sandbox, 1);
     on_screen(&session, (24, 120), &["\u{b7} 12k"], &[]);
 
-    session.type_bytes(b"/setup llmux\r");
+    session.type_bytes(b"/provider llmux\r");
     session.wait_for("Switched to llmux with");
     on_screen(&session, (24, 120), &["\u{b7} 12k/200k 6%"], &[]);
     session.type_bytes(&[0x04]);
@@ -12268,7 +12268,7 @@ fn after_a_model_change_on_llmux_no_block_the_earlier_model_signed_is_sent() {
     );
 }
 
-/// A Gateway turn, `/setup llmux`, and a llmux turn that thought before it
+/// A Gateway turn, `/provider llmux`, and a llmux turn that thought before it
 /// called a tool, then an exit: the session the resume tests continue, and
 /// the model llmux was asked in.
 fn a_session_switched_to_llmux(
@@ -12285,7 +12285,7 @@ fn a_session_switched_to_llmux(
     session.type_bytes(b"first question\r");
     session.wait_for_answer("MARKER-GATEWAY-FIRST");
     wait_for_conclusions(sandbox, 1);
-    session.type_bytes(b"/setup llmux\r");
+    session.type_bytes(b"/provider llmux\r");
     session.wait_for("Switched to llmux with");
     session.type_bytes(b"second question\r");
     session.wait_for_answer("MARKER-DAEMON-SECOND");
@@ -12600,7 +12600,7 @@ fn a_prompt_typed_behind_a_provider_switch_is_titled_by_the_provider_switched_to
 
     // Both in one write: the prompt is typed before the band can have heard
     // that the switch was made.
-    session.type_bytes(b"/setup gateway\rfix the renderer after the switch\r");
+    session.type_bytes(b"/provider gateway\rfix the renderer after the switch\r");
     session.wait_for_answer("MARKER-AFTER-THE-SWITCH");
     session.wait_for("\u{1b}]0;Renderer After Switch\u{1b}\\");
     let asked = gateway.title_requests();
@@ -12690,7 +12690,7 @@ fn the_model_menu_lists_the_daemons_models_and_a_choice_is_saved_for_the_next_la
     // Choosing the provider already in force is no switch: upstream's
     // `Already using …` (`app_auth_runtime.zig:1159-1167`), and the profile is
     // not rewritten -- byte for byte -- nor the model the session holds reset.
-    session.type_bytes(b"/setup llmux\r");
+    session.type_bytes(b"/provider llmux\r");
     session.wait_for("Already using llmux.");
     assert_eq!(
         std::fs::read(sandbox.settings_path()).expect("a profile"),
@@ -12724,7 +12724,7 @@ fn the_model_menu_lists_the_daemons_models_and_a_choice_is_saved_for_the_next_la
     // The restart, with a layer above the profile in force. `XFX_MODEL`
     // outranks the file, so the report has to *say so* -- a setup that wrote a
     // model the environment overrides and reported success would be a receipt
-    // for a change with no effect. It starts on the Gateway, so `/setup llmux`
+    // for a change with no effect. It starts on the Gateway, so `/provider llmux`
     // is a real switch rather than the no-op choosing the current provider is.
     let unasked = FakeGateway::start(Vec::new());
     let pty = Pty::open();
@@ -12737,7 +12737,7 @@ fn the_model_menu_lists_the_daemons_models_and_a_choice_is_saved_for_the_next_la
         command
     });
     restarted.wait_for(READY);
-    restarted.type_bytes(b"/setup llmux\r");
+    restarted.type_bytes(b"/provider llmux\r");
     // The caveat lands **before** the selection it is about, so it is read as a
     // qualification of this switch rather than as news about the next thing.
     restarted.wait_for("XFX_MODEL");
@@ -17381,7 +17381,7 @@ fn slash_skills_lists_installs_from_a_local_directory_and_never_from_the_network
     on_screen(
         &session,
         (40, 120),
-        &["» skills: Failed to install. Check the source path or URL and try again."],
+        &["» skills: Failed to install. Check the source folder and try again."],
         &[],
     );
     // The installed skill is in the next search. By its whole name: a search

@@ -1,8 +1,8 @@
 # /settings' tabs, a change on the first row and on the sound row, Enter on a
-# setting, the search, and Escape (the research `settings2.cap`). Down is
-# counted per binary so both land on the sound row: fx lists four settings xfx
-# has nothing behind (`.prd/tui-phase4/ssot.md` §Tensions). Both start with
-# sound off (fx by the harness's FX_SOUND=0).
+# setting, the search, and Escape (the research `settings2.cap`). Both start
+# with sound off (fx by the harness's FX_SOUND=0).
+# fx has a row more above it, `Message background`, that xfx leaves out
+# (.prd/09-v1-scope.md), so fx takes one Down more to the same setting.
 xfx: env XFX_SOUND=off
 wait 2
 type /settings
@@ -34,6 +34,7 @@ snap right-context
 home right-context
 # One Down count for both: xfx's menu has fx's fourteen rows.
 key Down Down Down Down Down Down Down Down Down Down Down
+fx: key Down
 wait 0.4
 snap down-sound
 key Right

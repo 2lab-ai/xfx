@@ -4,6 +4,8 @@
 # (`fake/model-a`), where the row is its value alone. Down is counted per
 # binary: fx lists Fast and Ultra between them, xfx does not.
 # fx's harness launches it with FX_SOUND=0; xfx is given the same start.
+# fx has a row more above it, `Message background`, that xfx leaves out
+# (.prd/09-v1-scope.md), so fx takes one Down more to the same setting.
 xfx: env XFX_SOUND=off
 models models-effort.json
 fx: seed settings-effort-seed-fx.json
@@ -20,6 +22,7 @@ key Enter
 wait 1
 snap bare
 key Down Down Down Down Down Down
+fx: key Down
 wait 0.3
 snap marked
 key Right
@@ -47,6 +50,7 @@ type /settings
 key Enter
 wait 1
 key Down Down Down Down Down Down
+fx: key Down
 wait 0.3
 snap no-levels
 key Right

@@ -301,7 +301,7 @@ pub(crate) enum PickerOutcome {
     /// The marked row moved. A frame, and nothing else.
     Changed,
     /// This name is what the composer should hold, for the user to go on
-    /// typing after it.
+    /// typing after it: Tab's, and Enter's on a command that needs an argument.
     Complete(&'static str),
     /// This name is the line Enter runs (`input_submit_runtime.zig:1087-1089`
     /// and `:1806-1811`): the menu is gone, and **the keystroke goes on** to
@@ -346,6 +346,9 @@ pub(crate) struct Picker {
     /// Whether words follow it ([`names_with_words`]): Enter then sends the
     /// line, and Tab leaves it.
     words: bool,
+    /// Whether a blank has been typed after it: a command that needs an
+    /// argument is then sent as it stands ([`Self::enter`]).
+    blank: bool,
     /// An index into [`Self::matches`].
     selected: usize,
     /// The first match in view, as the last move left it.
@@ -397,6 +400,7 @@ impl Picker {
             commands: count,
             exact: names_exactly(registry, word),
             words: names_with_words(registry, word),
+            blank: word.contains([' ', '\t']),
             selected: 0,
             window_start: 0,
         })
@@ -524,15 +528,27 @@ impl Picker {
                 Entry::Skill(_) if self.exact => match self.commands {
                     0 => PickerOutcome::Typed,
                     commands => match &self.matches[self.selected % commands] {
-                        Entry::Command(found) => PickerOutcome::Run(found.label),
+                        Entry::Command(found) => self.enter(found),
                         Entry::Skill(skill) => PickerOutcome::Bind(skill.clone()),
                     },
                 },
                 Entry::Skill(skill) => PickerOutcome::Bind(skill.clone()),
                 Entry::Command(_) if self.words => PickerOutcome::Typed,
-                Entry::Command(found) => PickerOutcome::Run(found.label),
+                Entry::Command(found) => self.enter(found),
             },
             PickerAction::Escape => PickerOutcome::Dismiss,
+        }
+    }
+
+    /// What Enter does with the row `found`: runs it, or writes it with a space
+    /// to wait for the argument it needs. A name with a blank after it was sent
+    /// on purpose, so it runs and says how it is used
+    /// (`submitSlashPickerSelection`, `app_input_runtime.zig:4562-4616@v0.0.21`).
+    fn enter(&self, found: &Match) -> PickerOutcome {
+        if found.spec.requires_args && !self.blank {
+            PickerOutcome::Complete(found.label)
+        } else {
+            PickerOutcome::Run(found.label)
         }
     }
 
@@ -799,9 +815,11 @@ mod tests {
             command: Slash::Help,
             name,
             aliases: &[],
+            help_entry: name,
             summary: "a summary",
             category: "General",
             has_args: false,
+            requires_args: false,
         }
     }
 

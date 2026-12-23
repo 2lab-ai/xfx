@@ -495,7 +495,7 @@ fn slash_permissions_says_when_a_higher_layer_still_decides_a_fresh_session() {
     let text = session.wait_for("higher-precedence permission_mode=process_override");
     assert!(
         text.contains(
-            "xfx: permission-mode: saved to user settings (scope=user); fresh sessions \
+            "xfx: permission-mode: saved to global settings (scope=global); fresh sessions \
              here use higher-precedence permission_mode=process_override"
         ),
         "{text}"
@@ -523,24 +523,14 @@ fn slash_help_lists_exactly_the_canonical_commands() {
     for command in xfx::interactive::SLASH_COMMANDS {
         assert!(text.contains(command), "help omits {command}: {text}");
     }
-    assert!(
-        text.contains("/provider") && text.contains("(also /setup)"),
-        "the provider command and its alias are not advertised: {text}"
-    );
-    // Advertisement is a promise here too: no deferred upstream slash command
-    // may appear. `/setup` left this list when it stopped being deferred, and
-    // `/stats`, `/status` and `/permissions` after it, `/provider` when it
-    // became the canonical name of the same command with `/setup` as its
-    // alias, `/resume` and `/rename` after those, `/undo` after them, and
-    // `/image`, `/images` and `/paste` after that, and `/usage` with its
-    // dashboard, and `/mcp` with its client, and `/alias`; `/models` did not,
-    // because the catalog browser is reached by a bare `/model` rather than by
-    // a command of its own.
+    // Advertisement is a promise here too: no deferred or retired name may
+    // appear. `/models` is one: the catalog browser is reached by a bare
+    // `/model` rather than by a command of its own.
     assert!(
         text.contains("(also /img)"),
         "the image command's alias is not advertised: {text}"
     );
-    for absent in ["/login", "/models"] {
+    for absent in ["/login", "/models", "/setup", "/alias"] {
         assert!(!text.contains(absent), "help advertises {absent}: {text}");
     }
 
@@ -561,22 +551,19 @@ fn slash_usage_on_the_line_shell_says_where_the_dashboard_is() {
 }
 
 #[test]
-fn slash_alias_on_the_line_shell_says_upstreams_sentence_for_every_form() {
-    // fx c1db919 answers `/alias`, `/alias <name>` and `/alias <name> <command>`
-    // alike (`commandHandleAlias`, `app_commands.zig:2043-2050`): each is the
-    // command, with the rest of the line dropped, and none of them a prompt.
+fn a_retired_name_on_the_line_shell_says_what_to_use() {
+    // `/setup` is `/provider` since fx v0.0.20, whatever follows it
+    // (`removedSlashNotice`, `command_router.zig:249-253@v0.0.21`), and
+    // `/alias` is no name at all.
     let sandbox = Sandbox::new();
     let pty = Pty::open();
     let mut session = start(&sandbox, &pty, sandbox.command());
-    let said = "[shell] aliases: Aliases are not yet configurable.";
-    for (times, line) in [
-        (1, "/alias"),
-        (2, "/alias build"),
-        (3, "/alias build zig build"),
-    ] {
+    for (times, line) in [(1, "/setup"), (2, "/setup llmux")] {
         session.type_line(line);
-        session.wait_for_count(said, times);
+        session.wait_for_count("xfx: /setup was removed; use /provider", times);
     }
+    session.type_line("/alias build");
+    session.wait_for("xfx: `/alias` is not an xfx command");
     assert_eq!(session.quit().code(), Some(0));
 }
 
@@ -1103,7 +1090,7 @@ fn slash_clear_and_slash_reset_are_slash_new_and_erase_nothing() {
 
 #[test]
 fn slash_setup_passes_over_a_catalog_model_with_a_control_character() {
-    // `/setup llmux` adopts a model from the daemon's catalog when the
+    // `/provider llmux` adopts a model from the daemon's catalog when the
     // configured one is not in it, writes it into the profile, and says it on
     // this terminal: a first entry whose id carries an OSC title and a C1 CSI
     // is passed over for the next one. Red before: it was adopted, said and
@@ -1116,7 +1103,7 @@ fn slash_setup_passes_over_a_catalog_model_with_a_control_character() {
     let pty = Pty::open();
     let mut session = start(&sandbox, &pty, sandbox.command_with_llmux(&daemon));
 
-    session.type_line("/setup llmux");
+    session.type_line("/provider llmux");
     session.wait_for("[shell] provider=llmux");
     let text = session.wait_for_count(PROMPT, 2);
     let obeyed: Vec<char> = text
@@ -1132,7 +1119,7 @@ fn slash_setup_passes_over_a_catalog_model_with_a_control_character() {
 
 #[test]
 fn slash_setup_switches_provider_and_the_next_prompt_carries_the_conversation() {
-    // The line shell's `/setup llmux` keeps the conversation as the TUI's
+    // The line shell's `/provider llmux` keeps the conversation as the TUI's
     // switch does, as upstream's `/provider` keeps its session
     // (`app_auth_runtime.zig:1377-1381`): one session, and the daemon's first
     // request carries the Gateway's turn in Anthropic's shape.
@@ -1146,7 +1133,7 @@ fn slash_setup_switches_provider_and_the_next_prompt_carries_the_conversation() 
 
     session.type_line("remember the gateway");
     session.wait_for("GATEWAY-SAID-IT");
-    session.type_line("/setup llmux");
+    session.type_line("/provider llmux");
     let text = session.wait_for("[shell] provider=llmux");
     session.wait_for_count(PROMPT, 3);
     assert!(
