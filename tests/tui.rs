@@ -16911,7 +16911,7 @@ fn a_llmux_session_is_titled_by_its_own_model_and_named_again_by_a_bare_rename()
     // it, which is what the next title is asked from.
     session.wait_until("the turn's end", |text| {
         Screen::painted(text, 24, 100).is_some_and(|screen| {
-            (0..24).any(|row| {
+            (1..=24).any(|row| {
                 let row = screen.row_text(row).trim().to_string();
                 row.starts_with(|first: char| first.is_ascii_digit()) && row.contains("s (\u{2191}")
             })
