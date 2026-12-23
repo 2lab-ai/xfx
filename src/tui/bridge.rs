@@ -365,6 +365,8 @@ pub(crate) enum UiEvent {
     /// band writes each one's card now, at its delivery, as upstream writes a
     /// steer's (`append_user_feedback`, `worker_runtime.zig:1233-1240`).
     Steered { ids: Vec<u64> },
+    /// The prompt that opened the turn is in the session's log.
+    Recorded,
     /// The answer stopped at its output limit
     /// ([`crate::output::Event::Final`]'s `finish_reason`). Not a
     /// [`Self::Notice`], which goes above the line the presenter still holds:
@@ -868,6 +870,7 @@ impl UiEvent {
             },
             // Numbers the band gave out.
             Self::Steered { ids } => Self::Steered { ids },
+            Self::Recorded => Self::Recorded,
             Self::TurnEnded { failure } => Self::TurnEnded {
                 failure: failure.map(display),
             },
@@ -1001,11 +1004,14 @@ pub(crate) fn inert_hydration(
         provider: hydration.provider,
         unauthenticated: hydration.unauthenticated,
         model_replaced: hydration.model_replaced,
+        moved: hydration.moved.map(inert_owned),
+        context_used: hydration.context_used,
+        cut: hydration.cut,
     }
 }
 
 /// One listed session with its text made inert.
-fn inert_session(
+pub(crate) fn inert_session(
     session: super::session_picker::ListedSession,
 ) -> super::session_picker::ListedSession {
     super::session_picker::ListedSession {
@@ -1446,12 +1452,19 @@ pub(crate) enum TurnWork {
     /// ([`UiEvent::Sessions`]). Work because it reads the store, which the
     /// thread holding the terminal does not.
     Sessions,
+    /// Ask the question the session was left at again, and go on with its turn
+    /// (`crate::session::store::left`). The runtime's own, once a session it
+    /// has opened was left so: nobody submits it.
+    AskAgain,
     /// Make the saved session with this id the conversation
     /// ([`UiEvent::Resumed`], or [`UiEvent::ResumeFailed`]). Work rather than
     /// control because it must happen *between* turns: the picker that asks
     /// for it is refused while one runs, and the conversation it replaces is
     /// one a turn would be writing into.
     Resume(String),
+    /// The same for a session of another folder, which [`Self::Resume`]
+    /// refuses: the person was asked, and it is opened here.
+    ResumeHere(String),
     /// Read the prompts a `/fork` can start before
     /// ([`UiEvent::ForkPoints`]). Work rather than control for
     /// [`Self::Sessions`]' reason, and because the answer is about the
@@ -2791,6 +2804,9 @@ mod tests {
             provider: None,
             unauthenticated: None,
             model_replaced: false,
+            moved: None,
+            cut: false,
+            context_used: None,
             next_image: 1,
         };
         assert_eq!(

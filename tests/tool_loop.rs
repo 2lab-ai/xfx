@@ -4321,6 +4321,7 @@ async fn a_turn_records_its_totals_and_none_of_the_usage_ledger() {
             input_tokens: Some(52000),
             output_tokens: Some(3100),
             turn_output_tokens: Some(3100),
+            counted: None,
         }
     );
     assert_eq!(
@@ -4356,6 +4357,7 @@ async fn a_turn_that_failed_after_a_request_still_writes_its_summary_frame() {
         input_tokens,
         output_tokens,
         turn_output_tokens,
+        counted: None,
     } = usage_frame(&journal)
     else {
         unreachable!()
@@ -4393,6 +4395,7 @@ async fn a_turn_that_failed_after_a_request_still_writes_its_summary_frame() {
             input_tokens: None,
             output_tokens: None,
             turn_output_tokens: Some(_),
+            counted: None,
         }
     ));
 }
@@ -4431,6 +4434,7 @@ async fn a_turn_whose_only_request_was_lost_after_it_was_sent_writes_its_frame()
                 input_tokens: None,
                 output_tokens: None,
                 turn_output_tokens: Some(3),
+                counted: None,
             },
             "broken={broken}"
         );
@@ -4493,6 +4497,7 @@ async fn a_request_a_steer_cut_off_makes_a_refused_turns_frame_due() {
             input_tokens: None,
             output_tokens: None,
             turn_output_tokens: Some(_),
+            counted: None,
         }
     ));
 }

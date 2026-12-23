@@ -239,6 +239,35 @@ pub(crate) fn colorfgbg() -> Option<&'static str> {
     }
 }
 
+/// This process started over with `args` in `folder`: xfx itself, going on
+/// somewhere else. Its signals are cleaned as a child's are, and its
+/// environment stays whole -- the provider's key with it, which [`command`]
+/// keeps from a child and the next xfx needs. Returns only when it could not
+/// start, with why.
+#[cfg(unix)]
+pub fn start_over(args: &[&str], folder: &std::path::Path) -> io::Error {
+    use std::os::unix::process::CommandExt;
+    let program = match std::env::current_exe() {
+        Ok(program) => program,
+        Err(err) => return err,
+    };
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "xfx itself, in place of this process: no child"
+    )]
+    let mut command = Command::new(program);
+    #[cfg(test)]
+    crate::test_env::isolate_child(&mut command);
+    clean_signals(&mut command);
+    command.args(args).current_dir(folder);
+    let _one_at_a_time = one_at_a_time();
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the one replacement of this process, by itself"
+    )]
+    command.exec()
+}
+
 /// Makes `command`'s child empty its signal mask and put `SIGPIPE` back to its
 /// default before `exec`.
 ///

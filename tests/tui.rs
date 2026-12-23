@@ -1179,6 +1179,83 @@ fn a_resume_that_names_no_session_is_refused_before_the_terminal_is_taken() {
     assert_eq!(sandbox.session_ids(), Vec::<String>::new());
 }
 
+#[test]
+fn a_resume_from_another_folder_asks_where_to_open_the_session() {
+    // fx v0.0.20 (D112): a launch that names a session of another folder that
+    // still exists asks in the session picker before anything is changed.
+    let gateway = FakeGateway::start(vec![
+        support::fake_gateway::Reply::Sse(support::fake_gateway::content_only(&["MARKER-FIRST"])),
+        support::fake_gateway::Reply::Sse(support::fake_gateway::content_only(&["MARKER-SECOND"])),
+    ]);
+    let sandbox = Sandbox::new();
+    let mut ask = tui_with(&sandbox, &gateway);
+    ask.args(["ask", "first question alpha"]);
+    assert!(xfx::process::output(&mut ask)
+        .expect("ask")
+        .status
+        .success());
+    let id = sandbox.session_ids().remove(0);
+    let theirs = std::fs::canonicalize(&sandbox.workspace).expect("the workspace");
+    let folder = tempfile::tempdir().expect("another folder");
+    let here = folder.path().canonicalize().expect("canonicalize");
+    let question = format!(
+        "This session works in {}. Restart xfx there?",
+        theirs.display()
+    );
+    let log = || {
+        let dir = sandbox.sessions_dir().join(&id);
+        ["events.jsonl", "session.json"].map(|name| std::fs::read(dir.join(name)).expect("a file"))
+    };
+    let open = |cwd: &std::path::Path| {
+        let pty = Pty::open();
+        pty.resize(40, 200);
+        let mut command = tui_with(&sandbox, &gateway);
+        command.current_dir(cwd).arg("--resume").arg(&id);
+        let session = Session::spawn_without_taking_the_terminal(&pty, command);
+        session.wait_for(READY);
+        (pty, session)
+    };
+
+    // Escape goes back to the list and changes nothing.
+    let before = log();
+    let (_pty, mut session) = open(&here);
+    let screen = (40, 200);
+    session.wait_for(&question);
+    session.wait_for("enter restart there     n open here     esc back");
+    session.type_bytes(b"\x1b");
+    let list = "enter resume     esc close";
+    on_screen(&session, screen, &[list], &["Restart xfx there?"]);
+    session.type_bytes(b"\x1b");
+    on_screen(&session, screen, &[], &[list, "All workspaces"]);
+    assert_eq!(session.quit().code(), Some(0));
+    assert_eq!(log(), before, "a question nobody answered changed it");
+
+    // Enter starts xfx again in the session's folder.
+    let (_pty, mut session) = open(&here);
+    session.wait_for(&question);
+    session.type_bytes(b"\r");
+    session.wait_for("session resumed:");
+    assert_eq!(session.quit().code(), Some(0));
+    assert_eq!(log(), before, "the session moved");
+
+    // `n` opens it here, and says that it moved.
+    let (_pty, mut session) = open(&here);
+    session.wait_for(&question);
+    session.type_bytes(b"n");
+    session.wait_for("session resumed:");
+    let said = format!("this session worked in {}", theirs.display());
+    session.wait_for(&said);
+    session.type_bytes(b"second question beta\r");
+    session.wait_for("MARKER-SECOND");
+    assert_eq!(session.quit().code(), Some(0));
+    assert_ne!(log(), before);
+
+    // It works here from now on, so nothing is asked.
+    let (_pty, mut session) = open(&here);
+    session.wait_for("session resumed:");
+    assert_eq!(session.quit().code(), Some(0));
+}
+
 /// A profile fx v0.0.16 refuses stops the TUI before the terminal is
 /// taken: fx loads the startup state after its terminal check and before raw
 /// mode (`bootstrapInteractiveApp`, `app_lifecycle.zig:851-883@481104fd`),
@@ -5739,6 +5816,82 @@ fn the_request_after_a_cancelled_question_answers_it_aborted_as_upstreams_does()
         "{body:#}"
     );
     assert_eq!(prompt[4]["content"][0]["text"], "next", "{body:#}");
+}
+
+#[test]
+fn a_question_nobody_answered_is_asked_again_and_its_answer_goes_on_with_the_turn() {
+    // fx v0.0.21 (`askStoppedQuestionsAgain`, `orchestrator.zig`, D118): the
+    // question of a turn its process left is asked again when the session is
+    // opened, before any request. A kill, a stop and a closed window all leave
+    // the log at the question.
+    use support::fake_gateway::{finish, sse_body, tool_call, Reply};
+    let size = (24, 80);
+    for signal in [Signal::KILL, Signal::TERM, Signal::HUP] {
+        let gateway = FakeGateway::start(vec![
+            Reply::Sse(sse_body(&[
+                tool_call(
+                    "q1",
+                    "ask_user_question",
+                    serde_json::json!({ "questions": [{
+                        "question": "Deploy now?",
+                        "options": [{ "label": "Ship it" }, { "label": "Wait" }],
+                    }] }),
+                ),
+                finish("tool-calls"),
+            ])),
+            Reply::Sse(support::fake_gateway::content_only(&["MARKER-NEXT"])),
+        ]);
+        let sandbox = Sandbox::new();
+        let open = |resume: Option<&str>| {
+            let pty = Pty::open();
+            pty.resize(size.0 as u16, size.1 as u16);
+            let mut command = tui_with(&sandbox, &gateway);
+            if let Some(id) = resume {
+                command.arg("--resume").arg(id);
+            }
+            let session = Session::spawn_without_taking_the_terminal(&pty, command);
+            session.wait_for(READY);
+            (pty, session)
+        };
+        let (_pty, mut first) = open(None);
+        first.type_bytes(b"ask me\r");
+        let panel = ["Deploy now?", "1) Ship it", "2) Wait"];
+        on_screen(&first, size, &panel, &[]);
+        first.signal(signal);
+        first.wait_exit();
+        let id = sandbox.session_ids().remove(0);
+
+        // Twice, for the second one is left as the first was.
+        let (_pty, mut left) = open(Some(&id));
+        // The turn goes on, so nothing says that it was left.
+        let over = ["xfx stopped before this turn finished"];
+        on_screen(&left, size, &panel, &over);
+        left.signal(signal);
+        left.wait_exit();
+        let (_pty, mut again) = open(Some(&id));
+        on_screen(&again, size, &panel, &[]);
+        assert_eq!(gateway.request_count(), 1, "sent before the answer");
+        again.type_bytes(b"2");
+        again.wait_for("MARKER-NEXT");
+        wait_for_conclusions(&sandbox, 1);
+        assert_eq!(again.quit().code(), Some(0));
+
+        // The turn went on as the same one, with the answer as the result.
+        let requests = gateway.requests();
+        assert_eq!(requests.len(), 2);
+        let body = requests[1].json();
+        assert_eq!(user_messages(&body), ["ask me"], "{body:#}");
+        let output = tool_output(&body, "q1");
+        assert_eq!(
+            output["value"], "[{\"question\":\"Deploy now?\",\"answer\":\"Wait\"}]",
+            "{body:#}"
+        );
+        // And it is over: opened again, nothing is asked.
+        let (_pty, mut after) = open(Some(&id));
+        on_screen(&after, size, &["MARKER-NEXT"], &["2) Wait"]);
+        assert_eq!(after.quit().code(), Some(0));
+        assert_eq!(gateway.request_count(), 2);
+    }
 }
 
 /// `count` questions of two described choices each, `Pick N?` with `Keep N`
@@ -15378,6 +15531,7 @@ fn session_recorded_at_nought(sandbox: &Sandbox, reply: &str) -> String {
             input_tokens: Some(0),
             output_tokens: Some(5),
             turn_output_tokens: Some(5),
+            counted: None,
         },
         SessionEvent::TurnConcluded {
             outcome: TurnConclusion::Final {
@@ -15466,6 +15620,54 @@ fn llmuxs_count_of_a_gpt_turn_says_when_the_next_request_is_compacted() {
     assert!(sent[1].body.contains("<compacted_conversation>"));
     // And the answer is asked to stay in the quarter of it the prompt leaves.
     assert_eq!(sent[1].json()["max_tokens"], 4_000);
+    session.type_bytes(b"/quit\r");
+    assert_eq!(session.wait_exit().code(), Some(0));
+}
+
+#[test]
+fn a_resumed_session_has_its_last_count_on_the_meter_and_measures_its_next_request_by_it() {
+    // As above, in two processes: the second one has the first one's count
+    // before it has asked anything, on the meter and for its first request.
+    use support::fake_llmux::gpt_answer;
+    let sandbox = Sandbox::new();
+    let (daemon, mut first) = metered_llmux(
+        &sandbox,
+        vec![
+            gpt_answer("MARKER-COUNTED", (15_000, 0, 0)),
+            gpt_answer("MARKER-AFTER", (9_000, 0, 0)),
+        ],
+        16_000,
+    );
+    let id = session_recorded_at_nought(&sandbox, &lines_of_evidence(100));
+    first.arg("--resume").arg(&id);
+    let pty = Pty::open();
+    pty.resize(24, 120);
+    let mut session = Session::spawn_without_taking_the_terminal(&pty, first);
+    session.wait_for(READY);
+    session.type_bytes(b"count this\r");
+    session.wait_for("MARKER-COUNTED");
+    wait_for_conclusions(&sandbox, 2);
+    session.type_bytes(b"/quit\r");
+    assert_eq!(session.wait_exit().code(), Some(0));
+    assert!(checkpoints(&sandbox).is_empty(), "the estimate was past it");
+
+    let mut second = sandbox.command_with_llmux(&daemon);
+    second.env("XFX_TUI", "1").env_remove("TMUX");
+    second.arg("--resume").arg(&id);
+    let settings = std::fs::read_to_string(sandbox.settings_path()).expect("the profile");
+    let mut settings: Value = serde_json::from_str(&settings).expect("a document");
+    settings["statusLine"] = serde_json::json!({ "context": true });
+    std::fs::write(sandbox.settings_path(), settings.to_string()).expect("the profile");
+    let pty = Pty::open();
+    pty.resize(24, 120);
+    let mut session = Session::spawn_without_taking_the_terminal(&pty, second);
+    on_screen(&session, (24, 120), &["m-1 \u{b7} 15k/16k 93%"], &[]);
+    session.type_bytes(b"and go on\r");
+    session.wait_for("MARKER-AFTER");
+    wait_for_checkpoints(&sandbox, 1);
+    let sent = daemon.message_requests();
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert!(sent[1].body.contains("<compacted_conversation>"));
     session.type_bytes(b"/quit\r");
     assert_eq!(session.wait_exit().code(), Some(0));
 }
@@ -17772,6 +17974,162 @@ mod unsent_text {
         back.type_bytes(b"/quit\r");
         assert_eq!(back.wait_exit().code(), Some(0));
         kept(&sandbox, &[]);
+    }
+
+    #[test]
+    fn a_kill_in_a_turn_keeps_what_was_sent_behind_it_and_says_the_turn_was_left() {
+        use support::fake_gateway::{finish, sse_body, tool_call};
+        // A command that ends when the test says so, or by itself in time.
+        let command = "for n in $(seq 300); do [ -e go ] && break; sleep 0.1; done";
+        let input = serde_json::json!({ "action": "exec", "command": command });
+        let gateway = FakeGateway::start(vec![
+            Reply::Sse(sse_body(&[
+                tool_call("t1", "terminal", input),
+                finish("tool-calls"),
+            ])),
+            Reply::Sse(content_only(&["MARKER-AFTER"])),
+        ]);
+        let sandbox = Sandbox::new();
+        let yolo = || {
+            let mut command = tui_with(&sandbox, &gateway);
+            command.env("XFX_PERMISSION_MODE", "yolo");
+            command
+        };
+        let (_pty, first) = open(yolo());
+        first.type_bytes(b"first question\r");
+        on_screen(&first, SIZE, &["Running for n in"], &[]);
+        // Two prompts for the turn that runs, which takes them once the
+        // command is over, and words not sent at all.
+        first.type_bytes(b"also the tests\r");
+        kept(&sandbox, &["also the tests"]);
+        first.type_bytes(b"and the docs\r");
+        first.type_bytes(b"half a thought");
+        let all = "also the tests\n\nand the docs\n\nhalf a thought";
+        kept(&sandbox, &[all]);
+        killed(first);
+        std::fs::write(sandbox.workspace.join("go"), "").expect("let the command end");
+
+        let id = sandbox.session_ids().remove(0);
+        let mut command = yolo();
+        command.arg("--resume").arg(&id);
+        let (_pty, mut back) = open(command);
+        let shown = [
+            "\u{2503} first question",
+            "! xfx stopped before this turn finished",
+            "also the tests",
+            "and the docs",
+            "half a thought",
+        ];
+        on_screen(&back, SIZE, &shown, &[]);
+        assert_eq!(gateway.request_count(), 1, "it was sent by itself");
+        back.type_bytes(b"\r");
+        back.wait_for("MARKER-AFTER");
+        // The turn that was left is told as one, then the prompts.
+        let request = gateway.requests()[1].json();
+        assert!(
+            request.to_string().contains("so it may have partly run"),
+            "{request}"
+        );
+        let said = user_messages(&request);
+        assert_eq!(said.len(), 3, "{said:?}");
+        assert_eq!(said[0], "first question");
+        assert!(said[1].starts_with("<turn_aborted>"), "{said:?}");
+        assert_eq!(said[2], all);
+        wait_for_conclusions(&sandbox, 2);
+        assert_eq!(back.quit().code(), Some(0));
+        kept(&sandbox, &[]);
+    }
+
+    #[test]
+    fn a_goal_left_at_its_question_keeps_the_question_the_draft_and_the_goal() {
+        use support::fake_gateway::{finish, sse_body, tool_call};
+        let question = serde_json::json!({ "questions": [{
+            "question": "Which report?",
+            "options": [{ "label": "Weekly" }, { "label": "Yearly" }],
+        }] });
+        let (asks, release) = Reply::held(Reply::Sse(sse_body(&[
+            tool_call("q1", "ask_user_question", question),
+            finish("tool-calls"),
+        ])));
+        let gateway = FakeGateway::start(vec![
+            asks,
+            Reply::Sse(content_only(&["MARKER-DONE\n[goal:complete]"])),
+        ]);
+        let sandbox = Sandbox::new();
+        let (_pty, first) = open(tui_with(&sandbox, &gateway));
+        first.type_bytes(b"/goal write the report\r");
+        first.wait_for("Thinking");
+        first.type_bytes(b"half a thought");
+        kept(&sandbox, &["half a thought"]);
+        release.store(true, std::sync::atomic::Ordering::SeqCst);
+        on_screen(&first, SIZE, &["Which report?", "2) Yearly"], &[]);
+        killed(first);
+
+        let id = sandbox.session_ids().remove(0);
+        let mut command = tui_with(&sandbox, &gateway);
+        command.arg("--resume").arg(&id);
+        let (_pty, mut back) = open(command);
+        on_screen(&back, SIZE, &["Which report?", "2) Yearly"], &[]);
+        // Escape stops the turn as it does live: nothing is sent, and the
+        // draft is in the composer it was under.
+        back.type_bytes(b"\x1b");
+        on_screen(&back, SIZE, &["\u{2503} half a thought"], &["2) Yearly"]);
+        wait_for_conclusions(&sandbox, 1);
+        assert_eq!(gateway.request_count(), 1, "a question nobody answered");
+        kept(&sandbox, &["half a thought"]);
+        // The next prompt goes with the goal, which was not lost with it.
+        back.type_bytes(b"\r");
+        back.wait_for("MARKER-DONE");
+        let said = user_messages(&gateway.requests()[1].json());
+        assert_eq!(said.last().map(String::as_str), Some("half a thought"));
+        assert!(
+            said.iter().any(|said| said.contains("Active user goal")),
+            "{said:?}"
+        );
+        wait_for_conclusions(&sandbox, 2);
+        assert_eq!(back.quit().code(), Some(0));
+        kept(&sandbox, &[]);
+    }
+
+    #[test]
+    fn an_answer_to_a_question_left_in_a_goals_turn_goes_on_with_the_goal() {
+        use support::fake_gateway::{finish, sse_body, tool_call};
+        let question = serde_json::json!({ "questions": [{
+            "question": "Which report?",
+            "options": [{ "label": "Weekly" }, { "label": "Yearly" }],
+        }] });
+        let gateway = FakeGateway::start(vec![
+            Reply::Sse(sse_body(&[
+                tool_call("q1", "ask_user_question", question),
+                finish("tool-calls"),
+            ])),
+            Reply::Sse(content_only(&["MARKER-DONE\n[goal:complete]"])),
+        ]);
+        let sandbox = Sandbox::new();
+        let (_pty, first) = open(tui_with(&sandbox, &gateway));
+        first.type_bytes(b"/goal write the report\r");
+        on_screen(&first, SIZE, &["Which report?", "2) Yearly"], &[]);
+        killed(first);
+
+        let id = sandbox.session_ids().remove(0);
+        let mut command = tui_with(&sandbox, &gateway);
+        command.arg("--resume").arg(&id);
+        let (_pty, mut back) = open(command);
+        on_screen(&back, SIZE, &["Which report?", "2) Yearly"], &[]);
+        assert_eq!(gateway.request_count(), 1, "sent before the answer");
+        back.type_bytes(b"2");
+        back.wait_for("MARKER-DONE");
+        // The person's answer, and the goal the turn was working on.
+        let request = gateway.requests()[1].json();
+        assert!(request.to_string().contains("Yearly"), "{request}");
+        let said = user_messages(&request);
+        assert!(
+            said.iter().any(|said| said.contains("Active user goal")),
+            "{said:?}"
+        );
+        wait_for_conclusions(&sandbox, 1);
+        assert_eq!(back.quit().code(), Some(0));
+        assert_eq!(gateway.request_count(), 2);
     }
 
     #[test]

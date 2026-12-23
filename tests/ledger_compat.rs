@@ -46,12 +46,14 @@ const OLD: &str = "1793983613244-206c9ac7f3059b4a";
 
 /// The keys a `usage_recorded` frame may carry once the ledger is retired:
 /// the answering step's two totals, which the context meter and a replayed
-/// summary read, and the turn's summary-row output.
-const KEPT: [&str; 4] = [
+/// summary read, the turn's summary-row output, and the size of its last
+/// request beside the count of it, which a resume goes on estimating by.
+const KEPT: [&str; 5] = [
     "kind",
     "input_tokens",
     "output_tokens",
     "turn_output_tokens",
+    "counted",
 ];
 
 /// The keys the ledger wrote, every one of which the fixture holds.

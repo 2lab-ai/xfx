@@ -74,6 +74,15 @@ pub(crate) struct Hydration {
     /// ([`super::worker::Resumption::replaces_model`]): said once, under the
     /// replay, quoting neither.
     pub(crate) model_replaced: bool,
+    /// Whether older turns stay in the log, unread: said above the first one
+    /// shown ([`crate::session::store::TOO_LARGE_TO_LOAD`]).
+    pub(crate) cut: bool,
+    /// What the context meter shows until the next turn is counted
+    /// ([`DurableState::context_used`]).
+    pub(crate) context_used: Option<u64>,
+    /// That the session worked in another folder until now, said once under
+    /// the replay ([`crate::session::Moved::sentence`]).
+    pub(crate) moved: Option<String>,
     /// The number the next attached image takes: one past the highest the
     /// session's prompts already name, so `[Image #N]` never means two images
     /// in one conversation (upstream rebases a resumed session's ids the same
@@ -170,22 +179,33 @@ pub(crate) enum Ending {
     /// `session.zig:45-50`, written at `:4801-4803`), whatever the live turn's
     /// sentence was.
     Failed,
-    /// Its conclusion never reached the log: a process that died mid-turn.
+    /// Its process left it: it wrote no conclusion of its own.
     Unconcluded,
+    /// The same at a question, which is asked again under it: the turn goes
+    /// on, so nothing ends it (`interruptedTurnEnd`'s `.none`,
+    /// `app_session_runtime.zig`, `vercel-labs/fx` v0.0.21).
+    GoesOn,
 }
 
 impl Hydration {
     /// What `state` replays as.
     pub(crate) fn of(state: &DurableState, model: Option<String>) -> Self {
+        let mut turns: Vec<_> = state.loaded_turns().iter().map(turn).collect();
+        if let Some(last) = turns.last_mut().filter(|_| state.stopped_question()) {
+            last.ending = Ending::GoesOn;
+        }
         Self {
             title: state.title(),
-            turns: state.turns.iter().map(turn).collect(),
+            turns,
+            cut: state.in_log > 0,
             model,
             settings: None,
             keeps_fast_binding: true,
             provider: None,
             unauthenticated: None,
             model_replaced: false,
+            moved: None,
+            context_used: state.context_used,
             next_image: state
                 .turns
                 .iter()
@@ -339,6 +359,7 @@ fn turn(turn: &HistoryTurn) -> HydratedTurn {
     // a step without a question writes it, rather than dropped.
     steps.append(&mut held);
     let ending = match &turn.outcome {
+        Some(outcome) if outcome.is_left() => Ending::Unconcluded,
         Some(crate::session::TurnConclusion::Final { .. }) => {
             let timing = turn.timing;
             let elapsed = timing
@@ -472,6 +493,7 @@ mod tests {
             provider: None,
             permission_mode: crate::config::PermissionMode::Auto,
             turns: vec![turn],
+            in_log: 0,
             grants: Vec::new(),
             total_input_tokens: 0,
             total_output_tokens: 0,
@@ -481,6 +503,8 @@ mod tests {
             goal: None,
             turn_settings: None,
             checkpoint: None,
+            context_used: None,
+            calibration: None,
         };
         let replay = Hydration::of(&state, None);
         // The card is made from the prompt as sent and the turn's images; `#9`

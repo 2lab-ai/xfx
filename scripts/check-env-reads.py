@@ -264,8 +264,11 @@ PLAIN = [
     # The Command every child of xfx's is made from (process::command), the
     # start every other start goes through (process::spawn and
     # process::spawn_unless), and the pipe every other pipe does
-    # (process::pipe), under the lock.
-    ("src/process.rs", "std::process::Command::new", 1),
+    # (process::pipe), under the lock. And xfx started over in place of itself
+    # (process::start_over), which is no child: its own Command, whole
+    # environment and all, and the exec.
+    ("src/process.rs", "std::process::Command::new", 2),
+    ("src/process.rs", "std::os::unix::process::CommandExt::exec", 1),
     ("src/process.rs", "std::process::Command::spawn", 2),
     ("src/process.rs", "rustix::pipe::pipe", 1),
     # The bare Command a unit test about what a bare Command's child inherits

@@ -5190,6 +5190,9 @@ mod tests {
             provider: None,
             unauthenticated: None,
             model_replaced: false,
+            moved: None,
+            cut: false,
+            context_used: None,
             next_image: 1,
         }
     }
@@ -7599,6 +7602,9 @@ mod tests {
                 provider: None,
                 unauthenticated: None,
                 model_replaced: false,
+                moved: None,
+                cut: false,
+                context_used: None,
                 next_image: 1,
             },
             false,

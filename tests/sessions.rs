@@ -34,7 +34,7 @@ use xfx::output::SessionDetailSnapshot;
 use xfx::provider::Wire;
 use xfx::session::store::DurableState;
 use xfx::session::{
-    Clock, ListFilter, ListScope, NewSession, RecordedImage, RecordedToolCall, Selector,
+    Clock, Elsewhere, ListFilter, ListScope, NewSession, RecordedImage, RecordedToolCall, Selector,
     SessionError, SessionEvent, SessionId, SessionStore, TurnConclusion, TurnStep, EVENTS_FILE,
     MANIFEST_FILE,
 };
@@ -223,6 +223,7 @@ fn evidence_events() -> Vec<SessionEvent> {
             input_tokens: Some(11),
             output_tokens: Some(7),
             turn_output_tokens: None,
+            counted: None,
         },
         SessionEvent::PermissionGrantRecorded {
             tool: "edit_file".to_string(),
@@ -1216,7 +1217,10 @@ fn resume_by_exact_id_restores_history_and_preferences() {
         .store()
         .resume(&Selector::Id(id("restore-me")), workspace.path())
         .expect("resume");
-    assert!(!resumed.rebound, "the same workspace is not a rebind");
+    assert!(
+        resumed.moved.is_none(),
+        "the same workspace is not a rebind"
+    );
     let state = resumed.session.state();
     assert_eq!(state.model, "test/model");
     assert_eq!(state.permission_mode, PermissionMode::Auto);
@@ -1256,7 +1260,7 @@ fn resume_last_takes_the_latest_session_of_this_workspace_and_never_crosses_one(
         .resume(&Selector::Last, here.path())
         .expect("resume last");
     assert_eq!(resumed.session.id().as_str(), "here-new");
-    assert!(!resumed.rebound);
+    assert!(resumed.moved.is_none());
 
     // A workspace with no session of its own does not silently borrow one.
     let empty = Workspace::new();
@@ -1287,11 +1291,25 @@ fn resume_by_exact_id_across_a_workspace_records_a_durable_rebind() {
     store.publish(&mut session).expect("publish");
     drop(session);
 
+    // Not on its own: the person says so.
+    let refused = profile
+        .store()
+        .resume(&Selector::Id(id("travels")), elsewhere.path());
+    assert!(
+        matches!(refused, Err(SessionError::OtherFolder { .. })),
+        "{refused:?}"
+    );
     let resumed = profile
         .store()
-        .resume(&Selector::Id(id("travels")), elsewhere.path())
+        .resume_without_waiting(
+            &Selector::Id(id("travels")),
+            elsewhere.path(),
+            Elsewhere::OpenHere,
+        )
         .expect("an exact id may move");
-    assert!(resumed.rebound, "moving a session is an explicit event");
+    let moved = resumed.moved.expect("moving a session is said");
+    assert_eq!(moved.from, origin.path().to_string_lossy());
+    assert!(!moved.gone);
     assert_eq!(
         resumed.session.state().workspace_root,
         elsewhere.path().to_string_lossy()
@@ -1301,7 +1319,7 @@ fn resume_by_exact_id_across_a_workspace_records_a_durable_rebind() {
         origin.path().to_string_lossy(),
         "the origin is remembered, not overwritten"
     );
-    drop(resumed);
+    drop(resumed.session);
 
     // The rebind is durable: a later reader sees the new binding.
     let state = profile
@@ -1847,6 +1865,210 @@ fn a_prompt_the_provider_never_answered_is_not_told_to_the_model_after_a_resume(
     let log = fs::read_to_string(log).expect("the session log");
     assert_eq!(log.matches("\"user_message\"").count(), 2, "{log}");
     assert_eq!(log.matches("not now").count(), 1, "{log}");
+}
+
+#[test]
+fn a_session_too_large_to_load_goes_on_from_its_newest_turns_and_says_so() {
+    let gateway = FakeGateway::start(vec![Reply::Sse(content_only(&["and on"]))]);
+    let sandbox = Sandbox::new();
+    let store = SessionStore::open(&sandbox.profile_dir()).expect("a store");
+    let mut session = store
+        .create(id("large"), new_session(&sandbox.workspace))
+        .expect("create");
+    let mut write = |event| store.append(&mut session, event).expect("append");
+    let said = |text: &str, tool_calls| SessionEvent::AssistantMessage {
+        text: text.to_string(),
+        tool_calls,
+        raw_content: Vec::new(),
+        responses_state: Vec::new(),
+        wire: None,
+        model: None,
+    };
+    let asked = |text: &str| SessionEvent::UserMessage {
+        text: text.to_string(),
+    };
+    let concluded = || SessionEvent::TurnConcluded {
+        outcome: TurnConclusion::Final {
+            finish_reason: "stop".to_string(),
+            steps: 1,
+        },
+    };
+    // The first turn read 22 files of a megabyte: more than an open holds.
+    write(asked("read them all"));
+    for file in 0..22 {
+        let call = RecordedToolCall {
+            id: format!("c{file}"),
+            name: "read_file".to_string(),
+            input: serde_json::json!({"path": format!("{file}.txt")}),
+        };
+        write(said("", vec![call]));
+        write(SessionEvent::ToolResult {
+            call_id: format!("c{file}"),
+            tool: "read_file".to_string(),
+            ok: true,
+            output: "x".repeat(1_000_000),
+            ending: None,
+            lines: None,
+            change: None,
+        });
+    }
+    write(said("READ THEM", Vec::new()));
+    write(concluded());
+    write(asked("and then"));
+    write(said("THEN", Vec::new()));
+    write(concluded());
+    store.publish(&mut session).expect("publish");
+    drop(session);
+
+    let url = gateway.chat_url();
+    let run = sandbox.run(
+        &["ask", "--resume", "large", "go on"],
+        &gateway_env(&url, TEST_KEY),
+    );
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert!(
+        run.stderr.contains(
+            "xfx ask: This session is too large to load whole: the model reads the newest 20 MB \
+             of turns. Older turns stay saved.\n"
+        ),
+        "{}",
+        run.stderr
+    );
+    assert_eq!(
+        said_in(&gateway),
+        [
+            "user:Older turns of this conversation were not loaded because they are too large. \
+             Ask the person if you need them.",
+            "user:and then",
+            "assistant:THEN",
+            "user:go on",
+        ]
+    );
+    // The log has all of it, and the new turn behind it.
+    let shown = store
+        .detail(&Selector::Id(id("large")), &sandbox.workspace)
+        .expect("a session");
+    let steps: Vec<usize> = shown
+        .state
+        .turns
+        .iter()
+        .map(|turn| turn.steps.len())
+        .collect();
+    assert_eq!(steps, [45, 1, 1]);
+}
+
+#[test]
+fn the_model_is_told_which_calls_of_a_turn_its_process_left_may_have_run() {
+    // A crash in the middle of a step: the first call came back, the second
+    // was running and the third had not begun.
+    let gateway = FakeGateway::start(vec![
+        Reply::Sse(content_only(&["looked"])),
+        Reply::Sse(content_only(&["and on"])),
+    ]);
+    let sandbox = Sandbox::new();
+    let store = SessionStore::open(&sandbox.profile_dir()).expect("a store");
+    let mut session = store
+        .create(id("crashed"), new_session(&sandbox.workspace))
+        .expect("create");
+    let call = |id: &str, name: &str, input: Value| RecordedToolCall {
+        id: id.to_string(),
+        name: name.to_string(),
+        input,
+    };
+    for event in [
+        SessionEvent::UserMessage {
+            text: "deploy it".to_string(),
+        },
+        SessionEvent::AssistantMessage {
+            text: "On it.".to_string(),
+            tool_calls: vec![
+                call("c1", "read_file", serde_json::json!({"path": "a.txt"})),
+                call("c2", "terminal", serde_json::json!({"command": "./deploy"})),
+                call("c3", "terminal", serde_json::json!({"command": "./notify"})),
+            ],
+            raw_content: Vec::new(),
+            responses_state: Vec::new(),
+            wire: None,
+            model: None,
+        },
+        SessionEvent::ToolResult {
+            call_id: "c1".to_string(),
+            tool: "read_file".to_string(),
+            ok: true,
+            output: "1\tready".to_string(),
+            ending: None,
+            lines: None,
+            change: None,
+        },
+    ] {
+        store.append(&mut session, event).expect("append");
+        store.publish(&mut session).expect("publish");
+    }
+    drop(session);
+
+    let url = gateway.chat_url();
+    let run = sandbox.run(
+        &["ask", "--resume", "crashed", "what happened"],
+        &gateway_env(&url, TEST_KEY),
+    );
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    let told = |request: usize| -> Vec<(String, String)> {
+        gateway.requests()[request].json()["prompt"]
+            .as_array()
+            .expect("a prompt")
+            .iter()
+            .filter(|message| message["role"] != "system")
+            .flat_map(|message| {
+                let role = message["role"].as_str().unwrap_or_default().to_string();
+                message["content"]
+                    .as_array()
+                    .expect("parts")
+                    .iter()
+                    .map(move |part| {
+                        let said = match part["type"].as_str() {
+                            Some("tool-call") => part["toolCallId"].as_str(),
+                            Some("tool-result") => part["output"]["value"].as_str(),
+                            _ => part["text"].as_str(),
+                        };
+                        (role.clone(), said.unwrap_or_default().to_string())
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    };
+    let user = |text: &str| ("user".to_string(), text.to_string());
+    let tool = |text: &str| ("tool".to_string(), text.to_string());
+    let assistant = |text: &str| ("assistant".to_string(), text.to_string());
+    let left = [
+        user("deploy it"),
+        assistant("On it."),
+        assistant("c1"),
+        assistant("c2"),
+        assistant("c3"),
+        tool("1\tready"),
+        tool(
+            "xfx stopped while this tool was running, so it may have partly run. Check its \
+             effects before running it again.",
+        ),
+        tool("xfx stopped before this tool ran."),
+        user(
+            "<turn_aborted>\nThe previous turn ended before completion. Any tools or commands may \
+             have partially executed. Do not continue this request unless the user explicitly \
+             asks to continue.\n</turn_aborted>",
+        ),
+    ];
+    let first = told(0);
+    assert_eq!(first[..left.len()], left, "{first:#?}");
+    assert_eq!(first[left.len()..], [user("what happened")]);
+
+    // The same words in every later request, for the log says so now.
+    let run = sandbox.run(
+        &["ask", "--resume", "crashed", "go on"],
+        &gateway_env(&url, TEST_KEY),
+    );
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    let second = told(1);
+    assert_eq!(second[..left.len()], left, "{second:#?}");
 }
 
 #[test]
@@ -3231,6 +3453,8 @@ fn a_standing_mutation_grant_does_not_follow_an_exact_id_into_another_workspace(
             .expect("a utf-8 path"),
     );
 
+    // Only a session whose own folder is gone moves without a question.
+    fs::remove_dir_all(&sandbox.workspace).expect("the folder goes");
     let gateway = FakeGateway::start(write_file_turn("notes.md"));
     let url = gateway.chat_url();
     let mut env = gateway_env(&url, TEST_KEY);
@@ -3257,6 +3481,75 @@ fn a_standing_mutation_grant_does_not_follow_an_exact_id_into_another_workspace(
         "the refusal must be the permission decision: {}",
         run.stdout
     );
+}
+
+/// `sandbox` with one saved session, asked in its workspace.
+fn asked_once(sandbox: &Sandbox) -> String {
+    let gateway = FakeGateway::start(vec![Reply::Sse(content_only(&["first"]))]);
+    let url = gateway.chat_url();
+    let run = sandbox.run(&["ask", "first turn"], &gateway_env(&url, TEST_KEY));
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    sandbox.saved_ids().remove(0)
+}
+
+#[test]
+fn a_session_of_another_folder_is_refused_naming_both_folders_and_nothing_is_written() {
+    let sandbox = Sandbox::new();
+    let id = asked_once(&sandbox);
+    let second = TempDir::new().expect("a second workspace");
+    let elsewhere = second.path().canonicalize().expect("canonicalize");
+    let before = every_file(&sandbox.home);
+    let gateway = FakeGateway::start(Vec::new());
+    let url = gateway.chat_url();
+    for args in [
+        &["ask", "--resume", &id, "go on"][..],
+        &["ask", "--json", "--yolo", "--resume-id", &id, "go on"],
+        &["goal", "--resume", &id, "write the report"],
+        &["goal", "--resume", &id, "pause"],
+        &["goal", "--resume", &id, "clear"],
+    ] {
+        let run = sandbox.run_in(&elsewhere, args, &gateway_env(&url, TEST_KEY));
+        assert_ne!(run.code, Some(0), "{args:?} went on");
+        let said = format!("{}{}", run.stdout, run.stderr);
+        for folder in [&sandbox.workspace, &elsewhere] {
+            assert!(said.contains(folder.to_str().unwrap()), "{args:?}: {said}");
+        }
+        assert_eq!(every_file(&sandbox.home), before, "{args:?} wrote");
+    }
+    assert!(gateway.requests().is_empty(), "a model was asked");
+
+    // A link to the session's own folder is that folder.
+    let link = elsewhere.join("link");
+    std::os::unix::fs::symlink(&sandbox.workspace, &link).expect("a link");
+    let gateway = FakeGateway::start(vec![Reply::Sse(content_only(&["second"]))]);
+    let run = sandbox.run_in(
+        &link,
+        &["ask", "--resume", &id, "go on"],
+        &gateway_env(&gateway.chat_url(), TEST_KEY),
+    );
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+}
+
+#[test]
+fn a_session_whose_folder_is_gone_goes_on_here_and_says_so() {
+    let sandbox = Sandbox::new();
+    let id = asked_once(&sandbox);
+    let second = TempDir::new().expect("a second workspace");
+    let elsewhere = second.path().canonicalize().expect("canonicalize");
+    fs::remove_dir_all(&sandbox.workspace).expect("the folder goes");
+    let gateway = FakeGateway::start(vec![Reply::Sse(content_only(&["second"]))]);
+    let run = sandbox.run_in(
+        &elsewhere,
+        &["ask", "--resume", &id, "go on"],
+        &gateway_env(&gateway.chat_url(), TEST_KEY),
+    );
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    let said = format!(
+        "{} no longer exists \u{b7} this session now works in {}",
+        sandbox.workspace.display(),
+        elsewhere.display()
+    );
+    assert!(run.stderr.contains(&said), "{}", run.stderr);
 }
 
 #[test]
@@ -4280,7 +4573,7 @@ fn catalog_missing_counts_are_rebuilt_in_memory_until_a_locked_resume_upgrades_o
     assert_eq!(detail.manifest.total_input_tokens, 11);
     assert_eq!(detail.manifest.total_output_tokens, 7);
     assert!(store
-        .resume_without_waiting(&selector, workspace.path())
+        .resume_without_waiting(&selector, workspace.path(), Elsewhere::Refuse)
         .is_err());
     assert_eq!(
         fs::read(&path).unwrap(),

@@ -992,7 +992,12 @@ impl Teed<'_> {
 impl TurnJournal for Teed<'_> {
     fn record(&mut self, event: SessionEvent) {
         let details = details(&event);
+        let opens = matches!(event, SessionEvent::UserMessage { .. });
         self.journal.record(event);
+        if opens {
+            let sent = bridge::send_ui(&self.events, &self.cancel, UiEvent::Recorded);
+            let _ = bridge::park_on(sent);
+        }
         for (call_id, detail) in details {
             if !self.hand_over(call_id, detail) {
                 return;
@@ -6324,6 +6329,8 @@ mod tests {
             });
         }
         assert_eq!(kept.0.len(), 3, "a record was not journalled");
+        let opened = received.try_recv().expect("that the log has the prompt");
+        assert_eq!(opened, UiEvent::Recorded);
         assert_eq!(
             received.try_recv().expect("the arguments"),
             UiEvent::ToolDetail {

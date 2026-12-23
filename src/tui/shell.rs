@@ -125,7 +125,7 @@ use super::render_request::{Reason, RenderRequest};
 use super::retry;
 use super::router::{self, CommandHandlers};
 use super::rule_confirm::RuleConfirm;
-use super::session_picker::{self, SessionAction, SessionPicker};
+use super::session_picker::{self, FolderAnswer, SessionAction, SessionPicker};
 use super::settings::{self, Setting, SettingsAction, SettingsMenu};
 use super::skills_menu::{self, Origin as SkillsOrigin, SkillsMenu};
 use super::sound::Sound;
@@ -289,6 +289,9 @@ const RESUME_COMMAND: &str = "xfx --resume";
 /// What a resumed session with no title of its own is called
 /// (`session_display_metadata.zig:14`).
 const UNTITLED_SESSION: &str = session_picker::UNTITLED;
+
+/// What stands under a turn whose process left it.
+const LEFT_TURN: &str = "xfx stopped before this turn finished";
 
 /// What `/resume` says while a turn is in hand, rather than opening a picker
 /// (`openSessionPickerWithScope`, `app_session_runtime.zig:2588-2595`): a
@@ -1365,6 +1368,9 @@ pub(crate) struct Shell {
     given_back: VecDeque<HistoryEntry>,
     /// The prompt of the turn in hand, as the composer held it.
     turn_prompt: Option<HistoryEntry>,
+    /// The same, until the log has it ([`UiEvent::Recorded`]): a compaction or
+    /// a catalog the turn waits for comes first ([`Self::unrecorded_text`]).
+    unrecorded: Option<HistoryEntry>,
     /// A Super+X whose clipboard write has not answered yet: its number and
     /// the draft and selection it was made against. The text leaves the draft
     /// only once the clipboard has it, and only if the draft is still what it
@@ -1390,6 +1396,9 @@ pub(crate) struct Shell {
     /// catalog is back when it has been answered, as upstream's is
     /// (`surface_frame.zig:401`, `!modal_active`).
     help_menu: Option<HelpMenu>,
+    /// The session the picker's question was answered with a restart for
+    /// ([`Self::take_restart`]).
+    restart: Option<String>,
     /// The `/resume` picker, while it is up ([`super::session_picker`]).
     ///
     /// The fourth occupant of the band's elastic slot, and like the catalog a
@@ -2149,6 +2158,14 @@ struct WaitingPrompt {
     sent: Option<HistoryEntry>,
 }
 
+impl WaitingPrompt {
+    /// Whether it was sent while a turn was in hand, so it waits for longer
+    /// than its own turn takes to begin.
+    fn waited(&self) -> bool {
+        self.shown || self.queued_at_once
+    }
+}
+
 /// [`BadgeLinks`] for these images.
 fn badge_links<'a>(images: impl IntoIterator<Item = (u32, &'a std::path::Path)>) -> BadgeLinks {
     images
@@ -2793,9 +2810,11 @@ impl Shell {
             drafts: Drafts::new(None),
             given_back: VecDeque::new(),
             turn_prompt: None,
+            unrecorded: None,
             pending_cut: None,
             cuts: 0,
             help_menu: None,
+            restart: None,
             sessions: None,
             wipe: false,
             model_menu: None,
@@ -3252,7 +3271,7 @@ impl Shell {
         let keys = match self.slot()? {
             Slot::Catalog(_) => help_menu::key_help(cols),
             Slot::Settings(_) => settings::key_help(self.model_menu.is_some(), cols),
-            Slot::Sessions(_) => session_picker::key_help(cols),
+            Slot::Sessions(sessions) => sessions.key_help(cols),
             Slot::Models(menu) => menu.key_help(cols),
             Slot::Fork(_) => fork_menu::key_help(cols),
             Slot::Effort(_) => effort_menu::key_help(cols),
@@ -4104,7 +4123,7 @@ impl Shell {
         // holds its own prompt after this ([`Self::forked_into`]).
         self.fork_prompt_held = None;
         self.tally = Tally::default();
-        self.context_used = None;
+        self.context_used = replay.context_used;
         self.forget_session_title();
         // Past every image number the session's prompts already name, so a
         // new attachment's `[Image #N]` is never one of theirs.
@@ -4168,6 +4187,13 @@ impl Shell {
             Reopened::Resumed => self.resumed(replay.title),
             Reopened::Forked { source } => self.forked(replay.title, &source),
         }
+        if replay.cut {
+            self.announce(notice::Notice::new(
+                notice::Tone::Information,
+                "session",
+                crate::session::store::TOO_LARGE_TO_LOAD,
+            ));
+        }
         for turn in replay.turns {
             stamp = self.replay_turn(turn, stamp);
         }
@@ -4191,6 +4217,9 @@ impl Shell {
         // `docs/parity.md`).
         if replay.model_replaced {
             self.announce(notice::Notice::warning("model", MODEL_NOT_RESTORED));
+        }
+        if let Some(moved) = replay.moved {
+            self.announce(notice::Notice::neutral("session", moved));
         }
         // **A resume or a fork is activity**, as upstream's is
         // (`startResumedSessionWarmup` -> `startModelCacheWarmup`,
@@ -4346,9 +4375,14 @@ impl Shell {
             Ending::Failed => {
                 self.run_mark(Mark::Notice(notice::Notice::error("system", "failed")));
             }
-            // The card alone: nothing after a stop the compaction took, as
-            // nothing reached the log of a turn that never concluded.
-            Ending::CompactionCancelled | Ending::Unconcluded => self.run_mark(Mark::EndOfLine),
+            // The card alone, after a stop the compaction took and for a turn
+            // that goes on.
+            Ending::CompactionCancelled | Ending::GoesOn => self.run_mark(Mark::EndOfLine),
+            // fx's line for a turn it was itself the end of
+            // (`stopped_turn_notice`, `session.zig` v0.0.21).
+            Ending::Unconcluded => {
+                self.run_mark(Mark::Notice(notice::Notice::warning("", LEFT_TURN)));
+            }
         }
         self.full.replay(false);
         concluded
@@ -4656,13 +4690,7 @@ impl Shell {
                 {
                     self.prompts.pop_front();
                 }
-                let WaitingPrompt {
-                    estimate,
-                    title,
-                    card,
-                    sent,
-                    ..
-                } = if self
+                let next = if self
                     .prompts
                     .front()
                     .is_some_and(|prompt| prompt.submission == submission)
@@ -4671,6 +4699,14 @@ impl Shell {
                 } else {
                     WaitingPrompt::default()
                 };
+                self.unrecorded.clone_from(&next.sent);
+                let WaitingPrompt {
+                    estimate,
+                    title,
+                    card,
+                    sent,
+                    ..
+                } = next;
                 self.tally.begin(Instant::now(), estimate);
                 self.turn_title = title;
                 self.turn_prompt = sent;
@@ -5089,7 +5125,9 @@ impl Shell {
 
                 self.ask_question(request);
             }
+            UiEvent::Recorded => self.unrecorded = None,
             UiEvent::TurnEnded { failure } => {
+                self.unrecorded = None;
                 self.files.end_edits();
                 // What the terminal is told the turn came to, read before the
                 // cancel is taken below: a turn the user stopped is idle, as
@@ -7124,6 +7162,10 @@ impl Shell {
     /// Tab and Shift-Tab change the scope, and Enter asks the runtime for the
     /// marked session. Anything else is an edit of the search.
     fn offer_to_sessions(&mut self, event: &Input) -> bool {
+        if let Some((id, answer)) = self.sessions.as_ref().and_then(|open| open.answers(event)) {
+            self.answer_folder(id, answer);
+            return true;
+        }
         let Input::Action(action) = event else {
             return false;
         };
@@ -7333,11 +7375,69 @@ impl Shell {
         let Some(id) = self.sessions.as_ref().and_then(SessionPicker::selected) else {
             return;
         };
+        self.ask_for_session(id.clone(), TurnWork::Resume(id));
+    }
+
+    /// The answer to the picker's question where to open session `id`.
+    fn answer_folder(&mut self, id: String, answer: FolderAnswer) {
+        match answer {
+            FolderAnswer::Restart => {
+                self.restart = Some(id);
+                self.leave();
+            }
+            FolderAnswer::Here => self.ask_for_session(id.clone(), TurnWork::ResumeHere(id)),
+            FolderAnswer::None => {}
+        }
+    }
+
+    /// The session xfx is to start again with in the session's own folder,
+    /// once this one has given the terminal back.
+    pub(crate) fn take_restart(&mut self) -> Option<String> {
+        self.restart.take()
+    }
+
+    /// The launch's: `session`, which works in another folder, is asked about
+    /// in the picker before anything is opened.
+    pub(crate) fn ask_folder(&mut self, session: session_picker::ListedSession) {
+        let page = session_picker::page_for(self.geometry.rows);
+        self.open_sessions(SessionPicker::asking(session, page));
+    }
+
+    fn open_sessions(&mut self, picker: SessionPicker) {
+        if self.provider_work_busy() {
+            self.write_notice(&notice::Notice::neutral("session", RESUME_BUSY));
+            return;
+        }
+        if let Err(rejected) = self.work.submit(TurnWork::Sessions) {
+            self.refused(rejected);
+            return;
+        }
+        self.open_search();
+        self.sessions = Some(picker);
+        // No store to list: the picker says `Unable to load sessions.` when
+        // the runtime answers, and the transcript says why, as upstream's
+        // load failure does (`writeSessionPickerError`,
+        // `app_session_runtime.zig:2436-2447@481104fd`).
+        if self.unsaved {
+            self.write_notice(&notice::Notice::error(
+                "session",
+                format!(
+                    "unable to list saved sessions: {}",
+                    crate::session::store::NO_STORE
+                ),
+            ));
+        }
+        self.refit();
+        self.render.request(Reason::Modal);
+    }
+
+    /// Asks the runtime for session `id`, the picker waiting for its answer.
+    fn ask_for_session(&mut self, id: String, work: TurnWork) {
         // A switch, as a provider switch is: Escape can take the picker down
         // before the runtime has resumed, and a prompt typed then waits for
         // the resume before it asks about its title
         // ([`super::worker::WorkHandle::submit_switch`]).
-        match self.work.submit_switch(TurnWork::Resume(id.clone())) {
+        match self.work.submit_switch(work) {
             Ok(()) => {
                 // Another session is on its way in: a fork's prompt, held
                 // under this picker or still on its way with the fork, is the
@@ -7586,8 +7686,8 @@ impl Shell {
     /// `ctrlCComposerMenu`, `ctrlDComposerMenu`, `app_input_runtime.zig`
     /// v0.0.21).
     ///
-    /// Each closes it ([`Self::close_menus`]). `/usage`'s details and an
-    /// `/mcp` server go back to their list first, `/usage` gives a typed
+    /// Each closes it ([`Self::close_menus`]). `/usage`'s details, an
+    /// `/mcp` server and `/resume`'s question go back to their list first, `/usage` gives a typed
     /// search up to the first Ctrl-C and keeps its selection, and over a
     /// typed search Ctrl-D is the forward delete, but in `/effort`. A `$` list
     /// takes only the Escape: its word is the draft's own.
@@ -7617,6 +7717,12 @@ impl Shell {
             }
             Some(Slot::Mcp(menu)) if escape && menu.screen() != super::mcp_menu::Screen::List => {
                 self.mcp_key(super::mcp_menu::Key::Escape);
+            }
+            // The question where to open a session goes back to its list.
+            Some(Slot::Sessions(sessions)) if escape && sessions.asks_folder() => {
+                if let Some(sessions) = self.sessions.as_mut() {
+                    sessions.drop_question();
+                }
             }
             // The picked session is on its way in: the key stops that work.
             Some(Slot::Sessions(sessions)) if cancel && sessions.is_resuming() => return false,
@@ -15217,6 +15323,14 @@ fn kept_text(text: &str, entities: &Entities) -> String {
     out
 }
 
+/// One number for `value`: two looks at it that differ are told apart.
+fn hash_of(value: &impl std::hash::Hash) -> u64 {
+    use std::hash::{DefaultHasher, Hasher};
+    let mut hasher = DefaultHasher::new();
+    value.hash(&mut hasher);
+    hasher.finish()
+}
+
 /// Whether the line gives a goal its task, which goes out as a prompt -- or
 /// would, were it not one that is refused.
 fn starts_goal(submitted: &Submitted) -> bool {
@@ -15413,34 +15527,8 @@ impl CommandHandlers for Shell {
     /// -- a `/model` being answered, a catalog loading -- is no response; the
     /// picker's listing simply runs after it.
     fn resume(&mut self) {
-        if self.provider_work_busy() {
-            self.write_notice(&notice::Notice::neutral("session", RESUME_BUSY));
-            return;
-        }
-        if let Err(rejected) = self.work.submit(TurnWork::Sessions) {
-            self.refused(rejected);
-            return;
-        }
-        self.open_search();
-        self.sessions = Some(SessionPicker::open(
-            "",
-            session_picker::page_for(self.geometry.rows),
-        ));
-        // No store to list: the picker says `Unable to load sessions.` when
-        // the runtime answers, and the transcript says why, as upstream's
-        // load failure does (`writeSessionPickerError`,
-        // `app_session_runtime.zig:2436-2447@481104fd`).
-        if self.unsaved {
-            self.write_notice(&notice::Notice::error(
-                "session",
-                format!(
-                    "unable to list saved sessions: {}",
-                    crate::session::store::NO_STORE
-                ),
-            ));
-        }
-        self.refit();
-        self.render.request(Reason::Modal);
+        let page = session_picker::page_for(self.geometry.rows);
+        self.open_sessions(SessionPicker::open("", page));
     }
 
     /// `/fork` (`commandForkSession` -> `openForkMenu`, `vercel-labs/fx@481104fd
@@ -17014,6 +17102,7 @@ impl Shell {
         // title nothing: none of them belongs to the session that starts now.
         // Nor will a steer sent into that turn.
         self.prompts.clear();
+        self.unrecorded = None;
         self.work.drop_steers();
         self.steers.clear();
         // A `/fork` about the conversation being dropped: its menu, the
@@ -17123,6 +17212,7 @@ impl Shell {
             | UiEvent::Notice(_)
             | UiEvent::Retrying { .. }
             | UiEvent::Restarted
+            | UiEvent::Recorded
             | UiEvent::NotSent { .. }
             | UiEvent::Steered { .. }
             | UiEvent::CutShort
@@ -17715,6 +17805,30 @@ impl Shell {
         }
     }
 
+    /// The prompts that were sent and are not in the log yet, oldest first:
+    /// the one whose turn has just begun, those sent into the running turn
+    /// that it has not taken, and those that wait behind it. A crash would
+    /// take them, so the draft holds them until the log does, and a session
+    /// opened again has them in its composer (`input_accepted`,
+    /// `src/core/session/session_adapter.zig`, `vercel-labs/fx` v0.0.21, which
+    /// keeps them in its log). `last` is the exit's: the turn it stops writes
+    /// its own prompt down.
+    fn unrecorded_text(&self, last: bool) -> String {
+        let kept =
+            |entry: &HistoryEntry| kept_text(entry.text(), &Entities::recalled(entry.entities()));
+        let waiting = self
+            .waiting_prompts()
+            .filter(|prompt| prompt.waited())
+            .filter_map(|prompt| prompt.sent.as_ref());
+        self.unrecorded
+            .iter()
+            .filter(|_| !last)
+            .map(kept)
+            .chain(self.steers.iter().map(|(_, prompt, _)| prompt.clone()))
+            .chain(waiting.map(kept))
+            .fold(String::new(), |held, next| crate::draft::join(&held, &next))
+    }
+
     /// Hands the unsent text to the thread that keeps it, when it is due, and
     /// says whether it did. `last` is the exit's.
     fn hand_draft(&mut self, now: Instant, last: bool) -> bool {
@@ -17726,14 +17840,23 @@ impl Shell {
             .then(|| self.work.saved_session())
             .flatten();
         let (holder, text) = self.own_draft();
+        // By their numbers, so a pasted prompt is not read once a tick.
+        let begun = self.unrecorded.is_some() && !last;
+        let steers: Vec<u64> = self.steers.iter().map(|(id, _, _)| *id).collect();
+        let waiting: Vec<usize> = self
+            .waiting_prompts()
+            .filter(|prompt| prompt.waited())
+            .map(|prompt| prompt.submission)
+            .collect();
         let look = Look {
             holder,
             revision: self.draft_revision,
-            empty: text.is_empty(),
+            sent: hash_of(&(begun, &steers, &waiting)),
+            empty: text.is_empty() && !begun && steers.is_empty() && waiting.is_empty(),
         };
         let due = self.drafts.due(session.as_ref(), look, now, last);
         if due {
-            let text = self.own_draft_kept();
+            let text = crate::draft::join(&self.unrecorded_text(last), &self.own_draft_kept());
             self.drafts.hand(session.as_ref(), text);
         }
         due
@@ -34233,6 +34356,9 @@ mod tests {
             provider: None,
             unauthenticated: None,
             model_replaced: false,
+            moved: None,
+            cut: false,
+            context_used: None,
             next_image: 1,
         }
     }
@@ -34554,6 +34680,7 @@ mod tests {
             provider: None,
             permission_mode: PermissionMode::Ask,
             turns,
+            in_log: 0,
             grants: Vec::new(),
             total_input_tokens: 0,
             total_output_tokens: 0,
@@ -34562,6 +34689,8 @@ mod tests {
             renamed: None,
             goal: None,
             checkpoint: None,
+            context_used: None,
+            calibration: None,
             turn_settings: None,
         };
         Hydration::of(&state, None)
@@ -36033,6 +36162,60 @@ mod tests {
         assert!(shell.editor.is_empty(), "the search outlived the picker");
         assert!(shell.owes_wipe());
         assert_eq!(shell.geometry.panel, 0);
+    }
+
+    #[test]
+    fn the_pickers_folder_question_restarts_opens_here_or_goes_back() {
+        use super::super::session_picker::{ListedSession, Listing, ResumeFailure};
+        let row = ListedSession {
+            id: "a".to_string(),
+            title: Some("first question alpha".to_string()),
+            workspace: "/x/other".to_string(),
+            updated_at_ms: 0,
+            turns: 1,
+        };
+        let asked = || {
+            let mut shell = shell(40, 120);
+            shell.ask_folder(row.clone());
+            assert_eq!(shell.picks_up(), TurnWork::Sessions);
+            shell.work.give_back();
+            shell.apply(UiEvent::Sessions(Some(Listing {
+                current: Vec::new(),
+                all: vec![row.clone()],
+                now_ms: 0,
+            })));
+            assert!(shell
+                .band_rows()
+                .iter()
+                .any(|row| visible_text(row).contains("works in /x/other. Restart xfx there?")));
+            shell
+        };
+        // What is typed or pasted at it is no answer, and no search either.
+        let mut shell = asked();
+        shell.route_bytes(b"zz\x1b[200~n\ry\x1b[201~");
+        assert!(shell.editor.is_empty() && !shell.leaving());
+        assert!(shell.sent.try_recv().is_err(), "a paste answered");
+        // Escape: the list, then Enter asks the runtime as on any row, whose
+        // refusal asks again.
+        shell.route_bytes(b"\x1b");
+        shell.settle_input(Instant::now() + Decoder::ESC_TIMEOUT);
+        assert!(shell.sessions.is_some());
+        shell.route_bytes(b"\r");
+        assert_eq!(shell.picks_up(), TurnWork::Resume("a".to_string()));
+        shell.work.give_back();
+        shell.apply(UiEvent::ResumeFailed {
+            id: "a".to_string(),
+            failure: ResumeFailure::OtherFolder,
+        });
+        shell.route_bytes(b"n");
+        assert_eq!(shell.picks_up(), TurnWork::ResumeHere("a".to_string()));
+        assert_eq!(shell.take_restart(), None);
+
+        let mut shell = asked();
+        shell.route_bytes(b"\r");
+        assert!(shell.leaving());
+        assert_eq!(shell.take_restart().as_deref(), Some("a"));
+        assert!(shell.sent.try_recv().is_err(), "it was opened here too");
     }
 
     #[test]
@@ -63917,6 +64100,56 @@ mod tests {
         shell.route_bytes(b"\x15");
         drafts_settled(&mut shell, after(901));
         assert_eq!(drafts_on_disk(home.path()), []);
+    }
+
+    #[test]
+    fn a_session_too_large_to_load_says_so_above_the_turns_it_shows() {
+        let mut shell = shell(24, 160);
+        let mut replay = logged(vec![logged_turn(
+            "asked last",
+            Vec::new(),
+            crate::session::TurnConclusion::left(),
+        )]);
+        replay.cut = true;
+        shell.hydrate(replay, false);
+        let document = shell.document();
+        let said = "i session: This session is too large to load whole: xfx shows the newest \
+                    20 MB of turns. Older turns stay saved.";
+        let top = ["\u{bb} session resumed: asked last", "", said, ""];
+        assert_eq!(document[..4], top, "{document:?}");
+        assert!(document[4].contains("asked last"), "{document:?}");
+    }
+
+    #[test]
+    fn a_prompt_that_waits_for_its_turn_is_kept_until_the_log_has_it() {
+        let home = tempfile::tempdir().expect("a home");
+        let mut shell = keeping(home.path(), Some(SESSION_A));
+        turn_running(&mut shell, b"edit the notes\r");
+        let mut now = Instant::now();
+        let mut settled = |shell: &mut Fixture| {
+            for _ in 0..2 {
+                now += Duration::from_secs(1);
+                drafts_settled(shell, now);
+            }
+            drafts_on_disk(home.path())
+        };
+        let kept = |text: &str| of_session(SESSION_A, text);
+        // A turn may wait for a compaction before the log has its prompt.
+        assert_eq!(settled(&mut shell), kept("edit the notes"));
+        shell.apply(UiEvent::Recorded);
+        assert_eq!(settled(&mut shell), []);
+        // Another waits behind it.
+        shell.route_bytes(b"then the tests\r");
+        shell.route_bytes(b"half");
+        let both = "then the tests\n\nhalf";
+        assert_eq!(settled(&mut shell), kept(both));
+        // Its turn begins, and still nothing has written it down.
+        let submission = shell.work.accepted();
+        shell.apply(UiEvent::TurnEnded { failure: None });
+        shell.apply(UiEvent::TurnStarted { submission });
+        assert_eq!(settled(&mut shell), kept(both));
+        shell.apply(UiEvent::Recorded);
+        assert_eq!(settled(&mut shell), kept("half"));
     }
 
     #[test]

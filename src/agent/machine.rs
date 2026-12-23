@@ -64,16 +64,18 @@ use super::instructions::Context;
 use super::steering::Steering;
 use super::tokens::{self, Progress, Streamed};
 use crate::gateway::protocol::{
-    Completion, CompletionRequest, ContentPart, FinishReason, Message, ResultStatus, ToolChoice,
-    MALFORMED_CALL,
+    Completion, CompletionRequest, ContentPart, FinishReason, Message, ResultStatus, ToolCall,
+    ToolChoice, MALFORMED_CALL,
 };
 use crate::gateway::{DeltaSink, Provider, ProviderError};
 use crate::goal::Status;
 use crate::output::{Answers, Event, EventSink, Resend};
+use crate::session::store::left;
 use crate::session::{
-    CancellationOrigin, LineCounts, RecordedChange, RecordedToolCall, SessionEvent, SteerSource,
-    TerminalReason, ToolEnding, TurnConclusion,
+    CancellationOrigin, CountedRequest, LineCounts, RecordedChange, RecordedToolCall, SessionEvent,
+    SteerSource, TerminalReason, ToolEnding, TurnConclusion,
 };
+use crate::tools::question::ASK_USER_QUESTION;
 use crate::tools::{Outcome, Registry};
 use crate::workspace::ProjectContext;
 
@@ -477,6 +479,9 @@ pub struct TurnMachine {
     /// The request the next step sends, as the compactor was shown it, for
     /// the provider's count of it ([`StepCompactor::answered`]).
     measured: Option<crate::agent::compact::RequestCost>,
+    /// The last of those the provider counted, for the log to keep
+    /// ([`SessionEvent::UsageRecorded`]'s `counted`).
+    counted: Option<CountedRequest>,
     /// The sentence a stopped compaction stopped the turn with
     /// ([`StepCompactor::stopped`]).
     compaction_stop: Option<String>,
@@ -502,6 +507,8 @@ pub struct TurnMachine {
     answered: bool,
     /// The log holds the turn's beginning already ([`Self::going_on`]).
     opened: bool,
+    /// The calls its process left without a result ([`Left::stopped`]).
+    unanswered: Vec<ToolCall>,
     /// What the person sends into the turn while it runs, when the caller
     /// lets them ([`Self::with_steering`]).
     steering: Option<Steering>,
@@ -537,17 +544,47 @@ pub struct TurnMachine {
     compactor: Option<Compactor>,
 }
 
-/// A turn whose model was changed before the model had answered anything in it:
-/// what was asked, what the person said since, and what of an answer they have
-/// read. No step of it completed, so no provider's own blocks are in it.
+/// A turn to go on with that the log has already opened: what was asked, what
+/// the person said since, and what of an answer they have read.
+///
+/// One whose model was changed before the model had answered anything in it, so
+/// no step of it completed and no provider's own blocks are in it. Or one its
+/// process left at a question ([`Self::stopped`]).
 #[derive(Debug)]
 pub struct Left {
     user: Message,
     suffix: Vec<Message>,
+    suffix_start: usize,
+    exchange_ends: Vec<usize>,
+    unanswered: Vec<ToolCall>,
     partial: String,
     output: Answers,
     spent: bool,
     written: u64,
+}
+
+impl Left {
+    /// A turn its process left ([`crate::session::store::left`]).
+    pub(crate) fn stopped(turn: crate::session::store::left::StoppedTurn) -> Self {
+        let owed = turn.unanswered.into_iter();
+        Self {
+            user: turn.user,
+            suffix: turn.suffix,
+            suffix_start: turn.suffix_start,
+            exchange_ends: turn.exchange_ends,
+            unanswered: owed
+                .map(|call| ToolCall {
+                    id: call.id,
+                    name: call.name,
+                    input: call.input,
+                })
+                .collect(),
+            partial: String::new(),
+            output: Answers::default(),
+            spent: false,
+            written: 0,
+        }
+    }
 }
 
 /// The finish reason a turn a compaction ended is concluded with: upstream's
@@ -690,7 +727,8 @@ impl TurnMachine {
             .mcp()
             .map(|link| crate::mcp::catalog::servers_block(&link.runtime))
             .unwrap_or_default();
-        let history = request.history.clone();
+        // Moved, for a long conversation is megabytes.
+        let history = std::mem::take(&mut request.history);
         let user = user_message(&request, None);
         let tools = Registry::builtin().advertisement_for(&request.tools);
         let base = super::instructions::base(request.tools.bash_only() && !tools.is_empty());
@@ -710,6 +748,7 @@ impl TurnMachine {
             suffix_start: 0,
             exchange_ends: Vec::new(),
             measured: None,
+            counted: None,
             compaction_stop: None,
             compacted_in_turn: false,
             output: Answers::default(),
@@ -718,6 +757,7 @@ impl TurnMachine {
             joined: false,
             answered: false,
             opened: false,
+            unanswered: Vec::new(),
             steering: None,
             steps: 0,
             finalized: false,
@@ -744,11 +784,15 @@ impl TurnMachine {
         self
     }
 
-    /// The same turn, as it was when its model was changed: the log holds its
+    /// The same turn, as it was when it was left: the log holds its
     /// beginning, so nothing opens it again.
     pub fn going_on(mut self, left: Left) -> Self {
         self.user = left.user;
         self.suffix = left.suffix;
+        self.compacted_in_turn = left.suffix_start > 0;
+        self.suffix_start = left.suffix_start;
+        self.exchange_ends = left.exchange_ends;
+        self.unanswered = left.unanswered;
         self.partial = left.partial;
         self.output = left.output;
         self.spent = left.spent;
@@ -762,6 +806,9 @@ impl TurnMachine {
         Left {
             user: self.user,
             suffix: self.suffix,
+            suffix_start: self.suffix_start,
+            exchange_ends: self.exchange_ends,
+            unanswered: self.unanswered,
             partial: self.partial,
             output: self.output,
             spent: self.spent,
@@ -991,6 +1038,7 @@ impl TurnMachine {
                 input_tokens,
                 output_tokens,
                 turn_output_tokens: Some(self.written),
+                counted: self.counted.take(),
             });
         }
 
@@ -1086,6 +1134,7 @@ impl TurnMachine {
         let mut malformed = 0;
         // The last reply had nothing in it, and the model was asked again.
         let mut nudged = false;
+        self.answer_what_was_left(events, journal).await?;
         loop {
             if self.request.cancel.is_cancelled() {
                 return Err(TurnError::Cancelled);
@@ -1144,6 +1193,13 @@ impl TurnMachine {
                         self.compactor.as_mut(),
                     ) {
                         compactor.answered(&request, input);
+                        self.counted = Some(CountedRequest {
+                            model: self.request.model.clone(),
+                            input_tokens: input,
+                            bytes: request.bytes as u64,
+                            text_tokens: request.text_tokens as u64,
+                            images: request.images.as_ref().map(super::compact::to_hex),
+                        });
                     }
                     *completion
                 }
@@ -1352,6 +1408,69 @@ impl TurnMachine {
                 return Ok(self.outcome(completion));
             }
         }
+    }
+
+    /// Answers the calls the turn was left at ([`Left::stopped`]), before its
+    /// next request: a question by asking it again, and any other in words,
+    /// for nothing may be run twice unasked (`askStoppedQuestionsAgain`,
+    /// `orchestrator.zig`, `vercel-labs/fx` v0.0.21). A question that gets no
+    /// answer now ends the turn, so that nothing goes out by itself.
+    async fn answer_what_was_left(
+        &mut self,
+        events: &mut dyn EventSink,
+        journal: &mut dyn TurnJournal,
+    ) -> Result<(), TurnError> {
+        let calls = std::mem::take(&mut self.unanswered);
+        for (at, call) in calls.iter().enumerate() {
+            let asks = call.name == ASK_USER_QUESTION.name();
+            let result = if asks {
+                let start = Event::ToolStart {
+                    call_id: call.id.clone(),
+                    tool: call.name.clone(),
+                    shown: ASK_USER_QUESTION.shown(&call.input),
+                };
+                events.emit(&start).map_err(TurnError::Sink)?;
+                let result = Registry::builtin()
+                    .execute(call, &self.request.tools)
+                    .map_err(|err| TurnError::ToolCallUnsupported { tool: err.name })?;
+                let back = Event::ToolResult {
+                    call_id: call.id.clone(),
+                    tool: call.name.clone(),
+                    ok: result.ok,
+                    detail: result.detail.to_string(),
+                    outcome: result.outcome,
+                    changes: None,
+                };
+                events.emit(&back).map_err(TurnError::Sink)?;
+                result
+            } else {
+                crate::tools::ToolResult::failure(left::answer(at, &call.name))
+            };
+            journal.record(SessionEvent::ToolResult {
+                call_id: call.id.clone(),
+                tool: call.name.clone(),
+                ok: result.ok,
+                output: result.output.clone(),
+                ending: recorded_ending(result.outcome),
+                lines: None,
+                change: None,
+            });
+            let answered = result.ok;
+            self.suffix.push(if answered {
+                Message::tool_result_with_images(&call.id, &call.name, result.output, Vec::new())
+            } else {
+                Message::tool_ended(&call.id, &call.name, result.output, ResultStatus::Failure)
+            });
+            // As after any call: the stop it was answered with is read now.
+            yield_once().await;
+            if self.request.cancel.is_cancelled() || (asks && !answered) {
+                return Err(TurnError::Cancelled);
+            }
+        }
+        if !calls.is_empty() {
+            self.exchange_ends.push(self.suffix.len());
+        }
+        Ok(())
     }
 
     /// The turn as `completion`, its last step, ended it.
@@ -1818,6 +1937,7 @@ impl TurnMachine {
     /// Takes a compaction's history, and its share of this turn's own steps.
     fn compacted(&mut self, compaction: StepCompaction) {
         self.compacted_in_turn = true;
+        self.counted = None;
         self.history = compaction.history;
         // The start of exchange `exchanges`, counted from the turn's first:
         // right after the results of the step before it, so the steers that
@@ -2509,6 +2629,7 @@ mod tests {
                 input_tokens: None,
                 output_tokens: None,
                 turn_output_tokens: Some(0),
+                counted: None,
             }]
         );
 
@@ -3615,11 +3736,13 @@ mod tests {
     #[test]
     fn a_new_machine_starts_from_history_plus_the_user_prompt() {
         let (_dir, tools) = tools();
+        let history = vec![Message::user("before")];
+        let handed = history.as_ptr();
         let machine = TurnMachine::new(TurnRequest {
             images: Vec::new(),
             model: "m".to_string(),
             prompt: "now".to_string(),
-            history: vec![Message::user("before")],
+            history,
             max_steps: 1,
             resend_for: Some(Duration::ZERO),
             cancel: crate::gateway::CancelToken::new(),
@@ -3627,6 +3750,9 @@ mod tests {
         });
         assert_eq!(conversation(&machine.messages()), ["before", "now"]);
         assert_eq!(machine.steps(), 0);
+        // The messages it was handed, and no copy of them.
+        assert!(std::ptr::eq(machine.history.as_ptr(), handed));
+        assert!(machine.request.history.is_empty());
     }
 
     #[test]
