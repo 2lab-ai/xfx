@@ -555,8 +555,8 @@ impl Grid {
 
     /// Whether row `line` holds other cells here than in `other`.
     pub(crate) fn differs(&self, line: u16, other: &Grid) -> bool {
-        let cells = |grid: &Grid| grid.span(line).map(|span| grid.cells[span].to_vec());
-        cells(self) != cells(other)
+        let ours = self.span(line).map(|span| &self.cells[span]);
+        ours != other.span(line).map(|span| &other.cells[span])
     }
 
     /// Blanks one row, as `EL` from its first column does.
