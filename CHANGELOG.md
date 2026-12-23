@@ -9,8 +9,33 @@ upstream `fx`.** What is and is not implemented lives in
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-24
+
+xfx keeps working on a task until it is done. A busy provider, a lost connection, a long
+command or a cut answer no longer ends the turn, text you did not send comes back after a
+crash, and `/goal` goes on until the model says that the task is done. The screen follows
+fx v0.0.21.
+
+**Before you upgrade from 0.3.0:**
+
+- `auto`, the default mode, asks you about what it does not run by itself, such as your
+  tests. It refused before. A script that reads the plain output of `xfx ask` on a
+  terminal now waits for your answer; `< /dev/null` keeps the refusal.
+- A command runs until it ends, and a turn has no step limit. Set `max_agent_steps` if you
+  want one.
+- A command that needs a shell runs in `/bin/bash`. An "always" you gave such a command is
+  asked about again, once.
+- A session that used a goal cannot be opened by 0.3.0. Your settings and your other
+  sessions can.
+- `/setup` is `/provider` now. `xfx setup` stays.
+- From 1.0, the session logs, the settings, the JSON events and the exit codes keep their
+  meaning until 2.0. The README says what is not promised.
+
 ### Added
 
+- `xfx --bash-only`, and `xfx ask --bash-only`, give the model the terminal and no other
+  tool. It works by composing commands and by small scripts that it writes and uses
+  again. The permissions are the same.
 - `/fork` can start after the last answer: `Fork at this exact point`, the row it
   opens on. A session another xfx has open can be forked from `/resume` with `f`.
 - A fork keeps every permission rule of the session it was made from, allows and
@@ -86,6 +111,11 @@ upstream `fx`.** What is and is not implemented lives in
   not when the model has none.
 - `/skills` and the list after `/allowlist add tool ` and `/sound ` no longer offer
   what xfx refuses.
+- Escape twice clears the draft only when nothing was typed in between.
+- xfx says at launch when a session cannot be saved because `HOME` is not set.
+- `/settings` finds a model by its name.
+- `/model` says `effort: default` for a model that has no effort levels. It named the
+  level of the model before, which was not sent.
 - Closing a menu gives back what you had typed, with its pictures and pasted
   text. Escape and Ctrl+C close every menu, and so does Ctrl+D when nothing is
   typed in it. None of them quits xfx any more, and Ctrl+O no longer hides a menu.
@@ -163,6 +193,11 @@ upstream `fx`.** What is and is not implemented lives in
 
 ### Changed
 
+- The question about a command says where it would run in words, as in `runs in
+  /bin/bash, in the folder api`. It said `terminal.exec shell=/bin/bash cwd=api`.
+- A failed request is said in the provider's own words and no longer as its JSON.
+- Short notes, such as a paste that was not taken, stand beside the footer for some
+  seconds. They were lines of the conversation.
 - `/allowlist` calls its two tables `workspace` and `global`, and a saved setting
   says `global settings`. They were `local` and `user`, which `/allowlist` still
   reads. No rule moves.

@@ -481,7 +481,7 @@ release page, and the platform is `aarch64-apple-darwin`, `x86_64-apple-darwin`,
 `aarch64-unknown-linux-gnu` or `x86_64-unknown-linux-gnu`.
 
 ```bash
-tag=v0.3.0
+tag=v1.0.0
 platform=aarch64-apple-darwin
 
 curl -LO "https://github.com/2lab-ai/xfx/releases/download/$tag/xfx-$platform.tar.gz"

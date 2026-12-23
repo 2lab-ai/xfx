@@ -451,7 +451,7 @@ arm64는 Ubuntu 24.04나 Debian 13에 있는 2.39 이상, x86_64는 2.34 이상�
 `x86_64-unknown-linux-gnu` 가운데 하나입니다.
 
 ```bash
-tag=v0.3.0
+tag=v1.0.0
 platform=aarch64-apple-darwin
 
 curl -LO "https://github.com/2lab-ai/xfx/releases/download/$tag/xfx-$platform.tar.gz"
