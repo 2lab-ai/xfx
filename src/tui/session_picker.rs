@@ -17,8 +17,9 @@
 //! in its own (`composeTitleRow`, `:340-415`). The marked row is the bold hint
 //! grey, title and metadata both; every other row is dim. A screen too narrow
 //! to give the title twelve columns beside the metadata drops the metadata and
-//! gives the title the row; a title too wide for its column loses its middle to
-//! an ellipsis.
+//! gives the title the row; a title too wide for its column, which is sixty
+//! cells at most, ends in an ellipsis (`appendTerminalSafeSingleLine`,
+//! `row_text.zig` v0.0.21).
 //!
 //! # What it lists
 //!
@@ -95,6 +96,9 @@ const EMPTY: &str = "No sessions found.";
 /// What a compact row with a failure under it ends with (`:483`).
 const RETRY: &str = " \u{b7} retry";
 
+/// The same for one another xfx has open (`compact_busy_text`, v0.0.21).
+const BUSY: &str = " \u{b7} busy, f fork";
+
 /// The same for one of another folder (`compact_question_text`, v0.0.21).
 const RESTART: &str = " \u{b7} restart there?";
 
@@ -109,8 +113,6 @@ const LEAST_PAGE: usize = 10;
 /// header, the gap and the load-more row (`resumePageLimitForRows`).
 const PAGE_CHROME_ROWS: u16 = 7;
 
-const ELLIPSIS: &str = "\u{2026}";
-
 /// What the hint row says while the picker is up, widest first
 /// (`input_presentation.zig:834-840`, the `scope` variants). The first that
 /// fits is shown, and the last -- cut by the painter -- when none does.
@@ -120,6 +122,14 @@ const KEY_HELP: [&str; 5] = [
     "\u{2191}\u{2193} move  tab scope  enter  esc",
     "enter resume  esc close",
     "enter esc",
+];
+
+/// The same while the marked session is open in another xfx
+/// (`busy_row_hint_variants`, `resume_menu_presentation.zig` v0.0.21).
+const BUSY_HELP: [&str; 3] = [
+    "enter retry     f fork     esc back",
+    "enter retry  f fork  esc back",
+    "enter f esc",
 ];
 
 /// The same while the picker asks where to open the marked session
@@ -222,10 +232,11 @@ pub(crate) enum Scope {
 /// (`composeSelectionFailureRow`, `:454-478`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ResumeFailure {
-    /// Another xfx holds its writer lock.
+    /// Another xfx holds its writer lock. A fork of it can be opened
+    /// ([`RowAnswer::Fork`]).
     OpenElsewhere,
     /// It works in another folder, which still exists, so the picker asks
-    /// where to open it ([`FolderAnswer`]): a question, and no failure.
+    /// where to open it ([`RowAnswer`]): a question, and no failure.
     OtherFolder,
     /// Anything else: gone, damaged, insecure, unreadable.
     Unavailable,
@@ -233,7 +244,7 @@ pub(crate) enum ResumeFailure {
 
 impl ResumeFailure {
     /// Upstream's sentence, with this product's name in it where upstream's
-    /// names its own -- the sentence tells the user to go and close it there.
+    /// names its own.
     ///
     /// Upstream's third, `This session is being updated. Wait a moment, then
     /// press enter to retry.`, has no xfx counterpart: xfx's store reads
@@ -246,8 +257,7 @@ impl ResumeFailure {
     fn sentence(self, folder: &str) -> String {
         match self {
             Self::OpenElsewhere => {
-                "This session is open in another xfx. Close it there, then press enter to retry."
-                    .into()
+                "This session is open in another xfx. Fork it, or close it there and retry.".into()
             }
             Self::OtherFolder => {
                 format!("This session works in {folder}. Restart xfx there?")
@@ -257,16 +267,20 @@ impl ResumeFailure {
     }
 }
 
-/// What a key answers the question where to open a session of another folder
-/// (D112, `routeFolderQuestionByte`, `app_input_runtime.zig` v0.0.21).
+/// What a key answers the row under the header that waits for one
+/// (`routeFolderQuestionByte`, `routeBusyRowByte`, `app_input_runtime.zig`
+/// v0.0.21).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FolderAnswer {
-    /// Enter or `y`: xfx starts again in the session's folder.
+pub(crate) enum RowAnswer {
+    /// Enter or `y` to the question where to open a session of another folder
+    /// (D112): xfx starts again in that folder.
     Restart,
-    /// `n`: the session is opened here, and works here from then on.
+    /// `n` to it: the session is opened here, and works here from then on.
     Here,
-    /// No answer. The question takes no text, so what is typed or pasted at
-    /// it does not change the search, and with it the row it is about.
+    /// `f` on a session another xfx has open: a fork of it is opened.
+    Fork,
+    /// No answer. The row takes no text, so what is typed or pasted at it does
+    /// not change the search, and with it the row it is about.
     None,
 }
 
@@ -353,7 +367,8 @@ pub(crate) struct SessionPicker {
     // for the two scopes so switching tabs cannot mix their row indexes.
     navigation: super::menu_frame::Navigation,
     hits: [Vec<Option<super::fuzzy_match::Match>>; 2],
-    /// Why the last Enter did not resume, and which session it was about.
+    /// Why the last Enter did not resume, and the session that is answered
+    /// about: the marked one, or the fork of it that a question is about.
     failure: Option<(String, ResumeFailure)>,
     /// The session an Enter has asked the runtime for, until it answers. A
     /// second Enter meanwhile asks for nothing.
@@ -550,40 +565,49 @@ impl SessionPicker {
         items.get(self.selected).map(|session| session.id.clone())
     }
 
-    /// The session of another folder the picker asks about, and what `event`
-    /// answers. `None` when it asks nothing, or for a key that leaves the
-    /// question: Escape, a move, the other scope, the way out of the session.
-    pub(crate) fn answers(&self, event: &Input) -> Option<(String, FolderAnswer)> {
-        let Some((id, ResumeFailure::OtherFolder)) = &self.failure else {
-            return None;
-        };
+    /// The session the row under the header waits for an answer about, and what
+    /// `event` answers. `None` when it waits for none, or for a key that leaves
+    /// it: Escape, a move, the other scope, the way out of the session -- and
+    /// the Enter that tries a session open elsewhere again.
+    pub(crate) fn answers(&self, event: &Input) -> Option<(String, RowAnswer)> {
+        let (id, failure) = self.failure.as_ref()?;
+        let folder = *failure == ResumeFailure::OtherFolder;
         let answer = match event {
-            Input::Action(Action::Submit) | Input::Text('y' | 'Y') => FolderAnswer::Restart,
-            Input::Text('n' | 'N') => FolderAnswer::Here,
+            _ if !self.waits_for_an_answer() => return None,
+            Input::Action(Action::Submit) | Input::Text('y' | 'Y') if folder => RowAnswer::Restart,
+            Input::Text('n' | 'N') if folder => RowAnswer::Here,
+            Input::Text('f' | 'F') if !folder => RowAnswer::Fork,
             Input::Action(
-                Action::Escape
+                Action::Submit
+                | Action::Escape
                 | Action::Up
                 | Action::Down
                 | Action::PageUp
                 | Action::PageDown
                 | Action::Tab
                 | Action::BackTab
+                | Action::ControlJ
+                | Action::ControlK
                 | Action::Cancel
                 | Action::Eof
                 | Action::Redraw,
             )
             | Input::Report(_) => return None,
-            _ => FolderAnswer::None,
+            _ => RowAnswer::None,
         };
         Some((id.clone(), answer))
     }
 
-    /// Whether it asks where to open the marked session.
-    pub(crate) fn asks_folder(&self) -> bool {
-        matches!(self.failure, Some((_, ResumeFailure::OtherFolder)))
+    /// Whether the row under the header waits for a key: where to open the
+    /// marked session, or whether to fork it.
+    pub(crate) fn waits_for_an_answer(&self) -> bool {
+        matches!(
+            self.failure,
+            Some((_, ResumeFailure::OtherFolder | ResumeFailure::OpenElsewhere))
+        )
     }
 
-    /// Escape at the question: the list, as it was.
+    /// Escape at that row: the list, as it was.
     pub(crate) fn drop_question(&mut self) {
         self.failure = None;
     }
@@ -594,22 +618,31 @@ impl SessionPicker {
         self.pending = Some(id);
     }
 
+    /// Whether session `id`, or a fork of it, was chosen here and is on its way
+    /// in.
+    pub(crate) fn waits_for(&self, id: &str) -> bool {
+        self.pending.as_deref() == Some(id)
+    }
+
     /// Whether a session chosen here is on its way in.
     pub(crate) fn is_resuming(&self) -> bool {
         self.pending.is_some()
     }
 
     /// The runtime could not resume `id`: the row under the header says why,
-    /// and Enter may ask again.
+    /// and Enter may ask again. `id` is the session chosen here, or the fork of
+    /// it that `f` made, whose folder is asked about as any session's is.
     ///
-    /// A question is about the marked session. One whose mark has moved on
-    /// while the runtime looked is not asked, so no key answers for a row
-    /// the person has left.
+    /// A row that waits for an answer is about the marked session. One whose
+    /// mark has moved on while the runtime looked is not shown, so no key
+    /// answers for a row the person has left.
     pub(crate) fn failed(&mut self, id: String, failure: ResumeFailure) {
-        self.pending = None;
-        let marked = self.items().get(self.selected).map(|row| row.id == id);
-        let asked = failure != ResumeFailure::OtherFolder || marked == Some(true);
-        self.failure = asked.then_some((id, failure));
+        let chosen = self.pending.take().unwrap_or_else(|| id.clone());
+        let marked = self.items().get(self.selected).map(|row| row.id == chosen);
+        self.failure = Some((id, failure));
+        if self.waits_for_an_answer() && marked != Some(true) {
+            self.failure = None;
+        }
     }
 
     /// The scope's sessions, every page.
@@ -841,6 +874,7 @@ impl SessionPicker {
             let row = if layout.feedback_inline {
                 let said = match self.failure {
                     Some((_, ResumeFailure::OtherFolder)) => RESTART,
+                    Some((_, ResumeFailure::OpenElsewhere)) => BUSY,
                     _ => RETRY,
                 };
                 let budget = cols.saturating_sub(u16::try_from(cells(said)).unwrap_or(0));
@@ -971,7 +1005,7 @@ fn title_row(
         palette.dim()
     };
     row.push_str(style);
-    row.push_str(&middle_ellipsized(&title, title_col));
+    row.push_str(&super::picker::ellipsized(&title, title_col));
     row.push_str(palette.reset());
     if show_metadata {
         pad_to(&mut row, prefix + title_col + COLUMN_GAP);
@@ -1045,50 +1079,6 @@ fn one_line(text: &str) -> String {
     text.replace(['\n', '\r'], " ")
 }
 
-/// `text` in at most `budget` cells, its middle swapped for an ellipsis when
-/// it does not fit -- the head gets the odd cell
-/// (`appendSingleLineMiddleEllipsized`, `row_text.zig:64-108`).
-fn middle_ellipsized(text: &str, budget: usize) -> String {
-    if budget == 0 {
-        return String::new();
-    }
-    if cells(text) <= budget {
-        return text.to_string();
-    }
-    if budget == 1 {
-        return ELLIPSIS.to_string();
-    }
-    let content = budget - 1;
-    let head = content.div_ceil(2);
-    let tail = content - head;
-    let head = super::frame::clip(text, u16::try_from(head).unwrap_or(u16::MAX));
-    format!("{head}{ELLIPSIS}{}", suffix_by_width(text, tail))
-}
-
-/// The longest tail of `text` that is at most `budget` cells wide, cut only
-/// between grapheme clusters.
-fn suffix_by_width(text: &str, budget: usize) -> &str {
-    let mut starts: Vec<(usize, usize)> = Vec::new();
-    let mut at = 0;
-    while at < text.len() {
-        let Some(cluster) = super::wrap::first_cluster(&text[at..]) else {
-            break;
-        };
-        starts.push((at, cells(cluster)));
-        at += cluster.len();
-    }
-    let mut used = 0;
-    let mut start = text.len();
-    for (offset, width) in starts.into_iter().rev() {
-        if used + width > budget {
-            break;
-        }
-        used += width;
-        start = offset;
-    }
-    &text[start..]
-}
-
 /// How long ago a session was last written, in the picker's compact words:
 /// `now`, `5m`, `2h`, `1d` (`relativeActivityAgeCompact`,
 /// `session_catalog.zig:67-77`).
@@ -1111,10 +1101,10 @@ fn age(updated_at_ms: i64, now_ms: i64) -> String {
 impl SessionPicker {
     /// What the hint row says while the picker is up, on a screen `cols` wide.
     pub(crate) fn key_help(&self, cols: u16) -> &'static str {
-        let keys: &[&'static str] = if self.asks_folder() {
-            &FOLDER_HELP
-        } else {
-            &KEY_HELP
+        let keys: &[&'static str] = match self.failure {
+            Some((_, ResumeFailure::OtherFolder)) => &FOLDER_HELP,
+            Some((_, ResumeFailure::OpenElsewhere)) => &BUSY_HELP,
+            _ => &KEY_HELP,
         };
         super::picker::keys_that_fit(keys, cols)
     }
@@ -1391,7 +1381,7 @@ mod tests {
         );
         assert_eq!(
             plain(&rows[4]),
-            "  Renamed alpha session with a m… longer title than the others    work \u{b7} now \u{b7} 1 turn"
+            "  Renamed alpha session with a much longer title than the oth…    work \u{b7} now \u{b7} 1 turn"
         );
         assert_eq!(picker.height(40, 0), 5);
     }
@@ -1562,7 +1552,7 @@ mod tests {
         assert_eq!(
             rows[1],
             format!(
-                "  {RED}This session is open in another xfx. Close it there, then press enter to retry.{RESET}"
+                "  {RED}This session is open in another xfx. Fork it, or close it there and retry.{RESET}"
             )
         );
         assert_eq!(picker.selected(), Some(id));
@@ -1581,17 +1571,17 @@ mod tests {
         let picker = ready(three());
         // 2 + 12 + 4 + 19 = 37 cells of content, plus the one upstream keeps
         // free: at 38 columns the metadata still fits beside a twelve-column
-        // title, cut in the middle.
+        // title, cut at its end.
         let rows = picker.rows(38, 22, PALETTE);
         assert_eq!(
             plain(&rows[4]),
-            "  Rename\u{2026}thers    work \u{b7} now \u{b7} 1 turn"
+            "  Renamed alp\u{2026}    work \u{b7} now \u{b7} 1 turn"
         );
         // One column fewer and the title has the row.
         let rows = picker.rows(37, 22, PALETTE);
         assert_eq!(
             plain(&rows[4]),
-            "  Renamed alpha ses\u{2026}e than the others"
+            "  Renamed alpha session with a much \u{2026}"
         );
         assert_eq!(plain(&rows[2]), "  third question gamma");
     }
@@ -1720,6 +1710,56 @@ mod tests {
     }
 
     #[test]
+    fn a_session_open_elsewhere_is_forked_by_f_on_its_own_row_alone() {
+        // `routeBusyRowByte` (`app_input_runtime.zig` v0.0.21).
+        let mut picker = ready(three());
+        assert_eq!(picker.answers(&Input::Text('f')), None, "a search");
+        let busy = |picker: &mut SessionPicker| {
+            let id = picker.selected().expect("a session is marked");
+            picker.resuming(id.clone());
+            assert!(picker.waits_for(&id) && !picker.waits_for("other"));
+            picker.failed(id, ResumeFailure::OpenElsewhere);
+        };
+        busy(&mut picker);
+        assert_eq!(picker.key_help(120), "enter retry     f fork     esc back");
+        assert_eq!(picker.key_help(20), "enter f esc");
+        for (event, answer) in [
+            (Input::Text('f'), RowAnswer::Fork),
+            (Input::Text('F'), RowAnswer::Fork),
+            // The search behind the row stays as it is.
+            (Input::Text('y'), RowAnswer::None),
+            (Input::Action(Action::Backspace), RowAnswer::None),
+            (Input::Action(Action::PasteStart), RowAnswer::None),
+        ] {
+            assert_eq!(picker.answers(&event), Some(("c".to_string(), answer)));
+        }
+        // Enter asks for the session again, and a move goes back to the list.
+        for leaves in [Action::Submit, Action::Escape, Action::Down, Action::Cancel] {
+            assert_eq!(picker.answers(&Input::Action(leaves)), None);
+        }
+        assert!(picker
+            .rows(120, 2, PALETTE)
+            .iter()
+            .any(|row| row.contains(" \u{b7} busy, f fork")));
+        picker.step(true, 20);
+        assert_eq!(picker.answers(&Input::Text('f')), None);
+        // The answer came once the mark had moved on: `f` is a search again.
+        picker.resuming("c".to_string());
+        picker.failed("c".to_string(), ResumeFailure::OpenElsewhere);
+        assert_eq!(picker.answers(&Input::Text('f')), None);
+
+        // The fork of a session of another folder works in that folder, and
+        // is asked about on the row it was made from.
+        busy(&mut picker);
+        picker.resuming("b".to_string());
+        picker.failed("the-fork".to_string(), ResumeFailure::OtherFolder);
+        assert_eq!(
+            picker.answers(&Input::Text('n')),
+            Some(("the-fork".to_string(), RowAnswer::Here))
+        );
+    }
+
+    #[test]
     fn a_session_of_another_folder_is_asked_about_on_its_own_row() {
         let row = |id: &str, workspace: &str| ListedSession {
             id: id.to_string(),
@@ -1743,12 +1783,12 @@ mod tests {
         assert_eq!(picker.rows(120, 12, PALETTE)[1], format!("{asked}{RESET}"));
         assert_eq!(picker.key_help(120), FOLDER_HELP[0]);
         for (event, answer) in [
-            (Input::Action(Action::Submit), FolderAnswer::Restart),
-            (Input::Text('y'), FolderAnswer::Restart),
-            (Input::Text('n'), FolderAnswer::Here),
-            (Input::Text('x'), FolderAnswer::None),
-            (Input::Action(Action::Backspace), FolderAnswer::None),
-            (Input::Action(Action::PasteStart), FolderAnswer::None),
+            (Input::Action(Action::Submit), RowAnswer::Restart),
+            (Input::Text('y'), RowAnswer::Restart),
+            (Input::Text('n'), RowAnswer::Here),
+            (Input::Text('x'), RowAnswer::None),
+            (Input::Action(Action::Backspace), RowAnswer::None),
+            (Input::Action(Action::PasteStart), RowAnswer::None),
         ] {
             assert_eq!(picker.answers(&event), Some(("s14".to_string(), answer)));
         }

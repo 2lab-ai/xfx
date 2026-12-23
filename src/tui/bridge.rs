@@ -468,6 +468,10 @@ pub(crate) enum UiEvent {
     /// as upstream's poll only asks for a footer frame
     /// (`pollSessionTitleGeneration`, `app_session_runtime.zig:3706-3779`).
     SessionTitled(String),
+    /// What a `/rename` with no title came to: the title a model gave the
+    /// session, which is the person's from here on, or why the session keeps
+    /// the one it has ([`super::titles::Unavailable::said`]).
+    NamedAgain(Result<String, String>),
     /// What `/undo` did ([`TurnControl::Undo`]): upstream's `» undo: …`
     /// notice, always neutral (`commandUndoLast`, `app_commands.zig:1286-1290`).
     ///
@@ -943,6 +947,9 @@ impl UiEvent {
             // A model's words, cleaned of controls already
             // (`super::titles::sanitize`); not exempt.
             Self::SessionTitled(title) => Self::SessionTitled(inert_owned(title)),
+            Self::NamedAgain(answer) => {
+                Self::NamedAgain(answer.map(inert_owned).map_err(inert_owned))
+            }
             // The notice quotes paths, which are the filesystem's words. The
             // directories travel as paths rather than text: the picker spells
             // each one through `access::terminal_safe` when it paints it,
@@ -1567,11 +1574,16 @@ pub(crate) enum TurnWork {
     /// [`Self::Sessions`]' reason, and because the answer is about the
     /// conversation the queue has reached: a prompt typed before it is in it.
     ForkPoints,
-    /// Fork the conversation before its turn `before_turn` (counted from 1)
-    /// and make the fork the conversation ([`UiEvent::Forked`], or
-    /// [`UiEvent::ForkFailed`]): `crate::session::SessionStore::fork`, then
-    /// [`Self::Resume`]'s switch. Work for that one's reason.
-    Fork { before_turn: usize },
+    /// Fork the conversation there and make the fork the conversation
+    /// ([`UiEvent::Forked`], or [`UiEvent::ForkFailed`]):
+    /// `crate::session::SessionStore::fork`, then [`Self::Resume`]'s switch.
+    /// Work for that one's reason.
+    Fork(crate::session::ForkAt),
+    /// Fork the saved session with this id, which another xfx has open, and
+    /// make the fork the conversation: [`UiEvent::Forked`], or
+    /// [`UiEvent::ResumeFailed`] naming the session, or the fork when that one
+    /// works in another folder. Work for [`Self::Resume`]'s reason.
+    ForkSaved(String),
     /// Make one `/workspace` change ([`UiEvent::Workspace`]).
     ///
     /// Work rather than control because it changes the scope a turn's tools

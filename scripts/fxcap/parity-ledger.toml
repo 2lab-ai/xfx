@@ -594,44 +594,6 @@ whole_snap = true
 why = "/theme opens a picker, repaints the whole screen in the marked theme at each move, goes back on Escape and saves on Enter. xfx has no /theme: the name is an unknown command and, with an argument, a prompt."
 
 [[cause]]
-id = "v21-fork-at-the-end"
-kind = "unit"
-owner = "V1-FORK"
-scenarios = ["fork-end"]
-snaps = ["*"]
-whole_snap = true
-why = "The /fork menu ends with `Fork at this exact point`, the marked row, which forks after the last turn and leaves the composer empty. xfx forks only before a prompt and puts that prompt in the composer, so the rows of the fork and of the turn after it are other ones."
-
-[[cause]]
-id = "v21-fork-words"
-kind = "unit"
-owner = "V1-FORK"
-scenarios = ["p5-effort-fork-fork*", "p5-ctrlo-fork"]
-snaps = ["*"]
-fx_row = '^Fork \d+  |^ +\d+  \S|^ +Fork at this exact point$|^» session forked: |^Resume the original session with:$|^xfx --resume <session-id>$'
-xfx_row = '^Fork \d+  |^[*»] session forked: |^original session xfx --resume '
-why = "The menu numbers its prompts and ends with a row for the end of the session, and the notice of a fork and the line that names the original session have another form."
-
-[[cause]]
-id = "v21-rename-writes-a-title"
-kind = "unit"
-owner = "V1-FORK"
-scenarios = ["rename-generate"]
-snaps = ["*"]
-whole_snap = true
-why = "/rename with no title writes one from the latest messages, or says there is nothing to name yet. xfx answers with its usage, one row where fx has two."
-
-[[cause]]
-id = "v21-rename-words"
-kind = "unit"
-owner = "V1-FORK"
-scenarios = ["rename", "rename-midturn", "titles-rename"]
-snaps = ["*"]
-fx_row = '^» session: (?:nothing to name yet: |naming the session |renamed to )'
-xfx_row = '^✗ usage: /rename <title>$|^[*»] session: renamed to '
-why = "What /rename answers with no title, and the mark of its notice."
-
-[[cause]]
 id = "v21-resend"
 kind = "unit"
 owner = "V1-RETRY"
@@ -655,8 +617,8 @@ kind = "unit"
 owner = "unowned (V1-NOTICE moved the changed settings; these answers are left)"
 scenarios = ["*"]
 snaps = ["*"]
-fx_row = ' {4}(?:no pending images|cleared pending images|That edit exceeds the .* limit and was not applied\.|Input that arrived right after the paste was ignored\.|nothing to fork yet|\S+ is (?:un)?available (?:until|once) .*)$'
-xfx_row = '^[*»!✗] (?:images: (?:no pending images|cleared pending images)|input: |session: (?:nothing to fork yet|\S+ is (?:un)?available ))'
+fx_row = ' {4}(?:no pending images|cleared pending images|That edit exceeds the .* limit and was not applied\.|Input that arrived right after the paste was ignored\.)$'
+xfx_row = '^[*»!✗] (?:images: (?:no pending images|cleared pending images)|input: )'
 why = "fx says some other answers at the right of the status line too, without a topic (`showOn`, src/core/output/status_note.zig:89@1790ba8e6). xfx writes a notice into the transcript, so every row under it stands lower."
 
 [[cause]]
@@ -685,9 +647,9 @@ kind = "unit"
 owner = "V1-SLASH"
 scenarios = ["*"]
 snaps = ["*"]
-fx_row = '^  /(?:rename|fork|copy|trust) .*(?:name it again from recent messages|as it is, or before a prompt|a named target from recent replies|\.mcp\.json servers)'
-xfx_row = '^  /(?:rename|fork|copy) .*(?:rename the current session|fork the session before a prompt|copy the last assistant response)'
-why = "The command list says what /rename, /fork and /copy do since they changed, and /trust is about MCP servers alone. The longest entry sets the width of the popup's columns, so rows beside these move with them."
+fx_row = '^  /(?:copy|trust) .*(?:a named target from recent replies|\.mcp\.json servers)'
+xfx_row = '^  /copy .*copy the last assistant response'
+why = "The command list says what /copy does since it changed, and /trust is about MCP servers alone. The longest entry sets the width of the popup's columns, so rows beside these move with them."
 
 [[cause]]
 id = "v21-skill-folders"

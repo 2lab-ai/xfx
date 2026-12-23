@@ -12473,10 +12473,9 @@ fn a_prompt_typed_behind_a_provider_switch_is_titled_by_the_provider_switched_to
     // session and provider in force then (`collectPendingPromptCredential`,
     // `vercel-labs/fx@c1db9191 src/core/app/app_auth_runtime.zig:1840-1842`;
     // `finalizePendingSubmission` -> `snapshotPrompt`, `src/main.zig:1238-1266`,
-    // `:1479-1481`). Here: on llmux, which names no title model, the switch
-    // to the Gateway and a prompt typed before the switch is made. Red
-    // before: the prompt asked at the keystroke, of llmux -- nothing -- and
-    // the session the Gateway answered in kept its derived title.
+    // `:1479-1481`). Here: on llmux, the switch to the Gateway and a prompt
+    // typed before the switch is made. Red before: the prompt asked at the
+    // keystroke, of llmux.
     let gateway = FakeGateway::start(vec![support::fake_gateway::Reply::Sse(
         support::fake_gateway::content_only(&["MARKER-AFTER-THE-SWITCH"]),
     )])
@@ -12508,6 +12507,7 @@ fn a_prompt_typed_behind_a_provider_switch_is_titled_by_the_provider_switched_to
         asked[0].json()["prompt"][1]["content"][0]["text"],
         "fix the renderer after the switch"
     );
+    assert!(daemon.title_requests().is_empty(), "llmux was sent it too");
     session.type_bytes(&[0x04]);
     assert_eq!(session.wait_exit().code(), Some(0));
 }
@@ -16877,6 +16877,81 @@ fn a_title_the_gateway_is_slow_to_name_never_holds_up_the_turn() {
     assert_eq!(session.wait_exit().code(), Some(0));
 }
 
+#[test]
+fn a_llmux_session_is_titled_by_its_own_model_and_named_again_by_a_bare_rename() {
+    use support::fake_llmux::{anthropic_answer, described_catalog, CatalogModel, FakeLlmux};
+    let daemon = FakeLlmux::start(vec![support::fake_gateway::Reply::Sse(anthropic_answer(
+        &["MARKER-ANSWERED"],
+    ))])
+    .with_catalog(described_catalog(&[CatalogModel {
+        id: "m-1",
+        aliases: &[],
+        efforts: &["low", "high"],
+        max_context: Some(1_000_000),
+    }]))
+    .with_title("\"Fix the renderer\"");
+    let sandbox = Sandbox::new();
+    let pty = Pty::open();
+    pty.resize(24, 100);
+    let mut session = Session::spawn_without_taking_the_terminal(&pty, {
+        let mut command = sandbox.command_with_llmux(&daemon);
+        command.env("XFX_TUI", "1");
+        command.env_remove("TMUX");
+        command
+    });
+    session.wait_for(READY);
+    session.type_bytes(b"/rename\r");
+    session.wait_for("nothing to name yet: send a message first");
+    session.type_bytes(b"it draws every row twice\r");
+    session.wait_for("MARKER-ANSWERED");
+    session.wait_for("\u{1b}]0;Fix the renderer\u{1b}\\");
+    assert_eq!(daemon.title_requests().len(), 1);
+
+    // The turn's own row comes after the runtime has published what was said in
+    // it, which is what the next title is asked from.
+    session.wait_until("the turn's end", |text| {
+        Screen::painted(text, 24, 100).is_some_and(|screen| {
+            (1..=24).any(|row| {
+                let row = screen.row_text(row).trim().to_string();
+                row.starts_with(|first: char| first.is_ascii_digit()) && row.contains("s (\u{2191}")
+            })
+        })
+    });
+    session.type_bytes(b"/rename\r");
+    session.wait_for("naming the session from its recent messages");
+    session.wait_for("renamed to \"Fix the renderer\"");
+
+    let turn = daemon.only_message_request().json();
+    let asked = daemon.title_requests();
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    let [first, again] = [asked[0].json(), asked[1].json()];
+    for request in [&first, &again] {
+        assert_eq!(request["model"], turn["model"]);
+        assert_eq!(request["max_tokens"], 1024);
+        assert!(request.get("tools").is_none(), "{request}");
+        assert_eq!(request["messages"].as_array().map(Vec::len), Some(1));
+    }
+    let said = |request: &Value| request["messages"][0].to_string();
+    assert!(said(&first).contains("\"it draws every row twice\""));
+    assert!(
+        said(&again).contains("User: it draws every row twice\\n\\nAssistant: MARKER-ANSWERED"),
+        "{again}"
+    );
+    // The catalog has answered by the end of a turn.
+    assert_eq!(again["output_config"]["effort"], "low", "{again}");
+    // The second is the person's own, which a log says with no source.
+    let named = serde_json::json!({"kind": "session_renamed", "title": "Fix the renderer"});
+    let mut generated = named.clone();
+    generated["source"] = "generated".into();
+    let deadline = Instant::now() + WAIT;
+    while renames_on_disk(&sandbox).len() < 2 && Instant::now() < deadline {
+        std::thread::sleep(IDLE_POLL);
+    }
+    assert_eq!(renames_on_disk(&sandbox), [generated, named]);
+    session.type_bytes(&[0x04]);
+    assert_eq!(session.wait_exit().code(), Some(0));
+}
+
 // -- /skills and `$` -----------------------------------------------------------
 
 /// A sandbox for a case that searches the skills for `searched`, whose whole
@@ -17328,21 +17403,20 @@ fn a_rule_remembered_before_the_first_prompt_decides_that_prompts_call_without_a
 /// hand, as the one that just answered may still be.
 fn open_the_fork_menu(session: &Session) {
     let deadline = Instant::now() + WAIT;
-    let busy = "/fork is available once the current turn finishes";
-    let menu = |text: &str| {
-        Screen::painted(text, 40, 120).is_some_and(|screen| screen.find("enter fork").is_some())
+    let menu = || {
+        let text = session.text();
+        Screen::painted(&text, 40, 120).is_some_and(|screen| screen.find("enter fork").is_some())
     };
     loop {
-        let refusals = session.text().matches(busy).count();
         session.type_bytes(b"/fork\r");
-        let text = session.wait_until("the Fork menu, or `/fork` refused", |text| {
-            menu(text) || text.matches(busy).count() > refusals
-        });
-        if menu(&text) {
-            return;
+        let answered = Instant::now() + std::time::Duration::from_millis(500);
+        while Instant::now() < answered {
+            if menu() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert!(Instant::now() < deadline, "the turn never ended");
-        std::thread::sleep(std::time::Duration::from_millis(50));
     }
 }
 
@@ -17374,19 +17448,16 @@ fn forked_from(sandbox: &Sandbox, id: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Remembers a deny for one exact call before the first prompt, has the second
-/// turn's model make that call -- refused by the rule -- then forks before the
-/// second prompt and sends it again in the fork, whose model makes the same
-/// call. Answers the five requests the turns sent, oldest first: the fork's
-/// tool result is the last.
-///
-/// The fork keeps the first turn, so the rule was in force at the cut: fx
-/// v0.0.16's fork holds it (its `set permissions` line is among the lines
-/// 2..S `openFork` copies, `src/core/session_manager/session.zig:1744-1747`,
-/// `copyFolded`, `:1837-1868@481104fd`).
-fn a_denied_call_made_again_in_a_fork(
+/// Remembers `decision` for one exact call before the first prompt, has the
+/// second turn's model make that call -- which the rule answers -- then forks
+/// before the second prompt and sends it again in the fork, whose model makes
+/// the same call. Answers the five requests the turns sent, oldest first: the
+/// fork's tool result is the last. A call a person is asked about ends no turn,
+/// so none was.
+fn a_call_made_again_in_a_fork(
     sandbox: &Sandbox,
     mode: &str,
+    decision: &str,
     remember: &str,
     tool: &str,
     input: Value,
@@ -17411,6 +17482,7 @@ fn a_denied_call_made_again_in_a_fork(
     command.env("XFX_PERMISSION_MODE", mode);
     let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
     session.wait_for(READY);
+    let question = format!("Remember {decision} for this saved session?");
     session.type_bytes(format!("\x1b[200~{remember}\x1b[201~").as_bytes());
     // The paste is whole in the composer before Enter: a key that follows
     // its end marker in the same read is ignored, not pressed.
@@ -17421,28 +17493,23 @@ fn a_denied_call_made_again_in_a_fork(
         &[],
     );
     session.type_bytes(b"\r");
-    on_screen(
-        &session,
-        (40, 120),
-        &["Remember deny for this saved session?"],
-        &[],
-    );
+    on_screen(&session, (40, 120), &[&question], &[]);
     session.type_bytes(b"\r");
     on_screen(
         &session,
         (40, 120),
         &["saved-session permission rule updated"],
-        &["Remember deny for this saved session?"],
+        &[&question],
     );
     session.type_bytes(b"first prompt\r");
     session.wait_for_answer("MARKER-ONE");
     session.type_bytes(b"second prompt\r");
     session.wait_for_answer("MARKER-TWO");
 
-    // The menu opens on the newest prompt: Enter forks before it, keeping the
-    // first turn, and puts it back in the composer.
+    // The newest prompt is over the row the menu opens on: Enter forks before
+    // it, keeping the first turn, and puts it back in the composer.
     open_the_fork_menu(&session);
-    session.type_bytes(b"\r");
+    session.type_bytes(b"\x1b[A\r");
     on_screen(
         &session,
         (40, 120),
@@ -17491,12 +17558,13 @@ fn tool_result_of(request: &support::fake_gateway::CapturedRequest, id: &str) ->
 fn a_remembered_deny_still_refuses_its_write_in_a_fork_in_auto() {
     // `auto` admits a write inside the workspace on its own; a remembered deny
     // is what stops this one, in the source and -- because the fork carries
-    // the source's remembered denies -- in the fork. Red before: the fork's
+    // the source's rules -- in the fork. Red before: the fork's
     // directory had no `permissions.json`, so `auto` wrote `b.txt`.
     let sandbox = Sandbox::new();
-    let requests = a_denied_call_made_again_in_a_fork(
+    let requests = a_call_made_again_in_a_fork(
         &sandbox,
         "auto",
+        "deny",
         r#"/permissions remember deny write_file {"path":"b.txt","content":"y"}"#,
         "write_file",
         serde_json::json!({"path": "b.txt", "content": "y"}),
@@ -17528,9 +17596,10 @@ fn a_remembered_deny_still_refuses_its_read_in_a_fork_in_ask() {
     // to the model from the fork.
     let sandbox = Sandbox::new();
     std::fs::write(sandbox.workspace.join("secret.txt"), "hunter2\n").expect("the secret");
-    let requests = a_denied_call_made_again_in_a_fork(
+    let requests = a_call_made_again_in_a_fork(
         &sandbox,
         "ask",
+        "deny",
         r#"/permissions remember deny read_file {"path":"secret.txt"}"#,
         "read_file",
         serde_json::json!({"path": "secret.txt"}),
@@ -17554,6 +17623,94 @@ fn a_remembered_deny_still_refuses_its_read_in_a_fork_in_ask() {
             .all(|request| !request.body.contains("hunter2")),
         "the fork read what the source's remembered deny refused"
     );
+}
+
+#[test]
+fn a_remembered_allow_runs_its_command_in_a_fork_without_a_question() {
+    // `ask` asks about every command, so only the source's rule can let this
+    // one by in the fork. Red before: the fork held no allow and asked.
+    let sandbox = Sandbox::new();
+    let requests = a_call_made_again_in_a_fork(
+        &sandbox,
+        "ask",
+        "allow",
+        r#"/permissions remember allow terminal {"action":"exec","command":"echo ran >> made.txt"}"#,
+        "terminal",
+        serde_json::json!({"action": "exec", "command": "echo ran >> made.txt"}),
+    );
+    for (request, id) in [(2, "in-source"), (4, "in-fork")] {
+        let result = tool_result_of(&requests[request], id);
+        assert_ne!(result["output"]["type"], "execution-denied", "{result}");
+    }
+    let made = std::fs::read_to_string(sandbox.workspace.join("made.txt")).expect("it ran");
+    assert_eq!(
+        made, "ran\nran\n",
+        "once in the source and once in the fork"
+    );
+}
+
+#[test]
+fn a_session_another_window_is_working_in_is_forked_with_f_and_goes_on_there() {
+    use support::fake_gateway::{content_only, Reply};
+    let (still_running, release) = Reply::held(Reply::Sse(content_only(&["MARKER-THEIRS"])));
+    let gateway = FakeGateway::start(vec![
+        Reply::Sse(content_only(&["MARKER-ONE"])),
+        still_running,
+        Reply::Sse(content_only(&["MARKER-MINE"])),
+    ]);
+    let sandbox = Sandbox::new();
+    let size = (40, 120);
+    let open = || {
+        let pty = Pty::open();
+        pty.resize(40, 120);
+        let command = tui_with(&sandbox, &gateway);
+        let session = Session::spawn_without_taking_the_terminal(&pty, command);
+        session.wait_for(READY);
+        (pty, session)
+    };
+    let (_theirs, mut first) = open();
+    first.type_bytes(b"first question\r");
+    first.wait_for("MARKER-ONE");
+    wait_for_conclusions(&sandbox, 1);
+    first.type_bytes(b"their next question\r");
+    let deadline = Instant::now() + WAIT;
+    while gateway.request_count() < 2 && Instant::now() < deadline {
+        std::thread::sleep(IDLE_POLL);
+    }
+    let [source] = sandbox.session_ids().try_into().expect("one session");
+
+    let (_mine, mut second) = open();
+    second.type_bytes(b"/resume\r");
+    on_screen(&second, size, &["Sessions 1", "first question"], &[]);
+    second.type_bytes(b"\r");
+    let busy = "This session is open in another xfx. Fork it, or close it there and retry.";
+    let keys = "enter retry     f fork     esc back";
+    on_screen(&second, size, &[busy, keys], &[]);
+    second.type_bytes(b"f");
+    on_screen(
+        &second,
+        size,
+        &[
+            "MARKER-ONE",
+            "session forked: first question (fork)",
+            "Resume the original session with:",
+            &format!("xfx --resume {source}"),
+        ],
+        &["their next question", busy],
+    );
+    let ids = sandbox.session_ids();
+    let made = ids.iter().find(|id| **id != source).expect("a fork");
+    assert_eq!(forked_from(&sandbox, made).as_deref(), Some(&*source));
+    // The other window's turn ends as if nothing had happened.
+    release.store(true, std::sync::atomic::Ordering::SeqCst);
+    first.wait_for("MARKER-THEIRS");
+    second.type_bytes(b"my question\r");
+    second.wait_for("MARKER-MINE");
+    let asked = gateway.requests()[2].json().to_string();
+    assert!(asked.contains("first question"), "{asked}");
+    assert!(!asked.contains("their next question"), "{asked}");
+    assert_eq!(second.quit().code(), Some(0));
+    assert_eq!(first.quit().code(), Some(0));
 }
 
 #[test]
@@ -17614,7 +17771,7 @@ fn a_fork_of_a_fork_keeps_the_deny_and_a_revoke_there_spends_its_own_generation(
     let fork_from = |session: &Session, from: &str, marker: &str| -> String {
         let known = sandbox.session_ids();
         open_the_fork_menu(session);
-        session.type_bytes(b"\r");
+        session.type_bytes(b"\x1b[A\r");
         let deadline = Instant::now() + WAIT;
         let made = loop {
             let fresh: Vec<String> = sandbox
@@ -17633,7 +17790,8 @@ fn a_fork_of_a_fork_keeps_the_deny_and_a_revoke_there_spends_its_own_generation(
             session,
             (40, 120),
             &[
-                &format!("original session xfx --resume {from}"),
+                "Resume the original session with:",
+                &format!("xfx --resume {from}"),
                 "second prompt",
             ],
             &["enter fork"],

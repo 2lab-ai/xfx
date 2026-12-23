@@ -20,7 +20,7 @@ use super::super::{
     SessionEvent, SessionId, SessionRecorder, SessionStore, Snapshot, TurnStep, WritableSession,
     EVENTS_FILE, IMAGES_DIR, MANIFEST_FILE, MAX_RENAMED_TITLE_BYTES,
 };
-use super::{carry_image, FORK_STAGE_DIR};
+use super::{carry_image, ForkAt, Log, FORK_STAGE_DIR};
 use crate::config::PermissionMode;
 use crate::gateway::protocol::{ContentPart, Message};
 use crate::provider::Wire;
@@ -106,7 +106,11 @@ impl Bench {
         source: &SessionId,
         before_turn: usize,
     ) -> Result<WritableSession, SessionError> {
-        self.store.fork(source, before_turn, &self.workspace)
+        self.fork_at(source, ForkAt::Before(before_turn))
+    }
+
+    fn fork_at(&self, source: &SessionId, at: ForkAt) -> Result<WritableSession, SessionError> {
+        self.store.fork(source, at, &self.workspace)
     }
 
     /// The session as a reader replays it, cross-checked against its
@@ -893,7 +897,7 @@ fn a_fork_belongs_to_the_workspace_it_is_made_in() {
 
     let fork = bench
         .store
-        .fork(&source, 3, &elsewhere)
+        .fork(&source, ForkAt::Before(3), &elsewhere)
         .expect("forked elsewhere");
     let state = bench.state(fork.id());
     let key = |path: &Path| crate::session::workspace_key(path);
@@ -1547,7 +1551,7 @@ fn every_folder_a_fork_makes_is_made_private_from_creation() {
 }
 
 // ---------------------------------------------------------------------------
-// saved-session rules: the source's denies, and nothing wider
+// saved-session rules: the source's own, and nothing wider
 // ---------------------------------------------------------------------------
 
 /// A store with `rules` remembered in order, each a new rule, then the rule
@@ -1595,15 +1599,19 @@ fn with_rules(bench: &Bench, store: Option<&crate::permission::session_rules::St
     source
 }
 
+/// The store beside session `id`'s log, as a decision reads it.
+fn rules_of(bench: &Bench, id: &SessionId) -> crate::permission::session_rules::State {
+    use crate::permission::session_rules;
+    session_rules::load(&session_rules::path_in(&bench.store.session_dir(id))).expect("the rules")
+}
+
 #[test]
-fn a_fork_carries_the_sources_remembered_denies_and_no_allow() {
-    // fx v0.0.16 keeps the rules as `set permissions` lines its fork copies
-    // with lines 2..S (`session_adapter.zig:2205-2208`, `session.zig:
-    // 1744-1747@481104fd`), so its fork holds them as of the cut. xfx's file
-    // says only what they are now: the fork takes every deny -- which can
-    // only narrow it -- and no allow, which nothing shows was in force at
-    // the cut. Red before: the fork had no `permissions.json`, so a deny the
-    // source remembered decided nothing in it.
+fn a_fork_carries_every_rule_its_source_holds_and_nothing_wider() {
+    // fx v0.0.21 (D116): "the source's saved permissions as they stand now",
+    // wherever the fork is cut (`openForkWithChildren`,
+    // `src/core/session_manager/session.zig`). Red before: only the denies
+    // were carried, so the fork asked again about what the person had
+    // answered for good.
     use crate::permission::session_rules::{self, Decision, KeyKind, RuleKey, Verdict};
     let bench = bench();
     // ids 1-4; `rm` (id 3) revoked, which spends generation 5.
@@ -1611,7 +1619,7 @@ fn a_fork_carries_the_sources_remembered_denies_and_no_allow() {
         &[
             ("git push", Decision::Deny),
             ("ls", Decision::Allow),
-            ("rm -rf build", Decision::Deny),
+            ("rm -rf build", Decision::Allow),
             ("cat notes.txt", Decision::Deny),
         ],
         Some(3),
@@ -1625,31 +1633,19 @@ fn a_fork_carries_the_sources_remembered_denies_and_no_allow() {
         let fork = bench.fork(&source, before_turn).expect("forked");
         let ours = session_rules::path_in(&bench.store.session_dir(fork.id()));
         let held = session_rules::load(&ours).expect("the fork's rules");
+        // Every rule as it is, its id and generation with it, and the next
+        // generation, so a rule the fork remembers takes no id the source gave.
+        assert_eq!(held, source_rules, "before turn {before_turn}");
         let key = |command: &str| {
             RuleKey::new(KeyKind::Command, command.as_bytes().to_vec()).expect("a key")
         };
+        assert_eq!(held.decide(&key("ls")), Verdict::Allow);
         assert_eq!(held.decide(&key("git push")), Verdict::Deny);
-        assert_eq!(held.decide(&key("cat notes.txt")), Verdict::Deny);
-        assert_eq!(held.decide(&key("ls")), Verdict::Unresolved, "an allow");
-        assert_eq!(held.decide(&key("rm -rf build")), Verdict::Unresolved);
-        // Each deny as the source holds it, and the next generation, so a
-        // rule the fork remembers takes no id the source gave.
-        let ids: Vec<(u64, u64)> = held
-            .rules
-            .iter()
-            .map(|rule| (rule.id, rule.generation))
-            .collect();
-        assert_eq!(ids, [(1, 1), (4, 4)]);
-        assert_eq!(held.next_generation, 6);
-        assert_eq!(
-            held.rules,
-            source_rules
-                .rules
-                .iter()
-                .filter(|rule| rule.decision == Decision::Deny)
-                .cloned()
-                .collect::<Vec<_>>()
-        );
+        // What the source took back is not in the fork, and what it never
+        // answered is asked about there as here.
+        for asked in ["rm -rf build", "ls ", "ls -a", "l"] {
+            assert_eq!(held.decide(&key(asked)), Verdict::Unresolved, "{asked}");
+        }
         #[cfg(unix)]
         {
             let meta = fs::symlink_metadata(&ours).expect("stat");
@@ -1687,16 +1683,83 @@ fn a_fork_carries_the_sources_remembered_denies_and_no_allow() {
 }
 
 #[test]
-fn a_fork_of_a_session_with_no_deny_has_no_rules_file() {
+fn a_command_a_fork_may_run_is_the_one_its_source_may_in_that_folder_and_shell() {
+    use crate::permission::session_rules::{Applied, Decision, Event, RuleKey, State, Verdict};
+    let bench = bench();
+    let here = bench.workspace.clone();
+    let command = |text: &str, cwd: &Path| RuleKey::command(text, cwd, "macos");
+    let test = command("cargo test", &here).in_shell("/bin/sh -c");
+    // Kept before a rule named its shell: it decides nothing, here or there.
+    let unnamed = command("cargo build", &here);
+    let mut rules = State::default();
+    for key in [&test, &unnamed] {
+        let event = Event::Set {
+            key: key.clone(),
+            display: "shown".to_string(),
+            decision: Decision::Allow,
+            expected: None,
+        };
+        rules = match rules.apply(&event) {
+            Applied::Applied(next) => next,
+            other => panic!("not applied: {other:?}"),
+        };
+    }
+    let source = with_rules(&bench, Some(&rules));
+    // Made for another folder too, as a fork of another folder's session is.
+    let elsewhere = bench.root.path().join("elsewhere");
+    fs::create_dir(&elsewhere).expect("a folder");
+    for bound in [&here, &elsewhere] {
+        let fork = bench.store.fork(&source, ForkAt::Now, bound);
+        let fork = fork.expect("forked");
+        let held = rules_of(&bench, fork.id());
+        assert_eq!(held, rules);
+        assert_eq!(held.decide(&test), Verdict::Allow);
+        for other in [
+            command("cargo test", &elsewhere).in_shell("/bin/sh -c"),
+            command("cargo test", &here).in_shell("/bin/zsh -c"),
+            command("cargo test", &here),
+            command("cargo test --release", &here).in_shell("/bin/sh -c"),
+            command("cargo build", &here).in_shell("/bin/sh -c"),
+        ] {
+            assert_eq!(held.decide(&other), Verdict::Unresolved, "{other:?}");
+        }
+    }
+}
+
+#[test]
+fn a_rule_taken_back_in_a_fork_or_its_source_stays_in_the_other() {
+    use crate::permission::session_rules::{self, Applied, Decision, Event};
+    let bench = bench();
+    let rules = remembered(&[("ls", Decision::Allow), ("rm", Decision::Deny)], None);
+    let source = with_rules(&bench, Some(&rules));
+    let fork = bench.fork(&source, 2).expect("forked");
+    let revoke = |id: &SessionId, rule: u64| {
+        let path = session_rules::path_in(&bench.store.session_dir(id));
+        let event = Event::Revoke {
+            id: rule,
+            expected: rule,
+        };
+        assert!(matches!(
+            session_rules::update(&path, &event),
+            Ok(Applied::Applied(_))
+        ));
+    };
+    revoke(&source, 1);
+    assert_eq!(rules_of(&bench, fork.id()), rules);
+    revoke(fork.id(), 2);
+    let ids = |id: &SessionId| -> Vec<u64> {
+        let rules = rules_of(&bench, id).rules;
+        rules.iter().map(|rule| rule.id).collect()
+    };
+    assert_eq!((ids(&source), ids(fork.id())), (vec![2], vec![1]));
+}
+
+#[test]
+fn a_fork_of_a_session_with_no_rule_has_no_rules_file() {
     use crate::permission::session_rules::{self, Decision};
     let bench = bench();
-    let allows = remembered(&[("ls", Decision::Allow)], None);
     let revoked = remembered(&[("git push", Decision::Deny)], Some(1));
-    for (what, store) in [
-        ("no store", None),
-        ("allows only", Some(&allows)),
-        ("every deny revoked", Some(&revoked)),
-    ] {
+    for (what, store) in [("no store", None), ("every rule revoked", Some(&revoked))] {
         let source = with_rules(&bench, store);
         let fork = bench.fork(&source, 2).expect("forked");
         assert!(
@@ -2117,5 +2180,259 @@ fn a_turn_a_compaction_cut_inside_of_keeps_its_first_message_once_it_is_not_load
         let said: Vec<String> = messages.iter().map(Message::text).collect();
         assert!(said[0].starts_with("<compacted_conversation>"), "{said:?}");
         assert_eq!(said[1..4], ["ask 1", super::super::NOT_LOADED, "ask 3"]);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// the session as it stands
+// ---------------------------------------------------------------------------
+
+/// What the frames of `id` after its first say, in order.
+fn said(bench: &Bench, id: &SessionId) -> Vec<(u64, i64, SessionEvent)> {
+    let mut log = bench.log(id);
+    log.remove(0);
+    log.into_iter()
+        .map(|frame| (frame.seq, frame.timestamp_ms, frame.event))
+        .collect()
+}
+
+#[test]
+fn a_fork_of_the_session_as_it_stands_holds_the_last_reply_and_what_was_set_since() {
+    // `ForkAt.now` (D119, `forkPointIn`, `src/core/session_manager/session.zig`
+    // v0.0.21): "the session as it stands", so what was set after its last
+    // turn comes too.
+    let bench = bench();
+    let (mut recorder, source) = rich(&bench);
+    let last_turn = recorder.state().last_event_seq;
+    recorder.commit(SessionEvent::PreferencesChanged {
+        model: Some("m3".to_string()),
+        permission_mode: None,
+        provider: None,
+        effort: None,
+        fast_mode: None,
+        ultrafast_mode: None,
+    });
+    recorder.commit(SessionEvent::ContextCheckpoint {
+        covers_through_seq: last_turn,
+        compacted: Default::default(),
+    });
+    assert_eq!(recorder.failure(), None);
+    for at in [ForkAt::Now, ForkAt::Settled] {
+        let fork = bench.fork_at(&source, at).expect("forked");
+        let theirs = bench.state(&source);
+        let ours = bench.state(fork.id());
+        assert_eq!(ours.turns.len(), 3, "{at:?}");
+        assert_eq!(ours.model, "m3");
+        assert_eq!(ours.checkpoint, theirs.checkpoint);
+        assert_eq!(ours.grants, theirs.grants);
+        assert_eq!(
+            ours.title().as_deref(),
+            Some("[Image #1] first prompt alpha (fork)")
+        );
+        let last = theirs.last_event_seq as usize;
+        let origin = bench.log(fork.id()).remove(0).event;
+        let SessionEvent::SessionStarted { forked_from, .. } = origin else {
+            panic!("the first frame starts the session: {origin:?}");
+        };
+        assert_eq!(forked_from.map(|origin| origin.seq), Some(last as u64));
+        // Every frame but the images', whose saved copy is the fork's own.
+        let ours = said(&bench, fork.id());
+        let theirs = said(&bench, &source);
+        for (ours, theirs) in ours
+            .iter()
+            .zip(&theirs)
+            .filter(|(_, theirs)| !matches!(theirs.2, SessionEvent::ImagesAttached { .. }))
+        {
+            assert_eq!(ours, theirs, "{at:?}");
+        }
+        assert_eq!(ours.len(), theirs.len() + 1, "and the fork's title");
+        // It goes on.
+        let mut fork = SessionRecorder::new(bench.store.clone(), fork);
+        turn(&mut fork, "fourth prompt delta", "DELTA answer.");
+        assert_eq!(fork.state().turns.len(), 4);
+    }
+}
+
+#[test]
+fn a_fork_of_a_session_another_window_works_in_stops_before_the_turn_that_runs() {
+    // `latestForkTurn` (`session_adapter.zig` v0.0.21): an open turn ends the
+    // one before it. The source's lock is held all along, and its log is not
+    // written.
+    let bench = bench();
+    let (mut recorder, source) = bench.open(&bench.workspace);
+    let turns = |id: &SessionId| bench.state(id).turns;
+    // Before its first turn is over there is nothing but the session.
+    recorder.commit(user("one"));
+    let fork = bench.fork_at(&source, ForkAt::Settled).expect("forked");
+    assert_eq!(turns(fork.id()), []);
+    recorder.commit(answer("ONE", &[]));
+    recorder.commit(concluded());
+    recorder.commit(user("two"));
+    recorder.commit(answer("", &[("c1", "terminal")]));
+    let before = tree(&bench.store.session_dir(&source));
+
+    let fork = bench.fork_at(&source, ForkAt::Settled).expect("forked");
+    let kept = turns(fork.id());
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0], turns(&source)[0]);
+    // Its holder, with nothing running, keeps the turn, which is over.
+    let fork = bench.fork_at(&source, ForkAt::Now).expect("forked");
+    let kept = turns(fork.id());
+    assert_eq!(kept.len(), 2);
+    assert_eq!(kept[1].user, "two");
+    assert_eq!(kept[1].outcome, Some(TurnConclusion::left()));
+
+    assert_eq!(tree(&bench.store.session_dir(&source)), before);
+    assert_eq!(recorder.failure(), None);
+    recorder.commit(concluded());
+    assert_eq!(recorder.failure(), None, "the source goes on");
+}
+
+#[test]
+fn a_session_too_large_to_load_forks_whole_with_its_images_and_every_rule() {
+    use crate::permission::session_rules::{path_in, Decision};
+    let mut bench = bench();
+    let (mut recorder, source) = bench.open(&bench.workspace);
+    recorder.commit(user("[Image #1] look"));
+    recorder.attach_images(&[shot(1)]);
+    recorder.commit(answer("", &[("c0", "read_file")]));
+    recorder.commit(SessionEvent::ToolResult {
+        call_id: "c0".to_string(),
+        tool: "read_file".to_string(),
+        ok: true,
+        output: "an image".to_string(),
+        ending: None,
+        lines: None,
+        change: None,
+    });
+    recorder.attach_tool_images("c0", &[tool_shot()]);
+    recorder.commit(answer("seen", &[]));
+    recorder.commit(concluded());
+    (1..=6)
+        .flat_map(read_in)
+        .for_each(|event| recorder.commit(event));
+    assert_eq!(recorder.failure(), None);
+    drop(recorder);
+    let rules = remembered(&[("ls", Decision::Allow), ("rm", Decision::Deny)], None);
+    let file = path_in(&bench.store.session_dir(&source));
+    fs::write(&file, rules.encode()).expect("the source's rules");
+
+    bench.store.loaded_bytes = 12_000;
+    for (at, turns) in [(ForkAt::Now, 7), (ForkAt::Before(3), 2)] {
+        let fork = bench.fork_at(&source, at).expect("forked");
+        let id = fork.id().clone();
+        assert_eq!(fork.state().turns.len(), turns, "{at:?}");
+        // Every frame of those turns, the first turn's steps among them, which
+        // neither side holds in memory.
+        let ours = said(&bench, &id);
+        let theirs = said(&bench, &source);
+        let kept = ours.len() - 1;
+        for (ours, theirs) in ours[1..kept]
+            .iter()
+            .zip(&theirs[1..kept])
+            .filter(|(_, theirs)| !matches!(theirs.2, SessionEvent::ImagesAttached { .. }))
+        {
+            assert_eq!(ours, theirs, "{at:?}");
+        }
+        let copies = bench.store.session_dir(&id).join(IMAGES_DIR);
+        assert_eq!(fs::read_dir(copies).expect("its images").count(), 2);
+        assert_eq!(rules_of(&bench, &id), rules);
+        // Held as an open of it is.
+        let held = fork.state().clone();
+        drop(fork);
+        let resumed = bench.store.resume(&Selector::Id(id), &bench.workspace);
+        assert_eq!(&held, resumed.expect("opens").session.state(), "{at:?}");
+    }
+}
+
+#[test]
+fn a_fork_holds_and_sends_the_images_of_turns_too_old_to_load() {
+    // The first turn has a picture the person attached and one a `read_file`
+    // returned, and is in the log alone for whoever opens the session.
+    let mut bench = bench();
+    let (mut recorder, source) = bench.open(&bench.workspace);
+    recorder.commit(user("[Image #1] look"));
+    recorder.attach_images(&[shot(1)]);
+    recorder.commit(answer("", &[("c0", "read_file")]));
+    recorder.commit(SessionEvent::ToolResult {
+        call_id: "c0".to_string(),
+        tool: "read_file".to_string(),
+        ok: true,
+        output: "an image".to_string(),
+        ending: None,
+        lines: None,
+        change: None,
+    });
+    recorder.attach_tool_images("c0", &[tool_shot()]);
+    recorder.commit(concluded());
+    (1..=6)
+        .flat_map(read_in)
+        .for_each(|event| recorder.commit(event));
+    assert_eq!(recorder.failure(), None);
+    drop(recorder);
+    let whole = bench.store.loaded_bytes;
+    bench.store.loaded_bytes = 12_000;
+    let fork = bench.fork(&source, 6).expect("forked");
+    let id = fork.id().clone();
+    assert!(fork.state().turns[0].steps.is_empty(), "the turn is loaded");
+    drop(fork);
+    fs::remove_dir_all(bench.store.session_dir(&source)).expect("the source goes");
+
+    // Every file a frame of the fork names is there and is that image.
+    let copies = bench.store.session_dir(&id).join(IMAGES_DIR);
+    let mut named = 0;
+    for frame in bench.log(&id) {
+        let (SessionEvent::ImagesAttached { images }
+        | SessionEvent::ToolImagesAttached { images, .. }) = frame.event
+        else {
+            continue;
+        };
+        for image in images {
+            let path = copies.join(crate::image::snapshot_name(image.id, &image.sha256));
+            let read = super::super::read_snapshot(&path, &image.sha256, image.bytes);
+            assert!(read.is_ok(), "{}: {read:?}", path.display());
+            named += 1;
+        }
+    }
+    assert_eq!(named, 2);
+    // And once the turn is loaded, the request carries both.
+    bench.store.loaded_bytes = whole;
+    let resumed = bench.store.resume(&Selector::Id(id), &bench.workspace);
+    let session = resumed.expect("opens").session;
+    let sent = session.state().history_messages(Wire::VercelGateway, "m");
+    let mut pictures = 0;
+    for part in sent.messages.iter().flat_map(|message| &message.content) {
+        pictures += match part {
+            ContentPart::Image { .. } => 1,
+            ContentPart::ToolResult { images, .. } => images.len(),
+            _ => 0,
+        };
+    }
+    assert_eq!(pictures, 2);
+}
+
+#[test]
+fn a_fork_in_the_making_holds_no_more_of_its_log_than_an_open_of_it() {
+    let bench = bench();
+    let id = SessionId::generate();
+    let mut log = Log::create(&bench.workspace, id.clone(), 12_000).expect("a log");
+    let started = SessionEvent::SessionStarted {
+        id: id.as_str().to_string(),
+        origin_workspace_root: "/w".to_string(),
+        workspace_root: "/w".to_string(),
+        model: "m".to_string(),
+        permission_mode: "ask".to_string(),
+        provider: None,
+        forked_from: None,
+    };
+    log.push(0, started).expect("written");
+    for turn in 1..=40 {
+        for event in read_in(turn) {
+            log.push(0, event).expect("written");
+        }
+        let turns = &log.state.turns;
+        assert_eq!(turns.len(), turn);
+        let whole = turns.iter().filter(|turn| !turn.steps.is_empty()).count();
+        assert!(whole <= 3, "{whole} turns of about 4 KB are held");
     }
 }
