@@ -58,6 +58,9 @@ upstream `fx`.** What is and is not implemented lives in
   read about zero before.
 - A search for an MCP tool finds words that are not English.
 - `list_files`, `glob_files` and `grep_files` take an empty path as the workspace.
+- A `model` edited by hand in `~/.xfx/settings.json` could be passed over in
+  silence for the one `/model` had saved. xfx says which is used, and keeps the
+  two the same when it writes one.
 - `xfx doctor` exits 1 when a check fails. It exited 0 whatever it found.
 - A reply with no text and no tool call ended the turn in silence. xfx says so and
   asks the model once to go on when the provider stopped it. A tool call the

@@ -585,6 +585,9 @@ pub enum DiagnosticCause {
     InvalidValue,
     /// Two keys select a provider and they disagree.
     ConflictingProviderSelection,
+    /// The flat `model` names another model than the provider's own entry in
+    /// `models`, which is the one used.
+    UnusedModel,
 }
 
 impl DiagnosticCause {
@@ -596,6 +599,7 @@ impl DiagnosticCause {
             Self::IgnoredProjectProfileSetting => "ignored_project_profile_setting",
             Self::InvalidValue => "invalid_value",
             Self::ConflictingProviderSelection => "conflicting_provider_selection",
+            Self::UnusedModel => "unused_model",
         }
     }
 }
@@ -1356,6 +1360,28 @@ impl RuntimeConfig {
         // `models` object. Comparing the two sources is the whole rule.
         let tag = provider.label();
         let flat_source = sources.model;
+
+        // xfx writes the two keys together, so a difference in one layer is an
+        // edit by hand or by an xfx that knew only `model`. Nothing in the file
+        // says which came last, so the rule stands and the person is told.
+        let flat_speaks_for = settings.backend.unwrap_or(provider);
+        if let (Some(flat), Some(entry), None) = (
+            &settings.model,
+            settings.models.get(tag),
+            &provider_rejected,
+        ) {
+            if settings.models_sources.get(tag) == Some(&flat_source)
+                && flat_speaks_for == provider
+                && flat != entry
+            {
+                diagnostics.push(Diagnostic::with_note(
+                    ConfigLayer::User,
+                    DiagnosticCause::UnusedModel,
+                    "model",
+                    format!("models.{tag}={entry} is used, not model={flat}; /model settles it"),
+                ));
+            }
+        }
 
         // Seed the flat model into the models map if it was explicitly set by a layer.
         // Update the entry if the flat source is newer; keep it if sources are equal.

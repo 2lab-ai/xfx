@@ -1731,6 +1731,58 @@ fn only_the_users_own_file_can_set_the_two_keys_that_disagree() {
 }
 
 #[test]
+fn a_flat_model_that_is_not_the_one_used_is_said_and_not_guessed_about() {
+    // xfx writes the two together, so a difference is an edit by hand or by an
+    // older xfx. The file does not say which came last, so the rule stands and
+    // the person is told what is used.
+    let said = |settings: &str, env: &[(&str, &str)]| {
+        let sandbox = Sandbox::new();
+        sandbox.write_user_settings(&settings.replace(
+            "HERE",
+            &serde_json::to_string(&sandbox.workspace.display().to_string()).unwrap(),
+        ));
+        let config =
+            RuntimeConfig::load_with(&environment(&sandbox.home, env), &sandbox.workspace).unwrap();
+        let lines: Vec<String> = config
+            .diagnostics
+            .iter()
+            .map(|d| d.startup_line())
+            .collect();
+        (config.model, lines)
+    };
+    let edited = r#""backend":"gateway","provider":"gateway","models":{"gateway":"a/used"},"model":"a/edited""#;
+    let line = "user: unused_model; key=model; models.gateway=a/used is used, not model=a/edited; \
+                /model settles it";
+    assert_eq!(
+        said(&format!("{{{edited}}}"), &[]),
+        ("a/used".to_string(), vec![line.to_string()])
+    );
+    assert_eq!(
+        said(&format!("{{\"workspaces\":{{HERE:{{{edited}}}}}}}"), &[]).1,
+        [line]
+    );
+    // Nothing is unused where they agree, where another layer or the
+    // environment decides, or where the flat one is the other provider's.
+    for (settings, env) in [
+        (
+            r#"{"models":{"gateway":"a/used"},"model":"a/used"}"#,
+            &[][..],
+        ),
+        (
+            r#"{"models":{"gateway":"a/used"},"workspaces":{HERE:{"model":"a/edited"}}}"#,
+            &[],
+        ),
+        (&format!("{{{edited}}}"), &[("XFX_MODEL", "a/asked")]),
+        (
+            r#"{"provider":"gateway","backend":"gateway","models":{"llmux":"fable"},"model":"a/used"}"#,
+            &[],
+        ),
+    ] {
+        assert_eq!(said(settings, env).1, Vec::<String>::new(), "{settings}");
+    }
+}
+
+#[test]
 fn two_keys_that_agree_are_not_reported_as_a_disagreement() {
     let sandbox = Sandbox::new();
     sandbox.write_user_settings(

@@ -179,7 +179,8 @@ fn refused_model(model: &str) -> Option<io::Error> {
 /// that is not an object is **replaced** by one rather than refused: the
 /// operator asked for this key to hold this value, and upstream's partial
 /// merge does the same (`attemptUserPreferences`). Nothing else in the file is
-/// touched, so a key this build does not know survives the write.
+/// touched but the flat `model` beside a provider's own ([`keep_flat_model`]),
+/// so a key this build does not know survives the write.
 ///
 /// The read is [`read_existing`] and the write is [`write_document`], so a file
 /// xfx cannot parse is an error rather than an empty object that would be
@@ -239,7 +240,26 @@ fn write_preferences_within(
     let _across_processes = SettingsLock::acquire(dir, deadline)?;
     let mut document = read_existing(path)?;
     set_preferences(&mut document, preferences);
+    keep_flat_model(&mut document, preferences);
     write_settings(path, document)
+}
+
+/// Sets the flat `model` to what `preferences` set for the provider it speaks
+/// for, where there is one: an older binary reads no other key, and one left
+/// behind could not be told from one a person has edited since
+/// ([`crate::config::DiagnosticCause::UnusedModel`]).
+fn keep_flat_model(document: &mut Map<String, Value>, preferences: &[(&[&str], Value)]) {
+    let named = |key: &str| document.get(key)?.as_str().and_then(ProviderId::parse);
+    let speaks_for = named(crate::config::BACKEND_KEY)
+        .or_else(|| named(crate::config::PROVIDER_KEY))
+        .unwrap_or_default();
+    let set = preferences.iter().find_map(|(key_path, value)| {
+        matches!(key_path, [crate::config::MODELS_KEY, provider] if *provider == speaks_for.label())
+            .then_some(value)
+    });
+    if let (Some(model), Some(flat)) = (set, document.get_mut("model")) {
+        flat.clone_from(model);
+    }
 }
 
 /// Writes `document` as the settings file: pretty JSON, a newline, the
@@ -1332,6 +1352,34 @@ mod tests {
         .expect_err("a held lock is not waited out for ever");
         assert_eq!(err.kind(), io::ErrorKind::WouldBlock, "{err}");
         assert!(!path.exists(), "the write happened anyway");
+    }
+
+    #[test]
+    fn a_model_preference_keeps_the_flat_model_of_its_provider_with_it() {
+        let dir = crate::profile_home::temp_home();
+        let path = dir.path().join("settings.json");
+        let model_after = |before: Value, provider: &str| {
+            fs::write(&path, before.to_string()).expect("seed");
+            write_preferences(
+                &path,
+                &[
+                    (&["models", provider], json!("new")),
+                    (&["provider"], json!(provider)),
+                ],
+            )
+            .expect("write");
+            read_existing(&path).expect("read").get("model").cloned()
+        };
+        // The flat key speaks for `backend`, and without one for `provider`.
+        let setup = json!({"backend": "llmux", "model": "old", "models": {"llmux": "old"}});
+        assert_eq!(model_after(setup.clone(), "llmux"), Some(json!("new")));
+        assert_eq!(model_after(setup, "gateway"), Some(json!("old")));
+        assert_eq!(
+            model_after(json!({"model": "old"}), "gateway"),
+            Some(json!("new"))
+        );
+        // A profile that never had one is not given one.
+        assert_eq!(model_after(json!({"backend": "llmux"}), "llmux"), None);
     }
 
     #[test]
