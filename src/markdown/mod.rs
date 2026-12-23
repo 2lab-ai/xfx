@@ -33,6 +33,7 @@ pub mod theme;
 
 mod block_parse;
 mod block_render;
+pub(crate) mod copy_targets;
 mod inline_render;
 mod payload;
 mod processor;

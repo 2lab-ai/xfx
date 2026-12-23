@@ -433,7 +433,7 @@ pub(super) fn is_pipe_line(line: &[u8]) -> bool {
         .any(|(index, &byte)| byte == b'|' && !tu::is_escaped_punctuation_at(trimmed, index))
 }
 
-fn is_separator_line(line: &[u8]) -> bool {
+pub(super) fn is_separator_line(line: &[u8]) -> bool {
     let trimmed = tu::left_trim(line);
     if trimmed.is_empty() {
         return false;
