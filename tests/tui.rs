@@ -5632,8 +5632,17 @@ fn a_command_that_outlasts_its_turn_is_on_the_screen_and_ends_with_the_session()
             ],
             &[],
         );
-        let pid = std::fs::read_to_string(sandbox.workspace.join("it.pid")).expect("a pid");
-        let pid = pid.trim().parse().expect("a number");
+        // The row can be up before the shell has written it.
+        let written = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let pid = loop {
+            let text = std::fs::read_to_string(sandbox.workspace.join("it.pid"));
+            let whole = text.ok().filter(|text| text.ends_with('\n'));
+            if let Some(pid) = whole.and_then(|text| text.trim().parse().ok()) {
+                break pid;
+            }
+            assert!(std::time::Instant::now() < written, "no pid was written");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
         let pid = rustix::process::Pid::from_raw(pid).expect("a pid");
         assert!(rustix::process::test_kill_process(pid).is_ok(), "it runs");
 
