@@ -449,12 +449,16 @@ pub fn status_prefix_end(label: &[u8]) -> usize {
     }
 }
 
-/// The longest prefix within `max_width`, cut at its last space when it has
-/// one past the start.
+/// The longest prefix within `max_width`, cut in front of the last spaces that
+/// fit when they are past the start. A word that ends where the width does
+/// stays whole.
 pub fn wrap_cut_ignoring_ansi(text: &[u8], max_width: usize) -> &[u8] {
     let prefix = prefix_by_width_ignoring_ansi(text, max_width);
     if prefix.len() == text.len() {
         return prefix;
+    }
+    if text[prefix.len()] == b' ' {
+        return without_break_spaces(prefix);
     }
 
     let mut last_space = None;
@@ -471,12 +475,33 @@ pub fn wrap_cut_ignoring_ansi(text: &[u8], max_width: usize) -> &[u8] {
         }
         index += unit.byte_len;
     }
-    if let Some(space_index) = last_space {
-        if space_index > 0 {
-            return &text[..space_index];
+    match last_space {
+        Some(space) if space > 0 => without_break_spaces(&text[..space]),
+        _ => prefix,
+    }
+}
+
+/// `line` without the spaces it ends on, or as it is when it holds nothing
+/// else. A space in front of an escape is not at the end.
+fn without_break_spaces(line: &[u8]) -> &[u8] {
+    let mut kept = 0;
+    let mut index = 0;
+    while index < line.len() {
+        let space = matches!(line[index], b' ' | b'\t');
+        index = if line[index] == 0x1b {
+            ansi_sequence_end(line, index)
+        } else {
+            index + display_unit_at(line, index).byte_len
+        };
+        if !space {
+            kept = index;
         }
     }
-    prefix
+    if visible_width_ignoring_ansi(&line[..kept]) > 0 {
+        &line[..kept]
+    } else {
+        line
+    }
 }
 
 pub fn trim_break_whitespace(text: &[u8]) -> &[u8] {
@@ -848,9 +873,41 @@ mod tests {
             b"\x1b[31maaaa"
         );
         assert_eq!(
-            wrap_cut_ignoring_ansi(b"see \x1b]8;id=1;https://x.io/a b\x1b\\docs more", 8),
+            wrap_cut_ignoring_ansi(b"see \x1b]8;id=1;https://x.io/a b\x1b\\docs more", 7),
             b"see"
         );
+    }
+
+    /// fx v0.0.21 (`display_width.zig:1675-1697@1790ba8e6`).
+    #[test]
+    fn wrap_cut_ignoring_ansi_keeps_a_word_that_ends_where_the_width_does() {
+        for (text, width, line) in [
+            ("aaaa bbbb cccc", 9, "aaaa bbbb"),
+            ("aaaa bbbb\tcccc", 9, "aaaa bbbb"),
+            // One cell short of the space, the cut is at the last one.
+            ("aaaa bbbb cccc", 8, "aaaa"),
+            // The spaces in front of the cut stay off the line.
+            ("aaaa  bbbb", 5, "aaaa"),
+            ("aa  bbbbbb", 7, "aa"),
+            // Spaces alone keep their cells.
+            ("   abc", 2, "  "),
+            (
+                "\x1b[31maaaa bbbb\x1b[0m cccc",
+                9,
+                "\x1b[31maaaa bbbb\x1b[0m",
+            ),
+            (
+                "see \x1b]8;id=1;https://x.io/a b\x1b\\docs more",
+                8,
+                "see \x1b]8;id=1;https://x.io/a b\x1b\\docs",
+            ),
+        ] {
+            assert_eq!(
+                wrap_cut_ignoring_ansi(text.as_bytes(), width),
+                line.as_bytes(),
+                "{text:?} at {width}"
+            );
+        }
     }
 
     #[test]
