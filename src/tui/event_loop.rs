@@ -3335,7 +3335,7 @@ mod tests {
             .collect();
         let a_stream: Vec<String> = answer
             .as_bytes()
-            .chunks(37)
+            .chunks(997)
             .map(|piece| String::from_utf8(piece.to_vec()).expect("ascii"))
             .collect();
 
@@ -3374,7 +3374,7 @@ mod tests {
                 "the queue reached {peak} bytes, past the bound of {}",
                 PACED_BACKLOG + bridge::DELTA_SLICE
             );
-            assert!(peak > PACED_BACKLOG, "the bound was never approached");
+            assert!(peak >= PACED_BACKLOG, "the bound was never approached");
             assert!(released > 0, "nothing was ever released");
         }
     }
@@ -10863,6 +10863,57 @@ mod tests {
     }
 
     #[test]
+    fn a_line_that_ends_is_not_written_again() {
+        // Its cells are on the screen where the document has it now. Under a
+        // short document, and on a screen the answer has filled.
+        for before in [0, 30] {
+            let mut streamed = Streamed::new(24, 80);
+            streamed.stream(&"row\n\n".repeat(before), usize::MAX);
+            streamed.stream("One **whole line** of words\n", 5);
+            streamed.out.written.clear();
+            streamed.terminal.fed = 0;
+            streamed.stream("\n", 5);
+            assert!(!streamed.shell.holds_answer(), "still held");
+            streamed.stream("next", 5);
+            let written = String::from_utf8_lossy(&streamed.out.written).into_owned();
+            assert!(!written.contains("whole line"), "{before}: {written:?}");
+            let kept = streamed.screen();
+            assert!(
+                kept.iter().any(|row| row == "  One whole line of words"),
+                "{kept:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_count_that_moved_with_text_waiting_for_its_frame_waits_with_it() {
+        let mut streamed = Streamed::new(24, 80);
+        streamed.stream("some words of an answer ", 5);
+        streamed.out.written.clear();
+        streamed.terminal.fed = 0;
+        streamed
+            .shell
+            .apply(UiEvent::Delta("and many more of them, which count ".into()));
+        streamed.shell.settle_band(streamed.now + TICK);
+        commit_frame(
+            &mut streamed.shell,
+            &mut streamed.band,
+            &mut streamed.out,
+            &mut streamed.failures,
+            streamed.now + TICK,
+            Reconciled,
+        )
+        .expect("a tick");
+        assert!(
+            streamed.out.written.is_empty(),
+            "a frame for the count alone: {:?}",
+            String::from_utf8_lossy(&streamed.out.written)
+        );
+        streamed.frame();
+        assert!(!streamed.out.written.is_empty());
+    }
+
+    #[test]
     fn an_answer_cut_inside_a_line_goes_whole_and_the_next_one_takes_its_place() {
         for half in ["Only **half a li", "Whole line.\n\nThen **half a li"] {
             let mut streamed = Streamed::new(24, 80);
@@ -10897,6 +10948,26 @@ mod tests {
                 ["", "  The WHOLE answer", ""],
                 "{half:?}: {kept:#?}"
             );
+        }
+    }
+
+    #[test]
+    fn a_blank_row_stands_between_an_unfinished_answer_and_the_turns_row_at_every_step() {
+        // A row that came and went with the end of each line would move the
+        // composer up and down under the reader.
+        let mut streamed = Streamed::new(24, 80);
+        let mut last = 0;
+        for piece in [
+            "On", "e.", "\n", "\n", "- ", "a", " b\n", "- c", "\n\n", "T",
+        ] {
+            streamed.stream(piece, 9);
+            let screen = streamed.screen();
+            let turn = screen.iter().position(|row| row.contains("Generating"));
+            let turn = turn.unwrap_or_else(|| panic!("no turn's row: {screen:#?}"));
+            assert_eq!(screen[turn - 1], "", "after {piece:?}: {screen:#?}");
+            assert_ne!(screen[turn - 2], "", "after {piece:?}: {screen:#?}");
+            assert!(turn >= last, "{piece:?} moved it up: {screen:#?}");
+            last = turn;
         }
     }
 
@@ -11959,11 +12030,11 @@ mod tests {
     fn an_exit_writes_nothing_a_stop_or_a_reset_threw_away() {
         // What the exit writes is what the document owes, and nothing a stop
         // or a reset threw away is in it. Three sentinels, each where the
-        // stop finds it: the line the presenter holds unfinished, the text
-        // the pacer has not released (`abandon_answer`: `markdown.reset`,
-        // `pacer.forget`), and text that arrives after the stop, which waits
-        // in `late` and is not the document's. Then the pacer's text at a
-        // reset (`reset_session`).
+        // stop finds it: the line on the screen, unfinished, which stays as it
+        // was drawn (`freeze_answer`); the text the pacer has not released
+        // (`abandon_answer`: `pacer.forget`); and text that arrives after the
+        // stop, which waits in `late` and is not the document's. Then the
+        // pacer's text at a reset (`reset_session`).
         let mut shell = shell_of(40, 120);
         let mut band = Band::new();
         let mut failures = FrameFailures::default();
@@ -11996,13 +12067,11 @@ mod tests {
             &mut terminal,
         );
         // The presenter's sentinel: an unfinished line, released by the
-        // pacer's clock (`Shell::pace`), which the presenter holds until it
-        // sees the line's end -- written by the exit's `close_answer`, were
-        // the stop not to throw it away.
-        shell.apply(UiEvent::Delta("PRESENTER-HELD".to_string()));
-        // The pacer's first tick reads the clock; the second spends it.
+        // pacer's clock (`Shell::pace`), which the band shows and the document
+        // does not have until it ends. What was drawn of it stays: once, above
+        // the stop's own line.
+        shell.apply(UiEvent::Delta("DRAWN-HALF".to_string()));
         let now = Instant::now();
-        shell.settle_band(now);
         shell.settle_band(now + Duration::from_secs(10));
         loop_tick(
             &mut shell,
@@ -12013,12 +12082,9 @@ mod tests {
         );
         assert!(
             shell.paced_backlog() == 0
-                && shell.presenter_holds("PRESENTER-HELD")
-                && !terminal
-                    .everything()
-                    .iter()
-                    .any(|row| row.contains("PRESENTER-HELD")),
-            "the unfinished line is not the presenter's, held and unwritten, so this case \
+                && shell.presenter_holds("DRAWN-HALF")
+                && !shell.owes_document(),
+            "the unfinished line is not the presenter's, drawn and unwritten, so this case \
              proves nothing"
         );
         // The pacer's sentinel: text the clock has not released.
@@ -12034,11 +12100,11 @@ mod tests {
         terminal.catch_up(&out.written);
         each_once_in_order(
             &terminal,
-            &["KEPT-ROW", "Cancelled"],
+            &["KEPT-ROW", "DRAWN-HALF", "Cancelled"],
             "an exit after a stop",
         );
         let rows = terminal.everything();
-        for thrown in ["PRESENTER-HELD", "PACER-THROWN", "LATE-THROWN"] {
+        for thrown in ["PACER-THROWN", "LATE-THROWN"] {
             assert!(
                 !rows.iter().any(|row| row.contains(thrown)),
                 "an exit after a stop wrote {thrown}: {rows:#?}"

@@ -96,13 +96,19 @@ impl Pacer {
         self.queue.len()
     }
 
-    /// Releases all that has arrived, or `None` when that is nothing or the
-    /// last release was less than a [`REVEAL_FRAME`] ago.
-    pub(crate) fn tick(&mut self, now: Instant) -> Option<String> {
+    /// Whether text that has arrived waits for its frame: the last one was
+    /// less than a [`REVEAL_FRAME`] ago.
+    pub(crate) fn waits(&self, now: Instant) -> bool {
         let shown = self
             .last
             .is_some_and(|last| now.saturating_duration_since(last) < REVEAL_FRAME);
-        if self.paused || (shown && !self.finished) {
+        shown && !self.finished && !self.queue.is_empty()
+    }
+
+    /// Releases all that has arrived, or `None` when that is nothing or the
+    /// last release was less than a [`REVEAL_FRAME`] ago.
+    pub(crate) fn tick(&mut self, now: Instant) -> Option<String> {
+        if self.paused || self.waits(now) {
             return None;
         }
         let text = self.take();
