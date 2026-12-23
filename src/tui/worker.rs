@@ -4263,7 +4263,11 @@ async fn compact_between_turns(
             Origin::Manual,
             "ContextCompactionUnavailable",
         );
-        return Feedback::NotStarted;
+        return if state.provider.is_none() {
+            Feedback::NoCredential
+        } else {
+            Feedback::NotStarted
+        };
     }
     let size = state.compaction_size();
     compact_conversation(state, size, Origin::Manual, context, events, turn).await

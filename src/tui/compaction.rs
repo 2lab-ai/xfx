@@ -39,7 +39,9 @@ pub(crate) enum Feedback {
     Busy,
     /// The user stopped it.
     Cancelled,
-    /// It could not start: the provider could not be reached to ask.
+    /// It could not start: there is no provider to ask with these settings.
+    NoCredential,
+    /// It could not start for another reason.
     NotStarted,
     /// The notes could not be written, or the checkpoint could not be saved.
     Failed,
@@ -67,9 +69,10 @@ impl Feedback {
             Self::NoOp => "No context to compact.",
             Self::Busy => "Wait for the active work to finish before compacting context.",
             Self::Cancelled => "Compaction cancelled. Try /compact again when ready.",
-            Self::NotStarted => {
+            Self::NoCredential => {
                 "Compaction was not started. Check authentication and try /compact again."
             }
+            Self::NotStarted => "Compaction was not started. Try /compact again.",
             Self::Failed => "Compaction failed. Try /compact again.",
             Self::TooLarge => {
                 "Context is too large to compact. Choose a model with a larger context window."
@@ -83,7 +86,11 @@ impl Feedback {
     pub(crate) fn tone(self) -> Tone {
         match self {
             Self::Busy => Tone::Warning,
-            Self::NotStarted | Self::Failed | Self::TooLarge | Self::Unconfirmed => Tone::Danger,
+            Self::NoCredential
+            | Self::NotStarted
+            | Self::Failed
+            | Self::TooLarge
+            | Self::Unconfirmed => Tone::Danger,
             Self::Succeeded | Self::NoOp | Self::Cancelled => Tone::Neutral,
         }
     }
@@ -563,8 +570,13 @@ mod tests {
                 Tone::Neutral,
             ),
             (
-                Feedback::NotStarted,
+                Feedback::NoCredential,
                 "Compaction was not started. Check authentication and try /compact again.",
+                Tone::Danger,
+            ),
+            (
+                Feedback::NotStarted,
+                "Compaction was not started. Try /compact again.",
                 Tone::Danger,
             ),
             (

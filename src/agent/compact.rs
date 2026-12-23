@@ -4614,7 +4614,7 @@ these notes.";
                 subject: "the Gateway",
                 detail: "cut".to_string(),
             }),
-            text("T1: y\nRules:\nFacts:\nDecisions:\n"),
+            text("Turn 1\nIn between: x\nT1: y\nRules:\nFacts:\nDecisions:\n"),
         ]);
         provider.cut = "Turn 1\nIn between: x\nT1: y\nRules:\nFac";
         assert_eq!(

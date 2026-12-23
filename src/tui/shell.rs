@@ -12985,16 +12985,16 @@ impl Shell {
                     self.program_status
                         .compaction(program_status::of_compaction(feedback));
                 }
+                let ran = self.compacting();
                 let compaction = self
                     .compaction
                     .get_or_insert_with(|| Compaction::began(automatic, Instant::now()));
-                let was_running = compaction.active();
                 compaction.settle(feedback, Instant::now());
                 let (took, line) = (compaction.took(), compaction.done_line());
-                if was_running && automatic {
+                if automatic && ran {
                     self.tally.compacted += took;
                 }
-                if let Some(line) = line.filter(|_| was_running) {
+                if let Some(line) = line.filter(|_| ran) {
                     self.announce(notice::Notice::new(notice::Tone::Success, "", line));
                 }
                 // The meter is left as it is, success or not: it is the last

@@ -1,0 +1,19 @@
+# W4: the cut inside a running turn, and the turn going on after it. Three
+# reads, then the provider refuses the turn's next request as too large, so
+# the reads are compacted whatever either product estimates the request at:
+# the size of its own instructions no longer decides whether this happens.
+# The notes come at once and their request ends 2.5 s later, so the snap
+# finds the row at the notes' own count.
+gateway compact-inturn-turns.json
+work compact-inturn-ws
+wait 3
+type hello
+key Enter
+wait 3
+type read the logs
+key Enter
+wait 2
+snap compacting
+wait 4
+snap answered
+gwlog
