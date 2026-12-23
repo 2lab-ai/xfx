@@ -12826,8 +12826,13 @@ fn the_speed_column_and_the_switches_ride_as_upstreams_provider_options() {
     on_screen(
         &session,
         (40, 120),
-        &["  Ultrafast was requested, but Gateway did not confirm it was served;"],
-        &[],
+        &[
+            "  Ultrafast was requested, but Gateway did not confirm it was served;",
+            // The turn is over: what is sent before that joins it, on the
+            // speed it began with.
+            "s (\u{2191}",
+        ],
+        &["Generating"],
     );
     session.type_bytes(b"/fast\r");
     on_screen(
