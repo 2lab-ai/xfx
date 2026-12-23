@@ -302,9 +302,9 @@ pub(crate) fn recent_excerpt(turns: &[HistoryTurn]) -> Option<String> {
 /// (`sanitizeGeneratedTitle`, `session_title_generation.zig:67-87`).
 ///
 /// In upstream's order: the first line; blanks and quote marks off both ends;
-/// cut to [`MAX_TITLE_BYTES`] on a character boundary; every byte below `0x20`
-/// and `0x7f` taken out; blanks and quote marks off both ends again. What is
-/// left always passes [`crate::session::validate_title`], which is what lets it
+/// cut to [`MAX_TITLE_BYTES`] on a character boundary; every control taken out,
+/// U+0080 to U+009F too, which upstream leaves; blanks and quote marks off both
+/// ends again. What is left always passes [`crate::session::validate_title`], which is what lets it
 /// be written as a session's title at all.
 pub(crate) fn sanitize(raw: &str) -> Option<String> {
     let first_line = raw.split('\n').next().unwrap_or("");
@@ -316,7 +316,7 @@ pub(crate) fn sanitize(raw: &str) -> Option<String> {
     // are the answer's, not what is left of it.
     let cleaned: String = clip(trimmed, MAX_TITLE_BYTES)
         .chars()
-        .filter(|character| !matches!(*character as u32, 0..=0x1f | 0x7f))
+        .filter(|character| !character.is_control())
         .collect();
     let cleaned = cleaned.trim_matches([' ', '\t', '"', '\'', '`']);
     if cleaned.is_empty() {
@@ -1262,6 +1262,10 @@ mod tests {
         assert_eq!(
             sanitize("Fix\u{7} renderer\u{1b}[0m"),
             Some("Fix renderer[0m".into())
+        );
+        assert_eq!(
+            sanitize("Fix\u{9b}31m renderer\u{85}"),
+            Some("Fix31m renderer".into())
         );
         assert_eq!(sanitize(""), None);
         assert_eq!(sanitize(" \n \" \" "), None);

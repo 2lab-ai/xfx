@@ -17891,7 +17891,8 @@ mod tests {
         let recorded = state.conversation.as_ref().expect("open").recorder.state();
         assert_eq!(recorded.title().as_deref(), Some("Fix the renderer"));
         assert_eq!(recorded.turns.len(), 1);
-        // The turn's own usage frame, and none for the title.
+        // The frame of the turn's one request and the turn's own, and none for
+        // the title.
         let conversation = state.conversation.as_ref().expect("open");
         let log = std::fs::read_to_string(
             state
@@ -17900,7 +17901,7 @@ mod tests {
                 .join(crate::session::EVENTS_FILE),
         )
         .expect("the log");
-        assert_eq!(log.matches("\"kind\":\"usage_recorded\"").count(), 1);
+        assert_eq!(log.matches("\"kind\":\"usage_recorded\"").count(), 2);
         assert!(!state.titles.running());
         assert!(
             state.title_answers.is_some(),
