@@ -15652,11 +15652,11 @@ fn ctrl_c_stops_an_automatic_compaction_and_its_turn_and_the_log_says_the_turn_s
 }
 
 #[test]
-fn a_quit_right_after_slash_trace_leaves_the_whole_report_and_no_clipboard_tool_behind() {
-    // The session's end joins the report's thread (`tui::copy::Errands`): the
-    // report is written whole, and a file copy whose tool never answers is
-    // given a second and then killed -- the exit does not wait out the
-    // tool's thirty seconds, nor the copy's five.
+fn a_quit_right_after_slash_trace_leaves_a_whole_report_or_none_and_no_clipboard_tool_behind() {
+    // The session's end gives the report up (`tui::trace::Traces`): it has its
+    // name and is whole, or it never gets one, and a file copy whose tool
+    // never answers is killed -- the exit does not wait out the tool's thirty
+    // seconds, nor the copy's five.
     let gateway = FakeGateway::start(Vec::new());
     let clipboard = support::fake_clipboard::FakeClipboard::new();
     clipboard.hang();
@@ -15679,7 +15679,8 @@ fn a_quit_right_after_slash_trace_leaves_the_whole_report_and_no_clipboard_tool_
         "the exit waited on the clipboard tool: {took:?}"
     );
 
-    let reports = clipboard.reports();
+    let mut reports = clipboard.reports();
+    reports.retain(|path| path.extension().is_some_and(|kind| kind == "md"));
     assert!(reports.len() <= 1, "{reports:?}");
     if let Some(path) = reports.first() {
         let report = std::fs::read_to_string(path).expect("the report");
