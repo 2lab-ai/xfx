@@ -69,5 +69,6 @@
   "own-suspend-row": {"scenario": "h1-signal", "snap": "ctrlz", "row": 5, "fx": "", "xfx": "auto · model-a"},
   "own-named-session": {"scenario": "p5-panels-sweep-a", "snap": "resume", "row": 7, "fx": "  No sessions found.", "xfx": "  My title    work · <m> · 1 turn"},
   "own-taller-question": {"scenario": "cmd-wrap", "snap": "cmd-a", "row": 28, "fx": "", "xfx": "  keeps going past the margin eeeeeeeeeeeee goes down"},
-  "own-trace-folder": {"scenario": "trace-nowhere", "snap": "unwritable", "row": 5, "fx": "auto · model-a                                           Trace copied to clipboard. Review and redact it before sharing.", "xfx": "auto · model-a"}
+  "own-trace-folder": {"scenario": "trace-nowhere", "snap": "unwritable", "row": 5, "fx": "auto · model-a                                           Trace copied to clipboard. Review and redact it before sharing.", "xfx": "auto · model-a"},
+  "own-unreadable-images": {"scenario": "p5-image-loss-folder", "snap": "refused.full", "row": 2, "fx": "xfx: io", "xfx": "xfx: session `kH1xJ5Cm-oRk` cannot be opened: xfx cannot read the images in its `images` folder"}
 }

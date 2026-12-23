@@ -1611,6 +1611,20 @@ expires = "date:2027-06-23"
 source = ["docs/parity.md:400"]
 
 [[divergence]]
+id = "own-unreadable-images"
+class = "user-decision"
+pins = ["v0.0.21"]
+scenarios = ["p5-image-loss-gone", "p5-image-loss-folder"]
+snaps = ["refused.full"]
+fx_row = '^xfx: (?:io|saved session is unreadable\. Run `xfx doctor sessions`; if it is recoverable, use `xfx session recover <id>`\.)$'
+xfx_row = '^xfx: session `kH1xJ5Cm-oRk` cannot be opened: (?:an image it holds is missing from|xfx cannot read the images in) its `images` folder$'
+reason = "A session whose images are missing or cannot be read. fx says that the session is unreadable and names two commands xfx has not, or prints `io`. xfx names the session and says what is wrong with its images."
+owner = "user decision xfx 1.0 differences"
+resolution = "the owner keeps the difference for good, or takes the form of fx"
+expires = "date:2027-06-23"
+source = ["docs/parity.md:402"]
+
+[[divergence]]
 id = "own-suspend-row"
 class = "user-decision"
 pins = ["v0.0.21"]

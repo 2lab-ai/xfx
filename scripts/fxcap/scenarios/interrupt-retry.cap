@@ -16,6 +16,10 @@ wait 0.6
 snap r1.05
 wait 1.5
 snap r2.5
+# The answer comes about three seconds after the prompt on both. A prompt sent
+# before it goes with the running turn, one sent after it is a turn of its own.
+until shown Recovered answer.
+wait 1
 type second try
 key Enter
 wait 0.15
