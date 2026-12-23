@@ -182,7 +182,7 @@ So the walk over every entry (`measure`) is about 3 M instructions of a key at 1
   can be in the scrollback twice.
 - A terminal that did not answer at launch is not asked, and one that does not say its size is believed to have the one xfx
   was told.
-- tmux is the one real terminal this was driven on. What Ghostty and others do with their rows was read about, not run.
+- tmux is the one real terminal this was driven on. Ghostty and others were not run.
 - Found here and on the base as well, not touched: a menu that closes over a full screen leaves its rows blank under the
   band; an answer whose first paragraph arrives whole on a full screen loses the blank row under the prompt; a slow answer of
   paragraphs just as wide as the screen gets two blank rows between some of them.
