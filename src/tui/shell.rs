@@ -13561,9 +13561,10 @@ impl Shell {
         self.told_colours = told;
     }
 
-    /// Whether the terminal shows a colour of this session's.
-    pub(crate) fn coloured_terminal(&self) -> bool {
-        self.told_colours != [None; 2]
+    /// Whether the terminal's text is in a colour of this session's, and
+    /// whether its background is.
+    pub(crate) fn coloured_terminal(&self) -> [bool; 2] {
+        self.told_colours.map(|colour| colour.is_some())
     }
 
     /// Records that a stop gave them back (`super::term::ABNORMAL_RESTORE`),

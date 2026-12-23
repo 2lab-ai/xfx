@@ -1160,11 +1160,17 @@ fn commit_frame_led(
     // for them. Said before they are written, because a signal that lands
     // between the two has to give them back (`super::term::abnormal_restore`).
     if let Some((was, orders)) = shell.take_colour_orders() {
-        super::term::recoloured(true);
+        let told = shell.coloured_terminal();
+        let before = was.map(|colour| colour.is_some());
+        super::term::recoloured([before[0] || told[0], before[1] || told[1]]);
         let bytes = super::theme::spelled_orders(&orders);
         let intent = super::check::Intent::Colours(&orders);
         let checked = check_aside(bytes.as_bytes(), intent, band.on_alternate());
         if let Err(emit) = checked.and_then(|()| out.emit(bytes.as_bytes())) {
+            // It took none of them, so it shows what it showed.
+            if !matches!(emit, Emit::Partial { .. }) {
+                super::term::recoloured(before);
+            }
             return aside_refused(
                 shell,
                 out,
@@ -1176,7 +1182,7 @@ fn commit_frame_led(
                 |shell| shell.restore_colour_orders(was),
             );
         }
-        super::term::recoloured(shell.coloured_terminal());
+        super::term::recoloured(told);
     }
     // `/resume`'s terminal reset is not written here: it is the first part of
     // the primary plane's update ([`commit_primary`]), ahead of the replay it
@@ -6300,11 +6306,20 @@ mod tests {
     /// A session whose `/theme night` sets the terminal's own two colours, and
     /// what that is on the wire.
     fn a_session_with_a_night_theme() -> (tempfile::TempDir, Fixture) {
+        a_session_with_a_theme(
+            r##"{"background": "#0B3D0B", "colors": {"foreground": "#e08cff"}}"##,
+        )
+    }
+
+    /// A session on a dark terminal whose profile holds `night`.
+    fn a_session_with_a_theme(night: &str) -> (tempfile::TempDir, Fixture) {
         let home = tempfile::tempdir().expect("a home");
         let themes = home.path().join(".xfx/themes");
         std::fs::create_dir_all(&themes).expect("a folder");
-        let night = r##"{"background": "#0B3D0B", "colors": {"foreground": "#c80df5"}}"##;
         std::fs::write(themes.join("night.json"), night).expect("a theme");
+        use std::os::unix::fs::PermissionsExt as _;
+        let private = std::fs::Permissions::from_mode(0o700);
+        std::fs::set_permissions(home.path().join(".xfx"), private).expect("a private one");
         let config = crate::config::RuntimeConfig::load_with(
             &crate::config::Environment::new(
                 Some(home.path().to_path_buf()),
@@ -6314,13 +6329,14 @@ mod tests {
         )
         .expect("a configuration");
         let dark = Some(super::super::theme::Mode::Dark);
-        let (themes, _) = super::super::theme_command::Themes::launch(&config, None, dark, true);
+        let (themes, _) =
+            super::super::theme_command::Themes::launch(&config, None, dark, true);
         let mut shell = shell();
         shell.dress(themes);
         (home, shell)
     }
 
-    const NIGHT: &str = "\u{1b}]10;#c80df5\u{1b}\\\u{1b}]11;#0b3d0b\u{1b}\\";
+    const NIGHT: &str = "\u{1b}]10;#e08cff\u{1b}\\\u{1b}]11;#0b3d0b\u{1b}\\";
     const DAY: &str = "\u{1b}]110\u{1b}\\\u{1b}]111\u{1b}\\";
 
     #[test]
@@ -6336,7 +6352,7 @@ mod tests {
         let vectors = vectors_of(&mut shell, &mut band);
         assert_eq!(vectors[0], NIGHT);
         assert!(vectors[1].starts_with(OPENS), "{vectors:?}");
-        assert!(shell.coloured_terminal());
+        assert_eq!(shell.coloured_terminal(), [true; 2]);
         assert!(super::super::term::abnormal_restore(false).ends_with(DAY));
         // Not again for a frame that follows.
         shell.route_bytes(b"x");
@@ -6352,6 +6368,40 @@ mod tests {
             super::super::term::ABNORMAL_RESTORE,
             "a terminal with its user's colours is told to reset them"
         );
+    }
+
+    #[test]
+    fn a_death_gives_back_only_the_colour_a_theme_set() {
+        // The other one is the user's own, set from their shell for all xfx
+        // knows, and a reset would take it from them.
+        for (theme, set, back) in [
+            (
+                r##"{"colors": {"foreground": "#e08cff"}}"##,
+                "\u{1b}]10;#e08cff\u{1b}\\",
+                "\u{1b}]110\u{1b}\\",
+            ),
+            (
+                r##"{"background": "#0b3d0b"}"##,
+                "\u{1b}]11;#0b3d0b\u{1b}\\",
+                "\u{1b}]111\u{1b}\\",
+            ),
+        ] {
+            let (_home, mut shell) = a_session_with_a_theme(theme);
+            let mut band = Band::new();
+            shell.route_bytes(b"/theme night\r");
+            assert_eq!(vectors_of(&mut shell, &mut band)[0], set);
+            use super::super::term::{abnormal_restore, ABNORMAL_RESTORE, ABNORMAL_RESTORE_TMUX};
+            assert_eq!(
+                abnormal_restore(false),
+                format!("{ABNORMAL_RESTORE}{back}"),
+                "{theme}"
+            );
+            assert_eq!(
+                abnormal_restore(true),
+                format!("{ABNORMAL_RESTORE_TMUX}{back}"),
+                "{theme}"
+            );
+        }
     }
 
     #[test]
@@ -6389,7 +6439,7 @@ mod tests {
     }
 
     #[test]
-    fn refused_terminal_colours_are_still_owed_and_a_signal_would_give_them_back() {
+    fn refused_terminal_colours_are_still_owed_and_no_exit_resets_what_was_not_set() {
         let (_home, mut shell) = a_session_with_a_night_theme();
         let mut band = Band::new();
         let mut failures = FrameFailures::default();
@@ -6412,8 +6462,11 @@ mod tests {
         )
         .expect("a refusal is not fatal");
         assert!(out.written.is_empty());
-        // Nobody can say what the terminal took of it.
-        assert!(super::super::term::abnormal_restore(false).ends_with(DAY));
+        assert_eq!(
+            super::super::term::abnormal_restore(false),
+            super::super::term::ABNORMAL_RESTORE,
+            "the terminal took no byte of them"
+        );
         let retried = at(start, 8);
         commit_frame(
             &mut shell,
@@ -6426,6 +6479,7 @@ mod tests {
         .expect("the retry");
         let text = String::from_utf8_lossy(&out.written).to_string();
         assert!(text.starts_with(NIGHT), "{text:?}");
+        assert!(super::super::term::abnormal_restore(false).ends_with(DAY));
     }
 
     #[test]
