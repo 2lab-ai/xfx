@@ -16360,30 +16360,29 @@ mod tests {
         /// Whether the model's question came back as the user's cancellation
         /// rather than as a failure or an unanswered call.
         fn question_was_cancelled(&mut self) -> bool {
-            self.question_came_back(true, "the question was cancelled")
+            self.question_came_back(true, crate::tools::Outcome::Finished)
         }
 
         /// Whether the model's question came back as a call the user stopped
         /// the turn at: upstream's `aborted by user`, never the cancellation
         /// sentinel (`crate::tools::question::ABORTED_OUTPUT`).
         fn question_was_aborted(&mut self) -> bool {
-            self.question_came_back(false, crate::tools::question::ABORTED_OUTPUT)
+            self.question_came_back(false, crate::tools::Outcome::Cancelled)
         }
 
-        fn question_came_back(&mut self, expect_ok: bool, expect_detail: &str) -> bool {
+        fn question_came_back(&mut self, expect_ok: bool, expect: crate::tools::Outcome) -> bool {
             let mut seen = false;
             while let Ok(event) = self.events_rx.try_recv() {
                 if let UiEvent::ToolResult {
                     call_id,
                     tool,
                     ok,
-                    detail,
+                    outcome,
                     ..
                 } = event
                 {
                     if call_id == "call-1" && tool == "ask_user_question" {
-                        assert_eq!(ok, expect_ok, "the question came back as {detail:?}");
-                        assert_eq!(detail, expect_detail);
+                        assert_eq!((ok, outcome), (expect_ok, expect));
                         seen = true;
                     }
                 }

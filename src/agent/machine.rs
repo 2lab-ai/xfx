@@ -2184,6 +2184,84 @@ mod tests {
         (dir, ToolContext::new(scope))
     }
 
+    #[test]
+    fn a_calls_file_is_read_out_of_arguments_that_are_not_whole_yet() {
+        for (so_far, path) in [
+            (r#"{"path":"src/a.rs","old_string":"un"#, Some("src/a.rs")),
+            (r#" { "path" : "a\u0062" "#, Some("ab")),
+            (r#"{"replace_all":true,"n":12,"path":"a.rs""#, Some("a.rs")),
+            (r#"{"edits":[{"path":"no"}],"path":"yes""#, Some("yes")),
+            (r#"{"path":"src/a"#, None),
+            (r#"{"content":"path\":"#, None),
+            (r#"{"path":7"#, None),
+            ("", None),
+            ("{", None),
+            ("[", None),
+        ] {
+            assert_eq!(path_so_far(so_far).as_deref(), path, "{so_far}");
+        }
+        // Not looked for behind megabytes of text, which would be read again
+        // at every piece of them.
+        let far = format!(r#"{{"content":"{}","path":"a""#, "x".repeat(8192));
+        assert_eq!(path_so_far(&far), None);
+    }
+
+    #[test]
+    fn a_call_is_told_as_the_model_writes_it_and_a_change_once_its_file_is_known() {
+        #[derive(Default)]
+        struct Told(Vec<String>);
+        impl EventSink for Told {
+            fn emit(&mut self, _: &Event) -> io::Result<()> {
+                Ok(())
+            }
+            fn reasoning(&mut self) {
+                self.0.push("reasoning".to_string());
+            }
+            fn tool_written(&mut self, id: &str, shown: &crate::tools::Shown) {
+                let target = shown.target.as_deref().unwrap_or("-");
+                self.0
+                    .push(format!("{id} {} {target}", shown.presentation.running));
+            }
+        }
+        let (_dir, tools) = tools();
+        let mut told = Told::default();
+        let mut deltas = StepDeltas {
+            events: &mut told,
+            superseded: None,
+            tail: None,
+            text: String::new(),
+            error: None,
+            streamed: Streamed::default(),
+            tools: &tools,
+            named: Vec::new(),
+            reasoned: false,
+        };
+        deltas.reasoning_delta("first");
+        deltas.reasoning_delta("then");
+        let input = serde_json::json!({"path": "c.txt", "content": "x"});
+        for so_far in [
+            r#"{"pa"#,
+            r#"{"path":"c.txt""#,
+            r#"{"path":"c.txt","content":"x"#,
+        ] {
+            deltas.tool_input("w", "write_file", so_far);
+        }
+        deltas.tool_call("w", "write_file", &input);
+        // Any other call is short, and said once it is whole.
+        deltas.tool_input("r", "read_file", r#"{"path":"a.txt""#);
+        deltas.tool_call("r", "read_file", &serde_json::json!({"path": "a.txt"}));
+        deltas.tool_call("n", "no_such_tool", &serde_json::json!({}));
+        assert_eq!(
+            told.0,
+            [
+                "reasoning",
+                "w Writing c.txt",
+                "w Writing c.txt",
+                "r Reading a.txt",
+            ]
+        );
+    }
+
     /// A provider that answers from a script and keeps what it was asked.
     struct Script {
         replies: std::cell::RefCell<Vec<Result<Completion, ProviderError>>>,

@@ -203,14 +203,21 @@ impl Hydration {
 fn turn(turn: &HistoryTurn) -> HydratedTurn {
     let registry = Registry::builtin();
     // The calls that came back, and with what: one the turn's stop ended too,
-    // whose row says that it was stopped.
+    // whose row says that it was stopped. Not a question, which has no row to
+    // say it: the turn's own line does.
     let answered: HashMap<&str, &str> = turn
         .steps
         .iter()
         .filter_map(|step| match step {
             TurnStep::ToolResult {
-                call_id, output, ..
-            } => Some((call_id.as_str(), output.as_str())),
+                call_id,
+                tool,
+                output,
+                ending,
+                ..
+            } if *ending != Some(ToolEnding::Cancelled) || *tool != ASK_USER_QUESTION.name() => {
+                Some((call_id.as_str(), output.as_str()))
+            }
             _ => None,
         })
         .collect();
@@ -295,6 +302,10 @@ fn turn(turn: &HistoryTurn) -> HydratedTurn {
                 lines,
                 ..
             } => {
+                // The turn's own line says that a question was cut off.
+                if !answered.contains_key(call_id.as_str()) {
+                    continue;
+                }
                 if let Some(at) = held.iter().position(
                     |start| matches!(start, HydratedStep::ToolStart { id, .. } if id == call_id),
                 ) {
@@ -585,7 +596,10 @@ mod tests {
                 ok: false,
                 outcome: Outcome::Finished,
                 changes: None,
-                end: Default::default(),
+                end: End {
+                    reason: Some("no such path: `a.txt`".to_string()),
+                    file: None,
+                },
             }
         );
         assert_eq!(
@@ -1023,10 +1037,10 @@ mod tests {
 
     /// Upstream's history keeps only the calls that came back, and only the
     /// steps with one (`execution_memory.zig:449-452`): a call the stop
-    /// cancelled has no row, and a step all of whose calls were cancelled is
-    /// not replayed, its text included.
+    /// cancelled has the row that says so, and a step none of whose calls came
+    /// back is not replayed.
     #[test]
-    fn a_call_the_stop_cancelled_and_a_step_with_nothing_back_are_not_replayed() {
+    fn a_call_the_stop_cancelled_is_replayed_and_a_step_with_nothing_back_is_not() {
         let mut turn = concluded(
             "go",
             vec![
@@ -1064,7 +1078,17 @@ mod tests {
                 HydratedStep::Feedback(text) | HydratedStep::Steer(text) => text.clone(),
             })
             .collect();
-        assert_eq!(ids, ["First.", "start r", "result r"]);
+        assert_eq!(
+            ids,
+            ["First.", "start r", "result r", "Then.", "start w", "result w"]
+        );
+        assert!(matches!(
+            replayed.steps.last(),
+            Some(HydratedStep::ToolResult {
+                outcome: Outcome::Cancelled,
+                ..
+            })
+        ));
         assert_eq!(replayed.ending, Ending::Cancelled);
     }
 

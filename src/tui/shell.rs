@@ -23655,7 +23655,7 @@ mod tests {
             usize::from(geometry.band_rows()),
             "the band's rows and its geometry disagree: {rows:?}"
         );
-        assert!(rows[0].contains("Thinking"), "{rows:?}");
+        assert!(rows[0].contains("Working"), "{rows:?}");
         // The clock is the turn's own, from the settle that first measured it,
         // so this is two seconds exactly however long the rest of the test
         // takes.
@@ -23668,7 +23668,7 @@ mod tests {
         // rather than of the row's first cell, which is a bare blank while the
         // marker is dark.
         assert!(
-            rows[0].contains("\u{1b}[38;5;252m Thinking (2s)"),
+            rows[0].contains("\u{1b}[38;5;252m Working (2s)"),
             "the activity row is not painted in the dark palette's literal \
              foreground: {rows:?}"
         );
@@ -23700,11 +23700,11 @@ mod tests {
 
         let rows = shell.band_rows();
         assert!(
-            rows[0].contains("Thinking") && rows[0].contains("(2s)"),
+            rows[0].contains("Working") && rows[0].contains("(2s)"),
             "{rows:?}"
         );
         assert!(
-            rows[0].contains("\u{1b}[38;5;238m Thinking (2s)"),
+            rows[0].contains("\u{1b}[38;5;238m Working (2s)"),
             "the activity row is not painted in the light palette's literal \
              foreground: {rows:?}"
         );
@@ -23939,7 +23939,9 @@ mod tests {
         // A turn that has gone quiet because a tool is taking a minute looks
         // exactly like a turn that has gone quiet, unless the band says which:
         // `Running` while the tool runs (`activity_status.zig:105-111`); which
-        // tool it is, the tool group's `└ Running ...` row says.
+        // tool it is, the tool group's own row says. It goes on saying it once
+        // the tool is over: that the model has the turn again is no news until
+        // it reasons, writes or calls another.
         let mut shell = shell(24, 80);
         let started = turn_running(&mut shell, b"ask something\r");
 
@@ -23956,8 +23958,11 @@ mod tests {
         shell.apply(tool_result("1", "read_file", true, ""));
         shell.settle_band(started + Duration::from_millis(100));
         let rows = shell.band_rows();
+        assert!(rows[0].contains("Running"), "{rows:?}");
+        shell.apply(UiEvent::Reasoning);
+        shell.settle_band(started + Duration::from_millis(150));
+        let rows = shell.band_rows();
         assert!(rows[0].contains("Thinking"), "{rows:?}");
-        assert!(!rows[0].contains("Running"), "{rows:?}");
         // The tool was part of the turn, so the turn's clock ran through it.
         shell.settle_band(started + Duration::from_secs(4));
         assert!(
@@ -23981,7 +23986,7 @@ mod tests {
         assert_eq!(shell.geometry.activity, working.activity);
         assert_eq!(shell.geometry.content_bottom, working.content_bottom);
         shell.settle_band(started + Duration::from_millis(50));
-        assert!(shell.band_rows()[0].contains("Thinking"));
+        assert!(shell.band_rows()[0].contains("Working"));
     }
 
     #[test]
@@ -34683,13 +34688,7 @@ mod tests {
         shell.apply(UiEvent::Notice(notice::Notice::neutral("tool", "said")));
         assert_eq!(
             shell.written(),
-            [
-                "\u{25cf} 1 tool call \u{b7} 1 read",
-                "\u{2514} Read a.txt",
-                "",
-                "» tool: said",
-                "",
-            ]
+            ["\u{25cf} Read a.txt", "", "» tool: said", "",]
         );
     }
 
@@ -35619,9 +35618,9 @@ mod tests {
     #[test]
     fn an_amendment_is_the_same_card_live_and_resumed_and_a_prompt_in_the_full_transcript() {
         // Upstream writes it as a user prompt card (`write_user_prompt`,
-        // `app_worker_runtime.zig:1020-1026`) under the open group, which
-        // keeps growing above it (`fx-approvals-40x120-cmd2-ask`); a resumed
-        // session draws it where the log keeps it, as the live one did.
+        // `app_worker_runtime.zig:1020-1026`), which closes the group: the
+        // next call starts one of its own under it. A resumed session draws it
+        // where the log keeps it, as the live one did.
         let echo = |command: &str| serde_json::json!({"action": "exec", "command": command});
         let mut live = shell(40, 120);
         live.route_bytes(b"run them\r");
@@ -35661,16 +35660,16 @@ mod tests {
             [
                 "\u{2503} run them",
                 "",
-                "\u{25cf} 2 tool calls \u{b7} 2 commands",
-                "\u{251c} Ran echo hi",
-                "\u{2514} Ran echo again",
+                "\u{25cf} Ran echo hi \u{2713}",
                 "",
                 "\u{2503} use capitals",
+                "",
+                "\u{25cf} Ran echo again \u{2713}",
                 "",
             ]
         );
         // The card's row is the one a submitted prompt is drawn with.
-        assert_eq!(live_rows[6], card_row("use capitals"));
+        assert_eq!(live_rows[4], card_row("use capitals"));
 
         let shown = |command: &str| {
             crate::tools::Registry::builtin()
@@ -35884,10 +35883,8 @@ mod tests {
             ),
             ("r", "read_file", serde_json::json!({"path": "gone.txt"})),
         ];
-        // Live: each outcome form a row can take. The failure's reason is
-        // left out here because upstream's replay leaves it out
-        // (`Failed missing.txt`, capture `fx-resume-tools-40x120-resumed`),
-        // so the live group to hold the replay to is the one without it.
+        // Live: each outcome form a row can take, and why the last failed,
+        // which the turn ended on.
         let mut live = shell(40, 120);
         live.route_bytes(b"fix\r");
         let _ = live.picks_up();
@@ -35913,7 +35910,10 @@ mod tests {
                 call_id: id.to_string(),
                 tool: tool.to_string(),
                 ok,
-                detail: String::new(),
+                detail: match *id {
+                    "r" => "no such path: `gone.txt`".to_string(),
+                    _ => String::new(),
+                },
                 outcome,
                 changes,
                 file: None,
@@ -35922,7 +35922,15 @@ mod tests {
         live.apply(UiEvent::Delta("Done.".to_string()));
         live.apply(UiEvent::TurnEnded { failure: None });
         live.shell.flush_paced();
-        let live_rows = live.painted_document();
+        // The live rows were written before the turn was known to end on the
+        // failure, which the screen is told apart from them.
+        let mut live_rows = live.painted_document();
+        let (from, to) = live.owes_reword().expect("the failed read's reason");
+        let failed = live_rows
+            .iter_mut()
+            .find(|row| row.as_str() == from.drawn(Mode::Dark))
+            .expect("the failed read's row");
+        *failed = to.drawn(Mode::Dark).to_string();
 
         // Replayed: the same turn as the log keeps it.
         let mut steps = vec![TurnStep::Assistant {
@@ -35983,12 +35991,12 @@ mod tests {
         assert_eq!(
             words[6..12],
             [
-                "\u{25cf} 5 tool calls \u{b7} 2 edit \u{b7} 1 read \u{b7} 1 write \u{b7} 1 command \u{b7} 2 failed \u{b7} 1 denied",
-                "\u{251c} Edited a.txt +1 / -1",
-                "\u{251c} Denied file",
+                "\u{25cf} Edited files, ran a command \u{2717} \u{b7} 1 denied",
+                "\u{251c} Edited a.txt +1/-1",
+                "\u{251c} Denied c.txt",
                 "\u{251c} Exited 3 exit 3",
                 "\u{251c} No changes to b.txt; it already contains the requested content",
-                "\u{2514} Failed gone.txt",
+                "\u{2514} Couldn't read gone.txt \u{b7} no such path: `gone.txt`",
             ],
             "{words:?}"
         );
@@ -36294,16 +36302,14 @@ mod tests {
             .position(|row| row == "┃ ask mixed")
             .expect("the card");
         assert_eq!(
-            rows[card + 1..].iter().take(8).collect::<Vec<_>>(),
+            rows[card + 1..].iter().take(6).collect::<Vec<_>>(),
             [
                 "",
-                "● 1 tool call · 1 read · 1 failed",
-                "└ Failed gone.txt",
+                "● Couldn't read gone.txt",
                 "",
                 "● Asked",
                 "",
-                "● 1 tool call · 1 read · 1 failed",
-                "└ Failed lost.txt",
+                "● Couldn't read lost.txt · Path not found: lost.txt",
             ],
             "{rows:#?}"
         );
@@ -36385,9 +36391,9 @@ mod tests {
                 &["r1", "r2", "q"][..],
                 &[
                     "",
-                    "● 2 tool calls · 2 read · 2 failed",
-                    "├ Failed r1.txt",
-                    "└ Failed r2.txt",
+                    "● 2 calls failed",
+                    "├ Couldn't read r1.txt",
+                    "└ Couldn't read r2.txt · Path not found: r2.txt",
                     "",
                     "● Asked",
                 ][..],
@@ -36398,8 +36404,7 @@ mod tests {
                     "",
                     "● Asked",
                     "",
-                    "● 1 tool call · 1 read · 1 failed",
-                    "└ Failed r1.txt",
+                    "● Couldn't read r1.txt · Path not found: r1.txt",
                 ][..],
             ),
         ] {
@@ -36575,8 +36580,12 @@ mod tests {
         let painted = resumed.painted_document().join("\n");
         resumed.route_bytes(b"\x0f");
         let full = resumed.screen_rows().join("\n");
-        let spelled = r"printf 'A\u{202e}B\u{2066}C\u{061c}D\x1b[2JE F\x09G\u{009b}H'";
-        for (surface, bytes) in [("document", &painted), ("full transcript", &full)] {
+        // The document names the command's one step, and Ctrl-O all of it.
+        let whole = r"printf 'A\u{202e}B\u{2066}C\u{061c}D\x1b[2JE F\x09G\u{009b}H'";
+        for (surface, bytes, spelled) in [
+            ("document", &painted, "Ran printf"),
+            ("full transcript", &full, whole),
+        ] {
             // Every colour off, whoever painted it (the shell highlighter's
             // too): what is left is the row's text.
             let mut plain = String::new();
@@ -36642,7 +36651,7 @@ mod tests {
         resumed.hydrate(bridge::inert_hydration(state), false);
         resumed.route_bytes(b"\x0f");
         let rows = uncoloured_rows(&resumed.screen_rows());
-        let heading = format!("\u{2514} Ran {}\\u{{202e}}z", "a".repeat(116));
+        let heading = format!("\u{25cf} Ran {}\\u{{202e}}z", "a".repeat(116));
         assert!(rows.contains(&heading), "{rows:#?}");
         assert!(
             rows.iter().any(|row| row == "\u{2502}  cwd: a\\"),
@@ -36657,9 +36666,9 @@ mod tests {
         // the first and an escape at the second: the channel flattens and
         // spells it (`encodeTerminalSafeInline`, `text_utils.zig:397-417
         // @481104fd`), and the document's row and Ctrl-O's heading carry the
-        // same text. A resumed failure has no reason, as fx's replay has none
-        // (`app_session_runtime.zig:4296-4312@481104fd`; capture
-        // `fx-resume-tools-40x120-resumed`, `Failed missing.txt`).
+        // same text. A resumed failure's row says it too, and its line on
+        // Ctrl-O does not, with the whole result under it
+        // (`fx-resume-tools-40x120-ctrl-o`).
         let reason = format!(
             "Path not found: {}\t \r\n{}\u{1b}[2J{}\u{202e}{}",
             "a".repeat(100),
@@ -36674,7 +36683,8 @@ mod tests {
             "c".repeat(29)
         );
         assert_eq!(spelled.len(), 256);
-        let row = format!("\u{2514} Failed gone.txt: {spelled}");
+        let row = format!("\u{25cf} Couldn't read gone.txt \u{b7} {spelled}");
+        let heading = format!("\u{25cf} Couldn't read gone.txt: {spelled}");
         let mut live = shell(40, 300);
         live.route_bytes(b"read\r");
         let _ = live.picks_up();
@@ -36694,14 +36704,13 @@ mod tests {
             }
             .made_inert(),
         );
-        live.apply(UiEvent::Delta("Done.".to_string()));
         live.apply(UiEvent::TurnEnded { failure: None });
         live.shell.flush_paced();
         let document = uncoloured_rows(&live.painted_document());
         assert!(document.contains(&row), "{document:#?}");
         live.route_bytes(b"\x0f");
         let full = uncoloured_rows(&live.screen_rows());
-        assert!(full.contains(&row), "{full:#?}");
+        assert!(full.contains(&heading), "{full:#?}");
         // At 120 columns the document's row is cut at the edge; it is the
         // same row.
         let mut narrow = shell(40, 120);
@@ -36774,14 +36783,12 @@ mod tests {
         let mut resumed = shell(40, 300);
         resumed.hydrate(bridge::inert_hydration(state), false);
         let document = uncoloured_rows(&resumed.painted_document());
-        assert!(
-            document.iter().any(|row| row == "\u{2514} Failed gone.txt"),
-            "{document:#?}"
-        );
+        assert!(document.contains(&row), "{document:#?}");
         resumed.route_bytes(b"\x0f");
         let full = uncoloured_rows(&resumed.screen_rows());
         assert!(
-            full.iter().any(|row| row == "\u{2514} Failed gone.txt"),
+            full.iter()
+                .any(|row| row == "\u{25cf} Couldn't read gone.txt"),
             "{full:#?}"
         );
     }
@@ -36799,8 +36806,8 @@ mod tests {
         // them, white space made one space), inline and on Ctrl-O. A reason
         // that is white space alone is no reason, as fx's is none
         // (`failureStatusDetail`, `src/core/agent/runtime/
-        // tool_presentation.zig:1490-1493@481104fd`, and `:1283`): `Failed
-        // mcp_web_echo`, no `: `.
+        // tool_presentation.zig:1490-1493@481104fd`, and `:1283`): no
+        // ` · ` and no `: `.
         fn one_pass(reason: &str) -> String {
             let words: Vec<&str> = reason
                 .split([' ', '\t', '\n', '\r', '\x0b', '\x0c'])
@@ -36833,7 +36840,6 @@ mod tests {
                 }
                 .made_inert(),
             );
-            live.apply(UiEvent::Delta("Done.".to_string()));
             live.apply(UiEvent::TurnEnded { failure: None });
             live.shell.flush_paced();
             let document = uncoloured_rows(&live.painted_document());
@@ -36853,20 +36859,19 @@ mod tests {
         let spelled = one_pass(&reason);
         assert!(spelled.ends_with("\\x1b..."), "{spelled}");
         assert!(spelled.len() <= crate::mcp::TERMINAL_SAFE_MAX_BYTES);
-        let row = format!("\u{2514} Failed mcp_web_echo: {spelled}");
+        let row = format!("\u{25cf} Couldn't use Web to echo \u{b7} {spelled}");
+        let heading = format!("\u{25cf} Couldn't use Web to echo: {spelled}");
         let (document, full) = failed_mcp_rows(&reason);
         assert!(document.contains(&row), "{row}\n{document:#?}");
-        assert!(full.contains(&row), "{row}\n{full:#?}");
+        assert!(full.contains(&heading), "{heading}\n{full:#?}");
         for blank in ["   ", " \t\r\n ", "\u{b}\u{c}"] {
             let (document, full) = failed_mcp_rows(blank);
             for rows in [&document, &full] {
                 assert!(
-                    rows.iter().any(|row| row == "\u{2514} Failed mcp_web_echo"),
+                    rows.iter()
+                        .any(|row| row == "\u{25cf} Couldn't use Web to echo"),
                     "{blank:?}: {rows:#?}"
                 );
-                assert!(!rows
-                    .iter()
-                    .any(|row| row.starts_with("\u{2514} Failed mcp_web_echo:")));
             }
         }
     }
@@ -36880,7 +36885,7 @@ mod tests {
                 tool_calls: vec![RecordedToolCall {
                     id: "w".to_string(),
                     name: "write_file".to_string(),
-                    input: serde_json::json!({"path": "d.txt"}),
+                    input: serde_json::json!({"path": "d.txt", "content": "d"}),
                 }],
                 raw_content: Vec::new(),
                 responses_state: Vec::new(),
@@ -36933,7 +36938,9 @@ mod tests {
             [
                 "\u{2503} and once more",
                 "",
-                "\u{25aa} Cancelled \u{b7} What can xfx do differently?",
+                "\u{25cf} Cancelled d.txt",
+                "",
+                "\u{25aa} Cancelled d.txt \u{b7} What can xfx do differently?",
                 "",
                 "\u{2503} and then",
                 "",
@@ -40360,8 +40367,8 @@ mod tests {
         // the reason for it: a rule in the configuration, a screen too small to
         // ask on, or a `3` typed at the panel. Said as upstream's tool group
         // says it -- a row and a count (`fx-approvals-cc-40x120-after-cc`) --
-        // and a refusal the tool made on its own as a `Failed` row with its
-        // reason.
+        // and a refusal the tool made on its own as a row that says what it
+        // could not do.
         let mut shell = shell(24, 80);
         shell.apply(tool_start(
             "c1",
@@ -40389,12 +40396,11 @@ mod tests {
 
         assert_eq!(
             shell.written(),
-            vec![
-                "\u{25cf} 2 tool calls \u{b7} 1 read \u{b7} 1 write \u{b7} 1 failed \u{b7} 1 denied"
-                    .to_string(),
-                "\u{251c} Denied file".to_string(),
-                "\u{2514} Failed gone.txt: no such path: `gone.txt`".to_string(),
-                String::new(),
+            [
+                "\u{25cf} 1 call failed \u{b7} 1 denied",
+                "\u{251c} Denied c.txt",
+                "\u{2514} Couldn't read gone.txt",
+                "",
             ]
         );
     }
@@ -40442,7 +40448,7 @@ mod tests {
             [
                 "  I will look at the files first.",
                 "",
-                "\u{25cf} 3 tool calls \u{b7} 1 read \u{b7} 1 list \u{b7} 1 command",
+                "\u{25cf} Ran a command, read a file, searched \u{2713}",
                 "\u{251c} Read a.txt",
                 "\u{251c} Matched **/*.rs",
                 "\u{2514} Ran ls",
@@ -40455,23 +40461,15 @@ mod tests {
 
     #[test]
     fn a_running_command_is_the_groups_last_row_until_its_result_rewrites_it() {
-        // `└ Running <command>` under the group while it runs
-        // (`fx-tools-single-40x120-s1`), and the same row -- not a new one --
-        // once it has: the block is rewritten where it stands.
+        // `Running <command>` while it runs, and the same row -- not a new
+        // one -- once it has: the block is rewritten where it stands.
         let mut shell = shell(24, 80);
         shell.apply(tool_start(
             "1",
             "terminal",
             serde_json::json!({"action": "exec", "command": "sleep 4"}),
         ));
-        assert_eq!(
-            shell.written(),
-            [
-                "\u{25cf} 1 tool call \u{b7} 1 command",
-                "\u{2514} Running sleep 4",
-                ""
-            ]
-        );
+        assert_eq!(shell.written(), ["\u{25cf} Running sleep 4", ""]);
 
         shell.apply(tool_ended(
             "1",
@@ -40492,25 +40490,110 @@ mod tests {
                 .iter()
                 .map(|row| colourless(row))
                 .collect::<Vec<_>>(),
+            ["\u{25cf} Exited 3 sleep 4", ""]
+        );
+    }
+
+    #[test]
+    fn a_call_the_model_wrote_has_its_row_before_it_begins_and_loses_it_with_its_answer() {
+        let mut shell = shell(24, 80);
+        let started = turn_running(&mut shell, b"go\r");
+        let written = |id: &str, tool: &str, input: serde_json::Value| UiEvent::ToolWritten {
+            call_id: id.to_string(),
+            shown: crate::tools::Registry::builtin()
+                .spec(tool)
+                .expect("a tool")
+                .shown(&input),
+        };
+        let sleep = || serde_json::json!({"action": "exec", "command": "sleep 4"});
+        shell.apply(written("1", "terminal", sleep()));
+        assert_eq!(shell.written(), ["\u{25cf} Writing a command: sleep", ""]);
+        shell.settle_band(started);
+        assert!(
+            shell.band_rows()[0].contains("Running"),
+            "{:?}",
+            shell.band_rows()
+        );
+        // It begins in the row it had.
+        shell.apply(tool_start("1", "terminal", sleep()));
+        assert_eq!(shell.written(), ["\u{25cf} Running sleep 4", ""]);
+        shell.apply(tool_ended(
+            "1",
+            "terminal",
+            true,
+            "",
+            CallOutcome::Exited(0),
+        ));
+        // An answer that broke off takes what it wrote with it.
+        let read = serde_json::json!({"path": "a.txt"});
+        shell.apply(written("2", "read_file", read));
+        assert!(
+            shell
+                .written()
+                .contains(&"\u{2514} Preparing to read a.txt".to_string()),
+            "the read has no row"
+        );
+        shell.apply(UiEvent::Restarted);
+        let rows = shell.written();
+        assert!(!rows.iter().any(|row| row.contains("a.txt")), "{rows:?}");
+        // And a turn that ends without beginning it, nobody having stopped it,
+        // leaves nothing cancelled.
+        shell.apply(written("3", "terminal", sleep()));
+        shell.apply(UiEvent::TurnEnded {
+            failure: Some("the provider went away".to_string()),
+        });
+        shell.flush_paced();
+        let rows = shell.written();
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row.contains("Cancelled") || row.contains("Writing")),
+            "{rows:?}"
+        );
+    }
+
+    #[test]
+    fn a_stop_while_the_model_writes_a_call_shows_the_call_cancelled() {
+        let mut shell = shell(24, 80);
+        let _ = turn_running(&mut shell, b"go\r");
+        shell.apply(UiEvent::ToolWritten {
+            call_id: "1".to_string(),
+            shown: crate::tools::terminal::TERMINAL
+                .shown(&serde_json::json!({"action": "exec", "command": "sleep 4"})),
+        });
+        let _ = shell.written();
+        shell.route_bytes(&[0x03]);
+        assert_eq!(
+            shell.written(),
             [
-                "\u{25cf} 1 tool call \u{b7} 1 command \u{b7} 1 failed",
-                "\u{2514} Exited 3 sleep 4",
-                ""
+                "\u{25cf} Cancelled sleep 4",
+                "",
+                "\u{25aa} Cancelled \u{b7} What can xfx do differently?",
+                "",
             ]
         );
     }
 
     #[test]
     fn a_file_change_has_no_row_while_its_approval_is_pending() {
-        // `fx-approvals-40x120-write-ask`: the change being reviewed is not in
-        // the group until it is decided, and then it is, with what it changed.
-        let mut shell = shell(24, 80);
+        // `fx-approvals-40x120-write-ask`: the change being reviewed leaves the
+        // group until it is decided, and then it is there, with what it
+        // changed.
+        let mut shell = shell(40, 80);
         shell.apply(tool_start(
             "1",
             "edit_file",
             serde_json::json!({"path": "a.txt", "old_string": "a", "new_string": "b"}),
         ));
-        assert!(shell.written().is_empty(), "a pending change was drawn");
+        assert_eq!(shell.written(), ["\u{25cf} Editing a.txt", ""]);
+        shell.apply(UiEvent::Approval(question(asked())));
+        assert_eq!(
+            shell.written(),
+            ["", ""],
+            "a change under review was left on the screen"
+        );
+        shell.route_bytes(b"1");
+        let _ = shell.written();
         shell.apply(UiEvent::ToolResult {
             call_id: "1".to_string(),
             tool: "edit_file".to_string(),
@@ -40523,23 +40606,16 @@ mod tests {
             }),
             file: None,
         });
-        assert_eq!(
-            shell.written(),
-            [
-                "\u{25cf} 1 tool call \u{b7} 1 edit",
-                "\u{2514} Edited a.txt +1 / -1",
-                ""
-            ]
-        );
+        assert_eq!(shell.written(), ["\u{25cf} Edited a.txt +1/-1", ""]);
     }
 
     #[test]
     fn stopping_the_turn_at_an_approval_cancels_the_call_it_was_asking_about() {
         // `fx-approvals-cc-40x120-after-esc`: Esc at a question stops the
         // turn (`app_input_runtime.zig:3139-3143`), and the call the panel was
-        // asking about never runs, so the row says `Cancelled`, the header
-        // counts it, and the call gets its own line under the group -- at the
-        // keystroke. That line is the turn's too: no second `▪ Cancelled`
+        // asking about never runs, so its row says `Cancelled` and the group
+        // gets a line of its own -- at the keystroke. That line is the turn's
+        // too: no second `▪ Cancelled`
         // follows it (`append_turn_cancellation`, `transcript/runtime.zig:
         // 5378-5383`). Claim changed: an interrupt notice used to follow.
         let mut shell = shell(24, 80);
@@ -40559,12 +40635,11 @@ mod tests {
         shell.settle_input(Instant::now() + Duration::from_millis(100));
         let written = shell.written();
         assert_eq!(
-            written[..5],
+            written[..4],
             [
-                "\u{25cf} 1 tool call \u{b7} 1 edit \u{b7} 1 cancelled",
-                "\u{2514} Cancelled file",
+                "\u{25cf} Cancelled notes.txt",
                 "",
-                "\u{25aa} Cancelled file \u{b7} What can xfx do differently?",
+                "\u{25aa} Cancelled notes.txt \u{b7} What can xfx do differently?",
                 "",
             ],
             "{written:#?}"
@@ -40637,8 +40712,8 @@ mod tests {
         assert_eq!(
             shell.written(),
             [
-                "\u{25cf} 2 tool calls \u{b7} 1 edit \u{b7} 1 command \u{b7} 1 denied",
-                "\u{251c} Denied file",
+                "\u{25cf} Running a command \u{b7} 1 denied",
+                "\u{251c} Denied notes.txt",
                 "\u{2514} Running echo next",
                 "",
             ]
@@ -40651,9 +40726,8 @@ mod tests {
         // leaves_its_row_to_its_result`): the stop now reaches the command at
         // once -- the turn's flag is raised with the message and the command's
         // supervisor kills it within a poll -- so the screen says so at the
-        // keystroke, as upstream's does (`fx-interrupt-40x120-cmd-cc`): the
-        // group's `· 1 cancelled`, `└ Cancelled sleep 30`, and the call's own
-        // `▪ Cancelled sleep 30 · …`, which is the turn's line too. The
+        // keystroke, as upstream's does (`fx-interrupt-40x120-cmd-cc`): its
+        // row, and `▪ Cancelled · …` under it, which is the turn's line too. The
         // runtime's result for the call, the same stop in the tool's words,
         // changes nothing, and neither does the turn's conclusion.
         let mut shell = shell(24, 80);
@@ -40675,10 +40749,9 @@ mod tests {
         assert_eq!(
             at_the_key,
             [
-                "\u{25cf} 1 tool call \u{b7} 1 command \u{b7} 1 cancelled",
-                "\u{2514} Cancelled sleep 30",
+                "\u{25cf} Cancelled sleep 30",
                 "",
-                "\u{25aa} Cancelled sleep 30 \u{b7} What can xfx do differently?",
+                "\u{25aa} Cancelled \u{b7} What can xfx do differently?",
                 "",
             ],
             "{at_the_key:#?}"
@@ -40743,12 +40816,8 @@ mod tests {
             .position(|row| row.starts_with(INTERRUPTED_ROW))
             .expect("the turn's line");
         assert_eq!(
-            written[line - 3..line],
-            [
-                "\u{25cf} 1 tool call \u{b7} 1 read",
-                "\u{2514} Read big.txt",
-                ""
-            ],
+            written[..line],
+            ["\u{25cf} Read big.txt", ""],
             "{written:#?}"
         );
     }
@@ -40770,10 +40839,9 @@ mod tests {
         assert_eq!(
             written,
             [
-                "\u{25cf} 1 tool call \u{b7} 1 write \u{b7} 1 cancelled",
-                "\u{2514} Cancelled file",
+                "\u{25cf} Cancelled c.txt",
                 "",
-                "\u{25aa} Cancelled file \u{b7} What can xfx do differently?",
+                "\u{25aa} Cancelled c.txt \u{b7} What can xfx do differently?",
                 "",
                 "\u{2717} system: the turn was cancelled",
                 "",
@@ -40783,10 +40851,9 @@ mod tests {
 
     #[test]
     fn a_line_written_while_a_call_runs_stays_under_the_group_its_result_updates() {
-        // One group per turn, broken by text and nothing else
-        // (`tool_presentation.zig:667-708`): a notice written while a call
-        // runs lands under the group, and the call's result settles its row
-        // above the notice rather than starting a second group under it.
+        // A notice written while a call runs lands under the group, and the
+        // call's result settles its row above the notice rather than starting
+        // a second group under it.
         let mut shell = shell(24, 80);
         shell.apply(tool_start(
             "1",
@@ -40807,8 +40874,7 @@ mod tests {
         assert_eq!(
             shell.written(),
             [
-                "\u{25cf} 1 tool call \u{b7} 1 command",
-                "\u{2514} Ran make",
+                "\u{25cf} Ran make \u{2713}",
                 "",
                 "» something worth saying",
                 "",
@@ -40817,11 +40883,11 @@ mod tests {
     }
 
     #[test]
-    fn what_the_user_said_at_an_approval_does_not_split_the_group() {
-        // `fx-approvals-40x120-cmd2-ask`: the amendment is read back under
-        // the group as a card, `┃ use capitals` and a blank row, and the next
-        // call of the same turn is counted in the same header and drawn above
-        // it. Text is what breaks a group.
+    fn what_the_user_said_at_an_approval_starts_a_new_group_for_the_calls_after_it() {
+        // Claim changed with fx v0.0.21 (was `..._does_not_split_the_group`),
+        // `fx-approvals-40x120-cmd2-ask`: the amendment is read back under the
+        // group as a card, `┃ use capitals` and a blank row, and the next call
+        // of the same turn starts a group under it.
         let mut shell = shell(24, 80);
         shell.apply(tool_start(
             "1",
@@ -40847,15 +40913,15 @@ mod tests {
         assert_eq!(
             shell.written(),
             [
-                "\u{25cf} 2 tool calls \u{b7} 2 commands",
-                "\u{251c} Ran echo hi",
-                "\u{2514} Running echo again",
+                "\u{25cf} Ran echo hi \u{2713}",
                 "",
                 "\u{2503} use capitals",
                 "",
+                "\u{25cf} Running echo again",
+                "",
             ]
         );
-        // And the answer closes it, under the line.
+        // And the answer closes that one.
         shell.apply(tool_ended(
             "2",
             "terminal",
@@ -40867,17 +40933,8 @@ mod tests {
         shell.flush_paced();
         let written = shell.written();
         assert_eq!(
-            written[..8],
-            [
-                "\u{25cf} 2 tool calls \u{b7} 2 commands",
-                "\u{251c} Ran echo hi",
-                "\u{2514} Ran echo again",
-                "",
-                "\u{2503} use capitals",
-                "",
-                "  Done.",
-                "",
-            ],
+            written[..4],
+            ["\u{25cf} Ran echo again \u{2713}", "", "  Done.", ""],
             "{written:#?}"
         );
     }
@@ -52844,9 +52901,9 @@ mod tests {
         let screen = full_screen(&shell);
         let at = screen
             .iter()
-            .position(|row| row == "\u{2514} Exited 3 echo boom; exit 3")
+            .position(|row| row == "\u{25cf} Exited 3 echo boom; exit 3")
             .unwrap_or_else(|| panic!("no row for the call: {screen:?}"));
-        assert!(screen[at - 1] == "\u{25cf} 1 tool call \u{b7} 1 command \u{b7} 1 failed");
+        assert!(screen[at - 1].ends_with(" Tool"), "{screen:?}");
         assert!(screen[at - 2].ends_with(" UTC \u{b7} Tool"), "{screen:?}");
         // The command is on the row and `exec` is the only action there is,
         // so neither argument is listed again.
@@ -56713,14 +56770,13 @@ mod tests {
             "terminal",
             serde_json::json!({"action": "exec", "command": "sleep 4"}),
         ));
-        assert_eq!(
-            shell.written(),
-            [
-                "\u{25cf} 1 tool call \u{b7} 1 command",
-                "\u{2514} Running sleep 4",
-                ""
-            ]
-        );
+        assert_eq!(shell.written(), ["\u{25cf} Running sleep 4", ""]);
+        shell.apply(tool_start(
+            "r",
+            "read_file",
+            serde_json::json!({"path": "a.txt"}),
+        ));
+        let _ = shell.written();
         shell.route_bytes(b"/settings\r");
         down(&mut shell, 4);
         shell.route_bytes(RIGHT);
@@ -56730,7 +56786,7 @@ mod tests {
         let written = shell.written();
         assert_eq!(
             written[..2],
-            ["\u{25cf} 1 tool call \u{b7} 1 command", ""],
+            ["\u{25cf} Running a command, read a file", ""],
             "{written:#?}"
         );
         assert!(
@@ -56740,7 +56796,7 @@ mod tests {
             "{written:#?}"
         );
         assert!(
-            !written.iter().any(|row| row.contains("Running")),
+            !written.iter().any(|row| row.contains("sleep")),
             "{written:#?}"
         );
         assert_eq!(
@@ -56763,11 +56819,7 @@ mod tests {
             serde_json::json!({"path": "a.txt"}),
         ));
         let written = shell.written();
-        assert_eq!(
-            written,
-            ["\u{25cf} 1 tool call \u{b7} 1 read", ""],
-            "{written:#?}"
-        );
+        assert_eq!(written, ["\u{25cf} Reading a.txt", ""], "{written:#?}");
     }
 
     #[test]
@@ -57422,7 +57474,7 @@ mod tests {
         // Gone after a second and a half, and the turn's own row is back.
         let later =
             compaction_row(&mut shell, now + compaction::TRANSIENT).expect("the turn's row");
-        assert!(later.contains("Thinking"), "{later:?}");
+        assert!(later.contains("Working"), "{later:?}");
 
         // A prompt that is waiting is the same refusal.
         let mut waiting = with_a_turn();
@@ -57741,7 +57793,7 @@ mod tests {
         )));
         let row =
             compaction_row(&mut shell, started + Duration::from_millis(3_300)).expect("a row");
-        assert!(row.contains("Thinking (3s)"), "the turn goes on: {row:?}");
+        assert!(row.contains("Working (3s)"), "the turn goes on: {row:?}");
         assert!(shell.document().is_empty());
     }
 
@@ -62768,7 +62820,7 @@ mod tests {
         live.route_bytes(b"\x0f");
         let dark = live.screen_rows();
         let plain: Vec<String> = dark.iter().map(|row| colourless(row)).collect();
-        let heading = format!("\u{2514} Read {WIDER_PATH}");
+        let heading = format!("\u{25cf} Read {WIDER_PATH}");
         assert!(plain.contains(&heading), "the heading, raw: {plain:#?}");
         // The screen is at the tail of a record taller than it.
         assert!(

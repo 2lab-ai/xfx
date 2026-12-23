@@ -2230,6 +2230,7 @@ impl FullTranscript {
             }
         }
         let mut built = ToolGroup::default();
+        built.set_reviewing(true);
         for member in members {
             built.start(member.id.clone(), member.shown.clone());
             if let State::Finished {
@@ -2245,7 +2246,11 @@ impl FullTranscript {
                         ok: *ok,
                         outcome: *outcome,
                         changes: *changes,
-                        reason: Some(detail.clone()).filter(|reason| !reason.is_empty()),
+                        // What a saved call returned is under it, reason
+                        // and all, and its line does not say it too
+                        // (`fx-resume-tools-40x120-ctrl-o`).
+                        reason: Some(detail.clone())
+                            .filter(|reason| !reason.is_empty() && !member.replayed),
                         file: None,
                     },
                 );
@@ -2346,7 +2351,7 @@ impl FullTranscript {
     /// returned and the change it made -- the change in place of its
     /// arguments, which only say what the change was asked to be.
     ///
-    /// Nothing at all for a question, which the group draws no row for.
+    /// Nothing at all for a call the group draws no row for ([`Call::visible`]).
     fn tool_rows(&self, call: &Call, cols: u16, palette: Palette) -> Rows {
         let members: Vec<&Call> = self
             .entries
@@ -2471,9 +2476,14 @@ impl Call {
 
     /// Whether the transcript's group draws a row for this call
     /// (`super::toolgroup`'s `ToolGroup::start` and `Call::visible`): not for
-    /// a question, which is never part of a group.
+    /// a question, which is never part of a group, and not for a file change
+    /// that may be waiting for an answer about it
+    /// ([`ToolGroup::set_reviewing`]).
     fn visible(&self) -> bool {
-        self.shown.presentation.activity != Activity::Ask
+        let activity = self.shown.presentation.activity;
+        activity != Activity::Ask
+            && !(matches!(activity, Activity::Write | Activity::Edit)
+                && self.state == State::Running)
     }
 }
 
@@ -3567,17 +3577,23 @@ mod tests {
         let rows = record.rows(120, 40, DARK, "");
         assert_eq!(
             rows[1],
-            "\u{1b}[38;5;255m\u{25cf}\u{1b}[0m \u{1b}[38;5;245m1 tool call \u{b7} 1 command \u{b7} 1 failed\u{1b}[0m"
+            "\u{1b}[38;5;252m\u{25cf}\u{1b}[0m Exited 3 \u{1b}[38;5;252mecho\u{1b}[39m boom\u{1b}[38;5;252m;\u{1b}[39m \u{1b}[38;5;252mexit\u{1b}[39m 3\u{1b}[0m"
         );
+        // One that did what it was asked has a dimmer mark
+        // (`fx-resume-tools-40x120-live-ctrl-o-up1`).
+        let mut record = self::record();
+        record.tool_started("r", &read("a.txt"));
+        record.tool_finished("r", &finished(true, "", Outcome::Finished, None));
         assert_eq!(
-            rows[2],
-            "\u{2514} Exited 3 \u{1b}[38;5;252mecho\u{1b}[39m boom\u{1b}[38;5;252m;\u{1b}[39m \u{1b}[38;5;252mexit\u{1b}[39m 3\u{1b}[0m"
+            record.rows(120, 40, DARK, "")[1],
+            "\u{1b}[38;5;250m\u{25cf}\u{1b}[0m Read a.txt"
         );
     }
 
     #[test]
-    fn a_group_shows_its_header_over_its_first_call_and_each_call_under_its_own_header() {
-        // `fx-tools-single-40x120-full` rows 13-30.
+    fn each_call_of_a_group_is_a_line_of_its_own_with_what_it_returned_under_it() {
+        // `fx-resume-tools-40x120-live-ctrl-o`: no header over the group and
+        // no tree beside its calls (v0.0.21).
         let mut record = record();
         record.tool_started("c2", &read("missing.txt"));
         record.tool_finished(
@@ -3613,21 +3629,20 @@ mod tests {
         record.tool_finished("c4", &finished(true, "", Outcome::Finished, None));
         let rows = screen(&record);
         assert_eq!(
-            &rows[..17],
+            &rows[..16],
             [
                 "  2026-10-06 14:43:50.620 UTC \u{b7} Tool",
-                "\u{25cf} 3 tool calls \u{b7} 2 read \u{b7} 1 command \u{b7} 2 failed",
-                "\u{251c} Failed missing.txt: Path not found: missing.txt",
+                "\u{25cf} Couldn't read missing.txt: Path not found: missing.txt",
                 "\u{2502}  Path not found: missing.txt",
                 "",
                 "  2026-10-06 14:43:50.620 UTC \u{b7} Tool",
-                "\u{251c} Exited 3 echo boom; echo err >&2; exit 3",
+                "\u{25cf} Exited 3 echo boom; echo err >&2; exit 3",
                 "\u{2502} boom",
                 "\u{2502} err",
                 "\u{2502} exit code 3",
                 "",
                 "  2026-10-06 14:43:50.620 UTC \u{b7} Tool",
-                "\u{2514} Read a.txt",
+                "\u{25cf} Read a.txt",
                 "\u{2502}  1    alpha line 1",
                 "\u{2502}  2    alpha line 2",
                 "",
@@ -3638,8 +3653,8 @@ mod tests {
 
     #[test]
     fn arguments_the_row_already_shows_are_left_out_and_the_rest_listed_in_schema_order() {
-        // `fx-approvals-cc-40x120-full` rows 13-16: a denied edit lists what it
-        // was asked to do, under a row that names the file only as `file`.
+        // `fx-approvals-cc-40x120-full`: a denied edit lists what it was asked
+        // to do, but the file, which its own line names.
         let input = json!({
             "new_string": "ALPHA LINE TWO",
             "old_string": "alpha line 2",
@@ -3654,11 +3669,9 @@ mod tests {
         record.tool_finished("e1", &finished(false, "declined", Outcome::Denied, None));
         let rows = screen(&record);
         assert_eq!(
-            &rows[1..6],
+            &rows[1..4],
             [
-                "\u{25cf} 1 tool call \u{b7} 1 edit \u{b7} 1 denied",
-                "\u{2514} Denied file",
-                "\u{2502}  path: a.txt",
+                "\u{25cf} Denied a.txt",
                 "\u{2502}  old_string: alpha line 2",
                 "\u{2502}  new_string: ALPHA LINE TWO",
             ]
@@ -3675,8 +3688,8 @@ mod tests {
         record.tool_started("t", &command("ls"));
         record.tool_finished("t", &finished(true, "", Outcome::Exited(0), None));
         let rows = screen(&record);
-        assert_eq!(rows[2], "\u{2514} Ran ls");
-        assert_eq!(rows[3], "");
+        assert_eq!(rows[1], "\u{25cf} Ran ls");
+        assert_eq!(rows[2], "");
 
         // Upstream's own rule, and only it: every argument but the captured
         // command's `exec` and a value the row already shows
@@ -3694,7 +3707,7 @@ mod tests {
         record.tool_started("t", &command("ls"));
         record.tool_finished("t", &finished(true, "", Outcome::Exited(0), None));
         let rows = screen(&record);
-        assert_eq!(&rows[2..5], ["\u{2514} Ran ls", "\u{2502}  cwd: sub", ""]);
+        assert_eq!(&rows[1..4], ["\u{25cf} Ran ls", "\u{2502}  cwd: sub", ""]);
     }
 
     #[test]
@@ -3722,7 +3735,7 @@ mod tests {
         let rows = screen(&record);
         let at = rows
             .iter()
-            .position(|row| row.ends_with("Failed src"))
+            .position(|row| row.ends_with("Couldn't read src"))
             .expect("the row");
         assert_eq!(
             &rows[at + 1..at + 3],
@@ -3769,13 +3782,12 @@ mod tests {
         let rows = screen(&record);
         let denied = rows
             .iter()
-            .position(|row| row.ends_with("Denied file"))
+            .position(|row| row.ends_with("Denied c.txt"))
             .expect("the refused write");
         assert_eq!(
-            &rows[denied..denied + 6],
+            &rows[denied..denied + 5],
             [
-                "\u{251c} Denied file",
-                "\u{2502}  path: c.txt",
+                "\u{25cf} Denied c.txt",
                 "\u{2502}  content: new file",
                 "\u{2502}  ",
                 "\u{2502}  second line",
@@ -3789,7 +3801,7 @@ mod tests {
         assert_eq!(
             &rows[matched..matched + 6],
             [
-                "\u{2514} Matched **/*.rs",
+                "\u{25cf} Matched **/*.rs",
                 "\u{2502}  [glob] 1 matches for **/*.rs",
                 "\u{2502}  ",
                 "\u{2502}   - src/main.rs",
@@ -3839,10 +3851,10 @@ mod tests {
         let rows = record.rows(120, 40, DARK, "");
         let plain = plain(&rows);
         assert_eq!(
-            &plain[2..5],
-            ["\u{2514} Wrote c.txt +1", "", "  \u{2502} 1 + new file"]
+            &plain[1..4],
+            ["\u{25cf} Wrote c.txt +1", "", "  \u{2502} 1 + new file"]
         );
-        assert_eq!(rows[4], "\u{1b}[38;5;252m  \u{2502} 1 + new file\u{1b}[0m");
+        assert_eq!(rows[3], "\u{1b}[38;5;252m  \u{2502} 1 + new file\u{1b}[0m");
         assert!(
             !plain.iter().any(|row| row.contains("content:")),
             "the arguments were listed beside the diff that covers them: {plain:?}"
@@ -4594,7 +4606,7 @@ mod tests {
         record.tool_started("w", &crate::tools::mutate::WRITE_FILE.shown(&input));
         assert!(screen(&record)[..36].iter().all(String::is_empty));
         record.tool_finished("w", &finished(false, "no", Outcome::Denied, None));
-        assert_eq!(screen(&record)[2], "\u{2514} Denied file");
+        assert_eq!(screen(&record)[2], "\u{25cf} Denied file");
     }
 
     #[test]
@@ -4603,13 +4615,7 @@ mod tests {
         record.tool_started("c", &command("sleep 30"));
         record.turn_over();
         let rows = screen(&record);
-        assert_eq!(
-            &rows[1..3],
-            [
-                "\u{25cf} 1 tool call \u{b7} 1 command \u{b7} 1 cancelled",
-                "\u{2514} Cancelled sleep 30",
-            ]
-        );
+        assert_eq!(&rows[1..3], ["\u{25aa} Cancelled sleep 30", ""]);
         // The group's own `▪ Cancelled …` line is the inline transcript's:
         // upstream's full screen does not repeat it (`fx-approvals-cc-40x120-full`).
         assert!(!rows.iter().any(|row| row.contains("What can")));
@@ -5079,7 +5085,7 @@ mod tests {
     }
 
     #[test]
-    fn answer_text_breaks_a_group_and_a_notice_does_not() {
+    fn no_group_has_a_header_whatever_stands_between_its_calls() {
         let mut record = record();
         record.tool_started("a", &read("a.txt"));
         record.notice(&Notice::neutral("note", "between"));
@@ -5094,22 +5100,17 @@ mod tests {
         assert_eq!(
             headers,
             [
-                "\u{25cf} 2 tool calls \u{b7} 2 read",
-                "\u{25cf} 1 tool call \u{b7} 1 read"
+                "\u{25cf} Reading a.txt",
+                "\u{25cf} Reading b.txt",
+                "\u{25cf} Reading c.txt"
             ]
         );
-        // Line breaks alone open no response and break nothing.
+        // Line breaks alone open no response.
         let mut record = self::record();
         record.tool_started("a", &read("a.txt"));
         record.answer("\n");
         record.tool_started("b", &read("b.txt"));
         let rows = screen(&record);
-        assert_eq!(
-            rows.iter()
-                .filter(|row| row.starts_with('\u{25cf}'))
-                .count(),
-            1
-        );
         assert!(!rows.iter().any(|row| row.contains("Response")));
     }
 
@@ -5467,7 +5468,7 @@ mod tests {
         assert_eq!(
             &rows[edited..edited + 5],
             [
-                "\u{2514} Edited a.txt +1 / -1",
+                "\u{25cf} Edited a.txt +1 / -1",
                 "\u{2502}  Edited a.txt",
                 "",
                 "  \u{2502} 1 - a",
@@ -6447,7 +6448,7 @@ mod tests {
     }
 
     #[test]
-    fn a_long_heading_wraps_under_its_rail_instead_of_being_cut() {
+    fn a_long_heading_wraps_instead_of_being_cut() {
         // `full projection wraps a long tool status instead of clipping it`
         // (`full_transcript_screen.zig:969-995@481104fd`).
         let mut record = record();
@@ -6458,7 +6459,7 @@ mod tests {
         let rows = record_at(&record, 24);
         let at = rows
             .iter()
-            .position(|row| row.starts_with("\u{2514} Running printf a"))
+            .position(|row| row.starts_with("\u{25cf} Running printf a"))
             .expect("the heading");
         assert!(rows[at + 1].starts_with("  "), "{rows:?}");
         assert!(rows.concat().contains("FULL_STATUS_TAIL"), "{rows:?}");
@@ -6491,7 +6492,7 @@ mod tests {
             let rows = plain(&record.rows(120, 20_000, DARK, ""));
             let at = rows
                 .iter()
-                .position(|row| row.starts_with('\u{2514}'))
+                .position(|row| row.starts_with('\u{25cf}'))
                 .expect("the heading");
             let mut whole = rows[at].clone();
             for row in &rows[at + 1..] {
@@ -6507,33 +6508,33 @@ mod tests {
         };
         let a = |count: usize| "a".repeat(count);
         for (shown, expected) in [
-            (command(&a(14_399)), format!("\u{2514} Ran {}", a(14_399))),
+            (command(&a(14_399)), format!("\u{25cf} Ran {}", a(14_399))),
             (
                 command(&a(14_400)),
-                format!("\u{2514} Ran {}...", a(14_396)),
+                format!("\u{25cf} Ran {}...", a(14_396)),
             ),
-            (write(&a(4_096)), format!("\u{2514} Wrote {}", a(4_096))),
-            (write(&a(4_097)), format!("\u{2514} Wrote {}...", a(4_093))),
+            (write(&a(4_096)), format!("\u{25cf} Wrote {}", a(4_096))),
+            (write(&a(4_097)), format!("\u{25cf} Wrote {}...", a(4_093))),
             (
                 crate::tools::mutate::EDIT_FILE
                     .shown(&json!({"path": a(4_097), "old_string": "x", "new_string": "y"})),
-                format!("\u{2514} Edited {}...", a(4_093)),
+                format!("\u{25cf} Edited {}...", a(4_093)),
             ),
             // Past the old 1 KB cut and past a file change's bound: whole, as
             // on fx -- a read's path, a pattern, a listed directory, a new folder's path.
-            (read(&a(3_000)), format!("\u{2514} Read {}", a(3_000))),
-            (read(&a(20_000)), format!("\u{2514} Read {}", a(20_000))),
+            (read(&a(3_000)), format!("\u{25cf} Read {}", a(3_000))),
+            (read(&a(20_000)), format!("\u{25cf} Read {}", a(20_000))),
             (
                 read::GLOB_FILES.shown(&json!({"pattern": a(20_000)})),
-                format!("\u{2514} Matched {}", a(20_000)),
+                format!("\u{25cf} Matched {}", a(20_000)),
             ),
             (
                 read::LIST_FILES.shown(&json!({"path": a(20_000)})),
-                format!("\u{2514} Listed {}", a(20_000)),
+                format!("\u{25cf} Listed {}", a(20_000)),
             ),
             (
                 crate::tools::mutate::CREATE_FOLDER.shown(&json!({"path": a(20_000)})),
-                format!("\u{2514} Created {}", a(20_000)),
+                format!("\u{25cf} Created {}", a(20_000)),
             ),
         ] {
             let got = heading(shown);
@@ -6549,7 +6550,7 @@ mod tests {
     }
 
     #[test]
-    fn a_groups_rows_wrap_under_their_tree_rail_and_keep_the_commands_colours() {
+    fn a_groups_calls_wrap_past_their_mark_and_keep_the_commands_colours() {
         // `expanded rows wrap under their tree rail and keep command styling`
         // (`tool_group_projection.zig:2053-2131@481104fd`), at 24 columns.
         let first = "printf 'alpha beta gamma delta epsilon zeta eta theta'";
@@ -6562,22 +6563,14 @@ mod tests {
         let painted = record.rows(24, 40, DARK, "");
         let rows = record_at(&record, 24);
         assert!(!rows.concat().contains('\u{2026}'));
-        let header = rows
-            .iter()
-            .position(|row| row.starts_with('\u{25cf}'))
-            .expect("the header");
         let first_child = rows
             .iter()
-            .position(|row| row.starts_with('\u{251c}'))
+            .position(|row| row.starts_with('\u{25cf}'))
             .expect("the first call");
         let last_child = rows
             .iter()
-            .position(|row| row.starts_with('\u{2514}'))
+            .rposition(|row| row.starts_with('\u{25cf}'))
             .expect("the last call");
-        // The header itself is wider than 24 columns and wraps before the
-        // first call, under two blanks.
-        assert!(first_child > header + 1, "{rows:?}");
-        assert!(rows[header + 1].starts_with("  "), "{rows:?}");
         assert!(last_child > first_child + 1, "{rows:?}");
 
         let geometry = super::super::layout::solve(40, 120, 1).expect("a band");
@@ -6599,21 +6592,19 @@ mod tests {
                 .position(String::is_empty)
                 .expect("the blank row after the first call");
         assert!(first_end > first_child + 1, "{rows:?}");
-        // A call that is not the last continues under an unstyled rail, and
-        // its quoted argument keeps the string's colour across every wrap.
+        // Each continues past its mark, unstyled there, and its quoted
+        // argument keeps the string's colour across every wrap.
         for (line, row) in rows
             .iter()
             .enumerate()
             .take(first_end)
             .skip(first_child + 1)
         {
-            assert!(row.starts_with("\u{2502} "), "{row:?}");
-            assert_eq!(colour(line, 1), super::super::check::Color::Default);
+            assert!(row.starts_with("  "), "{row:?}");
             let before = last_content(line - 1);
             assert_ne!(before, super::super::check::Color::Default, "row {line}");
             assert_eq!(colour(line, 3), before, "row {line}");
         }
-        // The last call indents past its glyph.
         let end = rows[last_child..]
             .iter()
             .position(String::is_empty)
@@ -6632,32 +6623,6 @@ mod tests {
         };
         assert_eq!(joined(first_child, first_end), format!("Ran {first}"));
         assert_eq!(joined(last_child, end), format!("Ran {last}"));
-    }
-
-    #[test]
-    fn a_groups_header_wraps_instead_of_being_cut() {
-        // `expanded group headers wrap instead of clipping`
-        // (`tool_group_projection.zig:2133-2162@481104fd`), at 16 columns.
-        let mut record = record();
-        record.tool_started("r", &read("a.zig"));
-        record.tool_finished("r", &finished(true, "", Outcome::Finished, None));
-        record.tool_started("c", &command("zig build"));
-        record.tool_finished("c", &finished(true, "", Outcome::Exited(1), None));
-        let rows = record_at(&record, 16);
-        let header = rows
-            .iter()
-            .position(|row| row.starts_with('\u{25cf}'))
-            .expect("the header");
-        let first_child = rows
-            .iter()
-            .position(|row| row.starts_with('\u{251c}'))
-            .expect("the first call");
-        assert!(first_child > header + 1, "{rows:?}");
-        assert!(
-            rows[header..first_child].concat().contains("failed"),
-            "{rows:?}"
-        );
-        assert!(!rows.concat().contains('\u{2026}'));
     }
 
     #[test]
@@ -6684,7 +6649,7 @@ mod tests {
         let rows = screen_at(&record, 120);
         assert!(rows
             .iter()
-            .any(|row| row == &format!("\u{2514} Ran {text}")));
+            .any(|row| row == &format!("\u{25cf} Ran {text}")));
         assert!(!rows.concat().contains("command: printf"), "{rows:?}");
     }
 
@@ -6806,7 +6771,7 @@ mod tests {
         // two rows wrapped, is a `Ran` one of one row.
         let heading = tail
             .iter()
-            .position(|row| row.starts_with("\u{2514} Running sleep 9;"))
+            .position(|row| row.starts_with("\u{25cf} Running sleep 9;"))
             .expect("the heading");
         assert_eq!(tail[heading + 1], "  zz", "the heading wraps to two rows");
     }
@@ -7153,11 +7118,11 @@ mod tests {
         }
         let rows = plain(&record.rows(240, 400, DARK, ""));
         for row in [
-            r"├ Ran printf '%s' 'A\u{202e}B\u{2066}C\u{061c}D\x1b[2JE F\x09G\u{009b}H' >/dev/null",
+            r"● Ran printf '%s' 'A\u{202e}B\u{2066}C\u{061c}D\x1b[2JE F\x09G\u{009b}H' >/dev/null",
             r"│  command: printf '%s' 'A\u{202e}B\u{2066}C\u{061c}D\x1b[2JE\x0dF    G\u{009b}H' >/dev/null",
-            r"├ Matched n\u{202e}o\u{2066}p\u{061c}q\x1b7r\x09s\u{009b}t\x0du*.md",
+            r"● Matched n\u{202e}o\u{2066}p\u{061c}q\x1b7r\x09s\u{009b}t\x0du*.md",
             r"│  pattern: n\u{202e}o\u{2066}p\u{061c}q\x1b7r    s\u{009b}t\x0du*.md",
-            r"└ Failed m\u{202e}n\u{2066}o\u{061c}p\x1b[2Jq\x09r\u{009b}s\x0dt.txt: Path not found: m\u{202e}n\u{2066}o\u{061c}p\x1b[2Jq r\u{009b}s t.txt",
+            r"● Couldn't read m\u{202e}n\u{2066}o\u{061c}p\x1b[2Jq\x09r\u{009b}s\x0dt.txt: Path not found: m\u{202e}n\u{2066}o\u{061c}p\x1b[2Jq r\u{009b}s t.txt",
             r"│  path: m\u{202e}n\u{2066}o\u{061c}p\x1b[2Jq    r\u{009b}s\x0dt.txt",
         ] {
             assert!(rows.iter().any(|shown| shown == row), "{row}\n{rows:#?}");
@@ -7254,7 +7219,7 @@ mod tests {
             record.tool_finished("c", &finished(true, "", Outcome::Exited(0), None));
             let rows = screen_at(&record, 200);
             assert!(
-                rows.contains(&format!("\u{2514} Ran {text}")),
+                rows.contains(&format!("\u{25cf} Ran {text}")),
                 "{length}: {rows:#?}"
             );
             let row = format!("\u{2502}  command: {text}");
@@ -7280,7 +7245,7 @@ mod tests {
         // The whole record: the `command:` row is 14 400 rows of its own.
         let rows = plain(&record.rows(120, 20_000, DARK, ""));
         assert!(
-            rows.contains(&"\u{2514} Ran ls...".to_string()),
+            rows.contains(&"\u{25cf} Ran ls...".to_string()),
             "{rows:#?}"
         );
         assert!(rows.contains(&"\u{2502}  cwd: .".to_string()), "{rows:#?}");
@@ -7311,19 +7276,17 @@ mod tests {
         assert_eq!(record.built.get(), (1, 6), "the first layout");
         let _ = record.measure(120, DARK);
         assert_eq!(record.built.get(), (1, 6), "laid out already");
-        // A call joins: the block again, and two headings -- the new call's,
-        // and the one that was last, whose connector it changed.
+        // A call joins: the block again, and the new call's heading.
         record.tool_started("late", &read("b.txt"));
         let _ = record.measure(120, DARK);
-        assert_eq!(record.built.get(), (2, 8), "after a call joined");
-        // The other theme: the block again, and the one heading whose text
-        // has colours in it -- the command's words. A read's and a pattern's
-        // heading is the same text in both modes on this screen.
+        assert_eq!(record.built.get(), (2, 7), "after a call joined");
+        // The other theme: the block again, and every heading, whose mark has
+        // a colour of its own.
         let _ = record.measure(120, LIGHT);
-        assert_eq!(record.built.get(), (3, 9), "after a theme switch");
+        assert_eq!(record.built.get(), (3, 14), "after a theme switch");
         // Narrower: every heading again, the block as it was.
         let _ = record.measure(100, LIGHT);
-        assert_eq!(record.built.get(), (3, 16), "after a resize");
+        assert_eq!(record.built.get(), (3, 21), "after a resize");
     }
 
     /// ARGROW-CACHE: a group whose every call has an argument its heading does

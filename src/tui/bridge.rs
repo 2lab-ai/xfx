@@ -1126,15 +1126,23 @@ fn spelled_shown(shown: Shown) -> Shown {
     let presentation = shown.presentation;
     let spell = |text: &str| sanitize::terminal_safe(&sanitize::mask(text));
     let about = match (shown.about, &shown.target) {
-        // Read again out of the masked command: a secret is told by the words
-        // around it, and a step has none of them.
-        (About::Command { .. }, Some(command)) => match About::command(&sanitize::mask(command)) {
-            About::Command { steps, key } => About::Command {
-                steps: steps.spelled(spell),
-                key,
-            },
-            other => other,
-        },
+        // Read again out of a command that a secret was masked in: a secret is
+        // told by the words around it, and a step has none of them.
+        (about @ About::Command { .. }, Some(command)) => {
+            let masked = sanitize::mask(command);
+            let about = if *masked == **command {
+                about
+            } else {
+                About::command(&masked)
+            };
+            match about {
+                About::Command { steps, key } => About::Command {
+                    steps: steps.spelled(spell),
+                    key,
+                },
+                other => other,
+            }
+        }
         (About::Folder(folder), _) => About::Folder(spell(&folder)),
         (About::Mcp(words), _) => About::Mcp(spell(&words)),
         (about, _) => about,
@@ -2682,7 +2690,15 @@ mod tests {
                 // The argument spelled as its row spells it, the `ESC`
                 // named rather than blanked.
                 shown: Shown {
-                    about: crate::tools::row::About::command("\\x1b[2Jls"),
+                    about: match crate::tools::row::About::command("\x1b[2Jls") {
+                        crate::tools::row::About::Command { steps, key } => {
+                            crate::tools::row::About::Command {
+                                steps: steps.spelled(sanitize::terminal_safe),
+                                key,
+                            }
+                        }
+                        other => other,
+                    },
                     ..crate::tools::terminal::TERMINAL
                         .shown(&serde_json::json!({"action": "exec", "command": "\\x1b[2Jls"}))
                 },

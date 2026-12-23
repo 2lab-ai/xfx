@@ -482,6 +482,17 @@ impl Call {
         }
     }
 
+    /// Why it failed, as a row quotes it: a server's words by the wider rule
+    /// every text of a server's is written by.
+    fn why(&self) -> Option<String> {
+        let reason = self.reason.as_deref()?;
+        let spelled = match self.kind {
+            Kind::Mcp => server_spelled(reason),
+            _ => flattened(reason),
+        };
+        (!spelled.is_empty()).then_some(spelled)
+    }
+
     /// The file a change changed: as the tool resolved it, and before that the
     /// path the call named.
     fn changed_file(&self) -> Option<Cow<'_, str>> {
@@ -1512,11 +1523,7 @@ impl Row<'_> {
         // one that was meant may be missing; and so does a call its turn ended
         // on.
         let says_why = failed && (call.command_failed() || change || self.ends_turn);
-        let reason = match &call.reason {
-            Some(reason) if says_why && call.kind == Kind::Mcp => server_spelled(reason),
-            Some(reason) if says_why => reason.clone(),
-            _ => String::new(),
-        };
+        let reason = call.why().filter(|_| says_why).unwrap_or_default();
         let fewer = if reason.is_empty() || call.kind != Kind::Command {
             Vec::new()
         } else {
@@ -2122,6 +2129,8 @@ impl Call {
 struct Line {
     text: String,
     kind: DocumentRow,
+    /// What a header reads once its rows are collapsed away.
+    folded: Option<String>,
 }
 
 impl ToolGroup {
@@ -2302,9 +2311,16 @@ impl ToolGroup {
             // A stopped group's own line is not drawn again but recoloured, as
             // upstream rewrites that entry's bytes at a switch.
             let drawn = line.kind == DocumentRow::ToolGroup;
-            block.redraws.push(drawn.then(|| match palette.mode {
-                Mode::Dark => Redraw::new(line.text.clone(), other.text),
-                Mode::Light => Redraw::new(other.text, line.text.clone()),
+            let both = |mine: String, other: String| match palette.mode {
+                Mode::Dark => Redraw::new(mine, other),
+                Mode::Light => Redraw::new(other, mine),
+            };
+            block.redraws.push(drawn.then(|| {
+                let redraw = both(line.text.clone(), other.text);
+                match line.folded.zip(other.folded) {
+                    Some((mine, other)) => redraw.folding_to(both(mine, other)),
+                    None => redraw,
+                }
             }));
             block.kinds.push(line.kind);
             block.rows.push(line.text);
@@ -2377,23 +2393,32 @@ impl ToolGroup {
             0 => u16::MAX,
             cols => cols,
         };
-        let line = |text: String, kind| Line { text, kind };
-        let blank = || line(String::new(), DocumentRow::Plain);
-        let header = self.header(&mut rows, &retries, &paint, cols);
-        let header = match header.strip_prefix('\u{25cf}') {
-            Some(rest) => format!(
-                "{}\u{25cf}{}{}{}{}{}",
-                palette.hint(),
-                palette.reset(),
-                // A header cut to two cells has none.
-                if rest.starts_with(' ') { " " } else { "" },
-                palette.statusline(),
-                rest.trim_start_matches(' '),
-                palette.reset()
-            ),
-            None => header,
+        let line = |text: String, kind| Line {
+            text,
+            kind,
+            folded: None,
         };
-        let mut lines = vec![line(header, DocumentRow::ToolGroup)];
+        let blank = || line(String::new(), DocumentRow::Plain);
+        let mut header = |collapsed| {
+            let header = self.header(&mut rows, &retries, &paint, cols, collapsed);
+            match header.strip_prefix('\u{25cf}') {
+                Some(rest) => format!(
+                    "{}\u{25cf}{}{}{}{}{}",
+                    palette.hint(),
+                    palette.reset(),
+                    // A header cut to two cells has none.
+                    if rest.starts_with(' ') { " " } else { "" },
+                    palette.statusline(),
+                    rest.trim_start_matches(' '),
+                    palette.reset()
+                ),
+                None => header,
+            }
+        };
+        let mut lines = vec![Line {
+            folded: (!self.collapsed).then(|| header(true)),
+            ..line(header(self.collapsed), DocumentRow::ToolGroup)
+        }];
         if self.collapsed {
             lines.push(blank());
             return lines;
@@ -2430,6 +2455,7 @@ impl ToolGroup {
         retries: &Retries,
         paint: &Paint<'_>,
         cols: u16,
+        collapsed: bool,
     ) -> String {
         let open = self.stage == Stage::Open && !self.reviewing;
         if let Some(last) = rows.last_mut() {
@@ -2459,7 +2485,7 @@ impl ToolGroup {
                 && row.call.state.failed()
                 && Some(row.index) == last_call;
             // No row says it in a collapsed group, so its header counts it.
-            if self.collapsed && row.ends_turn && !row.call.command_failed() {
+            if collapsed && row.ends_turn && !row.call.command_failed() {
                 endings.failed += 1;
             }
         }
@@ -2475,7 +2501,7 @@ impl ToolGroup {
             }
         }
         if let [row] = &*rows {
-            if !self.collapsed || (row.same != Same::Commands && !row.lists_names()) {
+            if !collapsed || (row.same != Same::Commands && !row.lists_names()) {
                 let passed = row.call.kind == Kind::Command && row.call.state.completed() && !open;
                 let mut mark = if passed {
                     " \u{2713}".to_string()
@@ -2489,7 +2515,7 @@ impl ToolGroup {
             }
         }
         tally
-            .header(&endings, self.collapsed, open, paint, cols)
+            .header(&endings, collapsed, open, paint, cols)
             .unwrap_or_else(|| cut(&format!("\u{25cf} {}", counted(&self.calls)), cols))
     }
 
@@ -2570,12 +2596,10 @@ impl Call {
                 _ => counts(*changes),
             });
         }
-        if let Some(reason) = self
-            .reason
-            .as_ref()
-            .filter(|_| self.state.failed() && (self.kind != Kind::Command || self.never_ran()))
-        {
-            said.push_str(&format!(": {reason}"));
+        if self.state.failed() && (self.kind != Kind::Command || self.never_ran()) {
+            if let Some(reason) = self.why() {
+                said.push_str(&format!(": {reason}"));
+            }
         }
         // At its length: a heading can be as long as its argument.
         [colour, mark, palette.reset(), " ", &said].concat()
@@ -4095,6 +4119,126 @@ mod tests {
         );
     }
 
+    // -- commands that go on after their call --------------------------------
+
+    fn about_a_command(action: &str, command: &str) -> Shown {
+        shown(
+            &terminal::TERMINAL,
+            json!({"action": action, "session_id": "cmd-1"}),
+        )
+        .of_command(command.to_string())
+    }
+
+    fn goes_on() -> Finished {
+        ended(true, Outcome::Running, "")
+    }
+
+    #[test]
+    fn a_command_that_goes_on_keeps_its_row_through_the_calls_about_it() {
+        let group = || {
+            calls()
+                .ran("printf a")
+                .call(command("sh loop.sh"), goes_on())
+        };
+        let waits = || about_a_command("wait", "sh loop.sh");
+        for (group, row) in [
+            (group(), "Still running printf, sh loop.sh \u{b7} 2 calls"),
+            // It has not ended, so no mark says how.
+            (
+                group().closed(),
+                "Still running printf, sh loop.sh \u{b7} 2 calls",
+            ),
+            (
+                group().running(waits()),
+                "Waiting for printf, sh loop.sh \u{b7} 3 calls",
+            ),
+            (
+                group().call(waits(), goes_on()),
+                "Waiting for printf, sh loop.sh \u{b7} 3 calls",
+            ),
+            (
+                group().call(waits(), goes_on()).turn_over(),
+                "Waited for printf, sh loop.sh \u{b7} 3 calls",
+            ),
+            (
+                group().call(waits(), ended(true, Outcome::Exited(0), "")),
+                "Running printf, sh loop.sh \u{b7} 3 calls",
+            ),
+            (
+                group()
+                    .call(waits(), ended(true, Outcome::Exited(0), ""))
+                    .closed(),
+                "Ran printf, sh loop.sh \u{b7} 3 calls \u{2713}",
+            ),
+            (
+                group().did(about_a_command("stop", "sh loop.sh")).closed(),
+                "Stopped printf, sh loop.sh \u{b7} 3 calls \u{2713}",
+            ),
+        ] {
+            assert_eq!(group.text(), format!("\u{25cf} {row}"));
+        }
+        // After other work too, and with why it failed.
+        assert_eq!(
+            calls()
+                .call(command("sh loop.sh"), goes_on())
+                .did(reads("a.txt"))
+                .call(waits(), ended(true, Outcome::Exited(1), "bad input"))
+                .closed()
+                .text(),
+            "\u{25cf} Ran a command, read a file \u{2717}\n\
+             \u{251c} Exited 1 sh loop.sh \u{b7} 2 calls \u{b7} bad input\n\
+             \u{2514} Read a.txt"
+        );
+    }
+
+    #[test]
+    fn a_command_that_ran_beside_one_that_goes_on_keeps_its_own_row_and_has_no_mark() {
+        // One row with both would say that the one still running ran.
+        let group = calls()
+            .call(command("sleep 25"), goes_on())
+            .ran("printf QUICK_OK")
+            .closed();
+        assert_eq!(
+            group.text(),
+            "\u{25cf} Ran commands\n\
+             \u{251c} Still running sleep 25\n\
+             \u{2514} Ran printf QUICK_OK"
+        );
+    }
+
+    #[test]
+    fn calls_about_a_command_of_another_group_share_a_row_and_run_none() {
+        let waits = |command| about_a_command("wait", command);
+        let group = calls()
+            .call(waits("npm run dev"), ended(true, Outcome::Exited(0), ""))
+            .did(about_a_command("stop", "npm run dev"))
+            .closed();
+        assert_eq!(
+            group.text(),
+            "\u{25cf} Stopped npm run dev \u{b7} 2 calls \u{2713}"
+        );
+        assert_eq!(
+            calls()
+                .did(reads("a.txt"))
+                .call(waits("npm run dev"), goes_on())
+                .call(waits("make"), goes_on())
+                .closed()
+                .text(),
+            "\u{25cf} Checked shell sessions, read a file\n\
+             \u{251c} Read a.txt\n\
+             \u{251c} Waiting for npm run dev\n\
+             \u{2514} Waiting for make"
+        );
+        // One about no command that runs is a call that failed.
+        assert_eq!(
+            calls()
+                .failed(waits("session nobody"), "no command")
+                .closed()
+                .text(),
+            "\u{25cf} Couldn't run session nobody"
+        );
+    }
+
     // -- what went wrong -----------------------------------------------------
 
     #[test]
@@ -5480,6 +5624,14 @@ mod tests {
                 (reads("a"), done())
             ]),
             "Explored 2 files \u{b7} "
+        );
+        // A look at a command that goes on is none.
+        assert_eq!(
+            recap(&[
+                (command("sh loop.sh"), goes_on()),
+                (about_a_command("wait", "sh loop.sh"), goes_on()),
+            ]),
+            "Ran 1 command \u{b7} "
         );
         // What was refused, stopped or failed did nothing.
         assert_eq!(

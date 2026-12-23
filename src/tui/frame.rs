@@ -2564,6 +2564,7 @@ impl Band {
         &mut self,
         out: &mut impl Sink,
         geometry: &Geometry,
+        mode: super::theme::Mode,
         open: u16,
     ) -> Result<Collapse, Emit> {
         if self.damaged
@@ -2580,14 +2581,23 @@ impl Band {
         let Ok(count) = u16::try_from(removed.len()) else {
             return Ok(Collapse::Settled(0));
         };
-        if count == 0 {
-            return Ok(Collapse::Settled(0));
-        }
         let seed = self
             .seed(check::PlaneKind::Primary, geometry)
             .map_err(Emit::rejected)?;
         self.target.clone_from(&self.shadow);
         self.target.remove_rows(&removed, last);
+        // A header that no row stands under any more counts what they said.
+        for line in 1..=last.saturating_sub(open).saturating_sub(count) {
+            let folded = self
+                .target
+                .redraw(line)
+                .and_then(super::theme::Redraw::folded);
+            if let Some(folded) = folded {
+                self.target.place_row(line, folded.drawn(mode), geometry);
+                self.target
+                    .record(line, super::theme::DocumentRow::ToolGroup, Some(folded));
+            }
+        }
         self.buffer.clear();
         if self.shadow.diff(&self.target, geometry, &mut self.buffer) == 0 {
             return Ok(Collapse::Settled(0));
@@ -7237,7 +7247,7 @@ mod tests {
         let writes = screen.writes;
 
         assert_eq!(
-            band.collapse_groups(&mut screen, &geometry, 0)
+            band.collapse_groups(&mut screen, &geometry, super::super::theme::Mode::Dark, 0)
                 .expect("a screen that takes everything"),
             Collapse::Settled(2)
         );
@@ -7266,7 +7276,7 @@ mod tests {
         // nothing to take.
         screen.written.clear();
         assert_eq!(
-            band.collapse_groups(&mut screen, &geometry, 0)
+            band.collapse_groups(&mut screen, &geometry, super::super::theme::Mode::Dark, 0)
                 .expect("the second pass"),
             Collapse::Settled(0)
         );
@@ -7280,7 +7290,7 @@ mod tests {
         // transcript's to rewrite, and nothing is taken out of them.
         let (mut band, mut screen) = a_group_this_band_painted(&geometry);
         assert_eq!(
-            band.collapse_groups(&mut screen, &geometry, 5)
+            band.collapse_groups(&mut screen, &geometry, super::super::theme::Mode::Dark, 5)
                 .expect("nothing to write"),
             Collapse::Settled(0)
         );
@@ -7288,7 +7298,7 @@ mod tests {
         // A damaged band does not know what is on those rows.
         band.invalidate(geometry.rows, geometry.cols);
         assert_eq!(
-            band.collapse_groups(&mut screen, &geometry, 0)
+            band.collapse_groups(&mut screen, &geometry, super::super::theme::Mode::Dark, 0)
                 .expect("nothing to write"),
             Collapse::Deferred
         );
@@ -7299,7 +7309,7 @@ mod tests {
     fn a_collapse_the_screen_refused_is_owed_again_rather_than_recorded_as_done() {
         let geometry = geometry();
         let (mut band, _) = a_group_this_band_painted(&geometry);
-        band.collapse_groups(&mut Refuses, &geometry, 0)
+        band.collapse_groups(&mut Refuses, &geometry, super::super::theme::Mode::Dark, 0)
             .expect_err("a screen that refuses everything");
         assert_eq!(
             band.document_bottom,
@@ -7308,7 +7318,7 @@ mod tests {
         );
         let mut screen = Counted::default();
         assert_eq!(
-            band.collapse_groups(&mut screen, &geometry, 0)
+            band.collapse_groups(&mut screen, &geometry, super::super::theme::Mode::Dark, 0)
                 .expect("the retry"),
             Collapse::Settled(2),
             "the refused collapse was recorded as if it had landed"
