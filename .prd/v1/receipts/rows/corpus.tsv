@@ -1,0 +1,305 @@
+test of fx v0.0.21	about	here
+a question fx stopped before the person answered says so after a resume	no such tool or notice in xfx	
+a clipped tool group summary closes only a link it holds, at every width	row or header	toolgroup::each_name_of_a_row_has_its_own_link_and_a_cut_closes_it
+a clipped tool group summary reads a long text only up to the columns it has	row or header	toolgroup::a_call_row_with_a_long_argument_is_held_at_its_length
+the tool row clips that keep a tail read a long text only up to the columns they have	row or header	toolgroup::a_call_row_with_a_long_argument_is_held_at_its_length
+an edit row's file key is the same for each way a call names the file	row or header	toolgroup::changes_of_one_file_share_a_row_with_their_lines_added_up
+edits read by their file whether their records keep toolbox's run or no arguments	no such tool or notice in xfx	
+an edit row joins every way its calls named one file, and same-named files in other folders stay apart	row or header	toolgroup::changes_of_one_file_share_a_row_with_their_lines_added_up
+a reason cut at its byte cap ends with an ellipsis	row or header	row::a_reason_is_one_bounded_line_with_no_escape_in_it
+a shell row draws the notice of its result under it, once	no such tool or notice in xfx	
+a command row keeps the notice of a call that a later call joined	no such tool or notice in xfx	
+shell group headers format all-remote and mixed-runner groups	no such tool or notice in xfx	
+a failed command's reason leaves out escapes with intermediate bytes and OSC links	row or header	row::a_reason_is_one_bounded_line_with_no_escape_in_it
+a toolbox open of a skill counts as a skill in its group's header	no such tool or notice in xfx	
+skill reads share one row while streaming, on completion and beside a tool	row or header	toolgroup::skills_share_a_row_while_they_are_read_and_after
+a toolbox open that still waits says it is loading, and names no kind it can't tell yet	no such tool or notice in xfx	
+a failed row in Ctrl+O says what it tried, as its compact row does	row or header	toolgroup::a_failed_call_says_what_it_tried_and_why_only_when_its_turn_ended_on_it
+a check of a command an earlier check found ended keeps the row on that end while it runs	row or header	toolgroup::a_command_that_goes_on_keeps_its_row_through_the_calls_about_it
+a command check row keeps one verb while its command runs	row or header	toolgroup::a_command_that_goes_on_keeps_its_row_through_the_calls_about_it
+a started call that still reads as its tool's name has no row and leaves its row as it was	no such tool or notice in xfx	
+searches of one saved output share one row that names the source by its short name and each search once	no such tool or notice in xfx	
+a group that searches the web, fetches two pages, and searches the saved results keeps its header	no such tool or notice in xfx	
+skill rows escape C1 in a folder name in compact view and Ctrl+O	row or header	toolgroup::skills_share_a_row_while_they_are_read_and_after
+a row and its Ctrl+O line show a control byte in core's status as its escape, a search's query or a command's	row or header	toolgroup::a_search_for_tools_reads_the_same_on_its_row_and_in_the_full_transcript
+a group of web searches kept to one site names the site and counts the searches, and each row shows its query's own words	no such tool or notice in xfx	
+a single web search names the site it was kept to, or the web, and its query's own words	no such tool or notice in xfx	
+a web search with no site filter names a site its query names, and its row drops the search syntax	no such tool or notice in xfx	
+a cut search row whose words open with a parenthesis or a dash keeps a word, alone or among other work	no such tool or notice in xfx	
+a site filter names each site once, and a host that is only www. names none	no such tool or notice in xfx	
+a search row names its site whenever the header it is drawn under does not	no such tool or notice in xfx	
+web searches kept to different sites name the web, and each row names its own site	no such tool or notice in xfx	
+a web search with no words reads by the site it kept to, and counts its site in the header	no such tool or notice in xfx	
+web searches in a group with other work keep their verb, and the header counts only the searches	no such tool or notice in xfx	
+a web search the model made again shows once with its calls counted, and the header counts every search	no such tool or notice in xfx	
+a web search's Ctrl+O line names its site and all of its words, which core's status cuts	no such tool or notice in xfx	
+a search of a web search's saved results names them web results, and a search with a straight quote goes in curly quotes	no such tool or notice in xfx	
+a search of a long command's saved output names the command by the short form its own row shows	no such tool or notice in xfx	
+searches of saved output share a row before and during execution	no such tool or notice in xfx	
+a cancelled look into saved output names what it read as its running row does	no such tool or notice in xfx	
+reads of saved calls next to each other share one row, and each names what its saved call did	no such tool or notice in xfx	
+reads of saved calls apart keep their own rows, and a failed one keeps its own	no such tool or notice in xfx	
+a reopened record's row names its saved call in its own row's words, and Ctrl+O shows the same words with no record ID	no such tool or notice in xfx	
+a reopened run names its command by the short form the command's own row shows	no such tool or notice in xfx	
+a reopened record's saved call reaches its row terminal-safe	no such tool or notice in xfx	
+a reopened MCP record names its tool terminal-safe in its row and in Ctrl+O	no such tool or notice in xfx	
+a reopened provider web search reads as a search for its query	no such tool or notice in xfx	
+an MCP row names a tool terminal-safe whatever its name holds, run or not	row or header	toolgroup::an_mcp_row_says_the_server_and_tool_in_words
+a reopened record's row fits a narrow terminal, with wide and combining characters	no such tool or notice in xfx	
+a fetch row names the page and its host, the same live and after a resume, in every state	no such tool or notice in xfx	
+a fetch row names the last part of the URL's path, or the host for a URL with no path, and none of a URL it cannot read	no such tool or notice in xfx	
+a fetch row never shows a user name or password, with or without the call's arguments	no such tool or notice in xfx	
+fetches from one host share a row that names each page once, and another host keeps its own	no such tool or notice in xfx	
+a fetch row names its pages from the path the URL reader shows, so a URL inside the path never shows its user info	no such tool or notice in xfx	
+a narrow row of fetched pages leaves out the oldest pages first, and one too narrow for a page clips at its end	no such tool or notice in xfx	
+a file name links only to the file core resolved, when that file opens safely	row or header	toolgroup::a_file_name_links_only_to_the_file_the_tool_resolved_and_only_when_that_opens_safely
+a file name links only while the terminal engine reads its link	how fx stores its rows	a setting of fx's own terminal
+compact rows link read, edit, and write names to the files core resolved, without changing what they show	row or header	toolgroup::a_file_name_links_only_to_the_file_the_tool_resolved_and_only_when_that_opens_safely
+a read row links to the file core read, never to the symlink the model named	row or header	toolgroup::a_file_name_links_only_to_the_file_the_tool_resolved_and_only_when_that_opens_safely
+MCP rows say in words which server's tool a call used	row or header	toolgroup::an_mcp_row_says_the_server_and_tool_in_words
+MCP rows name the server and tool core named for the call, in every state	row or header	toolgroup::an_mcp_row_says_the_server_and_tool_in_words
+a reminder sent with a null placeholder command groups as a reminder, not as a command	no such tool or notice in xfx	
+a monitor or shell call names the command its tool runs, read as the tool reads it	no such tool or notice in xfx	
+a session's row shortens the command its run sent, not the display folded onto one line	row or header	toolgroup::a_command_that_goes_on_keeps_its_row_through_the_calls_about_it
+a row of several commands counts its calls wherever it shows	row or header	toolgroup::commands_one_after_the_other_share_a_row_and_a_failure_keeps_its_own
+a list heading keeps whole a sequence before its colon that ends in a tab	row or header	row::a_failed_command_that_reports_nothing_says_the_heading_of_its_list
+a failed command that reports no error says the heading of the list it printed	row or header	row::a_failed_command_that_reports_nothing_says_the_heading_of_its_list
+an error line, a program's own line, or a named failure comes before a list's heading	row or header	row::a_failed_command_that_reports_nothing_says_the_heading_of_its_list
+a failed command's reason is a list's heading only for a list the output ends with, never for code, keys, or a summary	row or header	row::a_failed_command_that_reports_nothing_says_the_heading_of_its_list
+a failed command's reason takes the row's free width, and its steps make room for it first	row or header	toolgroup::a_failed_commands_reason_takes_the_free_width_and_its_steps_make_room
+a failed command's reason of wide and combining characters clips at the edge without splitting one	row or header	toolgroup::a_failed_commands_reason_takes_the_free_width_and_its_steps_make_room
+a command the safety review held says it was held, then why	no such tool or notice in xfx	
+a command sent with a space after it shows its short form after it ends	short form of a command	short_command
+a command sent with a space after it shows its short form while it runs	short form of a command	short_command
+a pending command shows only safe program summaries from completed arguments and bare Writing a command until then	row or header	toolgroup::a_call_shows_before_it_begins_and_claims_nothing
+a command cancelled while still provisional restores its safe compact cancelled label from redacted arguments	no such tool or notice in xfx	
+a command sent with a space after it joins the command row before it	row or header	toolgroup::a_space_after_a_command_is_not_part_of_its_row
+a long command sent with a space after it shows its short form when core cut its status short	short form of a command	short_command
+a space after a one-step command does not count toward the length that keeps its text	row or header	toolgroup::a_space_after_a_command_is_not_part_of_its_row
+a failed command sent with a space after it colors the command, not its exit label	row or header	toolgroup::a_space_after_a_command_is_not_part_of_its_row
+expanded subagent row preserves status continuation	no such tool or notice in xfx	
+a clipped tool group stops before a pending call even if later calls finished	how fx stores its rows	how far fx has painted a group
+a notice the main screen shows in the middle of a turn starts a new row for the calls after it	row or header	shell::a_line_written_while_a_call_runs_stays_under_the_group_its_result_updates
+a notice the main screen hides keeps the calls around it in one row	how fx stores its rows	notices fx hides
+a line fx writes between steps starts a new row for the calls after it	row or header	shell::a_line_written_while_a_call_runs_stays_under_the_group_its_result_updates
+the model's text between calls of one group keeps them in one row	row or header	shell::a_tool_group_spans_the_turns_steps_and_is_closed_by_its_text
+Ctrl+O still gives each call around a notice its own line, in order	row or header	full_transcript::no_group_has_a_header_whatever_stands_between_its_calls
+collapsed tool groups render only the summary header	row or header	toolgroup::a_collapsed_group_is_its_header_with_its_changed_lines
+tool relationship grouping retries cleanly after cancellation	how fx stores its rows	a retry after an allocation fails
+group header says what the group did, and a failed call's row says it failed	row or header	toolgroup::a_failed_call_says_what_it_tried_and_why_only_when_its_turn_ended_on_it
+grouped subagent status keeps the vertical continuation for middle rows	no such tool or notice in xfx	
+group summary uses singular and plural subagent labels	no such tool or notice in xfx	
+small minimal tool groups surface canonical action targets	row or header	toolgroup::a_group_of_one_row_is_that_row
+accentTrailingDiffStats re-applies add and remove marker styles	row or header	toolgroup::changed_lines_stay_when_a_name_is_cut_unless_they_are_half_the_row
+a group's rows keep their diff count accents, and a collapsed group's header keeps the totals	row or header	toolgroup::a_collapsed_group_is_its_header_with_its_changed_lines
+collapsed tool group keeps diff counts when the path is clipped	row or header	toolgroup::a_collapsed_group_is_its_header_with_its_changed_lines
+a failed change names its file and says why in a few words, also mid-turn	row or header	toolgroup::a_failed_change_keeps_its_reason_when_its_files_name_is_too_long
+a failed write reads the same live and resumed, without its tool's label	row or header	toolgroup::a_failed_change_keeps_its_reason_when_its_files_name_is_too_long
+a failed change keeps its reason when its file's name is too long for the row	row or header	toolgroup::a_failed_change_keeps_its_reason_when_its_files_name_is_too_long
+a failed change folds into its file's row once a later change of the file completes	row or header	toolgroup::a_failed_change_folds_into_its_files_row_once_a_later_change_completes
+a collapsed group's header counts a failure its turn ended on	row or header	toolgroup::a_collapsed_group_is_its_header_with_its_changed_lines
+a collapsed group's header keeps its edits' diff counts	row or header	toolgroup::a_collapsed_group_is_its_header_with_its_changed_lines
+a failed call whose row does not say so gets a failure mark	how fx stores its rows	a line whose words and record differ
+a failure that names no target keeps its whole phrase	how fx stores its rows	a line fx cannot read back
+a command whose row still says Running gets no mark	row or header	toolgroup::a_mark_shows_only_beside_the_commands_it_is_for
+clipped diff counts fall back to a plain clip below half the row	row or header	toolgroup::changed_lines_stay_when_a_name_is_cut_unless_they_are_half_the_row
+grouped command lines shell-highlight verbs and numeric flags	row or header	toolgroup::a_groups_mark_text_and_command_words_have_fxs_greys
+expanded tool group keeps diff count accents	row or header	toolgroup::changed_lines_stay_when_a_name_is_cut_unless_they_are_half_the_row
+clipSummary closes only a link that its cut leaves open	row or header	toolgroup::each_name_of_a_row_has_its_own_link_and_a_cut_closes_it
+clipSummary clips styled text by visible width and closes open SGR	row or header	toolgroup::a_groups_mark_text_and_command_words_have_fxs_greys
+clipSummary keeps the style ends right before its cut	row or header	toolgroup::a_groups_mark_text_and_command_words_have_fxs_greys
+clipSummary keeps no style end of its text when its cut draws nothing	row or header	toolgroup::a_groups_mark_text_and_command_words_have_fxs_greys
+minimal tool groups keep instruction refresh neutral and denials visible	no such tool or notice in xfx	
+minimal tool group counts instruction refresh attempts without failure counts	no such tool or notice in xfx	
+focused tool remains counted but is omitted from stable child rows	no such tool or notice in xfx	
+minimal command details expose running completed and failed process states	row or header	toolgroup::a_group_of_one_row_is_that_row
+a command still running when its call returned gets no check mark	row or header	toolgroup::a_command_that_ran_beside_one_that_goes_on_keeps_its_own_row_and_has_no_mark
+edit rows name the file, and changes to one file share a row	row or header	toolgroup::changes_of_one_file_share_a_row_with_their_lines_added_up
+an edit row adds up its counts when core names the file another way	row or header	toolgroup::changes_of_one_file_share_a_row_with_their_lines_added_up
+a file outside the project shows by its name when core names its real path	row or header	toolgroup::changes_of_one_file_share_a_row_with_their_lines_added_up
+a denied or cancelled change keeps its own row beside the file's edits	row or header	toolgroup::a_refused_or_stopped_call_keeps_its_own_row
+a failed call says what it tried, and why only when its turn ended on it	row or header	toolgroup::a_failed_call_says_what_it_tried_and_why_only_when_its_turn_ended_on_it
+a toolbox run of a built-in tool reads as a direct call of it, by the tool core names its record for	no such tool or notice in xfx	
+a failed call's mark and words take the failure style	row or header	toolgroup::a_mark_shows_only_beside_the_commands_it_is_for
+a running read or edit names its file before its arguments arrive	row or header	toolgroup::a_call_shows_before_it_begins_and_claims_nothing
+a call joins its row at once, without a row of its own first	row or header	toolgroup::a_turn_of_many_tools_reads_as_fxs_does_at_each_moment
+a read row names a file whose path core wrote escaped	how fx stores its rows	a path read back out of a line
+a denied or cancelled read, search, or command keeps its own row	row or header	toolgroup::a_refused_or_stopped_call_keeps_its_own_row
+a group of one row that lists names is that one line	row or header	toolgroup::a_group_of_one_row_is_that_row
+a failure the model fixed at once shows as the try that worked	row or header	toolgroup::a_failure_the_model_mended_shows_as_the_try_that_worked
+completed command rows shell-highlight quoted strings without coloring the action	row or header	toolgroup::a_groups_mark_text_and_command_words_have_fxs_greys
+completed command rows reproject stored commands, then show their short form	short form of a command	short_command
+completed session and tty command rows reproject stored commands at the current width	how fx stores its rows	
+Ctrl+O tool lines wrap under the detail indent and keep command styling	row or header	full_transcript::a_groups_calls_wrap_past_their_mark_and_keep_the_commands_colours
+Ctrl+O keeps each call's own state mark and its color	row or header	full_transcript::a_calls_row_is_the_groups_in_the_default_foreground_with_its_command_words_coloured
+Ctrl+O shows every call of a group on its own line, with no group header	row or header	full_transcript::each_call_of_a_group_is_a_line_of_its_own_with_what_it_returned_under_it
+expanded group children reproject stored commands at the current width	how fx stores its rows	
+command reprojection rejects a record carrying a different command	how fx stores its rows	
+command reprojection keeps the row's own label across lifecycle states	how fx stores its rows	
+command tail match requires an identity-length prefix	how fx stores its rows	
+minimal command timeout uses its typed cause in the row and group	row or header	toolgroup::a_group_of_one_row_is_that_row
+tool-heavy groups render every canonical action	row or header	toolgroup::a_header_puts_edits_first_then_the_most_work_and_names_three_kinds
+a cancelled call is its group's header above the cancellation block	row or header	toolgroup::a_stop_is_said_once_under_the_group
+a cancelled command's notice drops only the command and keeps the line's styles	row or header	toolgroup::a_stop_is_said_once_under_the_group
+a cancel's one notice under a command and an MCP call names neither, and no row shows the command's text	row or header	toolgroup::a_stop_is_said_once_under_the_group
+one cancel shows one notice under the group of every call it stopped	row or header	toolgroup::a_stop_is_said_once_under_the_group
+a cancelled call clips its header to one row	row or header	toolgroup::a_stop_is_said_once_under_the_group
+minimal tool group keeps later cancelled rows and hides other details	row or header	toolgroup::a_refused_or_stopped_call_keeps_its_own_row
+cancelled actions remain inside the message-delimited block	row or header	toolgroup::a_refused_or_stopped_call_keeps_its_own_row
+assistant prose splits tool groups and attached rows stay inside their group	row or header	shell::a_tool_group_spans_the_turns_steps_and_is_closed_by_its_text
+minimal hides command output separated from its tool status	row or header	shell::the_full_transcript_shows_what_a_command_printed_and_the_document_does_not
+one presentation group keeps sibling tools in creation order across assistant prose	row or header	shell::a_tool_group_spans_the_turns_steps_and_is_closed_by_its_text
+different presentation groups remain separate within one turn	row or header	shell::a_tool_group_spans_the_turns_steps_and_is_closed_by_its_text
+legacy lifecycle records without group identity respect transcript boundaries	how fx stores its rows	
+presentation grouping is atomic across allocation failures	how fx stores its rows	
+entries hidden by compact presentation do not split tool groups	how fx stores its rows	entries fx hides
+tool status hidden by a display clear does not start a compact group	no such tool or notice in xfx	
+visible tool status after a display clear keeps its compact group	no such tool or notice in xfx	
+visible assistant messages split groups while silent entries do not	row or header	shell::a_tool_group_spans_the_turns_steps_and_is_closed_by_its_text
+message-delimited groups hide attached detail across compact-only entries	how fx stores its rows	entries fx hides
+ask activity remains outside tool groups	row or header	toolgroup::a_question_is_never_part_of_a_group
+ask activity remains outside tool groups without complete detail metadata	how fx stores its rows	a record that lost its details
+narrow block clips every row without wrapping	row or header	toolgroup::a_group_of_one_row_is_that_row
+mixed group keeps its header before every action	row or header	toolgroup::a_header_puts_edits_first_then_the_most_work_and_names_three_kinds
+styled minimal summary preserves the clipped width	row or header	toolgroup::a_groups_mark_text_and_command_words_have_fxs_greys
+Ctrl+O shows a tool call as its own line with no group header or tree marks	row or header	full_transcript::each_call_of_a_group_is_a_line_of_its_own_with_what_it_returned_under_it
+expanded tool relationships materialize at multiple widths	how fx stores its rows	
+ordinary append does not reopen a retained tool run	how fx stores its rows	
+a reply right after a live group rebuilds the group, which it closes	how fx stores its rows	
+incremental rebuild uses transcript order after lifecycle reposition	how fx stores its rows	
+tool-heavy projection performs a bounded number of indexed detail lookups	how fx stores its rows	
+many presentation groups perform a bounded number of indexed detail lookups	how fx stores its rows	
+prose-prefixed command rows highlight only the trailing stored command	how fx stores its rows	a line saved by an older fx
+subagent rows name the action and the subagent, not the message	no such tool or notice in xfx	
+a message that makes its subagent reads Starting, then Started	no such tool or notice in xfx	
+only a message's host or its saved result says it made its subagent once it ended	no such tool or notice in xfx	
+a running message starts its subagent unless the transcript shows it open	no such tool or notice in xfx	
+a deferred call gets no row and does not count as a run	no such tool or notice in xfx	
+commands one after the other share a row, and reads show the file by name	row or header	toolgroup::commands_one_after_the_other_share_a_row_and_a_failure_keeps_its_own
+a live group of commands says Running with no check mark until the model moves on	row or header	toolgroup::an_open_groups_last_command_reads_as_running_until_the_model_moves_on
+a live group with several rows holds its header's check mark until the model moves on	row or header	toolgroup::an_open_groups_last_command_reads_as_running_until_the_model_moves_on
+a call core did not group, between a live group and what follows, leaves the group to rebuild	how fx stores its rows	
+an open group's command row that ends in a session check, a stop, or input says so with no check mark	row or header	toolgroup::a_command_that_goes_on_keeps_its_row_through_the_calls_about_it
+shell calls that never ran because their request was wrong read as the model's mistake	row or header	toolgroup::a_command_that_never_ran_is_the_models_mistake_and_none_that_failed
+repeated runs of one command share a row that keeps the earlier failures	row or header	toolgroup::a_command_run_again_shares_its_row_and_keeps_its_failures
+a command that starts with a comment line shows the steps after it	short form of a command	short_command
+searches for one pattern share a row that names their folders	row or header	toolgroup::searches_of_one_tool_share_a_row_and_one_pattern_names_its_folders
+search folder names stay terminal-safe and short	row or header	toolgroup::searches_of_one_tool_share_a_row_and_one_pattern_names_its_folders
+input to a running session and its stop are not new commands	row or header	toolgroup::a_command_that_goes_on_keeps_its_row_through_the_calls_about_it
+a pending repeat with no facts yet has no row and adds nothing to its group	row or header	toolgroup::a_call_shows_before_it_begins_and_claims_nothing
+a running toolbox run of an MCP tool joins that tool's row before its arguments arrive	no such tool or notice in xfx	
+a streaming toolbox search joins the same MCP action before arguments arrive	no such tool or notice in xfx	
+toolbox lookups and wrapped arguments name what the group did	no such tool or notice in xfx	
+a command that failed before the last one still counts in the header	row or header	toolgroup::a_header_counts_the_failed_commands_its_mark_does_not_say
+a header counts each failed command once while a later command runs or was refused	row or header	toolgroup::a_header_counts_the_failed_commands_its_mark_does_not_say
+a long shell command shows its steps in short form	short form of a command	short_command
+the short form of a command nested without end still names its program	short form of a command	short_command
+the short form of many steps that set variables from a $( ) stays within a fixed time and memory	short form of a command	short_command
+the short form of many runs of a program through a variable stays within a fixed time and memory	short form of a command	short_command
+the short form of many function definitions stays within a fixed time and memory	short form of a command	short_command
+the short form names only the commands a shell command runs	short form of a command	short_command
+a command row shows the short form and keeps its label	short form of a command	short_command
+a long command keeps its merge note when its row is clipped	row or header	toolgroup::a_group_of_one_row_is_that_row
+a command run again after another joins its first row	row or header	toolgroup::a_command_run_again_after_other_work_joins_its_first_row
+a repeat after a read updates the first command row while running and after it finishes	row or header	toolgroup::a_command_run_again_after_other_work_joins_its_first_row
+only a matching compact command label reuses a completed row across a read	row or header	toolgroup::a_command_run_again_after_other_work_joins_its_first_row
+a shell check before it names the session leaves the background status visible	how fx stores its rows	a check with no session id, which the tool here refuses
+a batch keeps the first command row between one completion and the next start	row or header	toolgroup::a_command_run_again_after_other_work_joins_its_first_row
+a running pair of git grep calls stays on the earlier git grep row	row or header	toolgroup::a_command_run_again_after_other_work_joins_its_first_row
+a row said again in its group joins the first and counts its calls	row or header	toolgroup::a_row_said_again_in_its_group_joins_the_first_and_counts_its_calls
+one file read in parts shares a row	row or header	toolgroup::reads_name_each_file_once_and_a_file_read_in_parts_says_so
+a message the user sends mid-turn starts a new group for the calls after it	row or header	shell::what_the_user_said_at_an_approval_starts_a_new_group_for_the_calls_after_it
+a resumed subagent report keeps its own line after main's calls	no such tool or notice in xfx	
+a resumed subagent call main sent with empty arguments stays in its group	no such tool or notice in xfx	
+every read in a group shares one row, and so does each search tool	row or header	toolgroup::searches_of_one_tool_share_a_row_and_one_pattern_names_its_folders
+a list row links each file it names	row or header	toolgroup::a_file_name_links_only_to_the_file_the_tool_resolved_and_only_when_that_opens_safely
+a call that names no shell command does not count as one	row or header	toolgroup::calls_about_a_command_of_another_group_share_a_row_and_run_none
+a header puts edits first, then the most work, and names three kinds	row or header	toolgroup::a_header_puts_edits_first_then_the_most_work_and_names_three_kinds
+a read row's lines never overflow, whatever numbers the model sends	row or header	toolgroup::reads_name_each_file_once_and_a_file_read_in_parts_says_so
+story fields come from a JSON scan that skips values it does not need	how fx stores its rows	
+fields read in one scan are the ones each key reads alone	how fx stores its rows	
+a damaged argument with a closer of the wrong kind gives no field, and valid arguments read as before	how fx stores its rows	
+session input alone gives no command count in the turn recap	row or header	toolgroup::a_recap_says_what_a_turn_changed_and_ran
+a subagent that is only closed is not started	no such tool or notice in xfx	
+a group's header says started only above a row that started a subagent	no such tool or notice in xfx	
+a group's header follows its subagent rows while they run	no such tool or notice in xfx	
+a monitor's messages read as monitor updates, never as subagent updates, live and resumed	no such tool or notice in xfx	
+waits and the messages they took read as one row that counts the messages	no such tool or notice in xfx	
+a message from a subagent the waits did not name keeps its own line after their group	no such tool or notice in xfx	
+a wait the user stopped reads as stopping the wait, never as cancelling the subagent	no such tool or notice in xfx	
+a message counts only on a wait row that waits for its sender	no such tool or notice in xfx	
+resumed waits keep the group they have live, with the messages and reports that came between them	no such tool or notice in xfx	
+the row of a group's last wait counts every message the group's waits took	no such tool or notice in xfx	
+messages keep their own lines when no row of the group reads as a wait	no such tool or notice in xfx	
+a wait with no presentation group is alone in its run only when no call follows it, past any report	no such tool or notice in xfx	
+the result mark shows only beside the commands it is for	row or header	toolgroup::a_mark_shows_only_beside_the_commands_it_is_for
+a list row says what its calls did, and links only files that open safely	row or header	toolgroup::a_file_name_links_only_to_the_file_the_tool_resolved_and_only_when_that_opens_safely
+repeated bare subagent waits share one row of their own	no such tool or notice in xfx	
+subagent rows name each agent in its theme color and give the row its style back after it	no such tool or notice in xfx	
+a narrow subagent row clips a colored name without changing its width or leaving the color on	no such tool or notice in xfx	
+a builtin theme leaves subagent rows byte for byte as they were	no such tool or notice in xfx	
+subagent row parts find the agent names wherever the row puts them	no such tool or notice in xfx	
+saved arguments that are not usable leave rows unmerged	how fx stores its rows	
+a failure reason is one line of plain text within the width	row or header	row::a_reason_is_one_bounded_line_with_no_escape_in_it
+a turn's recap counts only the calls after the turn before it ended or was cancelled	row or header	toolgroup::a_recap_says_what_a_turn_changed_and_ran
+the turn summary leads with a recap of what the turn changed and ran	row or header	toolgroup::a_recap_says_what_a_turn_changed_and_ran
+story rows fit the width and stay plain text for fuzzed arguments and output	how fx stores its rows	
+every saved input of the tool_story_rows fuzz target starts with the length of the bytes it holds, within its buffer	how fx stores its rows	
+a session's input joins the run that started it, though the run's record keeps no session id	row or header	toolgroup::a_command_that_goes_on_keeps_its_row_through_the_calls_about_it
+calls of one MCP tool share a row that counts them	row or header	toolgroup::an_mcp_row_says_the_server_and_tool_in_words
+a run that returns while its command goes on stays on the row it joined, and so do its session's calls	row or header	toolgroup::a_command_that_goes_on_keeps_its_row_through_the_calls_about_it
+a search or edit without the argument its row needs has no row until it comes	row or header	toolgroup::a_call_shows_before_it_begins_and_claims_nothing
+a pending call shows once core names its target and updates in place	row or header	toolgroup::a_call_shows_before_it_begins_and_claims_nothing
+reads of more of earlier outputs share one row that names each source by its short name	no such tool or notice in xfx	
+reads of more output keep searches, failures, and folders apart	no such tool or notice in xfx	
+a subagent call whose agent has not come has no row, and one core named joins its agent's row	no such tool or notice in xfx	
+a command that ran after one still running keeps its own row and no check mark	row or header	toolgroup::a_command_that_ran_beside_one_that_goes_on_keeps_its_own_row_and_has_no_mark
+a row of commands shows its newest steps and counts the older ones first	row or header	toolgroup::a_row_of_commands_keeps_its_newest_steps_and_counts_the_older_ones
+a session's input finds its run after a quick command joined the run's row	row or header	toolgroup::a_command_that_goes_on_keeps_its_row_through_the_calls_about_it
+a command with a here-document shows its steps, whatever the document says	short form of a command	short_command
+a line continuation joins the bytes around it in a short command	short form of a command	short_command
+a backslash that ends a comment or a here-document line joins no lines in a short command	short form of a command	short_command
+an escaped backslash before a newline in arithmetic is no line continuation	short form of a command	short_command
+arithmetic in double quotes keeps the quotes around it in the short command	short form of a command	short_command
+a line continuation between the bytes of an operator changes no short command	short form of a command	short_command
+a double-quoted here-document delimiter reads its escapes and line continuations as the shell does	short form of a command	short_command
+a quoted parenthesis in arithmetic opens or closes nothing	short form of a command	short_command
+a comment in a $( ) inside arithmetic runs to its newline, and its quotes open nothing	short form of a command	short_command
+a # right after a part that closes in a word is part of the word	short form of a command	short_command
+a # right after a process substitution in arithmetic is part of the word	short form of a command	short_command
+a # right after a glob qualifier or pattern is part of the word	short form of a command	short_command
+an array's or a function's ( opens no pattern, so its words keep the comment rule	short form of a command	short_command
+an array after a here-string's - keeps its comment rule, so the step after it shows	short form of a command	short_command
+a redirection's target name=( ) is a pattern, also after a blank, so a # after its ) starts no comment	short form of a command	short_command
+a name after a quoted blank or with a digit first opens no array, so its ( is a glob qualifier	short form of a command	short_command
+a \\ at the end of a comment or a here-document line joins no array's name or (	short form of a command	short_command
+a comment's last \\ joins no line, and a ksh pattern of blanks or of nothing is a pattern	short form of a command	short_command
+a \\ before a ksh pattern's operator makes its ( a function's (), so the # after its ) starts a comment	short form of a command	short_command
+a # in a glob qualifier or pattern starts no comment outside arithmetic	short form of a command	short_command
+a blank or an operator that a \\ quotes is part of the word before a # or a (	short form of a command	short_command
+a glob qualifier after a $( ) or another qualifier hides no step after it	short form of a command	short_command
+a # right after a part that closes in a word is part of the word outside arithmetic too	short form of a command	short_command
+quotes of a $( ) in double quotes inside arithmetic are their own	short form of a command	short_command
+a here-document closes only on a line that is its delimiter, carriage return and all	short form of a command	short_command
+a carriage return stays inside the shell word a short command reads	short form of a command	short_command
+a failed command's reason is the error it reports, not code it printed	row or header	row::a_failed_commands_reason_is_the_error_it_reports_and_not_code_it_printed
+a failed command's reason is its message alone, whole when the row has room	row or header	row::a_reason_is_the_message_alone
+starting a subagent after a batch close shows Starting instead of Messaging	no such tool or notice in xfx	
+shell follow-ups with a null placeholder session_id count as unnamed, never as a session called null	no such tool or notice in xfx	
+a turn with only a batch close tallies every agent name like single closes	no such tool or notice in xfx	
+single-agent and multi-agent batch close rows fold consistently and collapse retries	no such tool or notice in xfx	
+B1879 U1: failed conflicting close with agent and agents does not mark later message as 2nd try	no such tool or notice in xfx	
+B1879 U2: subagentTarget and story rows handle empty, invalid, null, duplicate, request-wrapped, and deep agents	no such tool or notice in xfx	
+B1879 U3: checkStoryRows structured batch close agents arm produces bounded plain rows	no such tool or notice in xfx	
+a pending key stops the expanded overrides while they wrap a long row or many empty lines	how fx stores its rows	
+pending tool requests show distinct pending rows once their facts arrive, without claiming execution or completion	row or header	toolgroup::a_call_shows_before_it_begins_and_claims_nothing
+pending request classification checks provider_executed rather than tool name alone	no such tool or notice in xfx	
+reserved step_order keeps an earlier non-provisional call ahead of a later provisional call	no such tool or notice in xfx	
+ask_user_question pending header stays visible while pending and hides once answered or superseded by question resolution	row or header	toolgroup::a_call_shows_before_it_begins_and_claims_nothing
+an edit in progress uses its file row and keeps the completed counts	row or header	toolgroup::changes_of_one_file_share_a_row_with_their_lines_added_up
+a later part of a completed read updates the same row before execution	row or header	toolgroup::a_call_shows_before_it_begins_and_claims_nothing
+a streaming toolbox open of a name no catalog holds shows once its arguments are whole	no such tool or notice in xfx	
+a streaming command with no command yet leaves the command row before it as it was	row or header	toolgroup::a_call_shows_before_it_begins_and_claims_nothing
+a command uses the same row before and after paint	row or header	toolgroup::a_call_shows_before_it_begins_and_claims_nothing
+pending session polls and stops stay in the session row without transient children	row or header	toolgroup::a_command_that_goes_on_keeps_its_row_through_the_calls_about_it
+pending retry of an already-completed search keeps row height stable without hiding distinct pending targets	row or header	toolgroup::a_call_shows_before_it_begins_and_claims_nothing

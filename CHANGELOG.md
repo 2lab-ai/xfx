@@ -31,14 +31,35 @@ upstream `fx`.** What is and is not implemented lives in
   file cannot. xfx reads it when nobody else can write to it, and never makes it.
 - `/status` and `xfx status` say how large the instructions are, and why your own
   file was left out when it was.
+- A crash leaves one private file, `~/.xfx/diagnostics/last-crash.jsonl`, and says
+  where it is. Attach it to a report. It holds the version, the place in the source
+  and the functions that were running, and nothing you, the model or a command wrote.
 - xfx loads a change made to `mcp.json` or `.mcp.json` outside the session at your
   next prompt or `/mcp`. A project server whose entry changed waits for approval
   again, and `/mcp approve` first says what it runs now.
 - `/mcp add` and `/mcp remove` take `--global` for `~/.xfx/mcp.json`. `--profile`
   still works.
+- `NO_COLOR`, set to anything, opens a session without colors. Bold, reverse and
+  links stay. `xfx ask` takes `--no-color`; its answer is plain text either way.
+- A command the model runs is told by `COLORFGBG` whether your terminal is light
+  or dark, when the terminal said so.
+- `/copy ` lists the commands, code blocks, tables and other blocks of the last three
+  answers, and copies the one you pick. A command is copied without its `$ ` prompt
+  and its output. A bare `/copy` still copies the whole last answer.
+- `Ctrl+V` pastes the clipboard's text when there is no picture on it, in the draft
+  and in a menu's search.
 
 ### Fixed
 
+- Closing a menu gives back what you had typed, with its pictures and pasted
+  text. Escape and Ctrl+C close every menu, and so does Ctrl+D when nothing is
+  typed in it. None of them quits xfx any more, and Ctrl+O no longer hides a menu.
+- `/model <id> <level>` works before the model list has loaded, and a refused level
+  says which ones the model has. The columns under `/model ` follow the text
+  however it got there, so a pasted line works too. They start on the level and
+  speed in use, and the footer shows no speed before you choose one.
+- `/usage` and `/effort` search as you type. `Ctrl+R` reads `/usage` again.
+- On exit the command that resumes the session has a line to itself.
 - A busy provider, a lost connection or a cut answer no longer ends the turn. The
   request goes again after 1, 2, 4, 8, 16 and then 30 seconds, and the row says
   why and which try it is. A cut answer is replaced by the whole one. Escape
@@ -71,11 +92,57 @@ upstream `fx`.** What is and is not implemented lives in
 - An MCP server whose command is not there says so at once instead of being tried
   for a minute and a half.
 - `list_files`, `glob_files` and `grep_files` take an empty path as the workspace.
+- `xfx setup llmux` names the model it chose and how to change it, and no longer
+  says that a model you never chose is missing.
+- `xfx setup llmux` called a daemon that was restarting "not llmux". It says that
+  the answer was cut, and to run it again in a moment.
+- A profile set up for llmux and turned back to the Gateway by hand sent it llmux's
+  own name for the model. It starts from the default model and says so.
+- A terminal that took only part of a colour change, or of the question about its
+  theme, ended the session. xfx finishes either and goes on.
+- A `model` edited by hand in `~/.xfx/settings.json` could be passed over in
+  silence for the one `/model` had saved. xfx says which is used, and keeps the
+  two the same when it writes one.
+- `xfx doctor` exits 1 when a check fails. It exited 0 whatever it found.
+- A reply with no text and no tool call ended the turn in silence. xfx says so and
+  asks the model once to go on when the provider stopped it. A tool call the
+  provider could not read is told to the model twice before the turn ends.
+- `edit_file` edits a file that is not UTF-8 and keeps its other bytes. It sent the
+  model to read the file first, which could never be enough.
+- An image paste waits at most five seconds for the clipboard. A clipboard that
+  never answered left a process waiting for ever.
+- `xfx ask`, `xfx goal` and the line shell ran the answers of two steps together.
+  One blank line stands between them now, in `--json` too.
+- A table on a narrow screen keeps its words whole. It drops its frame when that
+  is enough and else shows each row as labelled lines. It cut words into columns
+  of three cells before. A path breaks after a `/` or `-` rather than inside a
+  name, and `<br>` starts a new line in a cell.
+- The numbers of a list line up from 1 to 999, what is nested in an item moves
+  with its number, and a wrapped list item in a quote continues under its text.
+- A question of the model's keeps its line breaks and shows Markdown, and so does
+  each choice's description. A question taller than the screen is cut short and
+  its choices scroll, where it was refused before.
+- An empty custom answer to a question is no longer sent. The field stays open.
+- Ctrl+J, the composer's new line, no longer answers a question, a permission
+  question or a rule's confirmation. Only Enter does.
 
 ### Changed
 
+- On `TERM=dumb` a bare `xfx` says that it needs a terminal that moves its cursor
+  and exits 1. It drew a session there that nobody could read.
+- `auto`, the default mode, asks you instead of refusing. What it does not run by
+  itself, such as your tests, is the question `ask` puts, with a line that says
+  why, so a `/goal` can finish in the default mode. It runs nothing new by
+  itself, and with no terminal to ask on it still refuses. `--json` asks nobody,
+  on a terminal either, unless the run is in `ask` mode. Plain output on a
+  terminal now waits for your answer; `< /dev/null` keeps the refusal.
+- `/quit` does not wait for a `/trace` that is still being written. That report is
+  dropped; one that was written stays.
 - `xfx ask --json` writes `assistant_restarted` when an answer was cut and starts
   over. Its `discarded` is the text to drop. `final` holds only the whole answer.
+- While xfx compacts, the row says how far it has come and for how long, as in
+  `Compacting 23% (53s)`, and one line in the transcript says how long it took.
+  A turn's own time no longer counts it.
 - A turn has no step limit unless `max_agent_steps` or `XFX_MAX_AGENT_STEPS`
   sets one. The default was 25. A goal run from the command line stops after 200
   steps when neither is set.
@@ -93,6 +160,9 @@ upstream `fx`.** What is and is not implemented lives in
 
 ### Security
 
+- Only a line you type after a permission question shows answers it, in the line
+  shell, `xfx ask` and `xfx goal`. A `y` typed ahead is dropped, and a paste
+  counts as no.
 - A file tool or an MCP call that would change xfx's own settings, approvals, MCP
   servers or your `~/.xfx/AGENTS.md` asks you every time, in full access too and
   whatever your rules allow. A command is not covered.

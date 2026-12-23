@@ -152,6 +152,14 @@ why = "The activity row's seconds count from when that run's turn started, so a 
 source = [".prd/tui-phase4/receipts/d2c/README.md:91", ".prd/tui-phase6/research/transcript-tables-and-questions.md:98"]
 
 [[normalization]]
+id = "compaction-wall-time"
+fx = '^(✓ Context compacted \()(?:\d+h)?(?:\d+m)?\d+s(?=\)$)'
+xfx = '^(✓ Context compacted \()(?:\d+h)?(?:\d+m)?\d+s(?=\)$)'
+replace = '\1<wall>'
+why = "The time in the line a compaction leaves is the wall time of that run's notes request, as a turn's summary row holds its turn's: `2s` on one run and `3s` on the next. That there is a time, and the words before it, are compared (activity_status.zig:46-58@1790ba8e6)."
+source = [".prd/tui-phase6/ssot.md:149"]
+
+[[normalization]]
 id = "retry-countdown"
 fx = '^(⚠ .+ · retrying in )\d+s( \(try \d+\))$'
 xfx = '^(⚠ .+ · retrying in )\d+s( \(try \d+\))$'
@@ -577,15 +585,6 @@ whole_snap = true
 why = "/theme opens a picker, repaints the whole screen in the marked theme at each move, goes back on Escape and saves on Enter. xfx has no /theme: the name is an unknown command and, with an argument, a prompt."
 
 [[cause]]
-id = "v21-tool-row-forms"
-kind = "unit"
-owner = "V1-ROWS"
-scenarios = ["toolrows"]
-snaps = ["pending", "running", "end"]
-whole_snap = true
-why = "A call the model has named but not finished sending is a row at once (`Preparing to read a.txt, b.txt, missing.txt`), calls of one kind share a row, a failure is quoted in a few words, and the last line says what the turn changed. xfx draws no row until the answer ends, one row per call and a count of calls."
-
-[[cause]]
 id = "v21-partial-line"
 kind = "unit"
 owner = "V1-STREAM"
@@ -651,32 +650,13 @@ whole_snap = true
 why = "Unsent text is saved with the session and is in the composer again after a relaunch, with a session or before one. xfx starts with an empty composer, so Enter sends nothing and the rows under it move."
 
 [[cause]]
-id = "v21-copy-target"
-kind = "unit"
-owner = "V1-COPY"
-scenarios = ["copy-targets"]
-snaps = ["*"]
-whole_snap = true
-why = "/copy takes one paragraph, command, block or table of a reply by name, from a list or typed. xfx copies the whole reply and answers an argument as an unknown command."
-
-[[cause]]
-id = "v21-copy-notice"
-kind = "unit"
-owner = "V1-COPY"
-scenarios = ["*"]
-snaps = ["*"]
-fx_row = ' (?:Copied to clipboard\.|No assistant reply to copy\.|Copy target not found\. .*)$'
-xfx_row = '^[*»] clipboard: '
-why = "fx says what /copy did at the right of the footer for a moment. xfx writes a notice into the transcript."
-
-[[cause]]
 id = "v21-plain-note"
 kind = "unit"
 owner = "unowned (V1-NOTICE moved the changed settings; these answers are left)"
 scenarios = ["*"]
 snaps = ["*"]
-fx_row = ' {4}(?:no pending images|cleared pending images|reading clipboard|failed to paste clipboard image: \S+|That edit exceeds the .* limit and was not applied\.|Input that arrived right after the paste was ignored\.|nothing to fork yet|\S+ is (?:un)?available (?:until|once) .*)$'
-xfx_row = '^[*»!✗] (?:images: (?:no pending images|cleared pending images|failed to paste clipboard image: )|input: |session: (?:nothing to fork yet|\S+ is (?:un)?available ))'
+fx_row = ' {4}(?:no pending images|cleared pending images|That edit exceeds the .* limit and was not applied\.|Input that arrived right after the paste was ignored\.|nothing to fork yet|\S+ is (?:un)?available (?:until|once) .*)$'
+xfx_row = '^[*»!✗] (?:images: (?:no pending images|cleared pending images)|input: |session: (?:nothing to fork yet|\S+ is (?:un)?available ))'
 why = "fx says some other answers at the right of the status line too, without a topic (`showOn`, src/core/output/status_note.zig:89@1790ba8e6). xfx writes a notice into the transcript, so every row under it stands lower."
 
 [[cause]]
@@ -710,64 +690,6 @@ xfx_row = '^  /(?:rename|fork|copy) .*(?:rename the current session|fork the ses
 why = "The command list says what /rename, /fork and /copy do since they changed, and /trust is about MCP servers alone. The longest entry sets the width of the popup's columns, so rows beside these move with them."
 
 [[cause]]
-id = "v21-menu-closes-on-ctrl-c"
-kind = "unit"
-owner = "V1-MENUS"
-scenarios = ["interrupt-help", "p5-effort-fork-effort-ctrlc"]
-snaps = ["help-cc", "help-cc-expired", "ctrlc", "ctrlc-later"]
-whole_snap = true
-why = "Ctrl+C closes an open menu, gives the draft back and arms no exit. xfx keeps the menu and puts the exit hint in place of its key help."
-
-[[cause]]
-id = "v21-effort-menu"
-kind = "unit"
-owner = "V1-MENUS"
-scenarios = ["p5-effort-fork-effort-menu"]
-snaps = ["*"]
-fx_row = '^Effort \d+  '
-xfx_row = '^Effort \d+  '
-why = "The /effort menu filters its levels by the text typed over it, as other menus do. xfx's menu does not take the text."
-
-[[cause]]
-id = "menu-provider-key"
-kind = "unit"
-owner = "V1-MENUS"
-scenarios = ["*"]
-snaps = ["*"]
-fx_row = '^↑↓ navigate     enter use     esc close$'
-xfx_row = '^↑↓ navigate     tab provider     enter use     esc close$'
-why = "The /model menu names Tab only when the catalog has more than one provider. xfx names it always."
-
-[[cause]]
-id = "v21-speed-mark"
-kind = "unit"
-owner = "V1-MENUS"
-scenarios = ["*"]
-snaps = ["*"]
-fx_row = '^  \S+ .* (?:Fast )?⚡︎$'
-xfx_row = '^  \S+ .* (?:Fast|Ultrafast) mode$'
-why = "The /model menu's speed column is one mark, yellow where the model offers Ultrafast, and `Fast` for a model that always runs fast (model_menu_presentation.zig speedFacts@1790ba8e6). xfx writes v0.0.20's words."
-
-[[cause]]
-id = "footer-of-a-model-being-chosen"
-kind = "unit"
-owner = "V1-MENUS"
-scenarios = ["model*", "p5-input-model*", "p5-ctrlo-model"]
-snaps = ["*"]
-fx_row = '^(?:auto|ask|full access) · [^⚡]*$'
-xfx_row = '^(?:auto|ask|full access) · .* · ⚡︎$'
-why = "While a model is being chosen fx's footer names it without the speed mark. xfx adds the mark of the speed that model would run at. v0.0.20 drew the same footer as v0.0.21."
-
-[[cause]]
-id = "v21-enter-only"
-kind = "unit"
-owner = "V1-QUESTION"
-scenarios = ["p5-rule-confirm-keys", "p5-approval-ctrl-j"]
-snaps = ["ctrl-j-cancel", "ctrl-j", "kitty-ctrl-j", "edit-*-ctrl-j", "write-*", "cmd-ask", "cmd2-ask", "end"]
-whole_snap = true
-why = "Only Enter answers a question, an approval or a rule's confirmation (fx c7bd101f67): Ctrl+J does nothing there. xfx takes Ctrl+J as Enter, so the prompt is closed and the rows under it are other ones."
-
-[[cause]]
 id = "v21-skill-folders"
 kind = "decision"
 owner = "left out of 1.0 (.prd/09-v1-scope.md): xfx keeps its own skill folders"
@@ -796,16 +718,6 @@ snaps = ["*"]
 fx_row = '^» mcp: NAME +SOURCE {10}TRANSPORT |^  \S+ +\.mcp\.json {7}(?:stdio|http) '
 xfx_row = '^» mcp: NAME +SOURCE {11}TRANSPORT |^  \S+ +\.mcp\.json {8}(?:stdio|http) '
 why = "`/mcp list` makes its SOURCE column as wide as the widest path, and ~/.xfx/mcp.json is a byte longer than ~/.fx/mcp.json. A row that has the path is read alike; the heading and a `.mcp.json` row have a blank more."
-
-[[cause]]
-id = "v21-mcp-args-more"
-kind = "unit"
-owner = "V1-MENUS"
-scenarios = ["p5-ctrlo-mcp-args", "p5-page-keys-mcp", "p5-mcp-verbs"]
-snaps = ["*"]
-fx_row = '^ +↓ \d+ more$'
-xfx_row = '^ +(?:show|remove|login|logout|approve|reject)(?: \S+)?  \S'
-why = "fx's last row of a completion list counts what is below it. `/mcp `'s own list (src/tui/mcp_args.rs) draws one line more instead; it does not share the other lists' frame."
 
 [[cause]]
 id = "mcp-starts-at-launch"
@@ -849,16 +761,6 @@ snaps = ["*"]
 fx_row = '^⚠ (?:Gateway error|Connection lost) · retrying in (?:\d+s|<s>) \(try \d+\)$|^▪ Cancelled$|^  (?:<date> )?X{8} · (?:Gateway error · retrying \(try \d+\)|model-a · <ms> · in [\d,]+ · out [\d,]+ · recovered on try \d+ · no gen ID returned)$'
 xfx_row = '^✓ recovered · attempt \d+$|^⚠ Provider unavailable · HTTP 50[02]\b|^✗ system: the Gateway returned HTTP 50[02]: '
 why = "fx retries the request with its try count and Esc ends the wait with Cancelled (delta-v0.0.20.md:52-53). The recovered attempt appears in Ctrl+O (full_transcript_metadata.zig:118@1da8221ca). xfx still shows an inline notice or exhausts its budget."
-
-[[cause]]
-id = "p6-ultrafast-notice"
-kind = "unit"
-owner = "V1-MENUS"
-scenarios = ["fast-astra", "fast-opus", "fast-unconfirmed", "fast-unsup", "p5-panels-sweep-a"]
-snaps = ["*"]
-fx_row = '^[*»] ultrafast: (?:requested:? (?:on|off)|This model does not come with an Ultrafast mode\.)$|^✗ usage: /ultrafast \[on\|off\|status\]$|^  (?:MARKER-ULTRA-UNCONFIRMED|Ultrafast was requested, but Gateway did not confirm it was served; this response may have used a standard or|lower tier\.)$'
-xfx_row = '^! ultrafast: Ultra mode is unavailable for this model and may increase cost\.$|^[*»] ultrafast: requested:? (?:on|off)$|^  (?:MARKER-ULTRA-UNCONFIRMED|Ultrafast was requested, but Gateway did not confirm it was served; this response may have used a standard or|lower tier\.)$'
-why = "The unconfirmed-tier notice follows the answer in fx and precedes it in xfx. Alignment can move the answer marker alone. The unsupported-model replies also differ (delta-v0.0.20.md:95)."
 
 [[cause]]
 id = "p6-retired-slash"
@@ -929,17 +831,6 @@ fx_row = '^● 1 tool call · 1 edit$|^  <wall> \(↑3 ↓80\)$'
 xfx_row = '^● 2 tool calls · 1 read · 1 edit$|^├ Read ctl\.txt$|^│  [1-3] {4}|^  X+ [A-Z]+ · Tool$|^  <wall> \(↑3 ↓120\)$'
 fix = "fx's turns read `ctl.txt` first as xfx's do (`p5-transcript-diffctl-xfx.json`'s first step), so the two binaries are given the same turns"
 why = "xfx's `edit_file` refuses a file it has not read in full (docs/parity.md:158), so T-U6 gave xfx its own turns, which read `ctl.txt` before the edit, and left fx's as they were (the .cap's header): xfx's group counts a read fx's has not, shows its `Read ctl.txt` row and, on Ctrl-O, its entry and its three read rows, and its turn's summary counts the longer answer (`↓120` against fx's `↓80`). The summary row was covered by the wildcard `stream-position` until #75 deleted it, which is not where a stream stands but a different turn, so no hold makes it the same; the rows a scenario compares (the diff rows, Ctrl-O's spelling) are T-U6's `check.py` claims (.prd/tui-phase5/receipts/transcript-receipts/README.md)."
-
-[[cause]]
-id = "edit-not-utf8"
-kind = "defect"
-owner = "unowned (edit_file on a file that is not UTF-8, which xfx refuses: docs/parity.md `edit_file`)"
-scenarios = ["p5-transcript-diffbad"]
-snaps = ["*"]
-whole_snap = true
-xfx = ["src/tools/mutate.rs:443-448", "src/tools/read.rs:1167"]
-fx = ["src/tools/filesystem/edit_file.zig:1-275@c1db9191"]
-why = "fx v0.0.16 edits a file that is not UTF-8 and shows its stray bytes as `\\xNN` in the diff (9db199e4, `dupeValidUtf8`, `text_utils.zig:444-460@481104fd`); xfx refuses it (`edit_file cannot edit <path>: it is not UTF-8 text`), and its read before, `binary or non-utf8 file omitted`, is no read in full, so the read proof refuses first: `└ Failed bad.txt: edit_file will not replace ...` against fx's `└ Edited bad.txt +1 / -1`, a failed call's argument rows on Ctrl-O against fx's diff, and the rows under them shifted. T-U6 recorded it (docs/parity.md:158; .prd/tui-phase5/receipts/transcript-receipts/README.md, `refused`) with no ledger entry; named at train 2 so its sweep attributes every row, as subagent-tool names a deferred tool's."
 
 [[cause]]
 id = "status-panel-scroll-window"
@@ -1283,8 +1174,8 @@ kind = "unit"
 owner = "CMD-SIZE (after train 2; raising the bound is an S change)"
 scenarios = ["p5-call-row-long"]
 snaps = ["end"]
-fx_row = '^● 1 tool call · 1 command$|^└ Ran echo shown$'
-xfx_row = ' · 1 failed$|^└ Failed echo shown\.\.\.$'
+fx_row = '^● 1 tool call · 1 command$|^└ Ran echo shown$|^● Ran echo ✓$|^  Ran 1 command · '
+xfx_row = ' · 1 failed$|^└ Failed echo shown\.\.\.$|^● Couldn.t run echo · terminal exec refuses a command of |^  <wall> \(↑'
 xfx = ["src/permission/authority.rs:38-41", "src/permission/authority.rs:1145-1149"]
 fx = ["src/core/terminal/contracts.zig:8@c1db9191", "src/core/shell_command/command_effect.zig:4@c1db9191"]
 why = "xfx refuses a command whose text, once trimmed, passes 8 KiB (`terminal exec refuses a command of N bytes; the bound is 8192`, `authority.rs:1145-1149`) -- a deliberate choice of fx's planning bound for the tool's (`authority.rs:38-40`; `command_effect.zig`'s, past which fx asks rather than classifies) -- where fx runs one up to 64 KiB. `p5-call-row-long`'s command, 14 421 bytes with no white space at either end, ran on fx (`Ran`, `1 tool call · 1 command`) and was refused on xfx (`Failed`, `· 1 failed`), and xfx's row names no reason for it. The row's target is the raw command (`src/tools/spec.rs:214`), not the trimmed one, so a command that is read only in part can still be admitted: with at least 6 208 bytes of white space at its ends (14 400 - 8 192, more by its tail's length) it passes the bound and runs, its row ending `...` (`call-row-source-cut`). Raising the bound is an S change (unit CMD-SIZE)."
@@ -1385,8 +1276,8 @@ why = "Every regional indicator is counted otherwise than the terminals draw it,
 id = "resize-document-repaint"
 kind = "defect"
 owner = "V1-LONGTURN"
-scenarios = ["p5-ctrlo-wider-inline-fam", "h1-resize"]
-snaps = ["resized", "small", "large"]
+scenarios = ["p5-ctrlo-wider-inline-fam", "h1-resize", "p5-transcript-question", "question-markdown", "question-tall"]
+snaps = ["resized", "small", "large", "narrow", "panel-60", "panel-120", "one-line", "answered", "short*", "back"]
 whole_snap = true
 xfx = ["src/tui/shell.rs:17680"]
 fx = ["src/ui/resize_runtime.zig:766-767@c1db9191"]
@@ -1589,34 +1480,35 @@ xfx_row = '^  X{23} \S+ · |^┃ full detail · ctrl\+o close · '
 why = "Ctrl+O closes with one line of keys, starts with what the session loaded and has one row per model call with its time and tokens. xfx heads each entry with a full date and has no row for a call."
 
 [[cause]]
-id = "v21-tool-rows"
+id = "v21-call-page"
 kind = "unit"
-owner = "V1-ROWS"
-scenarios = ["*"]
-snaps = ["*"]
-fx_row = '^[●├└] \S|^  (?:Explored|Ran|\d+ files? changed) .*<wall> \(↑'
-xfx_row = '^● \d+ tool calls? · |^[├└] \S|^  <wall> \(↑'
-why = "The tool rows say what was done (`Edited files, ran commands, read files ✗`), name a pending call, put calls of one kind on one row and quote a failure in a few words, and the turn's last line says what changed. xfx counts the calls."
+owner = "V1-CALLS"
+scenarios = ["fulltranscript", "p5-call-row-safe", "p5-mcp-live", "p5-toolgroup-ctrlo", "p5-transcript-tools", "read-failures", "resume-tools", "search-roots", "toolrows"]
+snaps = ["full*", "*ctrl-o*", "ctrlo"]
+fx_row = '^[●▪] \S|^    \S|^  │ '
+xfx_row = '^[●▪│] |^  │ |^  <wall> \(↑'
+why = "What Ctrl+O has under a call's line: fx sets its arguments, its time and its result four columns in with no rail, writes a failed edit's whole answer on the line itself, and lists a call the model has only named (`Preparing to read a.txt`). xfx has a rail and no time there, says the row's few words on the line with the whole answer under it, and lists a call once it begins. The lines themselves read the same, so where a page holds different ones it starts at another row."
 
 [[cause]]
-id = "v21-activity-word"
-kind = "unit"
-owner = "V1-ROWS"
-scenarios = ["*"]
+id = "v21-call-row-spelled"
+kind = "decision"
+owner = "V1-QA: renew or drop the approvals of v0.0.16 (CALLROW-SAFE), which lapsed on 2026-12-04"
+scenarios = ["p5-call-row-safe"]
 snaps = ["*"]
-fx_row = '^[~ ] (?:Working|Thinking|Generating|Running)\b'
-xfx_row = '^[~ ] (?:Working|Thinking|Generating|Running)\b'
-why = "The activity row says `Working` until the model reasons, writes or calls a tool, and keeps `Running` over the step after a tool. xfx says `Thinking` and `Generating`."
+fx_row = '^[●├└] (?:Matched|Couldn.t read) '
+xfx_row = '^[●├└] (?:Matched|Couldn.t read) '
+why = "xfx names every control character of a pattern or a path in its row (`p\\x1b[2Jq\\x09r`), as both products do in a command's. fx drops an escape and a tab there without a word and ends the row at a carriage return. It was approved for v0.0.16 (`call-row-raw-argument`), and an approval does not carry to a new pin."
 
 [[cause]]
-id = "v21-resume-line"
-kind = "unit"
-owner = "V1-START"
-scenarios = ["*"]
+id = "v21-mcp-tool-names"
+kind = "scenario"
+owner = "V1-QA: a script that calls MCP tools as v0.0.21 names them"
+scenarios = ["p5-mcp-live", "p5-mcp-turn"]
 snaps = ["*"]
-fx_row = '^Resume this session with:$|^xfx --resume <session-id>$'
-xfx_row = '^Continue session with: xfx --resume '
-why = "fx leaves the resume command on a row of its own under `Resume this session with:`. xfx puts both on one row."
+fx_row = '^[●├└] .*(?:calls? failed|Couldn.t (?:run capability_search|use (?:Web|Fixture) to echo))|^  it failed\.$|^  <wall> \(↑'
+xfx_row = '^[●├└] .*(?:[Uu]s(?:ed|ing) (?:an )?MCP tools?|[Ss]earched skills and tools|(?:Us(?:ed|ing)|Cancelled using|Couldn.t use) (?:Web|Fixture) to echo)|^▪ Cancelled using Web to echo · |^  <wall> \(↑'
+why = "The scripted model calls `capability_search` and then `mcp_web_echo`, which xfx has. fx v0.0.21 reaches both through `toolbox`, so on fx every one of these calls fails and the turn it would have waited on ends."
+fix = "give fx a script of its own, with `toolbox` calls for the same server and tool"
 
 [[cause]]
 id = "v21-label-colour"

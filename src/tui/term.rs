@@ -19,22 +19,22 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use std::thread::ThreadId;
 
-use super::deliver::{Emit, RawTty, Sink};
+use std::time::{Duration, Instant};
+
+use super::deliver::{has_room, Emit, RawTty, Sink};
 
 use rustix::termios::{
-    tcgetattr, tcgetwinsize, tcsetattr, ControlModes, InputModes, LocalModes, OptionalActions,
-    SpecialCodeIndex, Termios, Winsize,
+    tcflush, tcgetattr, tcgetpgrp, tcgetwinsize, tcsetattr, ControlModes, InputModes, LocalModes,
+    OptionalActions, QueueSelector, SpecialCodeIndex, Termios, Winsize,
 };
 
 /// The modes the TUI turns on when it takes the terminal.
 ///
 /// modifyOtherKeys, the kitty keyboard push, bracketed paste, autowrap off
 /// (`terminal.zig:4-13`), the theme-change subscription, and
-/// `XTWINOPS 22 ; 2` -- the push of the terminal's own **window title** onto its
-/// title stack, so the one the band sets (`OSC 2`, `super::frame::title`) is
-/// borrowed rather than taken. The window title only, rather than the icon name
-/// with it, because that is the only one xfx sets: a push that claimed more than
-/// the pop gives back is a stack entry left behind on every exit.
+/// `XTWINOPS 22 ; 0` -- the push of the terminal's own **titles**, the window's
+/// and the icon's, onto its title stack, so the one the band sets for both
+/// (`OSC 0`, `super::frame::title`) is borrowed rather than taken.
 ///
 /// `?2031h` is the subscription upstream's live theme monitor runs on
 /// (`theme_monitor.zig`): a terminal that has it reports `CSI ? 997 ; N n` when
@@ -53,18 +53,22 @@ use rustix::termios::{
 ///
 /// Mouse reporting is deliberately absent: the wheel stays the terminal's own
 /// scrollback (`terminal.zig:135-142`).
-pub(crate) const MODE_SET: &str = "\x1b[>4;2m\x1b[>1u\x1b[?2004h\x1b[?7l\x1b[?2031h\x1b[22;2t";
+pub(crate) const MODE_SET: &str = "\x1b[>4;2m\x1b[>1u\x1b[?2004h\x1b[?7l\x1b[?2031h\x1b[22;0t";
 
 /// The same, without the kitty keyboard push, which breaks key input under
 /// tmux (`terminal.zig:29-34`).
-pub(crate) const MODE_SET_TMUX: &str = "\x1b[>4;2m\x1b[?2004h\x1b[?7l\x1b[?2031h\x1b[22;2t";
+pub(crate) const MODE_SET_TMUX: &str = "\x1b[>4;2m\x1b[?2004h\x1b[?7l\x1b[?2031h\x1b[22;0t";
+
+/// The two modes a session sets again while it runs
+/// (`super::event_loop`'s `rearm_modes`).
+pub(crate) const MODE_REARM: &str = "\x1b[?2004h\x1b[?2031h";
 
 /// The normal exit's restore sequence, with **no** `1049l`: the main surface
 /// was never on the alternate screen (`app_lifecycle.zig:39-41`).
 ///
 /// It opens by **clearing** the window title -- upstream's exit
-/// (`TerminalTitle.clear`, `ESC ] 2 ; BEL`, pinned at `render.zig:780-792`;
-/// observed as an empty `pane_title` after `/quit`) -- and then pops the one
+/// (`terminal_title_clear_sequence`, `render.zig:886@v0.0.21`; observed as an
+/// empty `pane_title` after `/quit`) -- and then pops the one
 /// it pushed. On a terminal with a title stack the pop gives the user's own
 /// title back and the clear is overwritten by it; on one without, the pop is
 /// ignored and the clear is what keeps the window from naming a session that
@@ -95,22 +99,22 @@ pub(crate) const MODE_SET_TMUX: &str = "\x1b[>4;2m\x1b[?2004h\x1b[?7l\x1b[?2031h
 /// test holds each to the constant. The restore check requires it
 /// ([`check_restore`]'s `clears_status`).
 pub(crate) const RESTORE: &str =
-    "\x1b[?2026l\x1b]2;\x07\x1b[23;2t\x1b[>4;0m\x1b[<u\x1b[?2004l\x1b]7501;state=clear\x1b\\\x1b[?2031l\x1b[?7h\x1b[?25h";
+    "\x1b[?2026l\x1b]0;\x1b\\\x1b[23;0t\x1b[>4;0m\x1b[<u\x1b[?2004l\x1b]7501;state=clear\x1b\\\x1b[?2031l\x1b[?7h\x1b[?25h";
 
 /// The same for tmux, which was never given the push to pop.
 pub(crate) const RESTORE_TMUX: &str =
-    "\x1b[?2026l\x1b]2;\x07\x1b[23;2t\x1b[>4;0m\x1b[?2004l\x1b]7501;state=clear\x1b\\\x1b[?2031l\x1b[?7h\x1b[?25h";
+    "\x1b[?2026l\x1b]0;\x1b\\\x1b[23;0t\x1b[>4;0m\x1b[?2004l\x1b]7501;state=clear\x1b\\\x1b[?2031l\x1b[?7h\x1b[?25h";
 
 /// The restore sequence for an exit that is *not* the planned one, which leads
 /// with `1049l` defensively: a crash may have happened while a surface xfx does
 /// not own was on screen (`app_lifecycle.zig:36-38`). Behind `?2026l`, in
 /// upstream's order (`app_lifecycle.zig:41`, pinned by `:2280-2282`).
 pub(crate) const ABNORMAL_RESTORE: &str =
-    "\x1b[?2026l\x1b[?1049l\x1b[23;2t\x1b[>4;0m\x1b[<u\x1b[?2004l\x1b]7501;state=clear\x1b\\\x1b[?2031l\x1b[?7h\x1b[?25h";
+    "\x1b[?2026l\x1b[?1049l\x1b[23;0t\x1b[>4;0m\x1b[<u\x1b[?2004l\x1b]7501;state=clear\x1b\\\x1b[?2031l\x1b[?7h\x1b[?25h";
 
 /// The abnormal restore for tmux.
 pub(crate) const ABNORMAL_RESTORE_TMUX: &str =
-    "\x1b[?2026l\x1b[?1049l\x1b[23;2t\x1b[>4;0m\x1b[?2004l\x1b]7501;state=clear\x1b\\\x1b[?2031l\x1b[?7h\x1b[?25h";
+    "\x1b[?2026l\x1b[?1049l\x1b[23;0t\x1b[>4;0m\x1b[?2004l\x1b]7501;state=clear\x1b\\\x1b[?2031l\x1b[?7h\x1b[?25h";
 
 // **The build refuses a restore that lost its clear**, or moved it from behind
 // `?2004l`: the four literals above cannot be concatenated from
@@ -222,7 +226,7 @@ pub(crate) fn raw_from(saved: &Termios) -> Termios {
 /// without a trace. Kept, those bytes are the first the composer reads, as a
 /// keyboard's are; a line the cooked terminal already ended reaches it as the
 /// line feed the line discipline made of its Return. The way **out**
-/// ([`restore_attrs`]) still flushes, as upstream's `disableRawMode` does
+/// ([`restore_attrs`]) still drops them, as upstream's `disableRawMode` does
 /// (`:135`): what was typed at xfx is not the shell's next command.
 pub(crate) fn enter_raw(fd: BorrowedFd<'_>, saved: &Termios) -> io::Result<()> {
     tcsetattr(fd, OptionalActions::Now, &raw_from(saved)).map_err(io::Error::from)
@@ -261,31 +265,136 @@ pub(crate) fn ui_thread() -> Option<ThreadId> {
 /// The single place the line discipline is restored, so "the restore targets
 /// the input descriptor" is one fact in one function rather than a convention
 /// each exit path has to remember.
+///
+/// **The mode is set at once and what was typed is dropped**, in two calls and
+/// not as `TCSAFLUSH`, which does both but first waits for the terminal to
+/// take the output. A macOS pty queues output, so on a terminal that read
+/// nothing every way out of xfx waited there (upstream's `setTerminalMode`,
+/// `src/core/shared/io.zig:2320-2334@v0.0.21`). What is queued stays queued.
+/// In this order, because on macOS a mode set at once also marks the unread
+/// keys as still to be read again (`PENDIN`), a bit the terminal did not have
+/// before, and the drop takes the mark with the keys.
 fn restore_attrs(owned: &Owned) -> io::Result<()> {
     // SAFETY: the fd is the one this process captured at entry; `borrow_raw`
     // does not take ownership and the descriptor outlives the call.
     let fd = unsafe { BorrowedFd::borrow_raw(owned.input) };
-    tcsetattr(fd, OptionalActions::Flush, &owned.termios).map_err(io::Error::from)
+    let set = tcsetattr(fd, OptionalActions::Now, &owned.termios);
+    // A terminal that will not drop its input has gone, which `set` says.
+    let _ = tcflush(fd, QueueSelector::IFlush);
+    set.map_err(io::Error::from)
 }
 
-/// The restore pair, from a context that may allocate nothing.
+/// How long an end waits, at each of its two waits, for a terminal that takes
+/// nothing: long enough for one that is only behind, and well inside the two
+/// seconds a signal has to end the process ([`super::signals`]'s limit on the
+/// whole of it).
+const PATIENCE: Duration = Duration::from_millis(300);
+
+/// The restore pair, from a context that may allocate nothing, and whether its
+/// bytes went out.
 ///
 /// Escape bytes restore *screen* state and go to the output descriptor; only
 /// `tcsetattr` restores the line discipline, on the input descriptor, and POSIX
-/// lists it among the async-signal-safe functions. Both return values are
-/// ignored on purpose: there is no one left to report to.
+/// lists it among the async-signal-safe functions. There is no one left to
+/// report a failure of either to.
+///
+/// **Nothing here waits on a terminal that reads nothing.** The line
+/// discipline goes first, since it needs no room. The bytes need some: a
+/// terminal with none is given [`PATIENCE`], and then what it was owed -- a
+/// frame of a session that is ending or stopping -- is thrown away for them.
+///
+/// **And nothing at all is done from the background.** A job its shell stopped
+/// gave the terminal back when it stopped, and the shell has it now; setting
+/// its mode from there is answered with `SIGTTOU`, which stopped a job in the
+/// very handler that `kill` had woken it to die in.
 // Called from the signal handlers and from the panic hook. It is written here
 // because it is the half of the restore contract that reads what `adopt`
 // recorded, and the two belong to one another.
-pub(crate) fn restore_pair() {
-    let Some(owned) = OWNED.get() else { return };
-    let bytes = abnormal_restore(TMUX.load(Ordering::Acquire)).as_bytes();
-    // SAFETY: `write` is async-signal-safe, the fd was recorded at entry and is
-    // owned by the process for its whole life, and the buffer is 'static.
-    unsafe {
-        libc::write(owned.output, bytes.as_ptr().cast(), bytes.len());
+pub(crate) fn restore_pair() -> bool {
+    OWNED
+        .get()
+        .is_some_and(|owned| restore_pair_over(owned, TMUX.load(Ordering::Acquire)))
+}
+
+fn restore_pair_over(owned: &Owned, tmux: bool) -> bool {
+    if in_the_background(owned) {
+        return false;
     }
     let _ = restore_attrs(owned);
+    make_room(owned);
+    let bytes = abnormal_restore(tmux).as_bytes();
+    // SAFETY: `write` is async-signal-safe, the fd was recorded at entry and is
+    // owned by the process for its whole life, and the buffer is 'static.
+    let took = unsafe { libc::write(owned.output, bytes.as_ptr().cast(), bytes.len()) };
+    usize::try_from(took) == Ok(bytes.len())
+}
+
+/// Whether another process group has the terminal. A terminal that is not
+/// this process's controlling one has no groups to ask about, and is ours.
+fn in_the_background(owned: &Owned) -> bool {
+    // SAFETY: as in [`restore_attrs`].
+    let fd = unsafe { BorrowedFd::borrow_raw(owned.input) };
+    tcgetpgrp(fd).is_ok_and(|group| group != rustix::process::getpgrp())
+}
+
+/// Leaves the terminal with room for a restore, which is smaller than what it
+/// queues.
+fn make_room(owned: &Owned) {
+    if !has_room(owned.output, PATIENCE) {
+        discard_output(owned);
+    }
+}
+
+/// Throws away what the terminal has not taken yet.
+fn discard_output(owned: &Owned) {
+    // SAFETY: the fd is the one this process writes its screen to, and it
+    // outlives the call; `borrow_raw` takes no ownership.
+    let fd = unsafe { BorrowedFd::borrow_raw(owned.output) };
+    let _ = tcflush(fd, QueueSelector::OFlush);
+}
+
+/// Lets the process be gone when it ends: the last thing done with the
+/// terminal on every way out of a session, by a signal or not.
+///
+/// The kernel has a wait of its own. On macOS a process that **leads its
+/// session** -- one a terminal started with no shell between -- is not gone,
+/// killed or not, before the terminal took everything it wrote, and on a
+/// terminal that reads nothing that is never. So such a process gives its
+/// last bytes [`PATIENCE`] to be read, and then throws them away. For any
+/// other, and on Linux, whose pty holds nothing back (`TIOCOUTQ` is 0), they
+/// stay queued for whoever reads next.
+pub(crate) fn let_go() {
+    let Some(owned) = OWNED.get() else { return };
+    // SAFETY: neither call takes an argument that could be wrong.
+    if unsafe { libc::getsid(0) != libc::getpid() } {
+        return;
+    }
+    let deadline = Instant::now() + PATIENCE;
+    while unread_output(owned) > 0 {
+        if Instant::now() >= deadline {
+            return discard_output(owned);
+        }
+        let mut pause = libc::timeval {
+            tv_sec: 0,
+            tv_usec: 5_000,
+        };
+        let none = std::ptr::null_mut();
+        // SAFETY: a `select` on nothing is a sleep a signal handler may take.
+        unsafe { libc::select(0, none, none, none, &mut pause) };
+    }
+}
+
+/// How much output the terminal has not taken; 0 for one that will not say.
+fn unread_output(owned: &Owned) -> libc::c_int {
+    let mut unread = 0;
+    // SAFETY: the fd is as in [`discard_output`], and `unread` is the integer
+    // this request fills.
+    let asked = unsafe { libc::ioctl(owned.output, libc::TIOCOUTQ, &mut unread) };
+    if asked == 0 {
+        unread
+    } else {
+        0
+    }
 }
 
 /// The bytes a panic and both death signals write, whichever plane was on the
@@ -353,6 +462,7 @@ pub(crate) fn shutdown(
     // writer cannot say how much of a vector the terminal took -- and on the
     // exit, that number is what decides whether the cleanup below may be
     // written at all.
+    make_room(owned);
     let mut out = RawTty::stdout();
     shutdown_with(
         &mut out,
@@ -443,9 +553,11 @@ fn shutdown_with(
     // from here.
     let took_a_prefix = matches!(screen, Err(Emit::Partial { .. }));
     let cleanup = match band_top {
-        // Leaves the transcript in scrollback and the cursor on a clean line.
+        // Leaves the cursor where the band began, on a line of its own under
+        // the transcript (`emitShutdownCleanupAndResume`,
+        // `app_lifecycle.zig:1878-1901@v0.0.21`).
         Some(top) if !took_a_prefix => {
-            let line = format!("\x1b[{top};1H\x1b[J\x1b[?25h\n");
+            let line = format!("\x1b[{top};1H\x1b[J\x1b[?25h");
             check_cleanup(&line, top, screen_size)
                 .map_err(Emit::rejected)
                 .and_then(|()| out.emit(line.as_bytes()))
@@ -488,14 +600,14 @@ fn check_restore(
                 // The seed below is a depth of one because that is what this
                 // segment is written to answer, so what is proved here is local
                 // and is exactly that: *this* vector pops once, and a restore
-                // that lost its `23;2t` is refused.
+                // that lost its `23;0t` is refused.
                 //
                 // It is **not** a claim about the stack's depth across a
                 // session. Unit A holds nothing between vectors by design, and
                 // the mode set is re-announced on every `SIGCONT`
                 // (`mod.rs`'s `resume`) -- each of which pushes again. A
                 // stop/continue pair is balanced, because the stop handler's
-                // own `ABNORMAL_RESTORE` carries a `23;2t` of its own; a
+                // own `ABNORMAL_RESTORE` carries a `23;0t` of its own; a
                 // `SIGCONT` with no stop in front of it is a separate lead for
                 // whoever takes session lifecycle on, and nothing here
                 // establishes it either way.
@@ -529,27 +641,20 @@ fn check_restore(
 ///
 /// The erase runs from the band's top row to the screen's last and **no
 /// higher**: everything above is the terminal's own document, and an `ED 2`
-/// here would take the user's session with it. The trailing linefeed scrolls
-/// exactly one row when the band began on the last row of the screen and none
-/// otherwise -- not "may scroll": a row that leaves the top of the screen is in
-/// native scrollback for good.
+/// here would take the user's session with it. Nothing scrolls.
 fn check_cleanup(bytes: &str, top: u16, (rows, columns): (u16, u16)) -> io::Result<()> {
-    let scrolled = u32::from(top >= rows);
     super::check::preflight(
         &super::check::TerminalModel::seed_foreign(rows, columns, None),
         bytes.as_bytes(),
         &super::check::Declared::new(
             super::check::Intent::Cleanup {
                 top,
-                caret: (top.saturating_add(1).min(rows), 1),
+                caret: (top, 1),
                 cursor_visible: true,
             },
             super::check::Footprint::new(
                 super::check::PlaneKind::Primary,
-                vec![
-                    super::check::Seg::Erase(top..=rows),
-                    super::check::Seg::Scroll { rows: scrolled },
-                ],
+                vec![super::check::Seg::Erase(top..=rows)],
             ),
         ),
     )?;
@@ -581,9 +686,8 @@ fn check_cleanup(bytes: &str, top: u16, (rows, columns): (u16, u16)) -> io::Resu
 /// 6n` to standard output and reads the answer off standard input -- and it can
 /// only be answered when the two are the same terminal. When they are not, the
 /// query goes to one device and nothing arrives from the other, the probe's
-/// deadline passes, and the session starts at row 1: it pushes nothing and
-/// paints over nothing. That is the correct degradation and it needs no
-/// detection, which is why this phase does not try to tell the two cases apart.
+/// deadline passes, and the session starts at the bottom of the screen. That is
+/// the correct degradation and it needs no detection, which is why this phase does not try to tell the two cases apart.
 pub(crate) fn window_size() -> (u16, u16) {
     size_or_default(tcgetwinsize(io::stdout()))
 }
@@ -836,30 +940,30 @@ mod tests {
         // comparing a constant with itself.
         assert_eq!(
             MODE_SET,
-            "\u{1b}[>4;2m\u{1b}[>1u\u{1b}[?2004h\u{1b}[?7l\u{1b}[?2031h\u{1b}[22;2t"
+            "\u{1b}[>4;2m\u{1b}[>1u\u{1b}[?2004h\u{1b}[?7l\u{1b}[?2031h\u{1b}[22;0t"
         );
         assert_eq!(
             MODE_SET_TMUX,
-            "\u{1b}[>4;2m\u{1b}[?2004h\u{1b}[?7l\u{1b}[?2031h\u{1b}[22;2t"
+            "\u{1b}[>4;2m\u{1b}[?2004h\u{1b}[?7l\u{1b}[?2031h\u{1b}[22;0t"
         );
         assert_eq!(
             RESTORE,
-            "\u{1b}[?2026l\u{1b}]2;\u{7}\u{1b}[23;2t\u{1b}[>4;0m\u{1b}[<u\u{1b}[?2004l\
+            "\u{1b}[?2026l\u{1b}]0;\u{1b}\\\u{1b}[23;0t\u{1b}[>4;0m\u{1b}[<u\u{1b}[?2004l\
              \u{1b}]7501;state=clear\u{1b}\\\u{1b}[?2031l\u{1b}[?7h\u{1b}[?25h"
         );
         assert_eq!(
             RESTORE_TMUX,
-            "\u{1b}[?2026l\u{1b}]2;\u{7}\u{1b}[23;2t\u{1b}[>4;0m\u{1b}[?2004l\
+            "\u{1b}[?2026l\u{1b}]0;\u{1b}\\\u{1b}[23;0t\u{1b}[>4;0m\u{1b}[?2004l\
              \u{1b}]7501;state=clear\u{1b}\\\u{1b}[?2031l\u{1b}[?7h\u{1b}[?25h"
         );
         assert_eq!(
             ABNORMAL_RESTORE,
-            "\u{1b}[?2026l\u{1b}[?1049l\u{1b}[23;2t\u{1b}[>4;0m\u{1b}[<u\u{1b}[?2004l\
+            "\u{1b}[?2026l\u{1b}[?1049l\u{1b}[23;0t\u{1b}[>4;0m\u{1b}[<u\u{1b}[?2004l\
              \u{1b}]7501;state=clear\u{1b}\\\u{1b}[?2031l\u{1b}[?7h\u{1b}[?25h"
         );
         assert_eq!(
             ABNORMAL_RESTORE_TMUX,
-            "\u{1b}[?2026l\u{1b}[?1049l\u{1b}[23;2t\u{1b}[>4;0m\u{1b}[?2004l\
+            "\u{1b}[?2026l\u{1b}[?1049l\u{1b}[23;0t\u{1b}[>4;0m\u{1b}[?2004l\
              \u{1b}]7501;state=clear\u{1b}\\\u{1b}[?2031l\u{1b}[?7h\u{1b}[?25h"
         );
     }
@@ -961,13 +1065,13 @@ mod tests {
         }
     }
 
-    /// `XTWINOPS 22 ; 2` and `23 ; 2`, spelled here rather than imported for the
+    /// `XTWINOPS 22 ; 0` and `23 ; 0`, spelled here rather than imported for the
     /// reason every needle in this module's tests is: a test that read the
     /// constant it is checking would pass for whatever the module declared.
-    const PUSH_TITLE: &str = "\u{1b}[22;2t";
-    const POP_TITLE: &str = "\u{1b}[23;2t";
-    /// `OSC 2` with nothing in it: upstream's exit (`render.zig:780-792`).
-    const CLEAR_TITLE: &str = "\u{1b}]2;\u{7}";
+    const PUSH_TITLE: &str = "\u{1b}[22;0t";
+    const POP_TITLE: &str = "\u{1b}[23;0t";
+    /// `OSC 0` with nothing in it: upstream's exit (`render.zig:886@v0.0.21`).
+    const CLEAR_TITLE: &str = "\u{1b}]0;\u{1b}\\";
 
     #[test]
     fn every_session_pushes_the_terminals_title_once_and_pops_it_once() {
@@ -1122,6 +1226,33 @@ mod tests {
             output_before,
             "the restore was stamped onto the output terminal"
         );
+    }
+
+    /// `TCSAFLUSH` waits for the terminal to take the output before it sets
+    /// anything, and a terminal that reads nothing held an exit there for as
+    /// long as it read nothing (macOS, whose pty queues output).
+    #[test]
+    fn the_mode_goes_back_and_unread_keys_are_dropped_while_output_waits() {
+        let (master, slave) = open_pty();
+        let saved = tcgetattr(&slave).expect("read the terminal");
+        enter_raw(slave.as_fd(), &saved).expect("enter raw mode");
+        rustix::io::write(&slave, &[b'x'; 200]).expect("output nobody reads");
+        rustix::io::write(&master, b"rm -rf typed at xfx\n").expect("type");
+
+        let owned = owned_over(&slave, &slave, saved.clone());
+        let (done, told) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(restore_attrs(&owned)));
+        let restored = told.recv_timeout(std::time::Duration::from_secs(10));
+        // Read whatever came of it, so a restore still waiting ends here.
+        let mut unread = [0u8; 256];
+        let took = rustix::io::read(&master, &mut unread).expect("the output");
+        restored
+            .expect("the restore waited for the terminal to read")
+            .expect("restore");
+
+        assert_eq!(took, 200, "the restore threw output away");
+        assert_eq!(live(slave.as_fd()), words(&saved));
+        assert_eq!(rustix::io::ioctl_fionread(&slave).expect("unread keys"), 0);
     }
 
     #[test]
@@ -1306,7 +1437,7 @@ mod tests {
 
         assert_eq!(
             String::from_utf8_lossy(&screen.written),
-            format!("{RESTORE}\u{1b}[21;1H\u{1b}[J\u{1b}[?25h\n"),
+            format!("{RESTORE}\u{1b}[21;1H\u{1b}[J\u{1b}[?25h"),
             "the exit withheld a segment because of a failure that was not its own"
         );
         assert_eq!(
@@ -1368,7 +1499,7 @@ mod tests {
 
         assert_eq!(
             String::from_utf8_lossy(&screen.written),
-            "\u{1b}[21;1H\u{1b}[J\u{1b}[?25h\n",
+            "\u{1b}[21;1H\u{1b}[J\u{1b}[?25h",
             "the cleanup line was skipped for a restore the screen never took"
         );
         assert_eq!(
@@ -1417,7 +1548,7 @@ mod tests {
         shutdown_with(&mut screen, &owned, false, Some(21), false, (24, 80)).expect("shut down");
         let text = String::from_utf8(screen).expect("the screen bytes are utf-8");
 
-        assert_eq!(text, format!("{RESTORE}\u{1b}[21;1H\u{1b}[J\u{1b}[?25h\n"));
+        assert_eq!(text, format!("{RESTORE}\u{1b}[21;1H\u{1b}[J\u{1b}[?25h"));
     }
 
     #[test]
@@ -1467,7 +1598,7 @@ mod tests {
         );
         assert_eq!(
             text,
-            format!("\u{1b}[?1049l{RESTORE}\u{1b}[22;1H\u{1b}[J\u{1b}[?25h\n"),
+            format!("\u{1b}[?1049l{RESTORE}\u{1b}[22;1H\u{1b}[J\u{1b}[?25h"),
             "the exit wrote something other than the leave and the ordinary restore"
         );
         assert_eq!(
@@ -1756,14 +1887,14 @@ mod tests {
         // does not stand in for it: without the pop the window is left with
         // an empty title rather than the user's, and the check says so -- the
         // first thing it finds wrong is the title, ahead of the stack's depth.
-        let damaged = RESTORE.replace("\u{1b}[23;2t", "");
+        let damaged = RESTORE.replace("\u{1b}[23;0t", "");
         let refused = check_restore(&damaged, false, false, (24, 80))
             .expect_err("a restore that kept the title it borrowed");
         assert!(
             refused.to_string().contains("title"),
             "the refusal did not name the title: {refused}"
         );
-        let unpopped = damaged.replace("\u{1b}]2;\u{7}", "");
+        let unpopped = damaged.replace("\u{1b}]0;\u{1b}\\", "");
         let refused = check_restore(&unpopped, false, false, (24, 80))
             .expect_err("a restore that neither cleared nor popped");
         assert!(
@@ -1788,28 +1919,25 @@ mod tests {
         // `ED 0` erases from the caret down; an `ED 2` would take the whole
         // screen, and everything above the band's top row is the terminal's own
         // document -- answers the user is still reading.
-        let refused = check_cleanup("\u{1b}[21;1H\u{1b}[2J\u{1b}[?25h\n", 21, (24, 80))
+        let refused = check_cleanup("\u{1b}[21;1H\u{1b}[2J\u{1b}[?25h", 21, (24, 80))
             .expect_err("an exit that erased the document");
         assert!(
             refused.to_string().contains("outside the footprint"),
             "the refusal did not name the footprint: {refused}"
         );
-        check_cleanup("\u{1b}[21;1H\u{1b}[J\u{1b}[?25h\n", 21, (24, 80))
+        check_cleanup("\u{1b}[21;1H\u{1b}[J\u{1b}[?25h", 21, (24, 80))
             .expect("the cleanup line as it stands");
     }
 
     #[test]
-    fn the_cleanup_lines_last_linefeed_scrolls_exactly_when_the_band_began_on_the_last_row() {
-        // From the bottom row the trailing linefeed scrolls the screen by one
-        // and the caret stays where it is; from anywhere else it walks the
-        // caret down and moves nothing. Both are asserted, because a scroll
-        // nobody declared puts a document row into native scrollback for good.
-        check_cleanup("\u{1b}[24;1H\u{1b}[J\u{1b}[?25h\n", 24, (24, 80))
-            .expect("a band that began on the last row");
-        check_cleanup("\u{1b}[21;1H\u{1b}[J\u{1b}[?25h\n", 21, (24, 80))
-            .expect("a band that began above it");
-        // And a second linefeed -- one scroll too many from the bottom row.
-        assert!(check_cleanup("\u{1b}[24;1H\u{1b}[J\u{1b}[?25h\n\n", 24, (24, 80)).is_err());
+    fn the_cleanup_line_scrolls_nothing() {
+        // The way back goes on the row the band began on, as fx's does, and a
+        // row that scrolls away is in the terminal's scrollback for good.
+        for top in [21, 24] {
+            let line = format!("\u{1b}[{top};1H\u{1b}[J\u{1b}[?25h");
+            check_cleanup(&line, top, (24, 80)).expect("the cleanup line as it stands");
+            assert!(check_cleanup(&format!("{line}\n"), top, (24, 80)).is_err());
+        }
     }
 
     #[test]
@@ -1838,7 +1966,7 @@ mod tests {
 
     #[test]
     fn a_cleanup_line_that_erased_the_scrollback_is_refused() {
-        let damaged = "\u{1b}[21;1H\u{1b}[J\u{1b}[3J\u{1b}[?25h\n";
+        let damaged = "\u{1b}[21;1H\u{1b}[J\u{1b}[3J\u{1b}[?25h";
         assert!(check_cleanup(damaged, 21, (24, 80)).is_err());
     }
 
@@ -1868,11 +1996,11 @@ mod tests {
 
         let text = String::from_utf8(screen).expect("the screen bytes are utf-8");
         assert!(
-            !text.contains("\u{1b}[23;2t"),
+            !text.contains("\u{1b}[23;0t"),
             "the refused restore segment was written anyway: {text:?}"
         );
         assert_eq!(
-            text, "\u{1b}[21;1H\u{1b}[J\u{1b}[?25h\n",
+            text, "\u{1b}[21;1H\u{1b}[J\u{1b}[?25h",
             "the second segment was skipped because the first was refused"
         );
         assert!(

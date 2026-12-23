@@ -64,21 +64,24 @@ use super::instructions::Context;
 use super::steering::Steering;
 use super::tokens::{self, Progress, Streamed};
 use crate::gateway::protocol::{
-    Completion, CompletionRequest, ContentPart, FinishReason, Message, ResultStatus, ToolChoice,
+    Completion, CompletionRequest, ContentPart, FinishReason, Message, ResultStatus, ToolCall,
+    ToolChoice, MALFORMED_CALL,
 };
 use crate::gateway::{DeltaSink, Provider, ProviderError};
 use crate::goal::Status;
-use crate::output::{Event, EventSink, Resend};
+use crate::output::{Answers, Event, EventSink, Resend};
+use crate::session::store::left;
 use crate::session::{
-    CancellationOrigin, LineCounts, RecordedChange, RecordedToolCall, SessionEvent, SteerSource,
-    TerminalReason, ToolEnding, TurnConclusion,
+    CancellationOrigin, CountedRequest, LineCounts, RecordedChange, RecordedToolCall, SessionEvent,
+    SteerSource, TerminalReason, ToolEnding, TurnConclusion,
 };
+use crate::tools::question::ASK_USER_QUESTION;
 use crate::tools::{Outcome, Registry};
 use crate::workspace::ProjectContext;
 
 use super::types::{
     NoJournal, StepCheck, StepCompaction, StepCompactor, TurnError, TurnJournal, TurnOutcome,
-    TurnRequest, MAX_CUT_REPLIES,
+    TurnRequest, MAX_CUT_REPLIES, MAX_MALFORMED_FEEDBACKS,
 };
 
 /// What the model is told of a call its output limit cut: the first line, which
@@ -87,6 +90,54 @@ use super::types::{
 const CUT_CALL: &str = "the reply reached its output limit before this call was complete, so xfx \
      did not run it\nContinue the task in smaller steps: at most one or two edits per reply, and \
      split a large file or change across several calls.";
+
+/// What the model is told when its reply had no text and no tool call
+/// (`empty_reply_nudge_prompt`, `orchestrator.zig:123` at v0.0.21).
+const EMPTY_REPLY_NUDGE: &str = "Your last reply had no text and no tool call. Continue the task: \
+     call the next tool you need, or give your final answer.";
+
+/// What is said of a reply with nothing in it, and what happens next: the model
+/// is asked again, or the next step is the person's (`emptyReplyNotice`,
+/// `orchestrator.zig:153` at v0.0.21).
+fn empty_reply(completion: &Completion, asking: bool) -> String {
+    let why = match &completion.provider_detail {
+        Some(word) => format!("provider reason: {word}"),
+        None => format!("finish reason: {}", completion.finish_reason.label()),
+    };
+    let next = match asking {
+        true => "Asking it to continue.",
+        false => "Continue with a follow-up prompt if needed.",
+    };
+    format!("The model stopped without a reply ({why}). {next}")
+}
+
+/// What is said when the model is asked again after a call that could not be
+/// read (`malformed_tool_call_retry_notice`, `orchestrator.zig:197` at v0.0.21).
+const MALFORMED_CALL_REMARK: &str = "The model's tool call could not be read (provider reason: \
+     MALFORMED_FUNCTION_CALL). Asking it to try again.";
+
+/// What the model is told of a call the provider could not read, the `times`-th
+/// in a row (`malformedToolCallFeedback`, `orchestrator.zig:184` at v0.0.21). A
+/// tool the provider made up is not named.
+fn malformed_feedback(completion: &Completion, times: u32) -> String {
+    let mut known = completion.tool_calls.iter();
+    let to = known
+        .find(|call| Registry::builtin().spec(&call.name).is_some())
+        .map_or_else(String::new, |call| format!(" to {}", call.name));
+    if times <= 1 {
+        format!(
+            "Your last tool call{to} could not be read: the provider reported {MALFORMED_CALL}, \
+             and xfx did not run it. Call the tool again with arguments that are valid JSON and \
+             match its schema, or answer in text."
+        )
+    } else {
+        format!(
+            "Your tool call{to} could not be read again ({MALFORMED_CALL}), and xfx did not run \
+             it. Long or deeply nested arguments often cause this: make smaller calls with short \
+             arguments, such as writing a large file in several steps, or answer in text."
+        )
+    }
+}
 
 /// The seconds a request waits before it is sent again, the last for every wait
 /// after it (`backoff_ms`, `vercel-labs/fx@v0.0.21
@@ -428,15 +479,17 @@ pub struct TurnMachine {
     /// The request the next step sends, as the compactor was shown it, for
     /// the provider's count of it ([`StepCompactor::answered`]).
     measured: Option<crate::agent::compact::RequestCost>,
+    /// The last of those the provider counted, for the log to keep
+    /// ([`SessionEvent::UsageRecorded`]'s `counted`).
+    counted: Option<CountedRequest>,
     /// The sentence a stopped compaction stopped the turn with
     /// ([`StepCompactor::stopped`]).
     compaction_stop: Option<String>,
     /// A compaction ran in this turn.
     compacted_in_turn: bool,
-    /// Every assistant fragment this turn delivered, concatenated. A turn that
-    /// spans several steps answers with all of them, because that is what the
-    /// user watched arrive.
-    output: String,
+    /// Every answer this turn delivered. A turn that spans several steps answers
+    /// with all of them, because that is what the user watched arrive.
+    output: Answers,
     /// The text a step delivered before it failed, when one did.
     ///
     /// Recorded as the turn's last assistant step when the turn ends on that
@@ -454,6 +507,8 @@ pub struct TurnMachine {
     answered: bool,
     /// The log holds the turn's beginning already ([`Self::going_on`]).
     opened: bool,
+    /// The calls its process left without a result ([`Left::stopped`]).
+    unanswered: Vec<ToolCall>,
     /// What the person sends into the turn while it runs, when the caller
     /// lets them ([`Self::with_steering`]).
     steering: Option<Steering>,
@@ -489,17 +544,47 @@ pub struct TurnMachine {
     compactor: Option<Compactor>,
 }
 
-/// A turn whose model was changed before the model had answered anything in it:
-/// what was asked, what the person said since, and what of an answer they have
-/// read. No step of it completed, so no provider's own blocks are in it.
+/// A turn to go on with that the log has already opened: what was asked, what
+/// the person said since, and what of an answer they have read.
+///
+/// One whose model was changed before the model had answered anything in it, so
+/// no step of it completed and no provider's own blocks are in it. Or one its
+/// process left at a question ([`Self::stopped`]).
 #[derive(Debug)]
 pub struct Left {
     user: Message,
     suffix: Vec<Message>,
+    suffix_start: usize,
+    exchange_ends: Vec<usize>,
+    unanswered: Vec<ToolCall>,
     partial: String,
-    output: String,
+    output: Answers,
     spent: bool,
     written: u64,
+}
+
+impl Left {
+    /// A turn its process left ([`crate::session::store::left`]).
+    pub(crate) fn stopped(turn: crate::session::store::left::StoppedTurn) -> Self {
+        let owed = turn.unanswered.into_iter();
+        Self {
+            user: turn.user,
+            suffix: turn.suffix,
+            suffix_start: turn.suffix_start,
+            exchange_ends: turn.exchange_ends,
+            unanswered: owed
+                .map(|call| ToolCall {
+                    id: call.id,
+                    name: call.name,
+                    input: call.input,
+                })
+                .collect(),
+            partial: String::new(),
+            output: Answers::default(),
+            spent: false,
+            written: 0,
+        }
+    }
 }
 
 /// The finish reason a turn a compaction ended is concluded with: upstream's
@@ -642,7 +727,8 @@ impl TurnMachine {
             .mcp()
             .map(|link| crate::mcp::catalog::servers_block(&link.runtime))
             .unwrap_or_default();
-        let history = request.history.clone();
+        // Moved, for a long conversation is megabytes.
+        let history = std::mem::take(&mut request.history);
         let user = user_message(&request, None);
         let tools = Registry::builtin().advertisement_for(&request.tools);
         let base = super::instructions::base(request.tools.bash_only() && !tools.is_empty());
@@ -662,14 +748,16 @@ impl TurnMachine {
             suffix_start: 0,
             exchange_ends: Vec::new(),
             measured: None,
+            counted: None,
             compaction_stop: None,
             compacted_in_turn: false,
-            output: String::new(),
+            output: Answers::default(),
             partial: String::new(),
             resends: Resends::default(),
             joined: false,
             answered: false,
             opened: false,
+            unanswered: Vec::new(),
             steering: None,
             steps: 0,
             finalized: false,
@@ -696,11 +784,15 @@ impl TurnMachine {
         self
     }
 
-    /// The same turn, as it was when its model was changed: the log holds its
+    /// The same turn, as it was when it was left: the log holds its
     /// beginning, so nothing opens it again.
     pub fn going_on(mut self, left: Left) -> Self {
         self.user = left.user;
         self.suffix = left.suffix;
+        self.compacted_in_turn = left.suffix_start > 0;
+        self.suffix_start = left.suffix_start;
+        self.exchange_ends = left.exchange_ends;
+        self.unanswered = left.unanswered;
         self.partial = left.partial;
         self.output = left.output;
         self.spent = left.spent;
@@ -714,6 +806,9 @@ impl TurnMachine {
         Left {
             user: self.user,
             suffix: self.suffix,
+            suffix_start: self.suffix_start,
+            exchange_ends: self.exchange_ends,
+            unanswered: self.unanswered,
             partial: self.partial,
             output: self.output,
             spent: self.spent,
@@ -943,6 +1038,7 @@ impl TurnMachine {
                 input_tokens,
                 output_tokens,
                 turn_output_tokens: Some(self.written),
+                counted: self.counted.take(),
             });
         }
 
@@ -1034,6 +1130,11 @@ impl TurnMachine {
         let mut checked = start == Start::Checked;
         // Replies in a row that stopped at the output limit.
         let mut cut_replies = 0;
+        // Replies in a row whose call the provider could not read.
+        let mut malformed = 0;
+        // The last reply had nothing in it, and the model was asked again.
+        let mut nudged = false;
+        self.answer_what_was_left(events, journal).await?;
         loop {
             if self.request.cancel.is_cancelled() {
                 return Err(TurnError::Cancelled);
@@ -1092,6 +1193,13 @@ impl TurnMachine {
                         self.compactor.as_mut(),
                     ) {
                         compactor.answered(&request, input);
+                        self.counted = Some(CountedRequest {
+                            model: self.request.model.clone(),
+                            input_tokens: input,
+                            bytes: request.bytes as u64,
+                            text_tokens: request.text_tokens as u64,
+                            images: request.images.as_ref().map(super::compact::to_hex),
+                        });
                     }
                     *completion
                 }
@@ -1110,7 +1218,7 @@ impl TurnMachine {
                         self.spent = true;
                     }
                     self.steps += 1;
-                    self.output.push_str(&partial);
+                    self.output.add(&partial);
                     self.tell_partial(partial, journal);
                     let steers = self.waiting_steers(false);
                     self.tell_steers(steers, events, journal);
@@ -1137,8 +1245,24 @@ impl TurnMachine {
                 Err(err) => return Err(err),
             };
             rebuilt = false;
+            // Its call was never run and the same request can fail the same
+            // way, so the model is told at once. The reply is no step: what it
+            // had shown is a half answer the next one replaces
+            // (`orchestrator.zig:15635-15725` at v0.0.21).
+            if completion.malformed_call() {
+                malformed += 1;
+                self.partial.clone_from(&completion.text);
+                if malformed > MAX_MALFORMED_FEEDBACKS {
+                    return Err(TurnError::ToolCallMalformed);
+                }
+                self.suffix
+                    .push(Message::user(malformed_feedback(&completion, malformed)));
+                events.remark(MALFORMED_CALL_REMARK);
+                continue;
+            }
+            malformed = 0;
             self.steps += 1;
-            self.output.push_str(&completion.text);
+            self.output.add(&completion.text);
             cut_replies = match completion.finish_reason {
                 FinishReason::Length => cut_replies + 1,
                 _ => 0,
@@ -1178,8 +1302,23 @@ impl TurnMachine {
                     });
                     let stopped = self.request.cancel.is_cancelled();
                     let follow = self.goal.is_some() && left.is_none() && !stopped;
-                    let steers = self.waiting_steers(!follow);
-                    if follow || !steers.is_empty() {
+                    // Nothing was said, and nothing cut it: the turn must not
+                    // end as if it had answered (`orchestrator.zig:16575-16680`
+                    // at v0.0.21, which writes `Done.` for a plain `stop`). A
+                    // stall for a reason of the provider's own is asked about
+                    // once; a goal asks in its own words, and counts it itself.
+                    let silent = completion.text.trim().is_empty();
+                    let empty =
+                        silent && completion.finish_reason != FinishReason::Length && !stopped;
+                    let stalled = empty
+                        && completion.finish_reason == FinishReason::Other
+                        && self.goal.is_none();
+                    let nudge =
+                        stalled && !nudged && allows_step(self.request.max_steps, self.steps);
+                    let steers = self.waiting_steers(!(follow || nudge));
+                    nudged = nudge && steers.is_empty();
+                    let goes_on = follow || nudge || !steers.is_empty();
+                    if goes_on && !(silent && completion.raw_content.is_empty()) {
                         self.suffix.push(if completion.raw_content.is_empty() {
                             Message::assistant(Some(&completion.text), Vec::new())
                         } else {
@@ -1191,17 +1330,24 @@ impl TurnMachine {
                         progress.asked();
                         continue;
                     }
+                    if empty {
+                        let said = empty_reply(&completion, goes_on);
+                        if stalled && !nudge {
+                            return Err(TurnError::EmptyReply { said });
+                        }
+                        events.remark(&said);
+                    }
+                    if nudge {
+                        self.suffix.push(Message::user(EMPTY_REPLY_NUDGE));
+                        continue;
+                    }
                     if follow {
                         self.suffix.push(Message::user(crate::goal::CONTINUE));
                         journal.record(SessionEvent::Steered {
                             text: crate::goal::CONTINUE.into(),
                             source: SteerSource::Goal,
                         });
-                        let text = crate::goal::BETWEEN_ANSWERS;
-                        events
-                            .emit(&Event::AssistantDelta { text: text.into() })
-                            .map_err(TurnError::Sink)?;
-                        self.output.push_str(text);
+                        events.answer_follows().map_err(TurnError::Sink)?;
                         continue;
                     }
                     if let (Some(goal), Some(left)) = (&mut self.goal, left) {
@@ -1222,6 +1368,7 @@ impl TurnMachine {
                 };
             }
 
+            nudged = false;
             // The model ran out of room mid-call. It is told so in place of the
             // call's result and goes on ([`Completion::settle_cut_calls`]),
             // until it has done it once too often: then nothing of the reply
@@ -1263,10 +1410,74 @@ impl TurnMachine {
         }
     }
 
+    /// Answers the calls the turn was left at ([`Left::stopped`]), before its
+    /// next request: a question by asking it again, and any other in words,
+    /// for nothing may be run twice unasked (`askStoppedQuestionsAgain`,
+    /// `orchestrator.zig`, `vercel-labs/fx` v0.0.21). A question that gets no
+    /// answer now ends the turn, so that nothing goes out by itself.
+    async fn answer_what_was_left(
+        &mut self,
+        events: &mut dyn EventSink,
+        journal: &mut dyn TurnJournal,
+    ) -> Result<(), TurnError> {
+        let calls = std::mem::take(&mut self.unanswered);
+        for (at, call) in calls.iter().enumerate() {
+            let asks = call.name == ASK_USER_QUESTION.name();
+            let result = if asks {
+                let start = Event::ToolStart {
+                    call_id: call.id.clone(),
+                    tool: call.name.clone(),
+                    shown: ASK_USER_QUESTION.shown(&call.input),
+                };
+                events.emit(&start).map_err(TurnError::Sink)?;
+                let result = Registry::builtin()
+                    .execute(call, &self.request.tools)
+                    .map_err(|err| TurnError::ToolCallUnsupported { tool: err.name })?;
+                let back = Event::ToolResult {
+                    call_id: call.id.clone(),
+                    tool: call.name.clone(),
+                    ok: result.ok,
+                    detail: result.detail.to_string(),
+                    outcome: result.outcome,
+                    changes: None,
+                    end: Default::default(),
+                };
+                events.emit(&back).map_err(TurnError::Sink)?;
+                result
+            } else {
+                crate::tools::ToolResult::failure(left::answer(at, &call.name))
+            };
+            journal.record(SessionEvent::ToolResult {
+                call_id: call.id.clone(),
+                tool: call.name.clone(),
+                ok: result.ok,
+                output: result.output.clone(),
+                ending: recorded_ending(result.outcome),
+                lines: None,
+                change: None,
+            });
+            let answered = result.ok;
+            self.suffix.push(if answered {
+                Message::tool_result_with_images(&call.id, &call.name, result.output, Vec::new())
+            } else {
+                Message::tool_ended(&call.id, &call.name, result.output, ResultStatus::Failure)
+            });
+            // As after any call: the stop it was answered with is read now.
+            yield_once().await;
+            if self.request.cancel.is_cancelled() || (asks && !answered) {
+                return Err(TurnError::Cancelled);
+            }
+        }
+        if !calls.is_empty() {
+            self.exchange_ends.push(self.suffix.len());
+        }
+        Ok(())
+    }
+
     /// The turn as `completion`, its last step, ended it.
     fn outcome(&mut self, completion: Completion) -> TurnOutcome {
         TurnOutcome {
-            output: std::mem::take(&mut self.output),
+            output: self.output.take(),
             steps: self.steps,
             usage: completion.usage,
             finish_reason: completion.finish_reason,
@@ -1438,13 +1649,13 @@ impl TurnMachine {
 
             let shown = match spec {
                 Some(spec) => self.request.tools.shown(spec, &call.input),
-                None => crate::tools::mcp::shown(&call.name),
+                None => crate::tools::mcp::shown_in(&self.request.tools, &call.name),
             };
             events
                 .emit(&Event::ToolStart {
                     call_id: call.id.clone(),
                     tool: call.name.clone(),
-                    shown,
+                    shown: shown.clone(),
                 })
                 .map_err(TurnError::Sink)?;
 
@@ -1460,6 +1671,7 @@ impl TurnMachine {
                     .clipped(&call.name, self.request.tools.limits().max_output_bytes),
             };
 
+            let watched = result.watched.as_deref();
             events
                 .emit(&Event::ToolResult {
                     call_id: call.id.clone(),
@@ -1468,6 +1680,17 @@ impl TurnMachine {
                     detail: result.detail.to_string(),
                     outcome: result.outcome,
                     changes: result.changes,
+                    end: crate::tools::row::End {
+                        reason: crate::tools::row::reason(
+                            &shown,
+                            result.ok,
+                            result.outcome,
+                            &result.output,
+                        ),
+                        file: watched
+                            .and_then(|watched| watched.file.as_ref())
+                            .map(|file| file.display().to_string()),
+                    },
                 })
                 .map_err(TurnError::Sink)?;
 
@@ -1501,7 +1724,7 @@ impl TurnMachine {
             if let Some(change) = &result.change {
                 journal.change_made(&call.id, change);
             }
-            if let Some(presented) = &result.presented {
+            if let Some(presented) = watched.and_then(|watched| watched.presented.as_deref()) {
                 journal.presented(&call.id, &call.name, presented);
             }
             // A call that failed is said as one on the wire, and one that was
@@ -1727,6 +1950,7 @@ impl TurnMachine {
     /// Takes a compaction's history, and its share of this turn's own steps.
     fn compacted(&mut self, compaction: StepCompaction) {
         self.compacted_in_turn = true;
+        self.counted = None;
         self.history = compaction.history;
         // The start of exchange `exchanges`, counted from the turn's first:
         // right after the results of the step before it, so the steers that
@@ -1757,7 +1981,7 @@ impl TurnMachine {
                 self.join_steers(events, journal);
             } else if self.steering.as_ref().is_some_and(Steering::pending) {
                 return Ok(Stepped::Steered {
-                    partial: String::new(),
+                    partial: std::mem::take(&mut self.partial),
                     sent: false,
                 });
             }
@@ -1771,6 +1995,9 @@ impl TurnMachine {
                 text: String::new(),
                 error: None,
                 streamed: Streamed::default(),
+                tools: &self.request.tools,
+                named: Vec::new(),
+                reasoned: false,
             };
             // Raced against a steer, which cuts the answer where it has got
             // to: the stream is dropped -- and its connection with it -- and
@@ -1934,7 +2161,7 @@ impl TurnMachine {
             return;
         }
         let partial = std::mem::take(&mut self.partial);
-        self.output.push_str(&partial);
+        self.output.add_half(&partial);
         self.tell_partial(partial, journal);
         self.tell_steers(steers, events, journal);
         self.joined = true;
@@ -2008,6 +2235,41 @@ struct StepDeltas<'a> {
     /// What this attempt has written, as the estimates its settlement falls
     /// back on ([`super::tokens::Streamed`]).
     streamed: Streamed,
+    /// What says what a call is shown as, before it begins.
+    tools: &'a crate::tools::ToolContext,
+    /// The file changes whose file the reader has been told.
+    named: Vec<String>,
+    /// Whether the reader knows that the model reasons.
+    reasoned: bool,
+}
+
+/// How much of a file change's arguments is looked at for its file while the
+/// model is still writing them. The path comes first where a model follows
+/// the schema, and what follows it can be megabytes.
+const PATH_WITHIN_BYTES: usize = 4 * 1024;
+
+/// The `path` of a file change, out of arguments that are not whole yet.
+fn path_so_far(so_far: &str) -> Option<String> {
+    let mut end = so_far.len().min(PATH_WITHIN_BYTES);
+    while !so_far.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut rest = so_far[..end].trim_start().strip_prefix('{')?;
+    loop {
+        let (key, after) = first_value(rest)?;
+        let (value, after) = first_value(after.trim_start().strip_prefix(':')?)?;
+        if key == "path" {
+            return value.as_str().map(str::to_string);
+        }
+        rest = after.trim_start().strip_prefix(',')?;
+    }
+}
+
+/// The JSON value `text` starts with, once it is whole, and what follows it.
+fn first_value(text: &str) -> Option<(serde_json::Value, &str)> {
+    let mut values = serde_json::Deserializer::from_str(text).into_iter();
+    let value = values.next()?.ok()?;
+    Some((value, &text[values.byte_offset()..]))
 }
 
 impl StepDeltas<'_> {
@@ -2053,6 +2315,37 @@ impl DeltaSink for StepDeltas<'_> {
         let before = self.streamed.unshown();
         self.streamed.reasoning(text);
         self.unshown_moved(before);
+        if !std::mem::replace(&mut self.reasoned, true) {
+            self.events.reasoning();
+        }
+    }
+
+    fn tool_input(&mut self, id: &str, name: &str, so_far: &str) {
+        // A change can be long in the writing, so its file is said before the
+        // rest of it has come. Any other call is short.
+        if !["write_file", "edit_file"].contains(&name) || self.named.iter().any(|it| it == id) {
+            return;
+        }
+        if let Some(path) = path_so_far(so_far) {
+            self.named.push(id.to_string());
+            if let Some(spec) = Registry::builtin().spec(name) {
+                let shown = crate::tools::Shown {
+                    presentation: spec.presentation(),
+                    target: Some(path),
+                    about: crate::tools::row::About::Nothing,
+                };
+                self.events.tool_written(id, &shown);
+            }
+        }
+    }
+
+    fn tool_call(&mut self, id: &str, name: &str, input: &serde_json::Value) {
+        let shown = match Registry::builtin().spec(name) {
+            Some(spec) => self.tools.shown(spec, input),
+            None if name.starts_with("mcp_") => crate::tools::mcp::shown_in(self.tools, name),
+            None => return,
+        };
+        self.events.tool_written(id, &shown);
     }
 
     fn tool_input_delta(&mut self, text: &str) {
@@ -2111,6 +2404,84 @@ mod tests {
         let dir = tempfile::tempdir().expect("temporary workspace");
         let scope = AccessScope::primary_only(dir.path()).expect("a usable root");
         (dir, ToolContext::new(scope))
+    }
+
+    #[test]
+    fn a_calls_file_is_read_out_of_arguments_that_are_not_whole_yet() {
+        for (so_far, path) in [
+            (r#"{"path":"src/a.rs","old_string":"un"#, Some("src/a.rs")),
+            (r#" { "path" : "a\u0062" "#, Some("ab")),
+            (r#"{"replace_all":true,"n":12,"path":"a.rs""#, Some("a.rs")),
+            (r#"{"edits":[{"path":"no"}],"path":"yes""#, Some("yes")),
+            (r#"{"path":"src/a"#, None),
+            (r#"{"content":"path\":"#, None),
+            (r#"{"path":7"#, None),
+            ("", None),
+            ("{", None),
+            ("[", None),
+        ] {
+            assert_eq!(path_so_far(so_far).as_deref(), path, "{so_far}");
+        }
+        // Not looked for behind megabytes of text, which would be read again
+        // at every piece of them.
+        let far = format!(r#"{{"content":"{}","path":"a""#, "x".repeat(8192));
+        assert_eq!(path_so_far(&far), None);
+    }
+
+    #[test]
+    fn a_call_is_told_as_the_model_writes_it_and_a_change_once_its_file_is_known() {
+        #[derive(Default)]
+        struct Told(Vec<String>);
+        impl EventSink for Told {
+            fn emit(&mut self, _: &Event) -> io::Result<()> {
+                Ok(())
+            }
+            fn reasoning(&mut self) {
+                self.0.push("reasoning".to_string());
+            }
+            fn tool_written(&mut self, id: &str, shown: &crate::tools::Shown) {
+                let target = shown.target.as_deref().unwrap_or("-");
+                self.0
+                    .push(format!("{id} {} {target}", shown.presentation.running));
+            }
+        }
+        let (_dir, tools) = tools();
+        let mut told = Told::default();
+        let mut deltas = StepDeltas {
+            events: &mut told,
+            superseded: None,
+            tail: None,
+            text: String::new(),
+            error: None,
+            streamed: Streamed::default(),
+            tools: &tools,
+            named: Vec::new(),
+            reasoned: false,
+        };
+        deltas.reasoning_delta("first");
+        deltas.reasoning_delta("then");
+        let input = serde_json::json!({"path": "c.txt", "content": "x"});
+        for so_far in [
+            r#"{"pa"#,
+            r#"{"path":"c.txt""#,
+            r#"{"path":"c.txt","content":"x"#,
+        ] {
+            deltas.tool_input("w", "write_file", so_far);
+        }
+        deltas.tool_call("w", "write_file", &input);
+        // Any other call is short, and said once it is whole.
+        deltas.tool_input("r", "read_file", r#"{"path":"a.txt""#);
+        deltas.tool_call("r", "read_file", &serde_json::json!({"path": "a.txt"}));
+        deltas.tool_call("n", "no_such_tool", &serde_json::json!({}));
+        assert_eq!(
+            told.0,
+            [
+                "reasoning",
+                "w Writing c.txt",
+                "w Writing c.txt",
+                "r Reading a.txt",
+            ]
+        );
     }
 
     /// A provider that answers from a script and keeps what it was asked.
@@ -2418,6 +2789,7 @@ mod tests {
                 input_tokens: None,
                 output_tokens: None,
                 turn_output_tokens: Some(0),
+                counted: None,
             }]
         );
 
@@ -2806,7 +3178,14 @@ mod tests {
         /// Is stopped by the user after this much of an answer.
         IsStopped(&'static str),
         Fails,
+        /// Ends for this reason, which the provider has this word for.
+        Stops(&'static str, FinishReason, &'static str),
+        /// Says this ahead of a call the provider cannot read.
+        Garbles(&'static str),
     }
+
+    /// A reply that has nothing in it.
+    const STALLS: Does = Does::Stops("", FinishReason::Other, "UNEXPECTED_TOOL_CALL");
 
     struct Working {
         does: std::cell::RefCell<std::collections::VecDeque<Does>>,
@@ -2825,6 +3204,7 @@ mod tests {
             let step = self.asked.borrow().len();
             self.asked.borrow_mut().push(request.clone());
             let next = self.does.borrow_mut().pop_front();
+            let mut ends = None;
             let (text, line) = match next.expect("asked more often than the script allows") {
                 Does::Says(text) => (text, None),
                 Does::Reads(text, line) => (text, Some(line)),
@@ -2838,6 +3218,14 @@ mod tests {
                     return Err(ProviderError::Cancelled);
                 }
                 Does::Fails => return too_large(),
+                Does::Stops(text, reason, word) => {
+                    ends = Some((reason, word));
+                    (text, None)
+                }
+                Does::Garbles(text) => {
+                    ends = Some((FinishReason::ProviderError, "MALFORMED_FUNCTION_CALL"));
+                    (text, Some(1))
+                }
             };
             for piece in text.split_inclusive(':') {
                 deltas.text_delta(piece).map_err(ProviderError::Sink)?;
@@ -2850,6 +3238,10 @@ mod tests {
                     name: "read_file".to_string(),
                     input: serde_json::json!({ "path": "notes.txt", "start_line": line }),
                 }];
+            }
+            if let Some((reason, word)) = ends {
+                completion.finish_reason = reason;
+                completion.provider_detail = Some(word.to_string()).filter(|word| !word.is_empty());
             }
             Ok(completion)
         }
@@ -2924,27 +3316,73 @@ mod tests {
         shown: String,
         /// The answer as `--json` wrote it.
         json: String,
+        /// What was said beside the answer.
+        beside: String,
     }
 
-    /// Shows the answer to a reader and writes it as JSON.
-    #[derive(Default)]
+    impl Ran {
+        /// What the last request told the model after everything before it.
+        fn told(&self) -> String {
+            let last = self.asked.last().expect("a request");
+            last.messages.last().expect("a message").text()
+        }
+    }
+
+    /// Shows the answer to a reader and writes it as JSON, through the sinks
+    /// `ask` has for each.
     struct Both {
-        shown: String,
-        json: String,
+        shown: crate::output::TextSink<Vec<u8>, Vec<u8>>,
+        json: crate::output::JsonlSink<Vec<u8>>,
+    }
+
+    impl Default for Both {
+        fn default() -> Self {
+            Self {
+                shown: crate::output::TextSink::new(Vec::new(), Vec::new()),
+                json: crate::output::JsonlSink::new(Vec::new()),
+            }
+        }
+    }
+
+    impl Both {
+        /// The answer as each has it, and what was said beside it.
+        fn answer(self) -> (String, String, String) {
+            let (shown, beside) = self.shown.into_inner();
+            let json = String::from_utf8(self.json.into_inner()).expect("text");
+            let said = json.lines().filter_map(|line| {
+                let line: serde_json::Value = serde_json::from_str(line).expect("an event");
+                (line["kind"] == "assistant_delta").then(|| line["text"].as_str().map(String::from))
+            });
+            (
+                String::from_utf8(shown).expect("text"),
+                said.flatten().collect(),
+                String::from_utf8(beside).expect("text"),
+            )
+        }
     }
 
     impl EventSink for Both {
         fn emit(&mut self, event: &Event) -> io::Result<()> {
-            if let Event::AssistantDelta { text } = event {
-                self.shown.push_str(text);
-                self.json.push_str(text);
+            self.json.emit(event)?;
+            // The last line of an answer is closed for the prompt under it.
+            match event {
+                Event::Final { .. } => Ok(()),
+                _ => self.shown.emit(event),
             }
-            Ok(())
+        }
+
+        fn answer_follows(&mut self) -> io::Result<()> {
+            self.shown.answer_follows()?;
+            self.json.answer_follows()
+        }
+
+        fn remark(&mut self, sentence: &str) {
+            self.shown.remark(sentence);
         }
 
         fn goal_marker(&mut self, text: &str) -> io::Result<()> {
-            self.json.push_str(text);
-            Ok(())
+            self.shown.goal_marker(text)?;
+            self.json.goal_marker(text)
         }
     }
 
@@ -2994,11 +3432,13 @@ mod tests {
             provider.does.borrow().is_empty(),
             "the turn ended before the script did"
         );
+        let (shown, json, beside) = sink.answer();
         Ran {
             result,
             asked: provider.asked.into_inner(),
-            shown: sink.shown,
-            json: sink.json,
+            shown,
+            json,
+            beside,
         }
     }
 
@@ -3177,7 +3617,8 @@ mod tests {
         assert_eq!(
             ran.shown,
             format!(
-                "First the notes. [goal:complete] is what I write when it is done.{apart}Done.\n"
+                "First the notes. {apart}[goal:complete] is what I write when it is \
+                 done.{apart}Done.\n"
             )
         );
         // JSON and the log keep the answer as the model wrote it.
@@ -3195,6 +3636,184 @@ mod tests {
         assert_eq!(
             crate::clipboard::last_reply(log.recorder.state()),
             Some("Done.\n")
+        );
+    }
+
+    #[tokio::test]
+    async fn one_blank_line_stands_between_a_goals_answers_whatever_they_end_with() {
+        let mut log = left_at(Status::Active);
+        let does = vec![
+            Does::Reads("I will read it.", 1),
+            Does::Says("Half of it is written.\n"),
+            Does::Says("\n\nMore of it is."),
+            Does::Reads("", 2),
+            Does::Says("\nDone.\n[goal:complete]"),
+        ];
+        let ran = pursue(&mut log, "write the report", 0, vec![], does).await;
+        let said = "I will read it.\n\nHalf of it is written.\n\n\nMore of it is.\n\nDone.\n";
+        assert_eq!(ran.shown, said);
+        assert_eq!(ran.json, format!("{said}[goal:complete]"));
+        assert_eq!(ran.result.expect("finished").output, ran.json);
+    }
+
+    #[tokio::test]
+    async fn a_reply_with_nothing_in_it_is_asked_for_once_more_and_then_said() {
+        let asking = "The model stopped without a reply (provider reason: UNEXPECTED_TOOL_CALL). \
+                      Asking it to continue.";
+        let ended = "The model stopped without a reply (provider reason: UNEXPECTED_TOOL_CALL). \
+                     Continue with a follow-up prompt if needed.";
+
+        let mut log = left_at(Status::Paused);
+        let does = vec![STALLS, Does::Says("Here it is.")];
+        let ran = pursue(&mut log, "find it", 0, vec![], does).await;
+        assert_eq!(ran.told(), EMPTY_REPLY_NUDGE);
+        assert_eq!(
+            conversation(&ran.asked[1].messages),
+            ["before", "find it", EMPTY_REPLY_NUDGE],
+            "a message with nothing in it was sent"
+        );
+        assert_eq!(ran.beside, format!("[notice] {asking}\n"));
+        let outcome = ran.result.expect("the turn goes on");
+        assert_eq!((outcome.output.as_str(), outcome.steps), ("Here it is.", 2));
+
+        // Twice in a row ends the turn, and the log says so.
+        let mut log = left_at(Status::Paused);
+        let ran = pursue(&mut log, "find it", 0, vec![], vec![STALLS, STALLS]).await;
+        assert_eq!(ran.result.expect_err("no answer").to_string(), ended);
+        assert_eq!(ran.beside, format!("[notice] {asking}\n{ended}\n"));
+        assert!(matches!(
+            log.events.last(),
+            Some(SessionEvent::TurnConcluded {
+                outcome: TurnConclusion::Interrupted { reason, .. }
+            }) if reason == ended
+        ));
+
+        // A stall after work is another one, and is asked about again.
+        let mut log = left_at(Status::Paused);
+        let does = vec![STALLS, Does::Reads("", 1), STALLS, Does::Says("Done.")];
+        let ran = pursue(&mut log, "find it", 0, vec![], does).await;
+        assert_eq!(ran.told(), EMPTY_REPLY_NUDGE);
+        assert_eq!(ran.result.expect("the turn goes on").output, "Done.");
+
+        // No step is left to ask in.
+        let mut log = left_at(Status::Paused);
+        let ran = pursue(&mut log, "find it", 1, vec![], vec![STALLS]).await;
+        assert_eq!(ran.result.expect_err("no answer").to_string(), ended);
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_stopped_with_nothing_in_it_is_said() {
+        for (reason, label) in [
+            (FinishReason::Stop, "stop"),
+            (FinishReason::ContentFilter, "content-filter"),
+        ] {
+            let mut log = left_at(Status::Paused);
+            let does = vec![Does::Reads("", 1), Does::Stops(" \n", reason, "")];
+            let ran = pursue(&mut log, "find it", 0, vec![], does).await;
+            assert_eq!(
+                ran.beside,
+                format!(
+                    "[notice] The model stopped without a reply (finish reason: {label}). \
+                     Continue with a follow-up prompt if needed.\n"
+                )
+            );
+            assert_eq!(ran.result.expect("it stopped").steps, 2);
+        }
+        // Cut before its first word, it is said to be cut and nothing else.
+        let mut log = left_at(Status::Paused);
+        let does = vec![Does::Stops("", FinishReason::Length, "")];
+        let ran = pursue(&mut log, "find it", 0, vec![], does).await;
+        assert_eq!(ran.beside, "");
+    }
+
+    #[tokio::test]
+    async fn a_goal_counts_an_empty_reply_once_and_asks_with_its_own_words() {
+        let mut log = left_at(Status::Active);
+        let does = vec![
+            STALLS,
+            STALLS,
+            Does::Stops("", FinishReason::Stop, ""),
+            STALLS,
+        ];
+        let ran = pursue(&mut log, "write the report", 0, vec![], does).await;
+        assert_eq!(log.statuses, [Status::NoProgress]);
+        assert_eq!(ran.told(), crate::goal::CONTINUE);
+        let asked = conversation(&ran.asked[3].messages);
+        assert!(
+            asked.iter().all(|said| said != EMPTY_REPLY_NUDGE),
+            "{asked:?}"
+        );
+        assert!(asked.iter().all(|said| !said.is_empty()), "{asked:?}");
+        assert_eq!(ran.beside.matches("Asking it to continue.").count(), 3);
+        assert_eq!(ran.beside.matches("Continue with a follow-up").count(), 1);
+        assert!(
+            ran.result.is_ok(),
+            "the goal's own status says how it ended"
+        );
+
+        // Done with nothing but the marker is an answer.
+        let mut log = left_at(Status::Active);
+        let ran = pursue(
+            &mut log,
+            "write the report",
+            0,
+            vec![],
+            vec![Does::Says("[goal:complete]")],
+        )
+        .await;
+        assert_eq!((ran.beside.as_str(), ran.shown.as_str()), ("", ""));
+    }
+
+    #[tokio::test]
+    async fn a_call_the_provider_could_not_read_is_told_twice_and_then_ends_the_turn() {
+        let again = "[notice] The model's tool call could not be read (provider reason: \
+                     MALFORMED_FUNCTION_CALL). Asking it to try again.\n";
+        let mut log = left_at(Status::Paused);
+        let does = vec![
+            Does::Garbles("I will re"),
+            Does::Garbles(""),
+            Does::Reads("I will read it.", 1),
+            // Another step's stall starts the count again.
+            Does::Garbles(""),
+            Does::Says("It says hi."),
+        ];
+        let ran = pursue(&mut log, "read it", 2, vec![], does).await;
+        let told = |at: usize| conversation(&ran.asked[at].messages).pop().unwrap();
+        let first = "Your last tool call to read_file could not be read: the provider reported \
+                     MALFORMED_FUNCTION_CALL, and xfx did not run it. Call the tool again with \
+                     arguments that are valid JSON and match its schema, or answer in text.";
+        assert_eq!(told(1), first);
+        assert!(
+            told(2).starts_with("Your tool call to read_file could not be read again")
+                && told(2).contains("make smaller calls"),
+            "{}",
+            told(2)
+        );
+        assert_eq!(told(4), first);
+        assert_eq!(ran.beside, again.repeat(3));
+        assert_eq!(ran.json, "I will reI will read it.\n\nIt says hi.");
+        let outcome = ran.result.as_ref().expect("the turn goes on");
+        // Neither a step of the turn's two nor a part of its answer.
+        assert_eq!(outcome.steps, 2);
+        assert_eq!(outcome.output, "I will read it.\n\nIt says hi.");
+        let ran_calls = log
+            .events
+            .iter()
+            .filter(|event| matches!(event, SessionEvent::ToolResult { .. }));
+        assert_eq!(ran_calls.count(), 1, "a call that could not be read ran");
+
+        let mut log = left_at(Status::Paused);
+        let does = vec![Does::Garbles(""), Does::Garbles(""), Does::Garbles("So,")];
+        let ran = pursue(&mut log, "read it", 0, vec![], does).await;
+        assert_eq!(
+            ran.result.expect_err("three in a row").to_string(),
+            "The model's tool call could not be read 3 times in a row (provider reason: \
+             MALFORMED_FUNCTION_CALL). Continue with a follow-up prompt if needed."
+        );
+        assert_eq!(
+            crate::clipboard::last_reply(log.recorder.state()),
+            Some("So,"),
+            "the words that were shown are not in the log"
         );
     }
 
@@ -3277,11 +3896,13 @@ mod tests {
     #[test]
     fn a_new_machine_starts_from_history_plus_the_user_prompt() {
         let (_dir, tools) = tools();
+        let history = vec![Message::user("before")];
+        let handed = history.as_ptr();
         let machine = TurnMachine::new(TurnRequest {
             images: Vec::new(),
             model: "m".to_string(),
             prompt: "now".to_string(),
-            history: vec![Message::user("before")],
+            history,
             max_steps: 1,
             resend_for: Some(Duration::ZERO),
             cancel: crate::gateway::CancelToken::new(),
@@ -3289,6 +3910,9 @@ mod tests {
         });
         assert_eq!(conversation(&machine.messages()), ["before", "now"]);
         assert_eq!(machine.steps(), 0);
+        // The messages it was handed, and no copy of them.
+        assert!(std::ptr::eq(machine.history.as_ptr(), handed));
+        assert!(machine.request.history.is_empty());
     }
 
     #[test]

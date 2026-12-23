@@ -7,7 +7,7 @@
 # It drives the real executable through the paths a release has to survive:
 # the bytes carrying no test-only variable name, help and status, a content-only answer, a multi-step turn that reads a file,
 # edits it, runs an admitted command and is refused a destructive one, the
-# session lifecycle including resume, rebind, and `--no-save`, and finally the
+# session lifecycle including resume, a resume from another folder, and `--no-save`, and finally the
 # interactive shell on a real pseudoterminal.
 #
 # Two properties are not negotiable:
@@ -691,10 +691,10 @@ fi
 stop_gateway
 
 # ---------------------------------------------------------------------------
-# 4. sessions: save, list, show, resume, rebind, and refuse to save
+# 4. sessions: save, list, show, resume, refuse another folder and to save
 # ---------------------------------------------------------------------------
 
-printf '\n4. sessions, resume, rebind, and --no-save\n'
+printf '\n4. sessions, resume, another folder, and --no-save\n'
 start_gateway sessions '[
   {"events": [
     {"type": "text-delta", "id": "a", "delta": "first answer"},
@@ -764,19 +764,23 @@ else
 	fail "the resumed turn carried the earlier one"
 fi
 
-# A session named by id may be resumed from another workspace; that rebinding is
-# a durable event rather than a silent move.
+# A session named by id is not moved to another workspace without a question:
+# with nobody to ask, the resume is refused and names both folders.
 other="$evidence/other-workspace"
 mkdir -p "$other"
 # Through the same clean-environment path as every other invocation. It used to
 # have its own hand-written `env` line, which had drifted to unsetting exactly
 # one variable.
-run_xfx_in "$other" rebind ask --resume-id "$session_id" "from somewhere else"
-expect_status "$last_status" 0 "a rebinding resume exits 0"
-if grep -qF 'workspace_rebound' "$home/.xfx/sessions/$session_id/events.jsonl" 2>/dev/null; then
-	pass "the rebinding was recorded durably"
+run_xfx_in "$other" elsewhere ask --resume-id "$session_id" "from somewhere else"
+if [ "$last_status" -ne 0 ]; then
+	pass "a resume from another folder is refused"
 else
-	fail "the rebinding was recorded durably"
+	fail "a resume from another folder is refused"
+fi
+if grep -qF 'workspace_rebound' "$home/.xfx/sessions/$session_id/events.jsonl" 2>/dev/null; then
+	fail "the refused resume moved nothing"
+else
+	pass "the refused resume moved nothing"
 fi
 
 before="$(find "$home/.xfx/sessions" -maxdepth 1 -mindepth 1 2>/dev/null | wc -l | tr -d ' ' || true)"

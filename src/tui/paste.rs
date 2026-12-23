@@ -326,6 +326,11 @@ impl Paste {
         self.capture.byte(byte);
     }
 
+    /// The paste is over and nothing takes it.
+    pub(crate) fn discard(&mut self) {
+        self.capture.reset();
+    }
+
     /// The paste is over: what the composer should be given.
     ///
     /// Judged against the draft it is landing in -- `draft` bytes on the screen

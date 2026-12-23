@@ -33,7 +33,6 @@
 //! character a terminal would obey.
 
 use super::input::Action;
-use super::picker::cells;
 use super::theme::Palette;
 
 /// The most rows one prompt is shown in (`max_message_layout_rows`,
@@ -67,7 +66,7 @@ const ELLIPSIS: char = '\u{2026}';
 const KEY_HELP: [&str; 5] = [
     "\u{2191}\u{2193} navigate     enter fork     esc close",
     "\u{2191}\u{2193} navigate  enter fork  esc close",
-    "\u{2191}\u{2193} move  enter  esc",
+    "\u{2191}\u{2193} move  enter fork  esc",
     "enter fork  esc close",
     "enter esc",
 ];
@@ -114,8 +113,6 @@ pub(crate) enum ForkAction {
     /// Fork before the selected prompt (`submitForkMenuSelection`,
     /// `app_input_runtime.zig:1667-1690`). Enter.
     Fork,
-    /// Close it (`cancelForkMenu`, `:2862-2867`). Escape.
-    Close,
 }
 
 impl ForkAction {
@@ -131,7 +128,6 @@ impl ForkAction {
             Action::PageUp => Some(Self::Page(false)),
             Action::PageDown => Some(Self::Page(true)),
             Action::Submit => Some(Self::Fork),
-            Action::Escape => Some(Self::Close),
             _ => None,
         }
     }
@@ -420,14 +416,9 @@ fn row_budget(terminal_rows: u16, input_extra: u16) -> u16 {
         .clamp(1, MOST_ROWS)
 }
 
-/// What the hint row says while the menu is up, on a screen `cols` wide: the
-/// widest of [`KEY_HELP`] that fits, and the narrowest when none does.
+/// What the hint row says while the menu is up, on a screen `cols` wide.
 pub(crate) fn key_help(cols: u16) -> &'static str {
-    KEY_HELP
-        .iter()
-        .copied()
-        .find(|candidate| cells(candidate) <= usize::from(cols))
-        .unwrap_or(KEY_HELP[KEY_HELP.len() - 1])
+    super::picker::keys_that_fit(&KEY_HELP, cols)
 }
 
 #[cfg(test)]
@@ -608,7 +599,7 @@ mod tests {
             key_help(35),
             "\u{2191}\u{2193} navigate  enter fork  esc close"
         );
-        assert_eq!(key_help(20), "\u{2191}\u{2193} move  enter  esc");
+        assert_eq!(key_help(24), "\u{2191}\u{2193} move  enter fork  esc");
         assert_eq!(key_help(5), "enter esc");
     }
 

@@ -1,27 +1,66 @@
-//! `/paste` and Ctrl-V on this surface: the clipboard's image, read off the
-//! thread that holds the terminal.
+//! `/paste` and Ctrl-V on this surface: the clipboard's image, or its text,
+//! read off the thread that holds the terminal.
 //!
-//! How the clipboard is read is [`crate::clipboard::Clipboard::read_image`]'s;
-//! what this module adds is **where the wait happens**, for the reason
+//! How the clipboard is read is [`crate::clipboard::Clipboard::read_image`]'s
+//! and [`crate::clipboard::Clipboard::read_text_until`]'s; what this module adds is **where the wait happens**, for the reason
 //! [`super::copy`] gives for a copy. Upstream runs `osascript` on the thread
 //! that called it (`attachClipboard`, `vercel-labs/fx@c1db9191
 //! src/core/images/image_commands.zig:86-104`); here that thread sits in
 //! `pselect(2)` owning the terminal, and a tool that does not exit must not be
 //! something the screen waits on. So each read runs on a thread of its own and
 //! says what it found on a channel the UI reads once a turn of its loop
-//! ([`ClipboardReads::finished`]), and the badge goes in wherever the caret is
-//! when it does.
+//! ([`ClipboardReads::finished`]). One read runs at a time, as fx v0.0.21's do
+//! (`src/core/images/clipboard_read.zig@1790ba8e6`).
 
+use std::cell::Cell;
 use std::sync::mpsc::{self, Receiver, Sender};
 
-use crate::clipboard::{Clipboard, ImageReadError};
+use zeroize::Zeroizing;
+
+use crate::clipboard::{Clipboard, ImageReadError, Stop, TextReadError};
 use crate::image::MediaType;
 
 /// The name each read's thread is given, for a debugger or a panic message.
 const THREAD_NAME: &str = "xfx-clipboard-image";
 
-/// What one read found: the image's format and bytes, or why there is none.
-pub(crate) type Read = Result<(MediaType, Vec<u8>), ImageReadError>;
+/// What a read is asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ask {
+    /// `/paste`: an image, or to hear that there is none.
+    Image,
+    /// Ctrl-V in the draft: an image, and where there is none the text.
+    ImageOrText,
+    /// Ctrl-V in a menu's search, which holds nothing but text.
+    Text,
+}
+
+/// What one read found.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Read {
+    Image(MediaType, Vec<u8>),
+    NoImage(ImageReadError),
+    Text(Zeroizing<Vec<u8>>),
+    /// The clipboard holds no text, or it could not be read.
+    NoText(Option<TextReadError>),
+}
+
+impl Read {
+    fn of(clipboard: &Clipboard, ask: Ask, stop: &Stop) -> Self {
+        if ask != Ask::Text {
+            match clipboard.read_image_until(stop) {
+                Ok((media_type, bytes)) => return Self::Image(media_type, bytes),
+                Err(ImageReadError::NoImage | ImageReadError::Unsupported)
+                    if ask == Ask::ImageOrText => {}
+                Err(err) => return Self::NoImage(err),
+            }
+        }
+        match clipboard.read_text_until(stop) {
+            Ok(Some(text)) => Self::Text(text),
+            Ok(None) => Self::NoText(None),
+            Err(err) => Self::NoText(Some(err)),
+        }
+    }
+}
 
 /// The clipboard reads this session has started, and what each found.
 #[derive(Debug)]
@@ -30,6 +69,17 @@ pub(crate) struct ClipboardReads {
     /// Cloned into each read's thread, which sends one answer and ends.
     done: Sender<Read>,
     answers: Receiver<Read>,
+    /// What the read under way was asked for.
+    asked: Cell<Option<Ask>>,
+    /// How it is given up, for the session's end: the thread that would kill a
+    /// tool at its deadline goes with the process.
+    stop: std::cell::RefCell<Stop>,
+}
+
+impl Drop for ClipboardReads {
+    fn drop(&mut self) {
+        self.stop.get_mut().stop();
+    }
 }
 
 impl ClipboardReads {
@@ -39,27 +89,47 @@ impl ClipboardReads {
             clipboard,
             done,
             answers,
+            asked: Cell::new(None),
+            stop: Default::default(),
         }
     }
 
-    /// Starts reading the clipboard's image, and returns without waiting.
+    /// Starts a read, and returns without waiting. Only with none under way
+    /// ([`Self::asked`]).
     ///
     /// `false` when no thread could be started for it: a read that failed and
     /// will never answer on the channel.
-    pub(crate) fn start(&self) -> bool {
+    pub(crate) fn start(&self, ask: Ask) -> bool {
         let clipboard = self.clipboard.clone();
         let done = self.done.clone();
-        super::signals::spawn_unsignalled(THREAD_NAME, move || {
+        let stop = Stop::default();
+        self.stop.replace(stop.clone());
+        let started = super::signals::spawn_unsignalled(THREAD_NAME, move || {
             // Nobody left to tell is a session that has ended.
-            let _ = done.send(clipboard.read_image());
+            let _ = done.send(Read::of(&clipboard, ask, &stop));
         })
-        .is_ok()
+        .is_ok();
+        self.asked.set(started.then_some(ask));
+        started
     }
 
-    /// What one read that has finished found, or `None` when none has
-    /// finished since the last call -- in the order they finished.
+    /// What the read under way, or the one nobody has taken yet, was asked for.
+    pub(crate) fn asked(&self) -> Option<Ask> {
+        self.asked.get()
+    }
+
+    /// What the read found, once it has: `None` until then.
     pub(crate) fn finished(&self) -> Option<Read> {
-        self.answers.try_recv().ok()
+        let read = self.answers.try_recv().ok()?;
+        self.asked.set(None);
+        Some(read)
+    }
+
+    /// A read asked for `ask` that has found `read`, with no tool run.
+    #[cfg(test)]
+    pub(crate) fn found(&self, ask: Ask, read: Read) {
+        self.asked.set(Some(ask));
+        self.done.send(read).expect("the channel is ours");
     }
 }
 
@@ -265,18 +335,48 @@ mod tests {
     fn a_read_is_started_and_answered_later_rather_than_waited_for() {
         let tool = FakeTool::holding(Some(crate::image::fixture::SHOT_PNG));
         let reads = ClipboardReads::new(tool.clipboard());
-        assert!(reads.start());
+        assert!(reads.start(Ask::Image));
         assert_eq!(
             answer(&reads),
-            Ok((MediaType::Png, crate::image::fixture::SHOT_PNG.to_vec()))
+            Read::Image(MediaType::Png, crate::image::fixture::SHOT_PNG.to_vec())
         );
         assert_eq!(reads.finished(), None, "one read answered twice");
     }
 
     #[test]
+    fn a_read_still_out_when_the_session_ends_leaves_no_tool_behind() {
+        let tool = FakeTool::running("echo $$ > \"${0%/*}/hung\"\nexec sleep 30");
+        tool.hang();
+        let reads = ClipboardReads::new(tool.clipboard());
+        assert!(reads.start(Ask::Image));
+        let patience = std::time::Instant::now() + crate::process::START_PATIENCE;
+        let pid = loop {
+            if let Some(pid) = tool.hung() {
+                break pid;
+            }
+            assert!(
+                std::time::Instant::now() < patience,
+                "the tool never started"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        drop(reads);
+        while FakeTool::alive(pid) {
+            assert!(
+                std::time::Instant::now() < patience,
+                "the tool was left running"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
     fn a_shell_built_by_a_test_reads_no_clipboard_at_all() {
         let reads = ClipboardReads::new(Clipboard::searching(super::super::copy::NOWHERE));
-        assert!(reads.start());
-        assert_eq!(answer(&reads), Err(ImageReadError::Failed("FileNotFound")));
+        assert!(reads.start(Ask::Image));
+        assert_eq!(
+            answer(&reads),
+            Read::NoImage(ImageReadError::Failed("FileNotFound"))
+        );
     }
 }

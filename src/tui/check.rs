@@ -566,6 +566,15 @@ impl ModeSet {
         }
     }
 
+    /// What [`super::term::MODE_REARM`] sets again.
+    pub(crate) fn rearmed() -> Self {
+        Self {
+            bracketed_paste: Some(true),
+            theme_notifications: Some(true),
+            ..Self::fresh()
+        }
+    }
+
     /// What [`super::term::RESTORE`] leaves behind.
     ///
     /// The tmux restore carries no `<u` for the push it never made, so the
@@ -654,10 +663,10 @@ pub(crate) struct TerminalModel {
     /// presented, where upstream shows it after (`terminal_diff.zig:643-644`).
     shown_in_update: bool,
     shown_title: Option<String>,
-    /// `OSC 2`s this vector wrote, whatever they said: a title written again
+    /// `OSC 0`s this vector wrote, whatever they said: a title written again
     /// with the same text leaves [`Self::shown_title`] as it was.
     titles: u16,
-    /// `CSI 22 ; 2 t` pushes and `CSI 23 ; 2 t` pops.
+    /// `CSI 22 ; 0 t` pushes and `CSI 23 ; 0 t` pops.
     title_stack: u8,
     modes: ModeSet,
     /// `ED 3`, which no grid models further.
@@ -1518,7 +1527,7 @@ pub(crate) struct Update<'a> {
     pub(crate) title: Option<&'a str>,
     /// Where the report that rides the lead begins, and what it says: one
     /// report, after the title and nothing else (`super::event_loop`'s
-    /// `commit_tick`, for upstream's launch: `OSC 2`, then `idle`, then the
+    /// `commit_tick`, for upstream's launch: the title, then `idle`, then the
     /// first `?2026h`).
     pub(crate) status: Option<(usize, super::program_status::State)>,
     pub(crate) opener: usize,
@@ -2661,8 +2670,8 @@ fn control_sequence(model: &mut TerminalModel, bytes: &[u8], at: usize) -> Resul
             _ => return Err(Reject::new("a report this crate does not ask for", at)),
         },
         (b' ', b't') => match params {
-            "22;2" => model.title_stack = model.title_stack.saturating_add(1),
-            "23;2" => {
+            "22;0" => model.title_stack = model.title_stack.saturating_add(1),
+            "23;0" => {
                 if model.title_stack == 0 {
                     return Err(Reject::new("a title stack popped past its bottom", at));
                 }
@@ -2862,7 +2871,7 @@ fn private_mode(
     Ok(())
 }
 
-/// `OSC 2`, the background query, an `OSC 8` hyperlink and an `OSC 7501`
+/// `OSC 0`, the background query, an `OSC 8` hyperlink and an `OSC 7501`
 /// program status, and nothing else.
 fn operating_system_command(
     model: &mut TerminalModel,
@@ -2887,8 +2896,8 @@ fn operating_system_command(
     }
     let body = std::str::from_utf8(&bytes[at + 2..end])
         .map_err(|_| Reject::new("a string sequence that is not text", at))?;
-    if let Some(title) = body.strip_prefix("2;") {
-        if terminator != 1 {
+    if let Some(title) = body.strip_prefix("0;") {
+        if terminator != 2 {
             return Err(Reject::new(
                 "a title this crate does not spell that way",
                 at,
@@ -3440,16 +3449,16 @@ mod tests {
         // frame and the next (`syncTerminalTitleWith`,
         // `app_session_runtime.zig:3608-3629`): the composer puts it at the
         // head of the vector, ahead of the `?2026h`.
-        let (bytes, shape) = led("\u{1b}]2;a title\u{7}", Some("a title"));
+        let (bytes, shape) = led("\u{1b}]0;a title\u{1b}\\", Some("a title"));
         preflight_update(&update_seed(), &bytes, shape).expect("a title ahead of the update");
         for (lead, title, shape_name) in [
             (
-                "\u{1b}]2;another\u{7}",
+                "\u{1b}]0;another\u{1b}\\",
                 Some("a title"),
                 "a title that is not the one asked for",
             ),
             (
-                "\u{1b}]2;a title\u{7}\u{1b}[1;1Hx",
+                "\u{1b}]0;a title\u{1b}\\\u{1b}[1;1Hx",
                 Some("a title"),
                 "an update led by something other than its title",
             ),
@@ -3471,7 +3480,7 @@ mod tests {
         // (`osc/w00-start`) -- the report `super::event_loop::commit_tick`
         // puts in the lead after a title the band already owed.
         use super::super::program_status::State;
-        const TITLE: &str = "\u{1b}]2;a title\u{7}";
+        const TITLE: &str = "\u{1b}]0;a title\u{1b}\\";
         const IDLE: &str = "\u{1b}]7501;state=idle:app=xfx\u{1b}\\";
         let riding = |lead: &str, at: usize, state: State| {
             let (bytes, mut shape) = led(lead, Some("a title"));
@@ -3506,7 +3515,7 @@ mod tests {
                 "a lead whose report is not the one declared",
             ),
             (
-                format!("{TITLE}{IDLE}\u{1b}]2;another\u{7}"),
+                format!("{TITLE}{IDLE}\u{1b}]0;another\u{1b}\\"),
                 TITLE.len(),
                 State::Idle,
                 "a lead whose report is not the one declared",
@@ -3978,7 +3987,7 @@ mod tests {
     #[test]
     fn a_title_the_intent_did_not_ask_for_is_refused() {
         let grid = Grid::blank(24, 80);
-        let bytes = b"\x1b]2;xfx \xc2\xb7 a-model\x07\x1b[1;1H".to_vec();
+        let bytes = b"\x1b]0;xfx \xc2\xb7 a-model\x1b\\\x1b[1;1H".to_vec();
         let declared = Declared::new(
             Intent::Primary {
                 grid: &grid,
@@ -4125,7 +4134,7 @@ mod tests {
         // `ModeSet::announced`, which is written by hand rather than parsed out
         // of `term::MODE_SET`, so the two sides cannot agree by construction.
         let model = TerminalModel::seed_modes(1, 1, ModeSet::fresh(), 0, PlaneKind::Primary);
-        let announced = b"\x1b[>4;2m\x1b[>1u\x1b[?2004h\x1b[?7l\x1b[?2031h\x1b[22;2t".to_vec();
+        let announced = b"\x1b[>4;2m\x1b[>1u\x1b[?2004h\x1b[?7l\x1b[?2031h\x1b[22;0t".to_vec();
         preflight(
             &model,
             &announced,
@@ -4173,7 +4182,7 @@ mod tests {
         let model =
             TerminalModel::seed_modes(1, 1, ModeSet::announced(false), 1, PlaneKind::Primary);
         let restore =
-            b"\x1b[23;2t\x1b[>4;0m\x1b[<u\x1b[?2004l\x1b[?2031l\x1b[?7h\x1b[?25h".to_vec();
+            b"\x1b[23;0t\x1b[>4;0m\x1b[<u\x1b[?2004l\x1b[?2031l\x1b[?7h\x1b[?25h".to_vec();
         preflight(
             &model,
             &restore,
@@ -4190,7 +4199,7 @@ mod tests {
         )
         .expect("the restore vector");
 
-        let forgotten = b"\x1b[23;2t\x1b[>4;0m\x1b[<u\x1b[?2004l\x1b[?7h\x1b[?25h".to_vec();
+        let forgotten = b"\x1b[23;0t\x1b[>4;0m\x1b[<u\x1b[?2004l\x1b[?7h\x1b[?25h".to_vec();
         let reject = preflight(
             &model,
             &forgotten,
@@ -4773,8 +4782,8 @@ mod tests {
                 vec![Seg::Erase(24..=24), Seg::Scroll { rows: 1 }],
             ),
         );
-        // The exit's own cleanup line from the screen's last row: erase, show
-        // the cursor, and one linefeed that scrolls.
+        // A cleanup line from the screen's last row: erase, show the cursor,
+        // and one linefeed that scrolls.
         preflight(&seed, b"\x1b[24;1H\x1b[J\x1b[?25h\n", &declared)
             .expect("the cleanup line as it stands");
 
@@ -5216,41 +5225,41 @@ mod tests {
         // Inside an `OSC` the same byte is a terminator and rings nothing: a
         // title vector carries one and declares no bell.
         let mut model = seed.clone();
-        apply(&mut model, b"\x1b]2;a title\x07", None).expect("a title");
+        apply(&mut model, b"\x1b]0;a title\x1b\\", None).expect("a title");
         assert_eq!(model.bells, 0, "a title's terminator was counted as a bell");
     }
 
     #[test]
     fn a_title_on_its_own_sets_that_title_and_nothing_else() {
         // The vector a frame held for a folder listing's rows leaves the
-        // title in (`event_loop`'s `write_title_alone`): `OSC 2 ; t BEL`.
+        // title in (`event_loop`'s `write_title_alone`): `OSC 0 ; t ST`.
         let seed = TerminalModel::seed_modes(1, 1, ModeSet::fresh(), 0, PlaneKind::Primary);
         let title = |text| Declared::new(Intent::Title(text), Footprint::none(PlaneKind::Primary));
         preflight(
             &seed,
-            b"\x1b]2;xfx v0.1.0 | work\x07",
+            b"\x1b]0;xfx v0.1.0 | work\x1b\\",
             &title("xfx v0.1.0 | work"),
         )
         .expect("the declared title");
         for (bytes, shape) in [
             (
-                &b"\x1b]2;other\x07"[..],
+                &b"\x1b]0;other\x1b\\"[..],
                 "a title that is not the one asked for",
             ),
             (
-                &b"\x1b]2;t\x07x"[..],
+                &b"\x1b]0;t\x1b\\x"[..],
                 "text written at a caret nothing can place",
             ),
             (
-                &b"\x1b]2;t\x07\x07"[..],
+                &b"\x1b]0;t\x1b\\\x07"[..],
                 "a bell this vector did not declare",
             ),
             (
-                &b"\x1b]2;t\x07\x1b]7501;state=idle:app=xfx\x1b\\"[..],
+                &b"\x1b]0;t\x1b\\\x1b]7501;state=idle:app=xfx\x1b\\"[..],
                 "a program status this vector did not declare",
             ),
             (
-                &b"\x1b]2;t\x1b\\"[..],
+                &b"\x1b]0;t\x07"[..],
                 "a title this crate does not spell that way",
             ),
         ] {
@@ -5399,7 +5408,7 @@ mod tests {
         );
         let long = format!(
             "\x1b]7501;state=blocked:kind=permission:app=xfx:msg={}\x1b\\",
-            "QUFB".repeat(87)
+            "QUFB".repeat(684)
         );
         assert_eq!(
             preflight(&seed, long.as_bytes(), &permission)
@@ -5407,11 +5416,11 @@ mod tests {
                 .shape(),
             "a program status message outside its bound"
         );
-        // Inside the encoded bound and past the decoded one: 344 characters
-        // are 258 bytes, and the message is at most 256.
+        // Inside the encoded bound and past the decoded one: 2732 characters
+        // are 2049 bytes, and the message is at most 2048.
         let decoded_long = format!(
             "\x1b]7501;state=blocked:kind=permission:app=xfx:msg={}\x1b\\",
-            "QUFB".repeat(86)
+            "QUFB".repeat(683)
         );
         assert_eq!(
             preflight(&seed, decoded_long.as_bytes(), &permission)
@@ -5423,9 +5432,9 @@ mod tests {
         // admitted.
         let largest = format!(
             "\x1b]7501;state=blocked:kind=permission:app=xfx:msg={}\x1b\\",
-            crate::image::base64(&[b'a'; 256])
+            crate::image::base64(&[b'a'; 2048])
         );
-        preflight(&seed, largest.as_bytes(), &permission).expect("256 bytes, its bound");
+        preflight(&seed, largest.as_bytes(), &permission).expect("2048 bytes, its bound");
         // A bidi override is text: kept, inside the encoding.
         preflight(
             &seed,
@@ -5451,14 +5460,14 @@ mod tests {
         );
         preflight(
             &model,
-            b"\x1b[23;2t\x1b[>4;0m\x1b[<u\x1b[?2004l\x1b]7501;state=clear\x1b\\\x1b[?2031l\x1b[?7h\x1b[?25h",
+            b"\x1b[23;0t\x1b[>4;0m\x1b[<u\x1b[?2004l\x1b]7501;state=clear\x1b\\\x1b[?2031l\x1b[?7h\x1b[?25h",
             &declared,
         )
         .expect("the restore");
         assert_eq!(
             preflight(
                 &model,
-                b"\x1b[23;2t\x1b[>4;0m\x1b[<u\x1b[?2004l\x1b[?2031l\x1b[?7h\x1b[?25h",
+                b"\x1b[23;0t\x1b[>4;0m\x1b[<u\x1b[?2004l\x1b[?2031l\x1b[?7h\x1b[?25h",
                 &declared,
             )
             .expect_err("a restore with no clear")

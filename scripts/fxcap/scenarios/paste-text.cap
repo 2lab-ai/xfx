@@ -1,0 +1,47 @@
+# Ctrl+V with no picture on the clipboard: its text, with the line breaks and
+# the escape a paste would lose, a long one as a block, the text in a menu's
+# search, and what is said when there is neither or the read fails. /paste is
+# for a picture.
+gateway copy-turn.json
+wait 2
+cliptext paste-text.txt
+type see 
+key C-v
+wait 1.5
+snap text
+type , then this
+wait 0.4
+snap typed-after
+key C-u
+key C-u
+key C-u
+wait 0.3
+cliptext paste-text-long.txt
+key C-v
+wait 1.5
+snap long
+key C-u
+wait 0.3
+cliptext paste-text-word.txt
+key C-p
+wait 0.8
+key C-v
+wait 1.5
+snap search
+cliptext paste-text-none.txt
+key C-v
+wait 1.5
+snap search-none
+key Escape
+wait 0.4
+key C-v
+wait 1.5
+snap neither
+type /paste
+key Enter
+wait 1.5
+snap paste
+clipfail on
+key C-v
+wait 1.5
+snap failed

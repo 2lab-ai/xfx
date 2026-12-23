@@ -66,3 +66,29 @@ First units of the slice after #129.
 #129 reached `main` as `ad5840111`. Hosted CI passed on all four targets at `8b6292874`
 ([run](https://github.com/2lab-ai/xfx/actions/runs/51111453615)), the preview of that commit was published
 ([run](https://github.com/2lab-ai/xfx/actions/runs/51111453816)), installed from Homebrew and driven on a live model.
+
+## R6 — closed
+
+The third slice of 1.0: asking in `auto`, the crash record, the open issues, tables, the launch and the compaction row.
+
+### Closed rows
+
+| ID | Status | Scope | Verification Evidence | Last Measured |
+|---|---|---|---|---|
+| V1-AUTO | ✅ | `auto` asks where a person can answer instead of refusing | `3616e6535`. Live with a real model: one question, the tests ran, the goal completed, where it ended in `needs input` before. Three reviews: `--json` asks nobody, and only a line typed after the question answers it (both fixed). Not taken: paste marks stay on while xfx is stopped with Ctrl+Z, as in fx, and text that arrives together with a yes makes it a no. | 2026-12-23 |
+| V1-CRASH | ✅ | A panic leaves one private record without the session's words | [Receipt](receipts/crash/README.md), seven fault tests. Review: the record is written before the panic's own words, so a blocked standard error cannot stop it (fixed). Not taken: a swap of the folder by a program of the same user, and a stale record that is replaced by rename, which is the intent. | 2026-12-23 |
+| V1-ISSUES | ✅ | #6, #14, #16, #27, `doctor`, blank line, empty answer, malformed call, image paste, `edit_file` on bytes | `79198f8c2` to `322f28580`, evidence per issue in the commits. #14 refuted by a test. Of #6, two refactors without a visible effect are left out. | 2026-12-23 |
+| V1-TABLES | ✅ | Tables boxed, borderless or as cards by width; list numbers in one column | [Receipt](receipts/tables/README.md): 43 of 76 pairs where it was 19, none lost, the other 33 belong to other units. The same text as fx's own renderer on 165,600 random tables. Review: a cell's later `<br>` lines are not drawn on a screen of one or two columns, as in fx, and that stays. | 2026-12-23 |
+| V1-START | ✅ | The shell's text stays above the launch; xfx ends on a terminal that reads nothing | [Receipt](receipts/start/README.md): a stop signal ends it within 0.62 s where it never did, `quit` 4 of 4 pairs, `resume-launch` 4 of 4. Review, not taken: a normal `/quit` waits for a frozen terminal, because a limit there would cut a slow link's last screen; the calls named as unsafe in a signal handler are on the POSIX list of safe ones. | 2026-12-23 |
+| V1-COMPACT | ✅ | A compaction shows how far it is and how long it took | [Receipt](receipts/compact/README.md): the same numbers as fx at the same seconds, rows of a compaction that differ from 16 to 0. Review: a feared change of the session log refuted, the time is worked out when a log is read. | 2026-12-23 |
+| V1-QUESTION | ✅ | A question keeps its lines and its Markdown, is laid out again on a resize, and refuses an empty custom answer | [Receipt](receipts/question/README.md): 75 of 107 pairs where it was 35, and the panel is the same in every one. Review: rows that scrolled above the panel are not drawn again after a resize, which is V1-LONGTURN's; a reported bold row is fx's own, the pairs compare it. | 2026-12-23 |
+| V1-MENUS | ✅ | Esc, Ctrl+C and Ctrl+D leave every menu and never xfx, and the draft with its images and pastes comes back | [Receipt](receipts/menus/README.md): 374 of 615 pairs where it was 149, none worse; the new `menu-leave` 16 of 17. Found on the way and fixed: Shift+Tab over `/effort` changed the permission mode, and a paste over a panel went into the hidden composer. | 2026-12-23 |
+| V1-COLOR | ✅ | `NO_COLOR` leaves no colour and keeps bold and reverse; `TERM=dumb` is refused with a way on; a command learns the background only when it was measured | [Receipt](receipts/color/README.md): 0 colour codes where 14 kinds went out, the new `v1-no-color` 6 of 6. Review: colour codes with colons were feared to pass and cannot, they are no code a row may carry. That nothing marks the chosen row of a list without colours is as in fx and goes to V1-THEME. | 2026-12-23 |
+| V1-RESUME | ✅ | A session of another folder asks first; an unanswered question is asked again; a crash is told to the model; any size opens | `a171ef7d3` to `30b979f67`, 811 session, agent and screen tests. Driven on the release build: a log of 102.9 MB opens in 1.45 s, `ask` takes 0.35 s and 128 MiB; after `kill -9` in a command the next request says it may have partly run; Esc at the folder question leaves the log untouched. Two reviews: a fork of a partly loaded session lost old images, now in V1-FORK. Not taken: a folder that the same user swaps while the question shows, and memory for a log that somebody else would have to write into the private folder. | 2026-12-23 |
+| V1-ROWS | ✅ | Tool rows say what was done instead of a count, as in fx v0.0.21 | [Receipt](receipts/rows/README.md): 82 of 178 pairs where it was 16, none lost; what differs is mostly Ctrl+O's page (V1-CALLS). A call shows while the model still writes it, a failure gives its reason, a file name is a link. | 2026-12-23 |
+| V1-COPY | ✅ | `/copy` lists the blocks of the three newest replies; Ctrl+V pastes the clipboard's text when it holds no image | [Receipt](receipts/copy/README.md): 139 of 255 pairs where it was 100, none lost; the names and bytes of 1.2 million random replies equal those of fx's own module. Review: the list is built again at each key, which takes 1.2 ms on three replies of 500 KB; a command is copied as the model wrote it, and the screen spells out what is invisible in it. | 2026-12-23 |
+
+### Round section
+
+Built on 2026-12-23 on branches from the second slice and merged one by one. A unit was
+held to its named tests, and the whole suite is the hosted run of the slice.

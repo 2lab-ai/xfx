@@ -289,6 +289,7 @@ class Normalize(unittest.TestCase):
             ("• Working (5s)", "  Working (1s)"),
             ("» version: 0.0.21", "» version: 1.0.0 (release)"),
             ("⚠ Gateway error · retrying in 2s (try 3)", "⚠ Gateway error · retrying in 1s (try 3)"),
+            ("✓ Context compacted (3s)", "✓ Context compacted (1h2m10s)"),
             ("Pane is dead (signal term, Tue Dec 22 19:28:30 2026)", "Pane is dead (signal term, Tue Dec 22 19:28:58 2026)"),
         ):
             with self.subTest(fx=fx):
@@ -300,6 +301,9 @@ class Normalize(unittest.TestCase):
             ("⚠ Gateway error · retrying in 2s (try 3)", "⚠ Gateway error · retrying in 2s (try 2)"),
             ("⚠ Gateway error · retrying in 2s (try 3)", "⚠ Connection lost · retrying in 2s (try 3)"),
             ("  a line · retrying in 2s (try 3)", "  a line · retrying in 1s (try 3)"),
+            ("✓ Context compacted (3s)", "» Context compacted (3s)"),
+            ("✓ Context compacted (3s)", "✓ Context compacted ()"),
+            ("  Context compacted (3s)", "  Context compacted (2s)"),
             ("Pane is dead (signal term, Tue Dec 22 19:28:30 2026)", "Pane is dead (signal hup, Tue Dec 22 19:28:30 2026)"),
         ):
             with self.subTest(fx=fx):
@@ -661,9 +665,6 @@ class Ledger(unittest.TestCase):
             ("interrupt-retry", "f0.55", "⚠ Gateway error · retrying in <s> (try 2)", "V1-RETRY"),
             ("retry-resend", "cut", "⚠ Connection lost · retrying in <s> (try 2)", "V1-RETRY"),
             ("not-sent", "asked", "! Not sent: invalid e2e gateway url", "V1-RETRY"),
-            ("fast-unconfirmed", "turn", "  MARKER-ULTRA-UNCONFIRMED", "V1-MENUS"),
-            ("model", "menu", "  openai/gpt-6-astra        400K context   128K output   ⚡︎", "V1-MENUS"),
-            ("interrupt-help", "help-cc", "auto · model-a", "V1-MENUS"),
             ("p5-panels-sweep-a", "provider", "            google", "left out of 1.0 (.prd/09-v1-scope.md): sign-in"),
             ("interrupt-recovered", "rec-transcript", "  XXXXXXXX · model-a · <ms> · in 1,200 · out 40 · recovered on try 2 · no gen ID returned", "V1-RETRY"),
             ("settings-toggle", "usage", "✗ usage: /settings", "V1-SLASH"),
@@ -672,23 +673,15 @@ class Ledger(unittest.TestCase):
             ("p5-mcp-verbs", "list", "» This repo contains .mcp.json – it's ignored until you trust this folder. Run /trust.",
              "left out of 1.0 (.prd/09-v1-scope.md): `xfx mcp call`, `/trust`, `XFX_HOME` and sign-in"),
             ("p5-mcp-menu-new", "list", "  remote                  • connecting            profile", "V1-MCP"),
-            ("p5-ctrlo-mcp-args", "open", "       ↓ 3 more", "V1-MENUS"),
             ("alias", "bare", "✗ command: Unknown command. Try /help.", "V1-SLASH"),
             ("help", "open", "  /fork           fork the session as it is, or before a prompt", "V1-SLASH"),
             ("theme", "down1", "  Some bold text and code.", "V1-THEME"),
             ("fork-end", "menu", "     Fork at this exact point", "V1-FORK"),
             ("rename-generate", "generated", '» session: renamed to "Fix the renderer loop"', "V1-FORK"),
             ("draft-relaunch", "resumed", "┃ unsent words, kept", "V1-DRAFT"),
-            ("copy-targets", "targets", "        cmd_echo_one", "V1-COPY"),
-            ("copy", "copy", "auto · model-a                 Copied to clipboard.", "V1-COPY"),
-            ("copy", "copy-empty", "auto · model-a                 No assistant reply to copy.", "V1-COPY"),
             ("statusline-turn", "all-on", "» statusline: saved to global settings (scope=global)", "V1-SLASH"),
-            ("fast-astra", "uf-on", "» ultrafast: requested on", "V1-MENUS"),
             ("streaming", "mid", "  MARKER-HEAD word0", "V1-STREAM"),
-            ("quit", "quit", "Resume this session with:", "V1-START"),
-            ("toolrows", "pending", "● Preparing to read a.txt, b.txt, missing.txt", "V1-ROWS"),
-            ("toolgroup", "end", "● Edited files, ran commands, read files ✗", "V1-ROWS"),
-            ("toolgroup", "end", "  2 files changed +3 -1 · ran 2 commands · <wall> (↑5 ↓160)", "V1-ROWS"),
+            ("toolrows", "ctrlo", "● Couldn't edit b.txt: old_string not found in file. Re-read the file", "V1-CALLS"),
             ("image", "images-empty", "auto · model-a                 no pending images",
              "unowned (V1-NOTICE moved the changed settings; these answers are left)"),
             ("fulltranscript", "open", "  XXXXXXXX · model-a · <ms> · in 1,200 · out 40", "V1-CALLS"),
@@ -709,6 +702,20 @@ class Ledger(unittest.TestCase):
                 if not cause["whole_snap"]:
                     self.assertFalse(ledgermod.covering([cause], name, label, 5, "fx", "unrelated answer"))
                 self.assertEqual(ledgermod.classify(False, [(4, text, "")], name, label, approved)[0], "unresolved-defect")
+
+    def test_no_cause_excuses_a_tool_row_of_the_transcript(self):
+        """V1-ROWS built these, so a pair they differ in is a defect again."""
+        causes = ledgermod.live_causes(ledgermod.load(LEDGER, REPO))
+        for name, label, text in (
+            ("toolrows", "pending", "● Preparing to read a.txt, b.txt, missing.txt"),
+            ("toolgroup", "end", "● Edited files, ran commands, read files ✗"),
+            ("toolgroup", "end", "└ Couldn't edit b.txt · text not found"),
+            ("toolgroup", "end", "  2 files changed +3 -1 · ran 2 commands · <wall> (↑5 ↓160)"),
+            ("permissions-midturn", "first-done", "~ Running (<wall>) (↑1 ↓40)"),
+        ):
+            for side in ("fx", "xfx"):
+                with self.subTest(name=name, label=label, text=text, side=side):
+                    self.assertEqual(ledgermod.covering(causes, name, label, 5, side, text), [])
 
     def test_the_repos_ledger_loads_and_every_source_it_cites_exists(self):
         led = ledgermod.load(LEDGER, REPO)

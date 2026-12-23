@@ -187,9 +187,26 @@ pub struct Pty {
     /// version's blind spot deliberately.
     pub slave: Option<File>,
     pub slave_path: PathBuf,
+    /// Whether the harness answers `CSI 6n` ([`Self::open_silent`]).
+    answers: bool,
 }
 
+/// The launch's question, and the answer of a terminal nothing is on.
+const CURSOR_QUERY: &[u8] = b"\x1b[6n";
+const CURSOR_ON_THE_FIRST_ROW: &[u8] = b"\x1b[1;1R";
+
 impl Pty {
+    /// A terminal that does not say where its cursor is, for a case that
+    /// answers for it or is about one that never does.
+    pub fn open_silent() -> Self {
+        let mut pty = Self::open();
+        pty.answers = false;
+        pty
+    }
+
+    /// A terminal with nothing on it, which says so when it is asked where
+    /// its cursor is: the first row. A session starts there at once, where
+    /// one on a silent terminal waits a second and starts at the bottom.
     pub fn open() -> Self {
         let master = retrying("allocate a pty master", Self::allocate);
         let name: CString = ptsname(&master, Vec::new()).expect("name the pty slave");
@@ -201,6 +218,7 @@ impl Pty {
             master: Arc::new(File::from(master)),
             slave: Some(slave),
             slave_path,
+            answers: true,
         }
     }
 
@@ -316,6 +334,10 @@ pub struct Session {
     pub exited: Option<ExitStatus>,
     /// Whether the last write ended a bracketed paste ([`PASTE_PAUSE`]).
     pasted: AtomicBool,
+    /// [`Pty::answers`], and how far into [`Self::output`] the query has been
+    /// looked for.
+    answers: bool,
+    asked_to: Arc<Mutex<usize>>,
 }
 
 impl Session {
@@ -325,7 +347,13 @@ impl Session {
     /// terminal, because that is what makes a typed Ctrl-C become a real SIGINT
     /// in the child's foreground process group rather than a byte in a buffer.
     pub fn spawn(pty: &Pty, command: Command) -> Self {
-        Self::spawn_owning(pty, command, true)
+        Self::spawn_owning(pty, command, true, None)
+    }
+
+    /// [`Self::spawn`] with standard output in a pipe, which the caller reads
+    /// from [`Self::child`]: `xfx ... | reader` typed at a terminal.
+    pub fn spawn_piping_stdout(pty: &Pty, command: Command) -> Self {
+        Self::spawn_owning(pty, command, true, Some(Stdio::piped()))
     }
 
     /// Spawns a child on the pty that does **not** take it as a controlling
@@ -344,16 +372,22 @@ impl Session {
     /// typed Ctrl-C becoming a real `SIGINT` needs one, and this constructor
     /// cannot prove that.
     pub fn spawn_without_taking_the_terminal(pty: &Pty, command: Command) -> Self {
-        Self::spawn_owning(pty, command, false)
+        Self::spawn_owning(pty, command, false, None)
     }
 
-    fn spawn_owning(pty: &Pty, mut command: Command, take_terminal: bool) -> Self {
+    fn spawn_owning(
+        pty: &Pty,
+        mut command: Command,
+        take_terminal: bool,
+        stdout: Option<Stdio>,
+    ) -> Self {
         let slave = open_slave(&pty.slave_path);
         let stdin = slave.try_clone().expect("clone the pty slave");
-        let stdout = slave.try_clone().expect("clone the pty slave");
+        let stdout =
+            stdout.unwrap_or_else(|| Stdio::from(slave.try_clone().expect("clone the pty slave")));
         command
             .stdin(Stdio::from(stdin))
-            .stdout(Stdio::from(stdout))
+            .stdout(stdout)
             .stderr(Stdio::from(slave));
         if take_terminal {
             // SAFETY: both calls are async-signal-safe and touch only this
@@ -370,13 +404,29 @@ impl Session {
         }
         let child = xfx::process::spawn(&mut command).expect("spawn xfx on the pty");
 
-        let master = Arc::clone(&pty.master);
-        let output = Arc::new(Mutex::new(Vec::new()));
-        let reading = Arc::new(AtomicBool::new(true));
-        let thread_master = Arc::clone(&master);
-        let thread_output = Arc::clone(&output);
-        let thread_reading = Arc::clone(&reading);
-        let reader = thread::spawn(move || {
+        let mut session = Self {
+            child,
+            master: Arc::clone(&pty.master),
+            output: Arc::new(Mutex::new(Vec::new())),
+            reading: Arc::new(AtomicBool::new(false)),
+            reader: None,
+            exited: None,
+            pasted: AtomicBool::new(false),
+            answers: pty.answers,
+            asked_to: Arc::new(Mutex::new(0)),
+        };
+        session.start_reading();
+        session
+    }
+
+    /// Reads the terminal from here on, into [`Self::text`].
+    pub fn start_reading(&mut self) {
+        self.reading.store(true, Ordering::SeqCst);
+        let thread_master = Arc::clone(&self.master);
+        let thread_output = Arc::clone(&self.output);
+        let thread_reading = Arc::clone(&self.reading);
+        let asked_to = self.answers.then(|| Arc::clone(&self.asked_to));
+        self.reader = Some(thread::spawn(move || {
             let mut buffer = [0u8; 4096];
             while thread_reading.load(Ordering::SeqCst) {
                 match (&*thread_master).read(&mut buffer) {
@@ -387,27 +437,29 @@ impl Session {
                     // non-blocking. Both cases are still handled: the reader
                     // must not spin on a descriptor that is genuinely finished.
                     Ok(0) => break,
-                    Ok(read) => thread_output
-                        .lock()
-                        .expect("output lock")
-                        .extend_from_slice(&buffer[..read]),
+                    Ok(read) => {
+                        let mut output = thread_output.lock().expect("output lock");
+                        output.extend_from_slice(&buffer[..read]);
+                        let Some(asked_to) = &asked_to else {
+                            continue;
+                        };
+                        let mut from = asked_to.lock().expect("query lock");
+                        while let Some(at) = output[*from..]
+                            .windows(CURSOR_QUERY.len())
+                            .position(|window| window == CURSOR_QUERY)
+                        {
+                            *from += at + CURSOR_QUERY.len();
+                            // Seven bytes into a queue a launch leaves empty.
+                            let _ = (&*thread_master).write(CURSOR_ON_THE_FIRST_ROW);
+                        }
+                    }
                     Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                         thread::sleep(IDLE_POLL);
                     }
                     Err(_) => break,
                 }
             }
-        });
-
-        Self {
-            child,
-            master,
-            output,
-            reading,
-            reader: Some(reader),
-            exited: None,
-            pasted: AtomicBool::new(false),
-        }
+        }));
     }
 
     /// Everything the terminal has received so far, decoded leniently: a test
@@ -615,6 +667,16 @@ impl Session {
         self.text()
     }
 
+    /// Reads nothing more off the terminal, and closes nothing: what a frozen
+    /// window, a stopped relay or a dead link is to the program on it. Keys
+    /// still reach the child.
+    pub fn stop_reading(&mut self) {
+        self.reading.store(false, Ordering::SeqCst);
+        if let Some(reader) = self.reader.take() {
+            reader.join().expect("join the pty reader");
+        }
+    }
+
     /// Exits through `/quit` and requires a clean status.
     pub fn quit(&mut self) -> ExitStatus {
         self.type_line("/quit");
@@ -626,7 +688,17 @@ impl Drop for Session {
     fn drop(&mut self) {
         if self.exited.is_none() {
             let _ = self.child.kill();
-            let _ = self.child.wait();
+            // Read while it dies: on macOS a process that leads its session is
+            // not gone, killed or not, before the terminal took what it wrote,
+            // and a case that stopped reading ([`Session::stop_reading`]) left
+            // that here.
+            let mut unread = [0u8; 4096];
+            let deadline = Instant::now() + WAIT;
+            while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < deadline {
+                if !matches!((&*self.master).read(&mut unread), Ok(read) if read > 0) {
+                    thread::sleep(IDLE_POLL);
+                }
+            }
         }
         self.reading.store(false, Ordering::SeqCst);
         if let Some(reader) = self.reader.take() {

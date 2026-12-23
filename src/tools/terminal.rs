@@ -25,7 +25,7 @@
 //! - **Direct.** The argv is executed with no shell process anywhere. Nothing
 //!   re-parses the command text, so quoting, globbing, substitution, and
 //!   redirection are not merely disallowed -- there is no component present that
-//!   could perform them. This is the only route `auto` admits.
+//!   could perform them. This is the only route `auto` admits by itself.
 //! - **Reviewed shell.** `/bin/bash --noprofile --norc -c <command>` in every
 //!   mode -- `/bin/sh -c <command>` where there is no `/bin/bash` -- with the
 //!   exact shell, text, cwd, and environment that were fingerprinted at
@@ -634,7 +634,7 @@ impl Outcome {
     /// it -- the output it wrote and how it ended, `signal 15` for one that
     /// stopped when asked (`fx-resume-tools-40x120-live-ctrl-o`) -- in the
     /// frame a finished command's result is in, so the screen reads it as one
-    /// ([`ToolResult::presented`]).
+    /// ([`super::Watched::presented`]).
     fn cancelled(self, of: &Running, max: usize) -> ToolResult {
         let notice = stranded_notice(self.stranded);
         let output = if notice.is_empty() {

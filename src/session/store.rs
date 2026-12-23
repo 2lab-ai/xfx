@@ -33,10 +33,10 @@
 //! [`SessionStore::list`] can reuse stamped summaries. It falls back to the
 //! published manifest and reports skipped entries rather than failing a listing.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
@@ -52,6 +52,9 @@ use crate::config::PermissionMode;
 use crate::gateway::protocol::{Message, ResultStatus, ToolCall};
 use crate::permission::Grant;
 use crate::provider::Wire;
+
+use folder::Standing;
+pub use folder::{Elsewhere, Moved};
 
 use super::event::{
     new_identifier, system_now_ms, EventEnvelope, RecordedImage, RecordedToolCall, SessionEvent,
@@ -80,8 +83,23 @@ pub const STORAGE_FORMAT: &str = "event_log_v1";
 /// The most characters a session id may have.
 const MAX_SESSION_ID_BYTES: usize = 64;
 
-/// The most bytes one session's log may reach.
-const MAX_EVENT_LOG_BYTES: u64 = 64 * 1024 * 1024;
+/// How much of a log's end an opened session holds in memory
+/// (`max_open_cycle_bytes_default`, `src/core/session/session_adapter.zig`,
+/// `vercel-labs/fx` v0.0.21). A log has no size of its own to stop at.
+const LOADED_BYTES: u64 = 20 * 1024 * 1024;
+
+/// What the model reads in place of the turns an open left in the log
+/// (`open_cut_model_note`).
+pub(crate) const NOT_LOADED: &str = "Older turns of this conversation were not loaded because \
+they are too large. Ask the person if you need them.";
+
+/// What the person reads of the same (`open_cut_notice`).
+pub(crate) const TOO_LARGE_TO_LOAD: &str = "This session is too large to load whole: xfx shows \
+the newest 20 MB of turns. Older turns stay saved.";
+
+/// The same where no turn is shown: what `ask` says of what the model has.
+pub(crate) const NOT_ALL_READ: &str = "This session is too large to load whole: the model reads \
+the newest 20 MB of turns. Older turns stay saved.";
 
 /// The most bytes a manifest may occupy (`session_projection.zig:11`).
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
@@ -223,6 +241,13 @@ pub enum SessionError {
     /// which reads every prompt image's blob as it reads the conversation,
     /// `InvalidSessionFormat` or `Io` ([`read_snapshots`]).
     Unreadable { id: String, error: &'static str },
+    /// The session works in another folder than this one, `here`, and that
+    /// folder still exists: opening it here is the person's to say
+    /// ([`Elsewhere`]).
+    OtherFolder {
+        session: Box<SessionSummary>,
+        here: String,
+    },
     /// Another process holds this session open for writing.
     ///
     /// Distinct from [`Self::Corrupt`] on purpose: nothing is wrong with the
@@ -287,6 +312,16 @@ impl fmt::Display for SessionError {
                 ..
             } => f.write_str("saved session is unreadable."),
             Self::Unreadable { error, .. } => f.write_str(error),
+            // The folder is a file's words, said as `Corrupt`'s detail is.
+            Self::OtherFolder { session, here } => {
+                let theirs = crate::output::safe_one_line(&session.workspace_root, usize::MAX);
+                let id = &session.id;
+                write!(
+                    f,
+                    "session `{id}` works in {theirs}, and this is {here}; run it from {theirs}, \
+                     or open the session here with `xfx --resume {id}`"
+                )
+            }
             Self::Busy { id } => write!(
                 f,
                 "session `{id}` is already open for writing by another xfx process; \
@@ -740,8 +775,9 @@ pub struct HistoryTurn {
     #[serde(skip)]
     pub goal: bool,
     pub steps: Vec<TurnStep>,
-    /// `None` for a turn whose conclusion never reached the log, which is what a
-    /// crash mid-turn looks like.
+    /// `None` for a turn whose conclusion has not reached the log: one still
+    /// running, or the newest of a session its process left, until the next
+    /// open concludes it ([`SessionRecorder::conclude_left_turn`]).
     pub outcome: Option<TurnConclusion>,
     /// When it was asked and when it ended, and what the provider said it
     /// wrote: the facts a resumed screen's turn summary is made of
@@ -775,6 +811,8 @@ impl HistoryTurn {
             }
             None => false,
         };
+        // A turn its process left kept its prompt: nobody gave it back.
+        let failed = failed && !self.outcome.as_ref().is_some_and(TurnConclusion::is_left);
         let wrote = self.timing.output_tokens.is_some_and(|tokens| tokens > 0);
         failed
             && !wrote
@@ -932,6 +970,10 @@ pub struct TurnTiming {
     pub started_at_ms: i64,
     /// The `turn_concluded` frame's, for a turn that has one.
     pub concluded_at_ms: Option<i64>,
+    /// How much of the time between was spent on compactions, which the
+    /// turn's summary row leaves out: from the frame before each checkpoint
+    /// to the checkpoint.
+    pub compacted_ms: i64,
     /// Out as the turn's summary row said it (`turn_output_tokens`), or, on
     /// a frame from before that was kept, what the provider reported for the
     /// answering step. `None` when its `usage_recorded` frame said neither or
@@ -957,6 +999,11 @@ pub struct DurableState {
     pub provider: Option<String>,
     pub permission_mode: PermissionMode,
     pub turns: Vec<HistoryTurn>,
+    /// How many of the oldest [`Self::turns`] have their steps in the log
+    /// alone: the session was too large to load whole. Each keeps its place,
+    /// its prompt and how it ended, so a fork, a count and a title are what
+    /// they are of a session loaded whole.
+    pub in_log: usize,
     pub grants: Vec<Grant>,
     pub total_input_tokens: u64,
     pub total_output_tokens: u64,
@@ -979,6 +1026,15 @@ pub struct DurableState {
     /// it covers are still in [`Self::turns`] -- a resumed screen shows them
     /// -- and [`Self::history_messages`] sends its compacted form instead.
     pub checkpoint: Option<Checkpoint>,
+    /// How much of the model's window the conversation took when a provider
+    /// last said so: what the context meter shows, which moves on a turn's
+    /// count alone, as the live one does. A count of nought is none: a build
+    /// before 1.0 wrote it for a provider that gave no count.
+    pub context_used: Option<u64>,
+    /// The provider's count of the last measured request, for estimates to be
+    /// scaled by ([`crate::agent::compact::Calibration`]). Gone with a
+    /// compaction, as in the process that made it.
+    pub calibration: Option<crate::agent::compact::Calibration>,
 }
 
 impl DurableState {
@@ -993,6 +1049,7 @@ impl DurableState {
             provider: None,
             permission_mode: PermissionMode::Ask,
             turns: Vec::new(),
+            in_log: 0,
             grants: Vec::new(),
             total_input_tokens: 0,
             total_output_tokens: 0,
@@ -1002,6 +1059,8 @@ impl DurableState {
             goal: None,
             turn_settings: None,
             checkpoint: None,
+            context_used: None,
+            calibration: None,
         }
     }
 
@@ -1011,14 +1070,37 @@ impl DurableState {
         Self::empty()
     }
 
+    /// The loaded turns: what a screen can show of the session.
+    pub fn loaded_turns(&self) -> &[HistoryTurn] {
+        &self.turns[self.in_log..]
+    }
+
+    /// Lets go of the steps of the oldest turn that has them.
+    fn leave_in_log(&mut self) {
+        if let Some(turn) = self.turns.get_mut(self.in_log) {
+            turn.steps = Vec::new();
+            turn.seqs.steps = Vec::new();
+            self.in_log += 1;
+        }
+    }
+
+    fn covered_turns(&self) -> usize {
+        self.checkpoint
+            .as_ref()
+            .map_or(0, |checkpoint| checkpoint.covered_turns)
+    }
+
+    /// How many turns the model has neither word for word nor compacted,
+    /// because they were not loaded ([`NOT_LOADED`]).
+    pub fn left_out(&self) -> usize {
+        self.in_log.saturating_sub(self.covered_turns())
+    }
+
     /// The turns a compaction has not covered yet: what the model reads word
     /// for word, and what the next compaction may compact.
     pub fn uncovered_turns(&self) -> &[HistoryTurn] {
-        let covered = self
-            .checkpoint
-            .as_ref()
-            .map_or(0, |checkpoint| checkpoint.covered_turns);
-        &self.turns[covered.min(self.turns.len())..]
+        let from = self.covered_turns().max(self.in_log);
+        &self.turns[from.min(self.turns.len())..]
     }
 
     /// [`Self::uncovered_turns`] as the model reads them: the first one cut
@@ -1028,9 +1110,11 @@ impl DurableState {
     /// `vercel-labs/fx@c1db9191 src/core/compactor/window.zig:286-290`). Not one
     /// that answered nothing ([`HistoryTurn::answered_nothing`]).
     pub fn retained_turns(&self) -> Vec<std::borrow::Cow<'_, HistoryTurn>> {
+        // The turn a checkpoint cut inside may itself be in the log alone.
         let covered_steps = self
             .checkpoint
             .as_ref()
+            .filter(|_| self.left_out() == 0)
             .map_or(0, |checkpoint| checkpoint.covered_steps);
         self.uncovered_turns()
             .iter()
@@ -1090,9 +1174,9 @@ impl DurableState {
     /// got its result is answered `aborted by user` as an error, and otherwise
     /// the turn's last answer is closed by a sentence saying it ended before
     /// completion; then the model is told, in a message of its own, not to
-    /// carry the turn on unasked ([`TURN_ABORTED`]). A turn with no conclusion
-    /// in the log -- a crash -- is replayed as it always was, the incomplete
-    /// group dropped.
+    /// carry the turn on unasked ([`TURN_ABORTED`]). A turn its process left
+    /// is closed the same way, but nobody aborted its calls: the one that was
+    /// running may have run, and is said so ([`left`]).
     ///
     /// **A compacted conversation is sent in place of the turns it covers**
     /// ([`Self::checkpoint`]): one user message holding its text, then the
@@ -1134,6 +1218,18 @@ impl DurableState {
             out.push(Message::user(super::checkpoint::render(
                 &checkpoint.compacted,
             )));
+        }
+        if self.left_out() > 0 {
+            // The compacted form of a turn cut inside says that its message
+            // follows, which was kept.
+            if let Some(Checkpoint { covered_turns, .. }) = self
+                .checkpoint
+                .as_ref()
+                .filter(|past| past.compacted.open.is_some())
+            {
+                out.push(Message::user(self.turns[*covered_turns].user.as_str()));
+            }
+            out.push(Message::user(NOT_LOADED));
         }
         let mut copies = Vec::new();
         for turn in turns {
@@ -1219,8 +1315,60 @@ pub fn turn_messages(
     turn: &HistoryTurn,
     active: &Wire,
     model: &str,
-    mut copies: Option<&mut Vec<SavedCopy>>,
+    copies: Option<&mut Vec<SavedCopy>>,
 ) -> Vec<Message> {
+    let Replayed {
+        mut out,
+        pending,
+        awaiting,
+        named,
+        finished,
+        stopped,
+        ..
+    } = replay_steps(turn, active, model, copies);
+    if turn.outcome.as_ref().is_some_and(TurnConclusion::is_left) {
+        left::close(turn, &mut out, pending);
+    } else if matches!(turn.outcome, Some(TurnConclusion::Interrupted { .. })) {
+        let stopped_under = stopped || !awaiting.is_empty();
+        close_interrupted(
+            &mut out,
+            1,
+            pending,
+            &awaiting,
+            &named,
+            &finished,
+            stopped_under,
+        );
+    }
+    out
+}
+
+/// A turn's steps as messages, before anything closes it.
+struct Replayed {
+    /// The user message, then every step whose calls all came back.
+    out: Vec<Message>,
+    /// The step still waiting for results.
+    pending: Vec<Message>,
+    /// The calls it waits for, by id.
+    awaiting: Vec<String>,
+    /// Every call of the turn, by id, with its tool.
+    named: Vec<(String, String)>,
+    /// The tools that returned, in order.
+    finished: Vec<String>,
+    /// Whether the last step holds a call that was stopped rather than
+    /// finished.
+    stopped: bool,
+    /// How many messages of the turn's own there are after each step.
+    after: Vec<usize>,
+}
+
+/// [`turn_messages`], less what closes a turn that did not finish.
+fn replay_steps(
+    turn: &HistoryTurn,
+    active: &Wire,
+    model: &str,
+    mut copies: Option<&mut Vec<SavedCopy>>,
+) -> Replayed {
     let mut out = Vec::new();
     // Every image the prompt carried goes with it again, as upstream
     // re-sends the history's images on every request
@@ -1267,6 +1415,7 @@ pub fn turn_messages(
         Message::user_with_images(turn.user.clone(), images)
     });
     let opened = out.len();
+    let mut after = Vec::with_capacity(turn.steps.len());
     let mut pending: Vec<Message> = Vec::new();
     let mut awaiting: Vec<String> = Vec::new();
     // The calls of the step being answered, by id, for the aborted
@@ -1293,6 +1442,7 @@ pub fn turn_messages(
                     && raw_content.is_empty()
                     && responses_state.is_empty()
                 {
+                    after.push(out.len() - opened + pending.len());
                     continue;
                 }
                 let calls: Vec<ToolCall> = tool_calls
@@ -1431,20 +1581,17 @@ pub fn turn_messages(
         if awaiting.is_empty() {
             out.append(&mut pending);
         }
+        after.push(out.len() - opened + pending.len());
     }
-    if matches!(turn.outcome, Some(TurnConclusion::Interrupted { .. })) {
-        let stopped_under = stopped || !awaiting.is_empty();
-        close_interrupted(
-            &mut out,
-            opened,
-            pending,
-            &awaiting,
-            &named,
-            &finished,
-            stopped_under,
-        );
+    Replayed {
+        out,
+        pending,
+        awaiting,
+        named,
+        finished,
+        stopped,
+        after,
     }
-    out
 }
 
 /// Closes a turn that did not finish, as upstream's history does
@@ -1719,12 +1866,6 @@ impl SessionManifest {
         if self.last_event_seq == 0 || self.event_log_bytes == 0 {
             return Err("the manifest publishes an empty boundary".to_string());
         }
-        if self.event_log_bytes > MAX_EVENT_LOG_BYTES {
-            return Err(format!(
-                "the manifest publishes {} bytes, over the {MAX_EVENT_LOG_BYTES}-byte log limit",
-                self.event_log_bytes
-            ));
-        }
         if !is_digest(&self.event_log_sha256) {
             return Err("the manifest digest is not 64 lowercase hex characters".to_string());
         }
@@ -1954,9 +2095,9 @@ pub struct NewSession {
 #[derive(Debug)]
 pub struct Resumed {
     pub session: WritableSession,
-    /// True when the session was bound to another workspace and this resume
-    /// rebound it, which is a durable event rather than a display detail.
-    pub rebound: bool,
+    /// The folder it worked in until this resume took it to another one, which
+    /// is a durable event ([`SessionEvent::WorkspaceRebound`]) and is said.
+    pub moved: Option<Moved>,
 }
 
 /// `~/.xfx/sessions`, and everything that may be done to it.
@@ -1971,6 +2112,7 @@ pub struct SessionStore {
     unsaved: bool,
     clock: Clock,
     scan_cap: usize,
+    loaded_bytes: u64,
 }
 
 /// Why a store with no home ([`SessionStore::unsaved`]) did nothing: upstream's
@@ -2017,6 +2159,7 @@ impl SessionStore {
             unsaved: false,
             clock: Clock::system(),
             scan_cap: MAX_SCANNED_SESSIONS,
+            loaded_bytes: LOADED_BYTES,
         }
     }
 
@@ -2195,16 +2338,6 @@ impl SessionStore {
             id: session.id.as_str().to_string(),
             detail: err.to_string(),
         })?;
-        if session.written_bytes + line.len() as u64 > MAX_EVENT_LOG_BYTES {
-            return Err(SessionError::Corrupt {
-                id: session.id.as_str().to_string(),
-                detail: format!(
-                    "the event log would exceed its {MAX_EVENT_LOG_BYTES}-byte limit; \
-                     start a new session"
-                ),
-            });
-        }
-
         if let Some(disk) = session.disk.as_mut() {
             disk.append(
                 &session.id,
@@ -2456,7 +2589,11 @@ impl SessionStore {
         self.verify_store_dirs()?;
         let id = self.resolve(selector, workspace)?;
         let manifest = self.read_manifest(&id)?;
-        let replay = self.replay(&id, &manifest)?;
+        let load = Load {
+            bytes: 0,
+            turns: crate::output::MAX_DETAIL_TURNS,
+        };
+        let replay = self.replay(&id, &manifest, load)?;
         Ok(SessionDetail {
             summary: SessionSummary::from_manifest(&replay.manifest),
             manifest: replay.manifest,
@@ -2486,12 +2623,14 @@ impl SessionStore {
     /// Reopens a session for writing, truncating any unpublished crash tail.
     ///
     /// `Selector::Last` is scoped to `workspace` and never leaves it. An exact
-    /// id may be resumed from anywhere, and doing so from a different workspace
-    /// writes a [`SessionEvent::WorkspaceRebound`] before the turn runs, so the
-    /// move is a fact in the log rather than a silent reinterpretation of every
-    /// relative path in the history.
+    /// id names a session of any folder, and one of a folder that still exists
+    /// and is not this one is refused with nothing written
+    /// ([`SessionError::OtherFolder`]). A folder that is gone leaves its
+    /// session here: a [`SessionEvent::WorkspaceRebound`] before the turn
+    /// runs, so the move is a fact in the log rather than a silent
+    /// reinterpretation of every relative path in the history.
     pub fn resume(&self, selector: &Selector, workspace: &Path) -> Result<Resumed, SessionError> {
-        self.resume_within(selector, workspace, Wait::Grace)
+        self.resume_within(selector, workspace, Wait::Grace, Elsewhere::Refuse)
     }
 
     /// [`Self::resume`], refusing at once when another process holds the
@@ -2502,12 +2641,21 @@ impl SessionStore {
     /// picking from a list is owed for a session open elsewhere is the reason,
     /// at once, on the row they picked -- and the runtime thread that asks is
     /// one a prompt typed next would otherwise wait behind.
+    ///
+    /// `elsewhere` is what the person has said of a session of another folder.
     pub fn resume_without_waiting(
         &self,
         selector: &Selector,
         workspace: &Path,
+        elsewhere: Elsewhere,
     ) -> Result<Resumed, SessionError> {
-        self.resume_within(selector, workspace, Wait::None)
+        self.resume_within(selector, workspace, Wait::None, elsewhere)
+    }
+
+    /// The folder session `id` works in, as its manifest names it.
+    pub(crate) fn folder(&self, id: &SessionId) -> Result<PathBuf, SessionError> {
+        self.verify_store_dirs()?;
+        Ok(self.read_manifest(id)?.manifest.workspace_root.into())
     }
 
     fn resume_within(
@@ -2515,6 +2663,7 @@ impl SessionStore {
         selector: &Selector,
         workspace: &Path,
         wait: Wait,
+        elsewhere: Elsewhere,
     ) -> Result<Resumed, SessionError> {
         self.require_writable()?;
         self.verify_store_dirs()?;
@@ -2537,7 +2686,16 @@ impl SessionStore {
         lock_exclusive_within(&file, &log_path, &id, wait)?;
 
         let manifest = self.read_manifest(&id)?;
-        let replay = self.replay(&id, &manifest)?;
+        // Before the log is read, and long before anything is written. The
+        // replay below holds the log to the folder the manifest names.
+        let standing = folder::standing(&manifest.manifest.workspace_root, workspace);
+        if standing == Standing::Elsewhere && elsewhere == Elsewhere::Refuse {
+            return Err(SessionError::OtherFolder {
+                session: Box::new(SessionSummary::from_manifest(&manifest.manifest)),
+                here: workspace_key(workspace),
+            });
+        }
+        let replay = self.replay(&id, &manifest, self.load())?;
         let upgrade = manifest.incomplete();
         let manifest = replay.manifest;
 
@@ -2576,16 +2734,13 @@ impl SessionStore {
         if upgrade && !rebound {
             self.write_manifest(&dir, &manifest)?;
         }
-        let mut hasher = Sha256::new();
-        hasher.update(&replay.bytes);
-
         let mut session = WritableSession {
             id,
             disk: Some(Disk { dir, file }),
             log_generation: manifest.log_generation.clone(),
             written_bytes: manifest.event_log_bytes,
             published_bytes: manifest.event_log_bytes,
-            hasher,
+            hasher: replay.hasher,
             next_seq: manifest.last_event_seq + 1,
             event_ids: replay.event_ids,
             state,
@@ -2593,8 +2748,16 @@ impl SessionStore {
             poisoned: None,
         };
 
+        let mut moved = None;
         if rebound {
             let previous = session.state.workspace_root.clone();
+            // Another name for the same folder is written down and moves
+            // nothing.
+            moved = (standing != Standing::Here).then(|| Moved {
+                from: previous.clone(),
+                to: requested.clone(),
+                gone: standing == Standing::Gone,
+            });
             self.append(
                 &mut session,
                 SessionEvent::WorkspaceRebound {
@@ -2604,10 +2767,19 @@ impl SessionStore {
             )?;
             self.publish(&mut session)?;
         }
-        Ok(Resumed { session, rebound })
+        Ok(Resumed { session, moved })
     }
 
     // -- internals ----------------------------------------------------------
+
+    /// What an open for writing holds: the newest turns within
+    /// [`LOADED_BYTES`], and the newest of all whatever its size.
+    fn load(&self) -> Load {
+        Load {
+            bytes: self.loaded_bytes,
+            turns: 1,
+        }
+    }
 
     fn require_writable(&self) -> Result<(), SessionError> {
         if self.writable {
@@ -2689,7 +2861,8 @@ impl SessionStore {
     ) -> Result<SessionSummary, SessionError> {
         let projection = self.read_manifest(id)?;
         if stale || projection.incomplete() {
-            let replay = self.replay_with(id, &projection, cancelled)?;
+            let load = Load { bytes: 0, turns: 1 };
+            let replay = self.replay_with(id, &projection, load, cancelled)?;
             return Ok(SessionSummary::from_manifest(&replay.manifest));
         }
         let log = self.session_dir(id).join(EVENTS_FILE);
@@ -2746,95 +2919,43 @@ impl SessionStore {
         Ok(projection)
     }
 
-    fn replay(&self, id: &SessionId, projection: &Projection) -> Result<Replay, SessionError> {
-        self.replay_with(id, projection, &mut || false)
+    fn replay(
+        &self,
+        id: &SessionId,
+        projection: &Projection,
+        load: Load,
+    ) -> Result<Replay, SessionError> {
+        self.replay_with(id, projection, load, &mut || false)
     }
 
-    /// Reads exactly the published bytes and rebuilds the state from them.
+    /// Reads exactly the published bytes, once, and rebuilds the state from
+    /// them, holding the steps of the turns `load` asks for.
     fn replay_with(
         &self,
         id: &SessionId,
         projection: &Projection,
+        load: Load,
         cancelled: &mut impl FnMut() -> bool,
     ) -> Result<Replay, SessionError> {
         let mut manifest = projection.manifest.clone();
-        let path = self.session_dir(id).join(EVENTS_FILE);
         let corrupt = |detail: String| SessionError::Corrupt {
             id: id.as_str().to_string(),
             detail,
         };
-
-        let mut file = open_regular(&path).map_err(|err| io_error(&path, err))?;
-        let length = file.metadata().map_err(|err| io_error(&path, err))?.len();
-        if length < manifest.event_log_bytes {
-            return Err(corrupt(format!(
-                "the manifest publishes {} bytes but the log holds {length}",
-                manifest.event_log_bytes
-            )));
-        }
-
-        let mut bytes = vec![0u8; manifest.event_log_bytes as usize];
-        let mut hash = Sha256::new();
-        for part in bytes.chunks_mut(64 * 1024) {
-            if cancelled() {
-                return Err(io_error(&path, io::ErrorKind::Interrupted.into()));
-            }
-            file.read_exact(part).map_err(|err| io_error(&path, err))?;
-            hash.update(&*part);
-        }
-        let digest = hex(&hash.finalize());
-        if digest != manifest.event_log_sha256 {
-            return Err(corrupt(format!(
-                "the published bytes hash to {digest}, not the {} the manifest names",
-                manifest.event_log_sha256
-            )));
-        }
-
-        let text = String::from_utf8(bytes.clone())
-            .map_err(|_| corrupt("the published bytes are not UTF-8".to_string()))?;
-        if !text.ends_with('\n') {
-            return Err(corrupt(
-                "the published boundary does not land on the end of a frame".to_string(),
-            ));
-        }
-
+        let floor = manifest.event_log_bytes.saturating_sub(load.bytes);
         let mut state = DurableState::empty();
-        let mut event_ids: BTreeSet<String> = BTreeSet::new();
-        let mut expected_seq = 1u64;
-        for line in text.lines() {
-            if cancelled() {
-                return Err(io_error(&path, io::ErrorKind::Interrupted.into()));
+        // Where each turn that has its steps began, oldest first.
+        let mut began: VecDeque<u64> = VecDeque::new();
+        let read = self.read_log(id, &manifest, cancelled, &mut |at, envelope| {
+            if matches!(envelope.event, SessionEvent::UserMessage { .. }) {
+                while began.len() >= load.turns && began.front().is_some_and(|at| *at < floor) {
+                    began.pop_front();
+                    state.leave_in_log();
+                }
+                began.push_back(at);
             }
-            let envelope = EventEnvelope::decode(line).map_err(|err| corrupt(err.to_string()))?;
-            if envelope.seq != expected_seq {
-                return Err(corrupt(format!(
-                    "the log jumps from sequence {} to {}",
-                    expected_seq - 1,
-                    envelope.seq
-                )));
-            }
-            if envelope.log_generation != manifest.log_generation {
-                return Err(corrupt(format!(
-                    "event {} belongs to another log generation",
-                    envelope.seq
-                )));
-            }
-            if !event_ids.insert(envelope.event_id.clone()) {
-                return Err(corrupt(format!(
-                    "event id {} appears more than once",
-                    envelope.event_id
-                )));
-            }
-            apply(&mut state, &envelope).map_err(corrupt)?;
-            expected_seq += 1;
-        }
-        if expected_seq - 1 != manifest.last_event_seq {
-            return Err(corrupt(format!(
-                "the manifest publishes through sequence {} but the log ends at {}",
-                manifest.last_event_seq,
-                expected_seq - 1
-            )));
-        }
+            apply(&mut state, &envelope).map_err(corrupt)
+        })?;
         if projection.missing[0] {
             manifest.history_turns = state.turns.len() as u64;
         }
@@ -2852,10 +2973,144 @@ impl SessionStore {
         Ok(Replay {
             manifest,
             state,
-            event_ids,
-            bytes,
+            event_ids: read.event_ids,
+            hasher: read.hasher,
         })
     }
+
+    /// Hands every published frame of `id`'s log to `each`, in order, with the
+    /// byte it starts at, and checks the log against its manifest: its length,
+    /// its digest and the order of its frames. One pass, which holds one frame
+    /// at a time.
+    ///
+    /// A log whose bytes are not the published ones is refused as that,
+    /// whatever its frames were taken for on the way.
+    fn read_log(
+        &self,
+        id: &SessionId,
+        manifest: &SessionManifest,
+        cancelled: &mut impl FnMut() -> bool,
+        each: &mut dyn FnMut(u64, EventEnvelope) -> Result<(), SessionError>,
+    ) -> Result<ReadLog, SessionError> {
+        let path = self.session_dir(id).join(EVENTS_FILE);
+        let corrupt = |detail: String| SessionError::Corrupt {
+            id: id.as_str().to_string(),
+            detail,
+        };
+        let published = manifest.event_log_bytes;
+        let file = open_regular(&path).map_err(|err| io_error(&path, err))?;
+        let length = file.metadata().map_err(|err| io_error(&path, err))?.len();
+        if length < published {
+            return Err(corrupt(format!(
+                "the manifest publishes {published} bytes but the log holds {length}"
+            )));
+        }
+
+        let mut log = BufReader::with_capacity(64 * 1024, file).take(published);
+        let mut hasher = Sha256::new();
+        let mut event_ids: BTreeSet<String> = BTreeSet::new();
+        let mut last_seq = 0u64;
+        let mut line = Vec::new();
+        let mut at = 0u64;
+        let mut refused = None;
+        while at < published {
+            if cancelled() {
+                return Err(io_error(&path, io::ErrorKind::Interrupted.into()));
+            }
+            line.clear();
+            let read = Read::take(
+                &mut log,
+                crate::session::event::MAX_EVENT_FRAME_BYTES as u64,
+            )
+            .read_until(b'\n', &mut line)
+            .map_err(|err| io_error(&path, err))?;
+            if read == 0 {
+                return Err(io_error(&path, io::ErrorKind::UnexpectedEof.into()));
+            }
+            hasher.update(&line);
+            let starts = at;
+            at += read as u64;
+            if refused.is_some() {
+                continue;
+            }
+            let checked = frame_of(&line, at == published).and_then(|envelope| {
+                last_seq += 1;
+                if envelope.seq != last_seq {
+                    return Err(format!(
+                        "the log jumps from sequence {} to {}",
+                        last_seq - 1,
+                        envelope.seq
+                    ));
+                }
+                if envelope.log_generation != manifest.log_generation {
+                    return Err(format!(
+                        "event {} belongs to another log generation",
+                        envelope.seq
+                    ));
+                }
+                if !event_ids.insert(envelope.event_id.clone()) {
+                    return Err(format!(
+                        "event id {} appears more than once",
+                        envelope.event_id
+                    ));
+                }
+                Ok(envelope)
+            });
+            refused = checked
+                .map_err(corrupt)
+                .and_then(|envelope| each(starts, envelope))
+                .err();
+        }
+        let digest = hex(&hasher.clone().finalize());
+        if digest != manifest.event_log_sha256 {
+            return Err(corrupt(format!(
+                "the published bytes hash to {digest}, not the {} the manifest names",
+                manifest.event_log_sha256
+            )));
+        }
+        if let Some(refused) = refused {
+            return Err(refused);
+        }
+        if last_seq != manifest.last_event_seq {
+            return Err(corrupt(format!(
+                "the manifest publishes through sequence {} but the log ends at {last_seq}",
+                manifest.last_event_seq
+            )));
+        }
+        Ok(ReadLog { hasher, event_ids })
+    }
+}
+
+/// One line of a log, its newline included, as the frame it is; `last` is the
+/// last of the published bytes.
+fn frame_of(line: &[u8], last: bool) -> Result<EventEnvelope, String> {
+    let Some(frame) = line.strip_suffix(b"\n") else {
+        return Err(if last {
+            "the published boundary does not land on the end of a frame".to_string()
+        } else {
+            "a frame of the log is over the frame limit".to_string()
+        });
+    };
+    let text =
+        std::str::from_utf8(frame).map_err(|_| "the published bytes are not UTF-8".to_string())?;
+    EventEnvelope::decode(text).map_err(|err| err.to_string())
+}
+
+/// What [`SessionStore::read_log`] leaves its caller: what the next append
+/// goes on from.
+struct ReadLog {
+    hasher: Sha256,
+    event_ids: BTreeSet<String>,
+}
+
+/// How much of a log is held as its turns' steps: a turn's when it began
+/// within the log's last `bytes`, or is one of its last `turns`. What else the
+/// log says -- the title, the grants, each older turn's prompt and end -- is
+/// read off the whole of it.
+#[derive(Debug, Clone, Copy)]
+struct Load {
+    bytes: u64,
+    turns: usize,
 }
 
 /// Retain which counts were absent until replay has checked the digest,
@@ -2934,7 +3189,7 @@ struct Replay {
     manifest: SessionManifest,
     state: DurableState,
     event_ids: BTreeSet<String>,
-    bytes: Vec<u8>,
+    hasher: Sha256,
 }
 
 // ---------------------------------------------------------------------------
@@ -3141,6 +3396,17 @@ impl SessionRecorder {
             .and_then(|()| self.store.publish(&mut self.session));
         if let Err(err) = outcome {
             self.failure = Some(format!("cannot record the `{kind}` session event: {err}"));
+        }
+    }
+
+    /// Concludes the turn the session's last process left, if it left one:
+    /// said by whoever opened the session, before the first thing it does with
+    /// the conversation. Until then the log is as it was found.
+    pub fn conclude_left_turn(&mut self) {
+        if self.state().open_turn().is_some() {
+            self.commit(SessionEvent::TurnConcluded {
+                outcome: TurnConclusion::left(),
+            });
         }
     }
 
@@ -3475,7 +3741,8 @@ fn read_snapshots(dir: &Path, state: &mut DurableState) -> Option<&'static str> 
         |image: &TurnImage| crate::image::snapshot_name(image.recorded.id, &image.recorded.sha256);
     let mut opened = None;
     let mut refusal = None;
-    for turn in &mut state.turns {
+    // A turn left in the log sends no image.
+    for turn in &mut state.turns[state.in_log..] {
         for image in &mut turn.images {
             let name = at(image);
             if refusal.is_none() {
@@ -3680,26 +3947,33 @@ fn apply(state: &mut DurableState, envelope: &EventEnvelope) -> Result<(), Strin
         SessionEvent::ProjectContextRecorded { sources, .. } => {
             state.context_sources = sources.clone();
         }
-        SessionEvent::UserMessage { text } => state.turns.push(HistoryTurn {
-            user: text.clone(),
-            images: Vec::new(),
-            // A turn sets the goal it carries active before it opens.
-            goal: state
-                .goal
-                .as_ref()
-                .is_some_and(|goal| goal.status == crate::goal::Status::Active),
-            steps: Vec::new(),
-            outcome: None,
-            timing: TurnTiming {
-                started_at_ms: envelope.timestamp_ms,
-                ..TurnTiming::default()
-            },
-            seqs: TurnSeqs {
-                opened: envelope.seq,
-                last: envelope.seq,
+        SessionEvent::UserMessage { text } => {
+            // A turn another one follows is not running. A log from before a
+            // left turn was concluded has it so.
+            if let Some(before) = state.turns.last_mut().filter(|turn| turn.outcome.is_none()) {
+                before.outcome = Some(TurnConclusion::left());
+            }
+            state.turns.push(HistoryTurn {
+                user: text.clone(),
+                images: Vec::new(),
+                // A turn sets the goal it carries active before it opens.
+                goal: state
+                    .goal
+                    .as_ref()
+                    .is_some_and(|goal| goal.status == crate::goal::Status::Active),
                 steps: Vec::new(),
-            },
-        }),
+                outcome: None,
+                timing: TurnTiming {
+                    started_at_ms: envelope.timestamp_ms,
+                    ..TurnTiming::default()
+                },
+                seqs: TurnSeqs {
+                    opened: envelope.seq,
+                    last: envelope.seq,
+                    steps: Vec::new(),
+                },
+            });
+        }
         SessionEvent::ImagesAttached { images } => {
             let turn = open_turn(state, "an image", envelope.seq)?;
             // Right behind the message that names them, once: anything else is
@@ -3826,7 +4100,16 @@ fn apply(state: &mut DurableState, envelope: &EventEnvelope) -> Result<(), Strin
             input_tokens,
             output_tokens,
             turn_output_tokens,
+            counted,
         } => {
+            state.context_used = input_tokens.filter(|used| *used > 0).or(state.context_used);
+            if let Some(counted) = counted {
+                let compactions = state
+                    .checkpoint
+                    .as_ref()
+                    .map_or(0, |past| past.count as u64);
+                state.calibration = crate::agent::compact::Calibration::kept(counted, compactions);
+            }
             state.total_input_tokens = state
                 .total_input_tokens
                 .saturating_add(input_tokens.unwrap_or(0));
@@ -3900,6 +4183,8 @@ fn apply(state: &mut DurableState, envelope: &EventEnvelope) -> Result<(), Strin
                 .take_while(|turn| turn.outcome.is_some() && turn.seqs.last <= *covers_through_seq)
                 .count();
             let covered_steps = match state.turns.get(covered) {
+                // Its steps are in the log alone, so none of them is sent.
+                Some(_) if covered < state.in_log => 0,
                 Some(turn) if turn.seqs.opened <= *covers_through_seq => {
                     let steps = turn
                         .seqs
@@ -3932,12 +4217,15 @@ fn apply(state: &mut DurableState, envelope: &EventEnvelope) -> Result<(), Strin
                 }
                 _ => 0,
             };
-            if covered == 0 && covered_steps == 0 {
+            if covered == 0 && covered_steps == 0 && state.in_log == 0 {
                 return Err("a checkpoint covers no turn".to_string());
             }
             // Never less than the one in force covered of the same turn.
             if let Some(in_force) = &state.checkpoint {
-                if covered == in_force.covered_turns && covered_steps < in_force.covered_steps {
+                if covered == in_force.covered_turns
+                    && covered_steps < in_force.covered_steps
+                    && covered >= state.in_log
+                {
                     return Err("a checkpoint covers less than the one in force".to_string());
                 }
             }
@@ -3946,6 +4234,7 @@ fn apply(state: &mut DurableState, envelope: &EventEnvelope) -> Result<(), Strin
                 .as_ref()
                 .map_or(0, |checkpoint| checkpoint.count)
                 + 1;
+            state.calibration = None;
             state.checkpoint = Some(Checkpoint {
                 covers_through_seq: *covers_through_seq,
                 covered_turns: covered,
@@ -3953,6 +4242,10 @@ fn apply(state: &mut DurableState, envelope: &EventEnvelope) -> Result<(), Strin
                 compacted: compacted.clone(),
                 count,
             });
+            if let Some(turn) = state.turns.last_mut().filter(|turn| turn.outcome.is_none()) {
+                let spent = envelope.timestamp_ms - state.updated_at_ms;
+                turn.timing.compacted_ms += spent.max(0);
+            }
         }
     }
 
@@ -4744,11 +5037,13 @@ mod tests {
                 input_tokens: Some(3),
                 output_tokens: Some(4),
                 turn_output_tokens: None,
+                counted: None,
             },
             SessionEvent::UsageRecorded {
                 input_tokens: None,
                 output_tokens: Some(1),
                 turn_output_tokens: None,
+                counted: None,
             },
         ])
         .expect("reduces");
@@ -5193,6 +5488,7 @@ mod tests {
             input_tokens: None,
             output_tokens: None,
             turn_output_tokens: Some(tokens),
+            counted: None,
         };
         let steered = SessionEvent::Steered {
             text: "in French".to_string(),
@@ -5507,6 +5803,7 @@ mod tests {
                 input_tokens: Some(6),
                 output_tokens: Some(40),
                 turn_output_tokens: None,
+                counted: None,
             },
             SessionEvent::TurnConcluded {
                 outcome: TurnConclusion::Final {
@@ -5534,6 +5831,7 @@ mod tests {
             TurnTiming {
                 started_at_ms: 1_002,
                 concluded_at_ms: Some(1_004),
+                compacted_ms: 0,
                 output_tokens: Some(40),
             }
         );
@@ -5542,6 +5840,7 @@ mod tests {
             TurnTiming {
                 started_at_ms: 1_005,
                 concluded_at_ms: Some(1_006),
+                compacted_ms: 0,
                 output_tokens: None,
             }
         );
@@ -5559,6 +5858,7 @@ mod tests {
             input_tokens: Some(1300),
             output_tokens: Some(output),
             turn_output_tokens: turn,
+            counted: None,
         };
         let concluded = || SessionEvent::TurnConcluded {
             outcome: TurnConclusion::Final {
@@ -5693,13 +5993,14 @@ mod tests {
         assert_eq!(listed.sessions[0].title.as_deref(), Some("My Title"));
         assert_eq!(listed.sessions[0].history_turns, 0);
         let resumed = store
-            .resume_without_waiting(&Selector::Id(id.clone()), &workspace)
+            .resume_without_waiting(&Selector::Id(id.clone()), &workspace, Elsewhere::Refuse)
             .expect("resumed");
         assert_eq!(resumed.session.state().title().as_deref(), Some("My Title"));
 
         // Held now, so a second resume that does not wait is refused at once
         // as the session another process has open.
-        match store.resume_without_waiting(&Selector::Id(id.clone()), &workspace) {
+        match store.resume_without_waiting(&Selector::Id(id.clone()), &workspace, Elsewhere::Refuse)
+        {
             Err(SessionError::Busy { id: busy }) => assert_eq!(busy, id.as_str()),
             other => panic!("a held session was not refused as busy: {other:?}"),
         }
@@ -5743,10 +6044,11 @@ mod tests {
         drop(session);
 
         let resumed = store
-            .resume_without_waiting(&Selector::Id(id.clone()), &workspace)
+            .resume_without_waiting(&Selector::Id(id.clone()), &workspace, Elsewhere::Refuse)
             .expect("a closed writer's session resumes at once");
         // And the lock is the new writer's now, copy or no copy.
-        match store.resume_without_waiting(&Selector::Id(id.clone()), &workspace) {
+        match store.resume_without_waiting(&Selector::Id(id.clone()), &workspace, Elsewhere::Refuse)
+        {
             Err(SessionError::Busy { id: busy }) => assert_eq!(busy, id.as_str()),
             other => panic!("a held session was not refused as busy: {other:?}"),
         }
@@ -5771,10 +6073,11 @@ mod tests {
             serde_json::Value::String("x\u{1b}]0;pwned\u{7}\u{1b}[2J\u{9b}31m\ny".to_string());
         std::fs::write(&path, format!("{manifest}\n")).expect("rewritten");
 
-        let refusal = match store.resume_without_waiting(&Selector::Id(id), &workspace) {
-            Err(err @ SessionError::Corrupt { .. }) => err.to_string(),
-            other => panic!("a manifest that disagrees was not refused: {other:?}"),
-        };
+        let refusal =
+            match store.resume_without_waiting(&Selector::Id(id), &workspace, Elsewhere::Refuse) {
+                Err(err @ SessionError::Corrupt { .. }) => err.to_string(),
+                other => panic!("a manifest that disagrees was not refused: {other:?}"),
+            };
         assert!(refusal.contains("model="), "{refusal:?}");
         assert!(
             refusal.contains("]0;pwned"),
@@ -5895,7 +6198,7 @@ mod tests {
         );
         unavailable(
             store
-                .resume_without_waiting(&Selector::Id(id.clone()), &workspace)
+                .resume_without_waiting(&Selector::Id(id.clone()), &workspace, Elsewhere::Refuse)
                 .expect_err("nothing to resume"),
         );
         unavailable(store.fork(&id, 1, &workspace).expect_err("nothing to fork"));
@@ -6163,7 +6466,11 @@ mod tests {
                 let refused = if waiting {
                     store.resume(&Selector::Id(id.clone()), &workspace)
                 } else {
-                    store.resume_without_waiting(&Selector::Id(id.clone()), &workspace)
+                    store.resume_without_waiting(
+                        &Selector::Id(id.clone()),
+                        &workspace,
+                        Elsewhere::Refuse,
+                    )
                 };
                 match refused {
                     Err(err) => assert_eq!(
@@ -7030,11 +7337,76 @@ mod tests {
             |m: &mut SessionManifest| m.event_log_bytes = 0,
             |m: &mut SessionManifest| m.event_log_sha256 = "NOTHEX".to_string(),
             |m: &mut SessionManifest| m.permission_mode = "sideways".to_string(),
-            |m: &mut SessionManifest| m.event_log_bytes = MAX_EVENT_LOG_BYTES + 1,
         ] {
             let mut manifest = good.clone();
             mutate(&mut manifest);
             assert!(manifest.validate(&id).is_err());
+        }
+    }
+
+    #[test]
+    fn a_log_keeps_the_last_count_of_a_provider_and_what_it_was_a_count_of() {
+        let counted = |input_tokens, bytes| crate::session::CountedRequest {
+            model: "m".to_string(),
+            input_tokens,
+            bytes,
+            text_tokens: 10,
+            images: Some("ab".repeat(32)),
+        };
+        let turn = |input_tokens, counted| {
+            let usage = SessionEvent::UsageRecorded {
+                input_tokens,
+                output_tokens: None,
+                turn_output_tokens: None,
+                counted,
+            };
+            [user("asked"), answer("said"), usage, concluded()]
+        };
+        let known = |state: &DurableState| {
+            let calibration = state.calibration.as_ref();
+            (state.context_used, calibration.map(|kept| kept.exact))
+        };
+        let mut events = vec![started()];
+        // What a build before 1.0 wrote for a provider that gave no count.
+        events.extend(turn(Some(0), None));
+        assert_eq!(
+            known(&reduce(events.clone()).expect("reduces")),
+            (None, None)
+        );
+        events.extend(turn(Some(90), Some(counted(90, 400))));
+        // Neither a turn nobody counted nor a count of nought is a newer one.
+        events.extend(turn(None, None));
+        events.extend(turn(Some(0), None));
+        let state = reduce(events.clone()).expect("reduces");
+        assert_eq!(known(&state), (Some(90), Some(90)));
+        let kept = state.calibration.expect("a count");
+        assert_eq!(kept.request.images, Some([0xab; 32]));
+        assert_eq!((kept.request.bytes, kept.compactions), (400, 0));
+        // A compaction replaces what was counted. The meter waits for a turn,
+        // as the live one does.
+        let through = events.len() as u64;
+        events.push(SessionEvent::ContextCheckpoint {
+            covers_through_seq: through,
+            compacted: compacted_first(),
+        });
+        let compacted = reduce(events.clone()).expect("reduces");
+        assert_eq!(known(&compacted), (Some(90), None));
+        events.extend(turn(Some(30), Some(counted(30, 100))));
+        let after = reduce(events.clone()).expect("reduces");
+        assert_eq!(known(&after), (Some(30), Some(30)));
+        assert_eq!(after.calibration.expect("a count").compactions, 1);
+        // What cannot have been one is none.
+        for broken in [
+            counted(0, 100),
+            counted(30, 0),
+            crate::session::CountedRequest {
+                images: Some("\u{e9}".repeat(32)),
+                ..counted(30, 100)
+            },
+        ] {
+            let mut events = vec![started()];
+            events.extend(turn(None, Some(broken)));
+            assert_eq!(known(&reduce(events).expect("reduces")), (None, None));
         }
     }
 
@@ -7322,6 +7694,10 @@ mod tests {
         events.push(concluded());
         let state = reduce(events).expect("the turn's later frames are taken");
         assert_eq!(state.checkpoint.as_ref().map(|c| c.covered_turns), Some(1));
+        // The frame before the checkpoint to the checkpoint, and only of the
+        // turn it stopped: `frame` stamps them a millisecond apart.
+        let compacted: Vec<_> = state.turns.iter().map(|t| t.timing.compacted_ms).collect();
+        assert_eq!(compacted, [0, 1]);
         assert_eq!(
             state
                 .history_messages(Wire::VercelGateway, &state.model)
@@ -7726,3 +8102,9 @@ mod carry_tests;
 
 /// A new session that starts from an earlier prompt of another (`/fork`).
 mod fork;
+
+/// The folder a session works in, and what opening it from another one does.
+mod folder;
+
+/// A turn its process left, and the question it may have been left at.
+pub(crate) mod left;

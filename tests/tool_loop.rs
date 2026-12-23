@@ -786,7 +786,7 @@ fn a_close_name_that_would_break_out_of_its_quotes_is_encoded_for_the_model() {
         "Path not found: q/plan.md. Similar files in that directory: \"q/a&quot;&lt;b&gt;&#x1b;[2J&#x0a;x_plan.md\""
     );
     assert_eq!(
-        result.presented.as_deref().map(String::as_str),
+        result.presented(),
         Some("Path not found: q/plan.md. Similar files in that directory: \"q/a\"<b>\u{1b}[2J\nx_plan.md\"")
     );
     assert_eq!(result.detail.lines().count(), 1);
@@ -3949,6 +3949,53 @@ fn ask_reads_a_workspace_file_and_reports_the_call_between_the_deltas() {
 }
 
 #[test]
+fn ask_parts_the_answers_of_two_steps_by_one_blank_line() {
+    let script = || {
+        FakeGateway::start(vec![
+            Reply::Sse(sse_body(&[
+                text_delta("a0", "I will read the note."),
+                tool_call("c1", "read_file", json!({ "path": "notes.md" })),
+                finish("tool-calls"),
+            ])),
+            read_file_reply("c2", "notes.md"),
+            Reply::Sse(sse_body(&[
+                text_delta("a1", "\n"),
+                text_delta("a1", "It says hi."),
+                finish("stop"),
+            ])),
+        ])
+    };
+    let answer = "I will read the note.\n\nIt says hi.";
+    let sandbox = Sandbox::new();
+    sandbox.write("notes.md", "hi\n");
+    let ask = |format: &[&str]| {
+        let gateway = script();
+        let args = [&["ask", "--no-save"], format, &["read it"]].concat();
+        let run = sandbox.run(
+            &args,
+            &[
+                ("AI_GATEWAY_API_KEY", TEST_KEY),
+                ("XFX_GATEWAY_URL", &gateway.chat_url()),
+            ],
+        );
+        assert_eq!(run.code, Some(0), "stderr={:?}", run.stderr);
+        let sent = gateway.requests()[2].json().to_string();
+        assert!(!sent.contains("note.\\n"), "the model was sent it: {sent}");
+        run
+    };
+
+    assert_eq!(ask(&[]).stdout, format!("{answer}\n"));
+    let events = ask(&["--json"]).events();
+    assert_eq!(events.last().expect("a final event")["output"], answer);
+    let said: String = events
+        .iter()
+        .filter(|event| event["kind"] == "assistant_delta")
+        .filter_map(|event| event["text"].as_str())
+        .collect();
+    assert_eq!(said, answer, "the fragments are not the final answer");
+}
+
+#[test]
 fn ask_refuses_a_path_outside_the_workspace_when_no_directory_was_added() {
     let outside = TempDir::new().expect("outside directory");
     let secret = outside.path().join("secret.txt");
@@ -4274,6 +4321,7 @@ async fn a_turn_records_its_totals_and_none_of_the_usage_ledger() {
             input_tokens: Some(52000),
             output_tokens: Some(3100),
             turn_output_tokens: Some(3100),
+            counted: None,
         }
     );
     assert_eq!(
@@ -4309,6 +4357,7 @@ async fn a_turn_that_failed_after_a_request_still_writes_its_summary_frame() {
         input_tokens,
         output_tokens,
         turn_output_tokens,
+        counted: None,
     } = usage_frame(&journal)
     else {
         unreachable!()
@@ -4346,6 +4395,7 @@ async fn a_turn_that_failed_after_a_request_still_writes_its_summary_frame() {
             input_tokens: None,
             output_tokens: None,
             turn_output_tokens: Some(_),
+            counted: None,
         }
     ));
 }
@@ -4384,6 +4434,7 @@ async fn a_turn_whose_only_request_was_lost_after_it_was_sent_writes_its_frame()
                 input_tokens: None,
                 output_tokens: None,
                 turn_output_tokens: Some(3),
+                counted: None,
             },
             "broken={broken}"
         );
@@ -4446,6 +4497,7 @@ async fn a_request_a_steer_cut_off_makes_a_refused_turns_frame_due() {
             input_tokens: None,
             output_tokens: None,
             turn_output_tokens: Some(_),
+            counted: None,
         }
     ));
 }

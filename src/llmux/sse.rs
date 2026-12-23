@@ -400,7 +400,7 @@ impl AnthropicReader {
             }
             "content_block_start" => self.on_block_start(&event),
             "content_block_delta" => self.on_block_delta(&event, deltas),
-            "content_block_stop" => self.on_block_stop(&event),
+            "content_block_stop" => self.on_block_stop(&event, deltas),
             "message_delta" => self.on_message_delta(&event),
             "message_stop" => {
                 self.complete = true;
@@ -568,9 +568,16 @@ impl AnthropicReader {
                 // would invent a call the daemon never opened. What is kept is
                 // counted toward the turn's summary, as the Gateway's is
                 // (`crate::gateway::DeltaSink::tool_input_delta`).
-                if let Some(Block::ToolUse { arguments, .. }) = self.open_at(index) {
+                if let Some(Block::ToolUse {
+                    id,
+                    name,
+                    arguments,
+                    ..
+                }) = self.open_at(index)
+                {
                     arguments.push_str(fragment);
                     deltas.tool_input_delta(fragment);
+                    deltas.tool_input(id, name, arguments);
                 }
                 Ok(())
             }
@@ -601,7 +608,11 @@ impl AnthropicReader {
         }
     }
 
-    fn on_block_stop(&mut self, event: &Map<String, Value>) -> Result<(), SseError> {
+    fn on_block_stop(
+        &mut self,
+        event: &Map<String, Value>,
+        deltas: &mut dyn DeltaSink,
+    ) -> Result<(), SseError> {
         let Some(index) = event.get("index").and_then(Value::as_u64) else {
             // A stop frame xfx cannot correlate is harmless while nothing is
             // being assembled, and a silent lie while a tool call is: the block
@@ -654,6 +665,7 @@ impl AnthropicReader {
         if let Block::ToolUse { input, .. } = &mut self.blocks[position].block {
             *input = parsed.clone();
         }
+        deltas.tool_call(&id, &name, &parsed);
         self.tool_calls.push(ToolCall {
             id,
             name,
@@ -1069,6 +1081,8 @@ mod tests {
         struct Streams {
             reasoning: Vec<String>,
             tool_input: Vec<String>,
+            /// A call as far as it is written, and whole.
+            calls: Vec<String>,
         }
         impl DeltaSink for Streams {
             fn text_delta(&mut self, _text: &str) -> std::io::Result<()> {
@@ -1079,6 +1093,12 @@ mod tests {
             }
             fn tool_input_delta(&mut self, text: &str) {
                 self.tool_input.push(text.to_string());
+            }
+            fn tool_input(&mut self, id: &str, name: &str, so_far: &str) {
+                self.calls.push(format!("{id} {name} {so_far}"));
+            }
+            fn tool_call(&mut self, id: &str, name: &str, input: &serde_json::Value) {
+                self.calls.push(format!("{id} {name} = {input}"));
             }
         }
         let delta = |index: u64, delta: serde_json::Value| json!({ "type": "content_block_delta", "index": index, "delta": delta });
@@ -1124,6 +1144,14 @@ mod tests {
         assert_eq!(completion.tool_calls[0].input, json!({ "path": "a.md" }));
         assert_eq!(streams.reasoning, ["let me look"]);
         assert_eq!(streams.tool_input, ["{\"path\":", "\"a.md\"}"]);
+        assert_eq!(
+            streams.calls,
+            [
+                r#"c1 read_file {"path":"#,
+                r#"c1 read_file {"path":"a.md"}"#,
+                r#"c1 read_file = {"path":"a.md"}"#,
+            ]
+        );
     }
 
     #[test]

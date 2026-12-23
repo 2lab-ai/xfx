@@ -6,14 +6,15 @@
 //!
 //! - **What** is copied: [`last_reply`], the last assistant step that said
 //!   anything, exactly as the model wrote it (`lastAssistantReply`,
-//!   `src/core/session/session.zig:2067-2079`). The markdown, not the document
+//!   `src/core/session/session.zig:2067-2079`), or since v0.0.21 a block of the
+//!   newest [`replies`] by its name ([`wanted`]). The markdown, not the document
 //!   it was rendered into: no gutter, no colour, no line break added.
 //! - **How**: [`Clipboard::copy`], `pbcopy` on macOS and `xclip -selection
 //!   clipboard` on Linux, found on `PATH`, fed the bytes on its standard input
 //!   and judged by its exit status alone (`src/core/hosts/native.zig:15-52`,
 //!   `:229-242`).
-//! - **What is said** about it: [`NO_REPLY`], [`COPIED`] and [`COPY_FAILED`],
-//!   under the topic [`TOPIC`].
+//! - **What is said** about it: [`NO_REPLY`], [`NO_TARGET`], [`COPIED`],
+//!   [`COPY_FAILED`] and [`STILL_COPYING`].
 //!
 //! **Where** it runs is each shell's own business. The line shell copies on
 //! its read loop, which waits for a line anyway; the TUI hands the copy to a
@@ -25,17 +26,17 @@
 //! macOS is a script for `osascript` rather than bytes for `pbcopy`.
 
 use std::ffi::OsString;
-use std::io::Write;
+use std::io::{Read, Write};
+use std::os::fd::AsFd;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use crate::session::{DurableState, TurnStep};
+use zeroize::Zeroizing;
 
-/// The topic every `/copy` notice is filed under (`app_commands.zig:1978`).
-pub const TOPIC: &str = "clipboard";
+use crate::session::{DurableState, TurnStep};
 
 /// What `/copy` says when the conversation has no reply in it
 /// (`app_commands.zig:1979`).
@@ -52,26 +53,70 @@ pub const COPIED: &str = "Copied to clipboard.";
 /// something the user can act on from inside a session.
 pub const COPY_FAILED: &str = "Failed to copy to clipboard.";
 
-/// The last thing the model said in `state`, as it said it.
-///
-/// The newest assistant step whose text is not empty, searched from the end
-/// of the newest turn backwards -- so a turn that ended on a tool call, or one
-/// whose last step was only calls, still yields the text the model wrote
-/// before them, as upstream's history walk does. Not trimmed: the bytes are
-/// the model's, and a reply that ended without a line break is copied without
-/// one. Only the marker that closes a goal is left out, as it is on the screen.
+/// What `/copy` says about a name no block of the newest replies has
+/// (`src/core/app/app_commands.zig:2050@1790ba8e6`), and what it adds where a
+/// list shows them.
+pub const NO_TARGET: &str = "Copy target not found.";
+pub const SEE_TARGETS: &str = "Type /copy followed by a space to see targets.";
+
+/// What a `/copy` says while the one before it is on its way (`:1996`).
+pub const STILL_COPYING: &str = "/copy is still running. Wait for it to finish.";
+
+/// Why `/copy` has nothing to put on the clipboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoCopy {
+    NoReply,
+    NoTarget,
+}
+
+/// What `/copy <target>` copies out of `replies`, newest first: the newest one
+/// for no target or `all`, and else the block of that name
+/// ([`crate::markdown::copy_targets`]).
+pub fn wanted<R: AsRef<str>>(replies: &[R], target: &str) -> Result<String, NoCopy> {
+    let newest = replies.first().ok_or(NoCopy::NoReply)?;
+    if matches!(target, "" | "all") {
+        return Ok(newest.as_ref().to_string());
+    }
+    crate::markdown::copy_targets::collect(replies)
+        .into_iter()
+        .find(|block| block.name == target)
+        .map(|block| block.text)
+        .ok_or(NoCopy::NoTarget)
+}
+
+/// How many of the newest replies `/copy` offers the blocks of
+/// (`max_copy_replies`, `src/core/input/picker_state.zig:47@1790ba8e6`).
+const RECENT_REPLIES: usize = 3;
+
+/// The last thing the model said in `state`, as it said it: the newest of
+/// [`replies`].
 pub fn last_reply(state: &DurableState) -> Option<&str> {
+    replies(state).next()
+}
+
+/// The newest replies of `state`, newest first and [`RECENT_REPLIES`] at most
+/// (`copyReplies`, `src/core/session/session.zig:1958@1790ba8e6`).
+///
+/// A turn's reply is its newest assistant step whose text is not empty -- so a
+/// turn that ended on a tool call, or one whose last step was only calls, still
+/// yields the text the model wrote before them -- and a turn with none has no
+/// reply. Not trimmed: the bytes are the model's, and a reply that ended
+/// without a line break is copied without one. Only the marker that closes a
+/// goal is left out, as it is on the screen.
+pub fn replies(state: &DurableState) -> impl Iterator<Item = &str> {
     state
         .turns
         .iter()
         .rev()
-        .flat_map(|turn| turn.steps.iter().rev().map(move |step| (turn, step)))
-        .find_map(|(turn, step)| match step {
-            TurnStep::Assistant { text, .. } => {
-                Some(turn.shown(text)).filter(|text| !text.is_empty())
-            }
-            _ => None,
+        .filter_map(|turn| {
+            turn.steps.iter().rev().find_map(|step| match step {
+                TurnStep::Assistant { text, .. } => {
+                    Some(turn.shown(text)).filter(|text| !text.is_empty())
+                }
+                _ => None,
+            })
         })
+        .take(RECENT_REPLIES)
 }
 
 /// The tool this system copies with, and its arguments
@@ -122,6 +167,24 @@ const FILE_SCRIPT: &str = r#"function run(argv) {
 /// failure (`copy_file_to_clipboard`'s five seconds, `native.zig:201-205`).
 const FILE_DEADLINE: Duration = Duration::from_secs(5);
 
+/// How long the tool may take over a text before it is killed and the copy is a
+/// failure. fx gives it two seconds (`clipboard_child_timeout_seconds`,
+/// `src/core/hosts/native.zig:256@1790ba8e6`); a machine slow enough to need
+/// longer loses the copy there.
+const TEXT_DEADLINE: Duration = Duration::from_secs(5);
+
+/// The longest text read off the clipboard (`max_clipboard_text_bytes`,
+/// `src/core/hosts/native.zig:253@1790ba8e6`). What the composer takes of it is
+/// a paste's budget (`crate::tui`'s `paste`).
+const MAX_TEXT_BYTES: usize = 16 * 1024 * 1024;
+
+/// What is kept of what the tool says went wrong.
+const MAX_COMPLAINT_BYTES: usize = 1024;
+
+/// How long the tool may take to write the clipboard's image
+/// (`default_timeout`, `src/core/images/clipboard_read.zig:39` at v0.0.21).
+const IMAGE_DEADLINE: Duration = Duration::from_secs(5);
+
 /// The system clipboard, reached through the tool on `PATH`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Clipboard {
@@ -132,8 +195,9 @@ pub struct Clipboard {
     /// fake `pbcopy` first without touching the environment every other test
     /// in the process is reading.
     search: Option<OsString>,
-    /// How long [`Self::copy_file`] waits, when it is not [`FILE_DEADLINE`]:
-    /// a test of the deadline should not cost five seconds.
+    /// How long a tool gets, when it is not [`FILE_DEADLINE`],
+    /// [`TEXT_DEADLINE`] or [`IMAGE_DEADLINE`]: a test of the deadline should
+    /// not cost five seconds.
     deadline: Option<Duration>,
 }
 
@@ -151,7 +215,7 @@ impl Clipboard {
         }
     }
 
-    /// The same clipboard, giving a file copy `deadline` rather than five
+    /// The same clipboard, giving each tool `deadline` rather than five
     /// seconds.
     #[cfg(test)]
     pub(crate) fn waiting(mut self, deadline: Duration) -> Self {
@@ -187,24 +251,19 @@ impl Clipboard {
             .args(["-l", "JavaScript", "-e", FILE_SCRIPT])
             .arg(path)
             .stdin(Stdio::null());
-        self.run(
-            command,
-            None,
-            Some(self.deadline.unwrap_or(FILE_DEADLINE)),
-            stop,
-        )
+        self.run(command, &[], FILE_DEADLINE, stop)
     }
 
     /// Puts `text` on the clipboard, byte for byte, and says whether it worked.
     ///
-    /// **Blocks until the tool exits.** That is upstream's contract too
-    /// (`copyToClipboard` waits for the child), and it is why the TUI never
-    /// calls this on its UI thread ([`Self::copy_until`]).
+    /// **Blocks until the tool exits**, or [`TEXT_DEADLINE`] passes and it is
+    /// killed, and that is why the TUI never calls this on its UI thread
+    /// ([`Self::copy_until`]).
     ///
     /// Everything that is not "the tool took every byte and exited 0" is
     /// `false`: a system with no tool, a tool that is not on the path, a pipe
-    /// it closed before the bytes were through, and any end but an exit status
-    /// of 0 -- a signal included (`copySucceeded`, `native.zig:237-242`). Standard output and
+    /// it closed before the bytes were through, one it did not read in time,
+    /// and any end but an exit status of 0 -- a signal included (`copySucceeded`, `native.zig:237-242`). Standard output and
     /// error go nowhere, because the only thing the tool is asked is its exit
     /// status -- and because the TUI owns the terminal they would land on.
     pub fn copy(&self, text: &str) -> bool {
@@ -219,11 +278,11 @@ impl Clipboard {
         };
         let mut command = crate::process::command(program);
         command.args(args).stdin(Stdio::piped());
-        self.run(command, Some(text.as_bytes()), None, stop)
+        self.run(command, text.as_bytes(), TEXT_DEADLINE, stop)
     }
 
-    /// Runs one clipboard tool to its end: fed `input` when there is some, and
-    /// waited for until it exits, `deadline` passes or `stop` is given up.
+    /// Runs one clipboard tool to its end: fed `input` on its standard input,
+    /// and waited for until it exits, `limit` passes or `stop` is given up.
     ///
     /// Work already given up is refused before the tool is started, not
     /// started and then killed: a kill that lands a moment after the start
@@ -231,15 +290,10 @@ impl Clipboard {
     ///
     /// The child is held by `stop` while it runs ([`Stop::stop`]), and is only
     /// ever reaped under that hold -- so a kill from another thread always
-    /// reaches this tool and never a process that has since taken its id. A
-    /// write the tool is not reading blocks here until the kill closes its end.
-    fn run(
-        &self,
-        mut command: Command,
-        input: Option<&[u8]>,
-        deadline: Option<Duration>,
-        stop: &Stop,
-    ) -> bool {
+    /// reaches this tool and never a process that has since taken its id. The
+    /// write takes what fits the pipe and never waits for the tool to read it,
+    /// so the time counts for one that does not.
+    fn run(&self, mut command: Command, input: &[u8], limit: Duration, stop: &Stop) -> bool {
         command.stdout(Stdio::null()).stderr(Stdio::null());
         if let Some(search) = &self.search {
             command.env("PATH", search);
@@ -259,23 +313,33 @@ impl Clipboard {
         else {
             return false;
         };
-        let stdin = child.stdin.take();
+        let mut stdin = child.stdin.take();
         if !stop.hold(child) {
             return false;
         }
-        // Dropped at the end of the statement: the tool sees its end of input
-        // there, and only then can it exit. A write that failed still drops it,
-        // so the wait below cannot be a wait for input that is never coming.
-        let written = match (stdin, input) {
-            (Some(mut stdin), Some(bytes)) => stdin.write_all(bytes).is_ok(),
-            (_, None) => true,
-            (None, Some(_)) => false,
-        };
-        let deadline = deadline.map(|limit| Instant::now() + limit);
+        if let Some(stdin) = &stdin {
+            // A write that could wait would wait past the deadline.
+            if rustix::io::ioctl_fionbio(stdin, true).is_err() {
+                stop.stop();
+            }
+        }
+        let until = Instant::now() + self.deadline.unwrap_or(limit);
+        let mut left = input;
         loop {
-            let exited = stop.settle(|| deadline.is_some_and(|at| Instant::now() >= at));
-            if let Some(exited) = exited {
-                return written && exited;
+            while let Some(pipe) = &mut stdin {
+                match pipe.write(left) {
+                    // Nothing left: dropped, for the tool sees its end of input
+                    // there, and only then can it exit.
+                    Ok(0) => stdin = None,
+                    Ok(taken) => left = &left[taken..],
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                    // It will read no more of it.
+                    Err(_) => stdin = None,
+                }
+            }
+            if let Some(exited) = stop.settle(|| Instant::now() >= until) {
+                return left.is_empty() && exited;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -311,7 +375,7 @@ impl Stop {
         if let Some(child) = self.lock().as_mut() {
             // Not reaped yet -- only `settle` reaps, under this lock -- so the
             // id is still this tool's.
-            let _ = child.kill();
+            end(child);
         }
     }
 
@@ -325,7 +389,7 @@ impl Stop {
     fn hold(&self, mut child: Child) -> bool {
         let mut slot = self.lock();
         if self.stopped() {
-            let _ = child.kill();
+            end(&mut child);
             let _ = child.wait();
             return false;
         }
@@ -345,7 +409,7 @@ impl Stop {
             // Given up, past its deadline, or a wait that failed: either way
             // the tool is not answering, and it is not left running.
             _ => {
-                let _ = child.kill();
+                end(child);
                 let _ = child.wait();
                 Some(false)
             }
@@ -361,11 +425,53 @@ impl Stop {
     }
 }
 
+/// Starts the tool that reads an image at the head of a process group of its
+/// own, for [`end`].
+fn start(command: &mut Command) -> std::io::Result<Child> {
+    use std::os::unix::process::CommandExt;
+    crate::process::spawn(command.process_group(0))
+}
+
+/// Kills a tool nobody has reaped, and with one of [`start`]'s whatever it
+/// started: what is on the path can be a script around the tool, and the tool
+/// itself would then go on, and go on writing.
+fn end(tool: &mut Child) {
+    if let Some(group) = rustix::process::Pid::from_raw(tool.id() as i32) {
+        let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+    }
+    let _ = tool.kill();
+}
+
+/// Takes what a tool has written to `pipe` by now, until there is more than
+/// `most` of it, and lets go of a pipe that has ended.
+fn take_written(pipe: &mut Option<impl Read>, into: &mut Vec<u8>, most: usize) {
+    let mut chunk = Zeroizing::new([0; 16 * 1024]);
+    while let Some(open) = pipe.as_mut().filter(|_| into.len() <= most) {
+        match open.read(&mut chunk[..]) {
+            Ok(0) => *pipe = None,
+            Ok(read) => into.extend_from_slice(&chunk[..read]),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => return,
+            Err(_) => *pipe = None,
+        }
+    }
+}
+
+/// Whether `xclip` failed because what is on the clipboard has no text:
+/// `Error: target STRING not available` (`noTextTarget`,
+/// `src/core/hosts/native.zig:330@1790ba8e6`).
+fn no_text_target(complaint: &[u8]) -> bool {
+    let complaint = complaint.trim_ascii();
+    complaint.starts_with(b"Error: target ") && complaint.ends_with(b" not available")
+}
+
 /// Why the clipboard gave no image.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImageReadError {
     /// It holds none: the tool said so by its exit status.
     NoImage,
+    /// The tool did not exit in time and was killed.
+    TimedOut,
     /// This system has no way to read one that xfx knows of. Upstream says
     /// nothing at all here (`image_commands.zig:91`).
     Unsupported,
@@ -373,6 +479,15 @@ pub enum ImageReadError {
     /// started (`FileNotFound`), it said it wrote a file that is not there,
     /// what it gave is no image this build reads, or it is too large.
     Failed(&'static str),
+}
+
+/// Why the clipboard's text was not read. One that holds none is no error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextReadError {
+    TimedOut,
+    /// It is longer than [`MAX_TEXT_BYTES`].
+    TooLarge,
+    Failed,
 }
 
 /// The AppleScript upstream reads the clipboard with
@@ -415,24 +530,104 @@ fn applescript_string(path: &std::path::Path) -> Option<String> {
 impl Clipboard {
     /// The image on the clipboard, as its format and bytes.
     ///
-    /// **Blocks until the tool exits**, as [`Self::copy`] does, so the TUI
-    /// never calls it on its UI thread (`crate::tui`'s `clipboard_image`).
+    /// **Blocks until the tool exits**, as [`Self::copy`] does, or
+    /// [`IMAGE_DEADLINE`] passes, so the TUI never calls it on its UI thread
+    /// (`crate::tui`'s `clipboard_image`).
     ///
     /// On macOS, upstream's way: `osascript` found on the path writes the
-    /// clipboard as PNG into a directory of this read's own under the real
-    /// `/tmp`, owner-only, and removed again before this returns; an exit status other than 0 is a
-    /// clipboard with no image. On Linux, the copy tool's other half: `xclip
-    /// -selection clipboard -t image/png -o`, its standard output read up to the
-    /// ceiling -- where upstream has nothing (`error.Unsupported`), and a
-    /// command that answered nothing at all would be one that did not work.
-    /// Elsewhere, [`ImageReadError::Unsupported`].
+    /// clipboard as PNG. On Linux, the copy tool's other half: `xclip
+    /// -selection clipboard -t image/png -o`, its standard output the file --
+    /// where upstream has nothing (`error.Unsupported`), and a command that
+    /// answered nothing at all would be one that did not work. Elsewhere,
+    /// [`ImageReadError::Unsupported`].
     pub fn read_image(&self) -> Result<(crate::image::MediaType, Vec<u8>), ImageReadError> {
+        self.read_image_until(&Stop::default())
+    }
+
+    /// [`Self::read_image`], given up -- the tool killed -- once `stop` is.
+    pub fn read_image_until(
+        &self,
+        stop: &Stop,
+    ) -> Result<(crate::image::MediaType, Vec<u8>), ImageReadError> {
         if cfg!(target_os = "macos") {
-            self.read_image_with_osascript()
+            self.read_image_through(Self::osascript, stop)
         } else if cfg!(target_os = "linux") {
-            self.read_image_with_xclip()
+            self.read_image_through(Self::xclip, stop)
         } else {
             Err(ImageReadError::Unsupported)
+        }
+    }
+
+    /// The text on the clipboard, or `None` when it holds none: `pbpaste` on
+    /// macOS, `xclip -selection clipboard -o` on Linux
+    /// (`read_clipboard_text`, `src/core/hosts/native.zig:379@1790ba8e6`).
+    ///
+    /// **Blocks until the tool exits**, [`TEXT_DEADLINE`] passes or `stop` is
+    /// given up, as [`Self::read_image`] does. The text can be a password
+    /// somebody copied, so it is wiped once it is dropped.
+    pub fn read_text_until(
+        &self,
+        stop: &Stop,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, TextReadError> {
+        let mut command = if cfg!(target_os = "macos") {
+            self.command("pbpaste")
+        } else if cfg!(target_os = "linux") {
+            self.command("xclip")
+        } else {
+            return Ok(None);
+        };
+        if cfg!(target_os = "linux") {
+            command.args(["-selection", "clipboard", "-o"]);
+        }
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        // The image read before it may have ended because the session did.
+        if stop.stopped() {
+            return Err(TextReadError::Failed);
+        }
+        let mut child = start(&mut command).map_err(|_| TextReadError::Failed)?;
+        let (mut out, mut err) = (child.stdout.take(), child.stderr.take());
+        let waits = out
+            .iter()
+            .map(AsFd::as_fd)
+            .chain(err.iter().map(AsFd::as_fd));
+        // A read that could wait would wait past the deadline.
+        if waits
+            .into_iter()
+            .any(|pipe| rustix::io::ioctl_fionbio(pipe, true).is_err())
+        {
+            stop.stop();
+        }
+        if !stop.hold(child) {
+            return Err(TextReadError::Failed);
+        }
+        let until = Instant::now() + self.deadline.unwrap_or(TEXT_DEADLINE);
+        let mut text = Zeroizing::new(Vec::new());
+        let mut complaint = Vec::new();
+        let mut late = false;
+        let ended = loop {
+            // Looked at before the pipes, so what a tool that has ended wrote
+            // last is still read from them.
+            let ended = stop.settle(|| {
+                late = Instant::now() >= until;
+                late || text.len() > MAX_TEXT_BYTES
+            });
+            take_written(&mut out, &mut text, MAX_TEXT_BYTES);
+            take_written(&mut err, &mut complaint, MAX_COMPLAINT_BYTES);
+            match ended {
+                Some(ended) => break ended,
+                None => std::thread::sleep(Duration::from_millis(10)),
+            }
+        };
+        if text.len() > MAX_TEXT_BYTES {
+            Err(TextReadError::TooLarge)
+        } else if late {
+            Err(TextReadError::TimedOut)
+        } else if ended {
+            Ok(Some(text).filter(|text| !text.is_empty()))
+        } else if no_text_target(&complaint) {
+            Ok(None)
+        } else {
+            Err(TextReadError::Failed)
         }
     }
 
@@ -448,66 +643,84 @@ impl Clipboard {
         command
     }
 
-    fn read_image_with_osascript(
+    fn osascript(&self, path: &Path) -> std::io::Result<Command> {
+        let script = clipboard_script(path).ok_or(std::io::ErrorKind::InvalidInput)?;
+        let mut command = self.command("osascript");
+        command.arg("-e").arg(script);
+        Ok(command)
+    }
+
+    fn xclip(&self, path: &Path) -> std::io::Result<Command> {
+        let mut command = self.command("xclip");
+        command
+            .args(["-selection", "clipboard", "-t", "image/png", "-o"])
+            .stdout(std::fs::File::create_new(path)?);
+        Ok(command)
+    }
+
+    /// Runs the `tool` that writes the clipboard's image to the file it is
+    /// given, and reads that file. An exit status other than 0 is a clipboard
+    /// with no image.
+    ///
+    /// The file is in a directory of this read's own under the real `/tmp`,
+    /// owner-only, and removed again before this returns.
+    fn read_image_through(
         &self,
+        tool: fn(&Self, &Path) -> std::io::Result<Command>,
+        stop: &Stop,
     ) -> Result<(crate::image::MediaType, Vec<u8>), ImageReadError> {
+        let failed =
+            |err: std::io::Error| ImageReadError::Failed(crate::image::io_name(err.kind()));
         // Under upstream's root, the real `/tmp` (`createTempSnapshotDir`,
         // `image_attachments.zig:1990@481104fd`), and not `$TMPDIR`: a relative
         // one would put the read in the working tree, and what it names is
         // not xfx's to put in a script.
         let dir = snapshot_root()
             .and_then(|root| private_directory_in(&root, "xfx-clipboard"))
-            .map_err(|err| ImageReadError::Failed(crate::image::io_name(err.kind())))?;
+            .map_err(failed)?;
         let path = dir.join("clipboard.png");
-        let Some(script) = clipboard_script(&path) else {
-            let _ = std::fs::remove_dir_all(&dir);
-            return Err(ImageReadError::Failed(crate::image::io_name(
-                std::io::ErrorKind::InvalidInput,
-            )));
-        };
-        let mut command = self.command("osascript");
-        command.arg("-e").arg(script);
-        let outcome = crate::process::status(&mut command);
-        let read = match outcome {
-            Err(err) => Err(ImageReadError::Failed(crate::image::io_name(err.kind()))),
-            Ok(status) if !status.success() => Err(ImageReadError::NoImage),
-            Ok(_) => crate::image::read(&path).map_err(|err| ImageReadError::Failed(err.name())),
-        };
+        let read = tool(self, &path)
+            .and_then(|mut command| start(&mut command))
+            .map_err(failed)
+            .and_then(|child| self.image_written(child, &path, stop));
         // Gone whichever way it went: what the clipboard held is the session's
         // to keep, in its own copy, and not this directory's.
         let _ = std::fs::remove_dir_all(&dir);
         read
     }
 
-    fn read_image_with_xclip(&self) -> Result<(crate::image::MediaType, Vec<u8>), ImageReadError> {
-        use std::io::Read;
-        let mut command = self.command("xclip");
-        command
-            .args(["-selection", "clipboard", "-t", "image/png", "-o"])
-            .stdout(Stdio::piped());
-        let mut child = crate::process::spawn(&mut command)
-            .map_err(|err| ImageReadError::Failed(crate::image::io_name(err.kind())))?;
-        let mut bytes = Vec::new();
-        let read = child.stdout.take().map(|stdout| {
-            stdout
-                .take(crate::image::MAX_IMAGE_BYTES + 1)
-                .read_to_end(&mut bytes)
-        });
-        // Over the ceiling, the tool may still be writing: it is not waited
-        // on to finish what will not be read.
-        if bytes.len() as u64 > crate::image::MAX_IMAGE_BYTES {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(ImageReadError::Failed("ImageTooLarge"));
+    /// The image `child` wrote to `path`, once it has exited. One that is not
+    /// done in time, or has written more than an image may hold, is killed.
+    fn image_written(
+        &self,
+        child: Child,
+        path: &Path,
+        stop: &Stop,
+    ) -> Result<(crate::image::MediaType, Vec<u8>), ImageReadError> {
+        let too_large = || {
+            let written = std::fs::metadata(path).map_or(0, |file| file.len());
+            written > crate::image::MAX_IMAGE_BYTES
+        };
+        let until = Instant::now() + self.deadline.unwrap_or(IMAGE_DEADLINE);
+        let mut late = false;
+        let wrote = stop.hold(child)
+            && loop {
+                let ended = stop.settle(|| {
+                    late = Instant::now() >= until;
+                    late || too_large()
+                });
+                match ended {
+                    Some(exited) => break exited,
+                    None => std::thread::sleep(Duration::from_millis(10)),
+                }
+            };
+        if wrote || too_large() {
+            crate::image::read(path).map_err(|err| ImageReadError::Failed(err.name()))
+        } else if late {
+            Err(ImageReadError::TimedOut)
+        } else {
+            Err(ImageReadError::NoImage)
         }
-        let status = child.wait();
-        if !status.is_ok_and(|status| status.success()) || !matches!(read, Some(Ok(_))) {
-            return Err(ImageReadError::NoImage);
-        }
-        let media_type = crate::image::MediaType::sniff(&bytes).ok_or(ImageReadError::Failed(
-            crate::image::AttachError::Unsupported.name(),
-        ))?;
-        Ok((media_type, bytes))
     }
 }
 
@@ -684,6 +897,45 @@ mod tests {
     }
 
     #[test]
+    fn the_newest_three_replies_are_one_of_each_turn_that_has_one() {
+        // `copyReplies` (`src/core/session/session.zig:1958@1790ba8e6`): the
+        // newest first, and past a turn that said nothing.
+        let recorded = Recorded::new()
+            .asked()
+            .said("one", false)
+            .asked()
+            .said("two", false)
+            .asked()
+            .said("let me look", true)
+            .ran()
+            .said("three", false)
+            .asked()
+            .said("", true)
+            .ran()
+            .asked()
+            .said("four", false);
+        let found: Vec<&str> = replies(recorded.recorder.state()).collect();
+        assert_eq!(found, ["four", "three", "two"]);
+        assert_eq!(recorded.reply(), Some("four"));
+        assert_eq!(replies(Recorded::new().recorder.state()).count(), 0);
+    }
+
+    #[test]
+    fn a_target_is_a_block_by_its_whole_name_and_none_is_the_newest_reply() {
+        let replies = ["# One\n\n```\ncode\n```\n", "# Two\n"];
+        for all in ["", "all"] {
+            assert_eq!(wanted(&replies, all).as_deref(), Ok(replies[0]));
+        }
+        assert_eq!(wanted(&replies, "code_code").as_deref(), Ok("code\n"));
+        assert_eq!(wanted(&replies, "heading_two").as_deref(), Ok("# Two\n"));
+        for none in ["code", "ALL", "heading_three"] {
+            assert_eq!(wanted(&replies, none), Err(NoCopy::NoTarget), "{none}");
+        }
+        let none: [&str; 0] = [];
+        assert_eq!(wanted(&none, "code"), Err(NoCopy::NoReply));
+    }
+
+    #[test]
     fn the_clipboard_reads_path_is_one_string_in_its_script_or_none() {
         // Upstream's script, with the path as one AppleScript string
         // (`image_attachments.zig:1998-2006@481104fd`): a `"` or `\` in it
@@ -821,6 +1073,39 @@ mod tests {
         }
 
         #[test]
+        fn a_tool_that_never_takes_the_text_is_killed_at_the_deadline() {
+            // Run once first and left alone: macOS assesses a fresh script, for
+            // longer than the deadline here.
+            let tool = FakeTool::running(
+                "[ -f \"${0%/*}/warm\" ] || { : > \"${0%/*}/warm\"; exit 0; }\n\
+                 echo $$ > \"${0%/*}/hung\"\nexec sleep 30",
+            );
+            assert!(tool.clipboard().copy(""));
+            let soon = tool
+                .clipboard()
+                .waiting(std::time::Duration::from_millis(500));
+            // More than a pipe holds, so the write is what waits; and a tool
+            // that has it all and does not exit.
+            for text in ["x".repeat(1 << 20), "x".to_string()] {
+                let began = std::time::Instant::now();
+                assert!(!soon.copy(&text), "{} bytes", text.len());
+                let took = began.elapsed();
+                assert!(took < std::time::Duration::from_secs(25), "{took:?}");
+                let pid = tool.hung().expect("the tool said who it is");
+                until(|| !FakeTool::alive(pid));
+                let _ = std::fs::remove_file(tool.path("hung"));
+            }
+        }
+
+        #[test]
+        fn a_tool_that_is_slow_to_read_gets_every_byte() {
+            let tool = FakeTool::running("sleep 0.3\ncat > \"${0%/*}/copied\"");
+            let text: String = (0..200_000).map(|index| format!("{index} ")).collect();
+            assert!(tool.clipboard().copy(&text));
+            assert_eq!(tool.copied().as_deref(), Some(text.as_bytes()));
+        }
+
+        #[test]
         fn an_image_on_the_clipboard_is_read_whole_and_typed_by_its_bytes() {
             let tool = FakeTool::holding(Some(crate::image::fixture::SHOT_PNG));
             assert_eq!(
@@ -841,6 +1126,79 @@ mod tests {
             );
         }
 
+        /// What `tool`'s clipboard holds as text.
+        fn text(tool: &FakeTool) -> Result<Option<Vec<u8>>, super::super::TextReadError> {
+            tool.clipboard()
+                .read_text_until(&Default::default())
+                .map(|text| text.map(|text| text.to_vec()))
+        }
+
+        #[test]
+        fn the_text_on_the_clipboard_is_read_byte_for_byte_or_there_is_none() {
+            use super::super::TextReadError;
+            let tool = FakeTool::holding(None);
+            assert_eq!(text(&tool), Ok(None));
+            tool.hold_text(b"");
+            assert_eq!(text(&tool), Ok(None));
+            // More than a pipe holds, a byte that is not UTF-8 and one no
+            // composer takes included: what of it is content is the paste's
+            // to say.
+            let held: Vec<u8> = (0..300_000).map(|at| (at % 251) as u8).collect();
+            tool.hold_text(&held);
+            assert!(text(&tool) == Ok(Some(held)), "not byte for byte");
+
+            let failing =
+                FakeTool::running("echo partial\necho \"Can't open display\" >&2\nexit 1");
+            assert_eq!(text(&failing), Err(TextReadError::Failed));
+            let missing = tempfile::tempdir().expect("an empty directory");
+            let clipboard = super::super::Clipboard::searching(missing.path().as_os_str());
+            assert_eq!(
+                clipboard.read_text_until(&Default::default()).err(),
+                Some(TextReadError::Failed)
+            );
+        }
+
+        #[test]
+        fn a_read_given_up_before_its_turn_starts_no_tool() {
+            // The image read before it ends with the session, and the text is
+            // next.
+            let tool = FakeTool::running(": > \"${0%/*}/ran\"");
+            let stop = super::super::Stop::default();
+            stop.stop();
+            let read = tool.clipboard().read_text_until(&stop);
+            assert_eq!(read.err(), Some(super::super::TextReadError::Failed));
+            assert!(!tool.path("ran").exists(), "the tool ran");
+        }
+
+        #[test]
+        fn a_text_that_is_late_or_too_long_is_given_up_with_its_tool() {
+            use super::super::TextReadError;
+            // Its text, and then no end of it.
+            let tool = FakeTool::running(
+                "[ -f \"${0%/*}/warm\" ] || { : > \"${0%/*}/warm\"; exit 0; }\n\
+                 echo $$ > \"${0%/*}/hung\"\necho text\nexec sleep 30",
+            );
+            assert_eq!(text(&tool), Ok(None));
+            let soon = tool
+                .clipboard()
+                .waiting(std::time::Duration::from_millis(500));
+            assert_eq!(
+                soon.read_text_until(&Default::default()).err(),
+                Some(TextReadError::TimedOut)
+            );
+            let pid = tool.hung().expect("the tool said who it is");
+            until(|| !FakeTool::alive(pid));
+
+            // A tool's own child writes it, which goes with the tool.
+            let tool = FakeTool::running(
+                "dd if=/dev/zero bs=1048576 count=17 2>/dev/null &\n\
+                 echo $! > \"${0%/*}/hung\"\nwait\nexec sleep 30",
+            );
+            assert_eq!(text(&tool), Err(TextReadError::TooLarge));
+            let pid = tool.hung().expect("the tool said who it is");
+            until(|| !FakeTool::alive(pid));
+        }
+
         #[test]
         fn what_the_clipboard_gave_that_is_no_image_is_refused_by_upstreams_name() {
             let tool = FakeTool::holding(Some(b"just some text"));
@@ -859,6 +1217,51 @@ mod tests {
             );
         }
 
+        #[test]
+        fn a_tool_that_never_gives_the_image_is_killed_at_the_deadline_or_when_given_up() {
+            // Both systems' tools, on whichever this runs: a clipboard whose
+            // owner does not answer leaves either waiting for ever.
+            use super::super::{Clipboard, ImageReadError, Stop};
+            let tool = FakeTool::running("echo $$ > \"${0%/*}/hung\"\nexec sleep 30");
+            tool.hang();
+            for with in [Clipboard::osascript as fn(&_, &_) -> _, Clipboard::xclip] {
+                let clipboard = tool.clipboard();
+                let soon = clipboard
+                    .clone()
+                    .waiting(std::time::Duration::from_millis(50));
+                let read = soon.read_image_through(with, &Stop::default());
+                assert_eq!(read, Err(ImageReadError::TimedOut));
+
+                let _ = std::fs::remove_file(tool.path("hung"));
+                let stop = Stop::default();
+                let reading = std::thread::spawn({
+                    let stop = stop.clone();
+                    move || clipboard.read_image_through(with, &stop)
+                });
+                until(|| tool.hung().is_some());
+                let pid = tool.hung().expect("the tool said who it is");
+                stop.stop();
+                assert!(reading.join().expect("the read's thread").is_err());
+                assert!(!FakeTool::alive(pid), "the tool was left running");
+            }
+        }
+
+        #[test]
+        fn a_tool_that_writes_more_than_an_image_holds_is_not_waited_for() {
+            // A script around the tool, which must not outlive it either: it
+            // writes for as long as it lives.
+            let tool = FakeTool::running("cat /dev/zero &\necho $! > \"${0%/*}/hung\"\nwait");
+            let read = tool
+                .clipboard()
+                .read_image_through(super::super::Clipboard::xclip, &Default::default());
+            assert_eq!(
+                read,
+                Err(super::super::ImageReadError::Failed("ImageTooLarge"))
+            );
+            let pid = tool.hung().expect("the tool said who it is");
+            until(|| !FakeTool::alive(pid));
+        }
+
         /// The capture harness's shim: `osascript` that exits 0 and writes
         /// nothing. Upstream then fails to load the file it was promised, and
         /// says so by that name (`fx-paste-40x120-paste.ansi`).
@@ -872,7 +1275,8 @@ mod tests {
             std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755))
                 .expect("executable");
             let clipboard =
-                super::super::Clipboard::searching(format!("{}:/bin", dir.path().display()));
+                super::super::Clipboard::searching(format!("{}:/bin", dir.path().display()))
+                    .waiting(std::time::Duration::from_secs(60));
             assert_eq!(
                 clipboard.read_image(),
                 Err(super::super::ImageReadError::Failed("FileNotFound"))
@@ -1291,8 +1695,8 @@ pub(crate) mod fake {
 
     use super::Clipboard;
 
-    /// One directory holding a `pbcopy` and an `xclip` that are the same
-    /// script, so a case reads the same whichever system runs it -- and an
+    /// One directory holding a `pbcopy`, a `pbpaste` and an `xclip` that are the
+    /// same script, so a case reads the same whichever system runs it -- and an
     /// `osascript` for a file copy, which keeps the path it was given
     /// ([`Self::copied_file`]).
     pub(crate) struct FakeTool {
@@ -1312,7 +1716,7 @@ pub(crate) mod fake {
         /// A tool that runs `body` under `/bin/sh`.
         pub(crate) fn running(body: &str) -> Self {
             let dir = tempfile::tempdir().expect("a directory for the fake tools");
-            for tool in ["pbcopy", "xclip"] {
+            for tool in ["pbcopy", "pbpaste", "xclip"] {
                 let path = dir.path().join(tool);
                 std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write a fake tool");
                 std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
@@ -1361,7 +1765,9 @@ pub(crate) mod fake {
         /// A clipboard holding `image`: an `osascript` that writes it to the
         /// file its script names (`POSIX file "<path>"`) and an `xclip` that
         /// prints it, so a case reads the same on either system. With no
-        /// image, both exit 1 -- a clipboard that holds none.
+        /// image, both exit 1 -- a clipboard that holds none. Its text is
+        /// what [`Self::hold_text`] says: with none, `pbpaste` prints nothing
+        /// and `xclip` says that there is no such target, as the real ones do.
         pub(crate) fn holding(image: Option<&[u8]>) -> Self {
             let dir = tempfile::tempdir().expect("a directory for the fake tools");
             let held = dir.path().join("held");
@@ -1378,16 +1784,30 @@ pub(crate) mod fake {
                 held = held.display()
             );
             let xclip = format!(
-                "[ -f '{held}' ] || exit 1\ncat '{held}'\n",
+                "case \"$*\" in\n\
+                 *image/png*) [ -f '{held}' ] || exit 1; cat '{held}';;\n\
+                 *) [ -f \"${{0%/*}}/text\" ] || {{ echo 'Error: target STRING not available' >&2; exit 1; }}\n\
+                 cat \"${{0%/*}}/text\";;\n\
+                 esac\n",
                 held = held.display()
             );
-            for (tool, body) in [("osascript", osascript), ("xclip", xclip)] {
+            let pbpaste = "[ ! -f \"${0%/*}/text\" ] || cat \"${0%/*}/text\"\n".to_string();
+            for (tool, body) in [
+                ("osascript", osascript),
+                ("xclip", xclip),
+                ("pbpaste", pbpaste),
+            ] {
                 let path = dir.path().join(tool);
                 std::fs::write(&path, format!("#!/bin/sh\n{body}")).expect("write a fake tool");
                 std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
                     .expect("make it executable");
             }
             Self { dir }
+        }
+
+        /// Puts `text` on a clipboard made by [`Self::holding`].
+        pub(crate) fn hold_text(&self, text: &[u8]) {
+            std::fs::write(self.path("text"), text).expect("the clipboard's text");
         }
 
         /// What the tool was last fed, or `None` when it has kept nothing.
@@ -1480,7 +1900,7 @@ pub(crate) mod fake {
                 .is_some_and(|pid| rustix::process::test_kill_process(pid).is_ok())
         }
 
-        fn path(&self, name: &str) -> PathBuf {
+        pub(crate) fn path(&self, name: &str) -> PathBuf {
             self.dir.path().join(name)
         }
     }

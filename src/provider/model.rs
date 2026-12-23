@@ -936,7 +936,7 @@ pub(crate) async fn fetch_loopback_bounded(
     url: &str,
     max_bytes: usize,
 ) -> Result<String, LoopbackFailure> {
-    use LoopbackFailure::{NoAnswer, NotADocument};
+    use LoopbackFailure::{Cut, NoAnswer, NotADocument};
     let client = reqwest::Client::builder()
         .connect_timeout(CATALOG_CONNECT_TIMEOUT)
         .read_timeout(CATALOG_READ_TIMEOUT)
@@ -960,7 +960,7 @@ pub(crate) async fn fetch_loopback_bounded(
         .await
         .map_err(|err| match err {
             CappedRead::TooLarge => NotADocument(larger_than(max_bytes)),
-            CappedRead::Read(err) => NoAnswer(err.to_string()),
+            CappedRead::Read(err) => Cut(err.to_string()),
         })?;
     String::from_utf8(body).map_err(|_| NotADocument("the answer is not UTF-8 text".to_string()))
 }
@@ -969,9 +969,10 @@ pub(crate) async fn fetch_loopback_bounded(
 /// quote ([`fmt::Display`]).
 #[derive(Debug)]
 pub(crate) enum LoopbackFailure {
-    /// Nothing whole answered: no connection, a failed status, or a body that
-    /// stopped partway.
+    /// Nothing answered: no connection, or a failed status.
     NoAnswer(String),
+    /// An answer began and stopped partway, so what it was is not known.
+    Cut(String),
     /// Something answered whole, and it is no document: past the cap, or not
     /// UTF-8 text.
     NotADocument(String),
@@ -980,7 +981,9 @@ pub(crate) enum LoopbackFailure {
 impl fmt::Display for LoopbackFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NoAnswer(detail) | Self::NotADocument(detail) => f.write_str(detail),
+            Self::NoAnswer(detail) | Self::Cut(detail) | Self::NotADocument(detail) => {
+                f.write_str(detail)
+            }
         }
     }
 }
@@ -998,7 +1001,9 @@ pub(crate) async fn fetch_catalog(url: &str) -> Result<Vec<CatalogEntry>, Catalo
     let body = fetch_loopback_bounded(url, MAX_CATALOG_BODY_BYTES)
         .await
         .map_err(|err| match err {
-            LoopbackFailure::NoAnswer(detail) => CatalogError::Unavailable { detail },
+            LoopbackFailure::NoAnswer(detail) | LoopbackFailure::Cut(detail) => {
+                CatalogError::Unavailable { detail }
+            }
             LoopbackFailure::NotADocument(detail) => CatalogError::Malformed { detail },
         })?;
     let entries = parse_llmux_catalog(&body).ok_or_else(|| {

@@ -2,10 +2,10 @@
 #
 # The `@` file picker's search, held to a frame: every keystroke looks the
 # query up again over the whole index, on the thread that paints, so a
-# keystroke's search has the event loop's 8 ms `TICK` (`src/tui/event_loop.rs`).
+# keystroke's search has one picture of a 60 Hz screen, 16 ms, as in fx.
 # The one test below searches fx's own benchmark inventory -- 100,000 entries,
 # its eight queries (`benchmarks/file_index_bench.zig@481104fd`) -- at every
-# prefix, and fails past 8 ms at the 95th percentile. The bar lives in the
+# prefix, and fails past 16 ms at the 95th percentile. The bar lives in the
 # test; this script runs it where an elapsed time means something, as
 # check-tui-preflight-cost.sh does its two: a **release** build (the test
 # asserts only under optimization, and only searches once per query in the
@@ -52,7 +52,7 @@ main() {
 	printf 'check-at-search-cost: before: %s\n' "$before"
 	printf 'check-at-search-cost: after:  %s\n' "$(load)"
 	# The measurements, readable as evidence whether or not the bar held.
-	printf '%s\n' "$output" | grep -E 'entries: |keys .* rows p50|searches p50|slowest: |first search, cold: |8 ms frame' || true
+	printf '%s\n' "$output" | grep -E 'entries: |keys .* rows p50|searches p50|slowest: |first search, cold: |16 ms frame' || true
 	if [ "$status" -ne 0 ]; then
 		printf '%s\n' "$output" | tail -n 20 | sed 's/^/    | /' >&2
 		fail "the cargo test invocation failed (status $status); its last lines are above"

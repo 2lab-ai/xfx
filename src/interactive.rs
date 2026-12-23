@@ -1,14 +1,13 @@
 //! The interactive shell: what a bare `xfx` runs.
 //!
 //! It is deliberately not a full-screen TUI. It never takes the alternate
-//! screen, never puts the terminal in raw mode, and never repaints anything it
-//! has already written, so the transcript above it stays exactly where the user
-//! left it and every line xfx prints is scrollback afterwards. Line editing is
-//! the terminal's own: the kernel's canonical mode already provides backspace,
-//! word erase, and line kill, and a shell that took those over would have to
-//! restore a terminal it had changed. This one has nothing to restore
-//! (`vercel-labs/fx@580a0c5d src/core/app/app_entry_runtime.zig:224` is the
-//! upstream refusal to run without a terminal at all).
+//! screen and never repaints anything it has already written, so the transcript
+//! above it stays exactly where the user left it and every line xfx prints is
+//! scrollback afterwards. Line editing is the terminal's own: the kernel's
+//! canonical mode already provides backspace, word erase, and line kill. What
+//! it sets around a question, it puts back (`crate::permission::decision_line`).
+//! `vercel-labs/fx@580a0c5d src/core/app/app_entry_runtime.zig:224` is the
+//! upstream refusal to run without a terminal at all.
 //!
 //! Everything below the prompt is the same product as the command line: one
 //! [`crate::agent::TurnMachine`] per prompt, a bundle from the same
@@ -19,13 +18,13 @@
 //! second place that decides which backend a prompt goes to.
 
 use std::fmt::Write as _;
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 
 use crate::agent::{run_turn_with_skills, TurnRequest};
 use crate::app::{spawn_interrupt_thread, AppError, INTERRUPT_NOTICE};
-use crate::clipboard::{last_reply, Clipboard, COPIED, COPY_FAILED, NO_REPLY};
+use crate::clipboard::{self, Clipboard, NoCopy, COPIED, COPY_FAILED, NO_REPLY, NO_TARGET};
 use crate::config::{Environment, PermissionMode, RuntimeConfig, StatusLineItem};
 use crate::gateway::{CancelToken, Provider, UNWATCHED_RETRIES};
 use crate::output::{
@@ -369,7 +368,7 @@ pub const SLASH_REGISTRY: &[SlashSpec] = &[
         aliases: &[],
         summary: "copy the last assistant response",
         category: "Session",
-        has_args: false,
+        has_args: true,
     },
     SlashSpec {
         command: Slash::Trace,
@@ -447,7 +446,7 @@ pub const SLASH_REGISTRY: &[SlashSpec] = &[
         aliases: &[],
         // Upstream's words (`commands.zig:493`); the grammar is
         // `/ultrafast [on|off|status]`, which its refusal prints.
-        summary: "request Ultra mode when supported",
+        summary: "request Ultrafast mode when supported",
         category: "Model",
         has_args: true,
     },
@@ -1124,7 +1123,10 @@ impl Interrupts {
             }
             // Asked twice: the first request is still being honored somewhere
             // and the user has decided not to wait for it.
-            Activity::Running { cancelled: true } => std::process::exit(INTERRUPTED_EXIT_CODE),
+            Activity::Running { cancelled: true } => {
+                crate::permission::decision_line::leave_paste_marks();
+                std::process::exit(INTERRUPTED_EXIT_CODE)
+            }
             Activity::Idle { consecutive } if consecutive >= 1 => {
                 let _ = writeln!(io::stderr(), "{LEAVING_NOTICE}");
                 std::process::exit(INTERRUPTED_EXIT_CODE)
@@ -1164,7 +1166,8 @@ pub(crate) struct Conversation {
     /// which the TUI's compaction scales its estimates by
     /// ([`crate::agent::compact::Calibration`]). Upstream keeps it on the
     /// conversation's agent (`agent.zig:14-19`), so it goes with this one:
-    /// `/new` and a resume start without it, and a provider switch keeps it
+    /// `/new` starts without it, a resume has the one the log kept
+    /// ([`crate::session::DurableState::calibration`]), and a provider switch keeps it
     /// with the conversation -- a count applies only to the model that made
     /// it ([`crate::agent::compact::Calibration::applies`]), as upstream's
     /// (`orchestrator.zig:7293-7299`).
@@ -1437,6 +1440,7 @@ pub(crate) fn bind_conversation(
     for grant in &session.state().grants {
         permissions.grant(grant.clone());
     }
+    let calibration = session.state().calibration.clone();
     let recorder = SessionRecorder::new(store.clone(), session);
     let mut tools = ToolContext::new(scope)
         .with_permissions(permissions)
@@ -1447,7 +1451,7 @@ pub(crate) fn bind_conversation(
     Conversation {
         recorder,
         tools,
-        calibration: std::sync::Arc::default(),
+        calibration: std::sync::Arc::new(std::sync::Mutex::new(calibration)),
     }
 }
 
@@ -1771,7 +1775,9 @@ pub async fn run(
                             "[shell] new session; the next prompt starts a fresh conversation"
                         )?;
                     }
-                    Slash::Copy => copy_last_reply(conversation.as_ref(), &Clipboard::system())?,
+                    Slash::Copy => {
+                        copy_reply(conversation.as_ref(), &argument, &Clipboard::system())?
+                    }
                     Slash::Undo => undo_on_the_line(conversation.as_ref())?,
                     Slash::Trace => trace_on_the_line(
                         &config,
@@ -1968,6 +1974,7 @@ async fn one_turn(
 
     let carried = carries_goal(conversation);
     interrupts.begin_turn();
+    let marks = crate::permission::decision_line::mark_pastes();
     // Awaited here, on this thread: when this returns there is no work left
     // running anywhere, which is what makes the next prompt safe to print.
     let _ = run_turn_with_skills(
@@ -1979,6 +1986,7 @@ async fn one_turn(
         &mut conversation.recorder,
     )
     .await;
+    drop(marks);
     interrupts.end_turn();
 
     // Approvals given during the turn become durable once, after it, so an
@@ -2043,17 +2051,18 @@ fn report_turn_failure(message: String) -> io::Result<()> {
 /// a turn: two buffers over one descriptor would let one of them swallow the
 /// other's answer.
 fn read_line() -> io::Result<Option<String>> {
-    let mut line = String::new();
-    match io::stdin().read_line(&mut line) {
-        Ok(0) => Ok(None),
-        Ok(_) => Ok(Some(line)),
+    let mut line = Vec::new();
+    if io::stdin().lock().read_until(b'\n', &mut line)? == 0 {
+        return Ok(None);
+    }
+    match crate::permission::decision_line::submitted(line) {
+        Some(line) => Ok(Some(line)),
         // Not fatal: the bytes that were not text are gone, and the shell says
         // so and reads the next line rather than exiting on a stray paste.
-        Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+        None => {
             writeln!(io::stderr(), "xfx: that line was not valid UTF-8; ignored")?;
             Ok(Some(String::new()))
         }
-        Err(err) => Err(err),
     }
 }
 
@@ -2744,18 +2753,26 @@ fn allowlist_on_the_line(
     Ok(())
 }
 
-/// `/copy` on this shell: the conversation's last reply onto the clipboard,
-/// and one line saying how that went ([`crate::clipboard`]).
+/// `/copy` on this shell: the conversation's last reply, or the block `target`
+/// names, onto the clipboard, and one line saying how that went
+/// ([`crate::clipboard`]).
 ///
 /// The copy waits for the clipboard tool to exit, as upstream's does. This
 /// loop is waiting for the next line anyway; it is the TUI, whose thread holds
 /// a terminal that has to keep being painted, that hands the wait to a thread.
-fn copy_last_reply(conversation: Option<&Conversation>, clipboard: &Clipboard) -> io::Result<()> {
-    let reply = conversation.and_then(|conversation| last_reply(conversation.recorder.state()));
-    match reply {
-        None => writeln!(io::stdout(), "[shell] {NO_REPLY}"),
-        Some(reply) if clipboard.copy(reply) => writeln!(io::stdout(), "[shell] {COPIED}"),
-        Some(_) => writeln!(io::stderr(), "xfx: {COPY_FAILED}"),
+fn copy_reply(
+    conversation: Option<&Conversation>,
+    target: &str,
+    clipboard: &Clipboard,
+) -> io::Result<()> {
+    let replies: Vec<&str> = conversation
+        .map(|conversation| clipboard::replies(conversation.recorder.state()).collect())
+        .unwrap_or_default();
+    match clipboard::wanted(&replies, target) {
+        Err(NoCopy::NoReply) => writeln!(io::stdout(), "[shell] {NO_REPLY}"),
+        Err(NoCopy::NoTarget) => writeln!(io::stderr(), "xfx: {NO_TARGET}"),
+        Ok(text) if clipboard.copy(&text) => writeln!(io::stdout(), "[shell] {COPIED}"),
+        Ok(_) => writeln!(io::stderr(), "xfx: {COPY_FAILED}"),
     }
 }
 
@@ -3256,7 +3273,8 @@ mod tests {
         // declared to take one as upstream's row is (`commands.zig:489`), and
         // answers every form with the same sentence. `/effort [level]` takes
         // a level or opens the menu bare (`vercel-labs/fx@481104fd
-        // commands.zig:459`). Every other name is the whole command -- `/fast`
+        // commands.zig:459`), and `/copy [target]` a block of the newest
+        // replies. Every other name is the whole command -- `/fast`
         // among them, a toggle (`commands.zig:492`).
         for spec in SLASH_REGISTRY {
             let takes_one = matches!(
@@ -3277,6 +3295,7 @@ mod tests {
                     | "/workspace"
                     | "/mcp"
                     | "/skills"
+                    | "/copy"
                     | "/alias"
             );
             assert_eq!(spec.has_args, takes_one, "{}", spec.name);

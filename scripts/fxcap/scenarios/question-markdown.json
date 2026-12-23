@@ -1,0 +1,46 @@
+[
+ {
+  "tool": {
+   "name": "ask_user_question",
+   "input": {
+    "questions": [
+     {
+      "question": "Pick a **release** plan for `xfx`:\n\n- *Fast* cuts today and skips the soak\n- **Safe** waits for the [soak run](https://example.com/soak) to end and for a second reading of every screen by a person\n  - nested under the safe plan\n\n```sh\ngit tag v1\n\tgit push origin v1\n```\n\n| Plan | Days |\n|---|---:|\n| Fast | 0 |\n| Safe | 3 |\n\n> The tag cannot be moved later.",
+      "options": [
+       {
+        "label": "Fast",
+        "description": "Ships **today**\n\n- no soak\n- `v1` only"
+       },
+       {
+        "label": "Safe\nand slow",
+        "description": "Waits for the *soak* to end before anything is tagged or pushed"
+       },
+       {
+        "label": "Neither"
+       }
+      ]
+     },
+     {
+      "question": "Use the `stable` channel, **yes**?",
+      "options": [
+       {
+        "label": "Yes"
+       },
+       {
+        "label": "No",
+        "description": "See [the notes](https://example.com/notes)"
+       }
+      ]
+     }
+    ]
+   }
+  }
+ },
+ {
+  "delayMs": 100,
+  "chunks": [
+   "Got ",
+   "it."
+  ]
+ }
+]

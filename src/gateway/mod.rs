@@ -222,6 +222,18 @@ pub trait DeltaSink {
     fn tool_input_delta(&mut self, text: &str) {
         let _ = text;
     }
+
+    /// The arguments of call `id` of tool `name` as far as the model has
+    /// written them, after each fragment. For a reader who is told of a call
+    /// before it begins, and never for running it.
+    fn tool_input(&mut self, id: &str, name: &str, so_far: &str) {
+        let _ = (id, name, so_far);
+    }
+
+    /// Call `id` as the model wrote it whole.
+    fn tool_call(&mut self, id: &str, name: &str, input: &serde_json::Value) {
+        let _ = (id, name, input);
+    }
 }
 
 /// A cancellation flag shared by a turn, its transport, and its decoder.

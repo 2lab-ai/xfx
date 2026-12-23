@@ -200,6 +200,7 @@ fn usage() -> SessionEvent {
         input_tokens: Some(6),
         output_tokens: Some(40),
         turn_output_tokens: Some(40),
+        counted: None,
     }
 }
 
@@ -878,9 +879,13 @@ fn a_fork_belongs_to_the_workspace_it_is_made_in() {
     drop(recorder);
     let resumed = bench
         .store
-        .resume(&Selector::Id(source.clone()), &elsewhere)
+        .resume_without_waiting(
+            &Selector::Id(source.clone()),
+            &elsewhere,
+            crate::session::Elsewhere::OpenHere,
+        )
         .expect("resumed elsewhere");
-    assert!(resumed.rebound);
+    assert!(resumed.moved.is_some());
     let mut recorder = SessionRecorder::new(bench.store.clone(), resumed.session);
     turn(&mut recorder, "three", "THREE");
     drop(recorder);
@@ -1080,10 +1085,11 @@ fn a_fork_holds_its_own_lock_until_it_is_dropped() {
 
     let mut fork = bench.fork(&source, 2).expect("forked");
     let id = fork.id().clone();
-    match bench
-        .store
-        .resume_without_waiting(&Selector::Id(id.clone()), &bench.workspace)
-    {
+    match bench.store.resume_without_waiting(
+        &Selector::Id(id.clone()),
+        &bench.workspace,
+        crate::session::Elsewhere::Refuse,
+    ) {
         Err(SessionError::Busy { id: busy }) => assert_eq!(busy, id.as_str()),
         other => panic!("a fork in hand was not busy: {other:?}"),
     }
@@ -1100,7 +1106,11 @@ fn a_fork_holds_its_own_lock_until_it_is_dropped() {
     drop(fork);
     let resumed = bench
         .store
-        .resume_without_waiting(&Selector::Id(id), &bench.workspace)
+        .resume_without_waiting(
+            &Selector::Id(id),
+            &bench.workspace,
+            crate::session::Elsewhere::Refuse,
+        )
         .expect("let go when dropped");
     let users: Vec<&str> = resumed
         .session
@@ -1914,4 +1924,197 @@ fn a_fork_of_a_session_the_ledger_build_wrote_carries_none_of_the_ledger() {
         (state.total_input_tokens, state.total_output_tokens),
         (14_400, 880)
     );
+}
+
+// ---------------------------------------------------------------------------
+// a session too large to load whole
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_log_goes_on_past_the_64_mib_it_used_to_stop_at() {
+    let bench = bench();
+    let (mut recorder, id) = bench.open(&bench.workspace);
+    let session = &mut recorder.session;
+    let past = 64 * 1024 * 1024;
+    let log = &session.disk.as_ref().expect("a saved session").file;
+    log.set_len(past).expect("a sparse log");
+    session.written_bytes = past;
+    recorder.commit(SessionEvent::UserMessage {
+        text: "and on".to_string(),
+    });
+    assert_eq!(recorder.failure(), None);
+    let published = bench.store.read_manifest(&id).expect("a manifest").manifest;
+    assert!(published.event_log_bytes > past);
+}
+
+/// `turn`, which read one file of 4,000 bytes, as its frames: about 5 KB of
+/// log.
+fn read_in(turn: usize) -> [SessionEvent; 5] {
+    let said = |text: String, tool_calls| SessionEvent::AssistantMessage {
+        text,
+        tool_calls,
+        raw_content: Vec::new(),
+        responses_state: Vec::new(),
+        wire: None,
+        model: None,
+    };
+    let call = RecordedToolCall {
+        id: format!("c{turn}"),
+        name: "read_file".to_string(),
+        input: serde_json::json!({"path": "a.txt"}),
+    };
+    [
+        SessionEvent::UserMessage {
+            text: format!("ask {turn}"),
+        },
+        said(String::new(), vec![call]),
+        SessionEvent::ToolResult {
+            call_id: format!("c{turn}"),
+            tool: "read_file".to_string(),
+            ok: true,
+            output: turn.to_string().repeat(4_000),
+            ending: None,
+            lines: None,
+            change: None,
+        },
+        said(format!("answer {turn}"), Vec::new()),
+        SessionEvent::TurnConcluded {
+            outcome: TurnConclusion::Final {
+                finish_reason: "stop".to_string(),
+                steps: 2,
+            },
+        },
+    ]
+}
+
+#[test]
+fn a_session_too_large_to_load_is_its_newest_turns_and_every_other_fact_of_the_whole() {
+    let mut bench = bench();
+    let (mut recorder, id) = bench.open(&bench.workspace);
+    (1..=6)
+        .flat_map(read_in)
+        .for_each(|event| recorder.commit(event));
+    assert_eq!(recorder.failure(), None);
+    drop(recorder);
+    let selector = Selector::Id(id.clone());
+    let resumed = |bench: &Bench| {
+        let resumed = bench.store.resume(&selector, &bench.workspace);
+        SessionRecorder::new(bench.store.clone(), resumed.expect("opens").session)
+    };
+    let whole = resumed(&bench).state().clone();
+    assert_eq!((whole.in_log, whole.left_out()), (0, 0));
+
+    // Two turns of it.
+    bench.store.loaded_bytes = 12_000;
+    let mut recorder = resumed(&bench);
+    let state = recorder.state();
+    assert_eq!(
+        (state.turns.len(), state.in_log, state.left_out()),
+        (6, 4, 4)
+    );
+    assert_eq!(state.loaded_turns(), &whole.turns[4..]);
+    for (held, turn) in state.turns.iter().zip(&whole.turns).take(4) {
+        assert!(held.steps.is_empty() && held.seqs.steps.is_empty());
+        assert_eq!((&held.user, &held.outcome), (&turn.user, &turn.outcome));
+        assert_eq!(held.seqs.last, turn.seqs.last);
+    }
+    assert_eq!(state.title(), whole.title());
+    let said: Vec<String> = state
+        .history_messages(Wire::VercelGateway, "m")
+        .messages
+        .iter()
+        .map(Message::text)
+        .filter(|text| !text.is_empty())
+        .collect();
+    assert_eq!(said[..2], [super::super::NOT_LOADED, "ask 5"]);
+    assert_eq!(said.last().map(String::as_str), Some("answer 6"));
+
+    // It goes on, and the next open is of the newest again.
+    read_in(7)
+        .into_iter()
+        .for_each(|event| recorder.commit(event));
+    assert_eq!(recorder.failure(), None);
+    drop(recorder);
+    let mut recorder = resumed(&bench);
+    assert_eq!(
+        (recorder.state().turns.len(), recorder.state().in_log),
+        (7, 5)
+    );
+
+    // A fork is of the log and not of what is loaded.
+    for before in [3, 7] {
+        let fork = bench.fork(&id, before).expect("forks");
+        let kept = fork.state().turns.len();
+        assert_eq!(kept, before - 1);
+        assert_eq!(fork.state().in_log, kept.saturating_sub(2));
+        let shown = Selector::Id(fork.id().clone());
+        let shown = bench.store.detail(&shown, &bench.workspace).expect("reads");
+        assert_eq!(shown.state.turns, whole.turns[..kept]);
+    }
+
+    // A compaction covers the turns it could not read too.
+    let last = recorder.state().last_event_seq;
+    recorder.commit(SessionEvent::ContextCheckpoint {
+        covers_through_seq: last,
+        compacted: Default::default(),
+    });
+    assert_eq!(recorder.failure(), None);
+    drop(recorder);
+    let recorder = resumed(&bench);
+    assert_eq!(recorder.state().left_out(), 0);
+    assert!(recorder.state().uncovered_turns().is_empty());
+
+    // The newest turn is loaded whatever its size.
+    drop(recorder);
+    bench.store.loaded_bytes = 100;
+    let state = resumed(&bench).state().clone();
+    assert_eq!((state.in_log, state.loaded_turns().len()), (6, 1));
+    assert_eq!(state.turns[6].steps.len(), 3);
+}
+
+#[test]
+fn a_turn_a_compaction_cut_inside_of_keeps_its_first_message_once_it_is_not_loaded() {
+    // The compaction ran in the first turn, right behind its read, or once
+    // the third was over.
+    for in_the_turn in [true, false] {
+        let mut bench = bench();
+        let (mut recorder, id) = bench.open(&bench.workspace);
+        let checkpoint = |covers_through_seq| SessionEvent::ContextCheckpoint {
+            covers_through_seq,
+            compacted: crate::session::checkpoint::Compacted {
+                open: Some(Default::default()),
+                ..Default::default()
+            },
+        };
+        // The first turn read twice, so that it can be cut between the two.
+        let mut events: Vec<SessionEvent> = (1..=3).flat_map(read_in).collect();
+        let [_, call, result, ..] = read_in(9);
+        events.splice(3..3, [call, result]);
+        let mut read = 0;
+        for event in events {
+            let first =
+                matches!(&event, SessionEvent::ToolResult { call_id, .. } if call_id == "c1");
+            recorder.commit(event);
+            if first {
+                read = recorder.state().last_event_seq;
+                if in_the_turn {
+                    recorder.commit(checkpoint(read));
+                }
+            }
+        }
+        if !in_the_turn {
+            recorder.commit(checkpoint(read));
+        }
+        assert_eq!(recorder.failure(), None);
+        drop(recorder);
+        bench.store.loaded_bytes = 6_000;
+        let resumed = bench.store.resume(&Selector::Id(id), &bench.workspace);
+        let session = resumed.expect("opens").session;
+        let state = session.state();
+        assert_eq!((state.in_log, state.left_out()), (2, 2));
+        let messages = state.history_messages(Wire::VercelGateway, "m").messages;
+        let said: Vec<String> = messages.iter().map(Message::text).collect();
+        assert!(said[0].starts_with("<compacted_conversation>"), "{said:?}");
+        assert_eq!(said[1..4], ["ask 1", super::super::NOT_LOADED, "ask 3"]);
+    }
 }

@@ -11,13 +11,6 @@
    "input": {
     "path": "a.txt"
    }
-  },
-  "billing": {
-   "gen": "gen-read-1",
-   "slug": "fake/model-a",
-   "cost": 0.01,
-   "input": 8707,
-   "output": 40
   }
  },
  {
@@ -27,13 +20,6 @@
    "input": {
     "path": "b.txt"
    }
-  },
-  "billing": {
-   "gen": "gen-read-2",
-   "slug": "fake/model-a",
-   "cost": 0.01,
-   "input": 9795,
-   "output": 40
   }
  },
  {
@@ -43,14 +29,11 @@
    "input": {
     "path": "c.txt"
    }
-  },
-  "billing": {
-   "gen": "gen-read-3",
-   "slug": "fake/model-a",
-   "cost": 0.01,
-   "input": 10883,
-   "output": 40
   }
+ },
+ {
+  "status": 400,
+  "body": "{\"error\":{\"message\":\"input exceeds the context window\",\"code\":\"context_length_exceeded\"}}"
  },
  {
   "hangMs": 2500,

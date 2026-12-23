@@ -68,10 +68,6 @@ pub const SLASH_MENU_CATEGORIES_KEY: &str = "slash_menu_categories";
 /// Whether a tool group is drawn as its header alone, upstream's key
 /// (`settings_store.zig:108`, written by `/settings`).
 pub const COLLAPSE_TOOL_CALLS_KEY: &str = "collapse_tool_calls";
-/// Whether a launch pushes the shell's output above the cursor into
-/// scrollback and starts on the screen's first row, upstream's key
-/// (`config_runtime.zig:1778-1782`, written by `/settings`).
-pub const STARTUP_SCROLLBACK_KEY: &str = "startup_scrollback";
 /// Whether a fresh session's first prompt asks a model for the session's
 /// title, upstream's key (`config_runtime.zig:1753-1757`, written by
 /// `/settings`).
@@ -269,7 +265,6 @@ const PROFILE_ONLY_KEYS: &[&str] = &[
     SESSION_TITLES_KEY,
     SKILL_SYMLINK_AUTHORITIES_KEY,
     SLASH_MENU_CATEGORIES_KEY,
-    STARTUP_SCROLLBACK_KEY,
     STATUS_LINE_KEY,
     "workspaces",
     "yolo_acknowledged",
@@ -585,6 +580,9 @@ pub enum DiagnosticCause {
     InvalidValue,
     /// Two keys select a provider and they disagree.
     ConflictingProviderSelection,
+    /// The flat `model` is not the one used: the provider's own entry in
+    /// `models` names another, or it was set up for another provider.
+    UnusedModel,
 }
 
 impl DiagnosticCause {
@@ -596,6 +594,7 @@ impl DiagnosticCause {
             Self::IgnoredProjectProfileSetting => "ignored_project_profile_setting",
             Self::InvalidValue => "invalid_value",
             Self::ConflictingProviderSelection => "conflicting_provider_selection",
+            Self::UnusedModel => "unused_model",
         }
     }
 }
@@ -978,12 +977,6 @@ pub struct RuntimeConfig {
     /// Whether a tool group is drawn as its header alone: off unless the
     /// profile turns it on (`settings_catalog.zig:62`, `app_lifecycle.zig:786`).
     pub collapse_tool_calls: bool,
-    /// Whether a launch pushes the shell's output into scrollback and starts on
-    /// the first row: on unless the profile turns it off
-    /// (`settings_catalog.zig:64`, `app_lifecycle.zig:789`). Off, the session
-    /// starts under that output (`prepareStartupViewport`,
-    /// `app_lifecycle.zig:966-988`; [`crate::tui`]'s launch).
-    pub startup_scrollback: bool,
     /// Whether a fresh session's first prompt asks the provider for a title
     /// (`crate::tui`'s `titles`): on unless the profile turns it off
     /// (`settings_catalog.zig:63`, `app_lifecycle.zig:811`).
@@ -1355,7 +1348,58 @@ impl RuntimeConfig {
         // directory's model must not stop working when the global file grows a
         // `models` object. Comparing the two sources is the whole rule.
         let tag = provider.label();
+
+        // `xfx setup llmux` keeps the flat `model` in step for an xfx that reads
+        // no other key, and what it holds then is llmux's own name for a model
+        // (`fable`). The Gateway serves no such name, so a profile turned back
+        // to it by hand starts from the default and says so.
+        let llmux = ProviderId::Llmux.label();
+        let from_the_flats_layer = |source: Option<SettingSource>| source == Some(sources.model);
+        let set_up_for_llmux = (settings.backend == Some(ProviderId::Llmux)
+            && from_the_flats_layer(settings.backend_source))
+            || (settings.models.get(llmux) == settings.model.as_ref()
+                && from_the_flats_layer(settings.models_sources.get(llmux).copied()));
+        if provider == ProviderId::Gateway
+            && provider_rejected.is_none()
+            && !settings.models.contains_key(tag)
+            && set_up_for_llmux
+        {
+            if let Some(flat) = settings.model.take() {
+                sources.model = SettingSource::CompiledDefault;
+                diagnostics.push(Diagnostic::with_note(
+                    ConfigLayer::User,
+                    DiagnosticCause::UnusedModel,
+                    "model",
+                    format!(
+                        "model={flat} was set up for {llmux}, so {DEFAULT_MODEL} is used; \
+                         /model settles it"
+                    ),
+                ));
+            }
+        }
         let flat_source = sources.model;
+
+        // xfx writes the two keys together, so a difference in one layer is an
+        // edit by hand or by an xfx that knew only `model`. Nothing in the file
+        // says which came last, so the rule stands and the person is told.
+        let flat_speaks_for = settings.backend.unwrap_or(provider);
+        if let (Some(flat), Some(entry), None) = (
+            &settings.model,
+            settings.models.get(tag),
+            &provider_rejected,
+        ) {
+            if settings.models_sources.get(tag) == Some(&flat_source)
+                && flat_speaks_for == provider
+                && flat != entry
+            {
+                diagnostics.push(Diagnostic::with_note(
+                    ConfigLayer::User,
+                    DiagnosticCause::UnusedModel,
+                    "model",
+                    format!("models.{tag}={entry} is used, not model={flat}; /model settles it"),
+                ));
+            }
+        }
 
         // Seed the flat model into the models map if it was explicitly set by a layer.
         // Update the entry if the flat source is newer; keep it if sources are equal.
@@ -1434,7 +1478,6 @@ impl RuntimeConfig {
             },
             slash_menu_categories: settings.slash_menu_categories.unwrap_or(true),
             collapse_tool_calls: settings.collapse_tool_calls.unwrap_or(false),
-            startup_scrollback: settings.startup_scrollback.unwrap_or(true),
             session_titles: settings.session_titles.unwrap_or(true),
             prompt_history: settings.prompt_history.unwrap_or(true),
             effort: settings.effort.unwrap_or_default(),
@@ -1539,8 +1582,6 @@ struct Settings {
     slash_menu_categories: Option<bool>,
     /// `collapse_tool_calls`.
     collapse_tool_calls: Option<bool>,
-    /// `startup_scrollback`.
-    startup_scrollback: Option<bool>,
     /// `session_titles`.
     session_titles: Option<bool>,
     /// `prompt_history.enabled`.
@@ -1609,9 +1650,6 @@ impl Settings {
         }
         if let Some(on) = incoming.collapse_tool_calls {
             self.collapse_tool_calls = Some(on);
-        }
-        if let Some(on) = incoming.startup_scrollback {
-            self.startup_scrollback = Some(on);
         }
         if let Some(on) = incoming.session_titles {
             self.session_titles = Some(on);
@@ -1827,7 +1865,6 @@ fn parse_layer(
                 &mut settings.slash_menu_categories,
             ),
             (COLLAPSE_TOOL_CALLS_KEY, &mut settings.collapse_tool_calls),
-            (STARTUP_SCROLLBACK_KEY, &mut settings.startup_scrollback),
             (SESSION_TITLES_KEY, &mut settings.session_titles),
         ] {
             if let Some(value) = object.get(key) {
@@ -2413,7 +2450,7 @@ fn fx_first_error_refuses(layer: &Layer, global: bool, routing_fails: bool) -> O
     let steps = |v: &Value| v.as_i64().is_some_and(|steps| steps >= 0);
     // A key, whether its value is one fx's parse takes, whether its error refuses.
     type Check<'a> = (&'a str, &'a dyn Fn(&Value) -> bool, bool);
-    let checks: [Check; 17] = [
+    let checks: [Check; 16] = [
         ("permission_mode", &mode, true),
         ("yolo_acknowledged", &Value::is_boolean, true),
         ("context_limits", &fx_context_limits, false),
@@ -2423,7 +2460,6 @@ fn fx_first_error_refuses(layer: &Layer, global: bool, routing_fails: bool) -> O
         (SLASH_MENU_CATEGORIES_KEY, &Value::is_boolean, true),
         (COLLAPSE_TOOL_CALLS_KEY, &Value::is_boolean, true),
         (SESSION_TITLES_KEY, &Value::is_boolean, true),
-        (STARTUP_SCROLLBACK_KEY, &Value::is_boolean, true),
         (SKILL_SYMLINK_AUTHORITIES_KEY, &authorities, false),
         (PROMPT_HISTORY_KEY, &history, true),
         (EFFORT_KEY, &effort, true),
@@ -3062,8 +3098,8 @@ mod tests {
 
     #[test]
     fn the_settings_menus_switches_round_trip_through_the_profile_only() {
-        // `/settings`' `Slash menu categories`, `Collapse tool calls`,
-        // `Startup scrollback` and `Prompt history`: upstream's keys and
+        // `/settings`' `Slash menu categories`, `Collapse tool calls`
+        // and `Prompt history`: upstream's keys and
         // defaults (`settings_catalog.zig:61-65`), written by the profile
         // writer and read back by the next launch.
         let home = tempfile::tempdir().expect("home");
@@ -3072,14 +3108,12 @@ mod tests {
         let fresh = RuntimeConfig::load_with(&env, workspace.path()).expect("load");
         assert!(fresh.slash_menu_categories);
         assert!(!fresh.collapse_tool_calls);
-        assert!(fresh.startup_scrollback);
         assert!(fresh.prompt_history);
 
         let path = fresh.user_settings_path.clone().expect("a profile path");
         for (key, on) in [
             (&[SLASH_MENU_CATEGORIES_KEY][..], false),
             (&[COLLAPSE_TOOL_CALLS_KEY][..], true),
-            (&[STARTUP_SCROLLBACK_KEY][..], false),
             (&[PROMPT_HISTORY_KEY, "enabled"][..], false),
         ] {
             crate::provider::profile::write_preference(&path, key, Value::Bool(on)).expect("write");
@@ -3091,14 +3125,12 @@ mod tests {
             serde_json::json!({
                 "slash_menu_categories": false,
                 "collapse_tool_calls": true,
-                "startup_scrollback": false,
                 "prompt_history": {"enabled": false}
             })
         );
         let reloaded = RuntimeConfig::load_with(&env, workspace.path()).expect("reload");
         assert!(!reloaded.slash_menu_categories);
         assert!(reloaded.collapse_tool_calls);
-        assert!(!reloaded.startup_scrollback);
         assert!(!reloaded.prompt_history);
         assert!(
             reloaded.diagnostics.is_empty(),
@@ -3109,18 +3141,16 @@ mod tests {
         // A repository cannot choose them for whoever clones it.
         std::fs::write(
             workspace.path().join(PROJECT_SETTINGS_FILE),
-            r#"{"slash_menu_categories":true,"collapse_tool_calls":false,"startup_scrollback":true,"prompt_history":{"enabled":true}}"#,
+            r#"{"slash_menu_categories":true,"collapse_tool_calls":false,"prompt_history":{"enabled":true}}"#,
         )
         .expect("project file");
         let shadowed = RuntimeConfig::load_with(&env, workspace.path()).expect("reload");
         assert!(!shadowed.slash_menu_categories);
         assert!(shadowed.collapse_tool_calls);
-        assert!(!shadowed.startup_scrollback);
         assert!(!shadowed.prompt_history);
         for key in [
             SLASH_MENU_CATEGORIES_KEY,
             COLLAPSE_TOOL_CALLS_KEY,
-            STARTUP_SCROLLBACK_KEY,
             PROMPT_HISTORY_KEY,
         ] {
             assert!(
@@ -3137,18 +3167,16 @@ mod tests {
         std::fs::remove_file(workspace.path().join(PROJECT_SETTINGS_FILE)).expect("remove");
         std::fs::write(
             &path,
-            r#"{"slash_menu_categories":"no","collapse_tool_calls":1,"startup_scrollback":"off","prompt_history":false}"#,
+            r#"{"slash_menu_categories":"no","collapse_tool_calls":1,"prompt_history":false}"#,
         )
         .expect("rewrite");
         let refused = RuntimeConfig::load_with(&env, workspace.path()).expect("reload");
         assert!(refused.slash_menu_categories);
         assert!(!refused.collapse_tool_calls);
-        assert!(refused.startup_scrollback);
         assert!(refused.prompt_history);
         for key in [
             SLASH_MENU_CATEGORIES_KEY,
             COLLAPSE_TOOL_CALLS_KEY,
-            STARTUP_SCROLLBACK_KEY,
             "prompt_history.enabled",
         ] {
             assert!(
@@ -3437,7 +3465,6 @@ mod tests {
             statusline_workspace: None,
             slash_menu_categories: Some(false),
             collapse_tool_calls: Some(true),
-            startup_scrollback: Some(false),
             session_titles: Some(false),
             prompt_history: Some(false),
             effort: Some(crate::provider::effort::Effort::Named("low".to_string())),
@@ -3469,7 +3496,6 @@ mod tests {
         assert_eq!(settings.statusline_context, Some(true));
         assert_eq!(settings.slash_menu_categories, Some(false));
         assert_eq!(settings.collapse_tool_calls, Some(true));
-        assert_eq!(settings.startup_scrollback, Some(false));
         assert_eq!(settings.session_titles, Some(false));
         assert_eq!(settings.prompt_history, Some(false));
         assert_eq!(

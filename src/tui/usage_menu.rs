@@ -9,15 +9,17 @@
 //!
 //! # What it looks like
 //!
-//! A heading, `usage: <who>` with the status in the right corner (`updated 2m
-//! ago`, `updating…`, a failure in normal weight); the period table (`today`,
-//! `7d`, `month`); the budget table when the cache holds one; the model table
-//! for the period Tab picks, at most [`MAX_MODEL_ROWS`] rows and a dim `N more`
-//! row summing everything below the window. Enter opens the selected model's
-//! detail screen: its period, tokens and perf tables. Lowercase headers, the
-//! table name bold and the column labels dim, numbers right-aligned under
-//! them, the selected model bold behind a `❯`, no colour. Tables are as wide
-//! as their content; a narrow screen drops columns before it cuts a name.
+//! A heading as the other menus have: `Usage <count>`, the periods with the
+//! listed one in brackets, and the sign-in and the status in the right corner
+//! (`updated 2m ago`, `updating…`, a failure in normal weight); the period
+//! table (`today`, `7d`, `month`); the budget table when the cache holds one;
+//! the model table for the period Tab picks, at most [`MAX_MODEL_ROWS`] rows
+//! and a dim `N more` row summing everything below the window. The composer
+//! above it searches the models. Enter opens the selected model's detail
+//! screen: its period, tokens and perf tables. Lowercase headers, the table
+//! name bold and the column labels dim, numbers right-aligned under them, the
+//! selected model bright. Tables are as wide as their content; a narrow screen
+//! drops columns before it cuts a name. The form is v0.0.21's.
 //!
 //! # Not drawn
 //!
@@ -65,28 +67,24 @@ const DETAIL_ROWS: usize = 2 + 4 + 1 + 4 + 1 + 4;
 /// The rows a message-only screen takes: heading, blank, message.
 const MESSAGE_ROWS: usize = 3;
 
-/// The selected model's prefix.
-const MARK: &str = "\u{276f} ";
-
-/// `usage: ` before the heading's left part.
-const PREFIX_WIDTH: usize = "usage: ".len();
+/// `Usage: ` before the heading's left part.
+const PREFIX_WIDTH: usize = "Usage: ".len();
 
 /// The least of the left part the status is drawn beside (`min_left`).
 const MIN_LEFT: usize = 12;
 
 /// What the hint row says, widest first, for each kind of screen
-/// (`composeCompactCommandMenuHintRow`'s `.usage` lists,
-/// `input_presentation.zig:794-813`).
-const MESSAGE_HELP: [&str; 3] = ["esc close", "esc close", "esc"];
+/// (`composeUsageMenuHintRow`, `input_presentation.zig:1008` v0.0.21).
+const MESSAGE_HELP: [&str; 2] = ["esc close", "esc"];
 const DETAIL_HELP: [&str; 3] = [
-    "\u{2191}\u{2193} next model     esc back     r refresh",
-    "\u{2191}\u{2193} model  esc back  r refresh",
-    "\u{2191}\u{2193}  esc  r",
+    "\u{2191}\u{2193} next model     esc back     ctrl+r refresh",
+    "\u{2191}\u{2193} model  esc back  ctrl+r",
+    "\u{2191}\u{2193}  esc  ctrl+r",
 ];
 const TABLE_HELP: [&str; 3] = [
-    "\u{2191}\u{2193} model     enter detail     tab period     r refresh     esc close",
-    "\u{2191}\u{2193} model  enter detail  tab period  r refresh  esc",
-    "\u{2191}\u{2193}  enter  tab  r  esc",
+    "\u{2191}\u{2193} navigate     tab period     enter detail     ctrl+r refresh     esc close",
+    "\u{2191}\u{2193} move  tab period  enter detail  ctrl+r  esc",
+    "\u{2191}\u{2193}  enter  tab  ctrl+r  esc",
 ];
 
 /// What one keystroke means to the dashboard.
@@ -99,39 +97,33 @@ pub(crate) enum MenuAction {
     /// Up and Ctrl-K, and Down and Ctrl-J with `true`: the model above or
     /// below, stopping at the ends (`moveModel`, `usage_menu.zig:63-77`).
     Move(bool),
+    /// A page of them, `true` for down.
+    Page(bool),
     /// Enter: the selected model's detail screen.
     Detail,
-    /// `r`: fetch now, unless a fetch is in flight.
-    Reload,
-    /// Escape: back to the tables, or close.
-    Close,
 }
 
 impl MenuAction {
-    /// What a decoded keystroke means here, and `None` for every one the
-    /// dashboard swallows without meaning anything by it.
+    /// What a decoded keystroke means here, and `None` for every one that goes
+    /// on to the composer, whose text is the search.
     ///
     /// Shift-Tab reaches here as the permission-mode cycle's key and is the
-    /// dashboard's while it is up (`toggle_permission_mode`,
-    /// `app_input_runtime.zig:2241-2244`); Ctrl-J and Ctrl-K are bytes 10 and
-    /// 11 (`:1204-1211`); Left and Right step the period both ways, wrapping
-    /// (`:2228-2239`).
-    pub(crate) fn of_action(action: Action) -> Option<Self> {
+    /// dashboard's while it is up. Left and Right step the period only while
+    /// nothing is `typed`: over a search they move its caret
+    /// (`sidewaysComposerMenu`, `app_input_runtime.zig` v0.0.21).
+    pub(crate) fn of_action(action: Action, typed: bool) -> Option<Self> {
         match action {
-            Action::Tab | Action::Right => Some(Self::Next),
-            Action::BackTab | Action::Left => Some(Self::Previous),
+            Action::Tab => Some(Self::Next),
+            Action::BackTab => Some(Self::Previous),
+            Action::Right if !typed => Some(Self::Next),
+            Action::Left if !typed => Some(Self::Previous),
             Action::Up | Action::ControlK => Some(Self::Move(false)),
             Action::Down | Action::ControlJ => Some(Self::Move(true)),
+            Action::PageUp => Some(Self::Page(false)),
+            Action::PageDown => Some(Self::Page(true)),
             Action::Submit => Some(Self::Detail),
-            Action::Escape => Some(Self::Close),
             _ => None,
         }
-    }
-
-    /// What a typed character means here: `r` or `R`, and nothing else
-    /// (`app_input_runtime.zig:1200-1203`).
-    pub(crate) fn of_text(character: char) -> Option<Self> {
-        matches!(character, 'r' | 'R').then_some(Self::Reload)
     }
 }
 
@@ -175,10 +167,6 @@ impl Screen {
         &self.snapshot
     }
 
-    pub(crate) fn query(&self) -> &str {
-        &self.query
-    }
-
     /// Live model search uses the shared Filter and clears to the prior
     /// selection. Shell wiring consumes this in SH-M2.
     pub(crate) fn set_query(&mut self, query: &str) -> bool {
@@ -205,10 +193,6 @@ impl Screen {
         }
         self.window_start = 0;
         true
-    }
-
-    pub(crate) fn clear_query(&mut self) -> bool {
-        self.set_query("")
     }
 
     pub(crate) fn filtered_models(&self) -> Vec<&ModelRow> {
@@ -299,6 +283,11 @@ impl Screen {
         std::mem::replace(&mut self.detail, false)
     }
 
+    /// Whether the detail screen is up.
+    pub(crate) fn on_detail(&self) -> bool {
+        self.detail
+    }
+
     fn listed(&self) -> Vec<&ModelRow> {
         self.filtered_models()
     }
@@ -350,14 +339,14 @@ impl Screen {
         self.table_rows() + models.min(MAX_MODEL_ROWS) + usize::from(models > MAX_MODEL_ROWS)
     }
 
-    /// The rows the band gives it on a screen `rows` tall: what it wants, and
-    /// never more than the screen less three
-    /// (`compact_command_menu_presentation.zig:41-46`). At least one.
-    pub(crate) fn height(&self, rows: u16) -> u16 {
+    /// The rows the band gives it on a screen `rows` tall whose composer is
+    /// `input_extra` rows taller than one: what it wants, and never more than
+    /// the other menus get (`inlinePickerRowBudgetCapped`,
+    /// `picker_presentation.zig:907` v0.0.21).
+    pub(crate) fn height(&self, rows: u16, input_extra: u16) -> u16 {
         u16::try_from(self.desired_rows())
             .unwrap_or(u16::MAX)
-            .min(rows.saturating_sub(3))
-            .max(1)
+            .min(super::picker::room(rows, input_extra))
     }
 
     /// How many model rows fit in `visible` rows, keeping one for the `N more`
@@ -406,7 +395,14 @@ impl Screen {
             return lines;
         }
         let shown = self.visible_models(visible);
-        let start = self.window_start.min(models.saturating_sub(shown));
+        // Round the mark wherever the last move or search left the window: a
+        // mark nobody sees is still what Enter opens.
+        let start = super::picker::edge_start(
+            self.window_start,
+            models,
+            self.selected,
+            u16::try_from(shown).unwrap_or(u16::MAX),
+        );
         let end = start.saturating_add(shown).min(models);
         lines.extend((start..end).map(Line::Model));
         if end < models {
@@ -437,34 +433,16 @@ impl Screen {
             .collect()
     }
 
-    /// The panel row the selection is on, for the caret: the selected model's
-    /// when it is in view, else the heading.
-    pub(crate) fn marked_row(&self, visible: u16) -> u16 {
-        if self.detail || self.message_only() {
-            return 0;
-        }
-        self.layout(visible)
-            .iter()
-            .take(usize::from(visible))
-            .position(|line| *line == Line::Model(self.selected))
-            .and_then(|at| u16::try_from(at).ok())
-            .unwrap_or(0)
-    }
-
-    /// What the hint row says on a screen `cols` wide: the widest of this
-    /// screen's list that fits, else its narrowest.
+    /// What the hint row says on a screen `cols` wide.
     pub(crate) fn key_help(&self, cols: u16) -> &'static str {
-        let list = if self.message_only() {
+        let variants: &[&str] = if self.message_only() {
             &MESSAGE_HELP
         } else if self.detail {
             &DETAIL_HELP
         } else {
             &TABLE_HELP
         };
-        list.iter()
-            .copied()
-            .find(|candidate| cells(candidate) <= usize::from(cols))
-            .unwrap_or(list[list.len() - 1])
+        super::picker::keys_that_fit(variants, cols)
     }
 
     fn compose(&self, line: Line, paint: &Paint) -> String {
@@ -481,8 +459,7 @@ impl Screen {
             Line::ModelHeader => self.model_header(paint),
             Line::Model(index) => self.model_row(index, paint),
             Line::More(first) => self.more_row(first, paint),
-            Line::NoModels if !self.query.is_empty() => paint.text_row("No matching models"),
-            Line::NoModels => paint.text_row(no_models_text(self.period)),
+            Line::NoModels => paint.text_row(self.no_models_text()),
             Line::DetailPeriodHeader => paint.cells(&DETAIL_PERIOD_HEADER, Kind::Header),
             Line::DetailPeriod(period) => self.detail_period_row(period, paint),
             Line::TokensHeader => paint.cells(tokens_header(paint.limit), Kind::Header),
@@ -494,11 +471,15 @@ impl Screen {
 
     // ---------------------------------------------------------------- heading
 
-    /// `usage: <who>` on the left, the status in the right corner; a narrow
-    /// screen shortens the left part first and drops the status only when even
-    /// a short name would not fit (`composeHeading`, `:389-416`).
+    /// The tables' heading, or `Usage: <who>` on the left and the status in the
+    /// right corner; a narrow screen shortens the left part first and drops
+    /// the status only when even a short name would not fit
+    /// (`composeHeading`, `usage_presentation.zig:564` v0.0.21).
     fn heading(&self, paint: &Paint) -> String {
         let limit = paint.limit;
+        if !self.message_only() && !self.detail {
+            return self.list_heading(paint);
+        }
         let left = self.heading_left();
         let status = self.heading_status();
         let status_width = cells(&status);
@@ -509,21 +490,101 @@ impl Screen {
             limit.saturating_sub(PREFIX_WIDTH)
         };
         let palette = paint.palette;
-        let shown = super::model_menu::middle_ellipsized(&left, left_room);
-        let mut row = format!("{}usage:{} {shown}", palette.bold(), palette.reset());
+        let shown = if self.detail {
+            super::model_menu::middle_ellipsized(&left, left_room)
+        } else {
+            super::picker::ellipsized(&left, left_room)
+        };
+        let mut row = format!("{}Usage:{} {shown}", palette.subtitle(), palette.reset());
         if show_status {
             let used = PREFIX_WIDTH + cells(&shown);
             row.push_str(&" ".repeat(limit.saturating_sub(used + status_width)));
-            // A failure reads in normal weight; routine freshness stays dim.
-            if matches!(self.snapshot.status, Status::Failed(_)) {
-                row.push_str(&status);
-            } else {
-                row.push_str(palette.dim());
-                row.push_str(&status);
-                row.push_str(palette.reset());
-            }
+            self.push_status(&mut row, &status, palette);
         }
         row
+    }
+
+    /// `Usage 4  today  7d  [month]` on the left, `<sign-in> · <status>` in the
+    /// right corner. What does not fit goes in this order: the end of the
+    /// sign-in, the sign-in, the periods not listed, the right corner.
+    fn list_heading(&self, paint: &Paint) -> String {
+        let (limit, palette) = (paint.limit, paint.palette);
+        let title = format!("Usage {}", self.listed().len());
+        let (account, status) = (self.heading_left(), self.heading_status());
+        let (account_width, status_width) = (cells(&account), cells(&status));
+        let tail = if status.is_empty() {
+            0
+        } else {
+            3 + status_width
+        };
+        // The cells the sign-in gets beside `left` cells, `None` when the
+        // status does not fit there either (`tryFitHeadingRight`).
+        let fit = |left: usize| {
+            let room = limit.saturating_sub(left + 2 + tail);
+            if account_width > 0 && room >= account_width.min(8) {
+                Some(room.min(account_width))
+            } else if left + tail.saturating_sub(1) <= limit {
+                Some(0)
+            } else {
+                None
+            }
+        };
+        let mut row = String::new();
+        let mut plan = None;
+        for all in [true, false] {
+            row = format!("{}{title}{}", palette.subtitle(), palette.reset());
+            for period in Period::ALL {
+                let label = period.label();
+                if period == self.period {
+                    row.push_str(&format!("  {}[{label}]", palette.subtitle()));
+                } else if all {
+                    row.push_str(&format!("  {}{label}", palette.dim()));
+                } else {
+                    continue;
+                }
+                row.push_str(palette.reset());
+            }
+            plan = fit(cells(&row));
+            if plan.is_some() {
+                break;
+            }
+        }
+        let Some(room) = plan else {
+            if cells(&row) <= limit {
+                return row;
+            }
+            let title = super::picker::ellipsized(&title, limit);
+            return format!("{}{title}{}", palette.subtitle(), palette.reset());
+        };
+        let right = match (room, status_width) {
+            (0, width) => width,
+            (room, 0) => room,
+            (room, width) => room + 3 + width,
+        };
+        row.push_str(&" ".repeat(limit.saturating_sub(cells(&row) + right)));
+        if room > 0 {
+            row.push_str(palette.dim());
+            row.push_str(&super::picker::ellipsized(&account, room));
+            if !status.is_empty() {
+                row.push_str(" \u{b7} ");
+            }
+            row.push_str(palette.reset());
+        }
+        if !status.is_empty() {
+            self.push_status(&mut row, &status, palette);
+        }
+        row
+    }
+
+    /// A failure reads in normal weight; routine freshness stays dim.
+    fn push_status(&self, row: &mut String, status: &str, palette: Palette) {
+        if matches!(self.snapshot.status, Status::Failed(_)) {
+            row.push_str(status);
+        } else {
+            row.push_str(palette.dim());
+            row.push_str(status);
+            row.push_str(palette.reset());
+        }
     }
 
     /// Whose numbers these are, or on a detail screen which model
@@ -576,20 +637,46 @@ impl Screen {
         match self.snapshot.status {
             Status::Unavailable(reason) => unavailable_message(reason),
             Status::Fetching => "fetching usage from AI Gateway",
-            Status::Failed(_) => "(press r to retry)",
+            Status::Failed(_) => "(press ctrl+r to retry)",
             Status::Ready => "no usage yet",
+        }
+    }
+
+    /// What stands where the model rows would (`noModelsRowText`): a search
+    /// that found none, a period not fetched, or a period with nothing in it.
+    fn no_models_text(&self) -> &'static str {
+        let view = self.snapshot.of(self.period);
+        if !view.models.is_empty() {
+            return "No matching models";
+        }
+        let fetching = matches!(self.snapshot.status, Status::Fetching);
+        match (self.period, view.empty(), fetching) {
+            (Period::Today, true, true) => "fetching today's usage\u{2026}",
+            (Period::Days7, true, true) => "fetching 7d usage\u{2026}",
+            (Period::Month, true, true) => "fetching month usage\u{2026}",
+            (Period::Today, true, false) => "today's usage unavailable",
+            (Period::Days7, true, false) => "7d usage unavailable",
+            (Period::Month, true, false) => "month usage unavailable",
+            (Period::Today, false, _) => "no usage today (UTC)",
+            (Period::Days7, false, _) => "no usage in the last 7 days",
+            (Period::Month, false, _) => "no usage this month",
         }
     }
 
     // ----------------------------------------------------------------- period
 
     fn period_row(&self, period: Period, paint: &Paint) -> String {
-        let totals = &self.snapshot.of(period).totals;
-        let (spent, requests, tokens) = (
-            money(totals.total_cost),
-            grouped(totals.request_count),
-            compact(totals.total_tokens()),
-        );
+        let view = self.snapshot.of(period);
+        // Nothing fetched for it is no number, not a nought.
+        let (spent, requests, tokens) = if view.empty() {
+            ("-".to_string(), "-".to_string(), "-".to_string())
+        } else {
+            (
+                money(view.totals.total_cost),
+                grouped(view.totals.request_count),
+                compact(view.totals.total_tokens()),
+            )
+        };
         let cells = [
             Cell::left(period.label(), 8),
             Cell::right(&spent, 11),
@@ -638,15 +725,18 @@ impl Screen {
 
     // ----------------------------------------------------------------- models
 
-    /// The name column is as wide as the longest listed name (or the header),
-    /// so the table never stretches; share, then tokens, give way first
-    /// (`modelLayout`, `:625-636`). Measured on the names as drawn.
+    /// The name column is as wide as the longest name of the period (or the
+    /// header), so the table neither stretches nor moves as a search filters
+    /// it; share, then tokens, give way first (`modelLayout`). Measured on the
+    /// names as drawn.
     fn model_layout(&self, limit: usize) -> (ModelColumns, usize) {
         let name_width = self
-            .listed()
+            .snapshot
+            .of(self.period)
+            .models
             .iter()
             .map(|model| cells(&crate::mcp::terminal_safe(&model.model)))
-            .fold(cells(&model_header_text(self.period)), usize::max);
+            .fold(cells(MODEL_HEADER), usize::max);
         let room = limit.saturating_sub(GUTTER);
         for columns in [
             ModelColumns::Full,
@@ -666,10 +756,9 @@ impl Screen {
     fn model_header(&self, paint: &Paint) -> String {
         let (columns, name_width) = self.model_layout(paint.limit);
         let mut row = " ".repeat(GUTTER);
-        let header = model_header_text(self.period);
         let used = paint.append(
             &mut row,
-            &[Cell::left(&header, name_width)],
+            &[Cell::left(MODEL_HEADER, name_width)],
             Kind::Header,
             GUTTER,
         );
@@ -688,11 +777,12 @@ impl Screen {
         let numbers = Numbers::of(&model.totals, total);
         let selected = index == self.selected;
         let palette = paint.palette;
-        let mut row = if selected {
-            format!("{}{MARK}", palette.bold())
+        let mut row = " ".repeat(GUTTER);
+        row.push_str(if selected {
+            palette.subtitle()
         } else {
-            " ".repeat(GUTTER)
-        };
+            palette.dim()
+        });
         append_name(
             &mut row,
             &crate::mcp::terminal_safe(&model.model),
@@ -704,9 +794,7 @@ impl Screen {
             Kind::Data,
             GUTTER + name_width,
         );
-        if selected {
-            row.push_str(palette.reset());
-        }
+        row.push_str(palette.reset());
         row
     }
 
@@ -866,18 +954,8 @@ fn failure_text(failure: Failure) -> &'static str {
     }
 }
 
-/// An empty model table, per period (`noModelsText`, `:506-512`).
-fn no_models_text(period: Period) -> &'static str {
-    match period {
-        Period::Today => "no usage today (UTC)",
-        Period::Days7 => "no usage in the last 7 days",
-        Period::Month => "no usage this month",
-    }
-}
-
-fn model_header_text(period: Period) -> String {
-    format!("model ({})", period.label())
-}
+/// The model table's name.
+const MODEL_HEADER: &str = "model";
 
 /// `just now`, `2m ago`, `3h ago`, `2d ago` (`agoText`, `:466-472`); a clock
 /// that reads earlier than the fetch is `just now`.

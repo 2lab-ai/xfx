@@ -404,7 +404,14 @@ fn execute_edit_file(input: &ToolInput, context: &ToolContext) -> ToolResult {
         Ok(prepared) => prepared,
         Err(result) => return result,
     };
-    commit(context, located, plan, changes, before, made)
+    commit(context, located, plan, changes, before, |plan| {
+        let mut said = made(plan);
+        // The one byte sequence this put there is UTF-8, whatever the rest is.
+        if !input.new_string.is_ascii() && std::str::from_utf8(plan.staged_bytes()).is_err() {
+            said.push_str("; the file is not UTF-8 text, and new_string went in as UTF-8");
+        }
+        said
+    })
 }
 
 /// `edit_file`, up to the decision.
@@ -441,13 +448,19 @@ pub(crate) fn prepare_edit_file(
         }
     }
 
-    let Ok(text) = std::str::from_utf8(bytes) else {
+    if bytes.contains(&0) {
         return Err(ToolResult::failure(format!(
-            "edit_file cannot edit `{}`: it is not UTF-8 text",
+            "edit_file cannot edit `{}`: it is a binary file",
             located.display()
         )));
-    };
-    let occurrences = text.matches(input.old_string.as_str()).count();
+    }
+    // Over the bytes, so a file in another encoding, or one with a stray byte
+    // in it, keeps every byte the change does not touch (`deriveEditPostimage`,
+    // `src/core/tooling/file_mutation.zig:1584` at v0.0.21).
+    let old_string = input.old_string.as_bytes();
+    let mut found = memchr::memmem::find_iter(bytes, old_string);
+    let at = found.next().unwrap_or_default();
+    let occurrences = memchr::memmem::find_iter(bytes, old_string).count();
     match occurrences {
         0 => {
             return Err(ToolResult::failure(format!(
@@ -463,12 +476,20 @@ pub(crate) fn prepare_edit_file(
             )))
         }
     }
-    let after = text.replacen(input.old_string.as_str(), &input.new_string, 1);
+    let after = [
+        &bytes[..at],
+        input.new_string.as_bytes(),
+        &bytes[at + old_string.len()..],
+    ]
+    .concat();
     bounded("edit_file", "result", after.len(), context).map_err(ToolResult::failure)?;
     // Counted over the whole file, as upstream's review diff is, rather than
     // over the two strings: an `old_string` that ends mid-line changes the
     // line it ends on, and only the file says which one that is.
-    let changes = Some(LineChanges::between(text, &after));
+    let changes = Some(LineChanges::between(
+        &String::from_utf8_lossy(bytes),
+        &String::from_utf8_lossy(&after),
+    ));
 
     // The excerpt is what an approval prompt shows. It is built from the exact
     // strings the model sent, bounded and escaped, so a human is asked about the
@@ -486,14 +507,14 @@ pub(crate) fn prepare_edit_file(
     // two would be the one being authorized. The bound is applied at this
     // boundary for the same reason -- `max_mutation_bytes` is four megabytes,
     // and nothing downstream may be handed that.
-    let diff = ApprovalDiff::around_change(text, &after);
+    let diff = ApprovalDiff::around_change(bytes, &after);
     let plan = MutationPlan::new(
         MutationKind::Edit,
         located.full().to_path_buf(),
         located.display().to_string(),
         located.target_scope(),
         preimage.summary(),
-        after.into_bytes(),
+        after,
     )
     .with_rule_targets(located.rule_targets())
     .with_link_check(link_check(context))
@@ -739,7 +760,12 @@ fn read_proof_missing(
             "{tool} will not replace `{display}` because this session has not read it; call read_file on it first"
         ));
     };
-    if !record.complete_view {
+    if record.unshown && tool == "write_file" {
+        return Some(format!(
+            "{tool} will not replace `{display}`: it is not UTF-8 text, so read_file cannot show what would be lost; change part of it with edit_file, or replace it with a command"
+        ));
+    }
+    if !record.complete_view && !record.unshown {
         return Some(format!(
             "{tool} will not replace `{display}` because this session has only read part of it; read the whole file first"
         ));
@@ -786,6 +812,7 @@ fn commit(
             format!("No changes to {}", plan.display()),
             format!("{} is already what was asked for", plan.display()),
         )
+        .of_file(plan.target())
         .ending(Outcome::Unchanged);
     }
 
@@ -844,6 +871,7 @@ fn commit(
             }
             let summary = describe(plan);
             ToolResult::success(summary.clone(), summary)
+                .of_file(plan.target())
                 .with_changes(changes)
                 .with_change(plan.diff().cloned())
                 .with_feedback(feedback)
@@ -1005,6 +1033,25 @@ pub(crate) fn record_read(
             identity: crate::permission::FileIdentity::from_metadata(metadata),
             hash: ContentHash::of(bytes),
             complete_view,
+            unshown: false,
+        },
+    );
+}
+
+/// Records a read of a file `read_file` does not show ([`crate::permission::ReadRecord::unshown`]).
+pub(crate) fn record_unshown(
+    context: &ToolContext,
+    path: &std::path::Path,
+    metadata: &std::fs::Metadata,
+    bytes: &[u8],
+) {
+    context.reads().record(
+        path.to_path_buf(),
+        crate::permission::ReadRecord {
+            identity: crate::permission::FileIdentity::from_metadata(metadata),
+            hash: ContentHash::of(bytes),
+            complete_view: false,
+            unshown: true,
         },
     );
 }
@@ -2116,6 +2163,89 @@ mod tests {
         let diff = recorder.last().diff.expect("a write carries its diff");
         assert_eq!(diff.before, "");
         assert_eq!(diff.after, "beta\n");
+    }
+
+    #[test]
+    fn a_file_that_is_not_utf_8_is_edited_after_it_was_read_and_keeps_its_other_bytes() {
+        // `read_file` shows none of such a file, so a proof that asked for all
+        // of it to have been shown sent the model back to `read_file` for ever.
+        let latin = b"caf\xe9 = 1\nname = \"x\"\nna\xefve\n";
+        let (dir, context, _) = asking("");
+        let path = dir.path().join("notes.txt");
+        std::fs::write(&path, latin).expect("the fixture file");
+        let context = context.with_permissions(crate::permission::PermissionSession::new(
+            crate::permission::PermissionMode::Yolo,
+        ));
+        let call = |name: &str, input: Value| {
+            crate::tools::Registry::builtin()
+                .execute(
+                    &crate::gateway::protocol::ToolCall {
+                        id: "c1".to_string(),
+                        name: name.to_string(),
+                        input,
+                    },
+                    &context,
+                )
+                .expect("a tool")
+        };
+        let read = || call("read_file", json!({ "path": "notes.txt" }));
+        let edit = |old: &str, new: &str| {
+            call(
+                "edit_file",
+                json!({ "path": "notes.txt", "old_string": old, "new_string": new }),
+            )
+        };
+        let refused = edit("name", "title");
+        assert!(
+            refused.output.contains("call read_file on it first"),
+            "{}",
+            refused.output
+        );
+
+        assert!(read().output.contains("binary or non-utf8 file omitted"));
+        let edited = edit("name = \"x\"", "name = \"y\"");
+        assert!(edited.ok, "{}", edited.output);
+        assert_eq!(edited.output, "edited notes.txt (26 bytes)");
+        assert_eq!(
+            std::fs::read(&path).expect("the file"),
+            b"caf\xe9 = 1\nname = \"y\"\nna\xefve\n"
+        );
+        let change = edited.change.expect("the change a review shows");
+        assert_eq!(change.before, "caf\\xe9 = 1\nname = \"x\"\nna\\xefve\n");
+        assert_eq!(change.after, "caf\\xe9 = 1\nname = \"y\"\nna\\xefve\n");
+
+        // Read again first, as after every change; and what goes in is UTF-8.
+        assert!(!edit("name", "title").ok);
+        let _ = read();
+        let edited = edit("\"y\"", "\"\u{e9}\"");
+        assert_eq!(
+            edited.output,
+            "edited notes.txt (27 bytes); the file is not UTF-8 text, and new_string went in as UTF-8"
+        );
+
+        // A whole-file write would lose what nobody was shown.
+        let _ = read();
+        let wrote = call(
+            "write_file",
+            json!({ "path": "notes.txt", "content": "gone" }),
+        );
+        assert!(
+            !wrote.ok && wrote.output.contains("cannot show what would be lost"),
+            "{}",
+            wrote.output
+        );
+
+        // An image is shown as one, and is no text to edit either.
+        for binary in [&b"\x7fELF\x00name\xff"[..], crate::image::fixture::SHOT_PNG] {
+            std::fs::write(&path, binary).expect("a binary");
+            let _ = read();
+            let refused = edit("name", "title");
+            assert!(
+                refused.output.contains("it is a binary file"),
+                "{}",
+                refused.output
+            );
+        }
     }
 
     #[test]

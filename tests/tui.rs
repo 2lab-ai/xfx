@@ -71,7 +71,7 @@ fn menu_on_screen(session: &Session, (rows, cols): (usize, usize), menu: &[&str]
     session.wait_until(&format!("the menu to be {menu:?} over {keys:?}"), |text| {
         Screen::painted(text, rows, cols).is_some_and(|screen| {
             screen.menu().is_some_and(|shown| shown == menu)
-                && screen.row_text(screen.hint_row()).contains(keys)
+                && screen.row_text(screen.hint_row()).trim() == keys
         })
     });
 }
@@ -80,6 +80,13 @@ fn menu_on_screen(session: &Session, (rows, cols): (usize, usize), menu: &[&str]
 /// use, and of the skills menu (fx v0.0.20 at 24x80 and at 40x120).
 const SLASH_KEYS: &str = "\u{2191}\u{2193} navigate     enter use     esc close";
 const MODEL_KEYS: &str = "\u{2191}\u{2193} navigate     tab provider     enter use     esc close";
+
+/// The same menu's while no list could be read: nothing to use and no
+/// provider to change to (`fx-model-reask-40x120-menu-failed` v0.0.21).
+const EMPTY_MODEL_KEYS: &str = "esc close";
+
+/// The same menu's over the models of one provider.
+const ONE_PROVIDER_KEYS: &str = "\u{2191}\u{2193} navigate     enter use     esc close";
 const SKILL_KEYS: &str = "\u{2191}\u{2193} navigate     tab source     enter use     esc close";
 
 /// [`on_screen`] for a notice that names a path: the notice is found
@@ -517,10 +524,10 @@ fn last_hidden_frame(text: &str) -> Option<&str> {
 /// Spelled out here rather than imported: `src/tui/term.rs` is not visible to
 /// an integration test, and a test that read the constant it is checking would
 /// pass for any sequence the module happened to declare.
-const MODE_SET: &str = "\u{1b}[>4;2m\u{1b}[>1u\u{1b}[?2004h\u{1b}[?7l\u{1b}[?2031h\u{1b}[22;2t";
+const MODE_SET: &str = "\u{1b}[>4;2m\u{1b}[>1u\u{1b}[?2004h\u{1b}[?7l\u{1b}[?2031h\u{1b}[22;0t";
 
 /// The same under tmux, with no kitty keyboard push (`terminal.zig:29-34`).
-const MODE_SET_TMUX: &str = "\u{1b}[>4;2m\u{1b}[?2004h\u{1b}[?7l\u{1b}[?2031h\u{1b}[22;2t";
+const MODE_SET_TMUX: &str = "\u{1b}[>4;2m\u{1b}[?2004h\u{1b}[?7l\u{1b}[?2031h\u{1b}[22;0t";
 
 /// The whole normal-exit restore, in order (`app_lifecycle.zig:39-41`): an
 /// update a torn frame may have left open closed first, as upstream's restores
@@ -531,11 +538,11 @@ const MODE_SET_TMUX: &str = "\u{1b}[>4;2m\u{1b}[?2004h\u{1b}[?7l\u{1b}[?2031h\u{
 /// And the program status records cleared (`OSC 7501 ; state=clear`) right
 /// after bracketed paste goes off, where upstream's four restores clear them
 /// (`app_lifecycle.zig:43-48@481104fd`).
-const RESTORE: &str = "\u{1b}[?2026l\u{1b}]2;\u{7}\u{1b}[23;2t\u{1b}[>4;0m\u{1b}[<u\
+const RESTORE: &str = "\u{1b}[?2026l\u{1b}]0;\u{1b}\\\u{1b}[23;0t\u{1b}[>4;0m\u{1b}[<u\
                        \u{1b}[?2004l\u{1b}]7501;state=clear\u{1b}\\\u{1b}[?2031l\u{1b}[?7h\u{1b}[?25h";
 
 /// The same under tmux, with no kitty pop.
-const RESTORE_TMUX: &str = "\u{1b}[?2026l\u{1b}]2;\u{7}\u{1b}[23;2t\u{1b}[>4;0m\u{1b}[?2004l\
+const RESTORE_TMUX: &str = "\u{1b}[?2026l\u{1b}]0;\u{1b}\\\u{1b}[23;0t\u{1b}[>4;0m\u{1b}[?2004l\
                             \u{1b}]7501;state=clear\u{1b}\\\u{1b}[?2031l\u{1b}[?7h\u{1b}[?25h";
 
 /// The restore an exit that is **not** the planned one writes, which leads with
@@ -544,7 +551,7 @@ const RESTORE_TMUX: &str = "\u{1b}[?2026l\u{1b}]2;\u{7}\u{1b}[23;2t\u{1b}[>4;0m\
 ///
 /// Response-only, like `READY`: no test types these bytes, so waiting for them
 /// cannot be satisfied by the pty echoing the suite's own keystrokes.
-const ABNORMAL_RESTORE: &str = "\u{1b}[?2026l\u{1b}[?1049l\u{1b}[23;2t\u{1b}[>4;0m\u{1b}[<u\
+const ABNORMAL_RESTORE: &str = "\u{1b}[?2026l\u{1b}[?1049l\u{1b}[23;0t\u{1b}[>4;0m\u{1b}[<u\
                                \u{1b}[?2004l\u{1b}]7501;state=clear\u{1b}\\\u{1b}[?2031l\u{1b}[?7h\
                                \u{1b}[?25h";
 
@@ -558,7 +565,10 @@ const STATUS_DONE: &str = "\u{1b}]7501;state=done:app=xfx\u{1b}\\";
 /// What every report begins with.
 const STATUS: &str = "\u{1b}]7501;";
 
-/// Every byte the TUI writes and the line-oriented shell never does.
+/// Every byte the TUI writes and the line-oriented shell never does -- but for
+/// the paste marks (`?2004h`), which a turn of the shell or of `ask` turns on and
+/// off again, because a paste may not answer a question
+/// ([`an_ask_on_a_terminal_reports_no_program_status`] pins the pair).
 ///
 /// A route that is not the TUI's must emit none of them: an invocation that
 /// merely *looked* like the classic path while having already stamped the
@@ -575,8 +585,8 @@ const TUI_BYTES: [&str; 8] = [
     // The title stack push, and the window title itself: the line-oriented
     // shell borrows no title and sets none, so a route that is not the TUI's
     // must leave the terminal's own title alone.
-    "\u{1b}[22;2t",
-    "\u{1b}]2;",
+    "\u{1b}[22;0t",
+    "\u{1b}]0;",
     // The program status: a line-oriented shell, a subcommand and `ask` tell
     // the terminal nothing about what they are doing, as upstream's reports
     // come from its interactive shell alone (`program_status` has no other
@@ -829,6 +839,15 @@ fn after_the_restore(text: &str) -> &str {
     &text[text.rfind(RESTORE).expect("the restore")..]
 }
 
+/// Waits until the screen, too, takes the turn for over: the log can say so
+/// first, and a Ctrl-D while a turn runs leaves nothing.
+fn at_rest(session: &Session) {
+    session.wait_until("the last turn to end on the screen", |text| {
+        let last = text.rfind("]7501;state=").map(|at| &text[at..]);
+        last.is_some_and(|last| !last.starts_with("]7501;state=working"))
+    });
+}
+
 /// Waits until the session log holds `count` concluded turns.
 ///
 /// [`wait_for_the_turn_to_conclude`] answers on the first one, which a resumed
@@ -891,9 +910,9 @@ fn the_session_reports_its_status_between_frames_and_clears_it_on_the_way_out() 
         text[idle + STATUS_IDLE.len()..].starts_with("\u{1b}[?2026h"),
         "the first frame does not follow the launch's report: {text:?}"
     );
-    let title = text[..idle].rfind("\u{1b}]2;");
+    let title = text[..idle].rfind("\u{1b}]0;");
     assert!(
-        title > text.find(READY) && text[..idle].ends_with('\u{7}'),
+        title > text.find(READY) && text[..idle].ends_with("\u{1b}\\"),
         "the launch's report does not follow its title: {text:?}"
     );
     assert_eq!(text.matches(STATUS).count(), 1, "{text:?}");
@@ -911,11 +930,11 @@ fn the_session_reports_its_status_between_frames_and_clears_it_on_the_way_out() 
         .collect();
     assert_eq!(reports, [STATUS_IDLE, STATUS_WORKING, STATUS_DONE]);
     // And the keystroke's `working` after the frame that shows what the key
-    // did -- the prompt's `Thinking` -- as upstream reports a key's work on
+    // did -- the prompt's `Working` -- as upstream reports a key's work on
     // the pass after the one that handled it (`osc/w02-done`).
-    let thinking = text.find("Thinking");
+    let working = text.find("Working");
     assert!(
-        thinking.is_some() && thinking < text.find(STATUS_WORKING),
+        working.is_some() && working < text.find(STATUS_WORKING),
         "the keystroke's working went ahead of the frame that shows it: {text:?}"
     );
     // Between frames: never inside an update a frame opened.
@@ -950,7 +969,14 @@ fn an_ask_on_a_terminal_reports_no_program_status() {
     assert_eq!(session.wait_exit().code(), Some(0));
     let text = session.settled_text();
     assert!(text.contains("MARKER-ASKED"), "the answer: {text:?}");
-    assert_no_mode_bytes(&text);
+    // It asks for paste marks while it runs, once, and gives them back last, as
+    // `fx ask` does (`beginRunPasteMode`, `cli_ask.zig@v0.0.21`). Nothing else.
+    let inside = text
+        .strip_prefix("\u{1b}[?2004h")
+        .and_then(|text| text.strip_suffix("\u{1b}[?2004l"))
+        .unwrap_or_else(|| panic!("the paste marks are not around the run: {text:?}"));
+    assert!(!inside.contains("\u{1b}[?2004"), "{text:?}");
+    assert_no_mode_bytes(inside);
 }
 
 #[test]
@@ -976,32 +1002,18 @@ fn quit_after_a_conversation_names_the_session_and_resume_continues_it() {
     let ids = sandbox.session_ids();
     assert_eq!(ids.len(), 1, "one conversation is one session: {ids:?}");
     let id = &ids[0];
-    let line = format!("Continue session with: xfx --resume {id}");
+    let line = format!(
+        "\u{1b}[J\u{1b}[?25h\u{1b}[38;5;245mResume this session with:\r\nxfx --resume {id}\u{1b}[0m\r\n"
+    );
     let text = first.settled_text();
     let after = after_the_restore(&text);
     let named = after
         .find(&line)
         .unwrap_or_else(|| panic!("the exit did not name the session: {after:?}"));
-    // On a terminal that is the user's again: after the band's erase, in the
-    // dim grey, ended by a reset and its own line.
-    let erased = after.find("\u{1b}[J").expect("the band's erase");
-    assert!(
-        erased < named,
-        "the line was written before the band came down: {after:?}"
-    );
-    // The grey is the dim one at whichever depth the terminal has -- `245`,
-    // or its truecolor spelling (`theme.rs`) -- and the line is one run.
-    assert!(
-        ["\u{1b}[38;5;245m", "\u{1b}[38;2;138;138;138m"]
-            .iter()
-            .any(|dim| after.contains(&format!("{dim}{line}\u{1b}[0m\r\n"))),
-        "the line is not upstream's dim row: {after:?}"
-    );
-    assert_eq!(
-        after.matches("Continue session with").count(),
-        1,
-        "{after:?}"
-    );
+    // On a terminal that is the user's again: after the band's erase, on the
+    // row the band began on, in the dim grey.
+    assert_eq!(after.find("\u{1b}[J"), Some(named), "{after:?}");
+    assert_eq!(after.matches("--resume").count(), 1, "{after:?}");
 
     // The command it names really continues it: the next prompt carries the
     // saved turn, and no second session is made.
@@ -1044,6 +1056,7 @@ fn quit_after_a_conversation_names_the_session_and_resume_continues_it() {
     // Ctrl-D leaves the same way and names the same session
     // (`handleSemanticCtrlD`, `app_input_runtime.zig:1745-1754`).
     wait_for_conclusions(&sandbox, 2);
+    at_rest(&second);
     second.type_bytes(&[0x04]);
     assert_eq!(second.wait_exit().code(), Some(0));
     let text = second.settled_text();
@@ -1116,7 +1129,7 @@ fn quitting_a_bash_only_session_names_the_command_that_continues_it_bash_only() 
     };
     let after = quit(&["--bash-only"], "MARKER-FIRST", 1);
     let id = sandbox.session_ids().remove(0);
-    let named = format!("Continue session with: xfx --bash-only --resume {id}");
+    let named = format!("Resume this session with:\r\nxfx --bash-only --resume {id}\u{1b}[0m\r\n");
     assert!(after.contains(&named), "{after:?}");
     // The line is a command: given its own arguments, the same session goes
     // on with the one tool.
@@ -1139,7 +1152,7 @@ fn quit_before_any_prompt_names_nothing_and_keeps_no_session() {
         assert_eq!(session.wait_exit().code(), Some(0), "{quit}");
         let text = session.settled_text();
         assert!(
-            !text.contains("Continue session with"),
+            !text.contains("Resume this session with"),
             "{quit} named a session nobody asked anything in: {text:?}"
         );
         assert_eq!(sandbox.session_ids(), Vec::<String>::new(), "{quit}");
@@ -1164,6 +1177,83 @@ fn a_resume_that_names_no_session_is_refused_before_the_terminal_is_taken() {
     assert_no_mode_bytes(&text);
     assert_eq!(before, modes(&pty), "a refused resume touched the terminal");
     assert_eq!(sandbox.session_ids(), Vec::<String>::new());
+}
+
+#[test]
+fn a_resume_from_another_folder_asks_where_to_open_the_session() {
+    // fx v0.0.20 (D112): a launch that names a session of another folder that
+    // still exists asks in the session picker before anything is changed.
+    let gateway = FakeGateway::start(vec![
+        support::fake_gateway::Reply::Sse(support::fake_gateway::content_only(&["MARKER-FIRST"])),
+        support::fake_gateway::Reply::Sse(support::fake_gateway::content_only(&["MARKER-SECOND"])),
+    ]);
+    let sandbox = Sandbox::new();
+    let mut ask = tui_with(&sandbox, &gateway);
+    ask.args(["ask", "first question alpha"]);
+    assert!(xfx::process::output(&mut ask)
+        .expect("ask")
+        .status
+        .success());
+    let id = sandbox.session_ids().remove(0);
+    let theirs = std::fs::canonicalize(&sandbox.workspace).expect("the workspace");
+    let folder = tempfile::tempdir().expect("another folder");
+    let here = folder.path().canonicalize().expect("canonicalize");
+    let question = format!(
+        "This session works in {}. Restart xfx there?",
+        theirs.display()
+    );
+    let log = || {
+        let dir = sandbox.sessions_dir().join(&id);
+        ["events.jsonl", "session.json"].map(|name| std::fs::read(dir.join(name)).expect("a file"))
+    };
+    let open = |cwd: &std::path::Path| {
+        let pty = Pty::open();
+        pty.resize(40, 200);
+        let mut command = tui_with(&sandbox, &gateway);
+        command.current_dir(cwd).arg("--resume").arg(&id);
+        let session = Session::spawn_without_taking_the_terminal(&pty, command);
+        session.wait_for(READY);
+        (pty, session)
+    };
+
+    // Escape goes back to the list and changes nothing.
+    let before = log();
+    let (_pty, mut session) = open(&here);
+    let screen = (40, 200);
+    session.wait_for(&question);
+    session.wait_for("enter restart there     n open here     esc back");
+    session.type_bytes(b"\x1b");
+    let list = "enter resume     esc close";
+    on_screen(&session, screen, &[list], &["Restart xfx there?"]);
+    session.type_bytes(b"\x1b");
+    on_screen(&session, screen, &[], &[list, "All workspaces"]);
+    assert_eq!(session.quit().code(), Some(0));
+    assert_eq!(log(), before, "a question nobody answered changed it");
+
+    // Enter starts xfx again in the session's folder.
+    let (_pty, mut session) = open(&here);
+    session.wait_for(&question);
+    session.type_bytes(b"\r");
+    session.wait_for("session resumed:");
+    assert_eq!(session.quit().code(), Some(0));
+    assert_eq!(log(), before, "the session moved");
+
+    // `n` opens it here, and says that it moved.
+    let (_pty, mut session) = open(&here);
+    session.wait_for(&question);
+    session.type_bytes(b"n");
+    session.wait_for("session resumed:");
+    let said = format!("this session worked in {}", theirs.display());
+    session.wait_for(&said);
+    session.type_bytes(b"second question beta\r");
+    session.wait_for("MARKER-SECOND");
+    assert_eq!(session.quit().code(), Some(0));
+    assert_ne!(log(), before);
+
+    // It works here from now on, so nothing is asked.
+    let (_pty, mut session) = open(&here);
+    session.wait_for("session resumed:");
+    assert_eq!(session.quit().code(), Some(0));
 }
 
 /// A profile fx v0.0.16 refuses stops the TUI before the terminal is
@@ -1952,6 +2042,207 @@ fn sigterm_restores_the_line_discipline_and_dies_by_the_signal() {
     nothing_reported_after(&session.text(), ABNORMAL_RESTORE);
 }
 
+/// Types until the frames `session` draws have nowhere to go: the terminal
+/// takes nothing more, with a frame half written.
+///
+/// macOS queues a pty's output on the terminal, says how much waits
+/// (`TIOCOUTQ`), and has room for a writer while that is 256 bytes or fewer,
+/// so there more than that is what is waited for.
+/// Linux moves it straight to the reader's 64 KiB buffer, reports none and
+/// waits for none -- not in `tcsetattr`, not in a process's exit -- so there
+/// the frames only have to have been asked for.
+fn fill_the_terminal(session: &Session, pty: &Pty) {
+    session.type_bytes("word ".repeat(160).as_bytes());
+    if cfg!(target_os = "macos") {
+        let deadline = Instant::now() + WAIT;
+        while unread_output(pty) <= 256 {
+            assert!(Instant::now() < deadline, "the terminal never filled");
+            std::thread::sleep(IDLE_POLL);
+        }
+    }
+}
+
+/// The output the terminal has not taken yet (`TIOCOUTQ`).
+fn unread_output(pty: &Pty) -> libc::c_int {
+    use std::os::fd::AsRawFd;
+
+    let slave = pty.slave.as_ref().expect("the harness holds the slave");
+    let mut queued = 0;
+    // SAFETY: `slave` is open and `queued` is the integer the request fills.
+    let asked = unsafe { libc::ioctl(slave.as_raw_fd(), libc::TIOCOUTQ, &mut queued) };
+    assert_eq!(asked, 0, "{}", std::io::Error::last_os_error());
+    queued
+}
+
+/// A session on a terminal that takes nothing dies by the signal it is sent,
+/// as any other does, and leaves the line discipline as it found it. It
+/// stayed for as long as the terminal read nothing: in `tcsetattr`, whose
+/// `TCSAFLUSH` waits for the output, in the restore's own `write`, and -- a
+/// process that leads its session -- in the kernel's exit.
+#[test]
+fn a_terminal_that_reads_nothing_does_not_hold_a_death_by_signal() {
+    for signal in [Signal::TERM, Signal::HUP] {
+        for (leads, full) in [(false, false), (false, true), (true, false), (true, true)] {
+            let sandbox = Sandbox::new();
+            let pty = Pty::open();
+            let before = modes(&pty);
+            let mut session = if leads {
+                Session::spawn(&pty, tui(&sandbox))
+            } else {
+                in_its_own_process_group(&sandbox, &pty)
+            };
+            session.wait_for(READY);
+            session.wait_for(FRAME_END);
+            session.stop_reading();
+            if full {
+                fill_the_terminal(&session, &pty);
+            }
+            session.signal(signal);
+            assert_eq!(
+                session.wait_state(
+                    &format!("{signal:?}, leads: {leads}, full: {full}"),
+                    |state| !matches!(state, Wait::Running)
+                ),
+                Wait::Signalled(signal.as_raw())
+            );
+            // A leader's terminal is revoked with it, so only the other can say.
+            if !leads {
+                assert_eq!(before, modes(&pty), "{signal:?}, full: {full}");
+            }
+        }
+    }
+}
+
+/// Ctrl+C twice ends a session whose terminal takes nothing, with the status
+/// and the terminal of any other, and a third press does not undo it. The keys
+/// still reach it; the frame it was writing did not come back, so nothing read
+/// them.
+#[test]
+fn ctrl_c_twice_ends_a_session_whose_terminal_reads_nothing() {
+    for leads in [false, true] {
+        let sandbox = Sandbox::new();
+        let pty = Pty::open();
+        let before = modes(&pty);
+        let mut session = if leads {
+            Session::spawn(&pty, tui(&sandbox))
+        } else {
+            in_its_own_process_group(&sandbox, &pty)
+        };
+        session.wait_for(READY);
+        session.wait_for(FRAME_END);
+        session.stop_reading();
+        fill_the_terminal(&session, &pty);
+        session.type_bytes(b"\x03\x03");
+        if leads {
+            // Once the terminal is cooked again this one is a `SIGINT`.
+            let deadline = Instant::now() + WAIT;
+            // A leader that is already gone took its terminal with it.
+            while pty
+                .try_termios()
+                .is_ok_and(|now| !now.local_modes.contains(LocalModes::ISIG))
+            {
+                assert!(Instant::now() < deadline, "the terminal stayed raw");
+                std::thread::sleep(IDLE_POLL);
+            }
+            session.type_bytes(b"\x03");
+        }
+        let ended = session.wait_state("the session to end", |state| {
+            !matches!(state, Wait::Running)
+        });
+        // The third press ends it by itself when it comes ahead of the rest.
+        assert!(
+            ended == Wait::Exited(130) || (leads && ended == Wait::Signalled(libc::SIGINT)),
+            "leads: {leads}: {ended:?}"
+        );
+        if !leads {
+            assert_eq!(before, modes(&pty));
+        }
+    }
+}
+
+/// And a terminal that only paused, for longer than a screen may refuse
+/// frames, has its session back: the same session, with every key typed
+/// meanwhile, in order, and one Ctrl+C among them no exit.
+#[test]
+fn a_terminal_that_reads_again_has_its_session_and_the_keys_typed_meanwhile() {
+    let sandbox = Sandbox::new();
+    let pty = Pty::open();
+    let mut session = started(&sandbox, &pty);
+    session.stop_reading();
+    fill_the_terminal(&session, &pty);
+    session.type_bytes(b"\x03");
+    // How long the terminal was away is the case: past `FRAME_BUDGET`.
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    session.type_bytes(b"typed at a frozen window");
+    session.start_reading();
+    let (rows, cols) = (24, 80);
+    on_screen(
+        &session,
+        (rows, cols),
+        &["typed at a frozen window"],
+        &["word word"],
+    );
+    assert_eq!(session.state(), Wait::Running);
+}
+
+/// And a stop stops it, with the terminal's mode given back.
+#[test]
+fn a_terminal_that_reads_nothing_does_not_hold_a_stop() {
+    let sandbox = Sandbox::new();
+    let pty = Pty::open();
+    let before = modes(&pty);
+    let mut session = started(&sandbox, &pty);
+    session.stop_reading();
+    assert_eq!(
+        session.stop_with(Signal::TSTP, "the child to stop"),
+        Wait::Stopped(Signal::STOP.as_raw())
+    );
+    assert_eq!(before, modes(&pty), "a stopped job left the terminal raw");
+}
+
+/// `kill %1` on a session its shell has stopped ends it. The terminal is the
+/// shell's then: a handler that set its mode from the background was stopped
+/// again by `SIGTTOU`, and the signal looked ignored.
+#[test]
+fn a_stopped_job_dies_by_the_signal_it_wakes_to() {
+    struct KillGroup(rustix::process::Pid);
+    impl Drop for KillGroup {
+        fn drop(&mut self) {
+            let _ = rustix::process::kill_process_group(self.0, Signal::KILL);
+        }
+    }
+
+    let sandbox = Sandbox::new();
+    let pty = Pty::open();
+    let xfx = tui(&sandbox);
+    let mut shell = support::command("/bin/sh");
+    shell.arg("-i");
+    shell.current_dir(xfx.get_current_dir().expect("the sandbox's workspace"));
+    shell.env_clear();
+    shell.envs(
+        xfx.get_envs()
+            .filter_map(|(name, value)| Some((name, value?))),
+    );
+    let session = Session::spawn(&pty, shell);
+    session.type_line(&format!("'{}'", env!("CARGO_BIN_EXE_xfx")));
+    session.wait_for(READY);
+    session.wait_for(FRAME_END);
+    let job = rustix::termios::tcgetpgrp(&*session.master).expect("the foreground job");
+    assert_ne!(job, session.pid(), "the shell gave xfx no job of its own");
+    let _job = KillGroup(job);
+    rustix::process::kill_process_group(job, Signal::TSTP).expect("stop the job");
+    session.wait_for("Stopped");
+    // Not every `kill` wakes the job it sends a `TERM` to.
+    session.type_line("kill %1; kill -s CONT %1");
+    // A shell says how a job ended before its next prompt.
+    let until = Instant::now() + WAIT;
+    while !session.text().contains("Terminated") {
+        assert!(Instant::now() < until, "still there: {}", session.text());
+        session.type_line(":");
+        std::thread::sleep(IDLE_POLL);
+    }
+}
+
 /// Requires that no program status report follows the last `restore` on the
 /// wire: the restore's clear is the last word the terminal has about this
 /// session.
@@ -2219,18 +2510,18 @@ fn sigtstp_really_stops_the_process_with_the_terminal_given_back() {
 /// Response-only, like [`READY`]: no test types these bytes, so counting them
 /// counts what xfx wrote. Spelled out rather than imported for the reason
 /// [`MODE_SET`] is.
-const TITLE: &str = "\u{1b}]2;xfx v";
+const TITLE: &str = "\u{1b}]0;xfx v";
 
-/// `XTWINOPS 22 ; 2` and `23 ; 2`: the push of the terminal's own window title
+/// `XTWINOPS 22 ; 0` and `23 ; 0`: the push of the terminal's own titles
 /// onto its stack, and the pop that gives it back.
-const PUSH_TITLE: &str = "\u{1b}[22;2t";
-const POP_TITLE: &str = "\u{1b}[23;2t";
+const PUSH_TITLE: &str = "\u{1b}[22;0t";
+const POP_TITLE: &str = "\u{1b}[23;0t";
 
 #[test]
 fn a_resumed_session_says_its_title_again_and_leaves_the_stack_balanced() {
     // The title is **borrowed**, and a stop gives it back. The restore written
     // by the stop handler pops the title stack, so the window is the shell's
-    // again; the resume pushes a fresh entry and the band owes a fresh `OSC 2`.
+    // again; the resume pushes a fresh entry and the band owes a fresh title.
     // A band that went on remembering it had already told *this terminal* its
     // title would send no second one, and the window would carry the shell's
     // title for the rest of the session -- with the session none the wiser,
@@ -2293,7 +2584,7 @@ fn a_stop_before_the_first_frame_paints_only_after_the_terminal_is_taken_back() 
     // the frame it has not yet painted, and the assertion below confirms that
     // rather than trusting it.
     let sandbox = Sandbox::new();
-    let pty = Pty::open();
+    let pty = Pty::open_silent();
     pty.resize(24, 80);
     let before = modes(&pty);
     let session = in_its_own_process_group(&sandbox, &pty);
@@ -2351,10 +2642,10 @@ fn a_stop_before_the_first_frame_paints_only_after_the_terminal_is_taken_back() 
 #[test]
 fn the_launch_probe_asks_where_the_cursor_is_and_does_not_eat_the_answer() {
     let sandbox = Sandbox::new();
-    let pty = Pty::open();
+    let pty = Pty::open_silent();
     let mut session = Session::spawn_without_taking_the_terminal(&pty, tui(&sandbox));
-    // The pty answers nothing on its own, so the harness plays the terminal:
-    // the query must be on the wire before the reply is typed back.
+    // The case plays the terminal: the query must be on the wire before the
+    // reply is typed back.
     session.wait_for(PROBE);
     session.type_bytes(b"\x1b[7;1R");
     session.wait_for(READY);
@@ -2374,7 +2665,7 @@ fn a_keystroke_that_arrives_with_the_answer_is_deferred_rather_than_swallowed() 
     // again. A session that dropped what it did not parse would sit here until
     // the harness gave up.
     let sandbox = Sandbox::new();
-    let pty = Pty::open();
+    let pty = Pty::open_silent();
     pty.resize(24, 80);
     let mut session = Session::spawn_without_taking_the_terminal(&pty, tui(&sandbox));
     session.wait_for(PROBE);
@@ -2405,198 +2696,114 @@ fn a_keystroke_that_arrived_with_the_answer_is_typed_rather_than_scanned() {
     // loop reads afterwards -- so a character typed while the query was in
     // flight is in the composer, in the order it was typed.
     let sandbox = Sandbox::new();
-    let pty = Pty::open();
+    let pty = Pty::open_silent();
     pty.resize(24, 80);
     let mut session = Session::spawn_without_taking_the_terminal(&pty, tui(&sandbox));
     session.wait_for(PROBE);
     session.type_bytes(b"\x1b[7;1Rhi");
-    // The composer, then the hint row two rows under it: the band floats
-    // under the welcome, on rows 3 to 5.
-    session.wait_for("\u{2503}\u{1b}[0m hi\u{1b}[5;1H");
+    // The composer, then the hint row two rows under it: the welcome is on
+    // the cursor's row, and the band floats under it, on rows 9 to 11.
+    session.wait_for("\u{2503}\u{1b}[0m hi\u{1b}[11;1H");
 
     session.type_bytes(&[0x15, 0x04]);
     assert_eq!(session.wait_exit().code(), Some(0));
 }
 
-#[test]
-fn shell_output_from_before_the_launch_is_still_readable_afterwards() {
+/// `/bin/sh -c <printed>`, then xfx in the shell's place, on a silent 24x80
+/// terminal: what a launch under a shell's output is.
+fn launched_under(printed: &str) -> (Sandbox, Pty, Session) {
     let sandbox = Sandbox::new();
-    let pty = Pty::open();
-    // Fixed before the child is spawned, so the row the push moves to is the
-    // terminal's own answer rather than the 24x80 a pty with no size falls
-    // back to -- and so the assertion below is about geometry.
+    let pty = Pty::open_silent();
     pty.resize(24, 80);
     let mut command = support::command("/bin/sh");
-    command.arg("-c").arg(format!(
-        "printf 'PRIOR-OUTPUT-MARKER\\n'; exec {}",
-        env!("CARGO_BIN_EXE_xfx")
-    ));
+    command
+        .arg("-c")
+        .arg(format!("{printed}; exec {}", env!("CARGO_BIN_EXE_xfx")));
     // The same controlled environment `Sandbox::command` builds, plus the
     // opt-in.
     sandbox.apply_env(&mut command);
     command.env("XFX_TUI", "1");
-
-    let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
+    let session = Session::spawn_without_taking_the_terminal(&pty, command);
     session.wait_for(PROBE);
-    session.type_bytes(b"\x1b[2;1R");
-    // The band, not the mode set: `READY` is written before the probe and would
-    // be satisfied by the announce this test is already past.
-    session.wait_for(FRAME_END);
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
-
-    let text = session.settled_text();
-    assert!(
-        text.contains("PRIOR-OUTPUT-MARKER"),
-        "the shell's output was erased: {text:?}"
-    );
-    let marker = text.find("PRIOR-OUTPUT-MARKER").expect("the marker");
-    let announced = text.find(READY).expect("the session's announce");
-    assert!(
-        marker < announced,
-        "xfx painted over output that was there first"
-    );
-    // Row 2 of the 24 this terminal really has: one line of shell output above
-    // the cursor, so the push is a move to the bottom row and exactly one
-    // newline. The move is the load-bearing half -- a linefeed from row 2
-    // scrolls nothing at all -- so the bytes are asserted whole and in order.
-    // Counted after the mode set, because the shell's own newline is on the
-    // terminal before xfx starts.
-    let after = &text[announced..];
-    // Bounded at the first frame: the band writes to the bottom row too, and
-    // the exit writes a newline of its own, so a slice that ran to the end of
-    // the session would be counting the push and the paint together.
-    let launch = &after[..after.find(FRAME_BEGIN).expect("the band's first frame")];
-    assert!(
-        launch.contains("\u{1b}[24;1H"),
-        "the push never moved the cursor to the bottom margin, so nothing scrolled: {text:?}"
-    );
-    // And bounded at the welcome line's own append too, which is a document
-    // write of its own (`Shell::welcome`) and scrolls in the same way: the
-    // push ends where the next move to the bottom margin begins.
-    let push_end = launch
-        .match_indices("\u{1b}[24;1H")
-        .nth(1)
-        .map_or(launch.len(), |(at, _)| at);
-    let launch = &launch[..push_end];
-    let to_bottom = launch.find("\u{1b}[24;1H").expect("the move to the bottom");
-    let first_newline = launch.find('\n').expect("the newline that scrolls");
-    assert!(
-        to_bottom < first_newline,
-        "the newline was written before the cursor reached the bottom margin: {text:?}"
-    );
-    assert_eq!(
-        launch.matches('\n').count(),
-        1,
-        "the push was not the row the terminal reported: {text:?}"
-    );
+    (sandbox, pty, session)
 }
 
-#[test]
-fn a_line_the_shell_did_not_end_is_pushed_with_the_rows_above_it() {
-    // `app_lifecycle.zig:944-948`: a cursor past the first column is on a
-    // line the shell left unfinished, so the launch starts on the row under
-    // it -- and with `startup_scrollback` on, that line goes into scrollback
-    // with the rest instead of being written over by the welcome line.
-    let sandbox = Sandbox::new();
-    let pty = Pty::open();
-    pty.resize(24, 80);
-    let mut command = support::command("/bin/sh");
-    command.arg("-c").arg(format!(
-        "printf 'PRIOR-OUTPUT-MARKER'; exec {}",
-        env!("CARGO_BIN_EXE_xfx")
-    ));
-    sandbox.apply_env(&mut command);
-    command.env("XFX_TUI", "1");
-
-    let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
-    session.wait_for(PROBE);
-    // Row 1, column 20: just past the marker the shell printed.
-    session.type_bytes(b"\x1b[1;20R");
-    session.wait_for(FRAME_END);
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
-
-    let text = session.settled_text();
-    let announced = text.find(READY).expect("the session's announce");
-    let after = &text[announced..];
-    let launch = &after[..after.find(FRAME_BEGIN).expect("the band's first frame")];
-    let push_end = launch
-        .match_indices("\u{1b}[24;1H")
-        .nth(1)
-        .map_or(launch.len(), |(at, _)| at);
-    let push = &launch[..push_end];
-    let to_bottom = push
-        .find("\u{1b}[24;1H")
-        .unwrap_or_else(|| panic!("the unfinished line was not pushed away: {text:?}"));
-    let newline = push
-        .find('\n')
-        .unwrap_or_else(|| panic!("nothing scrolled: {text:?}"));
-    assert!(to_bottom < newline, "{text:?}");
-    assert_eq!(
-        push.matches('\n').count(),
-        1,
-        "the push was not the one row the line is on: {text:?}"
-    );
-}
-
-#[test]
-fn with_startup_scrollback_off_the_launch_starts_under_the_shells_output() {
-    // `prepareStartupViewport` with `startup_scrollback` off
-    // (`app_lifecycle.zig:966-988`): nothing is pushed while eleven rows are
-    // left under the cursor, and the session's first row is the cursor's own
-    // -- row 2, under the line the shell printed -- rather than row 1.
-    let sandbox = Sandbox::new();
-    let profile = sandbox.settings_path();
-    std::fs::create_dir_all(profile.parent().expect("a profile dir")).expect("the profile dir");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(
-            profile.parent().expect("a profile dir"),
-            std::fs::Permissions::from_mode(0o700),
-        )
-        .expect("tighten the profile dir");
-    }
-    std::fs::write(&profile, "{\"startup_scrollback\":false}").expect("the profile");
-    let pty = Pty::open();
-    pty.resize(24, 80);
-    let mut command = support::command("/bin/sh");
-    command.arg("-c").arg(format!(
-        "printf 'PRIOR-OUTPUT-MARKER\\n'; exec {}",
-        env!("CARGO_BIN_EXE_xfx")
-    ));
-    sandbox.apply_env(&mut command);
-    command.env("XFX_TUI", "1");
-
-    let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
-    session.wait_for(PROBE);
-    session.type_bytes(b"\x1b[2;1R");
-    session.wait_for(FRAME_END);
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
-
-    let text = session.settled_text();
-    let announced = text.find(READY).expect("the session's announce");
-    let after = &text[announced..];
-    // Through the first update: the welcome line is the document's growth, so
-    // it is written inside the band's first frame, ahead of the band.
-    let launch = &after[..after.find(FRAME_END).expect("the band's first frame")];
-    assert!(
-        !launch.contains('\n'),
-        "the launch pushed the shell's output away: {text:?}"
-    );
-    // The welcome line is the document's first row, and it is row 2.
+/// What the launch wrote from its announcement through its first frame, and
+/// that frame's part above the band: the document's first rows.
+fn first_screen(session: &Session) -> (String, String) {
+    let text = session.wait_for(FRAME_END);
+    let launch = &text[text.find(READY).expect("the session's announce")..];
+    let launch = &launch[..launch.find(FRAME_END).expect("the band's first frame")];
     let first = &launch[launch.find(FRAME_BEGIN).expect("the band's first frame")..];
-    let welcome = &first[..first.len() - band_part(first).len()];
+    let document = &first[..first.len() - band_part(first).len()];
+    (launch.to_string(), document.to_string())
+}
+
+#[test]
+fn a_launch_starts_under_the_shells_output_and_leaves_it_on_the_screen() {
+    // `prepareStartupViewport` (`app_lifecycle.zig:900-917@v0.0.21`): the
+    // session's first row is the cursor's own, and nothing above it moves. A
+    // cursor past the first column is on a line the shell did not end, which
+    // is not written over: the launch starts on the row under it.
+    for (printed, cursor) in [
+        ("printf 'PRIOR-OUTPUT-MARKER\\n'", "\u{1b}[2;1R"),
+        ("printf 'PRIOR-OUTPUT-MARKER'", "\u{1b}[1;20R"),
+    ] {
+        let (_sandbox, _pty, session) = launched_under(printed);
+        session.type_bytes(cursor.as_bytes());
+        let (launch, document) = first_screen(&session);
+        assert!(
+            !launch.contains('\n'),
+            "the launch scrolled the shell's output away: {launch:?}"
+        );
+        assert!(
+            document.contains("\u{1b}[2;1H") && document.contains("Run /help"),
+            "the welcome line is not on row 2: {document:?}"
+        );
+        assert!(
+            !launch.contains("\u{1b}[1;1H"),
+            "the session wrote on the shell's row: {launch:?}"
+        );
+    }
+}
+
+#[test]
+fn a_launch_at_the_bottom_of_the_screen_scrolls_only_what_the_welcome_needs() {
+    // The band leaves the document rows 1-21, and the welcome takes two of
+    // them, so a prompt on the last row costs four rows of the shell's output
+    // and leaves nineteen on the screen.
+    let (_sandbox, _pty, session) = launched_under("seq 1 30");
+    session.type_bytes(b"\x1b[24;1R");
+    let (launch, document) = first_screen(&session);
+    // To the bottom row first: a linefeed from anywhere else scrolls nothing.
     assert!(
-        welcome.contains("\u{1b}[2;1H"),
-        "the welcome line is not on the cursor's row: {launch:?}"
+        launch.contains("\u{1b}[24;1H\r\n\r\n\r\n\r\n\u{1b}"),
+        "{launch:?}"
     );
-    assert!(
-        !launch.contains("\u{1b}[1;1H"),
-        "the session wrote on the shell's row: {launch:?}"
-    );
+    assert_eq!(launch.matches('\n').count(), 4, "{launch:?}");
+    assert!(document.contains("\u{1b}[20;1H"), "{document:?}");
+}
+
+#[test]
+fn an_answer_that_comes_late_still_puts_the_launch_under_the_shells_output() {
+    // Over a slow link, or on a busy machine: 400 ms is past the tenth of a
+    // second a launch used to wait, and inside the second it waits now.
+    let (_sandbox, _pty, session) = launched_under("printf 'one\\ntwo\\n'");
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    session.type_bytes(b"\x1b[3;1R");
+    let (launch, document) = first_screen(&session);
+    assert!(document.contains("\u{1b}[3;1H"), "{document:?}");
+    assert!(!launch.contains('\n'), "{launch:?}");
+}
+
+#[test]
+fn a_launch_on_a_terminal_that_never_answers_starts_at_the_bottom() {
+    // Wherever the shell stopped, it is above that. One row makes room for
+    // the welcome's two.
+    let (_sandbox, _pty, session) = launched_under("printf 'one\\ntwo\\n'");
+    let (launch, document) = first_screen(&session);
+    assert!(document.contains("\u{1b}[20;1H"), "{document:?}");
+    assert_eq!(launch.matches('\n').count(), 1, "{launch:?}");
 }
 
 /// The background query the launch asks the terminal (`OSC 11 ; ? ST`).
@@ -2687,7 +2894,7 @@ fn depth_of_the_test_machine(command: &mut Command) {
 fn the_terminal_is_asked_for_its_background_and_a_light_answer_changes_the_palette() {
     let sandbox = Sandbox::new();
 
-    let pty = Pty::open();
+    let pty = Pty::open_silent();
     pty.resize(24, 80);
     let mut light = tui(&sandbox);
     // The palette is decided by three things and this case is about the second,
@@ -2711,7 +2918,7 @@ fn the_terminal_is_asked_for_its_background_and_a_light_answer_changes_the_palet
     session.type_bytes(&[0x04]);
     assert_eq!(session.wait_exit().code(), Some(0));
 
-    let pty = Pty::open();
+    let pty = Pty::open_silent();
     pty.resize(24, 80);
     let mut dark = tui(&sandbox);
     dark.env("XFX_THEME", "dark");
@@ -2764,7 +2971,7 @@ fn the_terminal_is_asked_for_its_background_and_a_light_answer_changes_the_palet
 #[test]
 fn a_live_theme_notification_repaints_the_band_without_losing_the_draft() {
     let sandbox = Sandbox::new();
-    let pty = Pty::open();
+    let pty = Pty::open_silent();
     pty.resize(24, 80);
     let before = modes(&pty);
     let mut command = tui(&sandbox);
@@ -2948,7 +3155,7 @@ fn a_palette_the_user_named_is_not_overruled_by_the_terminal() {
     // assertion rather than a timeout: something has to reach the screen for
     // "and it was not a repaint" to be checkable at all.
     let sandbox = Sandbox::new();
-    let pty = Pty::open();
+    let pty = Pty::open_silent();
     pty.resize(24, 80);
     let mut command = tui(&sandbox);
     command.env("XFX_THEME", "dark");
@@ -3001,7 +3208,7 @@ fn the_launch_asks_for_the_background_then_the_mode_and_the_cursor_report_fences
     // reply that is not coming. A mode query written behind the fence would
     // cost the whole deadline on every terminal that has no `?996n`.
     let sandbox = Sandbox::new();
-    let pty = Pty::open();
+    let pty = Pty::open_silent();
     pty.resize(24, 80);
     let mut command = tui(&sandbox);
     command.env_remove("XFX_THEME");
@@ -3028,7 +3235,7 @@ fn the_launch_asks_for_the_background_then_the_mode_and_the_cursor_report_fences
     // The other half of the same conditional: a session whose palette the user
     // decided asks neither question. Read after the child was reaped, because
     // this is a claim about bytes that were never written.
-    let pty = Pty::open();
+    let pty = Pty::open_silent();
     pty.resize(24, 80);
     let mut decided = tui(&sandbox);
     decided.env("XFX_THEME", "dark");
@@ -3060,7 +3267,7 @@ fn a_notification_that_answers_the_launch_decides_the_palette_the_first_frame_pa
     // *only* difference between them is the notification.
     let sandbox = Sandbox::new();
 
-    let pty = Pty::open();
+    let pty = Pty::open_silent();
     pty.resize(24, 80);
     let mut told = tui(&sandbox);
     told.env_remove("XFX_THEME");
@@ -3074,7 +3281,7 @@ fn a_notification_that_answers_the_launch_decides_the_palette_the_first_frame_pa
     session.type_bytes(&[0x04]);
     assert_eq!(session.wait_exit().code(), Some(0));
 
-    let pty = Pty::open();
+    let pty = Pty::open_silent();
     pty.resize(24, 80);
     let mut silent = tui(&sandbox);
     silent.env_remove("XFX_THEME");
@@ -3095,6 +3302,222 @@ fn a_notification_that_answers_the_launch_decides_the_palette_the_first_frame_pa
         answered, unanswered,
         "a notification the probe read during the launch changed nothing"
     );
+}
+
+// ---------------------------------------------------------------------------
+// colours off, a terminal without cursor movement, and what a command is told
+// ---------------------------------------------------------------------------
+
+/// Whether one attribute of an SGR ([`sgr_attributes`]) names a colour, a
+/// default one included: `30`-`49`, `58`, `59`, `90`-`107`.
+fn is_a_colour(attribute: &str) -> bool {
+    let code: u16 = attribute
+        .split([';', ':'])
+        .next()
+        .and_then(|code| code.parse().ok())
+        .unwrap_or(0);
+    matches!(code, 30..=49 | 58 | 59 | 90..=107)
+}
+
+/// One session on a black terminal, with `set` on top of the ordinary
+/// environment: a prompt, a Markdown answer, the `@` list, `/help`, the
+/// terminal gone light, and `/quit`. Everything it wrote, to the last byte.
+fn a_whole_session(set: &[(&str, &str)]) -> String {
+    let gateway = FakeGateway::start(vec![support::fake_gateway::Reply::Sse(
+        support::fake_gateway::content_only(&[
+            "# Heading\n\nsome **bold-words** *slanted* and `code`, ",
+            "[a link](https://example.com/x)\n\n",
+            "```sh\necho \"hi\" # note\n```\n\n| a | b |\n|---|---|\n| `1` | **2** |\n\nMARKER-DONE\n",
+        ]),
+    )]);
+    let sandbox = Sandbox::new();
+    std::fs::write(sandbox.workspace.join("a-file.txt"), "x").expect("a file to pick");
+    let pty = Pty::open_silent();
+    pty.resize(40, 100);
+    let mut command = tui_with(&sandbox, &gateway);
+    command.envs(set.iter().copied());
+    let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
+    session.wait_for(THEME_PROBE);
+    session.type_bytes(b"\x1b]11;rgb:0000/0000/0000\x1b\\\x1b[2;1R");
+    session.wait_for(FRAME_END);
+    session.type_bytes(b"say it\r");
+    session.wait_for("MARKER-DONE");
+    wait_for_the_turn_to_conclude(&sandbox);
+    let size = (40, 100);
+    session.type_bytes(b"@a-f");
+    on_screen(&session, size, &["a-file.txt"], &[]);
+    session.type_bytes(&[0x1b]);
+    on_screen(&session, size, &["@a-f"], &["a-file.txt"]);
+    session.type_bytes(&[0x15]);
+    session.type_bytes(b"\x1b[?997;2n");
+    session.type_bytes(b"/help\r");
+    on_screen(&session, size, &["/status"], &[]);
+    session.type_bytes(&[0x1b]);
+    on_screen(&session, size, &[], &["/status"]);
+    session.type_bytes(b"/quit\r");
+    assert_eq!(session.wait_exit().code(), Some(0));
+    session.settled_text()
+}
+
+#[test]
+fn no_color_keeps_the_session_and_its_emphasis_and_writes_no_colour() {
+    // fx v0.0.21: `NO_COLOR` set to anything but nothing (`noColorValue`,
+    // `terminal_env.zig:11-13`) keeps the session and drops every colour, while
+    // bold, italic, reverse and links stay (`colors_enabled`,
+    // `engine.zig:3804-3809`). The same session with it set to nothing is the
+    // other half: it is drawn in colours, so the first half cannot pass on a
+    // session that had none.
+    let coloured = a_whole_session(&[("NO_COLOR", "")]);
+    assert!(
+        sgr_attributes(&coloured)
+            .iter()
+            .any(|attribute| is_a_colour(attribute)),
+        "an empty NO_COLOR counts as unset: {coloured:?}"
+    );
+
+    let plain = a_whole_session(&[("NO_COLOR", "1")]);
+    let attributes = sgr_attributes(&plain);
+    let colours: Vec<&String> = attributes
+        .iter()
+        .filter(|attribute| is_a_colour(attribute))
+        .collect();
+    assert_eq!(colours, Vec::<&String>::new(), "colours went out");
+    for kept in ["1", "3"] {
+        assert!(attributes.iter().any(|attribute| attribute == kept));
+    }
+    assert!(plain.contains("\u{1b}]8;"), "the answer's link is gone");
+
+    // The way back in goes out after the last frame, and is plain text
+    // (`exitLineStyle`, `render.zig:956-960`).
+    let after = after_the_restore(&plain);
+    let handoff = after
+        .find("Resume this session with:\r\nxfx --resume ")
+        .unwrap_or_else(|| panic!("the exit named no session: {after:?}"));
+    assert!(!after[handoff..].contains('\u{1b}'), "{after:?}");
+    assert_eq!(sgr_runs(after), Vec::<String>::new(), "{after:?}");
+}
+
+#[test]
+fn a_dumb_terminal_is_refused_before_it_is_taken_and_told_of_ask() {
+    // `ensureInteractive` (`shell_runtime.zig:203-210@v0.0.21`) and the line it
+    // is said in (`app_entry_runtime.zig:227-230`).
+    let sandbox = Sandbox::new();
+    let pty = Pty::open();
+    let before = modes(&pty);
+    let mut command = tui(&sandbox);
+    command.env("TERM", "dumb");
+    let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
+    assert_eq!(session.wait_exit().code(), Some(1));
+    assert_eq!(
+        session.settled_text(),
+        "xfx: TERM=dumb can't show the interactive session; use xfx ask, or run xfx in a \
+         terminal that supports cursor movement\r\n"
+    );
+    assert_eq!(before, modes(&pty), "a refused launch touched the terminal");
+
+    // The line shell moves no cursor, so it still opens there.
+    let pty = Pty::open();
+    let mut command = sandbox.command();
+    command.env("TERM", "dumb");
+    let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
+    session.wait_for("> ");
+    session.type_line("/quit");
+    assert_eq!(session.wait_exit().code(), Some(0));
+}
+
+#[test]
+fn a_command_learns_whether_the_terminal_is_light_only_when_the_terminal_said_so() {
+    // fx v0.0.21 (`detectTheme`, `theme_detection.zig:33-52`; `programIdentity`,
+    // `tool_runtime.zig:342-348`; e2e `tui-startup.test.ts:462`): what the
+    // terminal answered or reported reaches a command as `COLORFGBG`; a dark
+    // screen nobody confirmed, and a theme the user pinned, do not.
+    use support::fake_gateway::{content_only, finish, sse_body, tool_call, Reply};
+    const WHITE: &[u8] = b"\x1b]11;rgb:ffff/ffff/ffff\x1b\\";
+    const BLACK: &[u8] = b"\x1b]11;rgb:0000/0000/0000\x1b\\";
+    const NOTHING: &[u8] = b"";
+    const TURNED_LIGHT: &[u8] = b"\x1b[?997;2n";
+    for (answer, set, reported, told) in [
+        (WHITE, None, NOTHING, "0;15"),
+        (BLACK, None, NOTHING, "15;0"),
+        (BLACK, None, TURNED_LIGHT, "0;15"),
+        (NOTHING, None, NOTHING, "unset"),
+        (NOTHING, Some(("COLORFGBG", "0;15")), NOTHING, "0;15"),
+        (WHITE, Some(("NO_COLOR", "1")), NOTHING, "0;15"),
+        (NOTHING, Some(("XFX_THEME", "light")), TURNED_LIGHT, "unset"),
+    ] {
+        let gateway = FakeGateway::start(vec![
+            Reply::Sse(sse_body(&[
+                tool_call(
+                    "call-0",
+                    "terminal",
+                    serde_json::json!({
+                        "action": "exec",
+                        "command": "printf %s \"${COLORFGBG-unset}\" > told.txt",
+                    }),
+                ),
+                finish("tool-calls"),
+            ])),
+            Reply::Sse(content_only(&["MARKER-TOLD"])),
+        ]);
+        let sandbox = Sandbox::new();
+        let pty = Pty::open_silent();
+        pty.resize(24, 80);
+        let mut command = tui_with(&sandbox, &gateway);
+        command.env("XFX_PERMISSION_MODE", "yolo");
+        command.envs(set);
+        let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
+        session.wait_for(PROBE);
+        session.type_bytes(answer);
+        session.type_bytes(b"\x1b[2;1R");
+        session.wait_for(FRAME_END);
+        session.type_bytes(reported);
+        session.type_bytes(b"probe\r");
+        session.wait_for("MARKER-TOLD");
+        wait_for_the_turn_to_conclude(&sandbox);
+        let said = std::fs::read_to_string(sandbox.workspace.join("told.txt"))
+            .expect("the command ran and wrote what it was told");
+        assert_eq!(said, told, "{answer:?} {set:?} {reported:?}");
+        session.type_bytes(&[0x04]);
+        assert_eq!(session.wait_exit().code(), Some(0));
+    }
+}
+
+#[test]
+fn an_ask_on_a_terminal_writes_no_colour_and_no_link_however_it_is_told() {
+    // fx's `ask` draws its answer in colours unless `--no-color`, `NO_COLOR`
+    // or `TERM=dumb` says not to (`cli_ask.zig:2037-2038@v0.0.21`). xfx's
+    // prints the answer as text, so the flag is taken and holds.
+    for (flag, name, value) in [
+        (None, "NO_COLOR", ""),
+        (None, "NO_COLOR", "1"),
+        (None, "TERM", "dumb"),
+        (Some("--no-color"), "NO_COLOR", ""),
+    ] {
+        let gateway = FakeGateway::start(vec![support::fake_gateway::Reply::Sse(
+            support::fake_gateway::content_only(&[
+                "**bold** and `code`, [x](https://example.com) ok",
+            ]),
+        )]);
+        let sandbox = Sandbox::new();
+        let pty = Pty::open();
+        let mut command = tui_with(&sandbox, &gateway);
+        command.env(name, value);
+        command.args(["ask", "--no-save"]).args(flag).arg("hello");
+        let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
+        assert_eq!(
+            session.wait_exit().code(),
+            Some(0),
+            "{flag:?} {name}={value}"
+        );
+        let text = session.settled_text();
+        assert!(text.contains("**bold** and `code`"), "{text:?}");
+        assert_eq!(
+            sgr_runs(&text),
+            Vec::<String>::new(),
+            "{flag:?} {name}={value}"
+        );
+        assert!(!text.contains("\u{1b}]8;"), "{text:?}");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3150,7 +3573,7 @@ fn the_band_is_painted_under_the_welcome_inside_one_synchronized_frame() {
     // session has a title of its own. Then the launch's program status, which
     // upstream writes after the title its bootstrap set and ahead of the
     // first frame (`osc/w00-start`), and nothing else.
-    let title_at = text[..begins].rfind("\u{1b}]2;").expect("a window title");
+    let title_at = text[..begins].rfind("\u{1b}]0;").expect("a window title");
     let title = text[title_at..begins]
         .strip_suffix(STATUS_IDLE)
         .unwrap_or_else(|| {
@@ -3160,14 +3583,14 @@ fn the_band_is_painted_under_the_welcome_inside_one_synchronized_frame() {
             )
         });
     assert!(
-        title.starts_with(&format!("\u{1b}]2;xfx v{} | ", env!("CARGO_PKG_VERSION")))
-            && title.ends_with('\u{7}')
-            && title.matches('\u{1b}').count() == 1,
+        title.starts_with(&format!("\u{1b}]0;xfx v{} | ", env!("CARGO_PKG_VERSION")))
+            && title.ends_with("\u{1b}\\")
+            && title.matches('\u{1b}').count() == 2,
         "the window title is not the write right ahead of the first update: {:?}",
         &text[..begins]
     );
     assert!(
-        !frame.contains("\u{1b}]2;"),
+        !frame.contains("\u{1b}]0;"),
         "the window title was written inside the update: {frame:?}"
     );
     for (row, what) in [
@@ -3671,14 +4094,14 @@ fn a_pasted_block_with_newlines_a_cancel_byte_and_an_escape_is_exactly_one_promp
     session.type_bytes(b"\x1b[200~");
     session.type_bytes(b"first line\nsecond \x03line\n\x1b[Athird line");
     session.type_bytes(b"\x1b[201~");
-    // Taken as a whole frame, and through the renderer's own prompt marker and
-    // gutter rather than through the pasted text alone: those two cells are
-    // written by xfx and typed by nothing, so this is the composer showing the
-    // paste rather than a terminal echoing the suite's keystrokes.
-    session.wait_until("the whole paste in one complete frame", |text| {
-        last_frame(text).is_some_and(|frame| {
-            frame.contains("\u{2503}\u{1b}[0m first line")
-                && frame.contains("\u{2503}\u{1b}[0m [Athird line")
+    // Read off the screen, with the rail xfx draws and nobody types: this is
+    // the composer showing the paste, not a terminal echoing keystrokes. A
+    // frame's bytes would not say it, for a rail already there is not written
+    // again.
+    session.wait_until("the whole paste on the screen", |text| {
+        Screen::painted(text, 24, 80).is_some_and(|screen| {
+            screen.find("\u{2503} first line").is_some()
+                && screen.find("\u{2503} [Athird line").is_some()
         })
     });
     // Nothing was submitted and no turn was cancelled by the pasted bytes.
@@ -4695,7 +5118,12 @@ fn a_very_large_paste_collapses_on_screen_and_expands_on_submit() {
     session.type_bytes(b"\x1b[200~");
     session.type_bytes(block.as_bytes());
     session.type_bytes(b"\x1b[201~");
-    session.wait_for("\u{2503}\u{1b}[0m [Pasted text #1, 2 lines]");
+    on_screen(
+        &session,
+        (24, 80),
+        &["\u{2503} [Pasted text #1, 2 lines]"],
+        &[],
+    );
     assert!(
         !session.text().contains(&"y".repeat(900)),
         "1800 codepoints were rendered into the band"
@@ -5104,7 +5532,7 @@ fn a_running_turn_says_what_it_is_doing_on_the_row_above_the_composer() {
         "a completed frame carrying the activity row and the composer below it",
         |text| {
             last_frame(text).is_some_and(|frame| {
-                frame.contains(";1H\u{1b}[38;5;252m\u{2022} Thinking")
+                frame.contains(";1H\u{1b}[38;5;252m\u{2022} Working")
                     && frame.contains("\u{1b}[38;5;255m\u{2503}")
             })
         },
@@ -5120,7 +5548,7 @@ fn a_running_turn_says_what_it_is_doing_on_the_row_above_the_composer() {
     // the first dash, whatever byte carried the transition there.
     let frame = last_frame(&activated).expect("a completed frame carrying the activity row");
     assert!(
-        frame.contains(";1H\u{1b}[38;5;252m\u{2022} Thinking"),
+        frame.contains(";1H\u{1b}[38;5;252m\u{2022} Working"),
         "the completed frame lost the activity row's own literal foreground: {frame:?}"
     );
     assert!(
@@ -5167,12 +5595,12 @@ fn the_activity_rows_literal_foreground_is_the_light_palettes_too_on_a_real_term
         "a completed frame carrying the activity row in the light palette",
         |text| {
             last_frame(text)
-                .is_some_and(|frame| frame.contains(";1H\u{1b}[38;5;238m\u{2022} Thinking"))
+                .is_some_and(|frame| frame.contains(";1H\u{1b}[38;5;238m\u{2022} Working"))
         },
     );
     let frame = last_frame(&activated).expect("a completed frame carrying the activity row");
     assert!(
-        frame.contains(";1H\u{1b}[38;5;238m\u{2022} Thinking"),
+        frame.contains(";1H\u{1b}[38;5;238m\u{2022} Working"),
         "the completed frame lost the activity row's own literal foreground: {frame:?}"
     );
 
@@ -5388,6 +5816,82 @@ fn the_request_after_a_cancelled_question_answers_it_aborted_as_upstreams_does()
         "{body:#}"
     );
     assert_eq!(prompt[4]["content"][0]["text"], "next", "{body:#}");
+}
+
+#[test]
+fn a_question_nobody_answered_is_asked_again_and_its_answer_goes_on_with_the_turn() {
+    // fx v0.0.21 (`askStoppedQuestionsAgain`, `orchestrator.zig`, D118): the
+    // question of a turn its process left is asked again when the session is
+    // opened, before any request. A kill, a stop and a closed window all leave
+    // the log at the question.
+    use support::fake_gateway::{finish, sse_body, tool_call, Reply};
+    let size = (24, 80);
+    for signal in [Signal::KILL, Signal::TERM, Signal::HUP] {
+        let gateway = FakeGateway::start(vec![
+            Reply::Sse(sse_body(&[
+                tool_call(
+                    "q1",
+                    "ask_user_question",
+                    serde_json::json!({ "questions": [{
+                        "question": "Deploy now?",
+                        "options": [{ "label": "Ship it" }, { "label": "Wait" }],
+                    }] }),
+                ),
+                finish("tool-calls"),
+            ])),
+            Reply::Sse(support::fake_gateway::content_only(&["MARKER-NEXT"])),
+        ]);
+        let sandbox = Sandbox::new();
+        let open = |resume: Option<&str>| {
+            let pty = Pty::open();
+            pty.resize(size.0 as u16, size.1 as u16);
+            let mut command = tui_with(&sandbox, &gateway);
+            if let Some(id) = resume {
+                command.arg("--resume").arg(id);
+            }
+            let session = Session::spawn_without_taking_the_terminal(&pty, command);
+            session.wait_for(READY);
+            (pty, session)
+        };
+        let (_pty, mut first) = open(None);
+        first.type_bytes(b"ask me\r");
+        let panel = ["Deploy now?", "1) Ship it", "2) Wait"];
+        on_screen(&first, size, &panel, &[]);
+        first.signal(signal);
+        first.wait_exit();
+        let id = sandbox.session_ids().remove(0);
+
+        // Twice, for the second one is left as the first was.
+        let (_pty, mut left) = open(Some(&id));
+        // The turn goes on, so nothing says that it was left.
+        let over = ["xfx stopped before this turn finished"];
+        on_screen(&left, size, &panel, &over);
+        left.signal(signal);
+        left.wait_exit();
+        let (_pty, mut again) = open(Some(&id));
+        on_screen(&again, size, &panel, &[]);
+        assert_eq!(gateway.request_count(), 1, "sent before the answer");
+        again.type_bytes(b"2");
+        again.wait_for("MARKER-NEXT");
+        wait_for_conclusions(&sandbox, 1);
+        assert_eq!(again.quit().code(), Some(0));
+
+        // The turn went on as the same one, with the answer as the result.
+        let requests = gateway.requests();
+        assert_eq!(requests.len(), 2);
+        let body = requests[1].json();
+        assert_eq!(user_messages(&body), ["ask me"], "{body:#}");
+        let output = tool_output(&body, "q1");
+        assert_eq!(
+            output["value"], "[{\"question\":\"Deploy now?\",\"answer\":\"Wait\"}]",
+            "{body:#}"
+        );
+        // And it is over: opened again, nothing is asked.
+        let (_pty, mut after) = open(Some(&id));
+        on_screen(&after, size, &["MARKER-NEXT"], &["2) Wait"]);
+        assert_eq!(after.quit().code(), Some(0));
+        assert_eq!(gateway.request_count(), 2);
+    }
 }
 
 /// `count` questions of two described choices each, `Pick N?` with `Keep N`
@@ -5615,15 +6119,24 @@ fn a_command_that_outlasts_its_turn_is_on_the_screen_and_ends_with_the_session()
             &session,
             (24, 100),
             &[
-                "\u{2514} Still running sleep 60 & echo $! > it.pid; wait",
+                "\u{25cf} Still running sleep, echo",
                 "still running: sleep 60 & echo $! > it.pid; wait (",
                 "\u{b7} it ends with this session",
                 "running sleep 60 & echo",
             ],
             &[],
         );
-        let pid = std::fs::read_to_string(sandbox.workspace.join("it.pid")).expect("a pid");
-        let pid = pid.trim().parse().expect("a number");
+        // The row can be up before the shell has written it.
+        let written = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let pid = loop {
+            let text = std::fs::read_to_string(sandbox.workspace.join("it.pid"));
+            let whole = text.ok().filter(|text| text.ends_with('\n'));
+            if let Some(pid) = whole.and_then(|text| text.trim().parse().ok()) {
+                break pid;
+            }
+            assert!(std::time::Instant::now() < written, "no pid was written");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
         let pid = rustix::process::Pid::from_raw(pid).expect("a pid");
         assert!(rustix::process::test_kill_process(pid).is_ok(), "it runs");
 
@@ -5653,8 +6166,8 @@ fn a_command_that_outlasts_its_turn_is_on_the_screen_and_ends_with_the_session()
 #[test]
 fn escape_twice_stops_a_running_command_and_its_group_at_once_as_upstreams_does() {
     // Upstream kills a running command at the keystroke
-    // (`fx-interrupt-cmd-40x120-cmd-cc`: `└ Cancelled sleep 6` and the call's
-    // own `Cancelled sleep 6 · …` line at once) and the next request answers the call
+    // (`fx-interrupt-cmd-40x120-cmd-cc`: `● Cancelled sleep 6` and the group's
+    // own `▪ Cancelled · …` line at once) and the next request answers the call
     // `{"type":"error-text","value":"aborted by user"}` before `<turn_aborted>`
     // (`fx-interrupt-next-cmd-40x120-bodies/003-completion.json`;
     // `vercel-labs/fx@c1db9191 src/core/session/session.zig:64`, `:2701-2747`).
@@ -5702,7 +6215,7 @@ fn escape_twice_stops_a_running_command_and_its_group_at_once_as_upstreams_does(
         );
         std::thread::sleep(std::time::Duration::from_millis(20));
     };
-    on_screen(&session, (24, 80), &["Running sleep 30"], &[]);
+    on_screen(&session, (24, 80), &["Running sleep, echo"], &[]);
 
     // Escape, and a second one inside upstream's one-second window.
     let stopped_at = std::time::Instant::now();
@@ -5723,7 +6236,10 @@ fn escape_twice_stops_a_running_command_and_its_group_at_once_as_upstreams_does(
     on_screen(
         &session,
         (24, 80),
-        &["\u{2514} Cancelled sleep 30", "\u{25aa} Cancelled sleep 30"],
+        &[
+            "\u{25cf} Cancelled sleep, echo",
+            "\u{25aa} Cancelled \u{b7} What can",
+        ],
         &["Running sleep"],
     );
 
@@ -5801,7 +6317,7 @@ fn an_interrupt_drops_the_steer_that_was_waiting_rather_than_delivering_it() {
     on_screen(
         &session,
         (24, 80),
-        &["\u{25aa} Cancelled sleep 30"],
+        &["\u{25aa} Cancelled \u{b7} What can"],
         &["\u{250b} change tone"],
     );
     assert!(matches!(session.state(), Wait::Running));
@@ -6344,19 +6860,20 @@ fn every_slash_command_is_answered_by_the_session_rather_than_by_the_model() {
     session.type_bytes(b"/version\r");
     session.wait_for("version:");
     session.type_bytes(b"/model\r");
-    // `/model`'s menu, which only it opens: its key help says `tab provider`.
+    // `/model`'s menu, which only it opens. With no list read its key help
+    // says `esc close` and no more.
     // This fake publishes no catalog, so the menu says the load failed -- and
     // the catalog request is not a turn ([`FakeGateway::catalog_requests`]).
     menu_on_screen(
         &session,
         (24, 80),
         &["models   < All >", "", "  unable to load models."],
-        "tab provider",
+        EMPTY_MODEL_KEYS,
     );
     // Escape takes it down; the hint row painted back is what says it settled,
     // a lone ESC being the Escape key only after 50 ms of quiet.
     session.type_bytes(&[0x1b]);
-    on_screen(&session, (24, 80), &["glm-5.2"], &["tab provider"]);
+    on_screen(&session, (24, 80), &["glm-5.2"], &["esc close"]);
     // Bare, so it opens the provider column without switching anything --
     // which still proves the name is answered by the session, and still costs
     // the provider nothing. The column's second row is the needle: no answer
@@ -6580,10 +7097,10 @@ fn a_slash_word_opens_a_menu_that_completes_without_taking_the_caret() {
         &session,
         (24, 80),
         &["models   < All >", "", "  unable to load models."],
-        "tab provider",
+        EMPTY_MODEL_KEYS,
     );
     session.type_bytes(&[0x1b]);
-    on_screen(&session, (24, 80), &["glm-5.2"], &["tab provider"]);
+    on_screen(&session, (24, 80), &["glm-5.2"], &["esc close"]);
 
     // A partial word and a Return runs the command the menu marked for it,
     // in that one Return (`input_submit_runtime.zig:1087-1089`).
@@ -7238,10 +7755,9 @@ fn usage_reads_the_gateways_report_only_while_open_and_draws_its_names_inert() {
         &session,
         (40, 120),
         &[
-            "usage: API key (AI_GATEWAY_API_KEY)",
-            "updated just now",
-            "today       $0.4435         3    102K",
-            "\u{276f} anthropic/claude-opus-5",
+            "Usage 2  today  7d  [month]",
+            "API key (AI_GATEWAY_API_KEY) \u{b7} updated just now",
+            "  anthropic/claude-opus-5",
             "evil/\\x1b]0;pwned\\x07\\x1b[2Jname",
         ],
         &[],
@@ -7277,7 +7793,7 @@ fn usage_reads_the_gateways_report_only_while_open_and_draws_its_names_inert() {
 
     // Closed, an hour on: nothing is asked.
     session.type_bytes(&[0x1b]);
-    on_screen(&session, (40, 120), &["glm-5.2"], &["usage: API key"]);
+    on_screen(&session, (40, 120), &["glm-5.2"], &["API key"]);
     for hour_quarter in 1..=4 {
         std::fs::write(
             &clock,
@@ -7625,6 +8141,74 @@ fn ask_mode_asks_in_the_band_and_a_yes_lets_the_edit_through() {
     assert_eq!(session.wait_exit().code(), Some(0));
 }
 
+#[test]
+fn a_goal_in_the_default_mode_asks_about_the_tests_it_runs_and_ends_complete() {
+    use support::fake_gateway::{content_only, finish, sse_body, tool_call, Reply};
+    // It ended in `needs input` (2026-12-22): the default mode refused to run
+    // the tests although somebody sat at the terminal. Two calls of one step are
+    // two questions, and an "always" answers the next run of the same command.
+    let run = |id: &str, command: &str| {
+        tool_call(
+            id,
+            "terminal",
+            serde_json::json!({ "action": "exec", "command": command }),
+        )
+    };
+    let gateway = FakeGateway::start(vec![
+        Reply::Sse(sse_body(&[
+            run("c1", "sh tests.sh"),
+            run("c2", "touch second.txt"),
+            finish("tool-calls"),
+        ])),
+        Reply::Sse(sse_body(&[run("c3", "sh tests.sh"), finish("tool-calls")])),
+        Reply::Sse(content_only(&["MARKER-TESTED\n[goal:complete]"])),
+    ]);
+    let sandbox = Sandbox::new();
+    std::fs::write(sandbox.workspace.join("tests.sh"), "echo ran >> runs.txt\n")
+        .expect("the tests");
+    let runs = || std::fs::read_to_string(sandbox.workspace.join("runs.txt")).ok();
+    let pty = Pty::open();
+    pty.resize(40, 120);
+    let mut session =
+        Session::spawn_without_taking_the_terminal(&pty, tui_with(&sandbox, &gateway));
+    session.wait_for(READY);
+    session.type_bytes(b"/goal Fix the bug, add a test and run it\r");
+    on_screen(
+        &session,
+        (40, 120),
+        &[
+            "Would you like to run the following command?",
+            "Auto mode asks because it starts a shell or controls other processes.",
+            "    sh tests.sh",
+            "2. Yes, and don't ask again for this exact command",
+        ],
+        &[],
+    );
+    assert_eq!(runs(), None, "it ran before it was approved");
+    session.type_bytes(b"2");
+    on_screen(
+        &session,
+        (40, 120),
+        &[
+            "Auto mode asks because it changes the filesystem.",
+            "    touch second.txt",
+        ],
+        &["Auto mode asks because it starts a shell"],
+    );
+    session.type_bytes(b"1");
+    on_screen(
+        &session,
+        (40, 120),
+        &["MARKER-TESTED", "reported complete"],
+        &["Would you like to run"],
+    );
+    assert_eq!(runs().as_deref(), Some("ran\nran\n"));
+    assert!(sandbox.workspace.join("second.txt").exists());
+    assert_eq!(gateway.requests().len(), 3);
+    session.type_bytes(&[0x04]);
+    assert_eq!(session.wait_exit().code(), Some(0));
+}
+
 /// Writes `profile` as the sandbox's settings, in an owner-only profile
 /// directory, as xfx requires of one.
 fn with_profile(sandbox: &Sandbox, profile: &str) {
@@ -7694,7 +8278,7 @@ fn a_rule_that_asks_before_a_read_puts_the_read_band_up_in_auto_and_a_no_is_deni
     on_screen(
         &session,
         (40, 120),
-        &["Denied secret.txt", "1 denied", "MARKER-AFTER-NO"],
+        &["\u{25cf} Denied secret.txt", "MARKER-AFTER-NO"],
         &["Would you like to allow this action?"],
     );
     let requests = gateway.requests();
@@ -7868,9 +8452,8 @@ fn a_refusal_in_the_band_leaves_the_file_alone() {
     );
     // The refusal reached the user as well, on a row of its own: a denial
     // nobody can see is the same as no denial at all. Said as upstream's tool
-    // group says it -- the call's row and the header's count
-    // (`fx-approvals-cc-40x120-after-cc`: `└ Denied file`, `· 1 denied`).
-    let text = session.wait_for("Denied file");
+    // group says it -- the call's row and the header's count.
+    let text = session.wait_for("Denied notes.txt");
     assert!(
         text.contains("1 denied"),
         "the turn was told no and the header did not count it: {text:?}"
@@ -7950,7 +8533,7 @@ fn the_thinking_clock_is_frozen_while_the_panel_is_up() {
     session.type_bytes(b"edit the notes\r");
     // Without the row, its absence below would prove nothing.
     session.wait_until("the turn's row while its first request is held", |text| {
-        thinking_row(text)
+        working_row(text)
     });
     release.store(true, std::sync::atomic::Ordering::SeqCst);
     let shown = session.wait_for(PERMISSION_TITLE);
@@ -7973,7 +8556,7 @@ fn the_thinking_clock_is_frozen_while_the_panel_is_up() {
     // ` <label> (`), because the document may say the same words -- a tool
     // line reads `Running sleep 30`.
     let screen = Screen::painted(&text, 24, 80).expect("a complete frame");
-    for label in ["Thinking", "Running", "Generating"] {
+    for label in ["Working", "Thinking", "Running", "Generating"] {
         assert!(
             !beside.contains(label),
             "a turn row was painted beside the question: {beside:?}"
@@ -8023,7 +8606,7 @@ fn ctrl_c_at_a_question_denies_only_the_call_and_the_turn_goes_on() {
     // The refusal is the call's own row in the tool group, as upstream draws
     // a call the user refused.
     assert!(
-        session.text().contains("\u{2514} Denied file"),
+        session.text().contains("Denied notes.txt"),
         "the refusal never reached the user: {:?}",
         session.text()
     );
@@ -8831,7 +9414,7 @@ fn ctrl_o_reads_its_headers_in_the_local_zone_and_never_prints_a_zone_files_esca
     let pty = Pty::open();
     std::fs::write(sandbox.workspace.join("notes.txt"), "a line\n").expect("write the fixture");
     let zone = sandbox.workspace.join("hostile-zone");
-    std::fs::write(&zone, zone_file(b"\x1b]2;XQZ\x07", 5 * 3600 + 30 * 60))
+    std::fs::write(&zone, zone_file(b"\x1b]0;XQZ\x1b\\", 5 * 3600 + 30 * 60))
         .expect("write the zone file");
     let gateway = FakeGateway::start(vec![
         Reply::Sse(sse_body(&[
@@ -9150,11 +9733,11 @@ fn an_ordinary_exit_leaves_no_independent_diagnostic_behind() {
     );
 }
 
-/// Whether the turn's row has said `Thinking (<seconds>s)` -- the row's own
+/// Whether the turn's row has said `Working (<seconds>s)` -- the row's own
 /// text (`src/tui/activity.rs`'s `marked_row`), whole, so neither half can be
 /// satisfied by something else on the terminal.
-fn thinking_row(text: &str) -> bool {
-    const LABEL: &str = " Thinking (";
+fn working_row(text: &str) -> bool {
+    const LABEL: &str = " Working (";
     text.match_indices(LABEL).any(|(at, _)| {
         let rest = &text[at + LABEL.len()..];
         let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
@@ -10119,6 +10702,366 @@ mod faults {
             assert_eq!(staged.len(), 1, "{signal:?}: {staged:?}");
         }
     }
+
+    #[test]
+    fn a_quit_does_not_wait_for_a_report_that_is_still_being_written() {
+        // The fault stands in for a disk that does not answer: the report's
+        // thread waits a minute between the write and the rename. fx cancels
+        // its job at the exit and publishes nothing after it
+        // (`app_trace_job_runtime.zig` `leaveForExit`, v0.0.21).
+        let gateway = FakeGateway::start(Vec::new());
+        let clipboard = support::fake_clipboard::FakeClipboard::new();
+        let sandbox = Sandbox::new();
+        let pty = Pty::open();
+        pty.resize(40, 120);
+        let before = modes(&pty);
+        let mut command = tui_with(&sandbox, &gateway);
+        command.env("XFX_TUI_FAULT", "trace-before-publish");
+        clipboard.first_on_path(&mut command);
+        clipboard.reports_into(&mut command);
+        let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
+        session.wait_for(READY);
+        session.type_bytes(b"/trace\r");
+        let deadline = Instant::now() + WAIT;
+        while trace_files(&clipboard.reports()).1.is_empty() {
+            assert!(Instant::now() < deadline, "the report was never begun");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let quit = Instant::now();
+        session.type_bytes(b"/quit\r");
+        assert_eq!(session.wait_exit().code(), Some(0));
+        assert!(
+            quit.elapsed() < Duration::from_secs(30),
+            "the exit waited for the report: {:?}",
+            quit.elapsed()
+        );
+        assert_eq!(before, modes(&pty));
+        let (published, _) = trace_files(&clipboard.reports());
+        assert!(published.is_empty(), "{published:?}");
+        assert_eq!(clipboard.copied_file(), None);
+    }
+
+    // -----------------------------------------------------------------------
+    // what a panic leaves behind (`xfx::crash`)
+    // -----------------------------------------------------------------------
+
+    const SAVED: &str = "xfx: crash report saved to ";
+    const NOT_SAVED: &str = "xfx: crash report not saved: ";
+
+    fn record_of(sandbox: &Sandbox) -> std::path::PathBuf {
+        sandbox.home.join(".xfx/diagnostics/last-crash.jsonl")
+    }
+
+    fn mode_of(path: &std::path::Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        let metadata = std::fs::symlink_metadata(path).expect("stat");
+        metadata.permissions().mode() & 0o7777
+    }
+
+    /// What a session holds that no record of its crash may: the prompt, what
+    /// a tool read, the answer, a value from the environment, the key.
+    const PROMPT: &str = "PROMPT-SAYS-THIS";
+    const TOOL_OUTPUT: &str = "THE-FILE-SAYS-THIS";
+    const ANSWER: &str = "THE-ANSWER-SAYS-THIS";
+    const MODEL: &str = "vendor/model-out-of-the-environment";
+
+    /// A gateway whose turn reads a file and answers, and `command` set to
+    /// panic over all of it.
+    fn quoting(sandbox: &Sandbox, tui: bool) -> (FakeGateway, Command) {
+        use support::fake_gateway::{content_only, finish, sse_body, tool_call, Reply};
+        std::fs::write(sandbox.workspace.join("note.txt"), TOOL_OUTPUT).expect("write a note");
+        let read = tool_call("c1", "read_file", serde_json::json!({ "path": "note.txt" }));
+        let gateway = FakeGateway::start(vec![
+            Reply::Sse(sse_body(&[read, finish("tool-calls")])),
+            Reply::Sse(content_only(&[ANSWER])),
+        ]);
+        let mut command = if tui {
+            tui_with(sandbox, &gateway)
+        } else {
+            sandbox.command_with(&gateway)
+        };
+        command.env("XFX_MODEL", MODEL);
+        command.env("XFX_TUI_FAULT", "quoting-panic");
+        (gateway, command)
+    }
+
+    /// The record `sandbox` holds: private, one line, the closed set of facts
+    /// and nothing of the session's or of its user's.
+    fn read_record(sandbox: &Sandbox) -> Value {
+        let path = record_of(sandbox);
+        assert_eq!(mode_of(&path), 0o600);
+        assert_eq!(mode_of(path.parent().expect("a folder")), 0o700);
+        let left: Vec<_> = std::fs::read_dir(path.parent().expect("a folder"))
+            .expect("the folder")
+            .map(|entry| entry.expect("an entry").file_name())
+            .collect();
+        assert_eq!(left, ["last-crash.jsonl"], "a stage was left behind");
+        let text = std::fs::read_to_string(&path).expect("the record");
+        assert!(text.len() <= 32 * 1024, "{} bytes", text.len());
+        assert_eq!(text.matches('\n').count(), 1, "{text}");
+        let root = sandbox.home.parent().expect("a root").display().to_string();
+        let user_home = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(1)
+            .expect("a folder above the checkout")
+            .display()
+            .to_string();
+        for never in [
+            PROMPT,
+            TOOL_OUTPUT,
+            ANSWER,
+            MODEL,
+            support::sandbox::TEST_KEY,
+            "note.txt",
+            &root,
+            &user_home,
+        ] {
+            assert!(!text.contains(never), "{never:?} is in the record: {text}");
+        }
+        let record: Value = serde_json::from_str(&text).expect("one JSON document");
+        let mut keys: Vec<&str> = record
+            .as_object()
+            .expect("an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "at",
+                "backtrace",
+                "format_version",
+                "location",
+                "message",
+                "platform",
+                "revision",
+                "thread",
+                "type",
+                "version"
+            ]
+        );
+        assert_eq!(record["type"], "crash");
+        assert_eq!(record["version"], xfx::build_info().version());
+        assert_eq!(record["revision"].as_str(), xfx::build_info().revision());
+        record
+    }
+
+    /// Whether some function on the record's stack is named `name`.
+    fn on_the_stack(record: &Value, name: &str) -> bool {
+        let frames = record["backtrace"].as_array().expect("a stack");
+        frames
+            .iter()
+            .any(|frame| frame.as_str().is_some_and(|frame| frame.contains(name)))
+    }
+
+    #[test]
+    fn a_panic_in_ask_leaves_one_private_record_that_quotes_nothing_of_the_session() {
+        let sandbox = Sandbox::new();
+        let (_gateway, mut command) = quoting(&sandbox, false);
+        let output = xfx::process::output(command.args(["ask", PROMPT])).expect("run ask");
+        assert_eq!(output.status.code(), Some(101), "{output:?}");
+        let said = String::from_utf8(output.stderr).expect("text");
+        // The premise: the panic's own words, on the person's own screen, do
+        // quote the session.
+        for held in [PROMPT, TOOL_OUTPUT, ANSWER, MODEL] {
+            assert!(said.contains(held), "{held:?} was not in the panic: {said}");
+        }
+        let line = format!("{SAVED}{}\n", record_of(&sandbox).display());
+        assert!(said.ends_with(&line), "{line:?} does not end {said}");
+        assert_eq!(said.matches("crash report").count(), 1, "{said}");
+
+        let record = read_record(&sandbox);
+        assert_eq!(record["thread"], "main");
+        let location = record["location"].as_str().expect("a location");
+        assert!(location.starts_with("src/app.rs:"), "{location}");
+        assert!(on_the_stack(&record, "::app::run_ask"), "{record}");
+    }
+
+    #[test]
+    fn a_panic_is_recorded_when_its_own_words_have_nowhere_to_go() {
+        let sandbox = Sandbox::new();
+        let (_gateway, mut command) = quoting(&sandbox, false);
+        // A reader that has stopped reading: the pipe is full before xfx runs.
+        let (reader, writer) = xfx::process::pipe().expect("a pipe");
+        rustix::io::ioctl_fionbio(&writer, true).expect("not blocking");
+        while rustix::io::write(&writer, &[b'.'; 512]).is_ok() {}
+        while rustix::io::write(&writer, b".").is_ok() {}
+        rustix::io::ioctl_fionbio(&writer, false).expect("blocking");
+        command
+            .args(["ask", PROMPT])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(writer);
+        let mut running = xfx::process::spawn(&mut command).expect("spawn ask");
+        drop(command);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !record_of(&sandbox).exists() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let recorded = record_of(&sandbox).exists();
+        let _ = running.kill();
+        let _ = running.wait();
+        drop(reader);
+        assert!(recorded, "the panic waited for its own words");
+    }
+
+    #[test]
+    fn a_panic_on_the_ui_thread_names_its_record_last_on_a_terminal_given_back() {
+        let sandbox = Sandbox::new();
+        let pty = Pty::open();
+        pty.resize(40, 120);
+        let before = modes(&pty);
+        let (_gateway, command) = quoting(&sandbox, true);
+        let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
+        session.wait_for(READY);
+        session.type_line(PROMPT);
+        on_screen(&session, (40, 120), &[ANSWER], &[]);
+        session.type_bytes(b"/trace\r");
+        assert_eq!(session.wait_exit().code(), Some(101));
+
+        let text = session.settled_text();
+        let restored = text.find(ABNORMAL_RESTORE).expect("the restore ran");
+        let after = &text[restored + ABNORMAL_RESTORE.len()..];
+        for held in ["panicked", PROMPT, TOOL_OUTPUT, ANSWER, MODEL] {
+            assert!(after.contains(held), "{held:?} is not in {after:?}");
+        }
+        let line = format!("{SAVED}{}\r\n", record_of(&sandbox).display());
+        assert!(after.ends_with(&line), "{line:?} does not end {after:?}");
+        assert_eq!(text.matches("crash report").count(), 1);
+        assert_eq!(before, modes(&pty));
+
+        let record = read_record(&sandbox);
+        assert_eq!(record["thread"], "main");
+        assert!(on_the_stack(&record, "::tui::shell::Shell"), "{record}");
+    }
+
+    #[test]
+    fn a_panic_the_session_outlives_is_recorded_at_once_and_named_after_the_restore() {
+        // In a turn, which the runtime thread catches and the session ends on,
+        // and on a thread of its own, which the session goes on without: both
+        // while another thread is painting, so the line waits for the end.
+        for (fault, words, thread, code) in [
+            ("worker-turn", "a turn panicked", "xfx-turn", 1),
+            (
+                "non-owner-panic",
+                "a turn came apart off the ui thread",
+                "xfx-fault",
+                0,
+            ),
+        ] {
+            let gateway = FakeGateway::start(Vec::new());
+            let sandbox = Sandbox::new();
+            let pty = Pty::open();
+            pty.resize(24, 80);
+            let before = modes(&pty);
+            let mut command = tui_with(&sandbox, &gateway);
+            command.env("XFX_TUI_FAULT", fault);
+            let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
+            session.wait_for(READY);
+            if fault == "worker-turn" {
+                session.type_bytes(b"anything\r");
+            } else {
+                assert!(record_of(&sandbox).exists(), "{fault}: not written at once");
+                session.type_bytes(&[0x04]);
+            }
+            assert_eq!(session.wait_exit().code(), Some(code), "{fault}");
+
+            let text = session.settled_text();
+            let restored = text.find(RESTORE).expect("the exit restored");
+            let said = text.find(SAVED).expect("the line that names the file");
+            assert!(restored < said, "{fault}: said on a raw terminal: {text:?}");
+            assert_eq!(text.matches("crash report").count(), 1, "{fault}: {text:?}");
+            assert_eq!(before, modes(&pty), "{fault}");
+
+            // Its words are a literal of xfx's own, so they are kept.
+            let record = read_record(&sandbox);
+            assert_eq!(record["message"], words, "{fault}");
+            assert_eq!(record["thread"], thread, "{fault}");
+        }
+    }
+
+    #[test]
+    fn a_place_that_cannot_hold_the_record_is_left_as_it_was_and_hides_no_panic() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let chmod = |path: &std::path::Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+        };
+        let folder = |path: &std::path::Path| {
+            std::fs::create_dir(path).expect("a folder");
+            chmod(path, 0o700);
+        };
+        for case in [
+            "a link at the file",
+            "a link at the folder",
+            "a pipe at the file",
+            "a folder at the file",
+            "a home nothing can be written to",
+        ] {
+            let sandbox = Sandbox::new();
+            let elsewhere = sandbox.workspace.join("elsewhere");
+            let (_gateway, mut command) = quoting(&sandbox, false);
+            // Not saved, so the refusal is this record's and not the session
+            // store's.
+            command.args(["ask", "--no-save", PROMPT]);
+            let profile = sandbox.home.join(".xfx");
+            let diagnostics = profile.join("diagnostics");
+            let file = record_of(&sandbox);
+            if case == "a home nothing can be written to" {
+                chmod(&sandbox.home, 0o500);
+            } else {
+                folder(&profile);
+                if case == "a link at the folder" {
+                    folder(&elsewhere);
+                    symlink(&elsewhere, &diagnostics).expect("plant a link");
+                } else {
+                    folder(&diagnostics);
+                }
+            }
+            match case {
+                "a link at the file" => {
+                    std::fs::write(&elsewhere, "untouched").expect("a file elsewhere");
+                    symlink(&elsewhere, &file).expect("plant a link");
+                }
+                "a pipe at the file" => {
+                    let made = xfx::process::status(support::command("mkfifo").arg(&file))
+                        .expect("run mkfifo");
+                    assert!(made.success(), "mkfifo failed: {made:?}");
+                }
+                "a folder at the file" => folder(&file),
+                _ => {}
+            }
+            let kind = |path: &std::path::Path| {
+                std::fs::symlink_metadata(path)
+                    .map(|metadata| metadata.file_type())
+                    .ok()
+            };
+            let planted = (kind(&diagnostics), kind(&file));
+
+            let output = xfx::process::output(&mut command).expect("run ask");
+            chmod(&sandbox.home, 0o700);
+            assert_eq!(output.status.code(), Some(101), "{case}: {output:?}");
+            let said = String::from_utf8(output.stderr).expect("text");
+            let panicked = said.find("panicked").expect("the panic was hidden");
+            let refused = said
+                .find(NOT_SAVED)
+                .unwrap_or_else(|| panic!("{case}: no line says why there is no record: {said}"));
+            assert!(panicked < refused, "{case}: {said}");
+            assert!(!said.contains(SAVED), "{case}: {said}");
+
+            assert_eq!(planted, (kind(&diagnostics), kind(&file)), "{case}");
+            match case {
+                "a link at the file" => assert_eq!(
+                    std::fs::read_to_string(&elsewhere).expect("read back"),
+                    "untouched"
+                ),
+                "a link at the folder" => {
+                    assert_eq!(std::fs::read_dir(&elsewhere).expect("read back").count(), 0)
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -10894,6 +11837,7 @@ fn a_provider_switch_keeps_the_conversation_and_the_next_request_carries_it_in_t
     session.type_bytes(b"and now?\r");
     session.wait_for("MARKER-THE-DAEMON-ANSWERED");
     wait_for_conclusions(&sandbox, 2);
+    at_rest(&session);
     session.type_bytes(&[0x04]);
     assert_eq!(session.wait_exit().code(), Some(0));
 
@@ -11029,6 +11973,7 @@ fn a_switch_off_llmux_sends_its_text_and_calls_and_leaves_the_signed_thinking_be
     session.type_bytes(b"once more\r");
     session.wait_for("MARKER-THE-GATEWAY-AGAIN");
     wait_for_conclusions(&sandbox, 3);
+    at_rest(&session);
     session.type_bytes(&[0x04]);
     assert_eq!(session.wait_exit().code(), Some(0));
 
@@ -11164,6 +12109,7 @@ fn after_a_model_change_on_llmux_no_block_the_earlier_model_signed_is_sent() {
     session.type_bytes(b"once more\r");
     session.wait_for("MARKER-M2-AGAIN");
     wait_for_conclusions(&sandbox, 3);
+    at_rest(&session);
     session.type_bytes(&[0x04]);
     assert_eq!(session.wait_exit().code(), Some(0));
 
@@ -11247,6 +12193,7 @@ fn a_session_switched_to_llmux(
     session.type_bytes(b"second question\r");
     session.wait_for("MARKER-DAEMON-SECOND");
     wait_for_conclusions(sandbox, 2);
+    at_rest(&session);
     session.type_bytes(&[0x04]);
     assert_eq!(session.wait_exit().code(), Some(0));
     let ids = sandbox.session_ids();
@@ -11320,6 +12267,7 @@ fn a_session_that_switched_provider_resumes_on_the_provider_it_recorded_whatever
     second.type_bytes(b"third question\r");
     second.wait_for("MARKER-DAEMON-RESUMED");
     wait_for_conclusions(&sandbox, 3);
+    at_rest(&second);
     second.type_bytes(&[0x04]);
     assert_eq!(second.wait_exit().code(), Some(0));
 
@@ -11558,7 +12506,7 @@ fn a_prompt_typed_behind_a_provider_switch_is_titled_by_the_provider_switched_to
     // that the switch was made.
     session.type_bytes(b"/setup gateway\rfix the renderer after the switch\r");
     session.wait_for("MARKER-AFTER-THE-SWITCH");
-    session.wait_for("\u{1b}]2;Renderer After Switch\u{7}");
+    session.wait_for("\u{1b}]0;Renderer After Switch\u{1b}\\");
     let asked = gateway.title_requests();
     assert_eq!(asked.len(), 1, "{asked:?}");
     assert_eq!(
@@ -11618,7 +12566,7 @@ fn the_model_menu_lists_the_daemons_models_and_a_choice_is_saved_for_the_next_la
             "  claude-fable-5[1m]   1M context",
             "  plain-model",
         ],
-        MODEL_KEYS,
+        ONE_PROVIDER_KEYS,
     );
 
     // Down to the second row and Enter: that model, applied at once.
@@ -11807,8 +12755,8 @@ fn a_bare_model_on_the_gateway_lists_its_catalog_asked_with_the_turns_key() {
     let all = [
         "models   < All >",
         "",
-        "  openai/gpt-6-astra        400K context   128K output   Fast mode, Ultrafast mode",
-        "  anthropic/claude-opus-5     1M context    64K output   Fast mode",
+        "  openai/gpt-6-astra        400K context   128K output   \u{26a1}\u{fe0e}",
+        "  anthropic/claude-opus-5     1M context    64K output   \u{26a1}\u{fe0e}",
         "  fake/model-a",
         "  xai/grok-4.7",
         "",
@@ -11820,11 +12768,11 @@ fn a_bare_model_on_the_gateway_lists_its_catalog_asked_with_the_turns_key() {
     for vendor in [
         [
             "models   < Anthropic >",
-            "  anthropic/claude-opus-5   1M context   64K output   Fast mode",
+            "  anthropic/claude-opus-5   1M context   64K output   \u{26a1}\u{fe0e}",
         ],
         [
             "models   < OpenAI >",
-            "  openai/gpt-6-astra   400K context   128K output   Fast mode, Ultrafast mode",
+            "  openai/gpt-6-astra   400K context   128K output   \u{26a1}\u{fe0e}",
         ],
         ["models   < xAI >", "  xai/grok-4.7"],
         ["models   < Others >", "  fake/model-a"],
@@ -11846,22 +12794,21 @@ fn a_bare_model_on_the_gateway_lists_its_catalog_asked_with_the_turns_key() {
     );
 
     // Down to opus and Enter: this catalog lists no levels for it and it
-    // offers Fast, so the menu goes on into the speed column at `auto`, `fast`
-    // marked (`beginExactModelSelection` -> `beginModelPickerOptions`,
-    // `input_completion_runtime.zig:1227-1262`); `normal` and Enter applies
-    // it, saved, and the footer follows it.
+    // offers Fast, so the menu goes on into the speed column at `default`, the
+    // speed in use marked and no other previewed; Enter keeps it, and the
+    // footer follows the model.
     session.type_bytes(b"\x1b[B");
     session.type_bytes(b"\r");
     on_screen(
         &session,
         (40, 120),
         &[
-            "\u{2503} /model anthropic/claude-opus-5 auto",
-            "auto \u{b7} opus 5 \u{b7} \u{26a1}\u{fe0e}",
+            "\u{2503} /model anthropic/claude-opus-5 default",
+            "auto \u{b7} opus 5",
         ],
-        &[],
+        &["\u{26a1}"],
     );
-    session.type_bytes(b"normal\r");
+    session.type_bytes(b"\r");
     session.wait_for("Switched to anthropic/claude-opus-5 (effort: default, speed: normal)");
     on_screen(&session, (40, 120), &["auto \u{b7} opus 5"], &["\u{26a1}"]);
     // The router form, over the same catalog without asking for it again.
@@ -11869,14 +12816,10 @@ fn a_bare_model_on_the_gateway_lists_its_catalog_asked_with_the_turns_key() {
     session.wait_for("Switched to xai/grok-4.7 (effort: default, speed: normal)");
     session.type_bytes(b"/model nonexistent-xyz\r");
     session.wait_for("Switched to nonexistent-xyz (effort: default, speed: normal)");
-    // An explicit form the model cannot take is upstream's usage line, and
-    // the text stays in the composer. **Pasted**, as upstream's capture of it
-    // is (`fx-model3-40x120-paste-bad-effort`): typed key by key, the space
-    // after the exact id is the inline column's, which makes the change for a
-    // model with no levels and sends `high` as a prompt
-    // (`fx-model2-40x120-explicit-bad-effort`). The Enter is a key of its own,
-    // after the paste has landed: one in the read that ended the paste would
-    // refuse it (`paste_framing.zig:160-167`).
+    // A level for a model that has none is said to be that, and the text stays
+    // in the composer. The Enter is a key of its own, after the paste has
+    // landed: one in the read that ended the paste would refuse it
+    // (`paste_framing.zig:160-167`).
     session.type_bytes(b"\x1b[200~/model fake/model-a high\x1b[201~");
     on_screen(
         &session,
@@ -11885,19 +12828,19 @@ fn a_bare_model_on_the_gateway_lists_its_catalog_asked_with_the_turns_key() {
         &[],
     );
     session.type_bytes(b"\r");
-    session.wait_for("usage: /model <id> <effort> [normal|fast|ultrafast]");
+    session.wait_for("Reasoning effort is unavailable for the active model");
     session.type_bytes(&[0x15]);
     // Typed, `/model opus` and Enter take the column's marked row, which goes
-    // on into the speed column for the same reason; Enter there takes the
-    // marked `fast`.
+    // on into the speed column for the same reason; Down and Enter there take
+    // `fast`.
     session.type_bytes(b"/model opus\r");
     on_screen(
         &session,
         (40, 120),
-        &["\u{2503} /model anthropic/claude-opus-5 auto"],
+        &["\u{2503} /model anthropic/claude-opus-5 default"],
         &[],
     );
-    session.type_bytes(b"\r");
+    session.type_bytes(b"\x1b[B\r");
     session.wait_for("Switched to anthropic/claude-opus-5 (effort: default, speed: fast)");
     session.type_bytes(b"say something\r");
     session.wait_for("MARKER-A-MODEL-MENU-ANSWERED");
@@ -11956,10 +12899,10 @@ fn bells(text: &str) -> usize {
 #[test]
 fn the_bell_counter_skips_the_titles_terminator() {
     assert_eq!(
-        bells("\u{1b}]2;a title\u{7}text\u{7}\u{1b}[1;1H\u{7}\u{7}"),
+        bells("\u{1b}]0;a title\u{1b}\\text\u{7}\u{1b}[1;1H\u{7}\u{7}"),
         3
     );
-    assert_eq!(bells("\u{1b}]2;a title\u{7}"), 0);
+    assert_eq!(bells("\u{1b}]0;a title\u{1b}\\"), 0);
 }
 
 #[test]
@@ -12259,24 +13202,29 @@ fn the_speed_column_and_the_switches_ride_as_upstreams_provider_options() {
         &session,
         (40, 120),
         &[
-            "\u{2503} /model openai/gpt-6-astra auto",
+            "\u{2503} /model openai/gpt-6-astra default",
             "                                 normal",
             "                                 fast",
             "                                 ultrafast",
         ],
         &[],
     );
-    session.type_bytes(b"\x1b[B\r");
+    session.type_bytes(b"\x1b[B\x1b[B\r");
     session.wait_for("Switched to openai/gpt-6-astra (effort: default, speed: ultrafast)");
     session.type_bytes(b"say something\r");
     session.wait_for("MARKER-A-ULTRA-ANSWERED");
-    // This fake confirms no tier, so the turn says so above its answer, in
+    // This fake confirms no tier, so the turn says so under its answer, in
     // upstream's words (`orchestrator.zig:8015-8022`).
     on_screen(
         &session,
         (40, 120),
-        &["  Ultrafast was requested, but Gateway did not confirm it was served;"],
-        &[],
+        &[
+            "  Ultrafast was requested, but Gateway did not confirm it was served;",
+            // The turn is over: what is sent before that joins it, on the
+            // speed it began with.
+            "s (\u{2191}",
+        ],
+        &["Generating"],
     );
     session.type_bytes(b"/fast\r");
     on_screen(
@@ -12466,25 +13414,42 @@ fn slash_copy_puts_the_reply_on_the_clipboard_as_the_model_wrote_it() {
     session.wait_for(READY);
 
     session.type_bytes(b"/copy\r");
-    session.wait_for("No assistant reply to copy.");
+    on_screen(&session, (24, 80), &["No assistant reply to copy."], &[]);
     assert_eq!(clipboard.copied(), None, "a copy ran with nothing to copy");
 
     session.type_bytes(b"copy this answer\r");
     // The turn is over once the session is titled by its first prompt, which
     // happens on the turn's conclusion -- and the reply is published before
     // the conclusion is sent (`worker::run_turn`).
-    session.wait_for("\u{1b}]2;copy this answer\u{7}");
+    session.wait_for("\u{1b}]0;copy this answer\u{1b}\\");
     session.type_bytes(b"/copy\r");
-    session.wait_for("Copied to clipboard.");
+    on_screen(&session, (24, 80), &["Copied to clipboard."], &[]);
     assert_eq!(
         clipboard.copied().expect("the clipboard was written"),
         reply.as_bytes(),
         "not the reply as the model wrote it"
     );
 
+    // One block of it, by a part of its name (v0.0.21).
+    session.type_bytes(b"/copy second");
+    on_screen(
+        &session,
+        (24, 80),
+        &["        paragraph_second_paragraph_with_code"],
+        &["paragraph_alpha"],
+    );
+    // The note of the copy before goes by itself; the next one is this copy's.
+    on_screen(&session, (24, 80), &[], &["Copied to clipboard."]);
+    session.type_bytes(b"\r");
+    on_screen(&session, (24, 80), &["Copied to clipboard."], &[]);
+    assert_eq!(
+        clipboard.copied().as_deref(),
+        Some(b"Second paragraph with `code`.\tTAB-END".as_slice())
+    );
+
     clipboard.fail();
     session.type_bytes(b"/copy\r");
-    session.wait_for("Failed to copy to clipboard.");
+    on_screen(&session, (24, 80), &["Failed to copy to clipboard."], &[]);
 
     session.type_bytes(&[0x04]);
     assert_eq!(session.wait_exit().code(), Some(0));
@@ -12607,6 +13572,7 @@ fn a_reply_a_terminal_draws_wider_is_named_on_the_screen_and_kept_as_written_eve
         "the history the model was sent"
     );
     wait_for_conclusions(&sandbox, 2);
+    at_rest(&second);
     second.type_bytes(&[0x04]);
     assert_eq!(second.wait_exit().code(), Some(0));
 }
@@ -12689,6 +13655,7 @@ fn a_code_panels_label_a_terminal_draws_wider_is_named_on_the_screen_and_kept_as
         "the history the model was sent"
     );
     wait_for_conclusions(&sandbox, 2);
+    at_rest(&second);
     second.type_bytes(&[0x04]);
     assert_eq!(second.wait_exit().code(), Some(0));
 }
@@ -12779,6 +13746,7 @@ fn an_attached_image_is_a_file_part_on_the_gateway_and_rides_with_the_history_ev
     session.type_bytes(b"and now?\r");
     session.wait_for("MARKER-AGAIN");
     wait_for_conclusions(&sandbox, 2);
+    at_rest(&session);
     session.type_bytes(&[0x04]);
     assert_eq!(session.wait_exit().code(), Some(0));
 
@@ -12860,6 +13828,7 @@ fn an_attached_image_is_a_file_part_on_the_gateway_and_rides_with_the_history_ev
     second.type_bytes(b"third\r");
     second.wait_for("MARKER-RESUMED");
     wait_for_conclusions(&sandbox, 3);
+    at_rest(&second);
     second.type_bytes(&[0x04]);
     assert_eq!(second.wait_exit().code(), Some(0));
     assert_eq!(
@@ -13024,6 +13993,7 @@ fn read_file_of_an_image_shows_it_to_the_model_on_every_later_request() {
     session.type_bytes(b"and now?\r");
     session.wait_for("MARKER-AGAIN");
     wait_for_conclusions(&sandbox, 2);
+    at_rest(&session);
     session.type_bytes(&[0x04]);
     assert_eq!(session.wait_exit().code(), Some(0));
 
@@ -13074,6 +14044,7 @@ fn a_model_the_catalog_lists_without_vision_is_told_why_the_tool_image_is_not_th
     session.type_bytes(b"what is in the picture?\r");
     session.wait_for("MARKER-SEEN");
     wait_for_conclusions(&sandbox, 1);
+    at_rest(&session);
     session.type_bytes(&[0x04]);
     assert_eq!(session.wait_exit().code(), Some(0));
     let requests = gateway.requests();
@@ -13237,6 +14208,7 @@ fn a_session_holding_an_image_is_refused_on_a_model_nobody_vouches_for_even_with
     session.type_bytes(b" look\r");
     session.wait_for("MARKER-WITH-IMAGE");
     wait_for_conclusions(&sandbox, 1);
+    at_rest(&session);
     session.type_bytes(&[0x04]);
     assert_eq!(session.wait_exit().code(), Some(0));
     let ids = sandbox.session_ids();
@@ -13318,6 +14290,7 @@ fn an_answer_and_a_call_cut_at_the_output_limit_say_so_on_the_screen() {
     wait_for_conclusions(&sandbox, 1);
     assert_eq!(daemon.message_requests().len(), 2);
     assert!(!sandbox.workspace.join("a.md").exists());
+    at_rest(&session);
     session.type_bytes(&[0x04]);
     assert_eq!(session.wait_exit().code(), Some(0));
 }
@@ -13372,8 +14345,8 @@ fn llmux_is_sent_anthropics_image_block_and_its_refusal_is_reported_as_it_said_i
 #[test]
 fn paste_reads_the_clipboard_through_the_tool_on_the_path_and_badges_it() {
     // The clipboard is a fake on `PATH` -- an `osascript` that writes the
-    // image to the file its script names, an `xclip` that prints it -- so the
-    // user's own clipboard is never read.
+    // image to the file its script names, an `xclip` that prints it, a text
+    // beside it -- so the user's own clipboard is never read.
     let sandbox = Sandbox::new();
     let tools = sandbox.home.join("fake-tools");
     std::fs::create_dir(&tools).expect("a tool directory");
@@ -13387,7 +14360,14 @@ fn paste_reads_the_clipboard_through_the_tool_on_the_path_and_badges_it() {
                 held.display()
             ),
         ),
-        ("xclip", format!("cat '{}'\n", held.display())),
+        (
+            "xclip",
+            format!(
+                "case \"$*\" in *image/png*) cat '{}';; *) printf 'a text\\nof two rows';; esac\n",
+                held.display()
+            ),
+        ),
+        ("pbpaste", "printf 'a text\\nof two rows'\n".to_string()),
     ];
     for (name, body) in scripts {
         use std::os::unix::fs::PermissionsExt;
@@ -13422,9 +14402,20 @@ fn paste_reads_the_clipboard_through_the_tool_on_the_path_and_badges_it() {
         !session.text().contains("attached image"),
         "a pasted image wrote a notice"
     );
-    // The badges are still in the draft; a line delete takes them, and the
-    // empty composer's Ctrl-D leaves.
+    // The badges are still in the draft; a line delete takes them.
     session.type_bytes(&[0x15]);
+    // With no image on the clipboard Ctrl-V pastes its text, whose line break
+    // sends nothing.
+    std::fs::remove_file(&held).expect("take the image off the clipboard");
+    session.type_bytes(&[0x16]);
+    on_screen(
+        &session,
+        (40, 120),
+        &["\u{2503} a text", "\u{2503} of two rows"],
+        &[],
+    );
+    // And the empty composer's Ctrl-D leaves.
+    session.type_bytes(&[0x15, 0x7f, 0x15]);
     session.type_bytes(&[0x04]);
     assert_eq!(session.wait_exit().code(), Some(0));
     assert_eq!(gateway.request_count(), 0);
@@ -13543,7 +14534,7 @@ fn slash_trace_writes_a_private_report_and_copies_the_file_rather_than_its_text(
     // fifth of a second, `pacer::DRAIN_TARGET`), and the report holds what
     // the screen was given at the keystroke. Red before on Linux, whose
     // `/trace` was read inside that drain every time: no `] assistant` entry.
-    session.wait_for("\u{1b}]2;render the trace fixture\u{7}");
+    session.wait_for("\u{1b}]0;render the trace fixture\u{1b}\\");
     session.wait_for("TRACE_RENDER_DONE");
     session.type_bytes(b"/trace\r");
     session.wait_for(if cfg!(target_os = "macos") {
@@ -13626,14 +14617,14 @@ fn slash_trace_writes_a_private_report_and_copies_the_file_rather_than_its_text(
 // ---------------------------------------------------------------------------
 
 /// What upstream's own e2e refuses anywhere in a transcript after a
-/// compaction (`COMPACTION_OUTPUT`, `tui-compaction-activity.test.ts:24`),
-/// less the notes marker, which only the requests may carry.
-const COMPACTION_WORDS: [&str; 4] = [
-    "Compacting",
-    "compaction",
-    "Context compacted",
-    "No context to compact",
-];
+/// compaction (`assertCompactionQuiet`,
+/// `tui-compaction-activity.test.ts:319-343@v0.0.21`), less the notes marker,
+/// which only the requests may carry.
+const COMPACTION_WORDS: [&str; 3] = ["Compacting", "compaction", "No context to compact"];
+
+/// And the one line it asks for: of each compaction that succeeded, with the
+/// time its row showed last.
+const COMPACTED: &str = "\u{2713} Context compacted (";
 
 /// Every frame of the sandbox's sessions, in each log's order.
 fn session_frames(sandbox: &Sandbox) -> Vec<Value> {
@@ -13802,8 +14793,13 @@ fn compact_replaces_the_older_turn_in_every_later_request_and_a_resume_keeps_it(
         "the compacted turn's tool result was still sent"
     );
 
-    // Nothing about it on the screen or on the full transcript.
-    on_screen(&session, (40, 120), &["MARKER-THREE"], &COMPACTION_WORDS);
+    // One line of it on the screen and on the full transcript.
+    on_screen(
+        &session,
+        (40, 120),
+        &["MARKER-THREE", COMPACTED],
+        &COMPACTION_WORDS,
+    );
     session.type_bytes(&[0x0f]);
     let text = session.wait_until("the full transcript", |text| {
         last_hidden_frame(text).is_some_and(|frame| frame.contains(FULL_FOOTER))
@@ -13815,6 +14811,7 @@ fn compact_replaces_the_older_turn_in_every_later_request_and_a_resume_keeps_it(
             "{word:?} on the full transcript: {full:?}"
         );
     }
+    assert_eq!(full.matches(COMPACTED).count(), 1, "{full:?}");
     session.type_bytes(&[0x0f]);
     session.wait_until("the band back on the primary plane", |text| {
         text.rfind(LEAVES_ALTERNATE)
@@ -13866,6 +14863,64 @@ fn compact_replaces_the_older_turn_in_every_later_request_and_a_resume_keeps_it(
     wait_for_conclusions(&sandbox, 5);
     second.type_bytes(b"/quit\r");
     assert_eq!(second.wait_exit().code(), Some(0));
+}
+
+#[test]
+fn a_compactions_number_goes_on_when_its_notes_break_off_and_another_model_writes_them() {
+    // `tui-compaction-activity.test.ts:680-713@v0.0.21`: two of the five
+    // sections arrive and the stream breaks, so the notes are asked for
+    // again, of another model, from their start.
+    use support::fake_gateway::{content_only, text_delta, Reply};
+    let mut script = read_then_answer("MARKER-ONE");
+    script.push(Reply::Sse(content_only(&["MARKER-TWO"])));
+    script.push(Reply::SseThenAbort(vec![format!(
+        "data: {}\n\n",
+        text_delta("notes", "Rules:\nnone\n\nDecisions:\nnone\n\nSta")
+    )]));
+    let (notes, release) = Reply::held(Reply::Sse(content_only(&[NOTES])));
+    script.push(notes);
+    let gateway = FakeGateway::start(script);
+    let sandbox = Sandbox::new();
+    support::sandbox::with_notes(&sandbox);
+    let pty = Pty::open();
+    pty.resize(40, 120);
+    let mut session =
+        Session::spawn_without_taking_the_terminal(&pty, tui_with(&sandbox, &gateway));
+    session.wait_for(READY);
+    session.type_bytes(b"first question\r");
+    session.wait_for("MARKER-ONE");
+    wait_for_conclusions(&sandbox, 1);
+    session.type_bytes(b"second question\r");
+    session.wait_for("MARKER-TWO");
+    wait_for_conclusions(&sandbox, 2);
+    session.type_bytes(b"/compact\r");
+
+    // The numbers the row has shown, in order: what each frame left on the
+    // screen, since a frame writes only the cells that changed.
+    let shown = |text: &str| -> Vec<usize> {
+        text.match_indices(FRAME_END)
+            .filter_map(|(at, end)| Screen::painted(&text[..at + end.len()], 40, 120))
+            .filter_map(|screen| {
+                let row = screen.row_text(screen.find("Compacting ")?);
+                let number = row.split_once("Compacting ")?.1.split_once("% (")?.0;
+                number.parse().ok()
+            })
+            .collect()
+    };
+    // The second request waits, and the row is past what the first one wrote:
+    // two sections are a third of these notes, and the wait goes on from there.
+    let text = session.wait_until("the row moving on from a third", |text| {
+        gateway.request_count() == 5 && shown(text).last().is_some_and(|last| *last > 33)
+    });
+    assert!(shown(&text).iter().all(|number| *number < 100), "{text}");
+    release.store(true, std::sync::atomic::Ordering::Release);
+    on_screen(&session, (40, 120), &[COMPACTED], &["Compacting"]);
+    let numbers = shown(&session.text());
+    assert!(numbers.is_sorted(), "the number went back: {numbers:?}");
+    assert!(numbers.contains(&33), "{numbers:?}");
+    assert_eq!(checkpoints(&sandbox).len(), 1);
+    session.type_bytes(b"/quit\r");
+    assert_eq!(session.wait_exit().code(), Some(0));
 }
 
 #[test]
@@ -14101,13 +15156,13 @@ fn ctrl_c_stops_a_compaction_that_is_waiting_for_its_notes() {
     session.wait_for("MARKER-TWO");
     wait_for_conclusions(&sandbox, 2);
     session.type_bytes(b"/compact\r");
-    on_screen(&session, (40, 120), &["Compacting ("], &[]);
+    on_screen(&session, (40, 120), &["Compacting ", "% ("], &[]);
     session.type_bytes(&[0x03]);
     on_screen(
         &session,
         (40, 120),
         &["Compaction cancelled. Try /compact again when ready."],
-        &["Compacting ("],
+        &["Compacting "],
     );
     assert!(checkpoints(&sandbox).is_empty());
     // The keystroke wrote nothing into the document.
@@ -14169,7 +15224,7 @@ fn compact_with_no_credential_is_not_started_and_asks_nobody() {
     on_screen(
         &resumed,
         (40, 120),
-        &["Compaction was not started. Try /compact again."],
+        &["Compaction was not started. Check authentication and try /compact again."],
         &[],
     );
     assert_eq!(gateway.request_count(), 2);
@@ -14270,7 +15325,12 @@ fn a_turn_that_reaches_the_compaction_point_is_compacted_before_it_is_sent() {
     );
     // The catalog was read once, at launch, and the window came from it.
     assert_eq!(gateway.catalog_requests().len(), 1);
-    on_screen(&session, (40, 120), &["MARKER-TWO"], &COMPACTION_WORDS);
+    on_screen(
+        &session,
+        (40, 120),
+        &["MARKER-TWO", COMPACTED],
+        &COMPACTION_WORDS,
+    );
     wait_for_conclusions(&sandbox, 2);
     session.type_bytes(b"/quit\r");
     assert_eq!(session.wait_exit().code(), Some(0));
@@ -14387,7 +15447,12 @@ fn a_turn_whose_tool_result_reaches_the_compaction_point_is_compacted_before_its
     let concluded = at("turn_concluded", asked).expect("the conclusion");
     assert!(checkpoint < concluded, "the checkpoint was not mid-turn");
     assert_eq!(frames[concluded]["event"]["outcome"]["kind"], "final");
-    on_screen(&session, (40, 120), &["MARKER-TWO"], &COMPACTION_WORDS);
+    on_screen(
+        &session,
+        (40, 120),
+        &["MARKER-TWO", COMPACTED],
+        &COMPACTION_WORDS,
+    );
     session.type_bytes(b"/quit\r");
     assert_eq!(session.wait_exit().code(), Some(0));
 
@@ -14503,6 +15568,7 @@ fn session_recorded_at_nought(sandbox: &Sandbox, reply: &str) -> String {
             input_tokens: Some(0),
             output_tokens: Some(5),
             turn_output_tokens: Some(5),
+            counted: None,
         },
         SessionEvent::TurnConcluded {
             outcome: TurnConclusion::Final {
@@ -14591,6 +15657,54 @@ fn llmuxs_count_of_a_gpt_turn_says_when_the_next_request_is_compacted() {
     assert!(sent[1].body.contains("<compacted_conversation>"));
     // And the answer is asked to stay in the quarter of it the prompt leaves.
     assert_eq!(sent[1].json()["max_tokens"], 4_000);
+    session.type_bytes(b"/quit\r");
+    assert_eq!(session.wait_exit().code(), Some(0));
+}
+
+#[test]
+fn a_resumed_session_has_its_last_count_on_the_meter_and_measures_its_next_request_by_it() {
+    // As above, in two processes: the second one has the first one's count
+    // before it has asked anything, on the meter and for its first request.
+    use support::fake_llmux::gpt_answer;
+    let sandbox = Sandbox::new();
+    let (daemon, mut first) = metered_llmux(
+        &sandbox,
+        vec![
+            gpt_answer("MARKER-COUNTED", (15_000, 0, 0)),
+            gpt_answer("MARKER-AFTER", (9_000, 0, 0)),
+        ],
+        16_000,
+    );
+    let id = session_recorded_at_nought(&sandbox, &lines_of_evidence(100));
+    first.arg("--resume").arg(&id);
+    let pty = Pty::open();
+    pty.resize(24, 120);
+    let mut session = Session::spawn_without_taking_the_terminal(&pty, first);
+    session.wait_for(READY);
+    session.type_bytes(b"count this\r");
+    session.wait_for("MARKER-COUNTED");
+    wait_for_conclusions(&sandbox, 2);
+    session.type_bytes(b"/quit\r");
+    assert_eq!(session.wait_exit().code(), Some(0));
+    assert!(checkpoints(&sandbox).is_empty(), "the estimate was past it");
+
+    let mut second = sandbox.command_with_llmux(&daemon);
+    second.env("XFX_TUI", "1").env_remove("TMUX");
+    second.arg("--resume").arg(&id);
+    let settings = std::fs::read_to_string(sandbox.settings_path()).expect("the profile");
+    let mut settings: Value = serde_json::from_str(&settings).expect("a document");
+    settings["statusLine"] = serde_json::json!({ "context": true });
+    std::fs::write(sandbox.settings_path(), settings.to_string()).expect("the profile");
+    let pty = Pty::open();
+    pty.resize(24, 120);
+    let mut session = Session::spawn_without_taking_the_terminal(&pty, second);
+    on_screen(&session, (24, 120), &["m-1 \u{b7} 15k/16k 93%"], &[]);
+    session.type_bytes(b"and go on\r");
+    session.wait_for("MARKER-AFTER");
+    wait_for_checkpoints(&sandbox, 1);
+    let sent = daemon.message_requests();
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert!(sent[1].body.contains("<compacted_conversation>"));
     session.type_bytes(b"/quit\r");
     assert_eq!(session.wait_exit().code(), Some(0));
 }
@@ -14758,8 +15872,8 @@ fn a_session_s_first_turn_too_large_for_the_window_compacts_its_own_reads_when_r
     on_screen(
         &session,
         (40, 120),
-        &["MARKER-ANSWER"],
-        &["context_length_exceeded", "\u{2717}", "ompact"],
+        &["MARKER-ANSWER", COMPACTED],
+        &["context_length_exceeded", "\u{2717}", "Compacting"],
     );
     session.type_bytes(b"/quit\r");
     assert_eq!(session.wait_exit().code(), Some(0));
@@ -14876,7 +15990,12 @@ F1 (T3): MARKER-HANDOFF-77 the files are evidence\n";
         Some(1),
         "the turn in progress is not a compacted turn"
     );
-    on_screen(&session, (40, 120), &["MARKER-ANSWER"], &COMPACTION_WORDS);
+    on_screen(
+        &session,
+        (40, 120),
+        &["MARKER-ANSWER", COMPACTED],
+        &COMPACTION_WORDS,
+    );
 
     // The next turn carries the compacted form, then the first turn's
     // message and its answer -- and still none of its reads.
@@ -15030,7 +16149,12 @@ fn the_catalog_is_read_at_launch_and_a_session_s_first_turn_is_sized_by_it() {
     assert_eq!(&users[1..], ["read all three"]);
     assert_eq!(checkpoints(&sandbox).len(), 1);
     assert_eq!(gateway.catalog_requests().len(), 1);
-    on_screen(&session, (40, 120), &["MARKER-ANSWER"], &COMPACTION_WORDS);
+    on_screen(
+        &session,
+        (40, 120),
+        &["MARKER-ANSWER", COMPACTED],
+        &COMPACTION_WORDS,
+    );
     session.type_bytes(b"/quit\r");
     assert_eq!(session.wait_exit().code(), Some(0));
 }
@@ -15068,7 +16192,7 @@ fn a_prompt_still_too_large_after_a_compaction_is_not_sent_and_ends_in_upstreams
         &session,
         (40, 120),
         &["\u{2717} system: request failed: ContextCapacityExceeded"],
-        &["Compacting ("],
+        &["Compacting "],
     );
     // Only the first turn's request went; the first turn was compacted.
     assert_eq!(gateway.request_count(), 1);
@@ -15246,13 +16370,13 @@ fn ctrl_c_stops_an_automatic_compaction_and_its_turn_and_the_log_says_the_turn_s
     session.wait_for("MARKER-ONE");
     wait_for_conclusions(&sandbox, 1);
     session.type_bytes(b"second question\r");
-    on_screen(&session, (40, 120), &["Compacting ("], &[]);
+    on_screen(&session, (40, 120), &["Compacting ", "% ("], &[]);
     session.type_bytes(&[0x03]);
     on_screen(
         &session,
         (40, 120),
         &["Compaction cancelled. Try /compact again when ready."],
-        &["Compacting ("],
+        &["Compacting "],
     );
     wait_for_conclusions(&sandbox, 2);
     assert!(checkpoints(&sandbox).is_empty(), "a checkpoint was saved");
@@ -15320,11 +16444,11 @@ fn ctrl_c_stops_an_automatic_compaction_and_its_turn_and_the_log_says_the_turn_s
 }
 
 #[test]
-fn a_quit_right_after_slash_trace_leaves_the_whole_report_and_no_clipboard_tool_behind() {
-    // The session's end joins the report's thread (`tui::copy::Errands`): the
-    // report is written whole, and a file copy whose tool never answers is
-    // given a second and then killed -- the exit does not wait out the
-    // tool's thirty seconds, nor the copy's five.
+fn a_quit_right_after_slash_trace_leaves_a_whole_report_or_none_and_no_clipboard_tool_behind() {
+    // The session's end gives the report up (`tui::trace::Traces`): it has its
+    // name and is whole, or it never gets one, and a file copy whose tool
+    // never answers is killed -- the exit does not wait out the tool's thirty
+    // seconds, nor the copy's five.
     let gateway = FakeGateway::start(Vec::new());
     let clipboard = support::fake_clipboard::FakeClipboard::new();
     clipboard.hang();
@@ -15347,7 +16471,8 @@ fn a_quit_right_after_slash_trace_leaves_the_whole_report_and_no_clipboard_tool_
         "the exit waited on the clipboard tool: {took:?}"
     );
 
-    let reports = clipboard.reports();
+    let mut reports = clipboard.reports();
+    reports.retain(|path| path.extension().is_some_and(|kind| kind == "md"));
     assert!(reports.len() <= 1, "{reports:?}");
     if let Some(path) = reports.first() {
         let report = std::fs::read_to_string(path).expect("the report");
@@ -15375,8 +16500,9 @@ fn a_copy_running_at_the_end_is_given_up_after_the_last_frame_and_before_the_res
     // joins it, the tool killed and reaped. Then `term::shutdown` writes the
     // restore, the program status clear in it.
     //
-    // The copy is `/copy`, whose tool has no deadline (`copy_until` passes
-    // none) and is the same fake on both platforms; held, it writes a
+    // The copy is `/copy`, whose tool has five seconds from its start, which
+    // the quit below does not wait for (`crate::clipboard`'s `TEXT_DEADLINE`),
+    // and is the same fake on both platforms; held, it writes a
     // heartbeat (`BEAT`, one `write(2)`, about every 10 ms) into the pty's
     // slave, the stream xfx writes to. Every check reads the whole stream
     // once the session has exited (`settled_text`), so none depends on when
@@ -15432,7 +16558,7 @@ fn a_copy_running_at_the_end_is_given_up_after_the_last_frame_and_before_the_res
     // A reply to copy: the turn is over once the session is titled by its
     // first prompt (as `slash_copy_puts_the_reply_on_the_clipboard_as_the_model_wrote_it`).
     session.type_bytes(b"say the marker\r");
-    session.wait_for("\u{1b}]2;say the marker\u{7}");
+    session.wait_for("\u{1b}]0;say the marker\u{1b}\\");
     session.type_bytes(b"/copy\r");
     let asked = Instant::now();
     let tool = loop {
@@ -15615,7 +16741,7 @@ fn a_fresh_sessions_first_prompt_is_titled_by_a_model_in_the_window_and_the_log(
     session.wait_for(READY);
     session.type_bytes(b"fix the renderer please\r");
     session.wait_for("MARKER-TITLED");
-    session.wait_for("\u{1b}]2;Fix the renderer\u{7}");
+    session.wait_for("\u{1b}]0;Fix the renderer\u{1b}\\");
 
     let asked = gateway.title_requests();
     assert_eq!(asked.len(), 1, "{asked:?}");
@@ -15685,7 +16811,7 @@ fn with_session_titles_off_nothing_is_asked_and_the_prompt_titles_the_session() 
     session.wait_for(READY);
     session.type_bytes(b"keep my own words\r");
     session.wait_for("MARKER-UNTITLED");
-    session.wait_for("\u{1b}]2;keep my own words\u{7}");
+    session.wait_for("\u{1b}]0;keep my own words\u{1b}\\");
     session.type_bytes(&[0x04]);
     assert_eq!(session.wait_exit().code(), Some(0));
     assert!(
@@ -15731,7 +16857,7 @@ fn a_title_the_gateway_is_slow_to_name_never_holds_up_the_turn() {
     }
     assert_eq!(gateway.title_requests().len(), 1, "no title was asked for");
     release.store(true, std::sync::atomic::Ordering::SeqCst);
-    session.wait_for("\u{1b}]2;Held Then Given\u{7}");
+    session.wait_for("\u{1b}]0;Held Then Given\u{1b}\\");
     session.type_bytes(&[0x04]);
     assert_eq!(session.wait_exit().code(), Some(0));
 }
@@ -15935,6 +17061,7 @@ fn a_dollar_token_sends_upstreams_catalog_and_the_skills_whole_instructions() {
         &[],
     );
     wait_for_conclusions(&sandbox, 1);
+    at_rest(&session);
     session.type_bytes(&[0x04]);
     assert_eq!(session.wait_exit().code(), Some(0));
 
@@ -16885,6 +18012,162 @@ mod unsent_text {
         back.type_bytes(b"/quit\r");
         assert_eq!(back.wait_exit().code(), Some(0));
         kept(&sandbox, &[]);
+    }
+
+    #[test]
+    fn a_kill_in_a_turn_keeps_what_was_sent_behind_it_and_says_the_turn_was_left() {
+        use support::fake_gateway::{finish, sse_body, tool_call};
+        // A command that ends when the test says so, or by itself in time.
+        let command = "for n in $(seq 300); do [ -e go ] && break; sleep 0.1; done";
+        let input = serde_json::json!({ "action": "exec", "command": command });
+        let gateway = FakeGateway::start(vec![
+            Reply::Sse(sse_body(&[
+                tool_call("t1", "terminal", input),
+                finish("tool-calls"),
+            ])),
+            Reply::Sse(content_only(&["MARKER-AFTER"])),
+        ]);
+        let sandbox = Sandbox::new();
+        let yolo = || {
+            let mut command = tui_with(&sandbox, &gateway);
+            command.env("XFX_PERMISSION_MODE", "yolo");
+            command
+        };
+        let (_pty, first) = open(yolo());
+        first.type_bytes(b"first question\r");
+        on_screen(&first, SIZE, &["Running seq, sleep"], &[]);
+        // Two prompts for the turn that runs, which takes them once the
+        // command is over, and words not sent at all.
+        first.type_bytes(b"also the tests\r");
+        kept(&sandbox, &["also the tests"]);
+        first.type_bytes(b"and the docs\r");
+        first.type_bytes(b"half a thought");
+        let all = "also the tests\n\nand the docs\n\nhalf a thought";
+        kept(&sandbox, &[all]);
+        killed(first);
+        std::fs::write(sandbox.workspace.join("go"), "").expect("let the command end");
+
+        let id = sandbox.session_ids().remove(0);
+        let mut command = yolo();
+        command.arg("--resume").arg(&id);
+        let (_pty, mut back) = open(command);
+        let shown = [
+            "\u{2503} first question",
+            "! xfx stopped before this turn finished",
+            "also the tests",
+            "and the docs",
+            "half a thought",
+        ];
+        on_screen(&back, SIZE, &shown, &[]);
+        assert_eq!(gateway.request_count(), 1, "it was sent by itself");
+        back.type_bytes(b"\r");
+        back.wait_for("MARKER-AFTER");
+        // The turn that was left is told as one, then the prompts.
+        let request = gateway.requests()[1].json();
+        assert!(
+            request.to_string().contains("so it may have partly run"),
+            "{request}"
+        );
+        let said = user_messages(&request);
+        assert_eq!(said.len(), 3, "{said:?}");
+        assert_eq!(said[0], "first question");
+        assert!(said[1].starts_with("<turn_aborted>"), "{said:?}");
+        assert_eq!(said[2], all);
+        wait_for_conclusions(&sandbox, 2);
+        assert_eq!(back.quit().code(), Some(0));
+        kept(&sandbox, &[]);
+    }
+
+    #[test]
+    fn a_goal_left_at_its_question_keeps_the_question_the_draft_and_the_goal() {
+        use support::fake_gateway::{finish, sse_body, tool_call};
+        let question = serde_json::json!({ "questions": [{
+            "question": "Which report?",
+            "options": [{ "label": "Weekly" }, { "label": "Yearly" }],
+        }] });
+        let (asks, release) = Reply::held(Reply::Sse(sse_body(&[
+            tool_call("q1", "ask_user_question", question),
+            finish("tool-calls"),
+        ])));
+        let gateway = FakeGateway::start(vec![
+            asks,
+            Reply::Sse(content_only(&["MARKER-DONE\n[goal:complete]"])),
+        ]);
+        let sandbox = Sandbox::new();
+        let (_pty, first) = open(tui_with(&sandbox, &gateway));
+        first.type_bytes(b"/goal write the report\r");
+        first.wait_for("Working");
+        first.type_bytes(b"half a thought");
+        kept(&sandbox, &["half a thought"]);
+        release.store(true, std::sync::atomic::Ordering::SeqCst);
+        on_screen(&first, SIZE, &["Which report?", "2) Yearly"], &[]);
+        killed(first);
+
+        let id = sandbox.session_ids().remove(0);
+        let mut command = tui_with(&sandbox, &gateway);
+        command.arg("--resume").arg(&id);
+        let (_pty, mut back) = open(command);
+        on_screen(&back, SIZE, &["Which report?", "2) Yearly"], &[]);
+        // Escape stops the turn as it does live: nothing is sent, and the
+        // draft is in the composer it was under.
+        back.type_bytes(b"\x1b");
+        on_screen(&back, SIZE, &["\u{2503} half a thought"], &["2) Yearly"]);
+        wait_for_conclusions(&sandbox, 1);
+        assert_eq!(gateway.request_count(), 1, "a question nobody answered");
+        kept(&sandbox, &["half a thought"]);
+        // The next prompt goes with the goal, which was not lost with it.
+        back.type_bytes(b"\r");
+        back.wait_for("MARKER-DONE");
+        let said = user_messages(&gateway.requests()[1].json());
+        assert_eq!(said.last().map(String::as_str), Some("half a thought"));
+        assert!(
+            said.iter().any(|said| said.contains("Active user goal")),
+            "{said:?}"
+        );
+        wait_for_conclusions(&sandbox, 2);
+        assert_eq!(back.quit().code(), Some(0));
+        kept(&sandbox, &[]);
+    }
+
+    #[test]
+    fn an_answer_to_a_question_left_in_a_goals_turn_goes_on_with_the_goal() {
+        use support::fake_gateway::{finish, sse_body, tool_call};
+        let question = serde_json::json!({ "questions": [{
+            "question": "Which report?",
+            "options": [{ "label": "Weekly" }, { "label": "Yearly" }],
+        }] });
+        let gateway = FakeGateway::start(vec![
+            Reply::Sse(sse_body(&[
+                tool_call("q1", "ask_user_question", question),
+                finish("tool-calls"),
+            ])),
+            Reply::Sse(content_only(&["MARKER-DONE\n[goal:complete]"])),
+        ]);
+        let sandbox = Sandbox::new();
+        let (_pty, first) = open(tui_with(&sandbox, &gateway));
+        first.type_bytes(b"/goal write the report\r");
+        on_screen(&first, SIZE, &["Which report?", "2) Yearly"], &[]);
+        killed(first);
+
+        let id = sandbox.session_ids().remove(0);
+        let mut command = tui_with(&sandbox, &gateway);
+        command.arg("--resume").arg(&id);
+        let (_pty, mut back) = open(command);
+        on_screen(&back, SIZE, &["Which report?", "2) Yearly"], &[]);
+        assert_eq!(gateway.request_count(), 1, "sent before the answer");
+        back.type_bytes(b"2");
+        back.wait_for("MARKER-DONE");
+        // The person's answer, and the goal the turn was working on.
+        let request = gateway.requests()[1].json();
+        assert!(request.to_string().contains("Yearly"), "{request}");
+        let said = user_messages(&request);
+        assert!(
+            said.iter().any(|said| said.contains("Active user goal")),
+            "{said:?}"
+        );
+        wait_for_conclusions(&sandbox, 1);
+        assert_eq!(back.quit().code(), Some(0));
+        assert_eq!(gateway.request_count(), 2);
     }
 
     #[test]

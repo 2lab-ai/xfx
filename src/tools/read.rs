@@ -1066,6 +1066,9 @@ fn read_file(input: &ToolInput, context: &ToolContext, said: &mut Option<String>
         // when a request can carry it, and refused in words when it cannot
         // (`imageToolResult`, `read_file.zig:157`, `:228-278`).
         Ok(_) | Err(_) => {
+            if snapshot_complete {
+                super::mutate::record_unshown(context, resolved.absolute(), &metadata, &bytes);
+            }
             return match crate::image::read_file_image(
                 &display,
                 if snapshot_complete { &bytes } else { snapshot },
@@ -1082,9 +1085,11 @@ fn read_file(input: &ToolInput, context: &ToolContext, said: &mut Option<String>
                         }
                         None => format!("{display} (image not attached, {file_bytes} bytes)"),
                     };
-                    ToolResult::success(output, detail).with_image(image)
+                    ToolResult::success(output, detail)
+                        .with_image(image)
+                        .of_file(resolved.absolute())
                 }
-                None => binary_result(&display, file_bytes),
+                None => binary_result(&display, file_bytes).of_file(resolved.absolute()),
             };
         }
     };
@@ -1160,7 +1165,7 @@ fn read_file(input: &ToolInput, context: &ToolContext, said: &mut Option<String>
         selection.lines.len(),
         selection.total_lines
     );
-    ToolResult::success(out, detail)
+    ToolResult::success(out, detail).of_file(resolved.absolute())
 }
 
 /// What `read_file` says about a file it will not show.

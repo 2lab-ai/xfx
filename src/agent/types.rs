@@ -3,7 +3,7 @@
 use std::fmt;
 use std::io;
 
-use crate::gateway::protocol::{FinishReason, Message, Usage};
+use crate::gateway::protocol::{FinishReason, Message, Usage, MALFORMED_CALL};
 use crate::gateway::{CancelToken, ProviderError};
 use crate::session::SessionEvent;
 use crate::tools::ToolContext;
@@ -90,7 +90,7 @@ pub trait TurnJournal {
     fn change_made(&mut self, call_id: &str, change: &crate::permission::ApprovalDiff);
 
     /// What the person watching is shown of a call in place of its result,
-    /// when the two differ (`crate::tools::ToolResult::presented`). Handed
+    /// when the two differ (`crate::tools::Watched::presented`). Handed
     /// over after the result's record, for a surface that shows it; never
     /// part of the log.
     fn presented(&mut self, call_id: &str, tool: &str, text: &str);
@@ -237,6 +237,11 @@ pub struct TurnOutcome {
 /// (`max_notes_in_a_row`, `output_limit.zig:15-17` at v0.0.21).
 pub const MAX_CUT_REPLIES: u32 = 3;
 
+/// How often in a row the model is told that the provider could not read its
+/// tool call; the next one ends the turn (`malformed_tool_call_max_feedbacks`,
+/// `orchestrator.zig:179` at v0.0.21).
+pub const MAX_MALFORMED_FEEDBACKS: u32 = 2;
+
 /// Why a turn did not complete.
 ///
 /// The `Display` text is what the user sees in the `error` event, so each
@@ -266,6 +271,13 @@ pub enum TurnError {
     ToolAuthorityRevoked { tool: String, detail: String },
     /// The model said it was calling tools and then named none.
     EmptyToolCallFinish,
+    /// The model stopped with no text and no tool call, and asking it to go on
+    /// brought the same, or no step was left to ask in. `said` is the sentence
+    /// for it.
+    EmptyReply { said: String },
+    /// The provider could not read the model's tool call in three replies in a
+    /// row, though the model was told each time.
+    ToolCallMalformed,
     /// The provider reported its own failure as the terminal state.
     ProviderFailure { detail: String },
     /// The step budget ran out before the turn reached a terminal state.
@@ -321,6 +333,13 @@ impl fmt::Display for TurnError {
             Self::EmptyToolCallFinish => write!(
                 f,
                 "the model finished with `tool-calls` but named no tool to call"
+            ),
+            Self::EmptyReply { said } => f.write_str(said),
+            Self::ToolCallMalformed => write!(
+                f,
+                "The model's tool call could not be read {} times in a row (provider reason: \
+                 {MALFORMED_CALL}). Continue with a follow-up prompt if needed.",
+                MAX_MALFORMED_FEEDBACKS + 1
             ),
             Self::ProviderFailure { detail } => write!(f, "the provider failed: {detail}"),
             Self::ContextNotReduced { reason } => write!(f, "request failed: {reason}"),

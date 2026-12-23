@@ -73,14 +73,15 @@ use tokio::sync::mpsc::Receiver;
 
 use super::approval_readiness::Outcome;
 use super::bridge::{self, UiEvent};
-use super::deliver::{Counted, Emit, RawTty, Sink};
+use super::deliver::{Counted, Emit, RawTty, Sink, Stalled};
 use super::frame::{
     Band, Built, Collapse, Recorded, Retint, BEGIN_FRAME, END_FRAME, END_FRAME_HIDDEN,
 };
+use super::layout::{self, Geometry};
 use super::render_request::Reason;
 use super::shell::{Resize, Shell};
 use super::signals::{self, Held, Wakeup};
-use super::transcript::Landed;
+use super::transcript::{Append, Landed};
 use super::worker::{self, Worker};
 
 /// The fixed tick. A turn that nothing woke still comes round this often, which
@@ -155,6 +156,10 @@ pub(crate) const PACED_BACKLOG: usize = 64 * 1024;
 /// also nothing on an exit path, so there is no cost on the other side.
 pub(crate) const FRAME_BUDGET: Duration = Duration::from_millis(500);
 
+/// How often the modes that arrive with nothing to say they went are set again
+/// (`interval_ms`, `src/ui/terminal/mode_rearm.zig:12@v0.0.21`).
+const REARM: Duration = Duration::from_secs(30);
+
 /// What a frame costs a build that was asked to be too slow to keep up.
 ///
 /// Five ticks, so a run of them is unambiguously slower than a producer that
@@ -201,7 +206,9 @@ pub(crate) fn run(
     events: &mut Receiver<UiEvent>,
 ) -> io::Result<ExitCode> {
     let mut failures = FrameFailures::default();
-    let outcome = session(shell, band, launch, events, &mut failures);
+    let stalled = Stalled::default();
+    let outcome = session(shell, band, launch, events, &mut failures, &stalled);
+    stalled.leave();
 
     // Everything an exit owes, in one call, with the two things this function
     // has that a test cannot make -- a terminal to reconcile and a runtime to
@@ -209,9 +216,9 @@ pub(crate) fn run(
     let broken = shut_down(
         shell,
         band,
-        &mut RawTty::stdout(),
+        &mut RawTty::heard_by(&stalled),
         &mut failures,
-        outcome.is_ok(),
+        outcome.is_ok() && !stalled.interrupted(),
         Shutdown {
             reconcile: |shell, band| collect_facts(shell, band, launch, Instant::now()),
             drain: |taken| worker.shutdown(events, Instant::now() + worker::DRAIN_DEADLINE, taken),
@@ -238,6 +245,7 @@ fn session(
     launch: &Launch<'_>,
     events: &mut Receiver<UiEvent>,
     failures: &mut FrameFailures,
+    stalled: &Stalled,
 ) -> io::Result<ExitCode> {
     launch_title(shell, band);
     // The probe's leftovers are the session's first bytes, and they go into the
@@ -256,6 +264,8 @@ fn session(
 
     let stdin = io::stdin();
     let mut buffer = [0u8; BURST_BYTES];
+    // The launch has just set them.
+    let mut rearm = Instant::now() + REARM;
     loop {
         match signals::wait_for_input(
             &[stdin.as_fd(), launch.wakeup.read_fd()],
@@ -276,18 +286,34 @@ fn session(
         // line discipline assembled rather than the keystrokes this session is
         // decoding.
         let reconciled = collect_facts(shell, band, launch, Instant::now())?;
-        loop_turn(
+        let turned = loop_turn(
             shell,
             band,
             events,
-            &mut RawTty::stdout(),
+            &mut RawTty::heard_by(stalled),
             failures,
-            |shell| read_burst(shell, &stdin, &mut buffer, launch, reconciled),
+            |shell| read_burst(shell, &stdin, &mut buffer, launch, reconciled, stalled),
             // Before a frame is painted: the burst's own readiness checks are
             // waits too, so a stop could have landed inside one of them. The
             // first token was spent on the read, so this reconcile is not
             // optional -- it is the only way to have one.
-            |shell, band| collect_facts(shell, band, launch, Instant::now()),
+            |shell, band| {
+                stalled.follow(shell.pasting());
+                collect_facts(shell, band, launch, Instant::now())
+            },
+        );
+        // Ahead of the turn's failure, which is the frame Ctrl+C gave up on.
+        if stalled.interrupted() {
+            shell.leave_interrupted();
+            return Ok(shell.exit_code());
+        }
+        turned?;
+        rearm_modes(
+            shell,
+            &mut RawTty::heard_by(stalled),
+            failures,
+            Instant::now(),
+            &mut rearm,
         )?;
 
         // The matrix row for a UI that cannot keep up with what it asked for.
@@ -303,6 +329,60 @@ fn session(
             return Ok(shell.exit_code());
         }
     }
+}
+
+/// Sets bracketed paste and the theme subscription again once `due` is past,
+/// and asks which way round the terminal is, as after a stop
+/// ([`collect_facts`]).
+///
+/// A terminal reset, or another program's restore on the same terminal, turns
+/// them off under a running session and nothing says so: a paste then arrives
+/// as keys, its first line break an Enter. Setting a mode that is on changes
+/// nothing (`collectBracketedPasteFacts`, `main.zig:4659-4664@v0.0.21`;
+/// `takeRearmRequest`, `theme_monitor.zig:175-182@v0.0.21`). Not inside a
+/// paste, whose bytes the terminal's answer would land among.
+fn rearm_modes(
+    shell: &mut Shell,
+    out: &mut impl Sink,
+    failures: &mut FrameFailures,
+    now: Instant,
+    due: &mut Instant,
+) -> io::Result<()> {
+    if now < *due || shell.pasting() {
+        return Ok(());
+    }
+    *due = now + REARM;
+    shell.resync_theme();
+    let modes = super::term::MODE_REARM.as_bytes();
+    if let Err(emit) = check_rearm(modes)
+        .map_err(Emit::rejected)
+        .and_then(|()| out.emit(modes))
+    {
+        if let Some(fatal) = disposed(emit, failures, now) {
+            return Err(fatal);
+        }
+    }
+    Ok(())
+}
+
+/// What the re-arm says it does: those two modes on, and nothing else.
+fn check_rearm(bytes: &[u8]) -> io::Result<()> {
+    let plane = super::check::PlaneKind::Primary;
+    super::check::preflight(
+        &super::check::TerminalModel::seed_modes(1, 1, super::check::ModeSet::fresh(), 0, plane),
+        bytes,
+        &super::check::Declared::new(
+            super::check::Intent::Modes {
+                modes: super::check::ModeSet::rearmed(),
+                title_stack: 0,
+                plane,
+                cursor_visible: None,
+                clears_status: false,
+            },
+            super::check::Footprint::none(plane),
+        ),
+    )?;
+    Ok(())
 }
 
 /// How often the loop checks back while a folder listing is in its first
@@ -389,7 +469,7 @@ fn loop_turn(
 ///
 /// Upstream's bootstrap writes that title before its loop ever runs
 /// (`syncTerminalTitle`, `src/main.zig:728@481104fd`, and again for a fresh
-/// session, `app_bootstrap_runtime.zig:701`), so its launch is `OSC 2`, then
+/// session, `app_bootstrap_runtime.zig:701`), so its launch is the title, then
 /// the first tick's `idle`, then the first `?2026h` (`osc/w00-start`). Given
 /// to the band here, the title is one the band already owes when that tick
 /// begins, and the tick's report follows it ([`commit_tick`]); the band is
@@ -685,14 +765,24 @@ fn read_burst(
     buffer: &mut [u8],
     launch: &Launch<'_>,
     _reconciled: Reconciled,
+    stalled: &Stalled,
 ) -> io::Result<()> {
     burst(
         shell,
         buffer,
         // Standard input blocks, so "there was something a moment ago" is not
-        // a licence to read again.
-        || signals::wait_for_input(&[stdin.as_fd()], Some(Duration::ZERO), launch.held),
-        |buffer| rustix::io::read(stdin, buffer),
+        // a licence to read again. The keys a stalled frame kept come first:
+        // they were typed first.
+        || {
+            if stalled.has_keys() {
+                return Ok(true);
+            }
+            signals::wait_for_input(&[stdin.as_fd()], Some(Duration::ZERO), launch.held)
+        },
+        |buffer| match stalled.take_keys(buffer) {
+            0 => rustix::io::read(stdin, buffer),
+            kept => Ok(kept),
+        },
     )
 }
 
@@ -1058,21 +1148,27 @@ fn commit_frame_led(
             // The same disposal `/clear` gets, for the same reasons.
             // `Rejected` and `ZeroProgress` moved no byte, so the question is
             // handed back and offered again next tick under the existing
-            // budget; `Partial` is fatal on the spot and is not re-armed --
-            // there is no next tick for it to survive into.
+            // budget. A prefix asked nothing either, and moved no cell: the
+            // cleanup's `CAN` ends the sequence it left open, and the whole
+            // query goes once more in this same call ([`recover_tear`]). The
+            // cleanup shows the caret too, so a frame is owed.
             //
             // **And a query that lands does not mend the budget.** A frame is
             // what proves the screen is taking bytes; seven bytes with no cells
             // behind them are not, and calling `succeeded` here would let a
             // session that has refused every frame for `FRAME_BUDGET` reset the
             // run each time a resync happened to slip through.
-            let rearm = matches!(emit, Emit::Rejected(_) | Emit::ZeroProgress(_));
+            if matches!(emit, Emit::Partial { .. }) {
+                shell.render.request(Reason::Footer);
+                return recover_tear(emit, failures, now, "theme query", || {
+                    write_cleanup(out)?;
+                    out.emit(query)
+                });
+            }
             return match disposed(emit, failures, now) {
                 Some(fatal) => Err(fatal),
                 None => {
-                    if rearm {
-                        shell.restore_theme_query();
-                    }
+                    shell.restore_theme_query();
                     Ok(())
                 }
             };
@@ -1955,6 +2051,11 @@ fn owes_document_write(shell: &Shell, band: &Band) -> bool {
 /// * **Only the opener** (`?2026h ?25l`): no cell moved. The records go back,
 ///   the cleanup vector closes the update, and the tick is a recovered tear
 ///   that the next frame must prove ([`recover_tear`]).
+/// * **Part of the recolour that leads it** ([`commit_recolour`]), with no
+///   reset ahead of it: it scrolls nothing and addresses every cell it writes,
+///   and every one is a cell this session wrote. The records go back, and the
+///   cleanup vector and the same recolour go out in this same call. The rows
+///   behind it never left and are owed as they were.
 /// * **Part of the document**: rows may be in scrollback that nothing can take
 ///   back, which no vector this session could write is known to finish. The
 ///   cleanup vector closes the update, and the session ends -- upstream's
@@ -2014,7 +2115,13 @@ fn commit_primary(
         }
         shell.wiped();
     }
-    let paid = match commit_document(shell, band, &mut assembly, failures, now) {
+    let wiped = assembly.0.len() > BEGIN_FRAME.len();
+    let mut recoloured = assembly.0.len();
+    let staging = commit_recolour(shell, band, &mut assembly, failures, now).and_then(|paid| {
+        recoloured = assembly.0.len();
+        Ok(paid && commit_document(shell, band, &mut assembly, failures, now)?)
+    });
+    let paid = match staging {
         Ok(paid) => paid,
         Err(fatal) => {
             // The session is leaving on a refusal the budget had no room for,
@@ -2169,6 +2276,19 @@ fn commit_primary(
                     })
                     .map(|()| false)
                 }
+                Emit::Partial { delivered, .. } if !wiped && delivered <= lead + recoloured => {
+                    shell.render.request(Reason::Transcript);
+                    recover_tear(emit, failures, now, "recolour", || {
+                        write_cleanup(out)?;
+                        let palette = shell.palette();
+                        let replayed = band.retint_document(out, &palette, &shell.geometry)?;
+                        if matches!(replayed, Retint::Settled(_)) {
+                            shell.retint_paid();
+                        }
+                        Ok(())
+                    })
+                    .map(|()| false)
+                }
                 Emit::Partial { .. } => {
                     // Best effort: the update must not be left open on a
                     // terminal the session is about to give back, and the
@@ -2251,6 +2371,145 @@ fn recover_tear(
     }
 }
 
+/// **The recolour a theme report owes the rows already on the screen, and it
+/// goes first.** It writes no scroll, so it cannot move anything the document's
+/// other writers ([`commit_document`]) are about to address -- and ahead of
+/// them a row that is carried off the top of the screen leaves in the palette
+/// the user has now rather than the one they had. It answers as they do.
+///
+/// Only from the primary plane's update, which is the ordinary tick and the
+/// barrier that pays that plane before a question takes the other one: on the
+/// alternate plane this is never called at all, so the debt waits, and on a
+/// screen no band fits on `commit_frame` returns above it for the reason every
+/// other coordinate does.
+///
+/// Nothing is taken, so nothing is re-armed: the debt is cleared only by a
+/// call that settled it, and a refused one leaves it owed under the same
+/// budget as every other refused write. It is not a frame and does not count
+/// as one -- `failures.succeeded` stays where the frames are.
+fn commit_recolour(
+    shell: &mut Shell,
+    band: &mut Band,
+    out: &mut impl Sink,
+    failures: &mut FrameFailures,
+    now: Instant,
+) -> io::Result<bool> {
+    if !shell.owes_retint() {
+        return Ok(true);
+    }
+    match band.retint_document(out, &shell.palette(), &shell.geometry) {
+        // Settled: the cells were repainted, or the screen already held
+        // them, or this session owns no document row on it.
+        Ok(Retint::Settled(_)) => shell.retint_paid(),
+        // Deferred, and the tick **goes on**. The band cannot describe the
+        // screen yet, so the debt stands -- and the frame below is exactly
+        // what makes the next tick able to answer it, so returning early
+        // here would starve the repair that settles this.
+        Ok(Retint::Deferred) => {}
+        Err(emit) => {
+            return match disposed(emit, failures, now) {
+                Some(fatal) => Err(fatal),
+                None => Ok(false),
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Writes one append under a document `document` rows tall, on a band solved
+/// as `geometry`, and answers how far down the screen the document reaches
+/// then.
+fn write_append(
+    band: &mut Band,
+    out: &mut impl Sink,
+    append: &Append,
+    geometry: &Geometry,
+    document: u32,
+) -> Result<u32, Emit> {
+    let before = geometry.floated(document);
+    let reached = document.saturating_add(u32::try_from(append.scroll).unwrap_or(u32::MAX));
+    let after = geometry.floated(reached);
+    let room = after.band_top().saturating_sub(before.band_top());
+    band.append_floating(
+        out,
+        append.scroll,
+        &append.rows,
+        Recorded {
+            kinds: &append.kinds,
+            redraws: &append.redraws,
+        },
+        &after,
+        room,
+    )?;
+    // **On the screen, not in the transcript.** Under a band that is already
+    // on the bottom row the rows past `room` scrolled the screen, and what
+    // they carried off the top is the terminal's scrollback now: the document
+    // ends on the row above the band, whatever the append's own count says.
+    // Counting those rows as still on it is how a band that later shrinks -- a
+    // question answered, a menu closed -- floats back down by them and leaves
+    // blank rows over the turn's own.
+    let reached = reached.min(u32::from(after.content_bottom));
+    if append.release == 0 {
+        return Ok(reached);
+    }
+    // A block that shrank wrote its old rows blank, and they are the band's
+    // again: the document ends above them.
+    let released = u16::try_from(append.release).unwrap_or(u16::MAX);
+    band.document_released(released);
+    Ok(reached.saturating_sub(u32::from(released)))
+}
+
+/// Writes the open block's next rewrite when it only gives rows back and the
+/// band is about to grow over the document: under a band of the smallest size,
+/// since the one on the screen still sits right below those rows. Anything
+/// else at the front of the queue is left for [`commit_document`]'s own turn.
+fn take_back_before_carry(
+    shell: &mut Shell,
+    band: &mut Band,
+    out: &mut impl Sink,
+) -> Result<(), Emit> {
+    if !band.owes_carry(&shell.geometry) {
+        return Ok(());
+    }
+    let document = shell.document_rows();
+    let Some(small) = layout::solve(shell.geometry.rows, shell.geometry.cols, 1)
+        .map(|small| small.floated(document))
+        .filter(|small| u32::from(small.band_top()) == document.saturating_add(1))
+    else {
+        return Ok(());
+    };
+    loop {
+        // Not asked about an operation that writes nothing, which is done.
+        let mut asked = false;
+        let mut reached = document;
+        let offered = shell.emit_document_front(|append| {
+            asked = true;
+            // As in the loop below, only while the screen holds every row.
+            let held = u32::try_from(append.release).is_ok_and(|rows| rows <= document);
+            if append.release == 0 || append.scroll > 0 || !held {
+                return Landed::None(None);
+            }
+            match write_append(band, out, append, &small, document) {
+                Ok(rows) => {
+                    reached = rows;
+                    Landed::All
+                }
+                Err(emit @ Emit::Partial { .. }) => Landed::Prefix(Some(emit)),
+                Err(emit) => Landed::None(Some(emit)),
+            }
+        });
+        match offered {
+            Some(Ok(())) if !asked => {}
+            Some(Ok(())) => {
+                shell.document_landed(reached);
+                return Ok(());
+            }
+            Some(Err(Some(emit))) => return Err(emit),
+            Some(Err(None)) | None => return Ok(()),
+        }
+    }
+}
+
 /// What the **document** is owed: the rows a growing band pushed up, and the
 /// appends the session has not written yet.
 ///
@@ -2272,46 +2531,13 @@ fn commit_document(
     failures: &mut FrameFailures,
     now: Instant,
 ) -> io::Result<bool> {
-    // **The recolour a theme report owes the rows already on the screen, and
-    // it goes first.** It writes no scroll, so it cannot move anything the two
-    // writers below are about to address -- and ahead of them a row that is
-    // carried off the top of the screen leaves in the palette the user has
-    // now rather than the one they had.
-    //
-    // Only from here, which is the ordinary primary tick and the barrier that
-    // pays the primary plane before a question takes the other one: on the
-    // alternate plane this is never called at all, so the debt waits, and on a
-    // screen no band fits on `commit_frame` returns above it for the reason
-    // every other coordinate does.
-    //
-    // Nothing is taken, so nothing is re-armed: the debt is cleared only by a
-    // call that settled it, and a refused one leaves it owed under the same
-    // budget as every other refused write. It is not a frame and does not count
-    // as one -- `failures.succeeded` stays where the frames are.
-    if shell.owes_retint() {
-        match band.retint_document(out, &shell.palette(), &shell.geometry) {
-            // Settled: the cells were repainted, or the screen already held
-            // them, or this session owns no document row on it.
-            Ok(Retint::Settled(_)) => shell.retint_paid(),
-            // Deferred, and the tick **goes on**. The band cannot describe the
-            // screen yet, so the debt stands -- and the frame below is exactly
-            // what makes the next tick able to answer it, so returning early
-            // here would starve the repair that settles this.
-            Ok(Retint::Deferred) => {}
-            Err(emit) => {
-                return match disposed(emit, failures, now) {
-                    Some(fatal) => Err(fatal),
-                    None => Ok(false),
-                }
-            }
-        }
-    }
     // The tool groups on the screen, collapsed where they stand, before
     // anything moves the rows they are on. The same rules as the recolour
     // above: settled is paid, deferred stands and the tick goes on, refused is
     // still owed.
     if shell.owes_collapse() {
-        match band.collapse_groups(out, &shell.geometry, shell.open_document_rows()) {
+        let mode = shell.palette().mode;
+        match band.collapse_groups(out, &shell.geometry, mode, shell.open_document_rows()) {
             Ok(Collapse::Settled(rows)) => shell.document_collapsed(rows),
             Ok(Collapse::Deferred) => {}
             Err(emit) => {
@@ -2321,6 +2547,15 @@ fn commit_document(
                 }
             }
         }
+    }
+    // Rows the open block gives back go before the carry: a review that opens
+    // takes the row its change had in the tool group, and only then scrolls
+    // the document for what it still needs.
+    if let Err(emit) = take_back_before_carry(shell, band, out) {
+        return match disposed(emit, failures, now) {
+            Some(fatal) => Err(fatal),
+            None => Ok(false),
+        };
     }
     match band.carry_document(out, &shell.geometry) {
         Ok(carried) => shell.document_carried(carried),
@@ -2371,38 +2606,9 @@ fn commit_document(
         if append.takes_back() && u32::try_from(append.release).is_ok_and(|rows| rows > document) {
             return Landed::Kept;
         }
-        let before = geometry.floated(document);
-        let reached = document.saturating_add(u32::try_from(append.scroll).unwrap_or(u32::MAX));
-        let after = geometry.floated(reached);
-        let room = after.band_top().saturating_sub(before.band_top());
-        match band.append_floating(
-            out,
-            append.scroll,
-            &append.rows,
-            Recorded {
-                kinds: &append.kinds,
-                redraws: &append.redraws,
-            },
-            &after,
-            room,
-        ) {
-            Ok(()) => {
-                // **On the screen, not in the transcript.** Under a band that
-                // is already on the bottom row the rows past `room` scrolled
-                // the screen, and what they carried off the top is the
-                // terminal's scrollback now: the document ends on the row
-                // above the band, whatever the append's own count says.
-                // Counting those rows as still on it is how a band that later
-                // shrinks -- a question answered, a menu closed -- floats back
-                // down by them and leaves blank rows over the turn's own.
-                document = reached.min(u32::from(after.content_bottom));
-                // A block that shrank wrote its old rows blank, and they are
-                // the band's again: the document ends above them.
-                if append.release > 0 {
-                    let released = u16::try_from(append.release).unwrap_or(u16::MAX);
-                    document = document.saturating_sub(u32::from(released));
-                    band.document_released(released);
-                }
+        match write_append(band, out, append, &geometry, document) {
+            Ok(reached) => {
+                document = reached;
                 Landed::All
             }
             Err(emit) => {
@@ -2423,6 +2629,22 @@ fn commit_document(
         }
     }
     shell.document_landed(document);
+    // Rows above that have more to say now that their turn is over. After the
+    // appends, which may be what puts it on the screen; under the rules of the
+    // collapse above.
+    if !shell.owes_reword().is_empty() {
+        let mode = shell.palette().mode;
+        match band.reword_rows(out, shell.owes_reword(), mode, &geometry) {
+            Ok(true) => shell.reworded(),
+            Ok(false) => {}
+            Err(emit) => {
+                return match disposed(emit, failures, now) {
+                    Some(fatal) => Err(fatal),
+                    None => Ok(false),
+                }
+            }
+        }
+    }
     // **A scroll is a reason for a frame.** The rows that just landed moved the
     // band's own out from under the coordinates the last frame put them at, so
     // the band is a row above where it belongs until one repaints it. Nothing
@@ -2654,9 +2876,10 @@ fn paint_alternate(
     }
 }
 
-/// Failure disposition for every write except the two recoverable repaints'
-/// `Partial` -- `commit_band`'s primary band and `paint_alternate`'s repaint of
-/// a plane it already owns -- which [`recover_tear`] answers instead.
+/// Failure disposition for every write except the recoverable ones' `Partial`
+/// -- `commit_band`'s primary band, `paint_alternate`'s repaint of a plane it
+/// already owns, a recolour that leads its update and the theme query -- which
+/// [`recover_tear`] answers instead.
 ///
 /// Two roads, and which one a failure takes is settled by one question: is any
 /// byte of that vector already on the terminal?
@@ -4107,14 +4330,14 @@ mod tests {
     const CLOSES: &str = "\u{1b}[?2026l\u{1b}[?25h";
 
     /// `vector` without the window title a frame writes **ahead of** its
-    /// update (`OSC 2 ; … BEL`, upstream's position: a write of its own
+    /// update (`OSC 0 ; … ST`, upstream's position: a write of its own
     /// between two frames, `syncTerminalTitleWith`,
     /// `app_session_runtime.zig:3608-3629`) -- and the vector unchanged when it
     /// has none.
     fn untitled(vector: &str) -> &str {
-        if let Some(rest) = vector.strip_prefix("\u{1b}]2;") {
-            if let Some(end) = rest.find('\u{7}') {
-                return &rest[end + 1..];
+        if let Some(rest) = vector.strip_prefix("\u{1b}]0;") {
+            if let Some(end) = rest.find("\u{1b}\\") {
+                return &rest[end + 2..];
             }
         }
         vector
@@ -4298,7 +4521,8 @@ mod tests {
     #[test]
     fn every_rewrite_of_a_tool_group_lands_in_the_update_that_paints_the_band_under_it() {
         // The group is the document block written more than once: each call
-        // that starts or ends rewrites its rows where they stand.
+        // that starts rewrites its rows where they stand, and what it came to
+        // changes nothing on a row of reads.
         let mut shell = floating();
         let mut band = Band::new();
         shell.start_turn();
@@ -4309,11 +4533,11 @@ mod tests {
             let path = format!("file-{call}.txt");
             for event in a_call(&format!("call-{call}"), &path) {
                 shell.apply(event);
-                assert!(shell.owes_document(), "call {call} changed nothing");
-                let vectors = vectors_of(&mut shell, &mut band);
-                assert_eq!(vectors.len(), 1, "call {call}: {vectors:?}");
-                one_update(&vectors[0], &path, shell.geometry.band_top());
             }
+            assert!(shell.owes_document(), "call {call} changed nothing");
+            let vectors = vectors_of(&mut shell, &mut band);
+            assert_eq!(vectors.len(), 1, "call {call}: {vectors:?}");
+            one_update(&vectors[0], &path, shell.geometry.band_top());
         }
     }
 
@@ -4498,6 +4722,7 @@ mod tests {
                 detail: String::new(),
                 outcome: crate::tools::Outcome::Finished,
                 changes: None,
+                file: None,
             },
         ]
     }
@@ -4520,19 +4745,17 @@ mod tests {
             shell.flush_paced();
             let _ = committed(&mut shell, &mut band);
             for call in 0..calls {
-                for event in a_call(&format!("call-{call}"), &format!("file-{call}.txt")) {
-                    shell.apply(event);
-                    // Every event of a call changes the block, so each one is
-                    // a write this tick has to make -- not a no-op that would
-                    // pass for the wrong reason.
-                    assert!(shell.owes_document(), "call {call} changed nothing");
-                    let written = committed(&mut shell, &mut band);
-                    assert!(
-                        !shell.owes_document(),
-                        "a rewrite of the group was refused at call {call} \
-                         (floating: {floating_band}): {written:?}"
-                    );
-                }
+                // One that failed keeps a row of its own, so the group grows
+                // by a row each time -- a write this tick has to make, not a
+                // no-op that would pass for the wrong reason.
+                a_command_failed(&mut shell, &format!("call-{call}"), &format!("make {call}"));
+                assert!(shell.owes_document(), "call {call} changed nothing");
+                let written = committed(&mut shell, &mut band);
+                assert!(
+                    !shell.owes_document(),
+                    "a rewrite of the group was refused at call {call} \
+                     (floating: {floating_band}): {written:?}"
+                );
             }
             shell.apply(UiEvent::Delta("Done.".to_string()));
             shell.apply(UiEvent::TurnEnded { failure: None });
@@ -4566,12 +4789,13 @@ mod tests {
         {
             shell.apply(event);
         }
+        a_command_ran(&mut shell, "call-3", "ls");
         shell.apply(UiEvent::Delta("Read both.\n".to_string()));
         shell.apply(UiEvent::TurnEnded { failure: None });
         shell.flush_paced();
         shell.settle_band(now);
         let painted = committed(&mut shell, &mut band);
-        assert!(painted.contains("Read b.txt"), "{painted:?}");
+        assert!(painted.contains("Read a.txt, b.txt"), "{painted:?}");
         let before = shell.document_rows();
 
         shell.route_bytes(b"/settings\r");
@@ -4630,9 +4854,10 @@ mod tests {
         {
             shell.apply(event);
         }
+        a_command_ran(&mut shell, "call-3", "ls");
         shell.settle_band(now);
         committed(&mut shell, &mut band);
-        // The header, two calls and the group's blank row end the document.
+        // The header, two rows and the group's blank row end the document.
         let header = u16::try_from(shell.document_rows()).expect("a short document") - 3;
         let before = shell.document_rows();
 
@@ -4785,7 +5010,7 @@ mod tests {
         let written = committed(&mut shell, &mut band);
         let (document, _) = parts(&written, &band);
         assert!(
-            document.contains("1 tool call"),
+            document.contains("Reading notes.txt"),
             "the group was not written before the band: {written:?}"
         );
         // An append writes each row on the row above the band and scrolls the
@@ -5059,6 +5284,9 @@ mod tests {
             provider: None,
             unauthenticated: None,
             model_replaced: false,
+            moved: None,
+            cut: false,
+            context_used: None,
             next_image: 1,
         }
     }
@@ -5107,7 +5335,7 @@ mod tests {
             "the reset is not the first thing the update does: {text:?}"
         );
         assert!(
-            text.starts_with("\u{1b}]2;first question alpha\u{7}"),
+            text.starts_with("\u{1b}]0;first question alpha\u{1b}\\"),
             "{text:?}"
         );
         assert!(text.ends_with(CLOSES), "{text:?}");
@@ -5846,6 +6074,36 @@ mod tests {
     }
 
     #[test]
+    fn the_modes_are_set_again_every_thirty_seconds_and_never_inside_a_paste() {
+        let mut shell = shell();
+        let mut out = Vec::new();
+        let mut failures = FrameFailures::default();
+        let start = Instant::now();
+        let mut due = start + REARM;
+        let mut turn = |shell: &mut Shell, now: Instant| {
+            out.clear();
+            rearm_modes(shell, &mut out, &mut failures, now, &mut due).expect("a re-arm");
+            (
+                String::from_utf8(out.clone()).expect("ascii"),
+                shell.take_theme_query(),
+            )
+        };
+        let nothing = (String::new(), false);
+        let armed = ("\u{1b}[?2004h\u{1b}[?2031h".to_string(), true);
+        let late = start + REARM - Duration::from_millis(1);
+        assert_eq!(turn(&mut shell, late), nothing);
+        assert_eq!(turn(&mut shell, start + REARM), armed);
+        assert_eq!(turn(&mut shell, start + REARM + TICK), nothing);
+        // A paste holds it, and its end lets it go.
+        let next = start + REARM * 2;
+        shell.route_read(b"\x1b[200~pasted");
+        assert_eq!(turn(&mut shell, next), nothing);
+        shell.route_read(b"\x1b[201~");
+        shell.end_delivery();
+        assert_eq!(turn(&mut shell, next + TICK), armed);
+    }
+
+    #[test]
     fn a_theme_query_reaches_a_screen_no_band_fits_on() {
         // The state a resync is worth the most in, and the one every write
         // below it refuses to make: on a screen the band cannot be painted on,
@@ -5992,31 +6250,153 @@ mod tests {
     }
 
     #[test]
-    fn a_partial_theme_query_ends_the_session_and_is_not_rearmed() {
-        // The sibling that does not resume. A terminal that took part of the
-        // vector holds a fragment of an escape sequence, and offering the whole
-        // thing again would put that fragment on the screen twice; `disposed`
-        // ends the session on it, and re-arming would be a flag nobody reads.
+    fn a_torn_theme_query_is_ended_and_asked_once_more_and_the_session_goes_on() {
+        // A prefix of the query asked nothing, and it moves no cell: the `CAN`
+        // that leads the cleanup ends the sequence the terminal was left in,
+        // and the same query is a first question rather than a second.
         let mut shell = shell();
         let mut band = Band::new();
         let mut failures = FrameFailures::default();
-        let mut out = HalfDeaf::taking(3);
+        let start = Instant::now();
+        let _ = vectors_of(&mut shell, &mut band);
+        let torn = |delivered| {
+            Err(Emit::Partial {
+                delivered,
+                cause: io::Error::new(io::ErrorKind::WouldBlock, "full"),
+            })
+        };
+        let mut out = ScriptedSink::new([torn(3)]);
 
         shell.resync_theme();
-        let err = commit_frame(
+        let frame =
+            |shell: &mut Shell, band: &mut Band, out: &mut ScriptedSink, failures: &mut _, now| {
+                commit_frame(shell, band, out, failures, now, Reconciled)
+            };
+        frame(&mut shell, &mut band, &mut out, &mut failures, start)
+            .expect("a torn query does not end the session");
+        assert_eq!(
+            out.calls,
+            [
+                THEME_QUERY.as_bytes(),
+                super::super::check::RECOVERY_CLEANUP.as_bytes(),
+                THEME_QUERY.as_bytes(),
+            ],
+            "the query, the cleanup, the query again"
+        );
+        assert!(
+            !shell.take_theme_query(),
+            "the answered question is still owed"
+        );
+        assert!(failures.pending_recovery, "the tear was not counted as one");
+
+        // The cleanup showed the caret, so a frame is owed and is a real one.
+        frame(&mut shell, &mut band, &mut out, &mut failures, at(start, 8)).expect("the frame");
+        let next = String::from_utf8_lossy(&out.calls[3]).into_owned();
+        assert!(
+            next.starts_with(OPENS) && next.ends_with(CLOSES),
+            "{next:?}"
+        );
+        assert!(!failures.pending_recovery && failures.first.is_none());
+
+        // Asked again once: a terminal that tears that too is not answering.
+        shell.resync_theme();
+        let mut out = ScriptedSink::new([torn(3), Ok(()), torn(5)]);
+        let err = frame(
             &mut shell,
             &mut band,
             &mut out,
             &mut failures,
-            Instant::now(),
-            Reconciled,
+            at(start, 16),
         )
-        .expect_err("a query the terminal took part of ends the session");
-        assert!(err.to_string().contains('3'), "{err}");
-        assert!(
-            !shell.take_theme_query(),
-            "a partial query left the intent armed as if nothing had reached the terminal"
-        );
+        .expect_err("the second tear ends the session");
+        assert_eq!(out.calls.len(), 3, "{:?}", out.calls);
+        assert!(err.to_string().contains("a torn theme query"), "{err}");
+    }
+
+    #[test]
+    fn a_recolour_torn_inside_an_update_is_replayed_and_the_rows_after_it_still_scroll_once() {
+        // The recolour leads the update, addresses every cell by its row and
+        // column and scrolls nothing, so what the terminal has of it is some of
+        // the same cells: written again whole, they are the ones that were
+        // meant. The row behind it never left.
+        let now = Instant::now();
+        let torn_at = |place: fn(&str) -> usize| {
+            let mut shell = shell();
+            let mut band = Band::new();
+            let mut failures = FrameFailures::default();
+            a_document_on_the_screen(&mut shell, &mut band, &mut screen(), &mut failures, now);
+            shell.route_bytes(WENT_LIGHT);
+            shell.write_transcript("a row behind it\n");
+            struct Tears(fn(&str) -> usize, Vec<String>);
+            impl Sink for Tears {
+                fn emit(&mut self, bytes: &[u8]) -> Result<(), Emit> {
+                    self.1.push(String::from_utf8_lossy(bytes).into_owned());
+                    if self.1.len() > 1 {
+                        return Ok(());
+                    }
+                    Err(Emit::Partial {
+                        delivered: (self.0)(&self.1[0]),
+                        cause: io::Error::new(io::ErrorKind::WouldBlock, "full"),
+                    })
+                }
+            }
+            let mut out = Tears(place, Vec::new());
+            let ended = commit_frame(
+                &mut shell,
+                &mut band,
+                &mut out,
+                &mut failures,
+                now,
+                Reconciled,
+            );
+            (ended, out, shell, band, failures)
+        };
+        let recoloured = format!("{NOTICE_LIGHT} read_file ok");
+
+        // In the middle of its first escape sequence, and of its text.
+        let places: [fn(&str) -> usize; 2] = [
+            |update| update.find(OPENS).expect("the opener") + OPENS.len() + 3,
+            |update| update.find("read_file ok").expect("the recolour") + 4,
+        ];
+        for place in places {
+            let (ended, mut out, mut shell, mut band, mut failures) = torn_at(place);
+            ended.expect("a torn recolour does not end the session");
+            assert_eq!(out.1.len(), 3, "{:?}", out.1);
+            assert!(out.1[0].contains("a row behind it"), "{:?}", out.1[0]);
+            assert_eq!(out.1[1], super::super::check::RECOVERY_CLEANUP);
+            assert!(
+                out.1[2].contains(&recoloured) && !out.1[2].contains("a row behind it"),
+                "the replay is not the recolour alone: {:?}",
+                out.1[2]
+            );
+            assert!(
+                !out.1[2].contains('\n'),
+                "a replay scrolled: {:?}",
+                out.1[2]
+            );
+            assert!(!shell.owes_retint() && shell.owes_document());
+            assert!(failures.pending_recovery, "the tear was not counted as one");
+
+            commit_frame(
+                &mut shell,
+                &mut band,
+                &mut out,
+                &mut failures,
+                at(now, 8),
+                Reconciled,
+            )
+            .expect("the rows behind it");
+            assert_eq!(out.1.len(), 4, "{:?}", out.1);
+            assert_eq!(out.1[3].matches("a row behind it").count(), 1);
+            assert!(!out.1[3].contains(&recoloured), "{:?}", out.1[3]);
+            assert!(!shell.owes_document() && !failures.pending_recovery);
+        }
+
+        // One byte into the row, and some of it may be in the scrollback.
+        let (ended, out, ..) =
+            torn_at(|update| update.find("a row behind it").expect("the row") + 1);
+        ended.expect_err("a torn row ends the session");
+        assert_eq!(out.1.len(), 2, "{:?}", out.1);
     }
 
     #[test]
@@ -6520,6 +6900,7 @@ mod tests {
                         detail: String::new(),
                         outcome: crate::tools::Outcome::Finished,
                         changes: None,
+                        file: None,
                     },
                 ] {
                     shell.apply(event.made_inert());
@@ -6594,6 +6975,7 @@ mod tests {
                     detail: String::new(),
                     outcome: crate::tools::Outcome::Finished,
                     changes: None,
+                    file: None,
                 }
                 .made_inert(),
             );
@@ -6629,7 +7011,7 @@ mod tests {
             tool: "terminal".to_string(),
             shown: crate::tools::terminal::TERMINAL.shown(&serde_json::json!({
                 "action": "exec",
-                "command": "echo \"hi\" 42 | grep hi # note",
+                "command": "echo \"hi\" 42 # note",
             })),
         });
         shell.apply(UiEvent::ToolResult {
@@ -6639,6 +7021,7 @@ mod tests {
             detail: String::new(),
             outcome: crate::tools::Outcome::Exited(0),
             changes: None,
+            file: None,
         });
         shell.apply(UiEvent::Delta("Done with it.\n".to_string()));
         shell.apply(UiEvent::TurnEnded { failure: None });
@@ -6664,13 +7047,13 @@ mod tests {
         a_turn_under_way(&mut shell, &mut band, &mut out, &mut failures, now);
         a_command_then_an_answer(&mut shell);
         let landed = tick(&mut shell, &mut band, &mut out, &mut failures, now);
-        assert_eq!(fg_of(&landed, "\u{2514} Ran "), Some(245), "{landed:?}");
+        assert_eq!(fg_of(&landed, "Ran "), Some(245), "{landed:?}");
         assert_eq!(fg_of(&landed, "\"hi"), Some(250), "{landed:?}");
         assert_eq!(fg_of(&landed, "# note"), Some(245), "{landed:?}");
 
         shell.route_bytes(WENT_LIGHT);
         let light = tick(&mut shell, &mut band, &mut out, &mut failures, now);
-        assert_eq!(fg_of(&light, "\u{2514} Ran "), Some(241), "{light:?}");
+        assert_eq!(fg_of(&light, "Ran "), Some(241), "{light:?}");
         assert_eq!(fg_of(&light, "\"hi"), Some(241), "{light:?}");
         assert_eq!(
             fg_of(&light, "# note"),
@@ -6681,7 +7064,7 @@ mod tests {
 
         shell.route_bytes(WENT_DARK);
         let back = tick(&mut shell, &mut band, &mut out, &mut failures, now);
-        assert_eq!(fg_of(&back, "\u{2514} Ran "), Some(245), "{back:?}");
+        assert_eq!(fg_of(&back, "Ran "), Some(245), "{back:?}");
         assert_eq!(
             fg_of(&back, "\"hi"),
             Some(250),
@@ -6689,6 +7072,155 @@ mod tests {
              not given the dark string grey upstream projects it in: {back:?}"
         );
         assert_eq!(fg_of(&back, "# note"), Some(245), "{back:?}");
+    }
+
+    #[test]
+    fn a_turns_last_failure_says_why_where_it_stands_once_the_turn_has_ended() {
+        // `fx-search-roots-40x120-live`: the reason is for the person once no
+        // other call followed, and by then the answer is under the row.
+        let fails = |id: &str, path: &str| {
+            let [start, _] = a_call(id, path);
+            [
+                start,
+                UiEvent::ToolResult {
+                    call_id: id.to_string(),
+                    tool: "read_file".to_string(),
+                    ok: false,
+                    detail: format!("Path not found: {path}"),
+                    outcome: crate::tools::Outcome::Finished,
+                    changes: None,
+                    file: None,
+                },
+            ]
+        };
+        let row = "\u{25cf} Couldn't read gone.txt";
+        for another_call in [false, true] {
+            let mut shell = shell();
+            let mut band = Band::new();
+            let mut failures = FrameFailures::default();
+            let mut out = screen();
+            let now = Instant::now();
+            a_turn_under_way(&mut shell, &mut band, &mut out, &mut failures, now);
+            for event in fails("1", "gone.txt") {
+                shell.apply(event);
+            }
+            shell.apply(UiEvent::Delta("It is not there.\n\n".to_string()));
+            shell.flush_paced();
+            tick(&mut shell, &mut band, &mut out, &mut failures, now);
+            assert_eq!(row_on_screen(&band, row).as_deref(), Some(row));
+            if another_call {
+                a_command_ran(&mut shell, "2", "ls");
+            }
+            shell.apply(UiEvent::TurnEnded { failure: None });
+            shell.flush_paced();
+            tick(&mut shell, &mut band, &mut out, &mut failures, now);
+            assert!(shell.owes_reword().is_empty(), "the row is still owed");
+            let wanted = match another_call {
+                true => row.to_string(),
+                false => format!("{row} \u{b7} Path not found: gone.txt"),
+            };
+            assert_eq!(row_on_screen(&band, row), Some(wanted));
+            // And it is a row like any other: a theme report draws it again.
+            if !another_call {
+                shell.route_bytes(WENT_LIGHT);
+                tick(&mut shell, &mut band, &mut out, &mut failures, now);
+                assert_eq!(on_screen(&band, row, "Path not found"), Some(247));
+            }
+        }
+    }
+
+    #[test]
+    fn a_review_takes_the_rows_its_changes_group_gave_up_before_it_scrolls_the_document() {
+        // `fx-toolgroup-24x120-edit-ask` and `-again-ask`: the change's own row
+        // goes when its review opens, and the group with it when it had no
+        // other, and the review ends on the screen's last row. Scrolled for
+        // the taller group, the document lost those rows and left them blank
+        // under the review.
+        for beside_a_read in [true, false] {
+            let mut shell = shell();
+            let mut band = Band::new();
+            let mut failures = FrameFailures::default();
+            let mut out = screen();
+            let now = Instant::now();
+            a_turn_under_way(&mut shell, &mut band, &mut out, &mut failures, now);
+            let text = "one\n\ntwo\n\nthree\n\nfour\n\n";
+            shell.apply(UiEvent::Delta(text.to_string()));
+            shell.flush_paced();
+            if beside_a_read {
+                for event in a_call("1", "a.txt") {
+                    shell.apply(event);
+                }
+            }
+            shell.apply(UiEvent::ToolWritten {
+                call_id: "2".to_string(),
+                shown: crate::tools::mutate::EDIT_FILE.shown(&serde_json::json!({
+                    "path": "notes.txt",
+                    "old_string": "a",
+                    "new_string": "b",
+                })),
+            });
+            tick(&mut shell, &mut band, &mut out, &mut failures, now);
+            let writing = match beside_a_read {
+                true => "\u{2514} Writing an edit for notes.txt",
+                false => "\u{25cf} Writing an edit for notes.txt",
+            };
+            assert!(row_on_screen(&band, writing).is_some());
+            shell.apply(asked_inline());
+            tick(&mut shell, &mut band, &mut out, &mut failures, now);
+            assert!(row_on_screen(&band, writing).is_none());
+            assert_eq!(
+                row_on_screen(&band, "\u{25cf} Read a.txt").is_some(),
+                beside_a_read
+            );
+            let grid = band.shadow();
+            let row = |line: u16| -> String {
+                (1..=grid.cols())
+                    .filter_map(|column| match grid.cell(line, column) {
+                        Some(super::super::grid::Cell::Lead { grapheme, .. }) => {
+                            Some(grapheme.clone())
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            };
+            let last = (1..=grid.rows()).rev().find(|&line| !row(line).is_empty());
+            assert_eq!(last, Some(grid.rows()), "beside a read: {beside_a_read}");
+            assert!(row(grid.rows()).contains("esc cancel"));
+        }
+    }
+
+    #[test]
+    fn collapsing_a_group_on_the_screen_gives_its_header_the_words_of_the_rows_it_lost() {
+        // `fx-settings-collapse-40x120-collapse-on`: `Read a.txt, b.txt` reads
+        // `Read files`.
+        let mut shell = shell_of(40, 120);
+        shell.document_landed(0);
+        let mut band = Band::new();
+        let now = Instant::now();
+        shell.route_bytes(b"look\r");
+        committed(&mut shell, &mut band);
+        shell.start_turn();
+        for event in a_call("call-1", "a.txt")
+            .into_iter()
+            .chain(a_call("call-2", "b.txt"))
+        {
+            shell.apply(event);
+        }
+        shell.apply(UiEvent::Delta("Read both.\n".to_string()));
+        shell.apply(UiEvent::TurnEnded { failure: None });
+        shell.flush_paced();
+        shell.settle_band(now);
+        committed(&mut shell, &mut band);
+        assert!(row_on_screen(&band, "\u{25cf} Read a.txt, b.txt").is_some());
+        shell.route_bytes(b"/settings\r");
+        committed(&mut shell, &mut band);
+        shell.route_bytes(b"\x1b[B\x1b[B\x1b[B\x1b[B\x1b[C");
+        committed(&mut shell, &mut band);
+        assert_eq!(
+            row_on_screen(&band, "\u{25cf} Read").as_deref(),
+            Some("\u{25cf} Read files")
+        );
+        assert!(!shell.owes_collapse());
     }
 
     #[test]
@@ -6707,13 +7239,13 @@ mod tests {
         tick(&mut shell, &mut band, &mut out, &mut failures, now);
         a_command_then_an_answer(&mut shell);
         let landed = tick(&mut shell, &mut band, &mut out, &mut failures, now);
-        assert_eq!(fg_of(&landed, "\u{2514} Ran "), Some(241), "{landed:?}");
+        assert_eq!(fg_of(&landed, "Ran "), Some(241), "{landed:?}");
         assert_eq!(fg_of(&landed, "\"hi"), Some(241), "{landed:?}");
         assert_eq!(fg_of(&landed, "# note"), Some(243), "{landed:?}");
 
         shell.route_bytes(WENT_DARK);
         let dark = tick(&mut shell, &mut band, &mut out, &mut failures, now);
-        assert_eq!(fg_of(&dark, "\u{2514} Ran "), Some(245), "{dark:?}");
+        assert_eq!(fg_of(&dark, "Ran "), Some(245), "{dark:?}");
         assert_eq!(
             fg_of(&dark, "\"hi"),
             Some(250),
@@ -6723,7 +7255,7 @@ mod tests {
 
         shell.route_bytes(WENT_LIGHT);
         let again = tick(&mut shell, &mut band, &mut out, &mut failures, now);
-        assert_eq!(fg_of(&again, "\u{2514} Ran "), Some(241), "{again:?}");
+        assert_eq!(fg_of(&again, "Ran "), Some(241), "{again:?}");
         assert_eq!(fg_of(&again, "\"hi"), Some(241), "{again:?}");
         assert_eq!(
             fg_of(&again, "# note"),
@@ -6741,7 +7273,7 @@ mod tests {
             tool: "terminal".to_string(),
             shown: crate::tools::terminal::TERMINAL.shown(&serde_json::json!({
                 "action": "exec",
-                "command": "echo \"hi\" 42 | grep hi # note",
+                "command": "echo \"hi\" 42 # note",
             })),
         });
     }
@@ -6762,37 +7294,26 @@ mod tests {
         a_turn_under_way(&mut shell, &mut band, &mut out, &mut failures, now);
         a_command_running(&mut shell);
         let landed = tick(&mut shell, &mut band, &mut out, &mut failures, now);
-        assert_eq!(fg_of(&landed, "\u{2514} Running "), Some(245), "{landed:?}");
+        assert_eq!(fg_of(&landed, "Running "), Some(245), "{landed:?}");
 
         shell.route_bytes(WENT_LIGHT);
         let light = tick(&mut shell, &mut band, &mut out, &mut failures, now);
-        assert_eq!(fg_of(&light, "\u{2514} Running "), Some(241), "{light:?}");
+        assert_eq!(fg_of(&light, "Running "), Some(241), "{light:?}");
         assert_eq!(fg_of(&light, "# note"), Some(243), "{light:?}");
 
         shell.route_bytes(WENT_DARK);
         let dark = tick(&mut shell, &mut band, &mut out, &mut failures, now);
         assert_eq!(fg_of(&dark, "\"hi"), Some(250), "{dark:?}");
 
-        shell.apply(UiEvent::ToolResult {
-            call_id: "1".to_string(),
-            tool: "terminal".to_string(),
-            ok: true,
-            detail: String::new(),
-            outcome: crate::tools::Outcome::Exited(0),
-            changes: None,
-        });
+        the_command_fails(&mut shell);
         let settled = tick(&mut shell, &mut band, &mut out, &mut failures, now);
-        assert_eq!(fg_of(&settled, "\u{2514} Ran "), Some(245), "{settled:?}");
+        assert_eq!(fg_of(&settled, "Exited 3 "), Some(245), "{settled:?}");
         assert_eq!(fg_of(&settled, "\"hi"), Some(250), "{settled:?}");
 
         shell.route_bytes(WENT_LIGHT);
         let again = tick(&mut shell, &mut band, &mut out, &mut failures, now);
-        assert_eq!(fg_of(&again, "\u{2514} Ran "), Some(241), "{again:?}");
+        assert_eq!(fg_of(&again, "Exited 3 "), Some(241), "{again:?}");
         assert_eq!(fg_of(&again, "# note"), Some(243), "{again:?}");
-        // The header said the same before the result as after it, so the
-        // rewrite kept the row on the screen rather than placing it again --
-        // and it is still a row drawn again.
-        assert_eq!(fg_of(&again, "1 tool call"), Some(241), "{again:?}");
     }
 
     #[test]
@@ -6812,7 +7333,7 @@ mod tests {
         shell.route_bytes(WENT_LIGHT);
         let landed = tick(&mut shell, &mut band, &mut out, &mut failures, now);
         assert_eq!(
-            fg_of(&landed, "\u{2514} Running "),
+            fg_of(&landed, "Running "),
             Some(241),
             "the group landed in the palette it was queued in: {landed:?}"
         );
@@ -6821,22 +7342,36 @@ mod tests {
         // And it is a row drawn again like any other: back to dark.
         shell.route_bytes(WENT_DARK);
         let dark = tick(&mut shell, &mut band, &mut out, &mut failures, now);
-        assert_eq!(fg_of(&dark, "\u{2514} Running "), Some(245), "{dark:?}");
+        assert_eq!(fg_of(&dark, "Running "), Some(245), "{dark:?}");
         assert_eq!(fg_of(&dark, "\"hi"), Some(250), "{dark:?}");
     }
 
-    /// [`a_command_running`], then a notice written under its open group and
-    /// the turn's end stopping the command -- each a block of the group's,
-    /// queued and none of them drained: the group's rows, the notice under
-    /// them, and the call's own `▪ Cancelled` line.
+    /// A file change that has not returned: stopped, the line under its group
+    /// names it.
+    fn a_change_running(shell: &mut Fixture) {
+        shell.apply(UiEvent::ToolStart {
+            call_id: "1".to_string(),
+            tool: "edit_file".to_string(),
+            shown: crate::tools::mutate::EDIT_FILE.shown(&serde_json::json!({
+                "path": "notes.txt",
+                "old_string": "a",
+                "new_string": "b",
+            })),
+        });
+    }
+
+    /// [`a_change_running`], then a notice written under its open group and
+    /// the turn's end stopping the change -- each a block of the group's,
+    /// queued and none of them drained: the group's row, the notice under
+    /// it, and the group's own `▪ Cancelled` line.
     fn a_stopped_group_and_a_notice_queued(shell: &mut Fixture) {
-        a_command_running(shell);
+        a_change_running(shell);
         a_notice_a_card_and_the_stop_queued(shell);
     }
 
-    /// The writes under a group whose command is running: a notice, a card
+    /// The writes under a group whose call is running: a notice, a card
     /// (what the user said at an approval, `Trailed::Card`) and the turn's
-    /// end stopping the command, queued and not drained.
+    /// end stopping the call, queued and not drained.
     fn a_notice_a_card_and_the_stop_queued(shell: &mut Fixture) {
         shell.apply(UiEvent::Notice(super::super::notice::Notice::warning(
             "tool",
@@ -6893,19 +7428,17 @@ mod tests {
     }
 
     /// What the screen holds of a stopped group and what was written under it
-    /// ([`a_stopped_group_and_a_notice_queued`]): the group's call row, the
-    /// stopped call's mark, its `Cancelled`, its argument, its string and its
-    /// comment, the notice's label and body, and the card's rail -- its text
-    /// is bold in no colour, which no report moves.
-    fn stopped_and_notice(band: &Band) -> [Option<u8>; 9] {
+    /// ([`a_stopped_group_and_a_notice_queued`]): the group's row, the mark of
+    /// the line under it, its `Cancelled` and the file it names, the notice's
+    /// label and body, and the card's rail -- its text is bold in no colour,
+    /// which no report moves.
+    fn stopped_and_notice(band: &Band) -> [Option<u8>; 7] {
         let line = "\u{25aa} Cancelled";
         [
-            on_screen(band, "\u{2514} Cancelled ", "\u{2514}"),
+            on_screen(band, "\u{25cf} Cancelled ", "Cancelled"),
             on_screen(band, line, "\u{25aa}"),
             on_screen(band, line, "Cancelled"),
-            on_screen(band, line, " 42 "),
-            on_screen(band, line, "\"hi"),
-            on_screen(band, line, "# note"),
+            on_screen(band, line, "notes.txt"),
             on_screen(band, "! tool:", "tool:"),
             on_screen(band, "! tool:", "read_file ok"),
             on_screen(band, "\u{2503} keep the header", "\u{2503}"),
@@ -6915,10 +7448,10 @@ mod tests {
     /// Dark to light: what [`stopped_and_notice`] reads once a block queued
     /// dark has landed light -- fx's token table for the stopped line (dark
     /// 245 is light 247), the notice's and the rail's own greys.
-    const STOPPED_LIGHT: [u8; 9] = [241, 238, 235, 247, 241, 247, 238, 241, 235];
-    /// Light to dark: the stopped line drawn light keeps its argument's 245
-    /// and its comment's 243, which are in no pair of upstream's table.
-    const STOPPED_DARK: [u8; 9] = [245, 252, 255, 245, 250, 243, 252, 250, 255];
+    const STOPPED_LIGHT: [u8; 7] = [241, 238, 235, 247, 238, 241, 235];
+    /// Light to dark: the stopped line drawn light keeps its name's 245, which
+    /// is in no pair of upstream's table.
+    const STOPPED_DARK: [u8; 7] = [245, 252, 255, 245, 252, 250, 255];
 
     #[test]
     fn a_stopped_call_and_a_notice_queued_before_a_report_land_in_the_palette_the_report_set() {
@@ -6948,15 +7481,15 @@ mod tests {
         assert_eq!(
             stopped_and_notice(&band),
             STOPPED_LIGHT.map(Some),
-            "row, mark, Cancelled, argument, string, comment, label, notice, rail: {light:?}"
+            "row, mark, Cancelled, name, label, notice, rail: {light:?}"
         );
     }
 
     #[test]
     fn a_stopped_call_and_a_notice_queued_light_land_in_the_dark_palette_the_report_set() {
         // [`a_stopped_call_and_a_notice_queued_before_a_report_land_in_the_palette_the_report_set`],
-        // light to dark: the stopped line drawn light keeps its argument's 245
-        // and its comment's 243, which are in no pair of upstream's table.
+        // light to dark: the stopped line drawn light keeps its name's 245,
+        // which is in no pair of upstream's table.
         let mut other = shell();
         let mut band = Band::new();
         let mut failures = FrameFailures::default();
@@ -6971,19 +7504,21 @@ mod tests {
         assert_eq!(
             stopped_and_notice(&band),
             STOPPED_DARK.map(Some),
-            "row, mark, Cancelled, argument, string, comment, label, notice, rail: {dark:?}"
+            "row, mark, Cancelled, name, label, notice, rail: {dark:?}"
         );
     }
 
-    /// The call [`a_command_running`] started, returned.
-    fn the_command_returns(shell: &mut Fixture) {
+    /// The call [`a_command_running`] started, returned with a status its row
+    /// says at once.
+    fn the_command_fails(shell: &mut Fixture) {
         shell.apply(UiEvent::ToolResult {
             call_id: "1".to_string(),
             tool: "terminal".to_string(),
             ok: true,
             detail: String::new(),
-            outcome: crate::tools::Outcome::Exited(0),
+            outcome: crate::tools::Outcome::Exited(3),
             changes: None,
+            file: None,
         });
     }
 
@@ -7023,22 +7558,22 @@ mod tests {
         a_turn_under_way(&mut shell, &mut band, &mut out, &mut failures, now);
         a_command_running(&mut shell);
         tick(&mut shell, &mut band, &mut out, &mut failures, now);
-        the_command_returns(&mut shell);
+        the_command_fails(&mut shell);
         shell.route_bytes(WENT_LIGHT);
-        assert!(matches!(shell.resize(24, 30), Resize::Repaint(_)));
-        band.invalidate(24, 30);
+        assert!(matches!(shell.resize(24, 26), Resize::Repaint(_)));
+        band.invalidate(24, 26);
         shell.damage_told();
         tick(&mut shell, &mut band, &mut out, &mut failures, now);
-        let cut = row_on_screen(&band, "\u{2514} Ran ").expect("the call row");
+        let cut = row_on_screen(&band, "\u{25cf} Exited 3 ").expect("the call row");
         assert!(cut.ends_with('\u{2026}'), "the row was not cut: {cut:?}");
-        assert_eq!(on_screen(&band, "\u{2514} Ran ", "\u{2514}"), Some(241));
-        assert_eq!(on_screen(&band, "\u{2514} Ran ", "\"hi"), Some(241));
+        assert_eq!(on_screen(&band, "\u{25cf} Exited 3 ", "Exited"), Some(241));
+        assert_eq!(on_screen(&band, "\u{25cf} Exited 3 ", "\"hi"), Some(241));
 
         shell.route_bytes(WENT_DARK);
         tick(&mut shell, &mut band, &mut out, &mut failures, now);
-        assert_eq!(row_on_screen(&band, "\u{2514} Ran "), Some(cut));
-        assert_eq!(on_screen(&band, "\u{2514} Ran ", "\u{2514}"), Some(245));
-        assert_eq!(on_screen(&band, "\u{2514} Ran ", "\"hi"), Some(250));
+        assert_eq!(row_on_screen(&band, "\u{25cf} Exited 3 "), Some(cut));
+        assert_eq!(on_screen(&band, "\u{25cf} Exited 3 ", "Exited"), Some(245));
+        assert_eq!(on_screen(&band, "\u{25cf} Exited 3 ", "\"hi"), Some(250));
     }
 
     #[test]
@@ -7056,22 +7591,23 @@ mod tests {
         a_command_then_an_answer(&mut shell);
         shell.route_bytes(WENT_LIGHT);
         tick(&mut shell, &mut band, &mut out, &mut failures, now);
-        assert_eq!(on_screen(&band, "\u{25cf} ", "1 tool call"), Some(241));
-        assert_eq!(on_screen(&band, "\u{2514} Ran ", "\"hi"), Some(241));
-        assert_eq!(on_screen(&band, "\u{2514} Ran ", "# note"), Some(243));
+        assert_eq!(on_screen(&band, "\u{25cf} Ran ", "Ran"), Some(241));
+        assert_eq!(on_screen(&band, "\u{25cf} Ran ", "\"hi"), Some(241));
+        assert_eq!(on_screen(&band, "\u{25cf} Ran ", "# note"), Some(243));
         shell.route_bytes(WENT_DARK);
         tick(&mut shell, &mut band, &mut out, &mut failures, now);
-        assert_eq!(on_screen(&band, "\u{25cf} ", "1 tool call"), Some(245));
-        assert_eq!(on_screen(&band, "\u{2514} Ran ", "\"hi"), Some(250));
-        assert_eq!(on_screen(&band, "\u{2514} Ran ", "# note"), Some(245));
+        assert_eq!(on_screen(&band, "\u{25cf} Ran ", "Ran"), Some(245));
+        assert_eq!(on_screen(&band, "\u{25cf} Ran ", "\"hi"), Some(250));
+        assert_eq!(on_screen(&band, "\u{25cf} Ran ", "# note"), Some(245));
     }
 
     #[test]
     fn a_rewrite_queued_before_a_switch_keeps_the_rows_the_switch_drew_and_their_drawings() {
         // The group is on the screen; its call's result is queued; the
         // terminal reports light. The recolour draws the landed rows light
-        // first, and the rewrite then lands in light too -- its header the
-        // same row the recolour left, so it is kept rather than written again
+        // first, and the rewrite then lands in light too -- the row of the
+        // read before it the same the recolour left, so it is kept rather than
+        // written again
         // (`Grid::row_matches`), and recorded with the rewrite's drawings: the
         // next switch draws it dark.
         let mut shell = shell();
@@ -7080,22 +7616,25 @@ mod tests {
         let mut out = screen();
         let now = Instant::now();
         a_turn_under_way(&mut shell, &mut band, &mut out, &mut failures, now);
+        for event in a_call("0", "a.txt") {
+            shell.apply(event);
+        }
         a_command_running(&mut shell);
         tick(&mut shell, &mut band, &mut out, &mut failures, now);
-        the_command_returns(&mut shell);
+        the_command_fails(&mut shell);
         shell.route_bytes(WENT_LIGHT);
         let light = tick(&mut shell, &mut band, &mut out, &mut failures, now);
         assert_eq!(
-            light.matches("1 tool call").count(),
+            light.matches("Read a.txt").count(),
             1,
-            "the header was written again rather than kept: {light:?}"
+            "the read's row was written again rather than kept: {light:?}"
         );
-        assert_eq!(on_screen(&band, "\u{25cf} ", "1 tool call"), Some(241));
-        assert_eq!(on_screen(&band, "\u{2514} Ran ", "\"hi"), Some(241));
+        assert_eq!(on_screen(&band, "\u{251c} Read a.txt", "Read"), Some(241));
+        assert_eq!(on_screen(&band, "\u{2514} Exited 3 ", "\"hi"), Some(241));
         shell.route_bytes(WENT_DARK);
         tick(&mut shell, &mut band, &mut out, &mut failures, now);
-        assert_eq!(on_screen(&band, "\u{25cf} ", "1 tool call"), Some(245));
-        assert_eq!(on_screen(&band, "\u{2514} Ran ", "\"hi"), Some(250));
+        assert_eq!(on_screen(&band, "\u{251c} Read a.txt", "Read"), Some(245));
+        assert_eq!(on_screen(&band, "\u{2514} Exited 3 ", "\"hi"), Some(250));
     }
 
     #[test]
@@ -7119,7 +7658,7 @@ mod tests {
                 shell.route_bytes(WENT_LIGHT);
                 tick(&mut shell, &mut band, &mut out, &mut failures, now);
             }
-            a_command_running(&mut shell);
+            a_change_running(&mut shell);
             tick(&mut shell, &mut band, &mut out, &mut failures, now);
             shell.route_bytes(b"\x0f");
             tick(&mut shell, &mut band, &mut out, &mut failures, now);
@@ -7134,8 +7673,8 @@ mod tests {
             assert_eq!(
                 stopped_and_notice(&band),
                 wanted.map(Some),
-                "light first {light_first}: row, mark, Cancelled, argument, string, \
-                 comment, label, notice, rail: {back:?}"
+                "light first {light_first}: row, mark, Cancelled, name, \
+                 label, notice, rail: {back:?}"
             );
         }
     }
@@ -7157,7 +7696,7 @@ mod tests {
         let landed = tick(&mut shell, &mut band, &mut out, &mut failures, now);
         let read = |written: &str| {
             [
-                fg_spelt(written, "\u{2514} Ran "),
+                fg_spelt(written, "Ran "),
                 fg_spelt(written, "\"hi"),
                 fg_spelt(written, "# note"),
             ]
@@ -7316,6 +7855,9 @@ mod tests {
                 provider: None,
                 unauthenticated: None,
                 model_replaced: false,
+                moved: None,
+                cut: false,
+                context_used: None,
                 next_image: 1,
             },
             false,
@@ -7458,44 +8000,6 @@ mod tests {
             !converged.contains(&format!("{NOTICE_DARK} read_file ok")),
             "the retry wrote the palette of the report that was refused rather \
              than the one the terminal has now: {converged:?}"
-        );
-    }
-
-    #[test]
-    fn a_recolour_the_terminal_took_part_of_ends_the_session_rather_than_being_replayed() {
-        // The road every document vector is on. A terminal that took a prefix
-        // and stopped holds a fragment of an escape sequence, and the whole
-        // vector is the only thing this session could offer again -- which
-        // would put that fragment on the screen twice. There is no recovery
-        // and no replay for one of these: `disposed` ends the session on the
-        // spot, whatever the budget says.
-        let mut shell = shell();
-        let mut band = Band::new();
-        let mut failures = FrameFailures::default();
-        let mut out = screen();
-        let now = Instant::now();
-        a_document_on_the_screen(&mut shell, &mut band, &mut out, &mut failures, now);
-
-        shell.route_bytes(WENT_LIGHT);
-        // Three bytes into the recolour, which is the first part of the update
-        // that carries it.
-        let torn_at = OPENS.len() + 3;
-        let mut torn = HalfDeaf::taking(torn_at);
-        let err = commit_frame(
-            &mut shell,
-            &mut band,
-            &mut torn,
-            &mut failures,
-            now,
-            Reconciled,
-        )
-        .expect_err("a recolour the terminal took part of ends the session");
-        assert!(err.to_string().contains(&torn_at.to_string()), "{err}");
-        // The vector the terminal tore is **this** one: a tick that had
-        // recoloured nothing would have settled the debt on its way past.
-        assert!(
-            shell.owes_retint(),
-            "the torn vector was not the recolour, so this case proves nothing"
         );
     }
 
@@ -7705,12 +8209,12 @@ mod tests {
         // writing on, and the band has not been told, so nothing of the old
         // screen is repainted -- the report's recolour was dropped with it
         // (`Shell::external_damage`). The block's own rows are written in the
-        // palette in force regardless. Both ways: the mark, the argument, the
-        // comment and the notice's body as a report leaves them in that
-        // palette.
+        // palette in force regardless. Both ways: the mark of the stopped
+        // group's line, the file it names and the notice's body as a report
+        // leaves them in that palette.
         for (light_first, report, wanted) in [
-            (false, WENT_LIGHT, [238, 247, 247, 241]),
-            (true, WENT_DARK, [252, 245, 243, 250]),
+            (false, WENT_LIGHT, [238, 247, 241]),
+            (true, WENT_DARK, [252, 245, 250]),
         ] {
             let mut shell = shell();
             let mut band = Band::new();
@@ -7724,7 +8228,7 @@ mod tests {
             }
             shell.route_bytes(b"next\r");
             shell.start_turn();
-            a_command_running(&mut shell);
+            a_change_running(&mut shell);
             shell.apply(UiEvent::Notice(super::super::notice::Notice::warning(
                 "tool",
                 "queued under the group",
@@ -7751,12 +8255,11 @@ mod tests {
             assert_eq!(
                 [
                     fg_of(&landed, "\u{25aa}"),
-                    fg_of(line, " 42 "),
-                    fg_of(line, "# note"),
+                    fg_of(line, "notes.txt"),
                     fg_of(&landed, " queued under"),
                 ],
                 wanted.map(Some),
-                "light first {light_first}: mark, argument, comment, notice: {landed:?}"
+                "light first {light_first}: mark, name, notice: {landed:?}"
             );
         }
     }
@@ -7995,7 +8498,7 @@ mod tests {
     /// refuses a vector made only of bells `refusals` times, taking nothing.
     ///
     /// Apart, because the byte a bell is also ends every window title a frame
-    /// writes (`OSC 2 ; … BEL`): a count over the whole stream would count
+    /// writes (`OSC 0 ; … ST`): a count over the whole stream would count
     /// titles. And the refusal is aimed, because a frame goes out in the same
     /// tick and a case about a refused bell must not be one about a refused
     /// frame.
@@ -11584,6 +12087,7 @@ mod tests {
             always_scope:
                 "allow every future edit_file to `notes.txt` for the rest of this session"
                     .to_string(),
+            why: None,
             diff: None,
             subject: crate::permission::ApprovalSubject::Path("notes.txt".to_string()),
         }
@@ -11611,6 +12115,7 @@ mod tests {
                 target: "readme.md".to_string(),
                 summary: "edit `readme.md`: replace \"old\" with \"new\"".to_string(),
                 always_scope: "allow every future edit_file to `readme.md`".to_string(),
+                why: None,
                 diff: None,
                 subject: crate::permission::ApprovalSubject::Path("readme.md".to_string()),
             },
@@ -11627,6 +12132,7 @@ mod tests {
                 target: "notes.txt".to_string(),
                 summary: "edit `notes.txt`: replace \"alpha\" with \"beta\"".to_string(),
                 always_scope: "allow every future edit_file to `notes.txt`".to_string(),
+                why: None,
                 diff: Some(crate::permission::ApprovalDiff {
                     before: "alpha\n".repeat(40),
                     after: "beta\n".repeat(40),
@@ -12361,6 +12867,7 @@ mod tests {
                 detail: String::new(),
                 outcome: crate::tools::Outcome::Finished,
                 changes: None,
+                file: None,
             })
             .expect("the channel has room");
         events
@@ -12411,7 +12918,7 @@ mod tests {
         // user is given back when the question is answered.
         let written = String::from_utf8_lossy(&out.written).into_owned();
         let row = written
-            .find("\u{2514} Read a.txt")
+            .find("Read a.txt")
             .unwrap_or_else(|| panic!("the tool's row never reached the document: {written:?}"));
         let band_row = written
             .find(HINT_MODEL)
@@ -15340,13 +15847,13 @@ mod tests {
                 if let Some(tail) = rest.strip_prefix('\n') {
                     self.linefeed();
                     rest = tail;
-                } else if let Some(tail) = rest.strip_prefix("\u{1b}]2;") {
+                } else if let Some(tail) = rest.strip_prefix("\u{1b}]0;") {
                     // The window title: a string that moves no cell, so this
                     // screen reads past it.
                     let end = tail
-                        .find('\u{7}')
+                        .find("\u{1b}\\")
                         .unwrap_or_else(|| panic!("an unterminated title: {tail:?}"));
-                    rest = &tail[end + 1..];
+                    rest = &tail[end + 2..];
                 } else if let Some(tail) = rest.strip_prefix('\u{1b}') {
                     let tail = tail.strip_prefix('[').unwrap_or_else(|| {
                         panic!("an escape this screen does not model: {tail:?}")
@@ -15761,6 +16268,7 @@ mod tests {
             detail: "echo boom (exit 0)".into(),
             outcome: crate::tools::Outcome::Exited(0),
             changes: None,
+            file: None,
         });
         shell.apply(UiEvent::ToolDetail {
             call_id: "c".into(),
@@ -15880,12 +16388,15 @@ mod tests {
     }
 
     #[test]
-    fn a_menu_question_the_return_from_the_full_transcript_never_painted_takes_no_answer() {
-        // opus-B (b): the band `restore_primary` gives the plane back with
-        // carries `/mcp`'s question, and the menu marks it drawn as it is
+    fn a_menu_question_no_frame_painted_takes_no_answer_and_ctrl_o_leaves_it_up() {
+        // opus-B (b): the menu marks `/mcp`'s question drawn as its row is
         // composed. Refused -- by the frame's own check, or by the screen --
-        // it was never painted, so an Enter answers nothing until a frame
-        // that lands draws it again.
+        // that frame was never painted, so an Enter answers nothing until one
+        // that lands draws it again. And a menu that searches with the
+        // composer takes the plane back before the frame
+        // (`footerMenuTakesFrame`, `app_render_runtime.zig` v0.0.21), so under
+        // Ctrl-O the question never leaves the screen, and an Enter answers
+        // what the person still reads.
         let fixture =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/mcp_fixture.sh");
         for screen_refuses in [false, true] {
@@ -15898,6 +16409,7 @@ mod tests {
             let entry = serde_json::json!({"command": "/bin/sh", "args": [&fixture]});
             let written = serde_json::json!({"mcpServers": {"keep": entry}}).to_string();
             std::fs::write(&profile, &written).expect("the profile");
+            let saved = || std::fs::read_to_string(&profile).expect("the profile");
             let runtime = crate::mcp::McpRuntime::new(crate::mcp::Paths {
                 profile: Some(profile.clone()),
                 settings: Some(xfx.join("settings.json")),
@@ -15945,7 +16457,6 @@ mod tests {
             shell.settle_band(Instant::now() + Duration::from_secs(1));
             enter(&mut shell);
             enter(&mut shell);
-            frame(&mut shell, &mut band, false);
             let asked =
                 super::super::mcp_menu::Screen::Confirm(super::super::mcp_menu::Choice::Remove);
             assert_eq!(
@@ -15953,11 +16464,7 @@ mod tests {
                 Some(asked),
                 "the question was never asked"
             );
-            // Ctrl-O over it, and Ctrl-O back: the band that returns refused.
-            shell.route_read(b"\x0f");
-            frame(&mut shell, &mut band, false);
-            assert!(band.on_alternate(), "the full transcript took no plane");
-            shell.route_read(b"\x0f");
+            // The frame that would paint it is refused.
             if screen_refuses {
                 frame(&mut shell, &mut band, true);
             } else {
@@ -15965,25 +16472,23 @@ mod tests {
                 frame(&mut shell, &mut band, false);
                 band.untamper();
             }
-            assert!(
-                band.on_alternate(),
-                "the refused return gave the plane back"
-            );
             enter(&mut shell);
             // Read without composing a frame: `band_rows` would mark the
-            // question drawn, and the retry below would prove nothing (opus-Y).
+            // question drawn, and the rest would prove nothing (opus-Y).
             assert_eq!(
                 shell.mcp_screen(),
                 Some(asked),
                 "a question no frame painted was answered (screen refuses: {screen_refuses})"
             );
-            assert_eq!(
-                std::fs::read_to_string(&profile).expect("the profile"),
-                written
-            );
-            // The next frame lands, and draws it: now Enter answers.
+            assert_eq!(saved(), written);
+            // The next frame lands and draws it, and Ctrl-O leaves it there.
             frame(&mut shell, &mut band, false);
-            assert!(!band.on_alternate(), "the retry never gave the plane back");
+            shell.route_read(b"\x0f");
+            assert_eq!(shell.screen_owner(), ScreenOwner::Alternate);
+            frame(&mut shell, &mut band, false);
+            assert!(!band.on_alternate(), "the full transcript took the plane");
+            assert_eq!(shell.mcp_screen(), Some(asked));
+            assert_eq!(saved(), written);
             enter(&mut shell);
             assert_ne!(
                 shell.mcp_screen(),
@@ -16098,15 +16603,15 @@ mod tests {
         );
     }
 
-    /// Where `vector` ends its `OSC 2` lead, when it leads with one.
+    /// Where `vector` ends its title's lead, when it leads with one.
     fn after_title(vector: &[u8]) -> Option<usize> {
-        if !vector.starts_with(b"\x1b]2;") {
+        if !vector.starts_with(b"\x1b]0;") {
             return None;
         }
         vector
-            .iter()
-            .position(|&byte| byte == 0x07)
-            .map(|bel| bel + 1)
+            .windows(2)
+            .position(|pair| pair == b"\x1b\\")
+            .map(|end| end + 2)
     }
 
     #[test]
@@ -16152,7 +16657,7 @@ mod tests {
         let titles = out
             .vectors
             .iter()
-            .filter(|vector| holds(vector, b"\x1b]2;"))
+            .filter(|vector| holds(vector, b"\x1b]0;"))
             .count();
         assert_eq!(titles, 1, "{:?}", out.vectors);
         assert_eq!(
@@ -16261,8 +16766,8 @@ mod tests {
         let tick = &out.vectors[started..];
         let frame = tick
             .iter()
-            .position(|vector| holds(vector, b"Thinking"))
-            .unwrap_or_else(|| panic!("the started turn painted no Thinking: {tick:?}"));
+            .position(|vector| holds(vector, b"Working"))
+            .unwrap_or_else(|| panic!("the started turn painted no Working: {tick:?}"));
         let report = tick
             .iter()
             .position(|vector| holds(vector, REPORT))
@@ -16283,7 +16788,7 @@ mod tests {
         shell.settle_band(Instant::now());
         status_tick(&mut shell, &mut band, &mut out);
         let tick = &out.vectors[before..];
-        let frame = tick.iter().position(|vector| holds(vector, b"Thinking"));
+        let frame = tick.iter().position(|vector| holds(vector, b"Working"));
         let report = tick
             .iter()
             .position(|vector| vector.as_slice() == WORKING.as_bytes());
@@ -16351,11 +16856,11 @@ mod tests {
                 "same tick {same_tick}: the start's tick did not read up to the start and stop: {:?}",
                 shown(start)
             );
-            let thinking = find(start, b"Thinking");
+            let thinking = find(start, b"Working");
             let working = find(start, WORKING.as_bytes());
             assert!(
                 thinking.is_some() && working.is_some() && thinking < working,
-                "same tick {same_tick}: no working after a frame showing Thinking: {:?}",
+                "same tick {same_tick}: no working after a frame showing Working: {:?}",
                 shown(start)
             );
             assert!(
@@ -17016,7 +17521,7 @@ mod tests {
             // In the wire's order: a report may ride a frame's lead.
             let wire = ticks.concat();
             let report = find(&wire, WORKING.as_bytes());
-            let frame = find(&wire, b"Thinking");
+            let frame = find(&wire, b"Working");
             assert!(
                 report.is_some() && frame.is_some() && report < frame,
                 "one drain {one_drain}: the prompt's working is not ahead of the frame \
@@ -17072,7 +17577,7 @@ mod tests {
                 status_tick(&mut shell, &mut band, &mut out);
             }
             let wire = out.vectors[before..].concat();
-            let title = find(&wire, b"\x1b]2;go\x07");
+            let title = find(&wire, b"\x1b]0;go\x1b\\");
             let working = find(&wire, WORKING.as_bytes());
             ahead.push((
                 one_drain,
@@ -17123,8 +17628,8 @@ mod tests {
             assert!(
                 out.vectors[before..]
                     .iter()
-                    .any(|vector| holds(vector, b"Thinking")),
-                "same tick {same_tick}: the queued prompt's turn painted no Thinking"
+                    .any(|vector| holds(vector, b"Working")),
+                "same tick {same_tick}: the queued prompt's turn painted no Working"
             );
             assert_eq!(
                 out.reports(),
@@ -17388,7 +17893,7 @@ mod tests {
                 status_tick(&mut shell, &mut band, &mut out);
             }
             let wire = out.vectors[before..].concat();
-            let title = find(&wire, b"\x1b]2;Named\x07");
+            let title = find(&wire, b"\x1b]0;Named\x1b\\");
             let working = find(&wire, WORKING.as_bytes());
             got.push((
                 model_first,
@@ -17448,9 +17953,9 @@ mod tests {
             status_tick(&mut shell, &mut band, &mut out);
         }
         let wire = out.vectors[before..].concat();
-        let ended = find(&wire, b"\x1b]2;go\x07");
+        let ended = find(&wire, b"\x1b]0;go\x1b\\");
         let working = find(&wire, WORKING.as_bytes());
-        let named = find(&wire, b"\x1b]2;Named\x07");
+        let named = find(&wire, b"\x1b]0;Named\x1b\\");
         assert!(
             ended.is_some()
                 && working.is_some()
@@ -17483,7 +17988,7 @@ mod tests {
         let wire = out.vectors[before..].concat();
         let idle = find(&wire, IDLE.as_bytes());
         let cancelled = find(&wire, b"Cancelled");
-        let title = find(&wire, b"\x1b]2;go\x07");
+        let title = find(&wire, b"\x1b]0;go\x1b\\");
         assert!(
             idle.is_some()
                 && cancelled.is_some()
@@ -17532,10 +18037,10 @@ mod tests {
                 |needle: &[u8]| after.windows(needle.len()).filter(|w| *w == needle).count();
             got.push((
                 case,
-                count(b"\x1b]2;go\x07"),
-                count(b"\x1b]2;Named\x07"),
+                count(b"\x1b]0;go\x1b\\"),
+                count(b"\x1b]0;Named\x1b\\"),
                 matches!(
-                    (find(after, b"\x1b]2;go\x07"), find(after, b"\x1b]2;Named\x07")),
+                    (find(after, b"\x1b]0;go\x1b\\"), find(after, b"\x1b]0;Named\x1b\\")),
                     (Some(go), Some(named)) if go < named
                 ),
             ));
@@ -17580,9 +18085,9 @@ mod tests {
         status_tick(&mut shell, &mut band, &mut out);
         let wire = out.vectors[before..].concat();
         let idle = find(&wire, IDLE.as_bytes());
-        let title = find(&wire, b"\x1b]2;go\x07");
+        let title = find(&wire, b"\x1b]0;go\x1b\\");
         assert!(
-            find(&first, b"\x1b]2;go\x07").is_none()
+            find(&first, b"\x1b]0;go\x1b\\").is_none()
                 && idle.is_some()
                 && title.is_some()
                 && idle < title,
@@ -17722,7 +18227,7 @@ mod tests {
             got.push((
                 case,
                 receiver.try_recv().is_err(),
-                find(&wire, b"\x1b]2;go\x07").is_some(),
+                find(&wire, b"\x1b]0;go\x1b\\").is_some(),
                 find(&wire, b"LATE-ANSWER").is_some(),
             ));
         }
@@ -17770,6 +18275,7 @@ mod tests {
                     detail: String::new(),
                     outcome: crate::tools::Outcome::Finished,
                     changes: None,
+                    file: None,
                 },
             ] {
                 events.try_send(event).expect("room");
@@ -17889,7 +18395,7 @@ mod tests {
             let ticks = &out.vectors[before..];
             match exit {
                 Exit::Start => {
-                    let frame = ticks.iter().position(|vector| holds(vector, b"Thinking"));
+                    let frame = ticks.iter().position(|vector| holds(vector, b"Working"));
                     let report = ticks
                         .iter()
                         .position(|vector| vector.as_slice() == WORKING.as_bytes());
@@ -17948,7 +18454,7 @@ mod tests {
         shell.settle_band(Instant::now());
         status_tick(&mut shell, &mut band, &mut out);
         let tick = &out.vectors[started..];
-        let frame = tick.iter().position(|vector| holds(vector, b"Thinking"));
+        let frame = tick.iter().position(|vector| holds(vector, b"Working"));
         let report = tick
             .iter()
             .position(|vector| vector.as_slice() == WORKING.as_bytes());
@@ -17970,7 +18476,7 @@ mod tests {
         }
         impl Sink for RefusesOnce {
             fn emit(&mut self, bytes: &[u8]) -> Result<(), Emit> {
-                if self.armed && bytes.starts_with(b"\x1b]2;first") {
+                if self.armed && bytes.starts_with(b"\x1b]0;first") {
                     self.armed = false;
                     return Err(Emit::ZeroProgress(io::Error::new(
                         io::ErrorKind::WouldBlock,
@@ -18026,7 +18532,7 @@ mod tests {
             });
         let titled = tick
             .iter()
-            .position(|vector| vector.starts_with(b"\x1b]2;second"))
+            .position(|vector| vector.starts_with(b"\x1b]0;second"))
             .unwrap_or_else(|| panic!("no frame led with the new title: {tick:?}"));
         assert!(report < titled, "{tick:?}");
     }
@@ -18330,7 +18836,7 @@ mod tests {
         )
         .expect("a tear in the lead is recovered");
         assert!(
-            out.wire.starts_with(b"\x1b]2;"),
+            out.wire.starts_with(b"\x1b]0;"),
             "the report did not ride the title's lead: {:?}",
             String::from_utf8_lossy(&out.wire)
         );
@@ -18376,6 +18882,15 @@ mod tests {
 
     /// One command call, started and settled.
     fn a_command_ran(shell: &mut Fixture, id: &str, command: &str) {
+        a_command_came_to(shell, id, command, 0);
+    }
+
+    /// One that failed, which keeps a row of its own.
+    fn a_command_failed(shell: &mut Fixture, id: &str, command: &str) {
+        a_command_came_to(shell, id, command, 3);
+    }
+
+    fn a_command_came_to(shell: &mut Fixture, id: &str, command: &str, code: i32) {
         shell.apply(UiEvent::ToolStart {
             call_id: id.to_string(),
             tool: "terminal".to_string(),
@@ -18389,38 +18904,45 @@ mod tests {
             tool: "terminal".to_string(),
             ok: true,
             detail: String::new(),
-            outcome: crate::tools::Outcome::Exited(0),
+            outcome: crate::tools::Outcome::Exited(code),
             changes: None,
+            file: None,
         });
     }
 
-    /// A group of three commands whose rows each hold a unit with a variation
-    /// selector, and the answer that closes it:
-    /// - `├ Ran echo "⚡️" 42 # note`: U+26A1 U+FE0F, two cells, mid-row, inside
-    ///   the highlighter's string;
-    /// - `├ Ran echo "☀"️ x`: a U+FE0F after the string's closing quote, which
+    /// A group of three calls that failed, so that each has a row, which holds a
+    /// unit with a variation selector, and the answer that closes it:
+    /// - `├ Exited 3 echo "⚡️" 42 # note`: U+26A1 U+FE0F, two cells, mid-row,
+    ///   inside the highlighter's string;
+    /// - `├ Exited 3 echo "☀"️ x`: a U+FE0F after the string's closing quote, which
     ///   the grid joins to the quote's one cell across the highlighter's
     ///   sequences (`Grid::place_row`) -- a cell split by a sequence on a real
     ///   tool row, one cell written together as well;
-    /// - `└ Ran echo xx…x⚡️`: U+26A1 U+FE0F in columns 79-80 of an 80-column
+    /// - `└ Couldn't read xx…x⚡️`: U+26A1 U+FE0F in columns 79-80 of an 80-column
     ///   screen, the right margin.
     fn three_selector_calls_then_an_answer(shell: &mut Fixture) {
-        a_command_ran(shell, "1", "echo \"\u{26a1}\u{fe0f}\" 42 # note");
-        a_command_ran(shell, "2", "echo \"\u{2600}\"\u{fe0f} x");
-        a_command_ran(
-            shell,
-            "3",
-            &format!("echo {}\u{26a1}\u{fe0f}", "x".repeat(67)),
-        );
+        a_command_failed(shell, "1", "echo \"\u{26a1}\u{fe0f}\" 42 # note");
+        a_command_failed(shell, "2", "echo \"\u{2600}\"\u{fe0f} x");
+        let [start, _] = a_call("3", &format!("{}\u{26a1}\u{fe0f}", "x".repeat(62)));
+        shell.apply(start);
+        shell.apply(UiEvent::ToolResult {
+            call_id: "3".to_string(),
+            tool: "read_file".to_string(),
+            ok: false,
+            detail: String::new(),
+            outcome: crate::tools::Outcome::Finished,
+            changes: None,
+            file: None,
+        });
         shell.apply(UiEvent::Delta("Done with it.\n".to_string()));
         shell.apply(UiEvent::TurnEnded { failure: None });
         shell.flush_paced();
     }
 
     const SELECTOR_ROWS: [&str; 3] = [
-        "\u{251c} Ran echo \"\u{26a1}\u{fe0f}\"",
-        "\u{251c} Ran echo \"\u{2600}\"\u{fe0f}",
-        "\u{2514} Ran echo xxx",
+        "\u{251c} Exited 3 echo \"\u{26a1}\u{fe0f}\"",
+        "\u{251c} Exited 3 echo \"\u{2600}\"\u{fe0f}",
+        "\u{2514} Couldn't read xxx",
     ];
 
     /// The cells of the screen's bottom-most row that opens with `row`, and
@@ -18512,8 +19034,8 @@ mod tests {
             .expect("the quote the selector was joined to");
         let (margin, margin_width) = column_holding(&band, SELECTOR_ROWS[2], "\u{26a1}\u{fe0f}")
             .expect("the two-cell selector glyph at the margin");
-        assert_eq!((mid, mid_width), (13, 2));
-        assert_eq!((quote, quote_width), (14, 1));
+        assert_eq!((mid, mid_width), (18, 2));
+        assert_eq!((quote, quote_width), (19, 1));
         assert_eq!(
             (margin, margin_width),
             (79, 2),
@@ -18778,7 +19300,7 @@ mod tests {
         let mut rest: &str = &text;
         loop {
             let report = rest.find("\u{1b}]7501;");
-            let title = rest.find("\u{1b}]2;");
+            let title = rest.find("\u{1b}]0;");
             let at = match (report, title) {
                 (Some(r), Some(t)) => r.min(t),
                 (Some(r), None) => r,
@@ -18786,12 +19308,7 @@ mod tests {
                 (None, None) => break,
             };
             let tail = &rest[at..];
-            let end = if tail.starts_with("\u{1b}]7501;") {
-                tail.find("\u{1b}\\").map(|e| e + 2)
-            } else {
-                tail.find('\u{7}').map(|e| e + 1)
-            }
-            .unwrap_or(tail.len());
+            let end = tail.find("\u{1b}\\").map_or(tail.len(), |e| e + 2);
             found.push(tail[..end].to_string());
             rest = &tail[end..];
         }
@@ -18932,7 +19449,7 @@ mod tests {
                 let order = reports_and_titles(&wire);
                 let idle = find(&wire, IDLE.as_bytes());
                 let cancelled = find(&wire, b"Cancelled");
-                let title = find(&wire, b"\x1b]2;go\x07");
+                let title = find(&wire, b"\x1b]0;go\x1b\\");
                 runs.push((
                     order,
                     wire.windows(b"Cancelled".len())
@@ -19060,6 +19577,7 @@ mod tests {
                 detail: String::new(),
                 outcome: crate::tools::Outcome::Finished,
                 changes: None,
+                file: None,
             };
             tick(&mut shell, &mut band, &mut out, &mut failures, now);
             shell.route_bytes(b"go\r");
@@ -19417,7 +19935,7 @@ mod tests {
                 case,
                 cleared,
                 band_says(&shell, COMPACTION_CANCELLED),
-                band_says(&shell, "Preparing compaction"),
+                band_says(&shell, "Compacting 0%"),
             ));
         }
         assert_eq!(
@@ -20882,11 +21400,11 @@ mod tests {
                 COMPOSER_MARKER,
                 "the pair was not two Escapes ahead of the start"
             );
-            let thinking = find(&tick, b"Thinking");
+            let thinking = find(&tick, b"Working");
             let working = find(&tick, WORKING.as_bytes());
             assert!(
                 thinking.is_some() && working.is_some() && thinking < working,
-                "no working after a frame showing Thinking: {:?}",
+                "no working after a frame showing Working: {:?}",
                 shows(&tick)
             );
             for _ in 0..3 {
@@ -20948,11 +21466,11 @@ mod tests {
             format!("{COMPOSER_MARKER} ab"),
             "the pair was a key"
         );
-        let thinking = find(&tick, b"Thinking");
+        let thinking = find(&tick, b"Working");
         let working = find(&tick, WORKING.as_bytes());
         assert!(
             thinking.is_some() && working.is_some() && thinking < working,
-            "no working after a frame showing Thinking: {:?}",
+            "no working after a frame showing Working: {:?}",
             shows(&tick)
         );
     }
@@ -21040,11 +21558,11 @@ mod tests {
             COMPOSER_MARKER,
             "the pair was not two Escapes ahead of the start"
         );
-        let thinking = find(&tick, b"Thinking");
+        let thinking = find(&tick, b"Working");
         let working = find(&tick, WORKING.as_bytes());
         assert!(
             thinking.is_some() && working.is_some() && thinking < working,
-            "no working after a frame showing Thinking: {:?}",
+            "no working after a frame showing Working: {:?}",
             shows(&tick)
         );
         for _ in 0..3 {

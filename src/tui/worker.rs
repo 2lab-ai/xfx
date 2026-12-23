@@ -89,7 +89,7 @@ use super::question::TuiQuestioner;
 use crate::agent::compact::{self, Caller, Failure, Size};
 use crate::agent::compaction_trace::{self, Context, Kind as TraceKind, Origin};
 use crate::agent::{Steer, Steering, TurnJournal, TurnMachine, TurnRequest};
-use crate::clipboard::last_reply;
+use crate::clipboard::replies;
 use crate::config::PermissionMode;
 use crate::config::{Environment, RuntimeConfig};
 use crate::gateway::CancelToken;
@@ -108,7 +108,8 @@ use crate::provider::model::{
 };
 use crate::provider::setup::{setup_transaction, SetupProblem};
 use crate::provider::{Bundle, ProviderId};
-use crate::session::{SessionEvent, SessionId, SessionStore, WritableSession};
+use crate::session::store::left::stopped_turn;
+use crate::session::{Elsewhere, SessionEvent, SessionId, SessionStore, WritableSession};
 use crate::workspace::access::{self as workspace_access, WorkspaceAccess};
 use crate::workspace::{AccessScope, ProjectContext};
 
@@ -149,7 +150,7 @@ const UNKNOWN_PANIC: &str = "a turn panicked with a payload that is not text";
 /// than send it at a speed the user did not choose. xfx's words, with the way
 /// out in them.
 const ULTRAFAST_UNAVAILABLE: &str =
-    "Ultra mode is unavailable for this model; run /ultrafast off or choose a model that offers it";
+    "Ultrafast mode is unavailable for this model; run /ultrafast off or choose a model that offers it";
 
 /// What a turn in Ultra mode says, once, when a response's finish did not
 /// confirm the Ultra tier (`orchestrator.zig:8015-8022`): upstream's words,
@@ -232,9 +233,9 @@ pub(crate) struct WorkHandle {
     /// user was interrupting from the work they typed after deciding to
     /// interrupt it ([`TurnControl::Cancel`]).
     accepted: Arc<AtomicUsize>,
-    /// What `/copy` copies: the conversation's last reply, as the runtime
-    /// last published it ([`LastReply`]).
-    reply: LastReply,
+    /// What `/copy` copies from: the conversation's newest replies, as the
+    /// runtime last published them ([`Replies`]).
+    replies: Replies,
     /// What `/status` reads, as the runtime last published it.
     status: StatusBoard,
     /// Where a change to the session's authority is **recorded**:
@@ -551,14 +552,14 @@ impl WorkHandle {
         let _ = self.control.send(message);
     }
 
-    /// The conversation's last reply, exactly as the model wrote it, or `None`
-    /// when it has none.
+    /// The conversation's newest replies, newest first and exactly as the
+    /// model wrote them ([`crate::clipboard::replies`]).
     ///
     /// Answered at once, whatever the runtime is doing: it is a copy the
-    /// runtime keeps current ([`LastReply`]), not a question put to a thread
+    /// runtime keeps current ([`Replies`]), not a question put to a thread
     /// that may be in the middle of a turn.
-    pub(crate) fn last_reply(&self) -> Option<Arc<str>> {
-        self.reply.get()
+    pub(crate) fn replies(&self) -> Arc<[Arc<str>]> {
+        self.replies.get()
     }
 
     /// Gives one place back, as the runtime does once a piece of work has said
@@ -568,11 +569,11 @@ impl WorkHandle {
         self.outstanding.fetch_sub(1, Ordering::Release);
     }
 
-    /// Makes `reply` the conversation's last reply, as the runtime would after
-    /// a turn that said it.
+    /// Makes `replies` the conversation's newest, as the runtime would after
+    /// the turns that said them.
     #[cfg(test)]
-    pub(crate) fn replied(&self, reply: &str) {
-        self.reply.publish(Some(reply));
+    pub(crate) fn replied(&self, replies: &[&str]) {
+        self.replies.publish(replies);
     }
 
     /// What `/status` reports: the runtime's last published snapshot
@@ -833,7 +834,7 @@ impl WorkHandle {
                 control,
                 outstanding: Arc::new(AtomicUsize::new(0)),
                 accepted: Arc::new(AtomicUsize::new(0)),
-                reply: LastReply::default(),
+                replies: Replies::default(),
                 status: StatusBoard::unpublished(),
                 permissions,
                 live: LiveAuthority::new(PermissionMode::Auto),
@@ -903,7 +904,7 @@ impl WorkHandle {
     }
 }
 
-/// The conversation's last reply, kept where the UI can read it without
+/// The conversation's newest replies, kept where the UI can read them without
 /// asking the runtime.
 ///
 /// Upstream's `/copy` reads the session's history on its UI thread
@@ -911,29 +912,37 @@ impl WorkHandle {
 /// runtime thread's, and asking that thread would mean waiting behind whatever
 /// turn it is running -- or spending a place in the queue ([`WORK_LIMIT`]) and
 /// being dropped with the queue by the next Ctrl-C. So the runtime **publishes**
-/// it instead: once just before a turn's conclusion is sent, and once after
-/// every piece of work (`turn_loop`). The UI reads the newest one.
+/// them instead: once just before a turn's conclusion is sent, and once after
+/// every piece of work (`turn_loop`). The UI reads the newest ones.
 ///
-/// An `Arc<str>` behind the lock, so a read is a reference count rather than a
-/// copy of the reply -- the copy that matters is the one the clipboard gets.
+/// Behind an `Arc` each, so a read is a reference count rather than a copy of a
+/// reply -- the copy that matters is the one the clipboard gets.
 #[derive(Debug, Clone, Default)]
-struct LastReply(Arc<Mutex<Option<Arc<str>>>>);
+struct Replies(Arc<Mutex<Arc<[Arc<str>]>>>);
 
-impl LastReply {
-    fn publish(&self, reply: Option<&str>) {
+impl Replies {
+    /// The same replies published again -- every `/model`, every catalog --
+    /// are not worth a second allocation, nor is one that is still held.
+    fn publish(&self, replies: &[&str]) {
         let mut held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        // The same reply published again -- every `/model`, every catalog --
-        // is not worth a second allocation of it.
-        if held.as_deref() != reply {
-            *held = reply.map(Arc::from);
+        if held
+            .iter()
+            .map(|reply| &**reply)
+            .eq(replies.iter().copied())
+        {
+            return;
         }
+        *held = replies
+            .iter()
+            .map(|reply| {
+                let same = held.iter().find(|held| ***held == **reply);
+                same.map_or_else(|| Arc::from(*reply), Arc::clone)
+            })
+            .collect();
     }
 
-    fn get(&self) -> Option<Arc<str>> {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+    fn get(&self) -> Arc<[Arc<str>]> {
+        Arc::clone(&self.0.lock().unwrap_or_else(PoisonError::into_inner))
     }
 }
 
@@ -1265,8 +1274,8 @@ pub(crate) fn spawn(
     let publishes = status.clone();
     let outstanding = Arc::new(AtomicUsize::new(0));
     let loops_outstanding = Arc::clone(&outstanding);
-    let reply = LastReply::default();
-    let loops_reply = reply.clone();
+    let replies = Replies::default();
+    let loops_replies = replies.clone();
     let grants = Grants::default();
     let publishes_grants = grants.clone();
     // Seeded here for the same reason: a `remember` typed before the runtime
@@ -1359,7 +1368,7 @@ pub(crate) fn spawn(
                 crate::permission::LinkBase::from_environment(),
             ));
         state.next_session = next_session;
-        state.reply = loops_reply;
+        state.replies = loops_replies;
         state.grants = publishes_grants;
         state.saved_rules = publishes_saved_rules;
         state.live = loops_live;
@@ -1374,7 +1383,7 @@ pub(crate) fn spawn(
             state.resume(resumed, &session_cancel.mirror());
             // A resumed conversation's last reply is `/copy`'s from the
             // start, as fx's hydrated history is (`session.zig:2067-2079`).
-            state.publish_reply();
+            state.publish_replies();
         }
         // `/status` reads the resumed conversation's counts from the start
         // too: `publishing_to` publishes what the runtime is now.
@@ -1405,7 +1414,7 @@ pub(crate) fn spawn(
                 control: control_tx,
                 outstanding,
                 accepted: Arc::new(AtomicUsize::new(0)),
-                reply,
+                replies,
                 status,
                 permissions: permissions_tx,
                 live,
@@ -1433,9 +1442,21 @@ pub(crate) fn spawn(
 /// holds, a workspace that is not a directory. Each is reported on a terminal
 /// xfx never touched, and what reaches the runtime thread is bound without a
 /// failure path ([`bind_conversation`]).
+#[derive(Debug)]
 pub(crate) struct Resumption {
     session: WritableSession,
     scope: AccessScope,
+    /// The folder the session worked in before this resume took it here.
+    moved: Option<crate::session::Moved>,
+}
+
+/// What opening the session a launch names came to.
+#[derive(Debug)]
+pub(crate) enum Opened {
+    Session(Box<Resumption>),
+    /// The session works in another folder, which still exists: not opened,
+    /// and asked about ([`super::shell::Shell::ask_folder`]).
+    Elsewhere(super::session_picker::ListedSession),
 }
 
 impl Resumption {
@@ -1445,7 +1466,7 @@ impl Resumption {
     pub(crate) fn open(
         config: &RuntimeConfig,
         selector: &crate::session::Selector,
-    ) -> io::Result<Self> {
+    ) -> io::Result<Opened> {
         let scope = conversation_scope(config).map_err(io::Error::other)?;
         let store = open_store(config)?;
         // No home, nothing to continue: upstream's launch asks for its store
@@ -1455,13 +1476,17 @@ impl Resumption {
         if store.is_unsaved() {
             return Err(io::Error::other(HOME_NOT_SET));
         }
-        let resumed = store
-            .resume(selector, &config.workspace_root)
-            .map_err(io::Error::other)?;
-        Ok(Self {
-            session: resumed.session,
-            scope,
-        })
+        match store.resume(selector, &config.workspace_root) {
+            Ok(resumed) => Ok(Opened::Session(Box::new(Self {
+                session: resumed.session,
+                scope,
+                moved: resumed.moved,
+            }))),
+            Err(crate::session::SessionError::OtherFolder { session, .. }) => {
+                Ok(Opened::Elsewhere(bridge::inert_session((*session).into())))
+            }
+            Err(err) => Err(io::Error::other(err)),
+        }
     }
 
     /// The model the session last ran under.
@@ -1590,7 +1615,10 @@ impl Resumption {
     /// ([`bridge::inert_hydration`]): the launch hands this to the shell
     /// directly, so no channel does it on the way.
     pub(crate) fn hydration(&self) -> super::hydration::Hydration {
-        bridge::inert_hydration(super::hydration::Hydration::of(self.session.state(), None))
+        bridge::inert_hydration(super::hydration::Hydration {
+            moved: self.moved.as_ref().map(crate::session::Moved::sentence),
+            ..super::hydration::Hydration::of(self.session.state(), None)
+        })
     }
 
     /// What the launch says of a goal the session left unfinished
@@ -1661,6 +1689,10 @@ struct Runtime {
     store: SessionStore,
     conversation: Option<Conversation>,
     provider: Option<Bundle>,
+    /// The session just opened was left at a question of the model's
+    /// ([`crate::session::DurableState::stopped_question`]): asked again before
+    /// any other work.
+    left_at_question: bool,
     /// The way to ask the person at the terminal, cloned into each
     /// conversation's authority. Held here rather than made per turn -- see the
     /// module header on what "always" is worth.
@@ -1706,7 +1738,7 @@ struct Runtime {
     settings: crate::provider::effort::TurnSettings,
     /// Where the conversation's last reply is published for `/copy`
     /// ([`Runtime::publish_reply`]).
-    reply: LastReply,
+    replies: Replies,
     /// Where `/status` reads this runtime from ([`StatusBoard`]), written by
     /// [`Runtime::publish`] and by nothing else.
     board: StatusBoard,
@@ -1890,7 +1922,7 @@ impl Runtime {
             questioner,
             selector,
             settings,
-            reply: LastReply::default(),
+            replies: Replies::default(),
             board,
             grants: Grants::default(),
             saved_rules,
@@ -1909,6 +1941,7 @@ impl Runtime {
             conversation_lineage: None,
             pending_title: None,
             unrecorded_resume: None,
+            left_at_question: false,
             next_session,
             session_refused: false,
             opened: None,
@@ -2339,16 +2372,16 @@ impl Runtime {
 
     /// Publishes what `/copy` would copy from the conversation as it stands.
     ///
-    /// Read out of the session log's own state ([`last_reply`]) rather than
+    /// Read out of the session log's own state ([`replies`]) rather than
     /// out of the stream the UI was shown, because that stream has been made
     /// inert on its way over (`bridge::inert`): a tab in a code block reached
     /// the screen as a space, and the clipboard is owed the tab.
-    fn publish_reply(&self) {
-        self.reply.publish(
-            self.conversation
-                .as_ref()
-                .and_then(|conversation| last_reply(conversation.recorder.state())),
-        );
+    fn publish_replies(&self) {
+        let said: Vec<&str> = match self.conversation.as_ref() {
+            Some(conversation) => replies(conversation.recorder.state()).collect(),
+            None => Vec::new(),
+        };
+        self.replies.publish(&said);
     }
 
     fn apply_goal(
@@ -2567,13 +2600,7 @@ impl Runtime {
                     .into_iter()
                     .filter(|summary| summary.history_turns > 0 || summary.title.is_some())
                     .filter(|summary| active.as_deref() != Some(summary.id.as_str()))
-                    .map(|summary| super::session_picker::ListedSession {
-                        id: summary.id,
-                        title: summary.title,
-                        workspace: summary.workspace_root,
-                        updated_at_ms: summary.updated_at_ms,
-                        turns: summary.history_turns.max(1),
-                    })
+                    .map(super::session_picker::ListedSession::from)
                     .collect()
             };
         let current = read(ListScope::CurrentWorkspace(
@@ -2599,6 +2626,9 @@ impl Runtime {
     /// releases its lock; xfx writes no session before its first prompt or a
     /// `/rename`, so the one dropped here is always one worth keeping.
     ///
+    /// A session of another folder is refused with nothing written, for the
+    /// picker to ask about, unless `elsewhere` says that the person answered.
+    ///
     /// The provider and the model follow the launch's rule
     /// ([`Resumption::selection`]): the session continues on the provider it
     /// last recorded, as upstream's picker resume does (`hydrateResumedSession`
@@ -2609,6 +2639,7 @@ impl Runtime {
     fn resume_by_id(
         &mut self,
         id: &str,
+        elsewhere: Elsewhere,
         mirror: &CancelToken,
     ) -> Result<super::hydration::Hydration, super::session_picker::ResumeFailure> {
         use super::session_picker::ResumeFailure;
@@ -2619,15 +2650,18 @@ impl Runtime {
             .resume_without_waiting(
                 &crate::session::Selector::Id(id),
                 &self.config.workspace_root,
+                elsewhere,
             )
             .map_err(|err| match err {
                 crate::session::SessionError::Busy { .. } => ResumeFailure::OpenElsewhere,
+                crate::session::SessionError::OtherFolder { .. } => ResumeFailure::OtherFolder,
                 _ => ResumeFailure::Unavailable,
             })?;
         Ok(self.switch_to(
             Resumption {
                 session: resumed.session,
                 scope,
+                moved: resumed.moved,
             },
             mirror,
         ))
@@ -2739,6 +2773,7 @@ impl Runtime {
             Resumption {
                 session: fork,
                 scope,
+                moved: None,
             },
             mirror,
         );
@@ -2792,6 +2827,10 @@ impl Runtime {
             Some(self.model().to_string()),
         );
         replay.settings = Some(self.settings.clone());
+        replay.moved = resumption
+            .moved
+            .as_ref()
+            .map(crate::session::Moved::sentence);
         replay.keeps_fast_binding = keeps_fast_binding;
         // The band is on the provider it was on: told where the session
         // continues, and whether that provider can authenticate, when the
@@ -2809,7 +2848,7 @@ impl Runtime {
         replay.model_replaced = resumption.replaces_model(&self.config);
         self.conversation = None;
         self.resume(resumption, mirror);
-        self.publish_reply();
+        self.publish_replies();
         self.publish();
         replay
     }
@@ -2949,6 +2988,7 @@ impl Runtime {
             mirror,
         );
         self.unrecorded_resume = Some(conversation.recorder.id().clone());
+        self.left_at_question = conversation.recorder.state().stopped_question();
         self.opened = Some(conversation.recorder.id().clone());
         self.conversation = Some(conversation);
         self.conversation_lineage = Some(self.titles.lineage());
@@ -3508,7 +3548,13 @@ async fn turn_loop(
         // The select borrows `work` for its own branch, so the cancellation arm
         // cannot drain the queue where it is decided; it says so and the drain
         // happens below, outside that borrow.
-        let next = tokio::select! {
+        let next = if state.left_at_question {
+            // A place of its own among what is in hand, given back below like
+            // any piece of work's.
+            queue.outstanding.fetch_add(1, Ordering::AcqRel);
+            Taken::AskAgain
+        } else {
+            tokio::select! {
             biased;
             message = control.recv() => match message {
                 // The session is over, or the UI is gone with its sender.
@@ -3566,6 +3612,7 @@ async fn turn_loop(
             // be writing that log itself.
             titled = next_title(&mut state.title_answers) => Taken::Title(titled),
             item = queue.work.recv() => Taken::Work(item),
+            }
         };
         let item = match next {
             Taken::Abandon(through) => {
@@ -3643,6 +3690,7 @@ async fn turn_loop(
             // one.
             Taken::Work(None) => return settled(state, changes),
             Taken::Work(Some(item)) => queue.took(item),
+            Taken::AskAgain => TurnWork::AskAgain,
         };
         // What this thread wrote before this work began was written before
         // anything the work holds was given ([`Runtime::overwrote`]).
@@ -3693,6 +3741,25 @@ async fn turn_loop(
                     Ended::Turn
                 }
             }
+            TurnWork::AskAgain => {
+                let turns = state
+                    .conversation
+                    .as_ref()
+                    .map(|open| &open.recorder.state().turns);
+                let asked = turns
+                    .and_then(|turns| turns.last())
+                    .map(|turn| turn.user.clone());
+                run_turn(
+                    &mut state,
+                    asked.unwrap_or_default(),
+                    (Vec::new(), Vec::new()),
+                    events,
+                    &cancel,
+                    &control,
+                    &mut queue,
+                )
+                .await
+            }
             TurnWork::Submit(prompt) => {
                 run_turn(
                     &mut state,
@@ -3737,17 +3804,10 @@ async fn turn_loop(
                 Ended::Turn
             }
             TurnWork::Resume(id) => {
-                match state.resume_by_id(&id, &cancel.mirror()) {
-                    Ok(replay) => {
-                        bridge::send_terminal(events, UiEvent::Resumed(replay)).await;
-                        state.say_goal_unfinished(events).await;
-                    }
-                    Err(failure) => {
-                        let failed = UiEvent::ResumeFailed { id, failure };
-                        bridge::send_terminal(events, failed).await;
-                    }
-                }
-                Ended::Turn
+                resume_picked(&mut state, id, Elsewhere::Refuse, events, &cancel).await
+            }
+            TurnWork::ResumeHere(id) => {
+                resume_picked(&mut state, id, Elsewhere::OpenHere, events, &cancel).await
             }
             TurnWork::ForkPoints => {
                 let points = state.fork_points();
@@ -3779,7 +3839,7 @@ async fn turn_loop(
         // later that does either is covered without remembering to be.
         // A reset drops it outside these arms and republishes there
         // ([`drop_conversation`]).
-        state.publish_reply();
+        state.publish_replies();
         // **After the terminal event, not before it.** The place `submit`
         // claimed covers the whole of one piece of work, so the moment it is
         // given back is the moment the queue really has room -- and by then the
@@ -3810,6 +3870,27 @@ async fn turn_loop(
             Ended::Turn => {}
         }
     }
+}
+
+/// The session `/resume` picked made the conversation, or why it was not
+/// ([`Runtime::resume_by_id`]).
+async fn resume_picked(
+    state: &mut Runtime,
+    id: String,
+    elsewhere: Elsewhere,
+    events: &Sender<UiEvent>,
+    cancel: &Cancellation,
+) -> Ended {
+    match state.resume_by_id(&id, elsewhere, &cancel.mirror()) {
+        Ok(replay) => {
+            bridge::send_terminal(events, UiEvent::Resumed(replay)).await;
+            state.say_goal_unfinished(events).await;
+        }
+        Err(failure) => {
+            bridge::send_terminal(events, UiEvent::ResumeFailed { id, failure }).await;
+        }
+    }
+    Ended::Turn
 }
 
 /// A reset, from the loop: what its stop dropped is told before the
@@ -3859,7 +3940,7 @@ async fn drop_conversation(state: &mut Runtime, events: &Sender<UiEvent>, throug
     // conversation is cancelled already, and what was asked since is the next
     // one's.
     state.conversation_lineage = None;
-    state.publish_reply();
+    state.publish_replies();
     state.publish();
     bridge::send_terminal(events, UiEvent::Fresh { through }).await;
     // A title the conversation that starts now already has: asked by a prompt
@@ -3905,6 +3986,9 @@ fn settled(mut state: Runtime, changes: &mut UnboundedReceiver<Change>) -> Optio
 enum Taken {
     /// Work to do, or a closed channel.
     Work(Option<TurnWork>),
+    /// The question the session was left at, which is asked before anything
+    /// else is taken.
+    AskAgain,
     /// The user interrupted, having submitted this many things by then.
     /// Anything waiting from among them is dropped.
     Abandon(usize),
@@ -4167,7 +4251,7 @@ async fn run_turn(
     // shown this turn ending copies this turn's reply. Published again after
     // the work is over ([`turn_loop`]), which is the copy that covers every
     // other kind of work; this is the one that is ordered against the event.
-    state.publish_reply();
+    state.publish_replies();
     match caught {
         Ok(failure) => {
             // The turn is in the conversation's count now, and so is any
@@ -4200,9 +4284,9 @@ async fn run_turn(
 /// `context_compaction` target, `input_interrupt_runtime.zig:77-90`): the
 /// notes request is cancelled with the work's own token, and what was queued
 /// behind it goes with it. The ending is sent through `send_terminal`, so a
-/// cancellation cannot drop the one event that clears the row. Nothing about
-/// a compaction is written into the transcript, which is upstream's tested
-/// contract (`tui-compaction-activity.test.ts:228-241`).
+/// cancellation cannot drop the one event that clears the row. The transcript
+/// gets the one line of a compaction that succeeded, and nothing else about it
+/// (`assertCompactionQuiet`, `tui-compaction-activity.test.ts:319-343@v0.0.21`).
 async fn run_compact(
     state: &mut Runtime,
     events: &Sender<UiEvent>,
@@ -4263,7 +4347,14 @@ async fn compact_between_turns(
             Origin::Manual,
             "ContextCompactionUnavailable",
         );
-        return Feedback::NotStarted;
+        return if state.provider.is_none() {
+            Feedback::NoCredential
+        } else {
+            Feedback::NotStarted
+        };
+    }
+    if let Some(open) = state.conversation.as_mut() {
+        open.recorder.conclude_left_turn();
     }
     let size = state.compaction_size();
     compact_conversation(state, size, Origin::Manual, context, events, turn).await
@@ -4289,11 +4380,23 @@ fn transaction_failed(context: Context, stage: &str, origin: Origin, err: &str) 
     }
 }
 
+/// Tells the band how far a compaction's notes have come, from inside the
+/// stream that brings them: the thread waits for room, as it does for a turn's
+/// text (`bridge`'s sink), and a stopped compaction waits for nothing.
+fn tell_notes(
+    events: &Sender<UiEvent>,
+    token: &tokio_util::sync::CancellationToken,
+    progress: compact::Progress,
+) {
+    let told = UiEvent::Compaction(Update::Notes(progress));
+    let _ = bridge::park_on(bridge::send_ui(events, token, told));
+}
+
 /// Plans, asks for, and saves one compaction of the open conversation, and
 /// says how it ended. The band is told when it begins -- an automatic one
 /// only once something has been chosen, as upstream's progress starts at
-/// `.chosen` (`compactor.zig:181-184`) -- and when the notes request is about
-/// to go.
+/// `.chosen` (`compactor.zig:181-184`) -- how far its notes have come, and
+/// when it is being saved.
 async fn compact_conversation(
     state: &mut Runtime,
     size: Size,
@@ -4331,14 +4434,6 @@ async fn compact_conversation(
         )
         .await;
     }
-    if plan.needs_model() {
-        let _ = bridge::send_ui(
-            events,
-            &turn.token,
-            UiEvent::Compaction(Update::Summarizing),
-        )
-        .await;
-    }
     // Between turns no turn is waiting to know whether a notes request
     // was spent: nothing reads it after.
     let spent = compact::Spent::default();
@@ -4366,6 +4461,7 @@ async fn compact_conversation(
             // Between turns there is no request to follow
             // (`app_agent_runtime.zig:1112-1129`).
             conversation: None,
+            progress: &|progress| tell_notes(events, &turn.token, progress),
         };
         compact::finish(&plan, &caller).await
     };
@@ -4385,6 +4481,7 @@ async fn compact_conversation(
         transaction_failed(context, "summary", origin, "Cancelled");
         return Feedback::Cancelled;
     }
+    bridge::try_send_terminal(events, UiEvent::Compaction(Update::Saving));
     let before = conversation.recorder.state().last_event_seq;
     let removed_turns = plan.turn_count();
     conversation.recorder.commit(event);
@@ -4857,7 +4954,7 @@ async fn await_catalog_for_window(
 /// request the provider refused as too large, once
 /// (`orchestrator.zig:7286-7322`, `:8099-8124`). The turns before the one in
 /// progress are compacted; the turn goes on with the compacted form in place
-/// of them, on its own clock, and the row says `Compacting` meanwhile.
+/// of them, its clock held meanwhile, and the row says how far it has come.
 ///
 /// One that began and did not finish ends the turn: the row keeps the
 /// sentence and the turn's conclusion says nothing more, as upstream keeps
@@ -5111,14 +5208,6 @@ impl crate::agent::StepCompactor for TurnCompactor {
             UiEvent::Compaction(Update::Began { automatic: true }),
         )
         .await;
-        if plan.needs_model() {
-            let _ = bridge::send_ui(
-                &self.events,
-                &self.token,
-                UiEvent::Compaction(Update::Summarizing),
-            )
-            .await;
-        }
         let finished = {
             let efforts = |name: &str| {
                 self.efforts
@@ -5137,6 +5226,7 @@ impl crate::agent::StepCompactor for TurnCompactor {
                 // After a refusal the conversation no longer fits
                 // (`orchestrator.zig:7390-7393`).
                 conversation: (!check.overflow).then_some((check.conversation, &self.options)),
+                progress: &|progress| tell_notes(&self.events, &self.token, progress),
             };
             compact::finish(&plan, &caller).await
         };
@@ -5155,6 +5245,7 @@ impl crate::agent::StepCompactor for TurnCompactor {
                 return Err(Self::ended_turn(&failure));
             }
         };
+        bridge::try_send_terminal(&self.events, UiEvent::Compaction(Update::Saving));
         let before = check
             .journal
             .state()
@@ -5609,19 +5700,43 @@ async fn change_model(
 /// `execution_memory.zig:449-452`), so a resumed session must not replay the
 /// user's own refusal of a call they never decided. What the model was told
 /// is unchanged: only the row's half of the result is rewritten.
+///
+/// And with the turn left where it was when the session ends at a question of
+/// the model's: nobody has said no to it, so the log keeps it unanswered, as a
+/// kill leaves it, and the next open asks it again
+/// ([`crate::session::store::left`]).
 struct StoppedAtApproval<'a> {
     inner: &'a mut dyn TurnJournal,
     control: &'a ControlChannel,
+    /// The session is ending at a question: nothing more of the turn is
+    /// written.
+    left: bool,
+}
+
+impl<'a> StoppedAtApproval<'a> {
+    fn new(inner: &'a mut dyn TurnJournal, control: &'a ControlChannel) -> Self {
+        Self {
+            inner,
+            control,
+            left: false,
+        }
+    }
 }
 
 impl TurnJournal for StoppedAtApproval<'_> {
     fn record(&mut self, mut event: SessionEvent) {
-        if let SessionEvent::ToolResult { ending, .. } = &mut event {
+        if let SessionEvent::ToolResult { tool, ending, .. } = &mut event {
+            self.left |= tool == crate::tools::question::ASK_USER_QUESTION.name()
+                && *ending == Some(crate::session::ToolEnding::Cancelled)
+                && self.control.leaving();
             if *ending == Some(crate::session::ToolEnding::Denied) && self.control.stopping() {
                 *ending = Some(crate::session::ToolEnding::Cancelled);
             }
         }
-        self.inner.record(event);
+        // The goal is the session's and not the turn's.
+        if !self.left || matches!(event, SessionEvent::GoalChanged { .. }) {
+            self.inner.record(event);
+        }
     }
 
     fn change_made(&mut self, call_id: &str, change: &crate::permission::ApprovalDiff) {
@@ -6369,6 +6484,9 @@ async fn one_turn(
     control: &ControlChannel,
 ) -> Option<String> {
     let going_on = left.take();
+    // Read once: a turn that is refused below is not asked about again.
+    let stopped = std::mem::take(&mut state.left_at_question);
+    let fresh = going_on.is_none() && !stopped;
     let (images, bindings) = attached;
     // The matrix row for a panic on the thread that owns nothing. It is taken
     // here, inside the caught body, because what is being measured is that a
@@ -6389,7 +6507,7 @@ async fn one_turn(
             conversation
                 .recorder
                 .state()
-                .turns
+                .loaded_turns()
                 .iter()
                 .any(|turn| !turn.images.is_empty() && !turn.answered_nothing())
         });
@@ -6494,7 +6612,7 @@ async fn one_turn(
             state.context_window(),
         )
     };
-    if going_on.is_none() {
+    if fresh {
         say_skills(&skills, events, turn).await;
     }
     let options = match state.request_options() {
@@ -6548,6 +6666,10 @@ async fn one_turn(
         .as_mut()
         .expect("the conversation was just opened");
 
+    // Past every refusal, which writes nothing.
+    if fresh {
+        conversation.recorder.conclude_left_turn();
+    }
     record_resumed_selection(
         conversation,
         &mut state.unrecorded_resume,
@@ -6555,7 +6677,7 @@ async fn one_turn(
         state.config.permission_mode,
         provider_id,
     );
-    if going_on.is_none() {
+    if fresh {
         conversation
             .recorder
             .commit(SessionEvent::ProjectContextRecorded {
@@ -6570,14 +6692,22 @@ async fn one_turn(
 
     let wire = state.config.provider.wire();
     let log = conversation.recorder.state();
-    let replay = match going_on {
-        None => log.history_messages(wire, &model),
+    let replay = if fresh {
+        log.history_messages(wire.clone(), &model)
+    } else {
         // The turn's own messages are the machine's.
-        Some(_) => log.history_messages_before_open(wire, &model),
+        log.history_messages_before_open(wire.clone(), &model)
     };
     // An earlier run of this session may have heard from the model.
     let answered = answered || log.answered_by(&model);
-    let replay_copies = replay.copies;
+    let mut replay_copies = replay.copies;
+    let going_on = going_on.or_else(|| {
+        let left = stopped
+            .then(|| stopped_turn(log, &wire, &model))
+            .flatten()?;
+        replay_copies.extend(left.copies.iter().cloned());
+        Some(crate::agent::Left::stopped(left))
+    });
 
     let request = TurnRequest {
         images,
@@ -6613,10 +6743,7 @@ async fn one_turn(
     );
     // And a refusal the stop answered is recorded as the stop
     // ([`StoppedAtApproval`]).
-    let mut journal = StoppedAtApproval {
-        inner: &mut teed,
-        control,
-    };
+    let mut journal = StoppedAtApproval::new(&mut teed, control);
     // And each request the turn settles, as the full transcript's `» network:`
     // record (`super::full_transcript::Networked`).
     let provider = super::full_transcript::Networked::new(
@@ -6778,8 +6905,7 @@ fn fast_unavailable(state: &Runtime) -> bool {
 /// in Ultra mode -- that a response's finish did not confirm the Ultra tier
 /// (`orchestrator.zig:8015-8022`; the tier is the Gateway's own word,
 /// [`crate::gateway::protocol::Completion::service_tier`]). After the
-/// response, as upstream checks it once the stream has completed, so the
-/// sentence lands ahead of the line the answer's presenter still holds.
+/// response, as upstream checks it once the stream has completed.
 struct ServedUltra<'a> {
     provider: &'a dyn crate::gateway::Provider,
     ultrafast: bool,
@@ -6950,6 +7076,18 @@ mod tests {
 
     /// A configuration from a home and a workspace that exist and hold no
     /// settings.
+    /// The saved session of this workspace that `selector` names, opened as a
+    /// launch opens it.
+    fn open_saved(
+        config: &RuntimeConfig,
+        selector: &crate::session::Selector,
+    ) -> io::Result<Resumption> {
+        match Resumption::open(config, selector)? {
+            Opened::Session(resumed) => Ok(*resumed),
+            Opened::Elsewhere(session) => panic!("it works in {}", session.workspace),
+        }
+    }
+
     fn config(home: &std::path::Path, workspace: &std::path::Path) -> RuntimeConfig {
         RuntimeConfig::load_with(
             &Environment::new(Some(home.to_path_buf()), BTreeMap::new()),
@@ -7053,7 +7191,7 @@ mod tests {
                 control: control_tx,
                 outstanding: Arc::new(AtomicUsize::new(0)),
                 accepted: Arc::new(AtomicUsize::new(0)),
-                reply: LastReply::default(),
+                replies: Replies::default(),
                 status: StatusBoard::unpublished(),
                 permissions: mpsc::unbounded_channel().0,
                 live: LiveAuthority::new(PermissionMode::Auto),
@@ -7121,7 +7259,7 @@ mod tests {
                 control: control_tx,
                 outstanding: Arc::new(AtomicUsize::new(0)),
                 accepted: Arc::new(AtomicUsize::new(0)),
-                reply: LastReply::default(),
+                replies: Replies::default(),
                 status: StatusBoard::unpublished(),
                 permissions: mpsc::unbounded_channel().0,
                 live: LiveAuthority::new(PermissionMode::Auto),
@@ -7168,7 +7306,7 @@ mod tests {
                 control: control_tx,
                 outstanding: Arc::new(AtomicUsize::new(0)),
                 accepted: Arc::new(AtomicUsize::new(0)),
-                reply: LastReply::default(),
+                replies: Replies::default(),
                 status: StatusBoard::unpublished(),
                 permissions: mpsc::unbounded_channel().0,
                 live: LiveAuthority::new(PermissionMode::Auto),
@@ -7663,7 +7801,7 @@ mod tests {
             control,
             outstanding: Arc::new(AtomicUsize::new(0)),
             accepted: Arc::new(AtomicUsize::new(0)),
-            reply: LastReply::default(),
+            replies: Replies::default(),
             status: StatusBoard::unpublished(),
             permissions: mpsc::unbounded_channel().0,
             live: LiveAuthority::new(PermissionMode::Auto),
@@ -8027,7 +8165,7 @@ mod tests {
         // And a resume reads exactly that.
         let id = conversation.recorder.id().clone();
         state.conversation = None;
-        let resumed = Resumption::open(&state.config, &crate::session::Selector::Id(id))
+        let resumed = open_saved(&state.config, &crate::session::Selector::Id(id))
             .expect("the saved session opens");
         assert_eq!(
             resumed.session.state().grants,
@@ -8728,6 +8866,11 @@ mod tests {
         assert_eq!(recorder.failure(), None, "the log refused the turn");
     }
 
+    /// What `/copy` alone would copy now.
+    fn newest(replies: &Replies) -> Option<Arc<str>> {
+        replies.get().first().cloned()
+    }
+
     #[test]
     fn a_turn_publishes_the_reply_before_its_conclusion_is_sent() {
         // A `/copy` typed the moment the UI shows a turn ending must copy that
@@ -8739,10 +8882,10 @@ mod tests {
             Bundle::select(&state.config, &CancelToken::new()).is_err(),
             "the fixture would reach a real endpoint"
         );
-        let reply = LastReply::default();
-        state.reply = reply.clone();
+        let replies = Replies::default();
+        state.replies = replies.clone();
         answered(&mut state, "the reply,\twith its tab");
-        assert_eq!(reply.get(), None, "published before any work ran");
+        assert_eq!(newest(&replies), None, "published before any work ran");
 
         let (events, mut seen) = mpsc::channel::<UiEvent>(2);
         let (_work_tx, mut work_rx) = mpsc::channel::<TurnWork>(1);
@@ -8775,7 +8918,7 @@ mod tests {
             }
             // `TurnStarted` and the word that the prompt never left hold both
             // permits: the conclusion is not sent.
-            let published = reply.get();
+            let published = newest(&replies);
             assert_eq!(
                 seen.recv().await,
                 Some(UiEvent::TurnStarted { submission: 1 })
@@ -8800,11 +8943,11 @@ mod tests {
         // piece of work ended.
         for between_turns in [true, false] {
             let (_home, _workspace, mut state) = recording();
-            let reply = LastReply::default();
-            state.reply = reply.clone();
+            let replies = Replies::default();
+            state.replies = replies.clone();
             answered(&mut state, "an answer");
-            state.publish_reply();
-            assert_eq!(reply.get().as_deref(), Some("an answer"));
+            state.publish_replies();
+            assert_eq!(newest(&replies).as_deref(), Some("an answer"));
 
             let (work_tx, mut work_rx) = mpsc::channel::<TurnWork>(WORK_LIMIT);
             let (events, mut seen) = mpsc::channel::<UiEvent>(bridge::UI_EVENTS);
@@ -8832,7 +8975,7 @@ mod tests {
             }
             drop(work_tx);
             assert_eq!(
-                reply.get(),
+                newest(&replies),
                 None,
                 "a reset left the old conversation's reply"
             );
@@ -8970,14 +9113,21 @@ mod tests {
     }
 
     #[test]
-    fn the_handle_reads_the_reply_the_runtime_published() {
+    fn the_handle_reads_the_replies_the_runtime_published() {
         let (handle, _work, _control) = WorkHandle::detached();
-        assert_eq!(handle.last_reply(), None);
-        handle.reply.publish(Some("first"));
-        handle.reply.publish(Some("second"));
-        assert_eq!(handle.last_reply().as_deref(), Some("second"));
-        handle.reply.publish(None);
-        assert_eq!(handle.last_reply(), None);
+        let read = |handle: &WorkHandle| -> Vec<Arc<str>> { handle.replies().to_vec() };
+        assert_eq!(read(&handle), []);
+        handle.replied(&["first"]);
+        handle.replied(&["second", "first"]);
+        let held = read(&handle);
+        assert_eq!(held, ["second".into(), "first".into()]);
+        // Published again, a reply is the one that is held, not a copy of it.
+        handle.replied(&["third", "second", "first"]);
+        let again = read(&handle);
+        assert_eq!(again, ["third".into(), "second".into(), "first".into()]);
+        assert!(Arc::ptr_eq(&held[0], &again[1]) && Arc::ptr_eq(&held[1], &again[2]));
+        handle.replied(&[]);
+        assert_eq!(read(&handle), []);
     }
 
     #[test]
@@ -9280,7 +9430,7 @@ mod tests {
         };
 
         // The launch's (`super::super::hold`).
-        let launch = Resumption::open(&config, &crate::session::Selector::Id(id.clone()))
+        let launch = open_saved(&config, &crate::session::Selector::Id(id.clone()))
             .expect("the saved session opens")
             .hydration();
         let text = replayed_text(&launch);
@@ -9300,7 +9450,7 @@ mod tests {
         // as long as a start may take, since that start is what holds it.
         let deadline = Instant::now() + crate::process::START_PATIENCE;
         let replay = loop {
-            match state.resume_by_id(id.as_str(), &CancelToken::new()) {
+            match state.resume_by_id(id.as_str(), Elsewhere::Refuse, &CancelToken::new()) {
                 Ok(replay) => break replay,
                 Err(super::super::session_picker::ResumeFailure::OpenElsewhere)
                     if Instant::now() < deadline =>
@@ -9339,7 +9489,7 @@ mod tests {
         );
         let id = a_saved_session(&config, &grant);
 
-        let resumed = Resumption::open(&config, &crate::session::Selector::Id(id.clone()))
+        let resumed = open_saved(&config, &crate::session::Selector::Id(id.clone()))
             .expect("the saved session opens");
         assert_eq!(
             resumed.hydration().title.as_deref(),
@@ -9520,7 +9670,7 @@ mod tests {
         // fail a refusal.
         let before_tries = crate::session::store::lock_attempts_on_this_thread();
         assert_eq!(
-            state.resume_by_id(saved.as_str(), &CancelToken::new()),
+            state.resume_by_id(saved.as_str(), Elsewhere::Refuse, &CancelToken::new()),
             Err(ResumeFailure::OpenElsewhere)
         );
         assert_eq!(
@@ -9533,12 +9683,12 @@ mod tests {
 
         // A name that is not a session is the other failure.
         assert_eq!(
-            state.resume_by_id("not a session id!", &CancelToken::new()),
+            state.resume_by_id("not a session id!", Elsewhere::Refuse, &CancelToken::new()),
             Err(ResumeFailure::Unavailable)
         );
 
         let replay = state
-            .resume_by_id(saved.as_str(), &CancelToken::new())
+            .resume_by_id(saved.as_str(), Elsewhere::Refuse, &CancelToken::new())
             .expect("resumed");
         assert_eq!(replay.title.as_deref(), Some("first question alpha"));
         assert_eq!(replay.turns.len(), 1);
@@ -9562,6 +9712,55 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_session_of_another_folder_is_asked_about_and_opened_here_only_when_told_to() {
+        use super::super::session_picker::ResumeFailure;
+        let home = tempfile::tempdir().expect("a home");
+        let [theirs, here] = [(); 2].map(|()| tempfile::tempdir().expect("a workspace"));
+        let theirs = theirs.path().canonicalize().expect("a real path");
+        let here = here.path().canonicalize().expect("a real path");
+        for folder in [&theirs, &here] {
+            std::fs::create_dir_all(folder).expect("a folder");
+        }
+        let saved = a_saved_session(
+            &config(home.path(), &theirs),
+            &Grant::new("edit_file", "notes.txt".to_string()),
+        );
+        let config = config(home.path(), &here);
+        let named = crate::session::Selector::Id(saved.clone());
+        let log = || {
+            let dir = home.path().join(".xfx/sessions").join(saved.as_str());
+            ["events.jsonl", "session.json"].map(|name| std::fs::read(dir.join(name)).unwrap())
+        };
+        let before = log();
+        // A launch opens nothing, and has the row the picker asks about.
+        match Resumption::open(&config, &named).expect("read") {
+            Opened::Elsewhere(row) => {
+                assert_eq!(row.id, saved.as_str());
+                assert_eq!(row.workspace, theirs.to_str().unwrap());
+                assert_eq!(row.title.as_deref(), Some("first question alpha"));
+            }
+            Opened::Session(_) => panic!("opened in another folder"),
+        }
+        let store = open_store(&config).expect("a store");
+        let mut state = a_runtime(config, store, a_prompter(), a_questioner());
+        let refused = state.resume_by_id(saved.as_str(), Elsewhere::Refuse, &CancelToken::new());
+        assert_eq!(refused, Err(ResumeFailure::OtherFolder));
+        assert!(state.conversation.is_none());
+        assert_eq!(log(), before, "a question wrote to the session");
+
+        let replay = state
+            .resume_by_id(saved.as_str(), Elsewhere::OpenHere, &CancelToken::new())
+            .expect("opened here");
+        let moved = format!(
+            "this session worked in {} \u{b7} it now works in {}",
+            theirs.display(),
+            here.display()
+        );
+        assert_eq!(replay.moved, Some(moved));
+        assert_ne!(log(), before);
+    }
+
     /// The words of every goal notice in `seen`.
     fn goal_notices(seen: &mut mpsc::Receiver<UiEvent>) -> Vec<String> {
         std::iter::from_fn(|| seen.try_recv().ok())
@@ -9580,7 +9779,7 @@ mod tests {
         let saved = a_saved_session(&config, &Grant::new("edit_file", "notes.txt".to_string()));
         // Left active, as a process that died in the goal's turn leaves it.
         let task = crate::goal::Action::Set("write the report".to_string());
-        let opened = Resumption::open(&config, &crate::session::Selector::Id(saved.clone()))
+        let opened = open_saved(&config, &crate::session::Selector::Id(saved.clone()))
             .expect("the session opens");
         assert_eq!(opened.unfinished_goal(), None, "it has no goal yet");
         let mut recorder = crate::session::SessionRecorder::new(
@@ -9592,7 +9791,7 @@ mod tests {
         let says = "interrupted \u{b7} write the report \u{b7} /goal resume to go on";
 
         // At launch, before the band is up.
-        let opened = Resumption::open(&config, &crate::session::Selector::Id(saved.clone()))
+        let opened = open_saved(&config, &crate::session::Selector::Id(saved.clone()))
             .expect("the session opens");
         assert_eq!(
             opened.unfinished_goal(),
@@ -9825,7 +10024,7 @@ mod tests {
         let mut config = saved_under.clone();
         config.model = "another-model".to_string();
         config.permission_mode = PermissionMode::Yolo;
-        let resumed = Resumption::open(&config, &crate::session::Selector::Id(id))
+        let resumed = open_saved(&config, &crate::session::Selector::Id(id))
             .expect("the saved session opens");
         assert_eq!(resumed.model(), saved_under.model);
         let store = open_store(&config).expect("a store");
@@ -9939,7 +10138,7 @@ mod tests {
         let before = session_files(&state, &saved);
 
         state
-            .resume_by_id(saved.as_str(), &CancelToken::new())
+            .resume_by_id(saved.as_str(), Elsewhere::Refuse, &CancelToken::new())
             .expect("resumed");
         assert_eq!(session_files(&state, &saved), before, "the picker wrote");
 
@@ -9967,16 +10166,18 @@ mod tests {
             .iter()
             .filter_map(|event| event["kind"].as_str())
             .collect();
+        // The saved session's one turn has no end of its own.
         assert_eq!(
-            kinds[..3],
+            kinds[..4],
             [
+                "turn_concluded",
                 "preferences_changed",
                 "project_context_recorded",
                 "user_message"
             ],
             "{kinds:?}"
         );
-        assert_eq!(appended[0]["permission_mode"], "yolo", "{}", appended[0]);
+        assert_eq!(appended[1]["permission_mode"], "yolo", "{}", appended[1]);
         assert_eq!(
             kinds
                 .iter()
@@ -10006,7 +10207,7 @@ mod tests {
         let mut state = a_runtime(config, store, a_prompter(), a_questioner());
         let before = session_files(&state, &saved);
         state
-            .resume_by_id(saved.as_str(), &CancelToken::new())
+            .resume_by_id(saved.as_str(), Elsewhere::Refuse, &CancelToken::new())
             .expect("resumed");
         let (events_tx, _events_rx) = mpsc::channel(bridge::UI_EVENTS);
         on_a_runtime(drop_conversation(&mut state, &events_tx, 0));
@@ -10179,8 +10380,7 @@ mod tests {
         later.fast_mode = false;
         later.model = "fake/model-a".to_string();
         later.sources.model = crate::config::SettingSource::ProcessOverride;
-        let resumed =
-            Resumption::open(&later, &crate::session::Selector::Id(id.clone())).expect("opens");
+        let resumed = open_saved(&later, &crate::session::Selector::Id(id.clone())).expect("opens");
         assert_eq!(resumed.settings(), Some(&chosen));
         assert_eq!(
             resumed.selection(&later, &later.model),
@@ -10191,7 +10391,7 @@ mod tests {
         let store = open_store(&later).expect("a store");
         let mut state = a_runtime(later, store, a_prompter(), a_questioner());
         state
-            .resume_by_id(id.as_str(), &CancelToken::new())
+            .resume_by_id(id.as_str(), Elsewhere::Refuse, &CancelToken::new())
             .expect("resumed");
         assert_eq!(state.settings, chosen);
         assert_eq!(state.config.permission_mode, PermissionMode::Yolo);
@@ -10671,7 +10871,7 @@ mod tests {
         let mut state = a_runtime(launched, store, a_prompter(), a_questioner());
         assert_eq!(state.settings, TurnSettings::default());
         state
-            .resume_by_id(saved.as_str(), &CancelToken::new())
+            .resume_by_id(saved.as_str(), Elsewhere::Refuse, &CancelToken::new())
             .expect("resumed");
         state
             .selector
@@ -10734,7 +10934,7 @@ mod tests {
         let saved_under = config(home.path(), workspace.path());
         let grant = Grant::new("edit_file", "notes.txt".to_string());
         let id = a_saved_session(&saved_under, &grant);
-        let resumed = Resumption::open(&saved_under, &crate::session::Selector::Id(id))
+        let resumed = open_saved(&saved_under, &crate::session::Selector::Id(id))
             .expect("the saved session opens");
         let store = open_store(&saved_under).expect("a store");
         let mut state = a_runtime(saved_under.clone(), store, a_prompter(), a_questioner());
@@ -10783,7 +10983,7 @@ mod tests {
             crate::session::Selector::Last,
             crate::session::Selector::Id(SessionId::parse("no-such-session").expect("an id")),
         ] {
-            let Err(err) = Resumption::open(&config, &selector) else {
+            let Err(err) = open_saved(&config, &selector) else {
                 panic!("{selector:?} opened a session that does not exist");
             };
             assert!(!err.to_string().is_empty(), "{selector:?}");
@@ -10816,7 +11016,7 @@ mod tests {
                 control: control_tx,
                 outstanding: Arc::new(AtomicUsize::new(0)),
                 accepted: Arc::new(AtomicUsize::new(0)),
-                reply: LastReply::default(),
+                replies: Replies::default(),
                 status: StatusBoard::unpublished(),
                 permissions: mpsc::unbounded_channel().0,
                 live: LiveAuthority::new(PermissionMode::Auto),
@@ -11534,17 +11734,9 @@ mod tests {
         let (_tx, rx) = mpsc::unbounded_channel();
         let control = ControlChannel::new(rx);
         let mut kept = Kept::default();
-        StoppedAtApproval {
-            inner: &mut kept,
-            control: &control,
-        }
-        .record(refused());
+        StoppedAtApproval::new(&mut kept, &control).record(refused());
         control.give_back(TurnControl::Cancel { through: 1 });
-        StoppedAtApproval {
-            inner: &mut kept,
-            control: &control,
-        }
-        .record(refused());
+        StoppedAtApproval::new(&mut kept, &control).record(refused());
         let endings: Vec<_> = kept
             .0
             .iter()
@@ -11568,10 +11760,7 @@ mod tests {
         );
         // Everything else the turn hands its journal goes through unchanged:
         // a default left in the wrapper would be the recorder's work undone.
-        let mut wrapper = StoppedAtApproval {
-            inner: &mut kept,
-            control: &control,
-        };
+        let mut wrapper = StoppedAtApproval::new(&mut kept, &control);
         wrapper.change_made("w", &crate::permission::ApprovalDiff::of("a\n", "b\n"));
         wrapper.presented("w", "write_file", "shown");
         // The directory the images were copied into is the recorder's
@@ -11610,6 +11799,63 @@ mod tests {
             Some(TurnControl::Cancel { through: 1 })
         );
         assert!(!control.stopping());
+    }
+
+    #[test]
+    fn a_session_that_ends_at_a_question_leaves_it_unanswered_in_the_log() {
+        #[derive(Default)]
+        struct Kept(Vec<&'static str>);
+        impl TurnJournal for Kept {
+            fn record(&mut self, event: SessionEvent) {
+                self.0.push(event.kind());
+            }
+            fn change_made(&mut self, _: &str, _: &crate::permission::ApprovalDiff) {}
+            fn presented(&mut self, _: &str, _: &str, _: &str) {}
+            fn attach_images(&mut self, _: &[crate::image::Image]) -> Option<std::path::PathBuf> {
+                None
+            }
+            fn attach_tool_images(&mut self, _: &str, _: &[crate::image::ToolImage]) {}
+            fn state(&self) -> Option<&crate::session::DurableState> {
+                None
+            }
+        }
+        // What the turn writes as it ends.
+        let ends = || {
+            [
+                SessionEvent::ToolResult {
+                    call_id: "q".to_string(),
+                    tool: "ask_user_question".to_string(),
+                    ok: false,
+                    output: crate::tools::question::ABORTED_OUTPUT.to_string(),
+                    ending: Some(crate::session::ToolEnding::Cancelled),
+                    lines: None,
+                    change: None,
+                },
+                SessionEvent::GoalChanged { goal: None },
+                SessionEvent::TurnConcluded {
+                    outcome: crate::session::TurnConclusion::Interrupted {
+                        reason: crate::agent::TurnError::Cancelled.to_string(),
+                        terminal_reason: Some(crate::session::TerminalReason::Cancelled),
+                        cancellation_origin: crate::session::CancellationOrigin::Turn,
+                    },
+                },
+            ]
+        };
+        let written = |stop: TurnControl| {
+            let (_tx, rx) = mpsc::unbounded_channel();
+            let control = ControlChannel::new(rx);
+            control.give_back(stop);
+            let mut kept = Kept::default();
+            let mut journal = StoppedAtApproval::new(&mut kept, &control);
+            ends().into_iter().for_each(|event| journal.record(event));
+            kept.0
+        };
+        assert_eq!(written(TurnControl::Shutdown), ["goal_changed"]);
+        assert_eq!(
+            written(TurnControl::Cancel { through: 1 }),
+            ["tool_result", "goal_changed", "turn_concluded"],
+            "the person's own stop is an answer"
+        );
     }
 
     /// The log of the session `id` names, under `home`.
@@ -12384,6 +12630,7 @@ mod tests {
                             target: "notes.txt".into(),
                             summary: "replace `alpha` with `beta` in notes.txt".into(),
                             always_scope: "allow every future edit_file to `notes.txt`".into(),
+                            why: None,
                             diff: None,
                             subject: crate::permission::ApprovalSubject::Path("notes.txt".into()),
                         })
@@ -13861,7 +14108,7 @@ mod tests {
         };
         // At launch, through the resumption.
         let resumed =
-            Resumption::open(&config, &crate::session::Selector::Id(saved.clone())).expect("opens");
+            open_saved(&config, &crate::session::Selector::Id(saved.clone())).expect("opens");
         assert_eq!(resumed.settings(), Some(&chosen));
         drop(resumed);
         // From the picker, into a runtime in other settings.
@@ -13869,7 +14116,7 @@ mod tests {
         let mut state = a_runtime(config, store, a_prompter(), a_questioner());
         assert_eq!(state.settings, TurnSettings::default());
         let replay = state
-            .resume_by_id(saved.as_str(), &CancelToken::new())
+            .resume_by_id(saved.as_str(), Elsewhere::Refuse, &CancelToken::new())
             .expect("resumed");
         assert_eq!(state.settings, chosen);
         assert_eq!(replay.settings, Some(chosen));
@@ -13911,7 +14158,7 @@ mod tests {
             recorder.id().clone()
         };
         let opened = |id: &SessionId| {
-            Resumption::open(&config, &crate::session::Selector::Id(id.clone())).expect("opens")
+            open_saved(&config, &crate::session::Selector::Id(id.clone())).expect("opens")
         };
         let model = config.model.as_str();
 
@@ -14018,7 +14265,7 @@ mod tests {
         config.model = "zai/glm-5.2".to_string();
         config.sources.model = crate::config::SettingSource::UserGlobal;
         let opened = |config: &RuntimeConfig, id: SessionId| {
-            Resumption::open(config, &crate::session::Selector::Id(id)).expect("opens")
+            open_saved(config, &crate::session::Selector::Id(id)).expect("opens")
         };
 
         // On llmux in its own model: the profile's model is the Gateway's,
@@ -14094,7 +14341,7 @@ mod tests {
         let mut unchosen = config.clone();
         unchosen.sources.model = crate::config::SettingSource::CompiledDefault;
         let opened = |config: &RuntimeConfig, id: SessionId| {
-            Resumption::open(config, &crate::session::Selector::Id(id)).expect("opens")
+            open_saved(config, &crate::session::Selector::Id(id)).expect("opens")
         };
         // The same model, recorded by a later `PreferencesChanged` over a
         // clean start.
@@ -14254,7 +14501,7 @@ mod tests {
             a_questioner(),
         );
         let replay = state
-            .resume_by_id(saved.as_str(), &CancelToken::new())
+            .resume_by_id(saved.as_str(), Elsewhere::Refuse, &CancelToken::new())
             .expect("resumed");
         assert_eq!(state.config.provider, ProviderId::Llmux);
         assert_eq!(state.selector.provider(), ProviderId::Llmux);
@@ -14431,7 +14678,7 @@ mod tests {
         assert_eq!(undo_said(&mut events_rx), "Nothing to undo.");
 
         state
-            .resume_by_id(&id, &CancelToken::new())
+            .resume_by_id(&id, Elsewhere::Refuse, &CancelToken::new())
             .expect("the session resumes");
         on_a_runtime(run_undo(&state, &events_tx, Mark::LATEST, false));
         assert_eq!(undo_said(&mut events_rx), "Nothing to undo.");
@@ -16360,30 +16607,29 @@ mod tests {
         /// Whether the model's question came back as the user's cancellation
         /// rather than as a failure or an unanswered call.
         fn question_was_cancelled(&mut self) -> bool {
-            self.question_came_back(true, "the question was cancelled")
+            self.question_came_back(true, crate::tools::Outcome::Finished)
         }
 
         /// Whether the model's question came back as a call the user stopped
         /// the turn at: upstream's `aborted by user`, never the cancellation
         /// sentinel (`crate::tools::question::ABORTED_OUTPUT`).
         fn question_was_aborted(&mut self) -> bool {
-            self.question_came_back(false, crate::tools::question::ABORTED_OUTPUT)
+            self.question_came_back(false, crate::tools::Outcome::Cancelled)
         }
 
-        fn question_came_back(&mut self, expect_ok: bool, expect_detail: &str) -> bool {
+        fn question_came_back(&mut self, expect_ok: bool, expect: crate::tools::Outcome) -> bool {
             let mut seen = false;
             while let Ok(event) = self.events_rx.try_recv() {
                 if let UiEvent::ToolResult {
                     call_id,
                     tool,
                     ok,
-                    detail,
+                    outcome,
                     ..
                 } = event
                 {
                     if call_id == "call-1" && tool == "ask_user_question" {
-                        assert_eq!(ok, expect_ok, "the question came back as {detail:?}");
-                        assert_eq!(detail, expect_detail);
+                        assert_eq!((ok, outcome), (expect_ok, expect));
                         seen = true;
                     }
                 }
@@ -17577,6 +17823,7 @@ mod tests {
             other.resume_without_waiting(
                 &crate::session::Selector::Id(id.clone()),
                 &state.config.workspace_root,
+                Elsewhere::Refuse,
             ),
             Err(crate::session::SessionError::Busy { .. })
         )
@@ -17597,7 +17844,7 @@ mod tests {
         ));
         assert_eq!(points(&state).len(), 2, "the menu opens");
         let source = conversation_id(&state);
-        // A frame past the log's 64 MiB limit: refused before a byte is
+        // A frame past the log's frame limit: refused before a byte is
         // written, and the recorder stops (`SessionStore::append`).
         state
             .conversation
@@ -17605,7 +17852,7 @@ mod tests {
             .expect("open")
             .recorder
             .commit(SessionEvent::UserMessage {
-                text: "x".repeat(64 * 1024 * 1024),
+                text: "x".repeat(crate::session::event::MAX_EVENT_FRAME_BYTES),
             });
         assert!(state
             .conversation
@@ -17716,6 +17963,7 @@ mod tests {
                 .resume_without_waiting(
                     &crate::session::Selector::Id(source.clone()),
                     &state.config.workspace_root,
+                    Elsewhere::Refuse,
                 )
                 .expect("the source is free"),
         );
@@ -20759,7 +21007,7 @@ mod tests {
         let mut tampered = crate::image::fixture::SHOT_PNG.to_vec();
         tampered[40] ^= 0xff;
         std::fs::write(&copy, &tampered).expect("tamper");
-        let resumed = Resumption::open(&state.config, &crate::session::Selector::Id(id))
+        let resumed = open_saved(&state.config, &crate::session::Selector::Id(id))
             .expect("its copy is there, so the session reads");
         state.resume(resumed, &CancelToken::new());
         let requests = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
@@ -20784,7 +21032,7 @@ mod tests {
                     .id()
                     .clone();
                 state.conversation = None;
-                let resumed = Resumption::open(&state.config, &crate::session::Selector::Id(id))
+                let resumed = open_saved(&state.config, &crate::session::Selector::Id(id))
                     .expect("its copy is whole");
                 state.resume(resumed, &CancelToken::new());
             }
@@ -20890,7 +21138,7 @@ mod tests {
                         .expect("chmod");
                 }
             }
-            let resumed = Resumption::open(&state.config, &crate::session::Selector::Id(id))
+            let resumed = open_saved(&state.config, &crate::session::Selector::Id(id))
                 .expect("its copy is a file, so the session reads");
             state.resume(resumed, &CancelToken::new());
             let requests = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
@@ -20981,7 +21229,7 @@ mod tests {
         for how in ["changed", "gone", "grown past the limit"] {
             let (_home, _workspace, mut state) = seeing_runtime();
             let (id, copy) = a_session_with_a_prompt_image(&state);
-            let resumed = Resumption::open(&state.config, &crate::session::Selector::Id(id))
+            let resumed = open_saved(&state.config, &crate::session::Selector::Id(id))
                 .expect("its copy is whole");
             state.resume(resumed, &CancelToken::new());
             let requests = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
@@ -21071,7 +21319,7 @@ mod tests {
         ] {
             let (_home, _workspace, mut state) = seeing_runtime();
             let (id, copy) = a_session_with_a_prompt_image_of(&state, &bytes);
-            let resumed = Resumption::open(&state.config, &crate::session::Selector::Id(id))
+            let resumed = open_saved(&state.config, &crate::session::Selector::Id(id))
                 .expect("its copy is whole");
             state.resume(resumed, &CancelToken::new());
             let requests = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
@@ -21128,7 +21376,7 @@ mod tests {
             .recorder
             .id()
             .clone();
-        let picked = state.resume_by_id(id.as_str(), &CancelToken::new());
+        let picked = state.resume_by_id(id.as_str(), Elsewhere::Refuse, &CancelToken::new());
         assert!(
             matches!(
                 picked,
@@ -21220,7 +21468,7 @@ mod tests {
                     .id()
                     .clone();
                 state.conversation = None;
-                let resumption = Resumption::open(&state.config, &crate::session::Selector::Id(id))
+                let resumption = open_saved(&state.config, &crate::session::Selector::Id(id))
                     .expect("a tool image's copy does not stop a resume");
                 state.resume(resumption, &CancelToken::new());
             }
@@ -21526,7 +21774,7 @@ mod tests {
         let workspace = tempfile::tempdir().expect("a workspace");
         let config = config(home.path(), workspace.path());
         let id = a_sealed_session_that_asked(&config);
-        let resumed = Resumption::open(&config, &crate::session::Selector::Id(id))
+        let resumed = open_saved(&config, &crate::session::Selector::Id(id))
             .expect("the saved session opens");
 
         let replay = resumed.hydration();

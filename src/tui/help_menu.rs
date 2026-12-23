@@ -122,8 +122,6 @@ pub(crate) enum HelpAction {
     /// Run or complete what is chosen (`submitHelpMenuSelection`,
     /// `app_input_runtime.zig:2732-2762`). Enter.
     Open,
-    /// Close it and empty the search (`cancelHelpMenu`, `:3260-3262`). Escape.
-    Close,
 }
 
 impl HelpAction {
@@ -141,7 +139,6 @@ impl HelpAction {
             Action::Tab => Some(Self::NextCategory),
             Action::BackTab => Some(Self::PreviousCategory),
             Action::Submit => Some(Self::Open),
-            Action::Escape => Some(Self::Close),
             _ => None,
         }
     }
@@ -226,19 +223,10 @@ impl HelpMenu {
             .collect();
     }
 
-    /// Where the mark and the window are, for [`Self::keep`].
+    /// Where the mark and the window are.
+    #[cfg(test)]
     pub(crate) fn mark(&self) -> (usize, usize) {
         (self.selected, self.window_start)
-    }
-
-    /// Puts the mark and the window back where [`Self::mark`] read them,
-    /// over whatever the search is now: fx's `insert_newline` syncs no
-    /// catalog menu (`app_input_runtime.zig:513-521@481104fd`), so its
-    /// catalog keeps both across a line break; the mark is read modulo what
-    /// is listed ([`Self::selected`]), as fx's is.
-    pub(crate) fn keep(&mut self, (selected, window_start): (usize, usize)) {
-        self.selected = selected;
-        self.window_start = window_start;
     }
 
     /// The mark on the first command and the window at the top.
@@ -537,15 +525,9 @@ pub(super) fn row_budget(terminal_rows: u16, input_extra: u16) -> u16 {
         .clamp(1, MOST_ROWS)
 }
 
-/// What the hint row says while the catalog is up, on a screen `cols` wide.
-///
-/// The widest of [`KEY_HELP`] that fits, and the narrowest when none does.
+/// What the hint row says while the menu is up, on a screen `cols` wide.
 pub(crate) fn key_help(cols: u16) -> &'static str {
-    KEY_HELP
-        .iter()
-        .copied()
-        .find(|candidate| cells(candidate) <= usize::from(cols))
-        .unwrap_or(KEY_HELP[KEY_HELP.len() - 1])
+    super::picker::keys_that_fit(&KEY_HELP, cols)
 }
 
 /// Whether the composer, as it stands, already names a command -- its own name
@@ -1063,7 +1045,7 @@ mod tests {
             Some(HelpAction::PreviousCategory)
         );
         assert_eq!(HelpAction::of(Action::Submit), Some(HelpAction::Open));
-        assert_eq!(HelpAction::of(Action::Escape), Some(HelpAction::Close));
+        assert_eq!(HelpAction::of(Action::Escape), None);
         for typing in [
             Action::Backspace,
             Action::KillToStart,

@@ -47,6 +47,9 @@ pub(crate) struct Look {
     pub(crate) holder: Holder,
     /// Counts every change of the composer's text.
     pub(crate) revision: u64,
+    /// Which of the prompts that were sent have not reached the log
+    /// ([`super::shell::Shell`]'s `unrecorded_text`).
+    pub(crate) sent: u64,
     pub(crate) empty: bool,
 }
 

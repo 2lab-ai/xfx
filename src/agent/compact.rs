@@ -44,7 +44,8 @@
 //! Nothing here touches a file or the terminal: the caller saves the event
 //! and shows progress, as upstream's caller does (`compactor.zig:22-23`).
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
 use std::io;
 
 use serde_json::Value;
@@ -418,6 +419,23 @@ impl Calibration {
         })
     }
 
+    /// The count a log kept, in a conversation compacted `compactions` times
+    /// by then. `None` for one of nothing, which is a provider that gave no
+    /// count.
+    pub(crate) fn kept(counted: &crate::session::CountedRequest, compactions: u64) -> Option<Self> {
+        let images = match counted.images.as_deref() {
+            None => None,
+            Some(digest) => Some(from_hex(digest)?),
+        };
+        let request = RequestCost {
+            bytes: usize::try_from(counted.bytes).ok()?,
+            text_tokens: usize::try_from(counted.text_tokens).ok()?,
+            images,
+        };
+        Self::new(&counted.model, request, counted.input_tokens, compactions)
+            .filter(|kept| kept.exact > 0 && kept.request.bytes > 0)
+    }
+
     /// Whether it may scale `cost`, a request to `model`: counted by that
     /// model, for a measured request with the same images (`applies`,
     /// `prompt_context.zig:24-27`; the model, `orchestrator.zig:7293-7299`).
@@ -456,6 +474,22 @@ impl Calibration {
             measured: self.exact,
         })
     }
+}
+
+/// [`RequestCost::images`] as a log writes it, and back.
+pub(crate) fn to_hex(digest: &[u8; 32]) -> String {
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn from_hex(text: &str) -> Option<[u8; 32]> {
+    let mut digest = [0; 32];
+    if text.len() != 64 || !text.is_ascii() {
+        return None;
+    }
+    for (at, byte) in digest.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&text[2 * at..2 * at + 2], 16).ok()?;
+    }
+    Some(digest)
 }
 
 /// `value * numerator / denominator`, rounded up, saturating
@@ -1393,6 +1427,8 @@ struct Listing<'a> {
 pub struct Plan {
     /// The compaction in force, which this one carries on.
     earlier: Compacted,
+    /// How many turns come before the first of [`Self::turns`].
+    numbered: usize,
     /// Whether there is one: the first compaction of a session has none.
     has_earlier: bool,
     turns: Vec<Prepared>,
@@ -1480,15 +1516,35 @@ fn plan_of(
     };
     let mut combined: Vec<&HistoryTurn> = history.to_vec();
     combined.extend(active);
-    let earlier = state
+    let mut earlier = state
         .checkpoint
         .as_ref()
         .map(|checkpoint| checkpoint.compacted.clone())
         .unwrap_or_default();
+    let mut left_out = state.left_out();
+    // The turn it cut inside of is one of those not loaded: what it holds of
+    // that turn is all there will be, and no later turn's.
+    if let Some(open) = earlier.open.take_if(|_| left_out > 0) {
+        let asked = &state.turns[state.in_log - left_out].user;
+        earlier.turn_count += 1;
+        left_out -= 1;
+        earlier.turns.push(CompactedTurn {
+            number: earlier.turn_count,
+            users: std::iter::once(asked.clone()).chain(open.users).collect(),
+            work: format!("{}\n{}", open.work, crate::session::store::NOT_LOADED),
+            final_reply: String::new(),
+            first_tool: open.first_tool,
+            last_tool: open.last_tool,
+            tools: open.tools,
+        });
+    }
     let mut next_tool = earlier.tool_count + 1;
     let mut continued = earlier.open.clone();
     let mut prepared: Vec<Prepared> = Vec::new();
-    for (number, turn) in (earlier.turn_count + 1..).zip(&combined[..window.cut.turns]) {
+    // Numbered past the turns that were not loaded, which it covers unread
+    // ([`crate::session::checkpoint::render`] says so where they are missing).
+    let numbered = earlier.turn_count + left_out;
+    for (number, turn) in (numbered + 1..).zip(&combined[..window.cut.turns]) {
         prepared.push(prepare(
             number,
             turn,
@@ -1535,6 +1591,7 @@ fn plan_of(
         covers_through_seq,
         active_exchanges,
         earlier,
+        numbered,
         has_earlier: state.checkpoint.is_some(),
         open: window.splits(),
         turns: prepared,
@@ -1629,7 +1686,7 @@ impl Plan {
             tools: tool_lines(turn, written),
         });
         compacted.entries.extend(written.entries.iter().cloned());
-        compacted.turn_count = self.earlier.turn_count + self.complete().len();
+        compacted.turn_count = self.numbered + self.complete().len();
         compacted.tool_count = self
             .turns
             .iter()
@@ -2367,7 +2424,7 @@ fn read(reply: &str, known: &Known, earlier: &[Entry], highest: &[usize; 5]) -> 
             current = Current::None;
             continue;
         }
-        if let Some(rest) = section_rest(&plain) {
+        if let Some((_, rest)) = section_heading(&plain) {
             in_sections = true;
             turn = None;
             current = Current::None;
@@ -2703,30 +2760,33 @@ fn in_between_rest(plain: &str) -> Option<&str> {
     })
 }
 
-/// What follows a section heading like `Rules:` (`sectionRest`,
-/// `ledger.zig:661-670`). Upstream's `Earlier:` heading answers a fold xfx
-/// never asks for, so it is not one here.
-fn section_rest(plain: &str) -> Option<&str> {
-    const HEADINGS: [&str; 8] = [
-        "Rules of the session",
-        "Facts of the session",
-        "Status and open",
-        "Rules",
-        "Facts",
-        "Decisions",
-        "Status",
-        "Open",
+/// How many sections every notes request asks for, after the turns.
+const SECTIONS: usize = 5;
+
+/// Which of the [`SECTIONS`] a heading like `Rules:` starts, and what follows
+/// it on its line (`sectionHeading`, `ledger.zig:664-688@v0.0.21`). Upstream's
+/// `Earlier:` heading answers a fold xfx never asks for, so it is not one here.
+fn section_heading(plain: &str) -> Option<(usize, &str)> {
+    const HEADINGS: [(&str, usize); 8] = [
+        ("Rules of the session", 0),
+        ("Facts of the session", 1),
+        ("Status and open", 3),
+        ("Rules", 0),
+        ("Facts", 1),
+        ("Decisions", 2),
+        ("Status", 3),
+        ("Open", 4),
     ];
-    for heading in HEADINGS {
+    for (heading, section) in HEADINGS {
         if !starts_with_ignore_case(plain, heading) {
             continue;
         }
         let after = &plain[heading.len()..];
         if after.is_empty() {
-            return Some(after);
+            return Some((section, after));
         }
         if let Some(rest) = after.strip_prefix(':') {
-            return Some(rest.trim_matches(' '));
+            return Some((section, rest.trim_matches(' ')));
         }
     }
     None
@@ -2790,6 +2850,120 @@ fn is_tools_label(plain: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// counting the notes as they arrive (progress.zig@v0.0.21)
+// ---------------------------------------------------------------------------
+
+/// How far a compaction's notes have come, said while the model writes them
+/// ([`Caller::progress`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Progress {
+    /// A notes request is about to be sent: the first, the one for what it
+    /// left out, the turns written out after the short form failed, or
+    /// another model's.
+    Asked,
+    /// The share of the notes written, 1 to 100, each time it goes up. It is
+    /// the compaction's and not the request's, so it never goes down for a
+    /// request sent again.
+    Written(u8),
+}
+
+/// Counts a compaction's notes as they stream in, over every request it sends.
+///
+/// The request asks for a line for every tool call and then for
+/// [`SECTIONS`] sections, so each call noted and each section begun is a step.
+/// Only how a line starts is read, with the rules [`read`] has, so a piece of
+/// the reply can end anywhere.
+#[derive(Debug, Default)]
+struct Counter {
+    /// The tool calls the notes are asked for, and those no line has named.
+    calls: usize,
+    unnoted: BTreeSet<usize>,
+    begun: [bool; SECTIONS],
+    /// The start of the line being written, until it says what it starts.
+    line: String,
+    line_read: bool,
+    told: u8,
+}
+
+/// The most of a line that is kept: a range of calls with a tool's name, or a
+/// heading, and the Markdown around it.
+const LINE_START_BYTES: usize = 64;
+
+impl Counter {
+    fn new(calls: Vec<usize>) -> Self {
+        Self {
+            calls: calls.len(),
+            unnoted: calls.into_iter().collect(),
+            ..Self::default()
+        }
+    }
+
+    /// Reads one piece of a reply, and returns the count when it went up.
+    fn feed(&mut self, piece: &str) -> Option<u8> {
+        for character in piece.chars() {
+            if character == '\n' {
+                self.end_line();
+                continue;
+            }
+            if self.line_read {
+                continue;
+            }
+            self.line.push(character);
+            if self.line.len() >= LINE_START_BYTES {
+                self.read_line(true);
+            } else if character == ':' {
+                self.read_line(false);
+            }
+        }
+        let percent = self.percent();
+        (percent > self.told).then(|| {
+            self.told = percent;
+            percent
+        })
+    }
+
+    /// The line is over, or the reply is: what comes next starts another.
+    fn end_line(&mut self) {
+        if !self.line_read {
+            self.read_line(true);
+        }
+        self.line.clear();
+        self.line_read = false;
+    }
+
+    /// Counts what the line starts. A colon can end an ID or a heading, so
+    /// the line is tried at each; one that starts nothing is given up at its
+    /// `last` try, its end or the most that is kept of it.
+    fn read_line(&mut self, last: bool) {
+        let plain = undecorated(self.line.trim_matches([' ', '\t', '\r']));
+        if let Some(note) = tool_note(&plain) {
+            let run = note.number..=note.last.max(note.number);
+            let noted: Vec<usize> = self.unnoted.range(run).copied().collect();
+            for call in noted {
+                self.unnoted.remove(&call);
+            }
+        } else if let Some((section, _)) = section_heading(&plain) {
+            self.begun[section] = true;
+        } else if !last {
+            return;
+        }
+        self.line_read = true;
+    }
+
+    /// The share of the notes written, 0 to 100. A call's line is short and a
+    /// section holds many entries: in a large compaction the sections are
+    /// about a quarter of the notes. So a call weighs three, and the sections
+    /// together a third of the calls, or as much as a call each if that is
+    /// more (`Counter.percent`, `progress.zig:176-187@v0.0.21`).
+    fn percent(&self) -> u8 {
+        let begun = self.begun.iter().filter(|begun| **begun).count();
+        let sections = (SECTIONS * 3).max(self.calls);
+        let done = (self.calls - self.unnoted.len()) * 3 + sections * begun / SECTIONS;
+        u8::try_from(done * 100 / (self.calls * 3 + sections)).unwrap_or(100)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // asking the model (model.zig)
 // ---------------------------------------------------------------------------
 
@@ -2818,6 +2992,8 @@ pub struct Caller<'a> {
     /// refused it as too large (`CompactorCaller.conversation`,
     /// `orchestrator.zig:7390-7393`).
     pub conversation: Option<(&'a CompletionRequest, &'a RequestOptions)>,
+    /// Told how far the notes have come, for the row that shows it.
+    pub progress: &'a dyn Fn(Progress),
 }
 
 /// Whether a compaction's notes request completed, or was sent and lost.
@@ -2860,18 +3036,29 @@ fn lowest_effort(efforts: &[String]) -> Option<String> {
         .cloned()
 }
 
-struct Discard;
+/// Counts a notes request's reply as it streams in. The text itself comes
+/// back whole with the completion.
+struct Counting<'a> {
+    counter: &'a RefCell<Counter>,
+    progress: &'a dyn Fn(Progress),
+}
 
-impl DeltaSink for Discard {
-    fn text_delta(&mut self, _text: &str) -> io::Result<()> {
+impl DeltaSink for Counting<'_> {
+    fn text_delta(&mut self, text: &str) -> io::Result<()> {
+        let risen = self.counter.borrow_mut().feed(text);
+        if let Some(percent) = risen {
+            (self.progress)(Progress::Written(percent));
+        }
         Ok(())
     }
 }
 
 /// How the notes requests of one compaction went, for `/trace`'s
-/// `provider_completed` line (`Summarizer`, `model.zig:92-97`).
+/// `provider_completed` line (`Summarizer`, `model.zig:92-97`), and how far
+/// they have come together.
 #[derive(Debug, Default)]
 struct Asked {
+    counter: RefCell<Counter>,
     /// How many times notes were asked for, a fallback counted with its own.
     summaries: Cell<usize>,
     /// The other family's model, when it was asked.
@@ -2887,7 +3074,7 @@ async fn summarize_with(
     context: Context,
 ) -> Result<String, Failure> {
     asked.summaries.set(asked.summaries.get() + 1);
-    let primary = ask(caller, caller.model, user, context).await;
+    let primary = ask(caller, caller.model, user, asked, context).await;
     let after = match &primary {
         Ok(text) if !text.trim().is_empty() => return primary,
         Err(Failure::Cancelled) => return primary,
@@ -2904,7 +3091,7 @@ async fn summarize_with(
         format!("fallback model={fallback} after={after}"),
     );
     asked.fallback.set(Some(fallback));
-    ask(caller, fallback, user, context).await
+    ask(caller, fallback, user, asked, context).await
 }
 
 /// One notes request to `model`, with no tools, at its lowest reasoning
@@ -2914,6 +3101,7 @@ async fn ask(
     caller: &Caller<'_>,
     model: &str,
     user: &str,
+    asked: &Asked,
     context: Context,
 ) -> Result<String, Failure> {
     // No speed: upstream's summarizer asks for a reasoning level and nothing
@@ -2930,7 +3118,7 @@ async fn ask(
         tools: Vec::new(),
         tool_choice: ToolChoice::None,
     };
-    send(caller, &request, false, context).await
+    send(caller, &request, false, asked, context).await
 }
 
 /// One notes request right after the conversation, sent exactly as the turn
@@ -2956,7 +3144,7 @@ async fn ask_after_conversation(
     });
     let mut request = conversation.clone();
     request.messages.push(Message::user(user));
-    send(caller, &request, true, context).await
+    send(caller, &request, true, asked, context).await
 }
 
 /// Sends one notes request and reads its whole reply as text: a tool call,
@@ -2966,10 +3154,18 @@ async fn send(
     caller: &Caller<'_>,
     request: &CompletionRequest,
     after_conversation: bool,
+    asked: &Asked,
     context: Context,
 ) -> Result<String, Failure> {
     let model = request.model.as_str();
-    let outcome = caller.provider.stream(request, &mut Discard).await;
+    // What an earlier reply left unfinished is no start of this one's line.
+    asked.counter.borrow_mut().end_line();
+    (caller.progress)(Progress::Asked);
+    let mut counting = Counting {
+        counter: &asked.counter,
+        progress: caller.progress,
+    };
+    let outcome = caller.provider.stream(request, &mut counting).await;
     // What the provider reported the request used; the cache counts come
     // with a bill, when the provider sent one (`text_completion.zig:272-275`).
     let (usage, cached) = match &outcome {
@@ -3122,7 +3318,10 @@ pub async fn finish(plan: &Plan, caller: &Caller<'_>) -> Result<SessionEvent, Fa
             plan.has_earlier
         ),
     );
-    let asked = Asked::default();
+    let asked = Asked {
+        counter: RefCell::new(Counter::new(plan.known().tools)),
+        ..Asked::default()
+    };
     let event = notes(plan, caller, &asked).await?;
     if let SessionEvent::ContextCheckpoint { compacted, .. } = &event {
         trace::info(
@@ -3398,6 +3597,8 @@ mod tests {
         replies: RefCell<Vec<Result<Completion, ProviderError>>>,
         asked: RefCell<Vec<(CompletionRequest, RequestOptions)>>,
         options: RefCell<RequestOptions>,
+        /// What a reply that ends in an error had streamed before it.
+        cut: &'static str,
     }
 
     impl Scripted {
@@ -3406,6 +3607,7 @@ mod tests {
                 replies: RefCell::new(replies),
                 asked: RefCell::new(Vec::new()),
                 options: RefCell::new(RequestOptions::default()),
+                cut: "",
             }
         }
     }
@@ -3415,12 +3617,20 @@ mod tests {
         async fn stream(
             &self,
             request: &CompletionRequest,
-            _deltas: &mut dyn DeltaSink,
+            deltas: &mut dyn DeltaSink,
         ) -> Result<Completion, ProviderError> {
             self.asked
                 .borrow_mut()
                 .push((request.clone(), self.options.borrow().clone()));
-            self.replies.borrow_mut().remove(0)
+            let reply = self.replies.borrow_mut().remove(0);
+            // A few characters at a time, as a provider sends them.
+            let streamed = reply.as_ref().map_or(self.cut, |reply| &reply.text);
+            for piece in streamed.chars().collect::<Vec<_>>().chunks(7) {
+                deltas
+                    .text_delta(&piece.iter().collect::<String>())
+                    .map_err(ProviderError::Sink)?;
+            }
+            reply
         }
 
         fn set_options(&self, options: RequestOptions) {
@@ -3471,6 +3681,7 @@ mod tests {
             max_output_tokens: Some(50_000),
             spent,
             conversation: None,
+            progress: &|_| {},
         }
     }
 
@@ -3768,6 +3979,77 @@ mod tests {
                 exchanges: 0
             }
         );
+    }
+
+    #[test]
+    fn a_compaction_numbers_past_the_turns_that_were_not_loaded_and_says_they_are_missing() {
+        let not_loaded = crate::session::store::NOT_LOADED;
+        // Four turns, the first two in the log alone.
+        let partly = || {
+            let mut state = state(vec![
+                said("one", "ONE", 2),
+                said("two", "TWO", 6),
+                said("three", "THREE", 10),
+                said("four", "FOUR", 14),
+            ]);
+            for turn in &mut state.turns[..2] {
+                turn.steps.clear();
+                turn.seqs.steps.clear();
+            }
+            state.in_log = 2;
+            state
+        };
+        let compacted = |state: &DurableState| {
+            let plan = plan(state, &Size::default(), Context::default());
+            let SessionEvent::ContextCheckpoint {
+                compacted,
+                covers_through_seq,
+            } = plan.expect("plans").expect("older turns").local()
+            else {
+                panic!("a checkpoint");
+            };
+            (compacted, covers_through_seq)
+        };
+        let (first, through) = compacted(&partly());
+        assert_eq!(first.turn_count, 3);
+        assert_eq!(through, 12, "the turns before it are covered with it");
+        let text = crate::session::checkpoint::render(&first);
+        assert_eq!(text.matches(not_loaded).count(), 1, "{text}");
+        assert!(
+            text.contains(&format!("{not_loaded}\n\nTurn 3\n")),
+            "{text}"
+        );
+
+        // The part an earlier compaction held of one of them stays that
+        // turn's, and is no later one's.
+        let mut cut = partly();
+        cut.checkpoint = Some(crate::session::Checkpoint {
+            covers_through_seq: 3,
+            covered_turns: 0,
+            covered_steps: 1,
+            compacted: Compacted {
+                open: Some(OpenTurn {
+                    work: "looked around.".to_string(),
+                    first_tool: 1,
+                    last_tool: 1,
+                    ..OpenTurn::default()
+                }),
+                tool_count: 1,
+                ..Compacted::default()
+            },
+            count: 1,
+        });
+        let (second, _) = compacted(&cut);
+        assert!(second.open.is_none());
+        let numbers: Vec<usize> = second.turns.iter().map(|turn| turn.number).collect();
+        assert_eq!(numbers, [1, 3]);
+        assert_eq!(second.turns[0].users, ["one"]);
+        assert_eq!(
+            second.turns[0].work,
+            format!("looked around.\n{not_loaded}")
+        );
+        assert_eq!(second.turns[1].work, "");
+        assert_eq!(second.turn_count, 3);
     }
 
     #[test]
@@ -4358,6 +4640,136 @@ these notes.";
             finish(&plan, &caller(&provider, true)).await,
             Err(Failure::Summary(_))
         ));
+    }
+
+    /// A counter for `calls`, after `reply`.
+    fn counted(calls: std::ops::Range<usize>, reply: &str) -> Counter {
+        let mut counter = Counter::new(calls.collect());
+        counter.feed(reply);
+        counter
+    }
+
+    #[test]
+    fn each_call_noted_and_each_section_begun_moves_the_count() {
+        // `progress.zig:255-273@v0.0.21`, its numbers: a call weighs three
+        // and the five sections as much as five calls here.
+        let mut counter = Counter::new((1..=4).collect());
+        assert_eq!(counter.percent(), 0, "the model is still reading");
+        let told: Vec<_> = [
+            "Turn 1\nIn between: Ran the build.\nT1: ran the build\n",
+            "T2\u{2013}T3: read src/a.zig twice\n",
+            "- **T4**: fixed it\n\nRules:\nnone\n\n## Facts\nF1 (T1): x\n",
+            "Decisions:\nnone\n\nStatus:\nS1: y\n\nOpen:\nnone",
+            "\nOpen:\nmore",
+        ]
+        .into_iter()
+        .map(|piece| counter.feed(piece))
+        .collect();
+        assert_eq!(told, [Some(11), Some(33), Some(66), Some(100), None]);
+    }
+
+    #[test]
+    fn a_reply_counts_the_same_wherever_its_pieces_end() {
+        let notes = "Turn 1\nT1 (shell) - ran it\nT2\u{2013}T3 (a:b): read it\n\
+                     In between: none\n- **T4**: fixed\n\n**Rules:**\nnone\nFacts of the session:\n\
+                     F1 (T1): x\nDecisions\nnone\nStatus: none\nOpen:";
+        assert_eq!(counted(1..5, notes).percent(), 100);
+        for (at, _) in notes.char_indices() {
+            let mut counter = counted(1..5, &notes[..at]);
+            counter.feed(&notes[at..]);
+            assert_eq!(counter.percent(), 100, "split at {at}");
+        }
+    }
+
+    #[test]
+    fn a_line_that_names_nothing_asked_for_counts_nothing() {
+        for reply in [
+            "Here is a summary: the build is fixed.\n1. ran it\nTurn 1 had calls T1 T2, fine\n",
+            "T: nothing\nT0: zero\nTx: no number\nFactsheet: no\nRulesets\nT9: another's\n",
+            // A heading of a fold xfx never asks for, and a section named
+            // past the start of its line.
+            "Earlier: before\nThe section Rules: is empty\n",
+        ] {
+            assert_eq!(counted(1..4, reply).percent(), 0, "{reply:?}");
+        }
+        // A call named twice, and a range wider than the calls asked for.
+        assert_eq!(
+            counted(11..16, "T1\u{2014}T999: all\nT12: again\n").percent(),
+            50
+        );
+        // With no tool calls the sections are the whole.
+        assert_eq!(counted(1..1, "Rules:\nnone\nFacts:\n").percent(), 40);
+        // In a large compaction they weigh a quarter of it.
+        assert_eq!(
+            counted(1..301, "Rules:\nFacts:\nDecisions:\nStatus:\nOpen:\n").percent(),
+            25
+        );
+    }
+
+    /// What a compaction said of its notes, one read turn (`T1`) to note.
+    async fn said_of(provider: &Scripted, fallback: bool) -> (Vec<Progress>, bool) {
+        let plan = plan(
+            &state(vec![read_turn(2), said("two", "TWO", 7)]),
+            &Size::default(),
+            Context::default(),
+        )
+        .expect("plans")
+        .expect("a turn");
+        let told = RefCell::new(Vec::new());
+        let progress = |step| told.borrow_mut().push(step);
+        let caller = Caller {
+            progress: &progress,
+            ..caller(provider, fallback)
+        };
+        let finished = finish(&plan, &caller).await.is_ok();
+        (told.into_inner(), finished)
+    }
+
+    #[tokio::test]
+    async fn a_notes_request_sent_again_counts_on_from_what_was_written() {
+        use Progress::{Asked, Written};
+        // One reply, whole.
+        let provider = Scripted::new(vec![text("Turn 1\nIn between: x\nT1: y\nRules:\nFacts:\n")]);
+        assert_eq!(
+            said_of(&provider, true).await,
+            (vec![Asked, Written(16), Written(33), Written(50)], true)
+        );
+        // Cut in the middle of a line, then another model's from the start:
+        // what the first wrote stands, and its half line starts nothing.
+        let mut provider = Scripted::new(vec![
+            Err(ProviderError::Transport {
+                subject: "the Gateway",
+                detail: "cut".to_string(),
+            }),
+            text("Turn 1\nIn between: x\nT1: y\nRules:\nFacts:\nDecisions:\n"),
+        ]);
+        provider.cut = "Turn 1\nIn between: x\nT1: y\nRules:\nFac";
+        assert_eq!(
+            said_of(&provider, true).await,
+            (
+                vec![
+                    Asked,
+                    Written(16),
+                    Written(33),
+                    Asked,
+                    Written(50),
+                    Written(66)
+                ],
+                true
+            )
+        );
+        // A reply that skipped the turn, and the request for just that.
+        let provider = Scripted::new(vec![
+            text("Rules:\nnone\nFacts:\nF1: kept"),
+            text("Turn 1\nIn between: read it.\nT1: the seed"),
+        ]);
+        assert_eq!(
+            said_of(&provider, true).await,
+            (
+                vec![Asked, Written(16), Written(33), Asked, Written(50)],
+                true
+            )
+        );
     }
 
     #[tokio::test]

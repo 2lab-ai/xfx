@@ -68,6 +68,14 @@ pub enum SetupError {
     },
     /// Something answered, but it is not llmux.
     NotLlmux { url: String, detail: String },
+    /// Something there began to answer and stopped, or it said it is llmux and
+    /// then had no catalog to give: a daemon that is starting or restarting
+    /// does both, so nobody is sent to look for another program on the port.
+    NoWholeAnswer {
+        url: String,
+        asked: &'static str,
+        detail: String,
+    },
     /// xfx could not build its own HTTP client, so nothing was contacted.
     ///
     /// Its own variant because reporting it as a daemon that did not answer
@@ -125,6 +133,11 @@ impl std::fmt::Display for SetupError {
             Self::NotLlmux { url, detail } => {
                 write!(f, "`{url}` did not answer as an llmux daemon: {detail}")
             }
+            Self::NoWholeAnswer { url, asked, detail } => write!(
+                f,
+                "`{url}` gave no whole answer to `GET {asked}` ({detail}); if llmux is \
+                 starting there, run this again in a moment"
+            ),
             Self::Client { detail } => {
                 write!(f, "xfx could not build its HTTP client: {detail}")
             }

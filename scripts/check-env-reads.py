@@ -129,6 +129,8 @@ ALLOWED_NAMES = {
     "TMUX": "whether the terminal is tmux's",
     "COLORFGBG": "the terminal's own colours",
     "COLORTERM": "the terminal's own colours",
+    "NO_COLOR": "whether programs on this terminal draw colours (no-color.org)",
+    "TERM": "whether the terminal moves its cursor",
     "TERM_PROGRAM": "the terminal's own name",
     "CARGO_PKG_NAME": "cargo's, in a test process",
     "XFX_TUI_FAULT": "a fault-injection point a test names",
@@ -215,6 +217,8 @@ EXCEPTIONS = [
     ("src/tui/mod.rs", ("COLORFGBG",)),
     ("src/tui/mod.rs", ("COLORTERM",)),
     ("src/tui/mod.rs", ("TERM_PROGRAM",)),
+    ("src/tui/mod.rs", ("NO_COLOR",)),
+    ("src/tui/mod.rs", ("TERM",)),
     # A fault-injection point, and the roles a re-run test binary is given.
     ("src/tui/fault.rs", ("XFX_TUI_FAULT",)),
     ("src/usage/cache.rs", ("XFX_TEST_USAGE_CACHE_KILL_BEFORE_RENAME",)),
@@ -260,8 +264,11 @@ PLAIN = [
     # The Command every child of xfx's is made from (process::command), the
     # start every other start goes through (process::spawn and
     # process::spawn_unless), and the pipe every other pipe does
-    # (process::pipe), under the lock.
-    ("src/process.rs", "std::process::Command::new", 1),
+    # (process::pipe), under the lock. And xfx started over in place of itself
+    # (process::start_over), which is no child: its own Command, whole
+    # environment and all, and the exec.
+    ("src/process.rs", "std::process::Command::new", 2),
+    ("src/process.rs", "std::os::unix::process::CommandExt::exec", 1),
     ("src/process.rs", "std::process::Command::spawn", 2),
     ("src/process.rs", "rustix::pipe::pipe", 1),
     # The bare Command a unit test about what a bare Command's child inherits

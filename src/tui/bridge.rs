@@ -155,6 +155,11 @@ pub(crate) enum UiEvent {
         tool: String,
         shown: Shown,
     },
+    /// The model has begun to reason.
+    Reasoning,
+    /// The model has written a tool call, or enough of one to say what it is,
+    /// and it has not begun ([`EventSink::tool_written`]).
+    ToolWritten { call_id: String, shown: Shown },
     /// A tool call finished, correlated to its start by `call_id`, and how it
     /// ended for the person watching ([`Outcome`]) beside how it ended for the
     /// model (`ok`).
@@ -162,9 +167,12 @@ pub(crate) enum UiEvent {
         call_id: String,
         tool: String,
         ok: bool,
+        /// Why it failed, in the few words its row has room for, or nothing.
         detail: String,
         outcome: Outcome,
         changes: Option<LineChanges>,
+        /// The file it read or changed, which its row's name links to.
+        file: Option<String>,
     },
     /// Something the session wants said that is not part of an answer, as a
     /// notice whose tone and topic the side that knows what happened chose
@@ -365,6 +373,8 @@ pub(crate) enum UiEvent {
     /// band writes each one's card now, at its delivery, as upstream writes a
     /// steer's (`append_user_feedback`, `worker_runtime.zig:1233-1240`).
     Steered { ids: Vec<u64> },
+    /// The prompt that opened the turn is in the session's log.
+    Recorded,
     /// The answer stopped at its output limit
     /// ([`crate::output::Event::Final`]'s `finish_reason`). Not a
     /// [`Self::Notice`], which goes above the line the presenter still holds:
@@ -487,9 +497,9 @@ pub(crate) enum UiEvent {
         notice: super::notice::Notice,
         access: Option<crate::workspace::access::WorkspaceAccess>,
     },
-    /// Where a compaction is: begun, sending its notes request, or over
-    /// ([`super::compaction`]). The band's row only -- upstream writes
-    /// nothing of a compaction into the transcript. Not terminal: an
+    /// Where a compaction is: begun, how far its notes have come, or over
+    /// ([`super::compaction`]). The band's row, and one line in the
+    /// transcript for one that succeeded. Not terminal: an
     /// automatic one ends inside a turn, and a manual one ends no turn.
     Compaction(super::compaction::Update),
     /// The runtime cannot continue. **Terminal.**
@@ -550,6 +560,11 @@ impl UiEvent {
             // spells it ([`spelled_shown`]), not blanked, so an `ESC` is still
             // `\x1b` where the row names it. The verbs are this crate's
             // `'static` words and carry nothing to make inert.
+            Self::Reasoning => Self::Reasoning,
+            Self::ToolWritten { call_id, shown } => Self::ToolWritten {
+                call_id: inert_owned(call_id),
+                shown: spelled_shown(shown),
+            },
             Self::ToolStart {
                 call_id,
                 tool,
@@ -566,6 +581,7 @@ impl UiEvent {
                 detail,
                 outcome,
                 changes,
+                file,
             } => Self::ToolResult {
                 call_id: inert_owned(call_id),
                 tool: sanitize::terminal_safe(&tool),
@@ -574,11 +590,12 @@ impl UiEvent {
                 // argument and which can quote the argument back: spelled as
                 // that row spells it (`super::toolgroup::flattened`, fx's
                 // `encodeTerminalSafeInline`), not blanked.
-                detail: sanitize::terminal_safe(&super::toolgroup::flattened(&sanitize::mask(
-                    &detail,
-                ))),
+                detail: spelled_reason(&detail),
                 outcome,
                 changes,
+                // Only ever a link, which is made of it percent-encoded and
+                // not at all where a control is in it.
+                file: file.filter(|file| !file.chars().any(char::is_control)),
             },
             // The topic is this crate's word and the body may quote a file, a
             // daemon or a settings layer; both are made inert, because a rule
@@ -782,6 +799,7 @@ impl UiEvent {
                     },
                     // Where the window sits is two numbers this crate counted,
                     // so it crosses as it was.
+                    why: asked.request.why.map(inert_owned),
                     diff: asked.request.diff.map(|diff| ApprovalDiff {
                         before: inert_owned(diff.before),
                         after: inert_owned(diff.after),
@@ -867,6 +885,7 @@ impl UiEvent {
             },
             // Numbers the band gave out.
             Self::Steered { ids } => Self::Steered { ids },
+            Self::Recorded => Self::Recorded,
             Self::TurnEnded { failure } => Self::TurnEnded {
                 failure: failure.map(display),
             },
@@ -1000,11 +1019,14 @@ pub(crate) fn inert_hydration(
         provider: hydration.provider,
         unauthenticated: hydration.unauthenticated,
         model_replaced: hydration.model_replaced,
+        moved: hydration.moved.map(inert_owned),
+        context_used: hydration.context_used,
+        cut: hydration.cut,
     }
 }
 
 /// One listed session with its text made inert.
-fn inert_session(
+pub(crate) fn inert_session(
     session: super::session_picker::ListedSession,
 ) -> super::session_picker::ListedSession {
     super::session_picker::ListedSession {
@@ -1031,11 +1053,16 @@ fn inert_step(step: super::hydration::HydratedStep) -> super::hydration::Hydrate
             ok,
             outcome,
             changes,
+            end,
         } => HydratedStep::ToolResult {
             id: inert_owned(id),
             ok,
             outcome,
             changes,
+            end: crate::tools::row::End {
+                reason: end.reason.as_deref().map(spelled_reason),
+                ..end
+            },
         },
         // A saved document's questions and answers, as the panel's own
         // entries would have crossed: the rows that show them tame them again
@@ -1090,15 +1117,46 @@ fn display(text: String) -> String {
     sanitize::reply(&text)
 }
 
+/// Why a call failed, as its row quotes it after its argument, which it can
+/// quote back.
+fn spelled_reason(reason: &str) -> String {
+    sanitize::terminal_safe(&super::toolgroup::flattened(&sanitize::mask(reason)))
+}
+
 /// A call's argument as its own row spells it (`super::toolgroup::spelled`:
 /// fx's `encodeTerminalSafe`, a command's line breaks one space first): what
 /// that row and Ctrl-O's heading show, with nothing in it a terminal obeys or
 /// that reorders the row. Spelled here rather than blanked, because a blank
 /// is a space no row can name again; and spelled again by the row unchanged.
 fn spelled_shown(shown: Shown) -> Shown {
+    use crate::tools::row::About;
     let presentation = shown.presentation;
+    let spell = |text: &str| sanitize::terminal_safe(&sanitize::mask(text));
+    let about = match (shown.about, &shown.target) {
+        // Read again out of a command that a secret was masked in: a secret is
+        // told by the words around it, and a step has none of them.
+        (about @ About::Command { .. }, Some(command)) => {
+            let masked = sanitize::mask(command);
+            let about = if *masked == **command {
+                about
+            } else {
+                About::command(&masked)
+            };
+            match about {
+                About::Command { steps, key } => About::Command {
+                    steps: steps.spelled(spell),
+                    key,
+                },
+                other => other,
+            }
+        }
+        (About::Folder(folder), _) => About::Folder(spell(&folder)),
+        (About::Mcp(words), _) => About::Mcp(spell(&words)),
+        (about, _) => about,
+    };
     Shown {
         presentation,
+        about,
         target: shown.target.map(|target| {
             sanitize::terminal_safe(&super::toolgroup::spelled(
                 &sanitize::mask(&target),
@@ -1445,12 +1503,19 @@ pub(crate) enum TurnWork {
     /// ([`UiEvent::Sessions`]). Work because it reads the store, which the
     /// thread holding the terminal does not.
     Sessions,
+    /// Ask the question the session was left at again, and go on with its turn
+    /// (`crate::session::store::left`). The runtime's own, once a session it
+    /// has opened was left so: nobody submits it.
+    AskAgain,
     /// Make the saved session with this id the conversation
     /// ([`UiEvent::Resumed`], or [`UiEvent::ResumeFailed`]). Work rather than
     /// control because it must happen *between* turns: the picker that asks
     /// for it is refused while one runs, and the conversation it replaces is
     /// one a turn would be writing into.
     Resume(String),
+    /// The same for a session of another folder, which [`Self::Resume`]
+    /// refuses: the person was asked, and it is opened here.
+    ResumeHere(String),
     /// Read the prompts a `/fork` can start before
     /// ([`UiEvent::ForkPoints`]). Work rather than control for
     /// [`Self::Sessions`]' reason, and because the answer is about the
@@ -1473,7 +1538,7 @@ pub(crate) enum TurnWork {
     Workspace(crate::workspace::access::Action),
     /// `/compact`: compact the conversation, between turns. Work because it
     /// asks the model for notes and writes the session's log; answered with
-    /// [`UiEvent::Compaction`] updates and nothing in the transcript.
+    /// [`UiEvent::Compaction`] updates.
     Compact,
 }
 
@@ -1848,16 +1913,19 @@ fn translate(event: &Event) -> Option<UiEvent> {
             call_id,
             tool,
             ok,
-            detail,
             outcome,
             changes,
+            end,
+            // The one line of `ask`'s; a row says why in its own few words.
+            detail: _,
         } => Some(UiEvent::ToolResult {
             call_id: call_id.clone(),
             tool: tool.clone(),
             ok: *ok,
-            detail: detail.clone(),
+            detail: end.reason.clone().unwrap_or_default(),
             outcome: *outcome,
             changes: *changes,
+            file: end.file.clone(),
         }),
         // Carried through, unlike `Final` and `Error`: nothing else on this
         // channel says it, and the worker's `TurnEnded` is about the turn
@@ -1938,6 +2006,19 @@ impl EventSink for UiEventSink {
         Ok(())
     }
 
+    /// Upstream's operational text, a line of the answer's block.
+    fn remark(&mut self, sentence: &str) {
+        let _ = self.send(UiEvent::Operational(format!("{sentence}\n")));
+    }
+
+    /// The two answers are one run of deltas here, with nothing drawn between
+    /// them, so their paragraphs are parted by one of its own.
+    fn answer_follows(&mut self) -> io::Result<()> {
+        self.emit(&Event::AssistantDelta {
+            text: crate::goal::BETWEEN_ANSWERS.to_string(),
+        })
+    }
+
     /// The row that counts down to the next try, told as the event it is drawn
     /// from, and the full transcript's record of the failure behind it.
     ///
@@ -1959,6 +2040,20 @@ impl EventSink for UiEventSink {
     fn steered(&mut self, steers: &[crate::agent::Steer]) {
         let _ = self.send(UiEvent::Steered {
             ids: steers.iter().map(|steer| steer.id).collect(),
+        });
+    }
+
+    fn reasoning(&mut self) {
+        let _ = self.send(UiEvent::Reasoning);
+    }
+
+    /// Behind any text of the answer still held, which came before it.
+    fn tool_written(&mut self, call_id: &str, shown: &Shown) {
+        let ready = self.reply.finish();
+        let _ = self.send_reply(&ready);
+        let _ = self.send(UiEvent::ToolWritten {
+            call_id: call_id.to_string(),
+            shown: shown.clone(),
         });
     }
 
@@ -2432,6 +2527,7 @@ mod tests {
                 detail: "done".into(),
                 outcome: Outcome::Finished,
                 changes: None,
+                file: None,
             },
             UiEvent::Notice(super::super::notice::Notice::neutral("", "n")),
             // A turn beginning is the *opposite* of one ending, and a drain
@@ -2574,6 +2670,16 @@ mod tests {
                 detail: "\x1b[2Jd".into(),
                 outcome: Outcome::Denied,
                 changes: None,
+                file: Some("/w/\x1b[2Jf.txt".into()),
+            },
+            // A call the model is still writing, and the name of a server's
+            // tool, which its row says in the server's own words.
+            UiEvent::ToolWritten {
+                call_id: "\x1b[2Jc".into(),
+                shown: Shown {
+                    about: crate::tools::row::About::Mcp("\x1b[2Jm".into()),
+                    ..crate::tools::read::READ_FILE.shown(&serde_json::json!({"path": "\x1b[2Jp"}))
+                },
             },
             UiEvent::Notice(super::super::notice::Notice::warning(
                 "\x1b[2Jtopic",
@@ -2591,6 +2697,7 @@ mod tests {
                     // policy has to hold for a payload built by a caller that
                     // did not escape it -- the permission boundary's own
                     // bounding is the first seam, and this is the second.
+                    why: Some("`\x1b[2Ja` leads".into()),
                     diff: Some(ApprovalDiff {
                         before: "\x1b[2Jold".into(),
                         after: "\x1b]0;new\x07".into(),
@@ -2620,8 +2727,17 @@ mod tests {
                 // The argument spelled as its row spells it, the `ESC`
                 // named rather than blanked.
                 shown: Shown {
-                    presentation: crate::tools::terminal::TERMINAL.presentation(),
-                    target: Some("\\x1b[2Jls".into()),
+                    about: match crate::tools::row::About::command("\x1b[2Jls") {
+                        crate::tools::row::About::Command { steps, key } => {
+                            crate::tools::row::About::Command {
+                                steps: steps.spelled(sanitize::terminal_safe),
+                                key,
+                            }
+                        }
+                        other => other,
+                    },
+                    ..crate::tools::terminal::TERMINAL
+                        .shown(&serde_json::json!({"action": "exec", "command": "\\x1b[2Jls"}))
                 },
             })
         );
@@ -2635,6 +2751,19 @@ mod tests {
                 detail: "\\x1b[2Jd".into(),
                 outcome: Outcome::Denied,
                 changes: None,
+                // Only a link can be made of it, and none is of this one.
+                file: None,
+            })
+        );
+        assert_eq!(
+            next(&mut rx).await,
+            Some(UiEvent::ToolWritten {
+                call_id: " [2Jc".into(),
+                shown: Shown {
+                    about: crate::tools::row::About::Mcp("\\x1b[2Jm".into()),
+                    target: Some("\\x1b[2Jp".into()),
+                    presentation: crate::tools::read::READ_FILE.presentation(),
+                },
             })
         );
         assert_eq!(
@@ -2659,6 +2788,7 @@ mod tests {
                     // A command's grant quotes the command, so it is spelled
                     // as the command is.
                     always_scope: "\\x1b[2Jsrc".into(),
+                    why: Some("` [2Ja` leads".into()),
                     diff: Some(ApprovalDiff {
                         before: " [2Jold".into(),
                         after: " ]0;new ".into(),
@@ -2775,6 +2905,9 @@ mod tests {
             provider: None,
             unauthenticated: None,
             model_replaced: false,
+            moved: None,
+            cut: false,
+            context_used: None,
             next_image: 1,
         };
         assert_eq!(
@@ -2852,6 +2985,7 @@ mod tests {
                     target: "t".into(),
                     summary: "s".into(),
                     always_scope: "allow `a\x1b[2Jb\r`".into(),
+                    why: None,
                     diff: None,
                     subject,
                 },
@@ -3241,6 +3375,7 @@ mod tests {
                 detail,
                 outcome: Outcome::Finished,
                 changes: None,
+                file: None,
             }
             .made_inert();
             assert_eq!(event.clone().made_inert(), event);

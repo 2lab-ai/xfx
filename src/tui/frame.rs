@@ -880,7 +880,7 @@ impl Band {
     /// particular terminal, and a terminal that was given back may have had the
     /// title taken back with it -- a stop's restore pops the title stack
     /// (`super::term::RESTORE`), so the window is the shell's again. Clearing
-    /// it is what makes the next frame re-assert `OSC 2`.
+    /// it is what makes the next frame re-assert the title.
     ///
     /// The callers that did not lose the title pay one sequence for it, on a
     /// frame that is a whole repaint anyway; none of them can grow the title
@@ -1402,7 +1402,7 @@ impl Band {
     /// Puts the window title in the frame's buffer, when it is not the one
     /// the terminal was last told.
     ///
-    /// `OSC 2 ; <title> BEL`, **ahead of the frame's `?2026h`**: upstream sets
+    /// `OSC 0 ; <title> ST`, **ahead of the frame's `?2026h`**: upstream sets
     /// the title by a write of its own, outside any update, the moment it
     /// changes and before the next frame (`syncTerminalTitleWith`,
     /// `app_session_runtime.zig:3608-3629`). It moves no cell, so ahead of the
@@ -1430,7 +1430,7 @@ impl Band {
         self.title.as_deref()
     }
 
-    /// Writes [`Self::title_owed`] as `OSC 2` into `buffer`: the lead of an
+    /// Writes [`Self::title_owed`] as `OSC 0` into `buffer`: the lead of an
     /// update the caller assembles itself (`super::event_loop`'s
     /// `commit_primary`), whose band frame was built `opened` and so carries
     /// none -- recorded as told by the same landing as the rest of the frame
@@ -1439,9 +1439,11 @@ impl Band {
         let Some(title) = self.title_owed() else {
             return;
         };
-        buffer.extend_from_slice(b"\x1b]2;");
+        // Both titles, the window's and the icon's, which is the one a tab
+        // shows (`terminal_title_osc_prefix`, `render.zig:880-885@v0.0.21`).
+        buffer.extend_from_slice(b"\x1b]0;");
         buffer.extend_from_slice(title.as_bytes());
-        buffer.push(0x07);
+        buffer.extend_from_slice(b"\x1b\\");
     }
 
     /// Records [`Self::title_owed`] as told by a write of its own: the title
@@ -2353,7 +2355,7 @@ impl Band {
     /// ends on an explicit `CUP` -- so the rebuild below is a full repaint by
     /// construction rather than an equality against a screen nobody can vouch
     /// for. The title the terminal was told is forgotten too: it is one window
-    /// title for both buffers, and forgetting it costs only the `OSC 2` the
+    /// title for both buffers, and forgetting it costs only the title the
     /// restore re-asserts anyway. What is **not** touched is every record of the
     /// normal buffer -- its shadow, `damaged`, `painted` and the caret the last
     /// primary frame left. The terminal saved that buffer and its cursor at
@@ -2564,6 +2566,7 @@ impl Band {
         &mut self,
         out: &mut impl Sink,
         geometry: &Geometry,
+        mode: super::theme::Mode,
         open: u16,
     ) -> Result<Collapse, Emit> {
         if self.damaged
@@ -2580,14 +2583,23 @@ impl Band {
         let Ok(count) = u16::try_from(removed.len()) else {
             return Ok(Collapse::Settled(0));
         };
-        if count == 0 {
-            return Ok(Collapse::Settled(0));
-        }
         let seed = self
             .seed(check::PlaneKind::Primary, geometry)
             .map_err(Emit::rejected)?;
         self.target.clone_from(&self.shadow);
         self.target.remove_rows(&removed, last);
+        // A header that no row stands under any more counts what they said.
+        for line in 1..=last.saturating_sub(open).saturating_sub(count) {
+            let folded = self
+                .target
+                .redraw(line)
+                .and_then(super::theme::Redraw::folded);
+            if let Some(folded) = folded {
+                self.target.place_row(line, folded.drawn(mode), geometry);
+                self.target
+                    .record(line, super::theme::DocumentRow::ToolGroup, Some(folded));
+            }
+        }
         self.buffer.clear();
         if self.shadow.diff(&self.target, geometry, &mut self.buffer) == 0 {
             return Ok(Collapse::Settled(0));
@@ -2625,6 +2637,77 @@ impl Band {
             .map(|bottom| bottom.saturating_sub(count))
             .filter(|row| *row > 0);
         Ok(Collapse::Settled(count))
+    }
+
+    /// Writes each document row last drawn as the first of a pair as the
+    /// second, where it stands, when it is still on the screen: a call's row
+    /// says why the call failed once the turn has ended on it, and the answer
+    /// can be under it by then (`super::toolgroup`). Answers whether it could
+    /// tell.
+    ///
+    /// Held to what [`Self::collapse_groups`] is: a `CUP` and the cells that
+    /// changed, checked against the whole candidate, no scroll and no erase,
+    /// and only where the shadow is a claim about this screen. The row is
+    /// found by what its writer recorded it as, never by its text, so nothing
+    /// but a tool group's own row is written over.
+    pub(crate) fn reword_rows(
+        &mut self,
+        out: &mut impl Sink,
+        rows: &[(super::theme::Redraw, super::theme::Redraw)],
+        mode: super::theme::Mode,
+        geometry: &Geometry,
+    ) -> Result<bool, Emit> {
+        if self.damaged
+            || !matches!(self.showing, super::shell::ScreenOwner::Primary)
+            || self.shadow.rows() != geometry.rows
+            || self.shadow.cols() != geometry.cols
+        {
+            return Ok(false);
+        }
+        let last = self.document_last(geometry).unwrap_or(0);
+        let seed = self
+            .seed(check::PlaneKind::Primary, geometry)
+            .map_err(Emit::rejected)?;
+        self.target.clone_from(&self.shadow);
+        for (from, to) in rows {
+            let found = (1..=last)
+                .rev()
+                .find(|&line| self.target.redraw(line) == Some(from));
+            if let Some(line) = found {
+                self.target.place_row(line, to.drawn(mode), geometry);
+                self.target
+                    .record(line, super::theme::DocumentRow::ToolGroup, Some(to.clone()));
+            }
+        }
+        self.buffer.clear();
+        if self.shadow.diff(&self.target, geometry, &mut self.buffer) == 0 {
+            // What a row is once collapsed can change alone.
+            std::mem::swap(&mut self.shadow, &mut self.target);
+            return Ok(true);
+        }
+        let caret = self
+            .caret
+            .map(|(row, cells)| (row, cells.saturating_add(1)));
+        if let Some((row, column)) = caret {
+            cup(&mut self.buffer, row, column);
+        }
+        check::preflight(
+            &seed,
+            &self.buffer,
+            &check::Declared::new(
+                check::Intent::Primary {
+                    grid: &self.target,
+                    caret,
+                    cursor_visible: None,
+                    title: self.shown_title.as_deref(),
+                },
+                check::Footprint::new(check::PlaneKind::Primary, vec![check::Seg::Place(1..=last)]),
+            ),
+        )
+        .map_err(Emit::rejected)?;
+        out.emit(&self.buffer)?;
+        std::mem::swap(&mut self.shadow, &mut self.target);
+        Ok(true)
     }
 
     #[cfg(test)]
@@ -2873,7 +2956,8 @@ pub(crate) fn cup(buffer: &mut Vec<u8>, row: u16, column: u16) {
 /// that reached the painter by any other road.
 pub(crate) fn row_text(row: &str, cols: u16) -> Cow<'_, str> {
     if row.chars().any(obeyed) {
-        return Cow::Owned(closed(clip(&tamed(row), cols)));
+        let row = tamed(row, super::theme::colours_on());
+        return Cow::Owned(closed(clip(&row, cols)));
     }
     Cow::Borrowed(clip(row, cols))
 }
@@ -2908,9 +2992,10 @@ fn obeyed(character: char) -> bool {
     character.is_control()
 }
 
-/// `row` with every control sequence removed except the colours and the links
+/// `row` with every control sequence removed except the colours -- or, with
+/// `colours` off, what else a colour's sequence switches on -- and the links
 /// [`super::hyperlink::link_at`] admits.
-fn tamed(row: &str) -> String {
+fn tamed(row: &str, colours: bool) -> String {
     let mut out = String::with_capacity(row.len());
     let mut rest = row;
     // Whether a link this function kept is open, so a close with nothing to
@@ -2918,8 +3003,13 @@ fn tamed(row: &str) -> String {
     let mut linked = false;
     while !rest.is_empty() {
         if let Some(len) = super::pacer::colour_at(rest) {
-            out.push_str(&rest[..len]);
-            rest = &rest[len..];
+            let (sequence, after) = rest.split_at(len);
+            if colours {
+                out.push_str(sequence);
+            } else {
+                out.push_str(&super::pacer::sgr_without_colour(sequence));
+            }
+            rest = after;
             continue;
         }
         if let Some((len, link)) = super::hyperlink::link_at(rest) {
@@ -3510,6 +3600,25 @@ mod tests {
 
     /// Upstream's link around `docs`, with the answer's link colour and
     /// underline inside it (`inline_render.zig:535-560`).
+    #[test]
+    fn a_row_without_colours_keeps_its_emphasis_its_links_and_its_width() {
+        let row = format!(
+            "\u{1b}[1;38;5;255mbold\u{1b}[0m \u{1b}[48;5;239m\u{1b}[38;5;255mbar\u{1b}[0m \
+             \u{1b}[7m \u{1b}[0m{DOCS_OPEN}\u{1b}[38;5;75m\u{d55c}\u{1b}[39m{LINK_CLOSE}\u{1b}[2J"
+        );
+        assert_eq!(
+            tamed(&row, false),
+            format!(
+                "\u{1b}[1mbold\u{1b}[0m bar\u{1b}[0m \u{1b}[7m \u{1b}[0m\
+                 {DOCS_OPEN}\u{d55c}{LINK_CLOSE}"
+            )
+        );
+        assert_eq!(
+            super::super::wrap::width(&tamed(&row, false)),
+            super::super::wrap::width(&tamed(&row, true))
+        );
+    }
+
     const DOCS_OPEN: &str = "\u{1b}]8;id=fx-1;https://example.com/docs\u{1b}\\";
     const LINK_CLOSE: &str = "\u{1b}]8;;\u{1b}\\";
 
@@ -5550,7 +5659,7 @@ mod tests {
             .expect("the first frame");
         let text = String::from_utf8(screen.clone()).expect("utf-8");
         assert!(
-            text.contains("\u{1b}]2;first title\u{7}"),
+            text.contains("\u{1b}]0;first title\u{1b}\\"),
             "the title was never set: {text:?}"
         );
 
@@ -5589,7 +5698,7 @@ mod tests {
         );
         assert_eq!(
             String::from_utf8(screen).expect("utf-8"),
-            format!("\u{1b}]2;second title\u{7}{BEGIN_FRAME}\u{1b}[23;3H{END_FRAME}"),
+            format!("\u{1b}]0;second title\u{1b}\\{BEGIN_FRAME}\u{1b}[23;3H{END_FRAME}"),
             "a title-only change cost more than the title and the caret"
         );
     }
@@ -7166,7 +7275,7 @@ mod tests {
         let writes = screen.writes;
 
         assert_eq!(
-            band.collapse_groups(&mut screen, &geometry, 0)
+            band.collapse_groups(&mut screen, &geometry, super::super::theme::Mode::Dark, 0)
                 .expect("a screen that takes everything"),
             Collapse::Settled(2)
         );
@@ -7195,7 +7304,7 @@ mod tests {
         // nothing to take.
         screen.written.clear();
         assert_eq!(
-            band.collapse_groups(&mut screen, &geometry, 0)
+            band.collapse_groups(&mut screen, &geometry, super::super::theme::Mode::Dark, 0)
                 .expect("the second pass"),
             Collapse::Settled(0)
         );
@@ -7209,7 +7318,7 @@ mod tests {
         // transcript's to rewrite, and nothing is taken out of them.
         let (mut band, mut screen) = a_group_this_band_painted(&geometry);
         assert_eq!(
-            band.collapse_groups(&mut screen, &geometry, 5)
+            band.collapse_groups(&mut screen, &geometry, super::super::theme::Mode::Dark, 5)
                 .expect("nothing to write"),
             Collapse::Settled(0)
         );
@@ -7217,7 +7326,7 @@ mod tests {
         // A damaged band does not know what is on those rows.
         band.invalidate(geometry.rows, geometry.cols);
         assert_eq!(
-            band.collapse_groups(&mut screen, &geometry, 0)
+            band.collapse_groups(&mut screen, &geometry, super::super::theme::Mode::Dark, 0)
                 .expect("nothing to write"),
             Collapse::Deferred
         );
@@ -7228,7 +7337,7 @@ mod tests {
     fn a_collapse_the_screen_refused_is_owed_again_rather_than_recorded_as_done() {
         let geometry = geometry();
         let (mut band, _) = a_group_this_band_painted(&geometry);
-        band.collapse_groups(&mut Refuses, &geometry, 0)
+        band.collapse_groups(&mut Refuses, &geometry, super::super::theme::Mode::Dark, 0)
             .expect_err("a screen that refuses everything");
         assert_eq!(
             band.document_bottom,
@@ -7237,7 +7346,7 @@ mod tests {
         );
         let mut screen = Counted::default();
         assert_eq!(
-            band.collapse_groups(&mut screen, &geometry, 0)
+            band.collapse_groups(&mut screen, &geometry, super::super::theme::Mode::Dark, 0)
                 .expect("the retry"),
             Collapse::Settled(2),
             "the refused collapse was recorded as if it had landed"
