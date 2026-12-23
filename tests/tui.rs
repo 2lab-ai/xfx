@@ -3394,7 +3394,9 @@ fn an_ask_on_a_terminal_writes_no_colour_and_no_link_however_it_is_told() {
         (Some("--no-color"), "NO_COLOR", ""),
     ] {
         let gateway = FakeGateway::start(vec![support::fake_gateway::Reply::Sse(
-            support::fake_gateway::content_only(&["**bold** and `code`, [x](https://example.com) ok"]),
+            support::fake_gateway::content_only(&[
+                "**bold** and `code`, [x](https://example.com) ok",
+            ]),
         )]);
         let sandbox = Sandbox::new();
         let pty = Pty::open();
@@ -3402,10 +3404,18 @@ fn an_ask_on_a_terminal_writes_no_colour_and_no_link_however_it_is_told() {
         command.env(name, value);
         command.args(["ask", "--no-save"]).args(flag).arg("hello");
         let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
-        assert_eq!(session.wait_exit().code(), Some(0), "{flag:?} {name}={value}");
+        assert_eq!(
+            session.wait_exit().code(),
+            Some(0),
+            "{flag:?} {name}={value}"
+        );
         let text = session.settled_text();
         assert!(text.contains("**bold** and `code`"), "{text:?}");
-        assert_eq!(sgr_runs(&text), Vec::<String>::new(), "{flag:?} {name}={value}");
+        assert_eq!(
+            sgr_runs(&text),
+            Vec::<String>::new(),
+            "{flag:?} {name}={value}"
+        );
         assert!(!text.contains("\u{1b}]8;"), "{text:?}");
     }
 }

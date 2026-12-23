@@ -253,6 +253,7 @@ impl RawCli {
                 prompt,
                 json,
                 no_save,
+                no_color: _,
                 reach,
                 resume,
                 resume_id,
@@ -472,6 +473,11 @@ enum RawCommand {
         /// Do not record this turn in a session
         #[arg(long = "no-save", conflicts_with_all = ["resume", "resume_id"])]
         no_save: bool,
+        // fx v0.0.21 has it on `ask` alone (`commands.zig:402`), where it
+        // draws the answer in colours. A bare `xfx` reads `NO_COLOR`.
+        /// Print no colors and no links. The answer is plain text, so it has none
+        #[arg(long = "no-color")]
+        no_color: bool,
         /// Continue the most recent session of this workspace, or the one named
         #[arg(long, value_name = "last|ID", conflicts_with = "resume_id")]
         resume: Option<String>,
@@ -646,6 +652,23 @@ mod tests {
                 resume: None,
             }
         );
+    }
+
+    #[test]
+    fn ask_takes_no_color_and_nothing_else_does() {
+        // `commands.zig:402@v0.0.21` lists it for `ask`; fx's launch flags
+        // (`:757-787`) have none, and neither do its other commands.
+        assert_eq!(
+            parse(&["ask", "--no-color", "hi"]),
+            parse(&["ask", "hi"]),
+            "the answer has no color to leave out"
+        );
+        for args in [vec!["--no-color"], vec!["status", "--no-color"]] {
+            assert!(
+                matches!(parse(&args), Command::Rejected { .. }),
+                "{args:?} must be rejected"
+            );
+        }
     }
 
     #[test]

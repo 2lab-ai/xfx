@@ -597,6 +597,42 @@ fn is_palette_sgr(text: &str) -> bool {
     true
 }
 
+/// `sgr` -- one that [`colour_at`] measured -- without its colours, the
+/// defaults among them, for a session that draws none
+/// ([`super::theme::colours_on`]): `CSI 1;38;5;255 m` is `CSI 1 m`.
+///
+/// Nothing at all once nothing is left, never a bare `CSI m`, which is a reset
+/// (`writeSgrWithoutColors`, `engine.zig:3940-3984@v0.0.21`).
+pub(crate) fn without_colour(sgr: &str) -> String {
+    let body = &sgr["\u{1b}[".len()..sgr.len() - "m".len()];
+    if body.is_empty() {
+        return sgr.to_string();
+    }
+    let mut kept: Vec<&str> = Vec::new();
+    let mut params = body.split(';');
+    while let Some(param) = params.next() {
+        match param.parse::<u16>().unwrap_or(0) {
+            // `38;5;n` and `38;2;r;g;b`: the numbers behind it are its own.
+            38 | 48 | 58 => {
+                let operands = match params.next() {
+                    Some("5") => 1,
+                    Some("2") => 3,
+                    _ => 0,
+                };
+                for _ in 0..operands {
+                    params.next();
+                }
+            }
+            30..=49 | 59 | 90..=107 => {}
+            _ => kept.push(param),
+        }
+    }
+    if kept.is_empty() {
+        return String::new();
+    }
+    format!("\u{1b}[{}m", kept.join(";"))
+}
+
 /// How many bytes the escape sequence at the head of `text` takes, complete or
 /// not, when that is what is there.
 ///
@@ -1470,6 +1506,27 @@ mod tests {
                 None,
                 "a row was allowed to carry {refused:?}"
             );
+        }
+    }
+
+    #[test]
+    fn a_sequence_without_its_colours_keeps_the_rest_and_never_becomes_a_reset() {
+        // `engine.zig:3986-4026@v0.0.21`, in the shapes a row may carry and the
+        // sixteen colours a theme will.
+        for (whole, plain) in [
+            ("\u{1b}[38;5;255m", ""),
+            ("\u{1b}[48;5;239m", ""),
+            ("\u{1b}[39m", ""),
+            ("\u{1b}[31;102m", ""),
+            ("\u{1b}[1;38;5;255m", "\u{1b}[1m"),
+            ("\u{1b}[1;38;2;1;2;3;4m", "\u{1b}[1;4m"),
+            ("\u{1b}[48;2;9;9;9;3m", "\u{1b}[3m"),
+            ("\u{1b}[39;49;22m", "\u{1b}[22m"),
+            ("\u{1b}[0;7m", "\u{1b}[0;7m"),
+            ("\u{1b}[0m", "\u{1b}[0m"),
+            ("\u{1b}[m", "\u{1b}[m"),
+        ] {
+            assert_eq!(without_colour(whole), plain, "{whole:?}");
         }
     }
 

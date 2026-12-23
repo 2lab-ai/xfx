@@ -179,6 +179,11 @@ impl Commands {
         for (name, value) in plan.environment() {
             command.env(name, value);
         }
+        // Not the plan's: a theme that changes while a question is open must
+        // not make the command another one than was approved.
+        if let Some(background) = crate::process::colorfgbg() {
+            command.env("COLORFGBG", background);
+        }
         // A command that waits for input would otherwise wait forever; an
         // immediate end-of-file makes it fail fast and say so.
         command.stdin(Stdio::null());

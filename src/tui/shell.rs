@@ -209,11 +209,16 @@ fn welcome_line_of(build: crate::BuildInfo, palette: Palette) -> String {
 /// because the command has to be one this binary answers: a bare
 /// `xfx --resume <id>` is the TUI on that session (`crate::cli`).
 pub(crate) fn resume_handoff(id: &str, bash_only: bool, palette: Palette) -> String {
+    // Plain text without colours (`exitLineStyle`, `render.zig:956-960@v0.0.21`):
+    // it goes out after the last frame, past the row every painter writes.
+    let (open, close) = if super::theme::colours_on() {
+        (palette.dim(), palette.reset())
+    } else {
+        ("", "")
+    };
     format!(
-        "{}{RESUME_LABEL}\n{}{}\n",
-        palette.dim(),
-        resume_command(id, bash_only),
-        palette.reset()
+        "{open}{RESUME_LABEL}\n{}{close}\n",
+        resume_command(id, bash_only)
     )
 }
 
@@ -13087,7 +13092,12 @@ impl Shell {
     /// still owed ([`Self::handoff`]) is the same: the rows are on their way
     /// into scrollback, which is never recoloured.
     fn retint(&mut self, mode: Mode) {
-        if self.theme_locked || self.palette.mode == mode {
+        if self.theme_locked {
+            return;
+        }
+        // The terminal's own word, even when it says what was only assumed.
+        crate::process::terminal_background(mode == Mode::Light);
+        if self.palette.mode == mode {
             return;
         }
         self.palette.mode = mode;
