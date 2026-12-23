@@ -10296,6 +10296,34 @@ mod faults {
     }
 
     #[test]
+    fn a_panic_is_recorded_when_its_own_words_have_nowhere_to_go() {
+        let sandbox = Sandbox::new();
+        let (_gateway, mut command) = quoting(&sandbox, false);
+        // A reader that has stopped reading: the pipe is full before xfx runs.
+        let (reader, writer) = std::io::pipe().expect("a pipe");
+        rustix::io::ioctl_fionbio(&writer, true).expect("not blocking");
+        while rustix::io::write(&writer, &[b'.'; 512]).is_ok() {}
+        while rustix::io::write(&writer, b".").is_ok() {}
+        rustix::io::ioctl_fionbio(&writer, false).expect("blocking");
+        command
+            .args(["ask", PROMPT])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(writer);
+        let mut running = xfx::process::spawn(&mut command).expect("spawn ask");
+        drop(command);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !record_of(&sandbox).exists() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let recorded = record_of(&sandbox).exists();
+        let _ = running.kill();
+        let _ = running.wait();
+        drop(reader);
+        assert!(recorded, "the panic waited for its own words");
+    }
+
+    #[test]
     fn a_panic_on_the_ui_thread_names_its_record_last_on_a_terminal_given_back() {
         let sandbox = Sandbox::new();
         let pty = Pty::open();

@@ -54,8 +54,11 @@ pub fn install() {
     }
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        // First, and in bounded time: what the previous hook writes to can
+        // take nothing more, and then it never comes back.
+        let recorded = record(info);
         previous(info);
-        if record(info) {
+        if recorded {
             say();
         }
     }));
