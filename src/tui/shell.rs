@@ -85,7 +85,7 @@ use super::blocks;
 use super::bridge::{
     CatalogAsk, ModelAnswer, ModelChange, SpeedChange, TurnControl, TurnWork, UiEvent,
 };
-use super::clipboard_image::ClipboardReads;
+use super::clipboard_image::{Ask, ClipboardReads, Read};
 use super::compaction::{self, Compaction};
 use super::copy::{self, Copies, Offer};
 use super::drafts::{Drafts, Holder, Look};
@@ -138,7 +138,7 @@ use super::usage_menu::{MenuAction as UsageAction, Screen as UsageScreen};
 use super::worker::{Rejected, WorkHandle};
 use super::workspace_menu::{self, MenuAction as WorkspaceAction};
 use crate::agent::tokens::{Estimator, Progress};
-use crate::clipboard::{self, Clipboard};
+use crate::clipboard::{self, Clipboard, ImageReadError, TextReadError};
 use crate::config::{PermissionMode, RuntimeConfig, StatusLine, StatusLineItem};
 use crate::interactive::{self, Submitted};
 use crate::markdown::{self, MarkdownProcessor};
@@ -1779,6 +1779,8 @@ pub(crate) struct Shell {
     /// The clipboard reads `/paste` and Ctrl-V started, and what each found
     /// ([`super::clipboard_image`]).
     clipboard_reads: ClipboardReads,
+    /// Where the read under way puts what it finds ([`PasteMark`]).
+    paste_mark: Option<PasteMark>,
     /// Where each clipboard image is copied as it is pasted, so its badge links
     /// a file ([`super::clipboard_image::PasteCopies`]).
     paste_copies: super::clipboard_image::PasteCopies,
@@ -2552,6 +2554,32 @@ enum Slot<'a> {
     Menu(&'a Picker),
 }
 
+/// Where in the draft a clipboard read puts what it finds: where the caret was
+/// at the key, moved by every edit since (`PasteAnchor`,
+/// `src/core/input/editor_state.zig:37@1790ba8e6`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PasteMark {
+    at: usize,
+    /// The draft at the key, to tell whether anything changed since.
+    caret: usize,
+    selection: Option<std::ops::Range<usize>>,
+    revision: u64,
+}
+
+impl PasteMark {
+    /// The mark past an edit. One right at it leaves it where it is, so what is
+    /// typed after the key stays behind the paste.
+    fn after(mut self, edit: &Delta) -> Self {
+        let removed = edit.at()..edit.at() + edit.removed().len();
+        if self.at >= removed.end && self.at > removed.start {
+            self.at = self.at - removed.len() + edit.inserted().len();
+        } else if self.at > removed.start {
+            self.at = removed.start;
+        }
+        self
+    }
+}
+
 /// What the band knows of the provider's catalog ([`Shell::catalog_known`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CatalogKnown {
@@ -2884,6 +2912,7 @@ impl Shell {
             fatal: None,
             leaving: None,
             clipboard_reads: ClipboardReads::new(clipboard.clone()),
+            paste_mark: None,
             paste_copies: super::clipboard_image::PasteCopies::default(),
             over_limit: false,
             traces: Traces::new(clipboard.clone(), trace_dir),
@@ -12010,87 +12039,159 @@ impl Shell {
         }
     }
 
-    /// Puts each clipboard image that has been read into the draft at the
-    /// caret, or says why there is none, in the order the reads finished.
+    /// Puts what a clipboard read found into the composer, or says why there is
+    /// nothing, in a note (`collectClipboardImageFacts`,
+    /// `src/core/app/app_input_runtime.zig:1623@1790ba8e6`).
     ///
-    /// Upstream's `attachClipboard` (`image_commands.zig:86-104`): an image is
-    /// a badge and **no notice** -- the composer is the answer; a clipboard
-    /// with no image is a neutral notice; a system with no way to read one
-    /// says nothing at all; anything else is an error naming what failed.
+    /// It waits while a paste is arriving, whose bytes have the one buffer; and
+    /// what Ctrl-V was pressed for in a draft waits while a search has the
+    /// composer. Whatever a question asks meanwhile, it goes into the draft
+    /// behind it and answers nothing.
     fn settle_clipboard_reads(&mut self) {
-        while let Some(read) = self.clipboard_reads.finished() {
-            match read {
-                Ok((media_type, bytes)) => {
-                    let id = self.images_next;
-                    // Room first, so an image with none makes no copy
-                    // ([`Self::badge_fits`]).
-                    if !self.badge_fits(id) {
-                        self.announce(notice::Notice::neutral(
-                            crate::image::TOPIC,
-                            crate::image::INPUT_FULL,
-                        ));
-                        continue;
-                    }
-                    let mut image = crate::image::Image::new(
-                        id,
-                        std::path::PathBuf::new(),
-                        media_type,
-                        std::sync::Arc::from(bytes),
-                    );
-                    // Named, and linked, by the copy written now, as upstream
-                    // names and links a clipboard badge by the copy it captures
-                    // at the paste (`image_commands.zig:140-148`): the source
-                    // was a temporary file and is gone. A copy that cannot be
-                    // written puts no badge in: upstream never inserts a
-                    // clipboard image without its snapshot (`snapshot_path
-                    // orelse return error.MissingImageSnapshot`, `:144-145@481104fd`),
-                    // and passes the failure up; the notice is xfx's, in
-                    // upstream's words for a paste that failed
-                    // (`failed to paste clipboard image: <name>`, `:92`).
-                    let name = image.snapshot_name();
-                    match self.paste_copies.write(&name, &image.bytes) {
-                        Ok(path) => {
-                            image.path = path;
-                            image.copied = true;
-                        }
-                        Err(err) => {
-                            self.announce(notice::Notice::error(
-                                crate::image::TOPIC,
-                                format!(
-                                    "failed to paste clipboard image: {}",
-                                    crate::image::io_name(err.kind())
-                                ),
-                            ));
-                            continue;
-                        }
-                    }
-                    if !self.attach(image) {
-                        self.announce(notice::Notice::neutral(
-                            crate::image::TOPIC,
-                            crate::image::INPUT_FULL,
-                        ));
-                    }
-                }
-                Err(crate::clipboard::ImageReadError::NoImage) => {
-                    self.announce(notice::Notice::neutral(
-                        crate::image::TOPIC,
-                        crate::image::NO_CLIPBOARD_IMAGE,
-                    ));
-                }
-                Err(crate::clipboard::ImageReadError::TimedOut) => {
-                    self.announce(notice::Notice::error(
-                        crate::image::TOPIC,
-                        "clipboard read timed out",
-                    ));
-                }
-                Err(crate::clipboard::ImageReadError::Unsupported) => {}
-                Err(crate::clipboard::ImageReadError::Failed(name)) => {
-                    self.announce(notice::Notice::error(
-                        crate::image::TOPIC,
-                        format!("failed to paste clipboard image: {name}"),
-                    ));
-                }
+        let Some(ask) = self.clipboard_reads.asked() else {
+            return;
+        };
+        let borrowed = self.composer_borrowed();
+        if self.decoder.pasting() || (borrowed && ask != Ask::Text) {
+            return;
+        }
+        let Some(read) = self.clipboard_reads.finished() else {
+            return;
+        };
+        let mark = self.paste_mark.take();
+        let says = match read {
+            Read::Text(_) if ask == Ask::Text && !borrowed => notice::Notice::neutral(
+                "",
+                "the search closed before the clipboard text came, so it was not pasted",
+            ),
+            Read::NoText(_) if ask == Ask::Text && !borrowed => return,
+            Read::Text(text) => {
+                return self.at_paste_mark(mark, |shell| {
+                    // As between a paste's own markers.
+                    shell.over_limit = false;
+                    shell.paste.begin();
+                    text.iter().for_each(|byte| shell.paste.byte(*byte));
+                    shell.pasted();
+                });
             }
+            Read::Image(media_type, bytes) => {
+                return self.at_paste_mark(mark, |shell| {
+                    if let Err(refused) = shell.attach_clipboard_image(media_type, bytes) {
+                        shell.note(refused);
+                    }
+                });
+            }
+            Read::NoText(None) if ask == Ask::Text => notice::Notice::neutral(
+                "",
+                "the search takes only text, and the clipboard holds no text",
+            ),
+            Read::NoText(None) => {
+                notice::Notice::neutral("", "no image or text found on clipboard")
+            }
+            // A failed read is not an empty clipboard.
+            Read::NoText(Some(why)) => notice::Notice::error(
+                "",
+                match why {
+                    TextReadError::TimedOut => "couldn't read the clipboard: it took too long",
+                    TextReadError::TooLarge => "clipboard text is larger than xfx can paste",
+                    TextReadError::Failed => "couldn't read the clipboard text",
+                },
+            ),
+            Read::NoImage(ImageReadError::NoImage) => {
+                notice::Notice::neutral("", crate::image::NO_CLIPBOARD_IMAGE)
+            }
+            Read::NoImage(ImageReadError::TimedOut) => {
+                notice::Notice::error("", "clipboard read timed out")
+            }
+            // Upstream says nothing at all where it can read none.
+            Read::NoImage(ImageReadError::Unsupported) => return,
+            Read::NoImage(ImageReadError::Failed(name)) => {
+                notice::Notice::error("", format!("failed to paste clipboard image: {name}"))
+            }
+        };
+        self.note(says);
+    }
+
+    /// Runs `paste` with the caret where Ctrl-V was pressed, and puts the caret
+    /// back behind what was typed since, as if the clipboard had answered at
+    /// once (`atPasteMark`, `:519`). With nothing changed since, the paste also
+    /// replaces what the key saw selected; and a draft that is another one
+    /// altogether has no mark, so it goes in at the caret.
+    fn at_paste_mark(&mut self, mark: Option<PasteMark>, paste: impl FnOnce(&mut Self)) {
+        let Some(mark) = mark.filter(|mark| *mark != self.paste_mark_here(mark.at)) else {
+            return paste(self);
+        };
+        let (caret, before) = (self.editor.caret(), self.editor.text().len());
+        self.editor.place_caret(mark.at);
+        paste(self);
+        if caret >= mark.at {
+            let added = self.editor.text().len().saturating_sub(before);
+            self.editor.place_caret(caret + added);
+        } else {
+            self.editor.place_caret(caret);
+        }
+        self.moved();
+    }
+
+    /// Marks the caret, or the start of the selection, as where a clipboard
+    /// read's find goes.
+    fn mark_paste(&mut self) {
+        let at = self
+            .editor
+            .selection()
+            .map_or(self.editor.caret(), |range| range.start);
+        self.paste_mark = Some(self.paste_mark_here(at));
+    }
+
+    fn paste_mark_here(&self, at: usize) -> PasteMark {
+        PasteMark {
+            at,
+            caret: self.editor.caret(),
+            selection: self.editor.selection(),
+            revision: self.draft_revision,
+        }
+    }
+
+    /// A clipboard image's badge at the caret, the image behind it, or why not.
+    ///
+    /// Named, and linked, by the copy written now, as upstream names and links
+    /// a clipboard badge by the copy it captures at the paste
+    /// (`image_commands.zig:140-148`): the source was a temporary file and is
+    /// gone. A copy that cannot be written puts no badge in: upstream never
+    /// inserts a clipboard image without its snapshot (`snapshot_path orelse
+    /// return error.MissingImageSnapshot`, `:144-145@481104fd`), and passes the
+    /// failure up; what is said is xfx's, in upstream's words for a paste that
+    /// failed (`failed to paste clipboard image: <name>`, `:92`).
+    fn attach_clipboard_image(
+        &mut self,
+        media_type: crate::image::MediaType,
+        bytes: Vec<u8>,
+    ) -> Result<(), notice::Notice> {
+        let full = || notice::Notice::neutral("", crate::image::INPUT_FULL);
+        let id = self.images_next;
+        // Room first, so an image with none makes no copy ([`Self::badge_fits`]).
+        if !self.badge_fits(id) {
+            return Err(full());
+        }
+        let mut image = crate::image::Image::new(
+            id,
+            std::path::PathBuf::new(),
+            media_type,
+            std::sync::Arc::from(bytes),
+        );
+        let name = image.snapshot_name();
+        image.path = self
+            .paste_copies
+            .write(&name, &image.bytes)
+            .map_err(|err| {
+                let why = crate::image::io_name(err.kind());
+                notice::Notice::error("", format!("failed to paste clipboard image: {why}"))
+            })?;
+        image.copied = true;
+        if self.attach(image) {
+            Ok(())
+        } else {
+            Err(full())
         }
     }
 
@@ -13952,6 +14053,7 @@ impl Shell {
                     _ => edit_history.redo(|delta| editor.replay(delta)),
                 };
                 if moved {
+                    self.paste_mark = None;
                     self.moved();
                 }
             }
@@ -13975,14 +14077,16 @@ impl Shell {
             Action::BackTab => self.cycle_mode(),
             // The full transcript (`input_full_transcript_runtime.zig:83-99`).
             Action::ToggleTranscript => self.open_full_transcript(),
-            // `/paste`'s read, at the caret -- except while a menu reads the
-            // composer as its search, where a badge would be a query: upstream
-            // skips it while its model picker borrows the composer
-            // (`app_input_runtime.zig:1561-1567`).
+            // An image, and with none the text, where the caret is now. A menu
+            // that reads the composer as its search takes the text alone,
+            // since a badge there would outlive the query
+            // (`app_input_runtime.zig:2743@1790ba8e6`).
             Action::PasteImage => {
-                if !self.composer_borrowed() {
-                    self.paste_image();
-                }
+                self.read_clipboard(if self.composer_borrowed() {
+                    Ask::Text
+                } else {
+                    Ask::ImageOrText
+                });
             }
             // Super+A, Super+C, Super+X (`select_all`, `copy_selection`,
             // `cut_selection`, `app_input_runtime.zig:350-385`).
@@ -14024,15 +14128,23 @@ impl Shell {
         }
     }
 
-    /// Starts reading the clipboard's image; its badge lands when the read
-    /// answers ([`Self::settle_clipboard_reads`]).
-    fn paste_image(&mut self) {
-        if !self.clipboard_reads.start() {
-            self.announce(notice::Notice::error(
-                crate::image::TOPIC,
+    /// Starts reading the clipboard; what it holds lands when the read answers
+    /// ([`Self::settle_clipboard_reads`]). `false` when it did not start, which
+    /// is said.
+    fn read_clipboard(&mut self, ask: Ask) -> bool {
+        if self.clipboard_reads.asked().is_some() {
+            self.note(notice::Notice::neutral("", "already reading clipboard"));
+            return false;
+        }
+        if !self.clipboard_reads.start(ask) {
+            self.note(notice::Notice::error(
+                "",
                 "failed to paste clipboard image: SystemResources",
             ));
+            return false;
         }
+        self.mark_paste();
+        true
     }
 
     /// Puts the kill slot's text at the caret.
@@ -16224,9 +16336,12 @@ impl CommandHandlers for Shell {
         self.announce(notice::Notice::neutral(crate::image::TOPIC, body));
     }
 
-    /// `/paste`: the clipboard's image, as Ctrl-V reads it.
+    /// `/paste`: the clipboard's image, and never its text. It says that it
+    /// reads, where Ctrl-V's answer is what lands.
     fn paste(&mut self) {
-        self.paste_image();
+        if self.read_clipboard(Ask::Image) {
+            self.note(notice::Notice::neutral("", "reading clipboard"));
+        }
     }
 
     fn sound(&mut self, argument: &str) {
@@ -17760,6 +17875,11 @@ impl Shell {
     /// refused or found nothing to do -- neither of which may clear the redo
     /// stack ([`super::edit_history`]).
     fn edited(&mut self, delta: Option<Delta>) {
+        self.paste_mark = self
+            .paste_mark
+            .take()
+            .zip(delta.as_ref())
+            .map(|(mark, delta)| mark.after(delta));
         if let Some(delta) = delta {
             self.edit_history.record(delta);
         }
@@ -30393,11 +30513,8 @@ mod tests {
                 // is the read's -- this shell reads nowhere, and says so
                 // (`super::copy::NOWHERE`).
                 assert_eq!(
-                    read_settled(&mut shell),
-                    said(notice::Notice::error(
-                        "images",
-                        "failed to paste clipboard image: FileNotFound"
-                    )),
+                    read_settled(&mut shell).as_deref(),
+                    Some("failed to paste clipboard image: FileNotFound"),
                     "/paste did not answer"
                 );
                 assert!(!shell.leaving(), "{name} ended the session");
@@ -53205,21 +53322,22 @@ mod tests {
         ));
     }
 
-    /// Settles the band until the clipboard read has answered: the document
-    /// rows it wrote, or none when it put a badge in the draft instead.
+    /// Settles the band until the clipboard read has answered: the note it left,
+    /// or `None` when it put something in the draft instead.
     ///
     /// [`START_PATIENCE`], for the reason `copies_settled` gives.
-    fn read_settled(shell: &mut Fixture) -> Vec<String> {
+    fn read_settled(shell: &mut Fixture) -> Option<String> {
         let deadline = Instant::now() + START_PATIENCE;
         let before = shell.editor.text().to_string();
         loop {
             shell.settle_band(Instant::now());
-            let document = shell.document();
-            if !document.is_empty() {
-                return document;
+            // What `/paste` says as it starts is not the answer.
+            if let Some(said) = noted(shell).filter(|said| said != "reading clipboard") {
+                assert!(shell.document().is_empty(), "{said:?} is a notice too");
+                return Some(said);
             }
             if shell.editor.text() != before {
-                return Vec::new();
+                return None;
             }
             assert!(
                 Instant::now() < deadline,
@@ -53227,6 +53345,12 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+    }
+
+    /// The clipboard read for a Ctrl-V that has found `text`.
+    fn found_text(shell: &Fixture, ask: Ask, text: &str) {
+        let text = zeroize::Zeroizing::new(text.as_bytes().to_vec());
+        shell.clipboard_reads.found(ask, Read::Text(text));
     }
 
     // -- image paths pasted or typed into a prompt ---------------------------
@@ -53646,10 +53770,7 @@ mod tests {
         shell.route_bytes(b"look ");
         shell.route_bytes(b"\x16");
         let written = read_settled(&mut shell);
-        assert!(
-            written.is_empty(),
-            "a pasted image wrote a notice: {written:?}"
-        );
+        assert!(written.is_none(), "a pasted image left a note: {written:?}");
         assert_eq!(shell.editor.text(), "look [Image 1] ");
         let name =
             crate::image::snapshot_name(1, &crate::image::digest(crate::image::fixture::SHOT_PNG));
@@ -53659,7 +53780,7 @@ mod tests {
         shell.document();
         // `/paste` is the same read.
         shell.route_bytes(b"/paste\r");
-        assert!(read_settled(&mut shell).is_empty());
+        assert_eq!(read_settled(&mut shell), None);
         shell.route_bytes(b" /images\r");
         assert_eq!(
             shell.document(),
@@ -53680,7 +53801,7 @@ mod tests {
         let mut shell = attaching();
         shell.clipboard_reads = ClipboardReads::new(tool.clipboard());
         shell.route_bytes(b"\x16");
-        assert!(read_settled(&mut shell).is_empty());
+        assert_eq!(read_settled(&mut shell), None);
         let image = shell
             .editor
             .entities()
@@ -53944,11 +54065,8 @@ mod tests {
             let next = shell.images_next;
             shell.route_bytes(keys);
             assert_eq!(
-                read_settled(&mut shell),
-                said(notice::Notice::error(
-                    "images",
-                    "failed to paste clipboard image: FileNotFound"
-                )),
+                read_settled(&mut shell).as_deref(),
+                Some("failed to paste clipboard image: FileNotFound"),
                 "{keys:?}"
             );
             assert!(
@@ -53999,22 +54117,230 @@ mod tests {
         shell.clipboard_reads = ClipboardReads::new(empty.clipboard());
         shell.route_bytes(b"/paste\r");
         assert_eq!(
-            read_settled(&mut shell),
-            said(notice::Notice::neutral(
-                "images",
-                "no image found on clipboard"
-            ))
+            read_settled(&mut shell).as_deref(),
+            Some("no image found on clipboard")
         );
         let mut shell = attaching();
         shell.route_bytes(b"\x16");
         assert_eq!(
-            read_settled(&mut shell),
-            said(notice::Notice::error(
-                "images",
-                "failed to paste clipboard image: FileNotFound"
-            ))
+            read_settled(&mut shell).as_deref(),
+            Some("failed to paste clipboard image: FileNotFound")
         );
         assert!(shell.editor.is_empty());
+    }
+
+    #[test]
+    fn ctrl_v_with_no_image_pastes_the_text_as_a_paste_does() {
+        // `attachClipboardImage` and `insertClipboardText` (v0.0.21): the
+        // clipboard's text through the same filter, line breaks and budget.
+        let tool = crate::clipboard::fake::FakeTool::holding(None);
+        let mut shell = attaching();
+        shell.clipboard_reads = ClipboardReads::new(tool.clipboard());
+        tool.hold_text(b"one\r\ntwo\x1b[31m\tred\x03\r");
+        shell.route_bytes(b"look ");
+        shell.route_bytes(b"\x16");
+        assert_eq!(read_settled(&mut shell), None);
+        assert_eq!(shell.editor.text(), "look one\ntwo[31m\tred\n");
+        assert!(
+            shell.sent.try_recv().is_err(),
+            "a pasted line break sent it"
+        );
+        shell.clear_composer();
+
+        // A long one is a block, with its text behind it.
+        tool.hold_text("line\n".repeat(300).as_bytes());
+        shell.route_bytes(b"\x16");
+        assert_eq!(read_settled(&mut shell), None);
+        assert_eq!(shell.editor.text(), "[Pasted text #1, 300 lines]");
+        assert_eq!(shell.editor.expanded(), "line\n".repeat(300));
+        shell.route_bytes(b"\x7f");
+
+        // A path to a picture is the picture.
+        tool.hold_text(b"see shot.png");
+        shell.route_bytes(b"\x16");
+        assert_eq!(read_settled(&mut shell), None);
+        assert_eq!(shell.editor.text(), "see [Image 1] ");
+        shell.route_bytes(b"\x15");
+
+        // `/paste` is for a picture alone.
+        shell.route_bytes(b"/paste\r");
+        assert_eq!(noted(&mut shell).as_deref(), Some("reading clipboard"));
+        assert_eq!(
+            read_settled(&mut shell).as_deref(),
+            Some("no image found on clipboard")
+        );
+        assert!(shell.editor.is_empty());
+        tool.hold_text(b"");
+        shell.route_bytes(b"\x16");
+        assert_eq!(
+            read_settled(&mut shell).as_deref(),
+            Some("no image or text found on clipboard")
+        );
+    }
+
+    #[test]
+    fn a_text_read_that_failed_says_so_and_leaves_the_draft() {
+        for (why, said) in [
+            (
+                TextReadError::TimedOut,
+                "couldn't read the clipboard: it took too long",
+            ),
+            (
+                TextReadError::TooLarge,
+                "clipboard text is larger than xfx can paste",
+            ),
+            (TextReadError::Failed, "couldn't read the clipboard text"),
+        ] {
+            let mut shell = attaching();
+            shell.route_bytes(b"draft");
+            let read = Read::NoText(Some(why));
+            shell.clipboard_reads.found(Ask::ImageOrText, read);
+            assert_eq!(read_settled(&mut shell).as_deref(), Some(said));
+            assert_eq!(shell.editor.text(), "draft");
+        }
+        // A text the composer has no room for is refused whole, as a paste is.
+        let mut shell = attaching();
+        shell.route_bytes(b"draft");
+        found_text(&shell, Ask::ImageOrText, &"x".repeat(MAX_PASTE_BYTES));
+        shell.settle_band(Instant::now());
+        assert_eq!(
+            shell.document(),
+            said(notice::Notice::error("input", INPUT_LIMIT))
+        );
+        assert_eq!(shell.editor.text(), "draft");
+    }
+
+    #[test]
+    fn a_clipboard_text_lands_where_ctrl_v_was_pressed() {
+        // `atPasteMark` (v0.0.21): what was typed since stays behind it, as if
+        // the clipboard had answered at once.
+        let landed = |keys: &[&[u8]]| -> String {
+            let mut shell = attaching();
+            shell.clipboard_reads =
+                ClipboardReads::new(crate::clipboard::fake::FakeTool::holding(None).clipboard());
+            shell.route_bytes(b"ab");
+            shell.mark_paste();
+            for keys in keys {
+                shell.route_bytes(keys);
+            }
+            found_text(&shell, Ask::ImageOrText, "\u{65e5}\n");
+            shell.settle_band(Instant::now());
+            // The caret is where the person left it.
+            shell.route_bytes(b"!");
+            shell.editor.text().to_string()
+        };
+        assert_eq!(landed(&[]), "ab\u{65e5}\n!");
+        assert_eq!(landed(&[b"cd"]), "ab\u{65e5}\ncd!");
+        // Before it, across it, and the caret alone.
+        assert_eq!(landed(&[b"\x01", b"XY"]), "XY!ab\u{65e5}\n");
+        assert_eq!(landed(&[b"cd", b"\x7f\x7f\x7f"]), "a\u{65e5}\n!");
+        assert_eq!(landed(&[b"\x1b[D"]), "a!b\u{65e5}\n");
+        // A draft that was sent took its place with it: at the caret.
+        assert_eq!(landed(&[b"\r", b"new"]), "new\u{65e5}\n!");
+        // Nothing changed since, so it takes the place of what was selected.
+        let mut shell = attaching();
+        shell.route_bytes(b"selected");
+        shell.act(Action::SelectAll, Instant::now());
+        shell.mark_paste();
+        found_text(&shell, Ask::ImageOrText, "clip");
+        shell.settle_band(Instant::now());
+        assert_eq!(shell.editor.text(), "clip");
+    }
+
+    #[test]
+    fn a_menus_search_takes_the_clipboards_text_and_says_when_there_is_none() {
+        let tool = crate::clipboard::fake::FakeTool::holding(Some(crate::image::fixture::SHOT_PNG));
+        tool.hold_text(b"vers");
+        let mut shell = attaching();
+        shell.clipboard_reads = ClipboardReads::new(tool.clipboard());
+        shell.route_bytes(b"draft");
+        shell.act(Action::ControlP, Instant::now());
+        assert!(shell.model_menu.is_some() && shell.composer_borrowed());
+        shell.route_bytes(b"\x16");
+        assert_eq!(read_settled(&mut shell), None);
+        assert_eq!(shell.editor.text(), "vers");
+        assert!(attached_ids(&shell).is_empty(), "a search holds no picture");
+        shell.clipboard_reads.found(Ask::Text, Read::NoText(None));
+        assert_eq!(
+            read_settled(&mut shell).as_deref(),
+            Some("the search takes only text, and the clipboard holds no text")
+        );
+        // The search is over: its text is nobody's, and never the draft's.
+        escape(&mut shell);
+        assert_eq!(shell.editor.text(), "draft");
+        found_text(&shell, Ask::Text, "late");
+        assert_eq!(
+            read_settled(&mut shell).as_deref(),
+            Some("the search closed before the clipboard text came, so it was not pasted")
+        );
+        assert_eq!(shell.editor.text(), "draft");
+
+        // And the draft's text waits for a search opened since.
+        shell.route_bytes(b"\x01");
+        shell.mark_paste();
+        found_text(&shell, Ask::ImageOrText, "for the draft ");
+        shell.act(Action::ControlP, Instant::now());
+        shell.settle_band(Instant::now());
+        assert_eq!(shell.editor.text(), "");
+        escape(&mut shell);
+        shell.settle_band(Instant::now());
+        assert_eq!(shell.editor.text(), "for the draft draft");
+    }
+
+    #[test]
+    fn a_clipboard_text_answers_no_question_and_waits_for_a_paste_under_way() {
+        // A question can come up between the key and the answer, and a paste
+        // whose text is `1` and a Return would allow the change.
+        for of_the_model in [false, true] {
+            let mut shell = shell(24, 80);
+            let started = turn_running(&mut shell, b"edit the notes\r");
+            let _ = shell.picks_up();
+            shell.route_bytes(b"next ");
+            if of_the_model {
+                shell.apply(UiEvent::Question(one_question()));
+            } else {
+                shell.apply(UiEvent::Approval(question(asked())));
+            }
+            shell.settle_band(started);
+            delivered(&mut shell);
+            found_text(&shell, Ask::ImageOrText, "1\r");
+            shell.settle_band(started);
+            assert!(shell.modal(), "the clipboard answered the question");
+            assert!(shell.controlled().is_none());
+            assert!(shell.sent.try_recv().is_err());
+            assert_eq!(shell.editor.text(), "next 1\n", "not in the draft");
+            // And Ctrl-V at the question reads nothing.
+            shell.route_bytes(b"\x16");
+            assert_eq!(shell.clipboard_reads.asked(), None);
+        }
+        // A paste that is still arriving keeps every byte of its own.
+        let mut shell = shell(24, 80);
+        shell.route_read(b"\x1b[200~par");
+        found_text(&shell, Ask::ImageOrText, "clip");
+        shell.settle_band(Instant::now());
+        assert_eq!(shell.editor.text(), "");
+        shell.route_bytes(b"tial\r\x1b[201~");
+        assert_eq!(shell.editor.text(), "partial\n");
+        shell.settle_band(Instant::now());
+        assert_eq!(shell.editor.text(), "partial\nclip");
+        assert!(shell.sent.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_second_read_is_refused_while_the_first_is_out() {
+        let tool = crate::clipboard::fake::FakeTool::running("exec sleep 30");
+        tool.hang();
+        let mut shell = attaching();
+        shell.clipboard_reads = ClipboardReads::new(tool.clipboard());
+        for again in [&b"\x16"[..], b"/paste\r"] {
+            shell.route_bytes(b"\x16");
+            shell.route_bytes(again);
+            assert_eq!(
+                noted(&mut shell).as_deref(),
+                Some("already reading clipboard")
+            );
+        }
+        assert_eq!(shell.clipboard_reads.asked(), Some(Ask::ImageOrText));
     }
 
     #[test]
@@ -54033,11 +54359,8 @@ mod tests {
         let before = shell.editor.text().len();
         shell.route_bytes(b"\x16");
         assert_eq!(
-            read_settled(&mut shell),
-            said(notice::Notice::neutral(
-                "images",
-                "input is full; image not attached"
-            ))
+            read_settled(&mut shell).as_deref(),
+            Some("input is full; image not attached")
         );
         assert!(attached_ids(&shell).is_empty());
         assert_eq!(shell.editor.text().len(), before, "the draft changed");
@@ -54081,11 +54404,8 @@ mod tests {
         fill(&mut shell, "[Image 1]".len() - 1);
         shell.route_bytes(b"\x16");
         assert_eq!(
-            read_settled(&mut shell),
-            said(notice::Notice::neutral(
-                "images",
-                "input is full; image not attached"
-            ))
+            read_settled(&mut shell).as_deref(),
+            Some("input is full; image not attached")
         );
         assert!(copies(&shell).is_empty(), "{:?}", copies(&shell));
 
@@ -54122,10 +54442,8 @@ mod tests {
         // `image_commands.zig:128-130@481104fd`, before `:140`): with no room
         // the answer is `input is full; image not attached`, whatever the copy
         // would have done, and no copy is made at all.
-        let full = said(notice::Notice::neutral(
-            "images",
-            "input is full; image not attached",
-        ));
+        let full = "input is full; image not attached";
+        let refused = said(notice::Notice::neutral("images", full));
         fn fill(shell: &mut Attaching) {
             let room = "[Image 1]".len() - 1;
             assert!(shell
@@ -54145,7 +54463,7 @@ mod tests {
         unwritable(&mut shell);
         fill(&mut shell);
         shell.route_bytes(b"\x16");
-        assert_eq!(read_settled(&mut shell), full);
+        assert_eq!(read_settled(&mut shell).as_deref(), Some(full));
         assert!(attached_ids(&shell).is_empty());
 
         // `/image` in an unsaved session, whose copy could not be written.
@@ -54153,7 +54471,7 @@ mod tests {
         unwritable(&mut shell);
         fill(&mut shell);
         shell.image("shot.png");
-        assert_eq!(shell.document(), full);
+        assert_eq!(shell.document(), refused);
         assert!(attached_ids(&shell).is_empty());
 
         // With copies that could be written, none is made on either route.
@@ -54161,7 +54479,7 @@ mod tests {
         shell.clipboard_reads = ClipboardReads::new(tool.clipboard());
         fill(&mut shell);
         shell.route_bytes(b"\x16");
-        assert_eq!(read_settled(&mut shell), full);
+        assert_eq!(read_settled(&mut shell).as_deref(), Some(full));
         assert_eq!(
             shell.paste_copies.dir(),
             None,
@@ -54170,7 +54488,7 @@ mod tests {
         let mut shell = attaching_unsaved();
         fill(&mut shell);
         shell.image("shot.png");
-        assert_eq!(shell.document(), full);
+        assert_eq!(shell.document(), refused);
         assert_eq!(shell.paste_copies.dir(), None, "the file was copied");
     }
 

@@ -1165,6 +1165,14 @@ impl Editor {
         self.cursor
     }
 
+    /// Puts the caret at `offset`, or at the first boundary after it, and ends
+    /// any selection (`setCursor`, `editor_state.zig`).
+    pub(crate) fn place_caret(&mut self, offset: usize) {
+        self.cursor = boundary_at_or_after(&self.text, offset.min(self.text.len()));
+        self.sticky = None;
+        self.anchor = None;
+    }
+
     /// `start..end` replaced with `text`, the caret left at `caret` -- an
     /// offset into the text **after** the replacement -- as one edit, or a
     /// refusal that changes nothing.

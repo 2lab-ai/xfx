@@ -26,12 +26,15 @@
 //! macOS is a script for `osascript` rather than bytes for `pbcopy`.
 
 use std::ffi::OsString;
-use std::io::Write;
+use std::io::{Read, Write};
+use std::os::fd::AsFd;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
+
+use zeroize::Zeroizing;
 
 use crate::session::{DurableState, TurnStep};
 
@@ -169,6 +172,14 @@ const FILE_DEADLINE: Duration = Duration::from_secs(5);
 /// `src/core/hosts/native.zig:256@1790ba8e6`); a machine slow enough to need
 /// longer loses the copy there.
 const TEXT_DEADLINE: Duration = Duration::from_secs(5);
+
+/// The longest text read off the clipboard (`max_clipboard_text_bytes`,
+/// `src/core/hosts/native.zig:253@1790ba8e6`). What the composer takes of it is
+/// a paste's budget (`crate::tui`'s `paste`).
+const MAX_TEXT_BYTES: usize = 16 * 1024 * 1024;
+
+/// What is kept of what the tool says went wrong.
+const MAX_COMPLAINT_BYTES: usize = 1024;
 
 /// How long the tool may take to write the clipboard's image
 /// (`default_timeout`, `src/core/images/clipboard_read.zig:39` at v0.0.21).
@@ -431,6 +442,29 @@ fn end(tool: &mut Child) {
     let _ = tool.kill();
 }
 
+/// Takes what a tool has written to `pipe` by now, until there is more than
+/// `most` of it, and lets go of a pipe that has ended.
+fn take_written(pipe: &mut Option<impl Read>, into: &mut Vec<u8>, most: usize) {
+    let mut chunk = Zeroizing::new([0; 16 * 1024]);
+    while let Some(open) = pipe.as_mut().filter(|_| into.len() <= most) {
+        match open.read(&mut chunk[..]) {
+            Ok(0) => *pipe = None,
+            Ok(read) => into.extend_from_slice(&chunk[..read]),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => return,
+            Err(_) => *pipe = None,
+        }
+    }
+}
+
+/// Whether `xclip` failed because what is on the clipboard has no text:
+/// `Error: target STRING not available` (`noTextTarget`,
+/// `src/core/hosts/native.zig:330@1790ba8e6`).
+fn no_text_target(complaint: &[u8]) -> bool {
+    let complaint = complaint.trim_ascii();
+    complaint.starts_with(b"Error: target ") && complaint.ends_with(b" not available")
+}
+
 /// Why the clipboard gave no image.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImageReadError {
@@ -445,6 +479,15 @@ pub enum ImageReadError {
     /// started (`FileNotFound`), it said it wrote a file that is not there,
     /// what it gave is no image this build reads, or it is too large.
     Failed(&'static str),
+}
+
+/// Why the clipboard's text was not read. One that holds none is no error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextReadError {
+    TimedOut,
+    /// It is longer than [`MAX_TEXT_BYTES`].
+    TooLarge,
+    Failed,
 }
 
 /// The AppleScript upstream reads the clipboard with
@@ -512,6 +555,75 @@ impl Clipboard {
             self.read_image_through(Self::xclip, stop)
         } else {
             Err(ImageReadError::Unsupported)
+        }
+    }
+
+    /// The text on the clipboard, or `None` when it holds none: `pbpaste` on
+    /// macOS, `xclip -selection clipboard -o` on Linux
+    /// (`read_clipboard_text`, `src/core/hosts/native.zig:379@1790ba8e6`).
+    ///
+    /// **Blocks until the tool exits**, [`TEXT_DEADLINE`] passes or `stop` is
+    /// given up, as [`Self::read_image`] does. The text can be a password
+    /// somebody copied, so it is wiped once it is dropped.
+    pub fn read_text_until(
+        &self,
+        stop: &Stop,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, TextReadError> {
+        let mut command = if cfg!(target_os = "macos") {
+            self.command("pbpaste")
+        } else if cfg!(target_os = "linux") {
+            self.command("xclip")
+        } else {
+            return Ok(None);
+        };
+        if cfg!(target_os = "linux") {
+            command.args(["-selection", "clipboard", "-o"]);
+        }
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = start(&mut command).map_err(|_| TextReadError::Failed)?;
+        let (mut out, mut err) = (child.stdout.take(), child.stderr.take());
+        let waits = out
+            .iter()
+            .map(AsFd::as_fd)
+            .chain(err.iter().map(AsFd::as_fd));
+        // A read that could wait would wait past the deadline.
+        if waits
+            .into_iter()
+            .any(|pipe| rustix::io::ioctl_fionbio(pipe, true).is_err())
+        {
+            stop.stop();
+        }
+        if !stop.hold(child) {
+            return Err(TextReadError::Failed);
+        }
+        let until = Instant::now() + self.deadline.unwrap_or(TEXT_DEADLINE);
+        let mut text = Zeroizing::new(Vec::new());
+        let mut complaint = Vec::new();
+        let mut late = false;
+        let ended = loop {
+            // Looked at before the pipes, so what a tool that has ended wrote
+            // last is still read from them.
+            let ended = stop.settle(|| {
+                late = Instant::now() >= until;
+                late || text.len() > MAX_TEXT_BYTES
+            });
+            take_written(&mut out, &mut text, MAX_TEXT_BYTES);
+            take_written(&mut err, &mut complaint, MAX_COMPLAINT_BYTES);
+            match ended {
+                Some(ended) => break ended,
+                None => std::thread::sleep(Duration::from_millis(10)),
+            }
+        };
+        if text.len() > MAX_TEXT_BYTES {
+            Err(TextReadError::TooLarge)
+        } else if late {
+            Err(TextReadError::TimedOut)
+        } else if ended {
+            Ok(Some(text).filter(|text| !text.is_empty()))
+        } else if no_text_target(&complaint) {
+            Ok(None)
+        } else {
+            Err(TextReadError::Failed)
         }
     }
 
@@ -1010,6 +1122,67 @@ mod tests {
             );
         }
 
+        /// What `tool`'s clipboard holds as text.
+        fn text(tool: &FakeTool) -> Result<Option<Vec<u8>>, super::super::TextReadError> {
+            tool.clipboard()
+                .read_text_until(&Default::default())
+                .map(|text| text.map(|text| text.to_vec()))
+        }
+
+        #[test]
+        fn the_text_on_the_clipboard_is_read_byte_for_byte_or_there_is_none() {
+            use super::super::TextReadError;
+            let tool = FakeTool::holding(None);
+            assert_eq!(text(&tool), Ok(None));
+            tool.hold_text(b"");
+            assert_eq!(text(&tool), Ok(None));
+            // More than a pipe holds, a byte that is not UTF-8 and one no
+            // composer takes included: what of it is content is the paste's
+            // to say.
+            let held: Vec<u8> = (0..300_000).map(|at| (at % 251) as u8).collect();
+            tool.hold_text(&held);
+            assert!(text(&tool) == Ok(Some(held)), "not byte for byte");
+
+            let failing =
+                FakeTool::running("echo partial\necho \"Can't open display\" >&2\nexit 1");
+            assert_eq!(text(&failing), Err(TextReadError::Failed));
+            let missing = tempfile::tempdir().expect("an empty directory");
+            let clipboard = super::super::Clipboard::searching(missing.path().as_os_str());
+            assert_eq!(
+                clipboard.read_text_until(&Default::default()).err(),
+                Some(TextReadError::Failed)
+            );
+        }
+
+        #[test]
+        fn a_text_that_is_late_or_too_long_is_given_up_with_its_tool() {
+            use super::super::TextReadError;
+            // Its text, and then no end of it.
+            let tool = FakeTool::running(
+                "[ -f \"${0%/*}/warm\" ] || { : > \"${0%/*}/warm\"; exit 0; }\n\
+                 echo $$ > \"${0%/*}/hung\"\necho text\nexec sleep 30",
+            );
+            assert_eq!(text(&tool), Ok(None));
+            let soon = tool
+                .clipboard()
+                .waiting(std::time::Duration::from_millis(500));
+            assert_eq!(
+                soon.read_text_until(&Default::default()).err(),
+                Some(TextReadError::TimedOut)
+            );
+            let pid = tool.hung().expect("the tool said who it is");
+            until(|| !FakeTool::alive(pid));
+
+            // A tool's own child writes it, which goes with the tool.
+            let tool = FakeTool::running(
+                "dd if=/dev/zero bs=1048576 count=17 2>/dev/null &\n\
+                 echo $! > \"${0%/*}/hung\"\nwait\nexec sleep 30",
+            );
+            assert_eq!(text(&tool), Err(TextReadError::TooLarge));
+            let pid = tool.hung().expect("the tool said who it is");
+            until(|| !FakeTool::alive(pid));
+        }
+
         #[test]
         fn what_the_clipboard_gave_that_is_no_image_is_refused_by_upstreams_name() {
             let tool = FakeTool::holding(Some(b"just some text"));
@@ -1506,8 +1679,8 @@ pub(crate) mod fake {
 
     use super::Clipboard;
 
-    /// One directory holding a `pbcopy` and an `xclip` that are the same
-    /// script, so a case reads the same whichever system runs it -- and an
+    /// One directory holding a `pbcopy`, a `pbpaste` and an `xclip` that are the
+    /// same script, so a case reads the same whichever system runs it -- and an
     /// `osascript` for a file copy, which keeps the path it was given
     /// ([`Self::copied_file`]).
     pub(crate) struct FakeTool {
@@ -1527,7 +1700,7 @@ pub(crate) mod fake {
         /// A tool that runs `body` under `/bin/sh`.
         pub(crate) fn running(body: &str) -> Self {
             let dir = tempfile::tempdir().expect("a directory for the fake tools");
-            for tool in ["pbcopy", "xclip"] {
+            for tool in ["pbcopy", "pbpaste", "xclip"] {
                 let path = dir.path().join(tool);
                 std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write a fake tool");
                 std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
@@ -1576,7 +1749,9 @@ pub(crate) mod fake {
         /// A clipboard holding `image`: an `osascript` that writes it to the
         /// file its script names (`POSIX file "<path>"`) and an `xclip` that
         /// prints it, so a case reads the same on either system. With no
-        /// image, both exit 1 -- a clipboard that holds none.
+        /// image, both exit 1 -- a clipboard that holds none. Its text is
+        /// what [`Self::hold_text`] says: with none, `pbpaste` prints nothing
+        /// and `xclip` says that there is no such target, as the real ones do.
         pub(crate) fn holding(image: Option<&[u8]>) -> Self {
             let dir = tempfile::tempdir().expect("a directory for the fake tools");
             let held = dir.path().join("held");
@@ -1593,16 +1768,30 @@ pub(crate) mod fake {
                 held = held.display()
             );
             let xclip = format!(
-                "[ -f '{held}' ] || exit 1\ncat '{held}'\n",
+                "case \"$*\" in\n\
+                 *image/png*) [ -f '{held}' ] || exit 1; cat '{held}';;\n\
+                 *) [ -f \"${{0%/*}}/text\" ] || {{ echo 'Error: target STRING not available' >&2; exit 1; }}\n\
+                 cat \"${{0%/*}}/text\";;\n\
+                 esac\n",
                 held = held.display()
             );
-            for (tool, body) in [("osascript", osascript), ("xclip", xclip)] {
+            let pbpaste = "[ ! -f \"${0%/*}/text\" ] || cat \"${0%/*}/text\"\n".to_string();
+            for (tool, body) in [
+                ("osascript", osascript),
+                ("xclip", xclip),
+                ("pbpaste", pbpaste),
+            ] {
                 let path = dir.path().join(tool);
                 std::fs::write(&path, format!("#!/bin/sh\n{body}")).expect("write a fake tool");
                 std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
                     .expect("make it executable");
             }
             Self { dir }
+        }
+
+        /// Puts `text` on a clipboard made by [`Self::holding`].
+        pub(crate) fn hold_text(&self, text: &[u8]) {
+            std::fs::write(self.path("text"), text).expect("the clipboard's text");
         }
 
         /// What the tool was last fed, or `None` when it has kept nothing.
