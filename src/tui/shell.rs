@@ -149,7 +149,7 @@ use crate::provider::model::{resolve_in_order, CatalogEntry, CatalogRetry};
 use crate::provider::ProviderId;
 use crate::session::store::title_of;
 use crate::tools::question::SavedAnswer;
-use crate::tools::{LineChanges, Outcome as CallOutcome, Shown};
+use crate::tools::{Outcome as CallOutcome, Shown};
 use crate::workspace::access::{self as workspace_access, WorkspaceAccess};
 
 /// Upstream's line for a cancelled turn, in this product's name and in
