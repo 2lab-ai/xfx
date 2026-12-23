@@ -478,8 +478,8 @@ fn probe_wait_is_its_timer_cut_to_what_is_left_of_the_start() {
 // ---------------------------------------------------------------------------
 
 /// One request as a discover HTTP fixture saw it: the JSON-RPC method, the
-/// session id, and the `MCP-Protocol-Version`, `Mcp-Method` and `Mcp-Name`
-/// headers.
+/// session id, the `MCP-Protocol-Version`, `Mcp-Method` and `Mcp-Name` headers,
+/// and, in order of their names, every `Mcp-Param-*` one and any [`INJECTED`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Seen {
     method: String,
@@ -487,7 +487,11 @@ struct Seen {
     version: Option<String>,
     mcp_method: Option<String>,
     mcp_name: Option<String>,
+    params: Vec<(String, String)>,
 }
+
+/// The header an argument's line break would add if it split its own.
+const INJECTED: &str = "injected";
 
 fn seen(
     method: &str,
@@ -501,6 +505,7 @@ fn seen(
         version: version.map(str::to_string),
         mcp_method: mcp_method.map(str::to_string),
         mcp_name: None,
+        params: Vec::new(),
     }
 }
 
@@ -631,6 +636,7 @@ fn discover_http_to(mode: &'static str, location: String) -> Http {
                         version: None,
                         mcp_method: None,
                         mcp_name: None,
+                        params: Vec::new(),
                     };
                     loop {
                         let mut header = String::new();
@@ -649,9 +655,13 @@ fn discover_http_to(mode: &'static str, location: String) -> Http {
                             "mcp-protocol-version" => entry.version = Some(value),
                             "mcp-method" => entry.mcp_method = Some(value),
                             "mcp-name" => entry.mcp_name = Some(value),
+                            name if name.starts_with("mcp-param-") || name == INJECTED => {
+                                entry.params.push((name.to_string(), value));
+                            }
                             _ => {}
                         }
                     }
+                    entry.params.sort();
                     let mut body = vec![0u8; length];
                     if reader.read_exact(&mut body).is_err() {
                         return;
@@ -741,7 +751,7 @@ fn discover_http_to(mode: &'static str, location: String) -> Http {
                             json!({"jsonrpc": "2.0", "id": id, "result": {"protocolVersion": if mode == "old2024" { "2024-11-05" } else { "2025-06-18" }, "capabilities": {"tools": {}}, "serverInfo": {"name": "discover-http", "version": "1"}}}).to_string(),
                         ),
                         _ if modern && !modern_ok => answer("400 Bad Request", "", json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32602, "message": "Missing modern request metadata"}}).to_string()),
-                        "tools/list" => answer("200 OK", "", json!({"jsonrpc": "2.0", "id": id, "result": {"resultType": "complete", "tools": [{"name": "echo", "description": "Echo over HTTP", "inputSchema": {"type": "object"}}]}}).to_string()),
+                        "tools/list" => answer("200 OK", "", json!({"jsonrpc": "2.0", "id": id, "result": {"resultType": "complete", "tools": [{"name": "echo", "description": "Echo over HTTP", "inputSchema": annotated()}]}}).to_string()),
                         "tools/call" => answer("200 OK", "", json!({"jsonrpc": "2.0", "id": id, "result": {"resultType": "complete", "content": [{"type": "text", "text": "HTTP_ECHO"}]}}).to_string()),
                         _ => answer("200 OK", "", json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "Method not found"}}).to_string()),
                     };
@@ -753,6 +763,21 @@ fn discover_http_to(mode: &'static str, location: String) -> Http {
         }
     });
     http
+}
+
+/// The fixture's tool's schema: arguments a 2026 client sends as headers too.
+fn annotated() -> Value {
+    let header = |kind: &str, name: &str| json!({"type": kind, "x-mcp-header": name});
+    json!({"type": "object", "properties": {
+        "region": header("string", "Region"),
+        "note": header("string", "Note"),
+        "priority": header("integer", "Priority"),
+        "verbose": header("boolean", "Verbose"),
+        "gone": header("string", "Gone"),
+        "nothing": header("string", "Nothing"),
+        "query": {"type": "string"},
+        "opts": {"type": "object", "properties": {"tier": header("string", "Tier")}},
+    }})
 }
 
 fn http_runtime(home: &Home, port: u16) -> Arc<crate::mcp::McpRuntime> {
@@ -802,6 +827,53 @@ fn a_2026_http_server_is_probed_with_its_version_headers_and_served_without_a_se
         ]
     );
     runtime.shutdown();
+}
+
+#[test]
+fn a_2026_http_call_mirrors_its_annotated_arguments_and_a_2025_one_mirrors_none() {
+    // `paramHeaders`, `src/mcp/protocol/http_headers.zig:205-237@v0.0.21`: such a
+    // server may refuse a call without them. One absent or null sends none.
+    let arguments = json!({
+        "region": "us-west1",
+        "note": "line1\r\nInjected: 1",
+        "priority": 42,
+        "verbose": false,
+        "nothing": null,
+        "query": "not annotated",
+        "opts": {"tier": "caf\u{e9}"},
+    });
+    let mirrored = [
+        // The line break is in the base64, so the header is one.
+        ("mcp-param-note", "=?base64?bGluZTENCkluamVjdGVkOiAx?="),
+        ("mcp-param-priority", "42"),
+        ("mcp-param-region", "us-west1"),
+        ("mcp-param-tier", "=?base64?Y2Fmw6k=?="),
+        ("mcp-param-verbose", "false"),
+    ]
+    .map(|(name, value)| (name.to_string(), value.to_string()));
+    for (mode, want) in [("modern", &mirrored[..]), ("legacy", &[])] {
+        let http = discover_http(mode);
+        let home = Home::new();
+        let runtime = http_runtime(&home, http.port);
+        runtime.start();
+        assert_eq!(settled(&runtime, "remote").status(), Status::Ready);
+        runtime
+            .call_tool("mcp_remote_echo", arguments.clone(), None)
+            .expect("called");
+        for request in http.seen() {
+            let want = if request.method == "tools/call" {
+                want
+            } else {
+                &[]
+            };
+            assert_eq!(request.params, want, "{mode}: {}", request.method);
+        }
+        assert_eq!(
+            http.methods().last().map(String::as_str),
+            Some("tools/call")
+        );
+        runtime.shutdown();
+    }
 }
 
 #[test]

@@ -21,6 +21,46 @@
 /// (`p5-mcp-discover-stdio-depth`, `.prd/tui-phase5/receipts/mcp-discover/`).
 pub const MAX_DEPTH: usize = 2584;
 
+/// How deep a value xfx takes from a server nests: 128 objects and arrays,
+/// where `{}` is one (`max_server_json_depth`,
+/// `src/core/mcp/server_json_depth.zig:24@v0.0.21`). [`MAX_DEPTH`] is how deep
+/// a message is scanned; this is what of it is built into a value.
+pub const MAX_VALUE_DEPTH: usize = 128;
+
+/// `text` as a value, `None` when it is no JSON. `serde_json` stops at 127
+/// levels by itself, so a caller looks with [`nested_past`] first.
+pub(super) fn value(text: &str) -> Option<serde_json::Value> {
+    use serde::Deserialize;
+    let mut reader = serde_json::Deserializer::from_str(text);
+    reader.disable_recursion_limit();
+    let value = serde_json::Value::deserialize(&mut reader).ok()?;
+    reader.end().ok()?;
+    Some(value)
+}
+
+/// Whether `text` opens more than `max` objects and arrays one inside another
+/// (`exceedsDepth`, `src/core/shared/json_depth.zig:26-44@v0.0.21`): what is
+/// looked at before a text is built into a value, so one nested far past a
+/// limit costs no more than one nested just past it. A bracket in a string is
+/// none, and a closer too many is not counted; whether it is JSON at all is
+/// the parse's to say.
+pub(super) fn nested_past(text: &str, max: usize) -> bool {
+    let (mut depth, mut quoted, mut escaped) = (0usize, false, false);
+    for byte in text.bytes() {
+        match byte {
+            _ if escaped => escaped = false,
+            b'\\' if quoted => escaped = true,
+            b'"' => quoted = !quoted,
+            _ if quoted => {}
+            b'{' | b'[' if depth == max => return true,
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Why a message was refused (`DecodeError`, `wire.zig:82-98`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecodeError {
@@ -273,7 +313,10 @@ pub fn array_has_string(array: &str, needle: &str) -> Result<bool, DecodeError> 
 
 /// Calls `each` with every element of the JSON array `array`, raw
 /// (`Elements`, `wire.zig:180-205`).
-fn for_each_element<'a>(array: &'a str, mut each: impl FnMut(&'a str)) -> Result<(), DecodeError> {
+pub(super) fn for_each_element<'a>(
+    array: &'a str,
+    mut each: impl FnMut(&'a str),
+) -> Result<(), DecodeError> {
     let mut s = Scanner::new(array);
     if s.first_token()? != b'[' {
         return Err(DecodeError::NotAnArray);

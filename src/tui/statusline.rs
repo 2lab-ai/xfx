@@ -525,9 +525,10 @@ const MCP_STARTUP_QUIET: Duration = Duration::from_secs(10);
 /// What the status line's right-hand slot says about MCP: fx v0.0.16's
 /// `hostStatusLine` (`app_mcp_runtime.zig:153-187`).
 ///
-/// It names what needs the person -- `proj is waiting for approval · /mcp`,
-/// `bad failed · /mcp`, `2 MCP need attention · /mcp` -- and else the config
-/// problems, `MCP config has 1 problem · /mcp list`; and nothing while all is
+/// It names what needs the person, in the words of its row
+/// (`attention`, `src/core/mcp_host/status_words.zig:127-160@v0.0.21`) --
+/// `proj waiting for approval · /mcp`, `bad keeps failing · /mcp`, `2 MCP need
+/// attention · /mcp` -- and else the config problems, `MCP config has 1 problem · /mcp list`; and nothing while all is
 /// well ([`mcp_status_line`]). While the servers started less than ten
 /// seconds ago are still coming up it says nothing, so the count shows once
 /// rather than climbing as they report in ([`startup_settled`]). A prompt
@@ -607,7 +608,14 @@ impl McpStatus {
         // shows once and does not climb. A prompt sent meanwhile is recorded
         // once they are done.
         if since_start.is_some_and(|since| !startup_settled(views, since)) {
-            return String::new();
+            // A command that is not there is known without waiting for it.
+            let said = |name: &str| self.seen.as_ref().is_some_and(|seen| seen.contains(name));
+            let missing: Vec<ServerView> = views
+                .iter()
+                .filter(|view| view.command_missing && !self.dismiss_requested && !said(&view.name))
+                .cloned()
+                .collect();
+            return mcp_status_line(&missing, 0);
         }
         if self.dismiss_requested {
             self.seen = Some(
@@ -667,7 +675,13 @@ fn attention(view: &ServerView) -> Option<&'static str> {
         return Some("needs login");
     }
     if view.admission == Some(Admission::Pending) {
-        return Some("is waiting for approval");
+        return Some("waiting for approval");
+    }
+    if view.command_missing {
+        return Some("command not found");
+    }
+    if view.keeps_failing {
+        return Some("keeps failing");
     }
     (view.status() == Status::Failed).then_some("failed")
 }
@@ -1065,6 +1079,9 @@ mod tests {
             tool_count: None,
             tools_held: 0,
             listed: Listed::default(),
+            dropped: Default::default(),
+            command_missing: false,
+            keeps_failing: false,
             failure: None,
             entry: None,
         }
@@ -1085,7 +1102,7 @@ mod tests {
         auth.needs_auth = true;
         assert_eq!(
             mcp_status_line(&[pending("proj"), ready.clone()], 0),
-            "proj is waiting for approval \u{b7} /mcp"
+            "proj waiting for approval \u{b7} /mcp"
         );
         assert_eq!(
             mcp_status_line(&[ready.clone(), bad.clone(), off.clone()], 0),
@@ -1130,7 +1147,7 @@ mod tests {
         );
         assert!(text.starts_with("x\\x1b[2J"), "{text:?}");
         assert!(
-            text.ends_with(" is waiting for approval \u{b7} /mcp"),
+            text.ends_with(" waiting for approval \u{b7} /mcp"),
             "{text:?}"
         );
         // The slot is fx's 120 bytes at most, never cut inside a character.
@@ -1143,7 +1160,7 @@ mod tests {
     fn the_text_waits_for_servers_coming_up_at_most_ten_seconds() {
         // `startupSettled`, `menu.zig:445-458@481104fd`; fx's `menu-new`
         // capture: nothing at 4 s while `remote` retries, then
-        // `proj is waiting for approval · /mcp` at 12 s.
+        // `proj waiting for approval · /mcp` at 12 s.
         let views = [
             server("fixture", Connection::Ready, None),
             server("remote", Connection::Retrying, None),
@@ -1153,14 +1170,14 @@ mod tests {
         assert_eq!(status.line(&views, Some(Duration::from_secs(4)), 0), "");
         assert_eq!(
             status.line(&views, Some(Duration::from_secs(10)), 0),
-            "proj is waiting for approval \u{b7} /mcp"
+            "proj waiting for approval \u{b7} /mcp"
         );
         // Every server done coming up settles it at once; one that needs the
         // person never holds it.
         let done = [server("fixture", Connection::Ready, None), pending("proj")];
         assert_eq!(
             status.line(&done, Some(Duration::from_millis(1)), 0),
-            "proj is waiting for approval \u{b7} /mcp"
+            "proj waiting for approval \u{b7} /mcp"
         );
         let connecting = [
             server("fixture", Connection::Connecting, None),
@@ -1173,8 +1190,48 @@ mod tests {
         // With no servers ever started there is nothing to wait for.
         assert_eq!(
             status.line(&connecting, None, 0),
-            "proj is waiting for approval \u{b7} /mcp"
+            "proj waiting for approval \u{b7} /mcp"
         );
+    }
+
+    #[test]
+    fn a_missing_command_is_said_at_once_and_a_server_that_keeps_failing_by_name() {
+        // `attention`, `src/core/mcp_host/status_words.zig:127-160`;
+        // `noteKeepsFailing`, `src/core/mcp_host/runtime.zig:292-311@v0.0.21`.
+        let gone = ServerView {
+            command_missing: true,
+            ..server("gone", Connection::Failed, None)
+        };
+        let slow = server("slow", Connection::Connecting, None);
+        let failing = ServerView {
+            keeps_failing: true,
+            ..server("bad", Connection::Retrying, None)
+        };
+        let at_once = Some(Duration::from_millis(1));
+        let mut status = McpStatus::default();
+        assert_eq!(
+            status.line(&[gone.clone(), slow.clone()], at_once, 0),
+            "gone command not found \u{b7} /mcp"
+        );
+        // One that keeps failing holds nothing back, and waits for the rest.
+        assert_eq!(
+            status.line(&[failing.clone(), slow.clone()], at_once, 0),
+            ""
+        );
+        assert_eq!(
+            status.line(std::slice::from_ref(&failing), at_once, 0),
+            "bad keeps failing \u{b7} /mcp"
+        );
+        let later = Some(MCP_STARTUP_QUIET);
+        assert_eq!(
+            status.line(&[gone.clone(), failing, slow.clone()], later, 0),
+            "2 MCP need attention \u{b7} /mcp"
+        );
+        // Servers that only connect say nothing.
+        assert_eq!(status.line(std::slice::from_ref(&slow), later, 0), "");
+        // Seen once a prompt was sent, while the others still start too.
+        status.dismiss();
+        assert_eq!(status.line(&[gone, slow], at_once, 0), "");
     }
 
     #[test]
@@ -1186,7 +1243,7 @@ mod tests {
         let before = [server("fixture", Connection::Ready, None), pending("proj")];
         assert_eq!(
             status.line(&before, settled, 1),
-            "proj is waiting for approval \u{b7} /mcp"
+            "proj waiting for approval \u{b7} /mcp"
         );
         status.dismiss();
         assert_eq!(
