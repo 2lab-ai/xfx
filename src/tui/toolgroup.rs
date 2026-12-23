@@ -745,14 +745,14 @@ impl<'a> Changed<'a> {
 
     /// The row a change of `file` that names it `named` is put on, if there is
     /// one: `next` is the one it begins otherwise.
-    fn put(&mut self, file: &Cow<'a, str>, named: &Cow<'a, str>, next: usize) -> Option<usize> {
-        let at = self.row(file, named);
+    fn put(&mut self, file: Cow<'a, str>, named: Cow<'a, str>, next: usize) -> Option<usize> {
+        let at = self.row(&file, &named);
         if at.is_none() {
-            self.files.insert(file.clone(), next);
+            self.files.insert(file, next);
         }
         // A path can name two rows' files, and the first of them has it.
         let on = at.unwrap_or(next);
-        let first = self.named.entry(named.clone()).or_insert(on);
+        let first = self.named.entry(named).or_insert(on);
         *first = on.min(*first);
         at
     }
@@ -939,7 +939,7 @@ fn rows<'a>(calls: &'a [Call], retries: &Retries, open: bool, reviewing: bool) -
         }
         let tries = retries.tries.get(&index).copied().unwrap_or(0);
         let joined = match &same {
-            Same::Change { file, named } => changed.put(file, named, rows.len()),
+            Same::Change { file, named } => changed.put(file.clone(), named.clone(), rows.len()),
             Same::Command(_) => rows
                 .len()
                 .checked_sub(1)
