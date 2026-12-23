@@ -48318,7 +48318,7 @@ mod tests {
         );
         // This one has no home to keep it in.
         let said = shell.document().join(" ");
-        assert!(said.contains("not saved to user settings"), "{said}");
+        assert!(said.contains("not saved to global settings"), "{said}");
     }
 
     /// A shell over an MCP runtime whose profile has one server it never

@@ -8397,7 +8397,7 @@ def scenario_16(run):
 
     # --- an exact prefix narrows it to one ---------------------------------
     trial.send(b"\x15")
-    trial.send("/he")
+    trial.send("/hel")
     trial.wait_until(
         "the menu to narrow to the command the draft names",
         lambda _t: offered(trial.peek()) == ["/help"],
@@ -8422,7 +8422,7 @@ def scenario_16(run):
     trial.wait_until(
         "the menu to rank the alias above what is only inside a name",
         lambda _t: composer_text(trial.peek()) == "/e"
-        and sorted(offered(trial.peek())) == sorted(expected),
+        and menu_header(trial.peek()) == (shown, len(expected) - shown),
     )
     ranked = trial.grid("menu-alias-ranking")
     inside = [at for at, name in enumerate(expected) if not name.startswith("/e")]
@@ -8437,9 +8437,9 @@ def scenario_16(run):
         % (expected,),
     )
     run.require(
-        menu_header(ranked) == (len(expected), 0),
-        "the /e menu shows its %d entries and nothing more: %r"
-        % (len(expected), menu_header(ranked)),
+        offered(ranked) == expected[:shown],
+        "the /e menu shows the first %d of its %d entries: %r"
+        % (shown, len(expected), offered(ranked)),
     )
     walked, windows, wrapped = walk_menu(trial, len(expected), "the /e menu")
     run.require(
@@ -8534,7 +8534,7 @@ def scenario_16(run):
 
     # --- Escape closes it, and keeps it closed while the word grows ---------
     trial.send(b"\x15")
-    trial.send("/he")
+    trial.send("/hel")
     trial.wait_until(
         "the menu to be open before it is dismissed",
         lambda _t: offered(trial.peek()) == ["/help"],
@@ -8547,7 +8547,7 @@ def scenario_16(run):
     dismissed = trial.grid("menu-dismissed")
     run.require(offered(dismissed) == [], "Escape closed the menu: %r" % offered(dismissed))
     run.require(
-        composer_text(dismissed) == "/he",
+        composer_text(dismissed) == "/hel",
         "Escape left the draft alone: %r" % composer_text(dismissed),
     )
     # And it did **not** arm the composer's own double-Escape clear, which is
@@ -8556,10 +8556,10 @@ def scenario_16(run):
         hint_text(dismissed) is not None and "esc again to clear" not in hint_text(dismissed),
         "Escape armed the clear gesture instead of closing the menu: %r" % hint_text(dismissed),
     )
-    trial.send("l")
+    trial.send("p")
     trial.wait_until(
         "the next letter to reach the composer",
-        lambda _t: composer_text(trial.peek()) == "/hel",
+        lambda _t: composer_text(trial.peek()) == "/help",
     )
     grown = trial.grid("menu-suppressed")
     run.require(
@@ -8655,10 +8655,10 @@ def scenario_16(run):
     # read off its panel and not off every slash-shaped row on the screen. And
     # the document is pressed against the band: its last written row is right
     # above the blank row the band's top keeps from it.
-    trial.send("/he")
+    trial.send("/hel")
     trial.wait_until(
         "a one-entry menu with the document directly above the band",
-        lambda _t: composer_text(trial.peek()) == "/he" and offered(trial.peek()) == ["/help"],
+        lambda _t: composer_text(trial.peek()) == "/hel" and offered(trial.peek()) == ["/help"],
     )
     pressed = trial.grid("menu-against-the-document")
     pressed_band = find_band(pressed)
