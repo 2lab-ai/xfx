@@ -640,6 +640,18 @@ xfx_row = '^[*»!✗] input: |^» Trace copied to clipboard\. |^✗ Clipboard co
 why = "fx says two answers about the draft, and how a `/trace` went, at the right of the status line too, without a topic (`showOn`, src/core/output/status_note.zig:89@1790ba8e6; `write_trace_notice`, src/core/app/app_commands.zig:106@1790ba8e6). xfx writes a notice into the transcript, so every row under it stands lower."
 
 [[cause]]
+id = "notice-url-link"
+kind = "defect"
+owner = "unowned"
+scenarios = ["allowlist*"]
+snaps = ["*"]
+fx_row = 'https://example\.com/\*'
+xfx_row = 'https://example\.com/\*'
+xfx = ["src/tui/notice.rs:142"]
+fx = ["src/ui/render_engine/transcript_blocks.zig:3133@1790ba8e6"]
+why = "The words are the same. fx underlines an address inside a notice and links it (with the quote after it, in `/allowlist`'s answers), and xfx draws a notice's body as plain text."
+
+[[cause]]
 id = "settings-model-search"
 kind = "defect"
 owner = "unowned"
@@ -677,9 +689,9 @@ kind = "decision"
 owner = "proposed by V1-SLASH for leaving out of 1.0, not decided (.prd/09-v1-scope.md): `Message background`, `Rex session names` and the sound's `max`"
 scenarios = ["*"]
 snaps = ["*"]
-fx_row = '^Settings \d+\b|^\s+(?:Message background|Rex session names)\s{2,}\S|^\s+Sound level\s+off  on  max$|^[*»] sound: max$|^✗ usage: /sound \[on\|off\|max\]$'
-xfx_row = '^Settings \d+\b|^\s+Sound level\s+off  on$|^✗ usage: /sound \[on\|off\]$'
-why = "fx's settings have two rows that xfx leaves out: one is off until somebody turns it on, and one is for a terminal of Vercel's. fx's sound has a third level with chimes, where xfx rings the terminal's bell. The count and the rows under them move with them."
+fx_row = '^Settings \d+\b|^\s+(?:Message background|Rex session names)\s{2,}\S|^\s+Sound level\s+off  on  max$|^[*»] sound: max$|^✗ usage: /sound \[on\|off\|max\]$|^  (?:Model|Reasoning effort|Fast mode|Ultrafast mode|Permission mode|Session titles|Prompt history) {2,}\S'
+xfx_row = '^Settings \d+\b|^\s+Sound level\s+off  on$|^✗ usage: /sound \[on\|off\]$|^  (?:Model|Reasoning effort|Fast mode|Ultrafast mode|Permission mode|Session titles|Prompt history) {2,}\S'
+why = "fx's settings have two rows that xfx leaves out: one is off until somebody turns it on, and one is for a terminal of Vercel's. fx's sound has a third level with chimes, where xfx rings the terminal's bell. The count and the rows under them move with them; a moved row that also changed its value would read the same here, so look at the pair."
 
 [[cause]]
 id = "v21-skill-folders"
@@ -904,8 +916,8 @@ kind = "decision"
 owner = "left out of 1.0 (.prd/09-v1-scope.md): /launch, /close, /agents, /login, /logout, /feedback, /shell and /trust"
 scenarios = ["*"]
 snaps = ["*"]
-fx_row = '^(?:Commands|Results) \d+\b|^\s+(?:❯ )?/[a-z]+\s{2,}\S'
-xfx_row = '^(?:Commands|Results) \d+\b|^\s+(?:❯ )?/[a-z]+\s{2,}\S'
+fx_row = '^(?:Commands|Results) \d+\b|^\s+(?:❯ )?/[a-z]+\s{2,}\S|^\s+↓ \d+ more$'
+xfx_row = '^(?:Commands|Results) \d+\b|^\s+(?:❯ )?/[a-z]+\s{2,}\S|^\s+↓ \d+ more$'
 why = "fx v0.0.21 lists eight commands that xfx leaves out, and xfx lists `/goal`, its own. So a list has another count, the window of a list shows other rows, and its name column is as wide as its widest name in view. The rows the two share say the same, in one order: `the_commands_fx_has_too_stand_in_its_order_with_its_words_and_categories` in src/interactive.rs holds them to fx's table."
 
 [[cause]]
