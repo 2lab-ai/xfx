@@ -14681,19 +14681,12 @@ impl Shell {
                 }
             }
             Submitted::Command { .. } => self.run_command(&submitted),
-            // A line that begins with `/` and names nothing -- or names a
-            // command that takes nothing, with something after it -- is a
-            // mistake, not a question, and it is answered with upstream's
-            // refusal (`commandUnknown`, `app_commands.zig:2162-2169`). It does
-            // **not** reach the model: a typo'd command silently becoming a
-            // prompt is how a user pays for a slip in tokens and in an answer
-            // to a question they did not ask.
-            //
-            // Upstream sends `/nosuch with words` to the model as a prompt
-            // (`shouldRouteUnknownSlashCommand`,
-            // `input_submit_runtime.zig:926-934`, routes only an unknown name
-            // with nothing after it); this surface refuses it like the bare
-            // name, for the reason above.
+            // A lone `/word` that names nothing -- or a command that takes
+            // nothing, with something after it -- is a mistake, not a
+            // question, and it is answered with upstream's refusal
+            // (`commandUnknown`, `app_commands.zig:2162-2169`). It does **not**
+            // reach the model. An unknown word with more on its line is a
+            // prompt (`super::router::classify`).
             Submitted::UnknownCommand { .. } => {
                 // Consumed like any other submitted line: a composer that kept
                 // it would have the user's next line typed onto the end of it.

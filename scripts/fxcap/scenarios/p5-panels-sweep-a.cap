@@ -60,6 +60,12 @@ wait 0.3
 key Enter
 wait 1.5
 snap shell
+# xfx has no /shell (.prd/09-v1-scope.md, C8), so the line is a prompt there, and
+# the server has no answer to it: the wait to send it again ends here.
+xfx: key Escape
+wait 0.3
+xfx: key Escape
+wait 0.5
 type /rename My title
 wait 0.3
 key Enter
