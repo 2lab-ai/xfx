@@ -5653,8 +5653,8 @@ fn a_command_that_outlasts_its_turn_is_on_the_screen_and_ends_with_the_session()
 #[test]
 fn escape_twice_stops_a_running_command_and_its_group_at_once_as_upstreams_does() {
     // Upstream kills a running command at the keystroke
-    // (`fx-interrupt-cmd-40x120-cmd-cc`: `└ Cancelled sleep 6` and the call's
-    // own `Cancelled sleep 6 · …` line at once) and the next request answers the call
+    // (`fx-interrupt-cmd-40x120-cmd-cc`: `● Cancelled sleep 6` and the group's
+    // own `▪ Cancelled · …` line at once) and the next request answers the call
     // `{"type":"error-text","value":"aborted by user"}` before `<turn_aborted>`
     // (`fx-interrupt-next-cmd-40x120-bodies/003-completion.json`;
     // `vercel-labs/fx@c1db9191 src/core/session/session.zig:64`, `:2701-2747`).
@@ -5804,7 +5804,7 @@ fn an_interrupt_drops_the_steer_that_was_waiting_rather_than_delivering_it() {
     on_screen(
         &session,
         (24, 80),
-        &["\u{25aa} Cancelled sleep 30"],
+        &["\u{25aa} Cancelled \u{b7} What can"],
         &["\u{250b} change tone"],
     );
     assert!(matches!(session.state(), Wait::Running));
@@ -7697,7 +7697,7 @@ fn a_rule_that_asks_before_a_read_puts_the_read_band_up_in_auto_and_a_no_is_deni
     on_screen(
         &session,
         (40, 120),
-        &["Denied secret.txt", "1 denied", "MARKER-AFTER-NO"],
+        &["\u{25cf} Denied secret.txt", "MARKER-AFTER-NO"],
         &["Would you like to allow this action?"],
     );
     let requests = gateway.requests();
