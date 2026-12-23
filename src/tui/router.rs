@@ -26,7 +26,7 @@
 //! before anything here runs, which is why the routing has one arm per
 //! canonical command rather than one per name the registry answers.
 
-use crate::interactive::{slash_spec, Slash, Submitted};
+use crate::interactive::{retired_command, slash_spec, Slash, Submitted};
 
 /// What a front end has to be able to do to be routed to.
 ///
@@ -66,8 +66,10 @@ pub(crate) trait CommandHandlers {
     /// there was none, which is the newest reply. What it may name is
     /// `crate::clipboard::wanted`'s to say.
     fn copy(&mut self, target: &str);
-    /// `/fast`. It takes nothing: `/fast on` never reaches it ([`classify`]).
-    fn fast(&mut self);
+    /// `/fast`, with the rest of the line -- already trimmed, and empty for
+    /// the toggle. `on` and `off` are what it means; refusing anything else is
+    /// the handler's, with upstream's usage line.
+    fn fast(&mut self, argument: &str);
     /// `/ultrafast`, with the rest of the line -- already trimmed, and empty
     /// for the status. `on`, `off` and `status` are what it means; refusing
     /// anything else is the handler's, with upstream's usage line.
@@ -101,8 +103,8 @@ pub(crate) trait CommandHandlers {
     fn statusline(&mut self, argument: &str);
     fn version(&mut self);
     fn quit(&mut self);
-    /// `/provider` (or its alias `/setup`), with the rest of the line --
-    /// already trimmed, and empty when there was none.
+    /// `/provider`, with the rest of the line -- already trimmed, and empty
+    /// when there was none.
     ///
     /// Bare, it opens the provider picker; with an argument, the argument is
     /// the provider to switch to. It is *not* validated here:
@@ -143,11 +145,6 @@ pub(crate) trait CommandHandlers {
     /// there was none, which opens the menu. What the rest may be is
     /// `crate::skills::command::parse`'s to say, its usage line included.
     fn skills(&mut self, argument: &str);
-    /// `/alias`, with the rest of the line -- already trimmed, and empty when
-    /// there was none. Upstream's handler takes it and reads none of it
-    /// (`commandHandleAlias`, `app_commands.zig:2043-2050`), so every form is
-    /// one answer; the argument is passed so the trait says what was typed.
-    fn alias(&mut self, argument: &str);
 }
 
 /// What one line submitted **on this surface** is.
@@ -173,12 +170,14 @@ pub(crate) trait CommandHandlers {
 /// word.** Upstream refuses an unknown name only when it is the whole line and
 /// has no second `/` in it (`shouldRouteUnknownSlashCommand`,
 /// `input_submit_runtime.zig:926-934`); `/tmp/x is empty, why?` or
-/// `/nosuch please` goes to the model as written.
+/// `/nosuch please` goes to the model as written. A retired name is not one of
+/// them: `/setup llmux` says what to use instead ([`retired_command`]).
 pub(crate) fn classify(line: &str) -> Submitted {
     let submitted = crate::interactive::classify(line);
     if let Submitted::UnknownCommand { token } = &submitted {
         let trimmed = line.trim();
-        if trimmed != token.as_str() || token[1..].contains('/') {
+        let refused = trimmed == token.as_str() && !token[1..].contains('/');
+        if !refused && retired_command(token).is_none() {
             return Submitted::Prompt(trimmed.to_string());
         }
     }
@@ -235,7 +234,7 @@ pub(crate) fn route(submitted: &Submitted, handlers: &mut impl CommandHandlers) 
         Slash::Undo => handlers.undo(),
         Slash::Mcp => handlers.mcp(argument),
         Slash::Copy => handlers.copy(argument),
-        Slash::Fast => handlers.fast(),
+        Slash::Fast => handlers.fast(argument),
         Slash::Ultrafast => handlers.ultrafast(argument),
         Slash::Image => handlers.image(argument),
         Slash::Images => handlers.images(argument),
@@ -249,7 +248,6 @@ pub(crate) fn route(submitted: &Submitted, handlers: &mut impl CommandHandlers) 
         Slash::Status => handlers.status(),
         Slash::Statusline => handlers.statusline(argument),
         Slash::Settings => handlers.settings(argument),
-        Slash::Alias => handlers.alias(argument),
         Slash::Workspace => handlers.workspace(argument),
         Slash::Skills => handlers.skills(argument),
         Slash::Version => handlers.version(),
@@ -346,8 +344,8 @@ mod tests {
         fn copy(&mut self, target: &str) {
             self.calls.push(format!("copy {target}"));
         }
-        fn fast(&mut self) {
-            self.calls.push("fast".to_string());
+        fn fast(&mut self, argument: &str) {
+            self.calls.push(format!("fast {argument}"));
         }
         fn ultrafast(&mut self, argument: &str) {
             self.calls.push(format!("ultrafast {argument}"));
@@ -415,9 +413,6 @@ mod tests {
         fn skills(&mut self, argument: &str) {
             self.calls.push(format!("skills {argument}"));
         }
-        fn alias(&mut self, argument: &str) {
-            self.calls.push(format!("alias {argument}"));
-        }
     }
 
     fn routed(line: &str) -> Vec<String> {
@@ -440,7 +435,7 @@ mod tests {
             ("/model", "model "),
             ("/effort", "effort "),
             ("/copy", "copy "),
-            ("/fast", "fast"),
+            ("/fast", "fast "),
             ("/ultrafast", "ultrafast "),
             ("/trace", "trace"),
             ("/compact", "compact"),
@@ -463,7 +458,6 @@ mod tests {
             ("/workspace", "workspace "),
             ("/mcp", "mcp "),
             ("/skills", "skills "),
-            ("/alias", "alias "),
         ];
         assert_eq!(expected.len(), SLASH_COMMANDS.len());
         for (name, call) in expected {
@@ -488,18 +482,20 @@ mod tests {
     }
 
     #[test]
-    fn an_alias_line_is_a_command_in_every_form_and_never_reaches_the_model() {
-        // Upstream's row takes the rest of the line (`commands.zig:489`), so a
-        // name, and a name with a command after it, reach the handler too
-        // (`command_router.zig:135-137`, `:174`). Before this surface had the
-        // command, `/alias build zig build` went to the model as a prompt.
-        for (line, call) in [
-            ("/alias", "alias "),
-            ("/alias build", "alias build"),
-            ("/alias build zig build", "alias build zig build"),
-        ] {
-            assert_eq!(routed(line), vec![call.to_string()], "{line:?}");
-            assert!(matches!(super::classify(line), Submitted::Command { .. }));
+    fn a_retired_name_is_refused_whatever_follows_it() {
+        for line in ["/setup", "/setup llmux", "  /setup\tgateway"] {
+            assert!(
+                matches!(
+                    super::classify(line),
+                    Submitted::UnknownCommand { ref token } if token == "/setup"
+                ),
+                "{line:?}"
+            );
+        }
+        // Not a name that only begins with it, nor `/alias`, which says
+        // nothing of its own.
+        for line in ["/setups now", "/alias build zig build"] {
+            assert_eq!(super::classify(line), Submitted::Prompt(line.to_string()));
         }
     }
 
@@ -534,7 +530,6 @@ mod tests {
     #[test]
     fn an_alias_reaches_the_handler_its_command_does() {
         assert_eq!(routed("/exit"), vec!["quit".to_string()]);
-        assert_eq!(routed("/setup"), vec!["setup ".to_string()]);
         // v0.0.16 dropped `/cost` (`commands.zig:454@481104fd`).
         assert!(matches!(
             classify("/cost"),
@@ -556,7 +551,8 @@ mod tests {
             routed("/model acme/model-9"),
             vec!["model acme/model-9".to_string()]
         );
-        assert_eq!(routed("/setup llmux"), vec!["setup llmux".to_string()]);
+        assert_eq!(routed("/provider llmux"), vec!["setup llmux".to_string()]);
+        assert_eq!(routed("/fast on"), vec!["fast on".to_string()]);
         assert_eq!(routed("/copy  code_x "), vec!["copy code_x".to_string()]);
         // Trimmed, as upstream's payload is (`command_router.zig:121-133`):
         // `/rename   My Title  ` names `My Title`.
@@ -738,7 +734,7 @@ mod tests {
             }
         );
         assert!(matches!(
-            super::classify("/setup"),
+            super::classify("/provider"),
             Submitted::Command {
                 command: Slash::Setup,
                 ..

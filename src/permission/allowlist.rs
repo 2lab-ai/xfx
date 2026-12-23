@@ -3,8 +3,8 @@
 //! Upstream's command (`handleAllowlist`, `vercel-labs/fx@c1db9191
 //! src/core/session/session_commands.zig:396-444`): view the persistent allow
 //! rules, or add, remove and reset them in one of two tables of the profile --
-//! `user`, the top-level `permission`, or `local`, this workspace's entry in
-//! the same file (`workspaces["<root>"].permission`), never a file in the
+//! `global`, the top-level `permission`, or `workspace`, this workspace's entry
+//! in the same file (`workspaces["<root>"].permission`), never a file in the
 //! repository. Every change is written under the profile's lock and then read
 //! back, and the table read back is put in force at once
 //! (`replaceEffectivePermissionRules`, `:927-941`), so the next tool call --
@@ -30,7 +30,7 @@ pub const TOPIC: &str = "allowlist";
 
 /// The command's own usage line (`writeAllowlistUsage`, `:509-515`).
 pub const USAGE: &str =
-    "usage: /allowlist [view [effective|local|user]|[local|user] add|remove|reset ...]";
+    "usage: /allowlist [view [effective|workspace|global]|[workspace|global] add|remove|reset ...]";
 
 /// `add`'s usage line (`handleAllowlistAdd`, `:524-530`).
 pub const ADD_USAGE: &str = "usage: /allowlist add [command|tool|url|web-fetch-domain] <pattern>";
@@ -56,11 +56,26 @@ pub enum Scope {
 }
 
 impl Scope {
-    /// `@tagName`, which the messages quote.
+    /// The word the messages say (`allowlistScopeWord`,
+    /// `session_commands.zig:2279-2284@v0.0.21`).
     pub fn label(self) -> &'static str {
         match self {
-            Self::User => "user",
-            Self::Local => "local",
+            Self::User => "global",
+            Self::Local => "workspace",
+        }
+    }
+
+    /// The scope a word names, any case (`allowlistScope`, `:2287-2291
+    /// @v0.0.21`). `user` and `local`, the words before v0.0.21, still name the
+    /// same two: a rule typed from memory lands where it did.
+    fn parse(word: &str) -> Option<Self> {
+        let is = |name: &str| word.eq_ignore_ascii_case(name);
+        if is("global") || is("user") {
+            Some(Self::User)
+        } else if is("workspace") || is("local") {
+            Some(Self::Local)
+        } else {
+            None
         }
     }
 }
@@ -78,8 +93,8 @@ impl View {
     fn label(self) -> &'static str {
         match self {
             Self::Effective => "effective",
-            Self::Local => "local",
-            Self::User => "user",
+            Self::Local => Scope::Local.label(),
+            Self::User => Scope::User.label(),
         }
     }
 }
@@ -172,8 +187,8 @@ pub enum Request {
 impl Request {
     /// Reads the rest of a `/allowlist` line (`handleAllowlist`, `:396-444`).
     ///
-    /// Every word is case-insensitive; the scope is `local` unless `user` or
-    /// `local` comes first. `known_tool` says whether a name is a tool this
+    /// Every word is case-insensitive; the scope is the workspace's unless one
+    /// comes first ([`Scope::parse`]). `known_tool` says whether a name is a tool this
     /// build registers, which `add tool` and `remove tool` accept besides
     /// upstream's categories.
     pub fn parse(argument: &str, known_tool: impl Fn(&str) -> bool) -> Self {
@@ -186,20 +201,13 @@ impl Request {
                 None => Self::Usage(USAGE),
             };
         }
-        let (scope, action, rest) =
-            if first.eq_ignore_ascii_case("user") || first.eq_ignore_ascii_case("local") {
-                let scope = if first.eq_ignore_ascii_case("user") {
-                    Scope::User
-                } else {
-                    Scope::Local
-                };
-                let Some((action, rest)) = split_first_word(rest) else {
-                    return Self::Usage(USAGE);
-                };
-                (scope, action, rest)
-            } else {
-                (Scope::Local, first, rest)
-            };
+        let (scope, action, rest) = match Scope::parse(first) {
+            Some(scope) => match split_first_word(rest) {
+                Some((action, rest)) => (scope, action, rest),
+                None => return Self::Usage(USAGE),
+            },
+            None => (Scope::Local, first, rest),
+        };
         if action.eq_ignore_ascii_case("add") {
             return match parse_target(rest, &known_tool) {
                 Some(target) => Self::Add(scope, target),
@@ -269,12 +277,11 @@ fn parse_view(raw: &str) -> Option<View> {
     let word = raw.trim_matches([' ', '\t']);
     if word.is_empty() || word.eq_ignore_ascii_case("effective") {
         Some(View::Effective)
-    } else if word.eq_ignore_ascii_case("local") {
-        Some(View::Local)
-    } else if word.eq_ignore_ascii_case("user") {
-        Some(View::User)
     } else {
-        None
+        Scope::parse(word).map(|scope| match scope {
+            Scope::Local => View::Local,
+            Scope::User => View::User,
+        })
     }
 }
 
@@ -639,7 +646,7 @@ pub fn run(
     match read_back(settings, workspace_root) {
         Ok(tables) => {
             let detail = match shadow_label(&tables, scope) {
-                Some(label) => format!("user rules shadowed by {label}"),
+                Some(label) => format!("global rules shadowed by {label}"),
                 None => String::new(),
             };
             Outcome {
@@ -688,7 +695,7 @@ fn change(verb: &str, target: &Target, scope: Scope, detail: &str) -> String {
 /// user table, and only when it has rules a workspace entry puts out of force.
 fn shadow_label(tables: &PermissionTables, scope: Scope) -> Option<&'static str> {
     (scope == Scope::User && !tables.user.is_empty() && tables.user_shadowed_by_local)
-        .then_some("local settings")
+        .then_some("workspace settings")
 }
 
 fn write(
@@ -752,7 +759,7 @@ fn reset_outcome(
         Ok(tables) => {
             let mut body = counted;
             if let Some(label) = shadow_label(&tables, scope) {
-                body.push_str("; user rules shadowed by ");
+                body.push_str("; global rules shadowed by ");
                 body.push_str(label);
             }
             Outcome {
@@ -813,7 +820,7 @@ fn view_outcome(view: View, settings: Option<&Path>, workspace_root: &Path) -> O
     }
     if matches!(view, View::Effective | View::User) {
         if let Some(label) = shadow_label(&tables, Scope::User) {
-            body.push_str(&format!("user rules are shadowed by {label}\n"));
+            body.push_str(&format!("global rules are shadowed by {label}\n"));
         }
     }
     let malformed = web_fetch_rule_warning_count(rules.rules());
@@ -934,8 +941,21 @@ mod tests {
         assert_eq!(parse(""), Request::View(View::Effective));
         assert_eq!(parse("view"), Request::View(View::Effective));
         assert_eq!(parse("VIEW Effective"), Request::View(View::Effective));
-        assert_eq!(parse("view local"), Request::View(View::Local));
-        assert_eq!(parse("view user"), Request::View(View::User));
+        // The words of v0.0.21, and the two they took the place of.
+        for word in ["workspace", "local", "Workspace"] {
+            assert_eq!(parse(&format!("view {word}")), Request::View(View::Local));
+            assert_eq!(
+                parse(&format!("{word} reset all")),
+                Request::Reset(Scope::Local, ResetScope::All)
+            );
+        }
+        for word in ["global", "user", "GLOBAL"] {
+            assert_eq!(parse(&format!("view {word}")), Request::View(View::User));
+            assert_eq!(
+                parse(&format!("{word} reset all")),
+                Request::Reset(Scope::User, ResetScope::All)
+            );
+        }
         assert_eq!(parse("view mine"), Request::Usage(USAGE));
         assert_eq!(
             parse("add command \"git *\""),
@@ -1182,20 +1202,20 @@ mod tests {
                 Scope::Local,
                 ""
             ),
-            "added command: \"git *\" (scope=local)"
+            "added command: \"git *\" (scope=workspace)"
         );
         assert_eq!(
             change("added", &target(Kind::Tool, "edit", "*"), Scope::Local, ""),
-            "added tool edit: \"*\" (scope=local)"
+            "added tool edit: \"*\" (scope=workspace)"
         );
         assert_eq!(
             change(
                 "added",
                 &target(Kind::Url, "url", "https://example.com/*"),
                 Scope::User,
-                "user rules shadowed by local settings"
+                "global rules shadowed by workspace settings"
             ),
-            "added url: \"https://example.com/*\" (scope=user); user rules shadowed by local settings"
+            "added url: \"https://example.com/*\" (scope=global); global rules shadowed by workspace settings"
         );
         assert_eq!(
             change(
@@ -1204,7 +1224,7 @@ mod tests {
                 Scope::Local,
                 ""
             ),
-            "no matching rule for command: \"nope\" (scope=local)"
+            "no matching rule for command: \"nope\" (scope=workspace)"
         );
         assert_eq!(
             change(
@@ -1213,7 +1233,7 @@ mod tests {
                 Scope::Local,
                 ""
             ),
-            "added web-fetch-domain: \"domain:example.com\" (scope=local)"
+            "added web-fetch-domain: \"domain:example.com\" (scope=workspace)"
         );
     }
 
@@ -1299,20 +1319,20 @@ mod tests {
         assert!(!profile.settings.exists(), "a listing writes nothing");
         assert_eq!(
             profile.say("add command \"git *\""),
-            neutral("added command: \"git *\" (scope=local)")
+            neutral("added command: \"git *\" (scope=workspace)")
         );
         assert_eq!(
             profile.say("add command \"git *\""),
-            neutral("added command: \"git *\" (scope=local)"),
+            neutral("added command: \"git *\" (scope=workspace)"),
             "a repeat is added again (trap c)"
         );
         assert_eq!(
             profile.say("add tool read"),
-            neutral("added tool read: \"*\" (scope=local)")
+            neutral("added tool read: \"*\" (scope=workspace)")
         );
         assert_eq!(
             profile.say("add tool write_file"),
-            neutral("added tool edit: \"*\" (scope=local)")
+            neutral("added tool edit: \"*\" (scope=workspace)")
         );
         assert_eq!(
             profile.say("add tool nonsense"),
@@ -1320,24 +1340,24 @@ mod tests {
         );
         assert_eq!(
             profile.say("add web-fetch-domain Example.COM"),
-            neutral("added web-fetch-domain: \"domain:example.com\" (scope=local)")
+            neutral("added web-fetch-domain: \"domain:example.com\" (scope=workspace)")
         );
         assert_eq!(
             profile.say("user add url https://example.com/*"),
             neutral(
-                "added url: \"https://example.com/*\" (scope=user); user rules shadowed by local settings"
+                "added url: \"https://example.com/*\" (scope=global); global rules shadowed by workspace settings"
             )
         );
         assert_eq!(
             profile.say("view local"),
             neutral(
-                "local persistent allow rules:\n  tools:\n    read: workspace\n    edit: workspace\n  commands:\n    git *\n  web-fetch domains:\n    domain:example.com"
+                "workspace persistent allow rules:\n  tools:\n    read: workspace\n    edit: workspace\n  commands:\n    git *\n  web-fetch domains:\n    domain:example.com"
             )
         );
         assert_eq!(
             profile.say("view user"),
             neutral(
-                "user persistent allow rules:\n  urls:\n    https://example.com/*\nuser rules are shadowed by local settings"
+                "global persistent allow rules:\n  urls:\n    https://example.com/*\nglobal rules are shadowed by workspace settings"
             )
         );
         // `view effective` with a local table: only the local rules, and the
@@ -1348,25 +1368,25 @@ mod tests {
             "{effective}"
         );
         assert!(
-            effective.ends_with("user rules are shadowed by local settings"),
+            effective.ends_with("global rules are shadowed by workspace settings"),
             "{effective}"
         );
         assert!(!effective.contains("https://example.com/*"), "{effective}");
         assert_eq!(
             profile.say("remove command \"nope\""),
-            neutral("no matching rule for command: \"nope\" (scope=local)")
+            neutral("no matching rule for command: \"nope\" (scope=workspace)")
         );
         assert_eq!(
             profile.say("remove command \"git *\""),
-            neutral("removed command: \"git *\" (scope=local)")
+            neutral("removed command: \"git *\" (scope=workspace)")
         );
         assert_eq!(
             profile.say("local reset tools"),
-            neutral("reset tools: removed 2 rules (scope=local)")
+            neutral("reset tools: removed 2 rules (scope=workspace)")
         );
         assert_eq!(
             profile.say("local reset all"),
-            neutral("reset all: removed 1 rule (scope=local)")
+            neutral("reset all: removed 1 rule (scope=workspace)")
         );
         assert_eq!(
             profile.say("local reset"),
@@ -1381,7 +1401,7 @@ mod tests {
         );
         assert_eq!(
             profile.say("user reset all"),
-            neutral("reset all: removed 1 rule (scope=user)")
+            neutral("reset all: removed 1 rule (scope=global)")
         );
         assert_eq!(profile.file(), json!({"workspaces": {profile.key(): {}}}));
     }
@@ -1417,7 +1437,7 @@ mod tests {
         // A deny is not an allow rule, so the listing has nothing to show.
         assert_eq!(
             viewed.answers[0].body,
-            "user persistent allow rules: (none)"
+            "global persistent allow rules: (none)"
         );
         // A removal of nothing reads nothing back and changes nothing in force.
         assert_eq!(profile.run("remove command \"x\"").in_force, None);
@@ -1431,12 +1451,12 @@ mod tests {
         profile.run("remove command \"x\"");
         let (_, _, body) = profile.say("user add url https://u/*");
         assert!(
-            body.ends_with("; user rules shadowed by local settings"),
+            body.ends_with("; global rules shadowed by workspace settings"),
             "{body}"
         );
         assert_eq!(
             profile.say("view effective").2,
-            "effective persistent allow rules: (none)\nuser rules are shadowed by local settings"
+            "effective persistent allow rules: (none)\nglobal rules are shadowed by workspace settings"
         );
         assert_eq!(
             profile.file()["workspaces"][profile.key()],
@@ -1454,23 +1474,23 @@ mod tests {
         assert_eq!(outcome.answers[0].tone, Tone::Error);
         assert_eq!(
             outcome.answers[0].body,
-            "failed to add rule to settings (scope=user, error=`permission` in the settings file is not an object)"
+            "failed to add rule to settings (scope=global, error=`permission` in the settings file is not an object)"
         );
         // Nothing was written over it.
         assert_eq!(profile.file(), json!({"permission": "deny"}));
         let removed = profile.run("user remove command ls");
         assert!(removed.answers[0]
             .body
-            .starts_with("failed to remove rule from settings (scope=user"));
+            .starts_with("failed to remove rule from settings (scope=global"));
         let reset = profile.run("user reset all");
         assert!(reset.answers[0]
             .body
-            .starts_with("failed to reset rules in settings (scope=user"));
+            .starts_with("failed to reset rules in settings (scope=global"));
         // No home: nothing to write into.
         let homeless = run("add command ls", None, &profile.workspace, known);
         assert_eq!(
             homeless.answers[0].body,
-            "failed to add rule to settings (scope=local, error=no home directory is set)"
+            "failed to add rule to settings (scope=workspace, error=no home directory is set)"
         );
     }
 
@@ -1490,7 +1510,7 @@ mod tests {
         assert_eq!(outcome.answers[0].tone, Tone::Warning);
         assert!(
             outcome.answers[0].body.starts_with(
-                "added command: \"ls\" (scope=local); saved but effective source unknown and runtime reload failed ("
+                "added command: \"ls\" (scope=workspace); saved but effective source unknown and runtime reload failed ("
             ),
             "{}",
             outcome.answers[0].body

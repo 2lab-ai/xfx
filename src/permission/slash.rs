@@ -495,7 +495,7 @@ pub fn next(mode: PermissionMode) -> PermissionMode {
 /// not it could be recorded, and this process does not show the warning again
 /// either way.
 pub fn not_saved(reason: &str) -> String {
-    format!("active for this process but not saved to user settings ({reason})")
+    format!("active for this process but not saved to global settings ({reason})")
 }
 
 #[cfg(test)]
@@ -699,7 +699,7 @@ mod tests {
         assert_eq!(selected(PermissionMode::Yolo), "mode set to full access");
         assert_eq!(
             not_saved("Permission denied (os error 13)"),
-            "active for this process but not saved to user settings \
+            "active for this process but not saved to global settings \
              (Permission denied (os error 13))"
         );
     }

@@ -706,6 +706,10 @@ const NO_ULTRA_MODE: &str = "This model does not come with an Ultrafast mode.";
 /// (`handleUltrafast`, `session_commands.zig:704-723`): an error with no topic.
 const ULTRAFAST_USAGE: &str = "usage: /ultrafast [on|off|status]";
 
+/// `/fast` with anything but `on` or `off` (`handleFast`,
+/// `session_commands.zig:865-877@v0.0.21`).
+const FAST_USAGE: &str = "usage: /fast [on|off]";
+
 /// Whether this tick's frame shows what this session's own input asked for
 /// ([`Shell::take_status_moved_by_input`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -735,8 +739,8 @@ enum StatusActivity {
 /// ([`Shell::held_speed`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SpeedCommand {
-    /// `/fast`: a toggle.
-    Fast,
+    /// `/fast on`, `/fast off`, or bare, the other one.
+    Fast(Option<bool>),
     /// `/ultrafast on` or `/ultrafast off`.
     Ultra(bool),
     /// `/ultrafast` or `/ultrafast status`: what was asked for.
@@ -986,10 +990,13 @@ pub(crate) struct Shell {
     /// Whether the Fast mode above was chosen for the model in force
     /// (`fast_mode_model_bound`, `resolveStartupFastMode`,
     /// `app_lifecycle.zig:827-844`): what the footer's `⚡︎` asks besides the
-    /// switch. A profile's hand-written `fast_mode` is on and unmarked until
+    /// switch until the catalog answers. A profile's hand-written `fast_mode` is on and unmarked until
     /// the first change made here, which binds it, as upstream's every write
     /// does.
     fast_bound: bool,
+    /// The model the environment chose for this run
+    /// ([`RuntimeConfig::process_model`]).
+    process_model: Option<String>,
     /// `/fast` or `/ultrafast` given before this side has read the catalog
     /// that says whether the model offers the mode: held, with the catalog
     /// asked for, and decided in the order given the moment the answer
@@ -1581,7 +1588,7 @@ pub(crate) struct Shell {
     ///
     /// Another occupant of the slot, and a view of the composer like the
     /// catalog and the completion menu: it opens when the text begins
-    /// `/provider ` or `/setup ` and closes when it stops doing so, both in
+    /// `/provider ` and closes when it stops doing so, both in
     /// [`Self::reconcile_picker`].
     /// It cannot be up beside the completion menu -- a draft that is its
     /// argument is the `.provider` kind, which opens no slash menu
@@ -2817,6 +2824,7 @@ impl Shell {
                 ultrafast: config.ultrafast_mode,
             },
             fast_bound: config.fast_mode_model_bound,
+            process_model: config.process_model().map(str::to_string),
             held_speed: Vec::new(),
             ultra: super::theme::ULTRA_TRUECOLOR,
             column: Column::default(),
@@ -3614,8 +3622,7 @@ impl Shell {
     ///
     /// The marker is Ultra's for Ultra on -- previewed only where the row
     /// offers it -- and Fast's for a fast id (`intrinsic_fast`), or for Fast
-    /// on: previewed where the row offers it, and in force when it is bound to
-    /// the model ([`Self::fast_bound`]).
+    /// on where the row offers it ([`Self::offers_fast`]).
     fn hinted_model(&self) -> (String, Option<Effort>, Option<&'static str>) {
         let catalog = known(self.catalog_known, self.catalog_nudged, &self.catalog);
         let query = self
@@ -3665,12 +3672,25 @@ impl Shell {
         };
         let speed = if self.settings.ultrafast {
             Some(self.ultra)
-        } else if intrinsic_fast(&self.model) || (self.settings.fast && self.fast_bound) {
+        } else if intrinsic_fast(&self.model) || (self.settings.fast && self.offers_fast()) {
             Some("")
         } else {
             None
         };
         (self.model.clone(), effort, speed)
+    }
+
+    /// Whether the model in force runs Fast when it is asked for: its catalog
+    /// row's answer, and while none has been read, whether Fast was chosen for
+    /// this model (`fastMarkShown`, `model_capabilities.zig:909-927@v0.0.21`).
+    /// The one a request is sent by, so the mark says what a turn costs.
+    fn offers_fast(&self) -> bool {
+        match self.catalog_known {
+            CatalogKnown::Unasked | CatalogKnown::Asked => self.fast_bound,
+            CatalogKnown::Loaded | CatalogKnown::Unread(..) => self
+                .catalog_row(&self.model)
+                .is_some_and(|entry| entry.facts.fast),
+        }
     }
 
     /// The context meter's numerator and, when there is one, its denominator.
@@ -5333,7 +5353,7 @@ impl Shell {
                     self.release_late(true);
                     self.mark(Mark::TurnOver);
                 }
-                // A summary only under a turn the runtime ran: `/model`, `/setup`
+                // A summary only under a turn the runtime ran: `/model`, `/provider`
                 // and a catalog listing end with this event too, and they
                 // started no turn to summarize.
                 let summary = self
@@ -5341,7 +5361,7 @@ impl Shell {
                     .started
                     .is_some()
                     .then(|| self.tally.line(Instant::now()));
-                // The same fact decides the bell: `/model`, `/setup` and a
+                // The same fact decides the bell: `/model`, `/provider` and a
                 // catalog load end here too, and upstream rings for a turn
                 // (`postTurnEndHandler`). Owed once the answer is presented,
                 // which [`Self::settle_band`] notices.
@@ -7001,11 +7021,11 @@ impl Shell {
                     self.set_effort(effort);
                 }
             }
-            // `toggleFast` when the row differs (`app_commands.zig:4183-4186`):
-            // `/fast` itself -- its line, its save, its refusal.
+            // `setFastMode` when the row differs: `/fast on|off` itself -- its
+            // line, its save, its refusal.
             Setting::FastMode => {
                 if on != self.settings.fast {
-                    self.speed_command(SpeedCommand::Fast);
+                    self.speed_command(SpeedCommand::Fast(Some(on)));
                 }
             }
             // `handleUltrafast(app, "on"|"off")` when the row differs
@@ -7096,7 +7116,7 @@ impl Shell {
     /// ([`ModelChange::effort_only`]), so one made while a turn runs waits
     /// for it as `/model`'s does: the running turn keeps the level it started
     /// with and the next one is sent the new one. Then the profile's `effort`
-    /// is written; with `announce`, its benign `saved to user settings` is
+    /// is written; with `announce`, its benign `saved to global settings` is
     /// left unsaid (`persistPreferenceTargets(..., !announce)` ->
     /// `reportUserSettingsCommit`, `:29-80`) and the level is named instead
     /// (`announceEffortSelection`, `:971-978`): `Reasoning effort set to
@@ -7170,8 +7190,8 @@ impl Shell {
 
     /// Writes one `/settings` preference to the profile and announces it
     /// (`persistUserPreferences`, `app_commands.zig:167-192`): `» <topic>:
-    /// saved to user settings (scope=user)`, or, when the write failed,
-    /// `✗ <topic>: [active for this process but ]not saved to user settings
+    /// saved to global settings (scope=global)`, or, when the write failed,
+    /// `✗ <topic>: [active for this process but ]not saved to global settings
     /// (<reason>)` (`reportUserSettingsFailure`, `session_commands.zig:110-133`).
     /// Answers whether it was written.
     ///
@@ -7218,7 +7238,7 @@ impl Shell {
                 let body = if changed {
                     interactive::statusline_not_saved(&reason)
                 } else {
-                    format!("not saved to user settings ({reason})")
+                    format!("not saved to global settings ({reason})")
                 };
                 self.announce(notice::Notice::error(topic, body));
                 false
@@ -10363,7 +10383,7 @@ impl Shell {
     /// Hands a provider switch to the runtime, and says it is under way.
     ///
     /// The one place a switch starts, whether it came from the column or from
-    /// `/setup llmux` typed out with the column dismissed. The composer is
+    /// `/provider llmux` typed out with the column dismissed. The composer is
     /// emptied only once the runtime has taken the work, so a refusal leaves
     /// the text for the next Return.
     ///
@@ -14816,7 +14836,7 @@ impl Shell {
     /// go to the runtime as control messages ([`TurnControl`]) -- the
     /// conversation and the model they change live there and change *between*
     /// turns rather than under one, and neither may be refused for a full
-    /// queue -- and `/setup` and a `/model` catalog load as [`TurnWork`],
+    /// queue -- and `/provider` and a `/model` catalog load as [`TurnWork`],
     /// because they open a socket, which the thread holding the terminal must
     /// never wait on.
     fn submit(&mut self) {
@@ -14986,14 +15006,15 @@ impl Shell {
             // (`commandUnknown`, `app_commands.zig:2162-2169`). It does **not**
             // reach the model. An unknown word with more on its line is a
             // prompt (`super::router::classify`).
-            Submitted::UnknownCommand { .. } => {
+            Submitted::UnknownCommand { token } => {
                 // Consumed like any other submitted line: a composer that kept
                 // it would have the user's next line typed onto the end of it.
                 // At once rather than behind the stream, as it always was: it
                 // answers the keystroke.
                 self.take_draft();
                 self.edited(None);
-                self.write_notice(&notice::Notice::error("command", UNKNOWN_COMMAND));
+                let said = interactive::retired_command(token).unwrap_or(UNKNOWN_COMMAND);
+                self.write_notice(&notice::Notice::error("command", said));
             }
             // **Expanded here, and only here.** What the composer holds for a
             // collapsed paste is a summary; what the user meant to send is the
@@ -15924,7 +15945,7 @@ fn arrow_to_pickers(event: &Input) -> Input {
 
 /// What each canonical command does on this surface.
 ///
-/// Most are answered on the UI thread; `/setup` and a `/model` catalog load are
+/// Most are answered on the UI thread; `/provider` and a `/model` catalog load are
 /// handed to the runtime as [`TurnWork`], because they open a socket the
 /// thread holding the terminal must never wait on. A `/model` change and the
 /// conversation half of `/new`, `/clear` and `/reset` go there as control
@@ -16326,11 +16347,21 @@ impl CommandHandlers for Shell {
         self.set_statusline(item, !self.statusline.get(item), true);
     }
 
-    /// `/fast` (`toggleFastForModel`, `session_commands.zig:733-751`): Fast
-    /// off when it is on; on -- and Ultra off -- for a model that offers it;
-    /// `» fast: This model does not come with a fast mode.` otherwise.
-    fn fast(&mut self) {
-        self.speed_command(SpeedCommand::Fast);
+    /// `/fast [on|off]` (`handleFast`, `session_commands.zig:865-877@v0.0.21`):
+    /// bare, the other one; on -- and Ultra off -- for a model that offers it,
+    /// `fast: This model does not come with a fast mode.` otherwise; anything
+    /// else is the usage line, an error with no topic.
+    fn fast(&mut self, argument: &str) {
+        let on = match argument.to_ascii_lowercase().as_str() {
+            "" => None,
+            "on" => Some(true),
+            "off" => Some(false),
+            _ => {
+                self.write_notice(&notice::Notice::error("", FAST_USAGE));
+                return;
+            }
+        };
+        self.speed_command(SpeedCommand::Fast(on));
     }
 
     /// `/ultrafast [on|off|status]` (`handleUltrafast`,
@@ -16493,17 +16524,6 @@ impl CommandHandlers for Shell {
         self.render.request(Reason::Modal);
     }
 
-    /// Upstream's `commandHandleAlias` (`app_commands.zig:2043-2050`):
-    /// `» aliases: Aliases are not yet configurable.`, said the way
-    /// `/version` is (`writeDomainNotice(…, true)` for both), whatever came
-    /// after the name -- upstream's handler does not read it.
-    fn alias(&mut self, _argument: &str) {
-        self.announce(notice::Notice::neutral(
-            interactive::ALIAS_TOPIC,
-            interactive::ALIASES_NOT_CONFIGURABLE,
-        ));
-    }
-
     /// Upstream's `commandCopyLast` (`src/core/app/app_commands.zig:2028
     /// @1790ba8e6`): the conversation's last reply onto the clipboard, raw, or
     /// the block of the newest ones that `target` names
@@ -16607,7 +16627,7 @@ impl CommandHandlers for Shell {
     /// Upstream's `handleNotificationsCommand` (`app_commands.zig:3974-4029`):
     /// a bare `/sound` toggles, `on` and `off` set, both switches move together
     /// and are saved, and the answer is `» sound: <level>`. Anything else is
-    /// `✗ usage: /sound [on|off]`, said at once like `/setup`'s refusal.
+    /// `✗ usage: /sound [on|off]`, said at once like `/provider`'s refusal.
     ///
     /// The switches move **here**, before the save has landed, as upstream's
     /// do: the next turn rings or not by what was typed, whatever the disk
@@ -17250,7 +17270,7 @@ impl Shell {
     /// they wait behind one that is held, so the order given is the order said.
     fn speed_command(&mut self, command: SpeedCommand) {
         let needs_row = match command {
-            SpeedCommand::Fast => !self.settings.fast,
+            SpeedCommand::Fast(on) => on.unwrap_or(true) && !self.settings.fast,
             SpeedCommand::Ultra(on) => on,
             SpeedCommand::Status => false,
         };
@@ -17280,7 +17300,7 @@ impl Shell {
     fn decide_speed(&mut self, command: SpeedCommand) {
         let entry = self.catalog_row(&self.model).cloned();
         let after = match command {
-            SpeedCommand::Fast => self.settings.after_fast(entry.as_ref()),
+            SpeedCommand::Fast(on) => self.settings.after_fast(on, entry.as_ref()),
             SpeedCommand::Ultra(on) => self.settings.after_ultrafast(on, entry.as_ref()),
             // A model known to have none says so, while nothing is requested
             // (`writeUltrafastStatus`, `session_commands.zig` v0.0.21).
@@ -17306,7 +17326,9 @@ impl Shell {
             // transcript (`fastChangeAllowed`, `writeUltrafastOnRefused`,
             // `session_commands.zig:923-990@1790ba8e6`).
             match command {
-                SpeedCommand::Fast => self.note(notice::Notice::neutral("fast", NO_FAST_MODE)),
+                SpeedCommand::Fast(_) => {
+                    self.note(notice::Notice::neutral("fast", NO_FAST_MODE));
+                }
                 SpeedCommand::Ultra(_) | SpeedCommand::Status => {
                     self.announce(notice::Notice::neutral("ultrafast", NO_ULTRA_MODE));
                 }
@@ -17317,7 +17339,7 @@ impl Shell {
         // Upstream writes the binding beside every speed change.
         self.fast_bound = true;
         let (topic, said) = match command {
-            SpeedCommand::Fast => ("fast", if self.settings.fast { "on" } else { "off" }),
+            SpeedCommand::Fast(_) => ("fast", if self.settings.fast { "on" } else { "off" }),
             SpeedCommand::Ultra(_) | SpeedCommand::Status => (
                 "ultrafast",
                 if self.settings.ultrafast {
@@ -17327,13 +17349,18 @@ impl Shell {
                 },
             ),
         };
-        self.save_speed(super::speed_save::Order {
-            provider: self.provider,
-            model: self.model.clone(),
-            fast: self.settings.fast,
-            ultrafast: self.settings.ultrafast,
-            topic,
-        });
+        // The model of a run started with `XFX_MODEL` is that run's choice, and
+        // so is its speed: a save would write that model into the profile
+        // (`savesModeChange`, `session_commands.zig:1674-1682@v0.0.21`).
+        if self.process_model.as_ref() != Some(&self.model) {
+            self.save_speed(super::speed_save::Order {
+                provider: self.provider,
+                model: self.model.clone(),
+                fast: self.settings.fast,
+                ultrafast: self.settings.ultrafast,
+                topic,
+            });
+        }
         self.note(notice::Notice::neutral(topic, said));
         self.work.control(TurnControl::Speed(SpeedChange {
             fast: self.settings.fast,
@@ -17488,17 +17515,16 @@ impl Shell {
         }))
     }
 
-    /// `/provider` (or `/setup`) as a submitted line: the column, or a switch.
+    /// `/provider` as a submitted line: the column, or a switch.
     ///
     /// **Bare**, it is upstream's `commandProvider` (`app_commands.zig:734-745`,
-    /// `app_auth_runtime.zig:441-470`): the composer is reseeded with the
-    /// canonical `/provider ` -- whichever spelling was typed -- and the column
-    /// opens under its argument. Refused, with nothing reseeded, while a turn
+    /// `app_auth_runtime.zig:441-470`): the composer is reseeded with
+    /// `/provider ` and the column opens under its argument. Refused, with nothing reseeded, while a turn
     /// runs or a prompt waits for one ([`Self::provider_work_busy`]).
     ///
     /// **With an argument** it reaches here only when the column did not take
     /// the Return: Escape had closed it, or the argument names no provider.
-    /// The first is xfx's `/setup llmux` and it switches at once, as it always
+    /// The first is xfx's `/provider llmux` and it switches at once, as it always
     /// has; the second is upstream's router refusing text its column could not
     /// match (`command_router.zig:212-214`), in upstream's words rather than a
     /// usage line of xfx's own. Nothing of the argument is quoted back, for the
@@ -30779,11 +30805,16 @@ mod tests {
             shell.route_bytes(&[0x0d]);
 
             // `/provider`'s answer is its argument's prefix in the composer,
-            // which is the one draft a command leaves behind on purpose.
-            let left = if *name == "/provider" {
-                provider_picker::PROVIDER_PREFIX
+            // and a command that needs an argument waits for it there: the two
+            // drafts a command leaves behind on purpose.
+            let spec = crate::interactive::SLASH_REGISTRY
+                .iter()
+                .find(|spec| spec.name == *name)
+                .expect("a registry row");
+            let left = if *name == "/provider" || spec.requires_args {
+                format!("{name} ")
             } else {
-                ""
+                String::new()
             };
             assert_eq!(
                 shell.editor.text(),
@@ -30804,6 +30835,8 @@ mod tests {
             // every other one says something, as a notice.
             if *name == "/quit" {
                 assert!(shell.leaving(), "/quit did not end the session");
+            } else if spec.requires_args {
+                assert!(document.is_empty(), "{name} ran bare: {document:?}");
             } else if *name == "/provider" {
                 // Answered in the band too: the composer reseeded with the
                 // argument's prefix and the provider column under it
@@ -31796,7 +31829,7 @@ mod tests {
         let failed = joined(&said_rows);
         assert!(
             failed.starts_with(
-                "\u{2717} sound: active for this process but not saved to user settings ("
+                "\u{2717} sound: active for this process but not saved to global settings ("
             ),
             "{failed}"
         );
@@ -31821,7 +31854,7 @@ mod tests {
         assert_eq!(noted(&mut shell), Some(format!("sound: {level}")));
         assert_eq!(
             joined(&shell.document()),
-            "\u{2717} sound: active for this process but not saved to user settings (no home \
+            "\u{2717} sound: active for this process but not saved to global settings (no home \
              directory is set)"
         );
     }
@@ -31893,7 +31926,7 @@ mod tests {
 
     #[test]
     fn work_that_ran_no_turn_rings_nothing() {
-        // `/model`, `/setup` and a catalog load end with the same event and
+        // `/model`, `/provider` and a catalog load end with the same event and
         // ran no turn: no summary, and no bell.
         let mut shell = sounding(24, true, None);
         shell.apply(UiEvent::TurnEnded { failure: None });
@@ -32581,7 +32614,7 @@ mod tests {
         assert_eq!(
             shell.document(),
             vec![
-                "» allowlist: added command: \"git *\" (scope=local)".to_string(),
+                "» allowlist: added command: \"git *\" (scope=workspace)".to_string(),
                 String::new(),
             ]
         );
@@ -33654,7 +33687,7 @@ mod tests {
         assert_eq!(
             shell.document(),
             vec![
-                "✗ usage: /allowlist [view [effective|local|user]|[local|user] add|remove|reset ...]"
+                "✗ usage: /allowlist [view [effective|workspace|global]|[workspace|global] add|remove|reset ...]"
                     .to_string(),
                 String::new(),
                 "✗ usage: /allowlist add [command|tool|url|web-fetch-domain] <pattern>".to_string(),
@@ -39137,14 +39170,13 @@ mod tests {
         );
         assert!(shell.document().is_empty());
         assert!(shell.controlled().is_none(), "nothing changed");
+        // `fx-fast-unsup-40x120-fast-on-arg` v0.0.21: the same answer.
         shell.route_bytes(b"/fast on\r");
         assert_eq!(
-            shell.document(),
-            said(notice::Notice::error(
-                "command",
-                "Unknown command. Try /help."
-            ))
+            noted(&mut shell).as_deref(),
+            Some("fast: This model does not come with a fast mode.")
         );
+        assert!(shell.document().is_empty());
         // A model the catalog lists without it says so, to the status as well
         // (`fx-fast-unsup-40x120-uf-forms` v0.0.21).
         let none = || {
@@ -39292,7 +39324,7 @@ mod tests {
         assert!(shell.document().is_empty(), "{:?}", shell.document());
         let shadow = notice::Notice::neutral(
             "fast",
-            "saved to user settings (scope=user); fresh sessions here use \
+            "saved to global settings (scope=global); fresh sessions here use \
              higher-precedence model=process_override",
         );
         shell.shell.speed_saves.deliver(1, Some(shadow.clone()));
@@ -40441,7 +40473,7 @@ mod tests {
 
     #[test]
     fn work_that_started_no_turn_ends_without_a_summary() {
-        // `/model`, `/setup` and a catalog listing conclude with the same event
+        // `/model`, `/provider` and a catalog listing conclude with the same event
         // a turn does, and fx writes no summary under a local command.
         let mut shell = shell(24, 80);
         shell.apply(UiEvent::Notice(super::super::notice::Notice::neutral(
@@ -47898,7 +47930,7 @@ mod tests {
         // what the configuration resolved to and showing what the write meant.
         let mut shell = shell(24, 80);
         let before = shell.shell.model.clone();
-        shell.route_bytes(b"/setup llmux\r");
+        shell.route_bytes(b"/provider llmux\r");
         assert_eq!(shell.picks_up(), TurnWork::Setup(ProviderId::Llmux));
         assert_eq!(
             shell.shell.model, before,
@@ -47921,22 +47953,20 @@ mod tests {
         // -- not a usage line of xfx's own, which this used to be.
         let mut shell = shell(24, 80);
         for argument in ["nonesuch", "llmux extra", "gateway gateway", "zz"] {
-            for name in ["/provider", "/setup"] {
-                shell.route_bytes(format!("{name} {argument}\r").as_bytes());
-                assert!(
-                    shell.sent.try_recv().is_err(),
-                    "`{name} {argument}` reached the runtime"
-                );
-                assert!(shell.editor.is_empty(), "`{name} {argument}` stayed");
-                assert!(shell.provider_picker.is_none());
-            }
+            shell.route_bytes(format!("/provider {argument}\r").as_bytes());
+            assert!(
+                shell.sent.try_recv().is_err(),
+                "`{argument}` reached the runtime"
+            );
+            assert!(shell.editor.is_empty(), "`{argument}` stayed");
+            assert!(shell.provider_picker.is_none());
         }
         let document = shell.document();
         let refusals: Vec<&String> = document
             .iter()
             .filter(|row| *row == "\u{2717} command: Unknown command. Try /help.")
             .collect();
-        assert_eq!(refusals.len(), 8, "{document:?}");
+        assert_eq!(refusals.len(), 4, "{document:?}");
         // Nothing of the argument is quoted back, and the submitted line is
         // not echoed either, so nothing of it is there at all.
         assert!(
@@ -47946,18 +47976,16 @@ mod tests {
             "the refusal quoted the argument back: {document:?}"
         );
         assert!(
-            !document.iter().any(|row| row.contains("/setup takes")),
+            !document.iter().any(|row| row.contains("/provider takes")),
             "the line shell's usage line reached the band: {document:?}"
         );
     }
 
     #[test]
     fn a_trailing_space_and_a_return_commit_the_marked_row() {
-        // **Changed claim.** `/setup ` and a Return used to be a usage error;
-        // the space is the column's trigger now, so the Return is the column's
-        // and takes its marked row, the first -- as upstream's `/setup ` does
-        // (`fx-provider2-40x120-setup-space`, then Enter).
-        for line in ["/setup \r", "/provider   \r", "  /SETUP \r"] {
+        // The space is the column's trigger, so the Return is the column's and
+        // takes its marked row, the first.
+        for line in ["/provider \r", "/provider   \r", "  /PROVIDER \r"] {
             let mut shell = shell(24, 80);
             shell.route_bytes(line.as_bytes());
             assert_eq!(
@@ -47991,43 +48019,41 @@ mod tests {
     }
 
     #[test]
-    fn a_bare_provider_or_setup_reseeds_the_composer_and_opens_the_column_under_it() {
-        // `fx-provider-40x120-open` and `setup-open`: either spelling and a
-        // Return leave the canonical `/provider ` in the composer, and the
-        // column under its argument -- column 12 -- between the two rules,
-        // six rows tall, the first row marked and the credentialed active
-        // provider annotated. The hint row stays the statusline.
-        for typed in ["/provider\r", "/setup\r"] {
-            let mut shell = shell(40, 120);
-            shell.shell.missing_credential = false;
-            shell.route_bytes(typed.as_bytes());
-            assert_eq!(shell.editor.text(), "/provider ", "{typed:?}");
-            assert!(shell.picker.is_none(), "a completion menu is up too");
-            let rows = shell.band_rows();
-            assert_eq!(visible_text(&rows[0]), "\u{2503} /provider ");
-            assert_eq!(rows[1], divider(120));
-            assert_eq!(
-                rows[2..8],
-                [
-                    provider_row(12, "gateway", true, true),
-                    provider_row(12, "llmux", false, false),
-                    String::new(),
-                    String::new(),
-                    String::new(),
-                    String::new(),
-                ]
-            );
-            assert_eq!(rows[8], divider(120));
-            assert_eq!(rows.len(), 10);
-            assert_eq!(shell.hint(), "auto \u{b7} glm-5.2", "{typed:?}");
-            // The caret stays in the composer, after the space.
-            assert_eq!(
-                shell.cursor(),
-                (shell.geometry.input_first, PROMPT_CELLS + 10)
-            );
-            assert!(shell.document().is_empty(), "{typed:?} wrote a row");
-            assert!(shell.sent.try_recv().is_err(), "{typed:?} sent something");
-        }
+    fn a_bare_provider_reseeds_the_composer_and_opens_the_column_under_it() {
+        // `fx-provider-40x120-open`: the name and a Return leave `/provider `
+        // in the composer, and the column under its argument -- column 12 --
+        // between the two rules, six rows tall, the first row marked and the
+        // credentialed active provider annotated. The hint row stays the
+        // statusline.
+        let mut shell = shell(40, 120);
+        shell.shell.missing_credential = false;
+        shell.route_bytes(b"/provider\r");
+        assert_eq!(shell.editor.text(), "/provider ");
+        assert!(shell.picker.is_none(), "a completion menu is up too");
+        let rows = shell.band_rows();
+        assert_eq!(visible_text(&rows[0]), "\u{2503} /provider ");
+        assert_eq!(rows[1], divider(120));
+        assert_eq!(
+            rows[2..8],
+            [
+                provider_row(12, "gateway", true, true),
+                provider_row(12, "llmux", false, false),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+            ]
+        );
+        assert_eq!(rows[8], divider(120));
+        assert_eq!(rows.len(), 10);
+        assert_eq!(shell.hint(), "auto \u{b7} glm-5.2");
+        // The caret stays in the composer, after the space.
+        assert_eq!(
+            shell.cursor(),
+            (shell.geometry.input_first, PROMPT_CELLS + 10)
+        );
+        assert!(shell.document().is_empty(), "it wrote a row");
+        assert!(shell.sent.try_recv().is_err(), "it sent something");
     }
 
     /// A shell over an MCP runtime whose profile has one server it never
@@ -48252,6 +48278,239 @@ mod tests {
     }
 
     #[test]
+    fn a_retired_name_says_what_to_use_and_none_of_its_forms_reaches_the_model() {
+        // `removedSlashNotice` (`command_router.zig:249-253@v0.0.21`), which
+        // reads the name whatever follows it; a session that has typed
+        // `/setup llmux` for months gets the notice and not a model's answer.
+        for line in [
+            "/setup",
+            "/setup ",
+            "/setup llmux",
+            "  /setup gateway extra",
+        ] {
+            let mut shell = shell(40, 120);
+            shell.route_bytes(line.as_bytes());
+            assert!(shell.provider_picker.is_none(), "{line:?} opened a column");
+            shell.route_bytes(b"\r");
+            assert_eq!(
+                shell.document(),
+                said(notice::Notice::error(
+                    "command",
+                    "/setup was removed; use /provider"
+                )),
+                "{line:?}"
+            );
+            assert!(shell.sent.try_recv().is_err(), "{line:?} was sent");
+            assert!(shell.editor.is_empty(), "{line:?} stayed");
+        }
+        // `/alias` never did anything: an unknown name, and with more on its
+        // line a prompt, as any other.
+        let mut shell = shell(40, 120);
+        shell.route_bytes(b"/alias\r");
+        assert_eq!(
+            shell.document(),
+            said(notice::Notice::error("command", UNKNOWN_COMMAND))
+        );
+        assert!(shell.sent.try_recv().is_err());
+        shell.route_bytes(b"/alias build zig build\r");
+        assert_eq!(
+            shell.picks_up(),
+            TurnWork::Submit("/alias build zig build".to_string())
+        );
+    }
+
+    #[test]
+    fn enter_on_a_command_that_needs_an_argument_writes_it_and_waits() {
+        // `submitSlashPickerSelection`, `typeCommandAwaitingArgument`
+        // (`app_input_runtime.zig:4562-4640@v0.0.21`).
+        for (typed, left) in [
+            ("/image", "/image "),
+            ("/img", "/img "),
+            ("/ima", "/image "),
+            ("/im", "/image "),
+        ] {
+            let mut shell = shell(40, 120);
+            shell.route_bytes(typed.as_bytes());
+            shell.route_bytes(b"\r");
+            assert_eq!(shell.editor.text(), left, "{typed:?}");
+            assert!(shell.document().is_empty(), "{typed:?} ran");
+            assert!(shell.picker.is_none(), "{typed:?} left the list up");
+            // Sent with the space it waits after, it runs and says how.
+            shell.route_bytes(b"\r");
+            assert_eq!(
+                shell.document(),
+                said(notice::Notice::error("", crate::image::USAGE)),
+                "{typed:?}"
+            );
+            assert!(shell.editor.is_empty(), "{typed:?}");
+        }
+        // With the list put away there is no row to take: the line runs.
+        let mut shell = shell(40, 120);
+        shell.route_bytes(b"/image");
+        escape(&mut shell);
+        shell.route_bytes(b"\r");
+        assert_eq!(
+            shell.document(),
+            said(notice::Notice::error("", crate::image::USAGE))
+        );
+        // A command that does something bare still runs at one Enter.
+        shell.route_bytes(b"/images\r");
+        assert!(shell.document()[0].starts_with("» images: "));
+    }
+
+    #[test]
+    fn fast_takes_on_and_off_and_says_so_again_when_nothing_moved() {
+        // `handleFast` (`session_commands.zig:865-877@v0.0.21`).
+        let mut shell = speed_shell();
+        shell.shell.use_model("anthropic/claude-opus-5");
+        let _ = change(&mut shell);
+        let _ = shell.document();
+        for (line, on) in [
+            ("/fast on\r", true),
+            ("/fast ON\r", true),
+            ("/fast\r", false),
+            ("/fast off\r", false),
+        ] {
+            shell.route_bytes(line.as_bytes());
+            let word = if on { "on" } else { "off" };
+            assert_eq!(noted(&mut shell), Some(format!("fast: {word}")), "{line:?}");
+            assert_eq!(speed_change(&mut shell).fast, on, "{line:?}");
+            assert!(shell.document().is_empty(), "{line:?}");
+        }
+        shell.route_bytes(b"/fast now\r");
+        assert_eq!(
+            shell.document(),
+            said(notice::Notice::error("", "usage: /fast [on|off]"))
+        );
+        assert!(shell.controlled().is_none());
+        // Off needs nothing of the model; on does.
+        shell.shell.use_model("fake/model-a");
+        let _ = change(&mut shell);
+        let _ = shell.document();
+        shell.route_bytes(b"/fast on\r");
+        assert_eq!(
+            noted(&mut shell).as_deref(),
+            Some("fast: This model does not come with a fast mode.")
+        );
+        assert!(shell.controlled().is_none());
+        shell.route_bytes(b"/fast off\r");
+        assert_eq!(noted(&mut shell).as_deref(), Some("fast: off"));
+    }
+
+    #[test]
+    fn a_speed_chosen_under_a_process_model_is_not_saved() {
+        // `savesModeChange` (`session_commands.zig:1674-1682@v0.0.21`): the
+        // model of a run started with `XFX_MODEL` is that run's choice, and
+        // saving its speed would write it into the profile.
+        let home = tempfile::tempdir().expect("a home");
+        let workspace = tempfile::tempdir().expect("a workspace");
+        let pinned = "anthropic/claude-opus-5";
+        let config = RuntimeConfig::load_with(
+            &crate::config::Environment::new(
+                Some(home.path().to_path_buf()),
+                [("XFX_MODEL".to_string(), pinned.to_string())].into(),
+            ),
+            workspace.path(),
+        )
+        .expect("load a configuration");
+        let (work, sent, control, _changes) = WorkHandle::detached_with_changes();
+        let mut shell = Fixture {
+            shell: Shell::new(
+                &config,
+                crate::tui::layout::solve(40, 120, 1).expect("a band"),
+                PALETTE,
+                false,
+                work,
+            )
+            .anchored(),
+            sent,
+            control,
+        };
+        shell.shell.save_speeds_by_hand();
+        shell.apply(UiEvent::CatalogLoaded {
+            due: CatalogDue::at(catalog_now() + crate::provider::model::REFRESH_INTERVAL),
+            provider: ProviderId::Gateway,
+            entries: speed_rows(),
+        });
+        let _ = shell.document();
+        shell.route_bytes(b"/fast\r");
+        assert_eq!(noted(&mut shell).as_deref(), Some("fast: on"));
+        assert!(speed_change(&mut shell).fast);
+        assert!(shell.shell.speed_saves.orders().is_empty(), "it was saved");
+        shell.settle_band(Instant::now());
+        assert!(shell.document().is_empty(), "nothing waits for a save");
+        // Another model is the person's own choice again.
+        shell.shell.use_model("openai/gpt-6-astra");
+        let _ = change(&mut shell);
+        shell.route_bytes(b"/ultrafast on\r");
+        assert_eq!(shell.shell.speed_saves.orders().len(), 1);
+    }
+
+    #[test]
+    fn the_fast_mark_follows_the_catalog_once_it_has_answered() {
+        // `fastMarkShown` (`model_capabilities.zig:909-927@v0.0.21`): the
+        // binding stands in for the catalog's answer while there is none.
+        let mark = "\u{b7} \u{26a1}\u{fe0e}";
+        let mut shell = speed_shell();
+        shell.shell.settings.fast = true;
+        shell.shell.fast_bound = false;
+        shell.shell.model = "anthropic/claude-opus-5".to_string();
+        assert!(shell.hint().ends_with(mark), "{}", shell.hint());
+        // Bound or not, a model whose row has no Fast runs without it.
+        shell.shell.fast_bound = true;
+        shell.shell.model = "fake/model-a".to_string();
+        assert!(!shell.hint().ends_with(mark), "{}", shell.hint());
+        let mut asked = self::shell(40, 120);
+        asked.shell.settings.fast = true;
+        for bound in [true, false] {
+            asked.shell.fast_bound = bound;
+            assert_eq!(asked.hint().ends_with(mark), bound, "{}", asked.hint());
+        }
+    }
+
+    #[test]
+    fn allowlist_says_global_and_workspace_and_still_reads_the_older_words() {
+        // `allowlistScopeWord`, `allowlistScope`
+        // (`session_commands.zig:2279-2295@v0.0.21`), and `user` and `local`,
+        // the words xfx had, go on naming the same two tables.
+        let (_home, _workspace, mut shell) = allowlist_shell();
+        for (line, body) in [
+            (
+                "add command \"git *\"",
+                "added command: \"git *\" (scope=workspace)",
+            ),
+            (
+                "global add url https://example.com/*",
+                "added url: \"https://example.com/*\" (scope=global); \
+                 global rules shadowed by workspace settings",
+            ),
+            (
+                "local remove command \"git *\"",
+                "removed command: \"git *\" (scope=workspace)",
+            ),
+            (
+                "user remove url https://example.com/*",
+                "removed url: \"https://example.com/*\" (scope=global)",
+            ),
+        ] {
+            shell.route_bytes(format!("/allowlist {line}\r").as_bytes());
+            assert_eq!(
+                shell.document(),
+                said(notice::Notice::neutral("allowlist", body)),
+                "{line:?}"
+            );
+        }
+        shell.route_bytes(b"/allowlist ");
+        assert_eq!(
+            menu(&shell),
+            table(
+                13,
+                &["view", "add", "remove", "reset", "workspace", "global"]
+            )
+        );
+    }
+
+    #[test]
     fn statusline_lists_its_items_under_the_argument_and_enter_runs_the_marked_one() {
         // `fx-p5-slash-arg-skills-40x120-statusline`, `-statusline-s`: fx's
         // table (`statusline_arg_completions`, `command_specs.zig:750-754`) at
@@ -48449,7 +48708,10 @@ mod tests {
         shell.route_bytes(b"/allowlist ");
         assert_eq!(
             menu(&shell),
-            table(13, &["view", "add", "remove", "reset", "local", "user"])
+            table(
+                13,
+                &["view", "add", "remove", "reset", "workspace", "global"]
+            )
         );
         shell.route_bytes(b"a\t");
         assert_eq!(shell.editor.text(), "/allowlist add ");
@@ -48483,8 +48745,8 @@ mod tests {
         assert_eq!(shell.editor.text(), "/allowlist add tool skill");
         assert!(menu(&shell)[0].contains("skill"));
         shell.route_bytes(&[0x15]);
-        shell.route_bytes(b"/allowlist local ");
-        assert_eq!(menu(&shell), table(19, &["add", "remove", "reset"]));
+        shell.route_bytes(b"/allowlist workspace ");
+        assert_eq!(menu(&shell), table(23, &["add", "remove", "reset"]));
         // Enter on an empty argument runs the marked first row, as fx's does
         // (`resolveSlashSubmission`): a reset with no scope is `reset
         // commands`, where the parser alone says the usage, and `add tool `
@@ -48494,17 +48756,17 @@ mod tests {
         shell.route_bytes(b"/allowlist reset \r");
         assert_eq!(
             shell.document()[0],
-            "» allowlist: reset commands: removed 0 rules (scope=local)"
+            "» allowlist: reset commands: removed 0 rules (scope=workspace)"
         );
-        shell.route_bytes(b"/allowlist user reset \r");
+        shell.route_bytes(b"/allowlist global reset \r");
         assert_eq!(
             shell.document()[0],
-            "» allowlist: reset commands: removed 0 rules (scope=user)"
+            "» allowlist: reset commands: removed 0 rules (scope=global)"
         );
         shell.route_bytes(b"/allowlist add tool \r");
         assert_eq!(
             shell.document()[0],
-            "» allowlist: added tool read: \"*\" (scope=local)"
+            "» allowlist: added tool read: \"*\" (scope=workspace)"
         );
     }
 
@@ -48559,18 +48821,18 @@ mod tests {
     }
 
     #[test]
-    fn the_setup_prefix_typed_with_its_space_keeps_its_spelling_and_its_column() {
-        // `fx-provider2-40x120-setup-space`: typed rather than run, `/setup `
-        // stays `/setup ` and the column sits under its argument, column 9.
-        // A session with no credential has no current provider.
+    fn the_prefix_typed_with_its_space_keeps_its_spelling_and_its_column() {
+        // Typed rather than run, `/Provider ` stays as it is and the column
+        // sits under its argument, column 12. A session with no credential has
+        // no current provider.
         let mut shell = shell(40, 120);
-        shell.route_bytes(b"/setup ");
-        assert_eq!(shell.editor.text(), "/setup ");
+        shell.route_bytes(b"/Provider ");
+        assert_eq!(shell.editor.text(), "/Provider ");
         assert_eq!(
             menu(&shell)[..2],
             [
-                provider_row(9, "gateway", true, false),
-                provider_row(9, "llmux", false, false),
+                provider_row(12, "gateway", true, false),
+                provider_row(12, "llmux", false, false),
             ]
         );
         // The same column after leading blanks, anchored where the argument
@@ -48611,16 +48873,16 @@ mod tests {
     }
 
     #[test]
-    fn setup_llmux_typed_whole_still_switches_at_once_with_or_without_the_column() {
-        // Trap 2 of the research: `/setup llmux` and a Return is xfx's
+    fn a_provider_typed_whole_switches_at_once_with_or_without_the_column() {
+        // Trap 2 of the research: `/provider llmux` and a Return is xfx's
         // complete command. With the column up it is the one filtered row;
         // with the column dismissed it is the router's, and it acts the same.
         let mut shell = shell(24, 80);
-        shell.route_bytes(b"/setup llmux\r");
+        shell.route_bytes(b"/provider llmux\r");
         assert_eq!(shell.picks_up(), TurnWork::Setup(ProviderId::Llmux));
 
         let mut dismissed = self::shell(24, 80);
-        dismissed.route_bytes(b"/setup LLMUX");
+        dismissed.route_bytes(b"/provider LLMUX");
         escape(&mut dismissed);
         assert!(
             dismissed.provider_picker.is_none(),
@@ -48628,7 +48890,7 @@ mod tests {
         );
         assert_eq!(
             dismissed.editor.text(),
-            "/setup LLMUX",
+            "/provider LLMUX",
             "Escape took the text"
         );
         dismissed.route_bytes(b"\r");
@@ -48677,7 +48939,7 @@ mod tests {
         shell.route_bytes(b"ll");
         assert!(shell.provider_picker.is_none(), "an edit reopened it");
         shell.route_bytes(&[0x15]);
-        shell.route_bytes(b"/setup ");
+        shell.route_bytes(b"/provider ");
         assert!(shell.provider_picker.is_some(), "the dismissal outlived it");
     }
 
@@ -48736,11 +48998,11 @@ mod tests {
                     queued work finishes.";
         assert_eq!(shell.document(), vec![busy.to_string(), String::new()]);
 
-        shell.route_bytes(b"/setup llmux");
+        shell.route_bytes(b"/provider llmux");
         assert!(shell.provider_picker.is_some());
         shell.route_bytes(b"\x1b[C");
         shell.route_bytes(b"\r");
-        assert_eq!(shell.editor.text(), "/setup llmux", "the text was lost");
+        assert_eq!(shell.editor.text(), "/provider llmux", "the text was lost");
         assert!(shell.provider_picker.is_some());
         assert!(shell.sent.try_recv().is_err(), "a switch was queued");
         assert_eq!(shell.document(), vec![busy.to_string(), String::new()]);
@@ -48875,7 +49137,7 @@ mod tests {
         // the profile is not rewritten and the conversation is not dropped.
         for typed in [
             b"/provider\r\r".as_slice(),
-            b"/setup gateway\r".as_slice(),
+            b"/provider gateway\r".as_slice(),
             b"/provider ga\x1b[C".as_slice(),
         ] {
             let mut shell = shell(40, 120);
@@ -48899,7 +49161,7 @@ mod tests {
         // The same command typed past a dismissed column says the same.
         let mut dismissed = self::shell(40, 120);
         dismissed.shell.missing_credential = false;
-        dismissed.route_bytes(b"/setup gateway");
+        dismissed.route_bytes(b"/provider gateway");
         escape(&mut dismissed);
         dismissed.route_bytes(b"\r");
         assert!(dismissed.sent.try_recv().is_err());
@@ -49870,7 +50132,7 @@ mod tests {
         let not_saved = |document: &[String]| {
             document.first().is_some_and(|row| {
                 row.starts_with(
-                    "\u{2717} statusline: active for this process but not saved to user \
+                    "\u{2717} statusline: active for this process but not saved to global \
                      settings (it is not valid JSON",
                 )
             })
@@ -56580,7 +56842,7 @@ mod tests {
         down(&mut shell, 2);
         shell.route_bytes(b"\r");
         assert!(shell.effort_menu.is_none());
-        // The level and the model, and no `saved to user settings`.
+        // The level and the model, and no `saved to global settings`.
         assert_eq!(
             shell.document(),
             said(notice::Notice::neutral(
@@ -57222,7 +57484,7 @@ mod tests {
     #[test]
     fn right_on_reasoning_effort_walks_the_models_levels_saves_effort_and_tells_the_runtime() {
         // `fx-settings-effort-40x120-right1..3`, `-left`: each change says
-        // only `» effort: saved to user settings (scope=user)`.
+        // only `» effort: saved to global settings (scope=global)`.
         let root = tempfile::tempdir().expect("a root");
         let mut shell = shell_at_home(root.path(), 40, 120);
         shell.apply(UiEvent::CatalogLoaded {
@@ -57343,7 +57605,7 @@ mod tests {
         );
         assert!(
             written.contains(
-                &"» collapse tool calls: saved to user settings (scope=user)".to_string()
+                &"» collapse tool calls: saved to global settings (scope=global)".to_string()
             ),
             "{written:#?}"
         );
@@ -57386,7 +57648,7 @@ mod tests {
             shell.document(),
             said(notice::Notice::error(
                 "collapse tool calls",
-                "active for this process but not saved to user settings (no home directory is set)"
+                "active for this process but not saved to global settings (no home directory is set)"
             ))
         );
         // History on is saved first and only then in force: a failed save
@@ -57402,7 +57664,7 @@ mod tests {
             shell.document(),
             said(notice::Notice::error(
                 "history",
-                "not saved to user settings (no home directory is set)"
+                "not saved to global settings (no home directory is set)"
             ))
         );
     }
@@ -59816,7 +60078,7 @@ mod tests {
 
     #[test]
     fn a_column_line_opens_no_slash_menu_whatever_skill_its_line_would_find() {
-        // `/model`, `/effort`, `/provider` and `/setup` lines are their
+        // `/model`, `/effort` and `/provider` lines are their
         // columns' kinds before the slash one (`inlinePickerTriggerKind`,
         // `src/core/input/picker_state.zig:287-296@481104fd`), so the skills
         // a line past their blank would find are never listed there.
@@ -59826,7 +60088,7 @@ mod tests {
         std::fs::write(
             dir.join("SKILL.md"),
             "---\nname: columns\ndescription: Keep columns for model notes, effort notes, \
-             provider notes and setup notes\n---\n\n# columns\n",
+             and provider notes\n---\n\n# columns\n",
         )
         .expect("SKILL.md");
         let (work, home) = (shell.work.clone(), shell.home.clone());
@@ -59835,12 +60097,7 @@ mod tests {
         // The skill answers each line where nothing else owns it.
         shell.route_bytes(b"/for model notes");
         assert_eq!(slash_rows(&shell), ["columns"]);
-        for line in [
-            &b"/model notes"[..],
-            b"/effort notes",
-            b"/provider notes",
-            b"/setup notes",
-        ] {
+        for line in [&b"/model notes"[..], b"/effort notes", b"/provider notes"] {
             shell.route_bytes(&[0x15]);
             shell.route_bytes(line);
             assert!(

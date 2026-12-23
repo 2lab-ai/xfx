@@ -1064,6 +1064,13 @@ pub enum Launch {
 }
 
 impl RuntimeConfig {
+    /// The model the environment chose, when it chose one: this run's, and not
+    /// the profile's to keep (`runsProcessModel`,
+    /// `provider_runtime.zig:118-124@v0.0.21`).
+    pub fn process_model(&self) -> Option<&str> {
+        (self.sources.model == SettingSource::ProcessOverride).then_some(self.model.as_str())
+    }
+
     /// The home directory the profile is under: what the managed skill root
     /// `~/.xfx/skills` hangs off, and where the walk for workspace skill
     /// roots stops (`crate::skills::discovery`).

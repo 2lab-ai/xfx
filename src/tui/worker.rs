@@ -2192,7 +2192,7 @@ impl Runtime {
     /// The profile write is here, on this thread, rather than on the UI's: it
     /// stages a file, syncs it, renames it and syncs the directory, which is
     /// disk latency the thread holding the terminal must not wait on -- the
-    /// reason `/setup` writes from here too. A write that fails leaves the
+    /// reason `/provider` writes from here too. A write that fails leaves the
     /// change applied and says so, in upstream's words
     /// (`reportUserSettingsFailure`, `session_commands.zig:110-133`).
     fn change_permissions(&mut self, change: Change) -> Option<super::notice::Notice> {
@@ -3352,9 +3352,9 @@ impl Runtime {
     }
 
     /// Saves the speed switches with what upstream writes beside them, for
-    /// the provider and the model in force -- under an `XFX_MODEL`, that model
-    /// -- and says what upstream's report keeps ([`super::speed_save::save`]).
-    /// `topic` is upstream's label for the write.
+    /// the provider and the model in force, and says what upstream's report
+    /// keeps ([`super::speed_save::save`]). `topic` is upstream's label for the
+    /// write.
     fn save_speed(&self, topic: &'static str) -> Option<super::notice::Notice> {
         let path = self.config.user_settings_path.as_ref()?;
         super::speed_save::save(
@@ -3382,7 +3382,7 @@ impl Runtime {
     /// is the profile's alone ([`crate::config::EFFORT_KEY`]).
     ///
     /// `None` -- nothing to say -- is the ordinary case, as upstream's benign
-    /// `saved to user settings` line is dropped when the caller has announced
+    /// `saved to global settings` line is dropped when the caller has announced
     /// the change (`reportUserSettingsCommit`, `session_commands.zig:27-85`).
     /// Said, under upstream's label for how the change was made (`model
     /// picker` or `model`, `:914`, `:1187`): that a layer above the profile
@@ -3432,7 +3432,7 @@ impl Runtime {
             }
             Err(err) => Some(super::notice::Notice::error(
                 topic,
-                format!("active for this process but not saved to user settings ({err})"),
+                format!("active for this process but not saved to global settings ({err})"),
             )),
         }
     }
@@ -5532,7 +5532,7 @@ async fn run_setup(
 /// exactly resolves to itself.
 ///
 /// Then the selection, the effort chosen with it, and **the profile write,
-/// here on the runtime thread** ([`Runtime::save_change`]): `/setup`'s file
+/// here on the runtime thread** ([`Runtime::save_change`]): `/provider`'s file
 /// discipline, off the thread that holds the terminal. The answer goes through
 /// [`bridge::send_terminal`] rather than `send_ui`, for the reason a provider
 /// switch's does: by the time it is sent the change has been made and written
@@ -5590,7 +5590,7 @@ async fn change_model(
                     events,
                     UiEvent::Notice(super::notice::Notice::error(
                         super::settings::EFFORT_TOPIC,
-                        format!("active for this process but not saved to user settings ({err})"),
+                        format!("active for this process but not saved to global settings ({err})"),
                     )),
                 )
                 .await;
@@ -5975,8 +5975,12 @@ async fn change_speed(state: &mut Runtime, change: SpeedChange, events: &Sender<
     state.record_settings();
     state.publish();
     let corrective = state.applying_held && state.overwrote.speed;
-    // No profile, nothing written: `save_speed` says nothing either way.
-    if state.config.user_settings_path.is_none() {
+    // No profile, nothing written. Nor under the model `XFX_MODEL` names: it is
+    // this run's choice, and so is its speed (`savesModeChange`,
+    // `session_commands.zig:1674-1682@v0.0.21`).
+    if state.config.user_settings_path.is_none()
+        || state.config.process_model() == Some(state.model())
+    {
         return;
     }
     let report = state.save_speed(change.topic);
@@ -8304,7 +8308,7 @@ mod tests {
             said,
             super::super::notice::Notice::neutral(
                 "permission-mode",
-                "saved to user settings (scope=user); fresh sessions here use \
+                "saved to global settings (scope=global); fresh sessions here use \
                  higher-precedence permission_mode=process_override"
             )
         );
@@ -8462,7 +8466,7 @@ mod tests {
         assert_eq!(said.topic, "permission-mode");
         assert!(
             said.body
-                .starts_with("active for this process but not saved to user settings ("),
+                .starts_with("active for this process but not saved to global settings ("),
             "{said:?}"
         );
         assert_eq!(state.config.permission_mode, PermissionMode::Ask);
@@ -13823,7 +13827,7 @@ mod tests {
         );
         let failure = UiEvent::Notice(super::super::notice::Notice::error(
             super::super::settings::EFFORT_TOPIC,
-            "active for this process but not saved to user settings \
+            "active for this process but not saved to global settings \
              (injected failure before the rename)",
         ));
         assert_eq!(
@@ -13894,7 +13898,7 @@ mod tests {
             failures,
             [&UiEvent::Notice(super::super::notice::Notice::error(
                 super::super::settings::EFFORT_TOPIC,
-                "active for this process but not saved to user settings \
+                "active for this process but not saved to global settings \
                  (injected failure before the rename)",
             ))],
             "{said:?}"
@@ -13944,7 +13948,7 @@ mod tests {
             said.iter().filter(|event| error(event)).collect::<Vec<_>>(),
             [&UiEvent::Notice(super::super::notice::Notice::error(
                 super::super::settings::EFFORT_TOPIC,
-                "active for this process but not saved to user settings \
+                "active for this process but not saved to global settings \
                  (injected failure before the rename)",
             ))],
             "{said:?}"
@@ -13977,7 +13981,7 @@ mod tests {
             said.iter().filter(|event| error(event)).collect::<Vec<_>>(),
             [&UiEvent::Notice(super::super::notice::Notice::error(
                 "ultrafast",
-                "active for this process but not saved to user settings \
+                "active for this process but not saved to global settings \
                  (injected failure before the rename)",
             ))],
             "{said:?}"
@@ -14066,7 +14070,7 @@ mod tests {
             failures,
             [&UiEvent::Notice(super::super::notice::Notice::error(
                 "ultrafast",
-                "active for this process but not saved to user settings \
+                "active for this process but not saved to global settings \
                  (injected failure before the rename)",
             ))],
             "{said:?}"
@@ -14105,7 +14109,7 @@ mod tests {
         assert_eq!(settings(home.path())["fast_mode"], serde_json::json!(false));
         let failure = UiEvent::Notice(super::super::notice::Notice::error(
             "fast",
-            "active for this process but not saved to user settings \
+            "active for this process but not saved to global settings \
              (injected failure before the rename)",
         ));
         assert_eq!(said.last(), Some(&failure), "{said:?}");
@@ -15325,7 +15329,7 @@ mod tests {
             state.save_speed("fast"),
             Some(super::super::notice::Notice::neutral(
                 "fast",
-                "saved to user settings (scope=user); fresh sessions here use \
+                "saved to global settings (scope=global); fresh sessions here use \
                  higher-precedence model=process_override"
             ))
         );
@@ -15351,7 +15355,7 @@ mod tests {
         let config = RuntimeConfig::load_with(&env, workspace.path()).expect("load");
         let store = open_store(&config).expect("a store");
         let mut state = Runtime::with_environment(config, env, store, a_prompter(), a_questioner());
-        let shadow = "saved to user settings (scope=user); fresh sessions here use \
+        let shadow = "saved to global settings (scope=global); fresh sessions here use \
                       higher-precedence ";
 
         assert_eq!(
@@ -15402,7 +15406,7 @@ mod tests {
             said[1],
             UiEvent::Notice(super::super::notice::Notice::neutral(
                 "model",
-                "saved to user settings (scope=user); fresh sessions here use \
+                "saved to global settings (scope=global); fresh sessions here use \
                  higher-precedence model=process_override"
             ))
         );
@@ -15422,7 +15426,7 @@ mod tests {
         assert!(
             notice
                 .body
-                .starts_with("active for this process but not saved to user settings ("),
+                .starts_with("active for this process but not saved to global settings ("),
             "{notice:?}"
         );
         assert_eq!(

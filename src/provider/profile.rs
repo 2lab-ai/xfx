@@ -480,8 +480,8 @@ pub(crate) fn lock_private(path: &Path, deadline: std::time::Duration) -> io::Re
 /// will still decide it for a fresh session, or nothing when none will.
 ///
 /// Upstream's `reportUserSettingsCommit` with its caller's announcement
-/// already made (`session_commands.zig:27-85`): the benign `saved to user
-/// settings (scope=user)` is dropped, and what is kept is the suffix
+/// already made (`session_commands.zig:27-85`): the benign `saved to global
+/// settings (scope=global)` is dropped, and what is kept is the suffix
 /// `appendShadowedUserSource` adds for a field whose resolved source is not
 /// the user's own file (`:225-236`) -- `fresh sessions here use
 /// higher-precedence <field>=<source>`. `source` is where the value a fresh
@@ -504,7 +504,7 @@ pub fn saved_but_any_shadowed(fields: &[(&str, crate::config::SettingSource)]) -
         .collect();
     (!shadowed.is_empty()).then(|| {
         format!(
-            "saved to user settings (scope=user); fresh sessions here use \
+            "saved to global settings (scope=global); fresh sessions here use \
              higher-precedence {}",
             shadowed.join(", ")
         )
@@ -1422,14 +1422,14 @@ mod tests {
         assert_eq!(
             saved_but_shadowed("permission_mode", SettingSource::ProcessOverride).as_deref(),
             Some(
-                "saved to user settings (scope=user); fresh sessions here use \
+                "saved to global settings (scope=global); fresh sessions here use \
                  higher-precedence permission_mode=process_override"
             )
         );
         assert_eq!(
             saved_but_shadowed("model", SettingSource::UserWorkspace).as_deref(),
             Some(
-                "saved to user settings (scope=user); fresh sessions here use \
+                "saved to global settings (scope=global); fresh sessions here use \
                  higher-precedence model=user_workspace"
             )
         );
@@ -1446,7 +1446,7 @@ mod tests {
             ])
             .as_deref(),
             Some(
-                "saved to user settings (scope=user); fresh sessions here use \
+                "saved to global settings (scope=global); fresh sessions here use \
                  higher-precedence model=process_override, ultrafast_mode=user_workspace"
             )
         );

@@ -32,12 +32,10 @@
 //! a category rather than a command, so a tab with nothing on it is shown and
 //! says `Commands 0` -- upstream's `Agents` tab is one too.
 //!
-//! The filter is upstream's (`helpCatalogSpecMatches`, `:457-473`): the
-//! composer split at whitespace, and every word a case-insensitive substring of
-//! the name, an alias, the summary or the category. Upstream also searches a
-//! `help_entry` (`/model <id-or-query>`); xfx's registry has no such field and
-//! its summaries carry what argument grammar it has (`/model <id>`), so the
-//! words that would have found a command there mostly find it here too.
+//! The filter is upstream's (`helpCatalogSpecMatch`,
+//! `command_specs.zig:1381-1400@v0.0.21`): the search against the name and each
+//! alias, and against the words of the help entry, the summary and the category.
+//! The entry is not drawn, so a command can be found by an argument it takes.
 
 use crate::interactive::{SlashSpec, SLASH_CATEGORIES, SLASH_REGISTRY};
 
@@ -510,7 +508,7 @@ fn found(spec: &SlashSpec, query: &str) -> Option<super::fuzzy_match::Match> {
     use super::fuzzy_match::{of, Field};
     let mut fields = vec![Field::name(spec.name)];
     fields.extend(spec.aliases.iter().map(|s| Field::name(*s)));
-    fields.extend([Field::text(spec.summary), Field::text(spec.category)]);
+    fields.extend([spec.help_entry, spec.summary, spec.category].map(Field::text));
     of(query, &fields)
 }
 
@@ -602,9 +600,11 @@ mod tests {
             command: Slash::Help,
             name,
             aliases: &[],
+            help_entry: name,
             summary: "a summary",
             category: "General",
             has_args: false,
+            requires_args: false,
         }
     }
 
