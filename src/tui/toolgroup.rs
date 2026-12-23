@@ -1822,8 +1822,10 @@ impl Tally {
             }
             Kind::Command if call.follows_up() => {
                 self.followed.extend(call.command_key());
-                if !running {
-                    self.last_failed = Some(call.state.failed());
+                match call.state {
+                    State::Running => {}
+                    State::StillRunning => self.commands_going_on += 1,
+                    _ => self.last_failed = Some(call.state.failed()),
                 }
             }
             Kind::Command => {
@@ -2328,10 +2330,10 @@ impl ToolGroup {
         block
     }
 
-    /// The row of this closed group that says more once its turn has ended
-    /// with no other call -- why the last one failed -- as it is and as it
-    /// will be.
-    pub(crate) fn last_word(&mut self, palette: Palette) -> Option<(Redraw, Redraw)> {
+    /// The rows of this closed group that say more once its turn has ended
+    /// with no other call -- why the last one failed -- each as it is and as
+    /// it will be.
+    pub(crate) fn last_word(&mut self, palette: Palette) -> Vec<(Redraw, Redraw)> {
         let now = self.block(palette).redraws;
         let stage = std::mem::replace(&mut self.stage, Stage::TurnOver);
         let then = self.block(palette).redraws;
@@ -2339,7 +2341,8 @@ impl ToolGroup {
         now.into_iter()
             .zip(then)
             .filter_map(|(now, then)| now.zip(then))
-            .find(|(now, then)| now != then)
+            .filter(|(now, then)| now != then)
+            .collect()
     }
 
     /// No call comes after the group's last in its turn, which a session read

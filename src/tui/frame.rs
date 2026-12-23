@@ -2637,21 +2637,21 @@ impl Band {
         Ok(Collapse::Settled(count))
     }
 
-    /// Writes the document row last drawn as `from` as `to`, where it stands,
-    /// when it is still on the screen: a call's row says why the call failed
-    /// once the turn has ended on it, and the answer can be under it by then
-    /// (`super::toolgroup`). Answers whether it could tell.
+    /// Writes each document row last drawn as the first of a pair as the
+    /// second, where it stands, when it is still on the screen: a call's row
+    /// says why the call failed once the turn has ended on it, and the answer
+    /// can be under it by then (`super::toolgroup`). Answers whether it could
+    /// tell.
     ///
     /// Held to what [`Self::collapse_groups`] is: a `CUP` and the cells that
     /// changed, checked against the whole candidate, no scroll and no erase,
     /// and only where the shadow is a claim about this screen. The row is
     /// found by what its writer recorded it as, never by its text, so nothing
     /// but a tool group's own row is written over.
-    pub(crate) fn reword_row(
+    pub(crate) fn reword_rows(
         &mut self,
         out: &mut impl Sink,
-        from: &super::theme::Redraw,
-        to: &super::theme::Redraw,
+        rows: &[(super::theme::Redraw, super::theme::Redraw)],
         mode: super::theme::Mode,
         geometry: &Geometry,
     ) -> Result<bool, Emit> {
@@ -2663,21 +2663,24 @@ impl Band {
             return Ok(false);
         }
         let last = self.document_last(geometry).unwrap_or(0);
-        let Some(line) = (1..=last)
-            .rev()
-            .find(|&line| self.shadow.redraw(line) == Some(from))
-        else {
-            return Ok(true);
-        };
         let seed = self
             .seed(check::PlaneKind::Primary, geometry)
             .map_err(Emit::rejected)?;
         self.target.clone_from(&self.shadow);
-        self.target.place_row(line, to.drawn(mode), geometry);
-        self.target
-            .record(line, super::theme::DocumentRow::ToolGroup, Some(to.clone()));
+        for (from, to) in rows {
+            let found = (1..=last)
+                .rev()
+                .find(|&line| self.target.redraw(line) == Some(from));
+            if let Some(line) = found {
+                self.target.place_row(line, to.drawn(mode), geometry);
+                self.target
+                    .record(line, super::theme::DocumentRow::ToolGroup, Some(to.clone()));
+            }
+        }
         self.buffer.clear();
         if self.shadow.diff(&self.target, geometry, &mut self.buffer) == 0 {
+            // What a row is once collapsed can change alone.
+            std::mem::swap(&mut self.shadow, &mut self.target);
             return Ok(true);
         }
         let caret = self
@@ -2696,10 +2699,7 @@ impl Band {
                     cursor_visible: None,
                     title: self.shown_title.as_deref(),
                 },
-                check::Footprint::new(
-                    check::PlaneKind::Primary,
-                    vec![check::Seg::Place(line..=line)],
-                ),
+                check::Footprint::new(check::PlaneKind::Primary, vec![check::Seg::Place(1..=last)]),
             ),
         )
         .map_err(Emit::rejected)?;

@@ -2424,11 +2424,12 @@ fn commit_document(
         }
     }
     shell.document_landed(document);
-    // A row above that has more to say now that its turn is over. After the
+    // Rows above that have more to say now that their turn is over. After the
     // appends, which may be what puts it on the screen; under the rules of the
     // collapse above.
-    if let Some((from, to)) = shell.owes_reword() {
-        match band.reword_row(out, &from, &to, shell.palette().mode, &geometry) {
+    if !shell.owes_reword().is_empty() {
+        let mode = shell.palette().mode;
+        match band.reword_rows(out, shell.owes_reword(), mode, &geometry) {
             Ok(true) => shell.reworded(),
             Ok(false) => {}
             Err(emit) => {
@@ -6752,7 +6753,7 @@ mod tests {
             shell.apply(UiEvent::TurnEnded { failure: None });
             shell.flush_paced();
             tick(&mut shell, &mut band, &mut out, &mut failures, now);
-            assert!(shell.owes_reword().is_none(), "the row is still owed");
+            assert!(shell.owes_reword().is_empty(), "the row is still owed");
             let wanted = match another_call {
                 true => row.to_string(),
                 false => format!("{row} \u{b7} Path not found: gone.txt"),
@@ -6774,6 +6775,9 @@ mod tests {
         let mut shell = shell_of(40, 120);
         shell.document_landed(0);
         let mut band = Band::new();
+        let now = Instant::now();
+        shell.route_bytes(b"look\r");
+        committed(&mut shell, &mut band);
         shell.start_turn();
         for event in a_call("call-1", "a.txt")
             .into_iter()
@@ -6784,6 +6788,7 @@ mod tests {
         shell.apply(UiEvent::Delta("Read both.\n".to_string()));
         shell.apply(UiEvent::TurnEnded { failure: None });
         shell.flush_paced();
+        shell.settle_band(now);
         committed(&mut shell, &mut band);
         assert!(row_on_screen(&band, "\u{25cf} Read a.txt, b.txt").is_some());
         shell.route_bytes(b"/settings\r");

@@ -3577,7 +3577,7 @@ mod tests {
         let rows = record.rows(120, 40, DARK, "");
         assert_eq!(
             rows[1],
-            "\u{1b}[38;5;252m\u{25cf}\u{1b}[0m Exited 3 \u{1b}[38;5;252mecho\u{1b}[39m boom\u{1b}[38;5;252m;\u{1b}[39m \u{1b}[38;5;252mexit\u{1b}[39m 3\u{1b}[0m"
+            "\u{1b}[38;5;252m\u{25cf}\u{1b}[0m Exited 3 \u{1b}[38;5;252mecho\u{1b}[39m boom\u{1b}[38;5;252m;\u{1b}[39m \u{1b}[38;5;252mexit\u{1b}[39m 3"
         );
         // One that did what it was asked has a dimmer mark
         // (`fx-resume-tools-40x120-live-ctrl-o-up1`).
@@ -4606,7 +4606,7 @@ mod tests {
         record.tool_started("w", &crate::tools::mutate::WRITE_FILE.shown(&input));
         assert!(screen(&record)[..36].iter().all(String::is_empty));
         record.tool_finished("w", &finished(false, "no", Outcome::Denied, None));
-        assert_eq!(screen(&record)[2], "\u{25cf} Denied file");
+        assert_eq!(screen(&record)[1], "\u{25cf} Denied c.txt");
     }
 
     #[test]

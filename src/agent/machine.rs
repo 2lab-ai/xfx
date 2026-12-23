@@ -2113,7 +2113,14 @@ impl DeltaSink for StepDeltas<'_> {
         }
         if let Some(path) = path_so_far(so_far) {
             self.named.push(id.to_string());
-            self.tool_call(id, name, &serde_json::json!({ "path": path }));
+            if let Some(spec) = Registry::builtin().spec(name) {
+                let shown = crate::tools::Shown {
+                    presentation: spec.presentation(),
+                    target: Some(path),
+                    about: crate::tools::row::About::Nothing,
+                };
+                self.events.tool_written(id, &shown);
+            }
         }
     }
 

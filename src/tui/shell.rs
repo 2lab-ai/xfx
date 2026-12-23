@@ -777,7 +777,7 @@ pub(crate) struct StagedDocument {
     geometry: Geometry,
     retint_debt: bool,
     collapse_debt: bool,
-    reword_debt: Option<(Redraw, Redraw)>,
+    reword_debt: Vec<(Redraw, Redraw)>,
     /// What a resume's reset staged into the update moves ([`Shell::wiped`]).
     wipe: bool,
     handoff: Option<u16>,
@@ -1673,13 +1673,13 @@ pub(crate) struct Shell {
     tally: Tally,
     /// And what it leads with: what the calls did since somebody last wrote.
     recap: Recap,
-    /// The row of a closed group that will say why its last call failed if
+    /// The rows of a closed group that will say why its last call failed if
     /// the turn makes no other ([`ToolGroup::last_word`]).
-    last_word: Option<(Redraw, Redraw)>,
-    /// That row, owed to the screen now that the turn has ended. The same
+    last_word: Vec<(Redraw, Redraw)>,
+    /// Those rows, owed to the screen now that the turn has ended. The same
     /// rules as [`Self::retint_debt`]'s: the paint tick is the one writer,
     /// and it is dropped wherever that one is.
-    reword_debt: Option<(Redraw, Redraw)>,
+    reword_debt: Vec<(Redraw, Redraw)>,
     /// Every prompt that was sent and whose turn has not started yet, oldest
     /// first ([`WaitingPrompt`]): a prompt may wait behind another turn, and the
     /// summary counts the prompt of the turn it is under.
@@ -2872,8 +2872,8 @@ impl Shell {
             trailer: Vec::new(),
             tally: Tally::default(),
             recap: Recap::default(),
-            last_word: None,
-            reword_debt: None,
+            last_word: Vec::new(),
+            reword_debt: Vec::new(),
             prompts: VecDeque::new(),
             steers: Vec::new(),
             session_title: None,
@@ -4189,7 +4189,7 @@ impl Shell {
             // be erased, scrollback and all.
             self.retint_debt = false;
             self.collapse_debt = false;
-            self.reword_debt = None;
+            self.reword_debt.clear();
             self.handoff = None;
             self.departing = None;
             self.wipe = true;
@@ -11383,7 +11383,7 @@ impl Shell {
         self.abandoned.extend(stopped);
         self.close_group_as(true);
         self.group = ToolGroup::default();
-        self.reword_debt = self.last_word.take();
+        self.reword_debt = std::mem::take(&mut self.last_word);
         any
     }
 
@@ -11474,7 +11474,7 @@ impl Shell {
     /// Closes the group call `id` does not go in: one with a line written
     /// under it, which the call came after.
     fn make_room_for_a_call(&mut self, id: &str) {
-        self.last_word = None;
+        self.last_word.clear();
         if !self.trailer.is_empty() && !self.group.holds(id) {
             self.close_group();
         }
@@ -13218,14 +13218,14 @@ impl Shell {
         u16::try_from(self.transcript.open_rows()).unwrap_or(u16::MAX)
     }
 
-    /// The row the turn's end gives more to say ([`Self::reword_debt`]), as
-    /// it is and as it will be, once everything above it has been written.
-    pub(crate) fn owes_reword(&self) -> Option<(Redraw, Redraw)> {
-        self.reword_debt.clone()
+    /// The rows the turn's end gives more to say ([`Self::reword_debt`]), each
+    /// as it is and as it will be.
+    pub(crate) fn owes_reword(&self) -> &[(Redraw, Redraw)] {
+        &self.reword_debt
     }
 
     pub(crate) fn reworded(&mut self) {
-        self.reword_debt = None;
+        self.reword_debt.clear();
     }
 
     /// Records a collapse that landed, or that had nothing knowable to do:
@@ -13258,7 +13258,7 @@ impl Shell {
         self.render.request(Reason::ExternalDamage);
         self.retint_debt = false;
         self.collapse_debt = false;
-        self.reword_debt = None;
+        self.reword_debt.clear();
         self.damage_untold = true;
     }
 
@@ -18667,7 +18667,7 @@ impl Shell {
         // which is where the band is told.
         self.retint_debt = false;
         self.collapse_debt = false;
-        self.reword_debt = None;
+        self.reword_debt.clear();
         self.damage_untold = true;
         Resize::Repaint(geometry)
     }
@@ -35925,12 +35925,14 @@ mod tests {
         // The live rows were written before the turn was known to end on the
         // failure, which the screen is told apart from them.
         let mut live_rows = live.painted_document();
-        let (from, to) = live.owes_reword().expect("the failed read's reason");
-        let failed = live_rows
-            .iter_mut()
-            .find(|row| row.as_str() == from.drawn(Mode::Dark))
-            .expect("the failed read's row");
-        *failed = to.drawn(Mode::Dark).to_string();
+        assert!(!live.owes_reword().is_empty(), "the failed read's reason");
+        for (from, to) in live.owes_reword() {
+            let row = live_rows
+                .iter_mut()
+                .find(|row| row.as_str() == from.drawn(Mode::Dark))
+                .expect("a row of the group");
+            *row = to.drawn(Mode::Dark).to_string();
+        }
 
         // Replayed: the same turn as the log keeps it.
         let mut steps = vec![TurnStep::Assistant {
@@ -36783,7 +36785,12 @@ mod tests {
         let mut resumed = shell(40, 300);
         resumed.hydrate(bridge::inert_hydration(state), false);
         let document = uncoloured_rows(&resumed.painted_document());
-        assert!(document.contains(&row), "{document:#?}");
+        // The group's row has the reason as far as its first line's bound.
+        assert!(
+            document.iter().any(|line| line
+                .starts_with("\u{25cf} Couldn't read gone.txt \u{b7} Path not found: aaa")),
+            "{document:#?}"
+        );
         resumed.route_bytes(b"\x0f");
         let full = uncoloured_rows(&resumed.screen_rows());
         assert!(
@@ -36960,15 +36967,17 @@ mod tests {
             .nth(1)
             .expect("the prompt is recorded");
         assert!(!held.contains("Cancelled"), "{full}");
-        // The mark in the warning colour and closed before the space, the
-        // word in the hint colour (`lifecycleTerminalLine`, unmarked).
+        // The mark in the warning colour, the word in the hint colour, and
+        // what was stopped in the tool grey.
         assert_eq!(
-            rows[4],
+            rows[6],
             format!(
-                "{}\u{25aa}{} {}Cancelled{} \u{b7} What can xfx do differently?",
+                "{}\u{25aa}{}{} Cancelled{} {}d.txt{} \u{b7} What can xfx do differently?",
                 PALETTE.warning(),
                 PALETTE.reset(),
                 PALETTE.hint(),
+                PALETTE.reset(),
+                PALETTE.tool_output(),
                 PALETTE.reset()
             )
         );
@@ -40587,9 +40596,11 @@ mod tests {
         ));
         assert_eq!(shell.written(), ["\u{25cf} Editing a.txt", ""]);
         shell.apply(UiEvent::Approval(question(asked())));
+        let appends = shell.take_pending();
+        assert_eq!(appends.len(), 1, "{appends:?}");
         assert_eq!(
-            shell.written(),
-            ["", ""],
+            (appends[0].rows.concat().as_str(), appends[0].release),
+            ("", 2),
             "a change under review was left on the screen"
         );
         shell.route_bytes(b"1");
@@ -52903,8 +52914,7 @@ mod tests {
             .iter()
             .position(|row| row == "\u{25cf} Exited 3 echo boom; exit 3")
             .unwrap_or_else(|| panic!("no row for the call: {screen:?}"));
-        assert!(screen[at - 1].ends_with(" Tool"), "{screen:?}");
-        assert!(screen[at - 2].ends_with(" UTC \u{b7} Tool"), "{screen:?}");
+        assert!(screen[at - 1].ends_with(" UTC \u{b7} Tool"), "{screen:?}");
         // The command is on the row and `exec` is the only action there is,
         // so neither argument is listed again.
         assert_eq!(

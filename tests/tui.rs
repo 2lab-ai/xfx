@@ -911,11 +911,11 @@ fn the_session_reports_its_status_between_frames_and_clears_it_on_the_way_out() 
         .collect();
     assert_eq!(reports, [STATUS_IDLE, STATUS_WORKING, STATUS_DONE]);
     // And the keystroke's `working` after the frame that shows what the key
-    // did -- the prompt's `Thinking` -- as upstream reports a key's work on
+    // did -- the prompt's `Working` -- as upstream reports a key's work on
     // the pass after the one that handled it (`osc/w02-done`).
-    let thinking = text.find("Thinking");
+    let working = text.find("Working");
     assert!(
-        thinking.is_some() && thinking < text.find(STATUS_WORKING),
+        working.is_some() && working < text.find(STATUS_WORKING),
         "the keystroke's working went ahead of the frame that shows it: {text:?}"
     );
     // Between frames: never inside an update a frame opened.
@@ -5104,7 +5104,7 @@ fn a_running_turn_says_what_it_is_doing_on_the_row_above_the_composer() {
         "a completed frame carrying the activity row and the composer below it",
         |text| {
             last_frame(text).is_some_and(|frame| {
-                frame.contains(";1H\u{1b}[38;5;252m\u{2022} Thinking")
+                frame.contains(";1H\u{1b}[38;5;252m\u{2022} Working")
                     && frame.contains("\u{1b}[38;5;255m\u{2503}")
             })
         },
@@ -5120,7 +5120,7 @@ fn a_running_turn_says_what_it_is_doing_on_the_row_above_the_composer() {
     // the first dash, whatever byte carried the transition there.
     let frame = last_frame(&activated).expect("a completed frame carrying the activity row");
     assert!(
-        frame.contains(";1H\u{1b}[38;5;252m\u{2022} Thinking"),
+        frame.contains(";1H\u{1b}[38;5;252m\u{2022} Working"),
         "the completed frame lost the activity row's own literal foreground: {frame:?}"
     );
     assert!(
@@ -5167,12 +5167,12 @@ fn the_activity_rows_literal_foreground_is_the_light_palettes_too_on_a_real_term
         "a completed frame carrying the activity row in the light palette",
         |text| {
             last_frame(text)
-                .is_some_and(|frame| frame.contains(";1H\u{1b}[38;5;238m\u{2022} Thinking"))
+                .is_some_and(|frame| frame.contains(";1H\u{1b}[38;5;238m\u{2022} Working"))
         },
     );
     let frame = last_frame(&activated).expect("a completed frame carrying the activity row");
     assert!(
-        frame.contains(";1H\u{1b}[38;5;238m\u{2022} Thinking"),
+        frame.contains(";1H\u{1b}[38;5;238m\u{2022} Working"),
         "the completed frame lost the activity row's own literal foreground: {frame:?}"
     );
 
@@ -5615,7 +5615,7 @@ fn a_command_that_outlasts_its_turn_is_on_the_screen_and_ends_with_the_session()
             &session,
             (24, 100),
             &[
-                "\u{2514} Still running sleep 60 & echo $! > it.pid; wait",
+                "\u{25cf} Still running sleep, echo, wait",
                 "still running: sleep 60 & echo $! > it.pid; wait (",
                 "\u{b7} it ends with this session",
                 "running sleep 60 & echo",
@@ -5723,7 +5723,10 @@ fn escape_twice_stops_a_running_command_and_its_group_at_once_as_upstreams_does(
     on_screen(
         &session,
         (24, 80),
-        &["\u{2514} Cancelled sleep 30", "\u{25aa} Cancelled sleep 30"],
+        &[
+            "\u{25cf} Cancelled sleep 30",
+            "\u{25aa} Cancelled \u{b7} What can",
+        ],
         &["Running sleep"],
     );
 
@@ -7868,9 +7871,8 @@ fn a_refusal_in_the_band_leaves_the_file_alone() {
     );
     // The refusal reached the user as well, on a row of its own: a denial
     // nobody can see is the same as no denial at all. Said as upstream's tool
-    // group says it -- the call's row and the header's count
-    // (`fx-approvals-cc-40x120-after-cc`: `└ Denied file`, `· 1 denied`).
-    let text = session.wait_for("Denied file");
+    // group says it -- the call's row and the header's count.
+    let text = session.wait_for("Denied notes.txt");
     assert!(
         text.contains("1 denied"),
         "the turn was told no and the header did not count it: {text:?}"
@@ -7950,7 +7952,7 @@ fn the_thinking_clock_is_frozen_while_the_panel_is_up() {
     session.type_bytes(b"edit the notes\r");
     // Without the row, its absence below would prove nothing.
     session.wait_until("the turn's row while its first request is held", |text| {
-        thinking_row(text)
+        working_row(text)
     });
     release.store(true, std::sync::atomic::Ordering::SeqCst);
     let shown = session.wait_for(PERMISSION_TITLE);
@@ -7973,7 +7975,7 @@ fn the_thinking_clock_is_frozen_while_the_panel_is_up() {
     // ` <label> (`), because the document may say the same words -- a tool
     // line reads `Running sleep 30`.
     let screen = Screen::painted(&text, 24, 80).expect("a complete frame");
-    for label in ["Thinking", "Running", "Generating"] {
+    for label in ["Working", "Thinking", "Running", "Generating"] {
         assert!(
             !beside.contains(label),
             "a turn row was painted beside the question: {beside:?}"
@@ -8023,7 +8025,7 @@ fn ctrl_c_at_a_question_denies_only_the_call_and_the_turn_goes_on() {
     // The refusal is the call's own row in the tool group, as upstream draws
     // a call the user refused.
     assert!(
-        session.text().contains("\u{2514} Denied file"),
+        session.text().contains("Denied notes.txt"),
         "the refusal never reached the user: {:?}",
         session.text()
     );
@@ -9150,11 +9152,11 @@ fn an_ordinary_exit_leaves_no_independent_diagnostic_behind() {
     );
 }
 
-/// Whether the turn's row has said `Thinking (<seconds>s)` -- the row's own
+/// Whether the turn's row has said `Working (<seconds>s)` -- the row's own
 /// text (`src/tui/activity.rs`'s `marked_row`), whole, so neither half can be
 /// satisfied by something else on the terminal.
-fn thinking_row(text: &str) -> bool {
-    const LABEL: &str = " Thinking (";
+fn working_row(text: &str) -> bool {
+    const LABEL: &str = " Working (";
     text.match_indices(LABEL).any(|(at, _)| {
         let rest = &text[at + LABEL.len()..];
         let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
@@ -15929,7 +15931,7 @@ fn a_dollar_token_sends_upstreams_catalog_and_the_skills_whole_instructions() {
         &[
             "\u{2503} demo run it",
             "» 1 requested skill loaded",
-            "\u{2514} Loaded skill demo",
+            "\u{25cf} Read skill demo",
             "Used the skill.",
         ],
         &[],
