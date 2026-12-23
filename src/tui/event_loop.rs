@@ -1185,7 +1185,7 @@ fn commit_frame_led(
     // ([`super::resized`]): above the exits for the reason the theme query is,
     // and disposed of as it is, but for a prefix, which is asked again.
     if !band.on_alternate() && shell.asks_where_the_cursor_is(now) {
-        let query = super::probe::QUERY.as_bytes();
+        let query = super::resized::QUERY.as_bytes();
         if let Err(emit) = check_cursor_query(query)
             .map_err(Emit::rejected)
             .and_then(|()| out.emit(query))
@@ -1783,7 +1783,10 @@ fn check_cursor_query(bytes: &[u8]) -> io::Result<()> {
         &super::check::TerminalModel::seed_modes(1, 1, super::check::ModeSet::fresh(), 0, plane),
         bytes,
         &super::check::Declared::new(
-            super::check::Intent::Queries(&[super::check::QueryId::CursorPosition]),
+            super::check::Intent::Queries(&[
+                super::check::QueryId::ScreenSize,
+                super::check::QueryId::CursorPosition,
+            ]),
             super::check::Footprint::none(plane),
         ),
     )?;
@@ -10546,11 +10549,13 @@ mod tests {
             self.cols = cols;
         }
 
-        /// Answers the question where the cursor is, if `written` ends on it.
+        /// Answers how large it is and where its cursor is, if `written` ends
+        /// on that question.
         fn say_where(&self, shell: &mut Fixture, written: &[u8]) {
-            if written.ends_with(b"\x1b[6n") {
-                let (row, col) = (self.row + 1, self.col + 1);
-                shell.route_bytes(format!("\x1b[{row};{col}R").as_bytes());
+            if written.ends_with(super::super::resized::QUERY.as_bytes()) {
+                let (rows, cols, row, col) = (self.rows, self.cols, self.row + 1, self.col + 1);
+                let said = format!("\x1b[8;{rows};{cols}t\x1b[{row};{col}R");
+                shell.route_bytes(said.as_bytes());
             }
         }
 
@@ -11219,6 +11224,11 @@ mod tests {
         /// when it is asked.
         fn resize(&mut self, rows: u16, cols: u16) {
             self.terminal.resize(rows, cols);
+            self.is_told(rows, cols);
+        }
+
+        /// The session's half of [`Self::resize`].
+        fn is_told(&mut self, rows: u16, cols: u16) {
             adopt_resize(&mut self.shell, &mut self.band, || (rows, cols));
             self.answer();
             self.frame();
@@ -11387,7 +11397,44 @@ mod tests {
         adopt_resize(&mut it.shell, &mut it.band, || (24, 80));
         it.answer();
         it.frame();
-        assert_eq!(it.out.written[quiet..], *b"\x1b[6n");
+        assert_eq!(it.out.written[quiet..], *b"\x1b[18t\x1b[6n");
+    }
+
+    #[test]
+    fn a_size_the_terminal_has_left_already_is_not_written_for() {
+        // tmux takes a second size at once and says so a quarter of a second
+        // later: the session is told of the first with the screen on the next.
+        for (rows, cols) in [(14, 80), (20, 80), (30, 80), (24, 60)] {
+            let mut it = Streamed::new(24, 80);
+            it.shell.says_cursor = true;
+            it.stream(&numbered(20), usize::MAX);
+            it.shell.apply(UiEvent::TurnEnded { failure: None });
+            it.frame();
+            let before = it.screen();
+            it.terminal.resize(rows, cols);
+            it.terminal.resize(24, 80);
+            let quiet = it.out.written.len();
+            it.is_told(rows, cols);
+            assert_eq!(
+                it.out.written[quiet..],
+                *b"\x1b[18t\x1b[6n",
+                "{rows}x{cols}"
+            );
+            it.is_told(24, 80);
+            assert_eq!(it.screen(), before, "{rows}x{cols}");
+            let (lost, _) = lost_and_twice(&it.terminal, 20);
+            assert_eq!(lost, [0; 0], "{rows}x{cols}");
+        }
+        // One that is never told of it is held no longer than a while.
+        let mut it = Streamed::new(24, 80);
+        it.shell.says_cursor = true;
+        it.stream(&numbered(20), usize::MAX);
+        it.terminal.resize(30, 80);
+        it.is_told(20, 80);
+        let quiet = it.out.written.len();
+        it.now += Duration::from_secs(3600);
+        it.frame();
+        assert!(it.out.written.len() > quiet + 100);
     }
 
     #[test]
@@ -11399,7 +11446,11 @@ mod tests {
         adopt_resize(&mut it.shell, &mut it.band, || (30, 60));
         let asked = it.out.written.len();
         it.frame();
-        assert_eq!(it.out.written[asked..], *b"\x1b[6n", "written blind");
+        assert_eq!(
+            it.out.written[asked..],
+            *b"\x1b[18t\x1b[6n",
+            "written blind"
+        );
         // The question was written on the process's own clock.
         it.now += Duration::from_secs(3600);
         it.frame();
@@ -11414,7 +11465,7 @@ mod tests {
         it.terminal.resize(30, 60);
         adopt_resize(&mut it.shell, &mut it.band, || (30, 60));
         it.frame();
-        assert_eq!(it.out.written[quiet..], *b"\x1b[6n");
+        assert_eq!(it.out.written[quiet..], *b"\x1b[18t\x1b[6n");
     }
 
     #[test]

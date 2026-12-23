@@ -10,6 +10,11 @@
 //! `src/ui/resize_runtime.zig:513@v0.0.21`): the band's own rows are known, and
 //! every row over them is the document's or the scrollback's.
 //!
+//! And how large it is (`CSI 18t`), for the size a session is told can be one
+//! the terminal has left already: tmux has a new size at once, and says so to
+//! the program in it up to a quarter of a second later. Rows for the size
+//! before would be written over ones that came back out of the scrollback.
+//!
 //! A terminal that did not answer at launch is not asked, one that takes longer
 //! than [`WAIT`] is not waited for, and one that never answered is not asked
 //! again. Then every row that was on the old
@@ -20,7 +25,19 @@ use std::time::{Duration, Instant};
 use super::frame::Left;
 use super::transcript::Held;
 
-/// How long an answer is waited for, with nothing written meanwhile.
+/// What the terminal is asked: how large its screen is, which not every one
+/// says, and where its cursor is, which ends the answer.
+pub(crate) const QUERY: &str = "\x1b[18t\x1b[6n";
+
+/// What it says, rows before columns and both counted from one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Said {
+    pub(crate) cursor: (u16, u16),
+    pub(crate) screen: Option<(u16, u16)>,
+}
+
+/// How long an answer is waited for, with nothing written meanwhile, and how
+/// much longer the size it says for the session to be told of.
 const WAIT: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +45,8 @@ enum Cursor {
     /// To be asked.
     Ask,
     Asked(Instant),
+    /// It is on a screen of a size the session is still to be told of.
+    Behind(Instant),
     /// The row it is on, when the terminal said.
     Told(Option<u16>),
 }
@@ -101,7 +120,14 @@ impl Resized {
 
     /// Whether the terminal has been waited for long enough by `now`.
     pub(crate) fn over(&self, now: Instant) -> bool {
-        matches!(self.cursor, Cursor::Asked(until) if now >= until)
+        matches!(self.cursor, Cursor::Asked(until) | Cursor::Behind(until) if now >= until)
+    }
+
+    /// The terminal said a size that is not the session's.
+    pub(crate) fn behind(&mut self) {
+        if let Cursor::Asked(until) = self.cursor {
+            self.cursor = Cursor::Behind(until + WAIT);
+        }
     }
 
     /// Whether what the terminal says -- where its cursor is, or nothing in

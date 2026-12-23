@@ -124,7 +124,7 @@ use super::provider_picker::{self, ProviderPicker};
 use super::question::{self, QuestionPanel, QuestionRequest};
 use super::recall::Recall;
 use super::render_request::{Reason, RenderRequest};
-use super::resized::Resized;
+use super::resized::{Resized, Said};
 use super::retry;
 use super::router::{self, CommandHandlers};
 use super::rule_confirm::RuleConfirm;
@@ -13782,8 +13782,8 @@ impl Shell {
                 self.retint(mode);
                 continue;
             }
-            if let Input::Cursor(row, column) = event {
-                self.cursor_told(Some((row, column)));
+            if let Input::Cursor(said) = event {
+                self.cursor_told(Some(said));
                 continue;
             }
             // **Before the focus, as upstream disarms before it routes**
@@ -18954,7 +18954,7 @@ impl Shell {
 
     /// Takes where the terminal says its cursor is, or that it has not said in
     /// time.
-    fn cursor_told(&mut self, cursor: Option<(u16, u16)>) {
+    fn cursor_told(&mut self, said: Option<Said>) {
         // Not of the size it has now: it is asked again.
         if self.render.resize_pending() {
             return;
@@ -18962,6 +18962,13 @@ impl Shell {
         let Some(mut resized) = self.resized.take().filter(Resized::waits) else {
             return;
         };
+        if said.and_then(|said| said.screen).unwrap_or(self.screen) != self.screen {
+            // The session has not been told of that size, and will be.
+            resized.behind();
+            self.resized = Some(resized);
+            return;
+        }
+        let cursor = said.map(|said| said.cursor);
         if resized.untouched(cursor) {
             return;
         }

@@ -281,6 +281,8 @@
 
 use std::time::{Duration, Instant};
 
+use super::resized::Said;
+
 /// What a keystroke means to the composer and the session.
 ///
 /// One flat vocabulary rather than a key plus modifiers: the decoder is the
@@ -613,9 +615,9 @@ pub(crate) enum Input {
     /// everything they do not bind, which is precisely where a live theme
     /// change would stop working.
     Report(super::theme::Mode),
-    /// The terminal saying where its cursor is, the row and the column counted
-    /// from one, once it was asked ([`Decoder::expect_cursor`]).
-    Cursor(u16, u16),
+    /// The terminal saying where its cursor is, once it was asked
+    /// ([`Decoder::expect_cursor`]).
+    Cursor(super::resized::Said),
 }
 
 /// A terminal key before its built-in binding is applied. A printable key is
@@ -940,11 +942,22 @@ pub(crate) struct Decoder {
     /// How many times the terminal was asked where its cursor is and has not
     /// said ([`Self::expect_cursor`]).
     cursor_asked: usize,
+    /// The rows and columns it says its screen has, which it says first.
+    screen: Option<(u16, u16)>,
 }
 
 /// `<row> ; <column>`, both from one, and nothing else.
 fn cursor_report(params: &[u8]) -> Option<(u16, u16)> {
-    let (row, column) = std::str::from_utf8(params).ok()?.split_once(';')?;
+    pair(std::str::from_utf8(params).ok()?)
+}
+
+/// `8 ; <rows> ; <columns>`, what `CSI 18 t` is answered with.
+fn screen_report(params: &[u8]) -> Option<(u16, u16)> {
+    pair(std::str::from_utf8(params).ok()?.strip_prefix("8;")?)
+}
+
+fn pair(params: &str) -> Option<(u16, u16)> {
+    let (row, column) = params.split_once(';')?;
     let place = |digits: &str| {
         let plain = digits.bytes().all(|byte| byte.is_ascii_digit());
         digits.parse().ok().filter(|at: &u16| plain && *at > 0)
@@ -1009,6 +1022,7 @@ impl Decoder {
             dropping_paste: false,
             following: 0,
             cursor_asked: 0,
+            screen: None,
         }
     }
 
@@ -1632,16 +1646,22 @@ impl Decoder {
                 // Only once it was asked: the same bytes are F3 with a
                 // modifier, on the first row.
                 if byte == b'R' && self.cursor_asked > 0 {
-                    if let Some((row, column)) = cursor_report(&self.params) {
+                    if let Some(cursor) = cursor_report(&self.params) {
                         if meta {
                             out.push(Input::Action(Action::Escape));
                         }
                         self.cursor_asked -= 1;
+                        let screen = self.screen.take();
                         out.push(match self.cursor_asked {
-                            0 => Input::Cursor(row, column),
+                            0 => Input::Cursor(Said { cursor, screen }),
                             _ => Input::Action(Action::Ignore),
                         });
                         return;
+                    }
+                }
+                if byte == b't' && self.cursor_asked > 0 {
+                    if let Some(screen) = screen_report(&self.params) {
+                        self.screen = Some(screen);
                     }
                 }
                 let input = csi(&self.params, byte, meta, &mut self.chord);
@@ -6824,10 +6844,16 @@ mod tests {
             }
             out
         };
+        let said = |row, column, screen| {
+            Input::Cursor(Said {
+                cursor: (row, column),
+                screen,
+            })
+        };
         decoder.expect_cursor();
         assert_eq!(
             read(&mut decoder, b"a\x1b[12;40Rb"),
-            [Input::Text('a'), Input::Cursor(12, 40), Input::Text('b')]
+            [Input::Text('a'), said(12, 40, None), Input::Text('b')]
         );
         assert!(!decoder.expects_cursor());
         assert_eq!(read(&mut decoder, b"\x1b[1;2R"), key);
@@ -6836,7 +6862,25 @@ mod tests {
         decoder.expect_cursor();
         assert_eq!(
             read(&mut decoder, b"\x1b[3;1R\x1b[4;1R"),
-            [Input::Action(Action::Ignore), Input::Cursor(4, 1)]
+            [Input::Action(Action::Ignore), said(4, 1, None)]
+        );
+        // A terminal that says how large it is says it first, of its own
+        // question.
+        decoder.expect_cursor();
+        decoder.expect_cursor();
+        let sized = read(
+            &mut decoder,
+            b"\x1b[8;20;80t\x1b[3;1R\x1b[8;30;100t\x1b[4;1R",
+        );
+        assert_eq!(sized.last(), Some(&said(4, 1, Some((30, 100)))));
+        assert!(sized[..sized.len() - 1]
+            .iter()
+            .all(|event| *event == Input::Action(Action::Ignore)));
+        decoder.expect_cursor();
+        decoder.expect_cursor();
+        assert_eq!(
+            read(&mut decoder, b"\x1b[8;20;80t\x1b[3;1R\x1b[4;1R").last(),
+            Some(&said(4, 1, None))
         );
         // What is no place on a screen is no answer.
         decoder.expect_cursor();
