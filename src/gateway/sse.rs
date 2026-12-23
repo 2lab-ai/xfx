@@ -436,7 +436,7 @@ impl SseReader {
                 on_reasoning_delta(event, deltas);
                 Ok(())
             }
-            "tool-call" => self.on_tool_call(event),
+            "tool-call" => self.on_tool_call(event, deltas),
             "error" => {
                 self.on_failure(event);
                 Ok(())
@@ -500,11 +500,16 @@ impl SseReader {
         if let Some(record) = self.streamed.iter_mut().find(|record| record.id == id) {
             record.arguments.push_str(delta);
             deltas.tool_input_delta(delta);
+            deltas.tool_input(&record.id, &record.name, &record.arguments);
         }
         Ok(())
     }
 
-    fn on_tool_call(&mut self, event: &Map<String, Value>) -> Result<(), SseError> {
+    fn on_tool_call(
+        &mut self,
+        event: &Map<String, Value>,
+        deltas: &mut dyn DeltaSink,
+    ) -> Result<(), SseError> {
         let Some(call_id) = string_field(event, "toolCallId") else {
             return Err(SseError::InvalidToolCall {
                 detail: "the tool call has no `toolCallId`".to_string(),
@@ -553,6 +558,7 @@ impl SseReader {
             },
         };
 
+        deltas.tool_call(call_id, &name, &input);
         self.tool_calls.push(ToolCall {
             id: call_id.to_string(),
             name,
@@ -1324,6 +1330,8 @@ mod tests {
         text: Vec<String>,
         reasoning: Vec<String>,
         tool_input: Vec<String>,
+        /// A call as far as it is written, and whole.
+        calls: Vec<String>,
     }
 
     impl DeltaSink for Streams {
@@ -1338,6 +1346,14 @@ mod tests {
 
         fn tool_input_delta(&mut self, text: &str) {
             self.tool_input.push(text.to_string());
+        }
+
+        fn tool_input(&mut self, id: &str, name: &str, so_far: &str) {
+            self.calls.push(format!("{id} {name} {so_far}"));
+        }
+
+        fn tool_call(&mut self, id: &str, name: &str, input: &serde_json::Value) {
+            self.calls.push(format!("{id} {name} = {input}"));
         }
     }
 
@@ -1371,6 +1387,14 @@ mod tests {
         assert!(completion.text.is_empty() && streams.text.is_empty());
         assert_eq!(streams.reasoning, ["let me look"]);
         assert_eq!(streams.tool_input, ["{\"path\":", "\"a.md\"}"]);
+        assert_eq!(
+            streams.calls,
+            [
+                r#"c1 read_file {"path":"#,
+                r#"c1 read_file {"path":"a.md"}"#,
+                r#"c1 read_file = {"path":"a.md"}"#,
+            ]
+        );
     }
 
     #[test]

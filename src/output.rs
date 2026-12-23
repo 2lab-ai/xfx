@@ -1303,6 +1303,9 @@ pub enum Event {
         /// The lines a file change added and removed. Not serialized either.
         #[serde(skip)]
         changes: Option<LineChanges>,
+        /// What else its row says. Nor is this.
+        #[serde(skip)]
+        end: crate::tools::row::End,
     },
     /// What the user said when they answered the approval one call needed.
     ///
@@ -1416,6 +1419,19 @@ pub trait EventSink {
     /// the turn produced is unchanged by whether anybody counted it.
     fn output_tokens(&mut self, progress: crate::agent::tokens::Progress) {
         let _ = progress;
+    }
+
+    /// The model has begun to reason, in an answer it has written nothing of
+    /// yet. A hook for the same reason as the others.
+    fn reasoning(&mut self) {}
+
+    /// The model has written the call `call_id`, or enough of a file change to
+    /// say which file, and it has not begun. It may never begin: an answer
+    /// that breaks off takes its calls with it. A hook for the same reason as
+    /// the others, and because a consumer of the event set is told of calls
+    /// that run ([`Event::ToolStart`]).
+    fn tool_written(&mut self, call_id: &str, shown: &Shown) {
+        let _ = (call_id, shown);
     }
 
     /// A sentence of xfx's about how the turn is going, beside the answer and
@@ -2626,6 +2642,7 @@ mod tests {
                 detail: "12 lines".to_string(),
                 outcome: Outcome::Finished,
                 changes: None,
+                end: Default::default(),
             },
             Event::Final {
                 output: "hi".to_string(),
@@ -2921,6 +2938,7 @@ mod tests {
                 detail: "wrote notes.md".to_string(),
                 outcome: Outcome::Finished,
                 changes: None,
+                end: Default::default(),
             },
             Event::ToolFeedback {
                 call_id: "c1".to_string(),
@@ -2993,6 +3011,7 @@ mod tests {
                 detail: "12 lines".to_string(),
                 outcome: Outcome::Finished,
                 changes: None,
+                end: Default::default(),
             },
             Event::AssistantDelta {
                 text: "done".to_string(),
@@ -3018,6 +3037,7 @@ mod tests {
             detail: "denied\n[tool] terminal ok".to_string(),
             outcome: Outcome::Finished,
             changes: None,
+            end: Default::default(),
         }]);
         assert_eq!(
             stderr,
@@ -3036,6 +3056,7 @@ mod tests {
             detail,
             outcome: Outcome::Finished,
             changes: None,
+            end: Default::default(),
         }]);
         assert!(
             stderr.len() < MAX_TOOL_NOTICE_DETAIL + 64,
@@ -3060,6 +3081,7 @@ mod tests {
                 detail: "no such file".to_string(),
                 outcome: Outcome::Finished,
                 changes: None,
+                end: Default::default(),
             },
         ]);
         assert_eq!(stdout, "");

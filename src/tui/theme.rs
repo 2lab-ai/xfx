@@ -383,26 +383,54 @@ pub(crate) enum DocumentRow {
 /// Shared, not copied: a row is handed from the group to the transcript, the
 /// append and the grid's two copies of the screen.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Redraw(std::sync::Arc<[String; 2]>);
+pub(crate) struct Redraw {
+    drawn: std::sync::Arc<[String; 2]>,
+    /// What the row is once the rows under it are collapsed away, for a
+    /// group's header, which then counts what they said.
+    folded: Option<std::sync::Arc<[String; 2]>>,
+}
 
 impl Redraw {
     /// The row drawn in the dark palette and in the light one.
     pub(crate) fn new(dark: String, light: String) -> Self {
-        Self(std::sync::Arc::new([dark, light]))
+        Self {
+            drawn: std::sync::Arc::new([dark, light]),
+            folded: None,
+        }
+    }
+
+    /// The same row, which is `folded` once the rows under it go.
+    pub(crate) fn folding_to(self, folded: Self) -> Self {
+        Self {
+            folded: Some(folded.drawn),
+            ..self
+        }
+    }
+
+    /// The row once the rows under it have gone, where that is another.
+    pub(crate) fn folded(&self) -> Option<Self> {
+        self.folded.as_ref().map(|drawn| Self {
+            drawn: std::sync::Arc::clone(drawn),
+            folded: None,
+        })
     }
 
     /// The row as it is drawn in `mode`.
     pub(crate) fn drawn(&self, mode: Mode) -> &str {
         match mode {
-            Mode::Dark => &self.0[0],
-            Mode::Light => &self.0[1],
+            Mode::Dark => &self.drawn[0],
+            Mode::Light => &self.drawn[1],
         }
     }
 
     /// Both drawings, each changed by `cut` -- cut to the width the row is
     /// written at (`super::transcript`'s `ellipsized`).
     pub(crate) fn map(&self, mut cut: impl FnMut(&str) -> String) -> Self {
-        Self::new(cut(&self.0[0]), cut(&self.0[1]))
+        let mut both = |drawn: &[String; 2]| std::sync::Arc::new([cut(&drawn[0]), cut(&drawn[1])]);
+        Self {
+            drawn: both(&self.drawn),
+            folded: self.folded.as_deref().map(both),
+        }
     }
 }
 
@@ -436,6 +464,12 @@ impl Palette {
     /// The hint row's own text (`statusline_style`).
     pub(crate) fn statusline(&self) -> &'static str {
         self.paint(STATUSLINE)
+    }
+
+    /// The mark of a call that did what it was asked, in the full transcript
+    /// (`system_notice_text_style`).
+    pub(crate) fn succeeded(&self) -> &'static str {
+        self.paint(NOTICE)
     }
 
     /// Secondary text: the welcome line's version, a turn's summary.

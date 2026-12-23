@@ -77,10 +77,11 @@ use super::deliver::{Counted, Emit, RawTty, Sink, Stalled};
 use super::frame::{
     Band, Built, Collapse, Recorded, Retint, BEGIN_FRAME, END_FRAME, END_FRAME_HIDDEN,
 };
+use super::layout::{self, Geometry};
 use super::render_request::Reason;
 use super::shell::{Resize, Shell};
 use super::signals::{self, Held, Wakeup};
-use super::transcript::Landed;
+use super::transcript::{Append, Landed};
 use super::worker::{self, Worker};
 
 /// The fixed tick. A turn that nothing woke still comes round this often, which
@@ -2415,6 +2416,100 @@ fn commit_recolour(
     Ok(true)
 }
 
+/// Writes one append under a document `document` rows tall, on a band solved
+/// as `geometry`, and answers how far down the screen the document reaches
+/// then.
+fn write_append(
+    band: &mut Band,
+    out: &mut impl Sink,
+    append: &Append,
+    geometry: &Geometry,
+    document: u32,
+) -> Result<u32, Emit> {
+    let before = geometry.floated(document);
+    let reached = document.saturating_add(u32::try_from(append.scroll).unwrap_or(u32::MAX));
+    let after = geometry.floated(reached);
+    let room = after.band_top().saturating_sub(before.band_top());
+    band.append_floating(
+        out,
+        append.scroll,
+        &append.rows,
+        Recorded {
+            kinds: &append.kinds,
+            redraws: &append.redraws,
+        },
+        &after,
+        room,
+    )?;
+    // **On the screen, not in the transcript.** Under a band that is already
+    // on the bottom row the rows past `room` scrolled the screen, and what
+    // they carried off the top is the terminal's scrollback now: the document
+    // ends on the row above the band, whatever the append's own count says.
+    // Counting those rows as still on it is how a band that later shrinks -- a
+    // question answered, a menu closed -- floats back down by them and leaves
+    // blank rows over the turn's own.
+    let reached = reached.min(u32::from(after.content_bottom));
+    if append.release == 0 {
+        return Ok(reached);
+    }
+    // A block that shrank wrote its old rows blank, and they are the band's
+    // again: the document ends above them.
+    let released = u16::try_from(append.release).unwrap_or(u16::MAX);
+    band.document_released(released);
+    Ok(reached.saturating_sub(u32::from(released)))
+}
+
+/// Writes the open block's next rewrite when it only gives rows back and the
+/// band is about to grow over the document: under a band of the smallest size,
+/// since the one on the screen still sits right below those rows. Anything
+/// else at the front of the queue is left for [`commit_document`]'s own turn.
+fn take_back_before_carry(
+    shell: &mut Shell,
+    band: &mut Band,
+    out: &mut impl Sink,
+) -> Result<(), Emit> {
+    if !band.owes_carry(&shell.geometry) {
+        return Ok(());
+    }
+    let document = shell.document_rows();
+    let Some(small) = layout::solve(shell.geometry.rows, shell.geometry.cols, 1)
+        .map(|small| small.floated(document))
+        .filter(|small| u32::from(small.band_top()) == document.saturating_add(1))
+    else {
+        return Ok(());
+    };
+    loop {
+        // Not asked about an operation that writes nothing, which is done.
+        let mut asked = false;
+        let mut reached = document;
+        let offered = shell.emit_document_front(|append| {
+            asked = true;
+            // As in the loop below, only while the screen holds every row.
+            let held = u32::try_from(append.release).is_ok_and(|rows| rows <= document);
+            if append.release == 0 || append.scroll > 0 || !held {
+                return Landed::None(None);
+            }
+            match write_append(band, out, append, &small, document) {
+                Ok(rows) => {
+                    reached = rows;
+                    Landed::All
+                }
+                Err(emit @ Emit::Partial { .. }) => Landed::Prefix(Some(emit)),
+                Err(emit) => Landed::None(Some(emit)),
+            }
+        });
+        match offered {
+            Some(Ok(())) if !asked => {}
+            Some(Ok(())) => {
+                shell.document_landed(reached);
+                return Ok(());
+            }
+            Some(Err(Some(emit))) => return Err(emit),
+            Some(Err(None)) | None => return Ok(()),
+        }
+    }
+}
+
 /// What the **document** is owed: the rows a growing band pushed up, and the
 /// appends the session has not written yet.
 ///
@@ -2441,7 +2536,8 @@ fn commit_document(
     // above: settled is paid, deferred stands and the tick goes on, refused is
     // still owed.
     if shell.owes_collapse() {
-        match band.collapse_groups(out, &shell.geometry, shell.open_document_rows()) {
+        let mode = shell.palette().mode;
+        match band.collapse_groups(out, &shell.geometry, mode, shell.open_document_rows()) {
             Ok(Collapse::Settled(rows)) => shell.document_collapsed(rows),
             Ok(Collapse::Deferred) => {}
             Err(emit) => {
@@ -2451,6 +2547,15 @@ fn commit_document(
                 }
             }
         }
+    }
+    // Rows the open block gives back go before the carry: a review that opens
+    // takes the row its change had in the tool group, and only then scrolls
+    // the document for what it still needs.
+    if let Err(emit) = take_back_before_carry(shell, band, out) {
+        return match disposed(emit, failures, now) {
+            Some(fatal) => Err(fatal),
+            None => Ok(false),
+        };
     }
     match band.carry_document(out, &shell.geometry) {
         Ok(carried) => shell.document_carried(carried),
@@ -2501,38 +2606,9 @@ fn commit_document(
         if append.takes_back() && u32::try_from(append.release).is_ok_and(|rows| rows > document) {
             return Landed::Kept;
         }
-        let before = geometry.floated(document);
-        let reached = document.saturating_add(u32::try_from(append.scroll).unwrap_or(u32::MAX));
-        let after = geometry.floated(reached);
-        let room = after.band_top().saturating_sub(before.band_top());
-        match band.append_floating(
-            out,
-            append.scroll,
-            &append.rows,
-            Recorded {
-                kinds: &append.kinds,
-                redraws: &append.redraws,
-            },
-            &after,
-            room,
-        ) {
-            Ok(()) => {
-                // **On the screen, not in the transcript.** Under a band that
-                // is already on the bottom row the rows past `room` scrolled
-                // the screen, and what they carried off the top is the
-                // terminal's scrollback now: the document ends on the row
-                // above the band, whatever the append's own count says.
-                // Counting those rows as still on it is how a band that later
-                // shrinks -- a question answered, a menu closed -- floats back
-                // down by them and leaves blank rows over the turn's own.
-                document = reached.min(u32::from(after.content_bottom));
-                // A block that shrank wrote its old rows blank, and they are
-                // the band's again: the document ends above them.
-                if append.release > 0 {
-                    let released = u16::try_from(append.release).unwrap_or(u16::MAX);
-                    document = document.saturating_sub(u32::from(released));
-                    band.document_released(released);
-                }
+        match write_append(band, out, append, &geometry, document) {
+            Ok(reached) => {
+                document = reached;
                 Landed::All
             }
             Err(emit) => {
@@ -2553,6 +2629,22 @@ fn commit_document(
         }
     }
     shell.document_landed(document);
+    // Rows above that have more to say now that their turn is over. After the
+    // appends, which may be what puts it on the screen; under the rules of the
+    // collapse above.
+    if !shell.owes_reword().is_empty() {
+        let mode = shell.palette().mode;
+        match band.reword_rows(out, shell.owes_reword(), mode, &geometry) {
+            Ok(true) => shell.reworded(),
+            Ok(false) => {}
+            Err(emit) => {
+                return match disposed(emit, failures, now) {
+                    Some(fatal) => Err(fatal),
+                    None => Ok(false),
+                }
+            }
+        }
+    }
     // **A scroll is a reason for a frame.** The rows that just landed moved the
     // band's own out from under the coordinates the last frame put them at, so
     // the band is a row above where it belongs until one repaints it. Nothing
@@ -4429,7 +4521,8 @@ mod tests {
     #[test]
     fn every_rewrite_of_a_tool_group_lands_in_the_update_that_paints_the_band_under_it() {
         // The group is the document block written more than once: each call
-        // that starts or ends rewrites its rows where they stand.
+        // that starts rewrites its rows where they stand, and what it came to
+        // changes nothing on a row of reads.
         let mut shell = floating();
         let mut band = Band::new();
         shell.start_turn();
@@ -4440,11 +4533,11 @@ mod tests {
             let path = format!("file-{call}.txt");
             for event in a_call(&format!("call-{call}"), &path) {
                 shell.apply(event);
-                assert!(shell.owes_document(), "call {call} changed nothing");
-                let vectors = vectors_of(&mut shell, &mut band);
-                assert_eq!(vectors.len(), 1, "call {call}: {vectors:?}");
-                one_update(&vectors[0], &path, shell.geometry.band_top());
             }
+            assert!(shell.owes_document(), "call {call} changed nothing");
+            let vectors = vectors_of(&mut shell, &mut band);
+            assert_eq!(vectors.len(), 1, "call {call}: {vectors:?}");
+            one_update(&vectors[0], &path, shell.geometry.band_top());
         }
     }
 
@@ -4629,6 +4722,7 @@ mod tests {
                 detail: String::new(),
                 outcome: crate::tools::Outcome::Finished,
                 changes: None,
+                file: None,
             },
         ]
     }
@@ -4651,19 +4745,17 @@ mod tests {
             shell.flush_paced();
             let _ = committed(&mut shell, &mut band);
             for call in 0..calls {
-                for event in a_call(&format!("call-{call}"), &format!("file-{call}.txt")) {
-                    shell.apply(event);
-                    // Every event of a call changes the block, so each one is
-                    // a write this tick has to make -- not a no-op that would
-                    // pass for the wrong reason.
-                    assert!(shell.owes_document(), "call {call} changed nothing");
-                    let written = committed(&mut shell, &mut band);
-                    assert!(
-                        !shell.owes_document(),
-                        "a rewrite of the group was refused at call {call} \
-                         (floating: {floating_band}): {written:?}"
-                    );
-                }
+                // One that failed keeps a row of its own, so the group grows
+                // by a row each time -- a write this tick has to make, not a
+                // no-op that would pass for the wrong reason.
+                a_command_failed(&mut shell, &format!("call-{call}"), &format!("make {call}"));
+                assert!(shell.owes_document(), "call {call} changed nothing");
+                let written = committed(&mut shell, &mut band);
+                assert!(
+                    !shell.owes_document(),
+                    "a rewrite of the group was refused at call {call} \
+                     (floating: {floating_band}): {written:?}"
+                );
             }
             shell.apply(UiEvent::Delta("Done.".to_string()));
             shell.apply(UiEvent::TurnEnded { failure: None });
@@ -4697,12 +4789,13 @@ mod tests {
         {
             shell.apply(event);
         }
+        a_command_ran(&mut shell, "call-3", "ls");
         shell.apply(UiEvent::Delta("Read both.\n".to_string()));
         shell.apply(UiEvent::TurnEnded { failure: None });
         shell.flush_paced();
         shell.settle_band(now);
         let painted = committed(&mut shell, &mut band);
-        assert!(painted.contains("Read b.txt"), "{painted:?}");
+        assert!(painted.contains("Read a.txt, b.txt"), "{painted:?}");
         let before = shell.document_rows();
 
         shell.route_bytes(b"/settings\r");
@@ -4761,9 +4854,10 @@ mod tests {
         {
             shell.apply(event);
         }
+        a_command_ran(&mut shell, "call-3", "ls");
         shell.settle_band(now);
         committed(&mut shell, &mut band);
-        // The header, two calls and the group's blank row end the document.
+        // The header, two rows and the group's blank row end the document.
         let header = u16::try_from(shell.document_rows()).expect("a short document") - 3;
         let before = shell.document_rows();
 
@@ -4916,7 +5010,7 @@ mod tests {
         let written = committed(&mut shell, &mut band);
         let (document, _) = parts(&written, &band);
         assert!(
-            document.contains("1 tool call"),
+            document.contains("Reading notes.txt"),
             "the group was not written before the band: {written:?}"
         );
         // An append writes each row on the row above the band and scrolls the
@@ -6806,6 +6900,7 @@ mod tests {
                         detail: String::new(),
                         outcome: crate::tools::Outcome::Finished,
                         changes: None,
+                        file: None,
                     },
                 ] {
                     shell.apply(event.made_inert());
@@ -6880,6 +6975,7 @@ mod tests {
                     detail: String::new(),
                     outcome: crate::tools::Outcome::Finished,
                     changes: None,
+                    file: None,
                 }
                 .made_inert(),
             );
@@ -6915,7 +7011,7 @@ mod tests {
             tool: "terminal".to_string(),
             shown: crate::tools::terminal::TERMINAL.shown(&serde_json::json!({
                 "action": "exec",
-                "command": "echo \"hi\" 42 | grep hi # note",
+                "command": "echo \"hi\" 42 # note",
             })),
         });
         shell.apply(UiEvent::ToolResult {
@@ -6925,6 +7021,7 @@ mod tests {
             detail: String::new(),
             outcome: crate::tools::Outcome::Exited(0),
             changes: None,
+            file: None,
         });
         shell.apply(UiEvent::Delta("Done with it.\n".to_string()));
         shell.apply(UiEvent::TurnEnded { failure: None });
@@ -6950,13 +7047,13 @@ mod tests {
         a_turn_under_way(&mut shell, &mut band, &mut out, &mut failures, now);
         a_command_then_an_answer(&mut shell);
         let landed = tick(&mut shell, &mut band, &mut out, &mut failures, now);
-        assert_eq!(fg_of(&landed, "\u{2514} Ran "), Some(245), "{landed:?}");
+        assert_eq!(fg_of(&landed, "Ran "), Some(245), "{landed:?}");
         assert_eq!(fg_of(&landed, "\"hi"), Some(250), "{landed:?}");
         assert_eq!(fg_of(&landed, "# note"), Some(245), "{landed:?}");
 
         shell.route_bytes(WENT_LIGHT);
         let light = tick(&mut shell, &mut band, &mut out, &mut failures, now);
-        assert_eq!(fg_of(&light, "\u{2514} Ran "), Some(241), "{light:?}");
+        assert_eq!(fg_of(&light, "Ran "), Some(241), "{light:?}");
         assert_eq!(fg_of(&light, "\"hi"), Some(241), "{light:?}");
         assert_eq!(
             fg_of(&light, "# note"),
@@ -6967,7 +7064,7 @@ mod tests {
 
         shell.route_bytes(WENT_DARK);
         let back = tick(&mut shell, &mut band, &mut out, &mut failures, now);
-        assert_eq!(fg_of(&back, "\u{2514} Ran "), Some(245), "{back:?}");
+        assert_eq!(fg_of(&back, "Ran "), Some(245), "{back:?}");
         assert_eq!(
             fg_of(&back, "\"hi"),
             Some(250),
@@ -6975,6 +7072,155 @@ mod tests {
              not given the dark string grey upstream projects it in: {back:?}"
         );
         assert_eq!(fg_of(&back, "# note"), Some(245), "{back:?}");
+    }
+
+    #[test]
+    fn a_turns_last_failure_says_why_where_it_stands_once_the_turn_has_ended() {
+        // `fx-search-roots-40x120-live`: the reason is for the person once no
+        // other call followed, and by then the answer is under the row.
+        let fails = |id: &str, path: &str| {
+            let [start, _] = a_call(id, path);
+            [
+                start,
+                UiEvent::ToolResult {
+                    call_id: id.to_string(),
+                    tool: "read_file".to_string(),
+                    ok: false,
+                    detail: format!("Path not found: {path}"),
+                    outcome: crate::tools::Outcome::Finished,
+                    changes: None,
+                    file: None,
+                },
+            ]
+        };
+        let row = "\u{25cf} Couldn't read gone.txt";
+        for another_call in [false, true] {
+            let mut shell = shell();
+            let mut band = Band::new();
+            let mut failures = FrameFailures::default();
+            let mut out = screen();
+            let now = Instant::now();
+            a_turn_under_way(&mut shell, &mut band, &mut out, &mut failures, now);
+            for event in fails("1", "gone.txt") {
+                shell.apply(event);
+            }
+            shell.apply(UiEvent::Delta("It is not there.\n\n".to_string()));
+            shell.flush_paced();
+            tick(&mut shell, &mut band, &mut out, &mut failures, now);
+            assert_eq!(row_on_screen(&band, row).as_deref(), Some(row));
+            if another_call {
+                a_command_ran(&mut shell, "2", "ls");
+            }
+            shell.apply(UiEvent::TurnEnded { failure: None });
+            shell.flush_paced();
+            tick(&mut shell, &mut band, &mut out, &mut failures, now);
+            assert!(shell.owes_reword().is_empty(), "the row is still owed");
+            let wanted = match another_call {
+                true => row.to_string(),
+                false => format!("{row} \u{b7} Path not found: gone.txt"),
+            };
+            assert_eq!(row_on_screen(&band, row), Some(wanted));
+            // And it is a row like any other: a theme report draws it again.
+            if !another_call {
+                shell.route_bytes(WENT_LIGHT);
+                tick(&mut shell, &mut band, &mut out, &mut failures, now);
+                assert_eq!(on_screen(&band, row, "Path not found"), Some(247));
+            }
+        }
+    }
+
+    #[test]
+    fn a_review_takes_the_rows_its_changes_group_gave_up_before_it_scrolls_the_document() {
+        // `fx-toolgroup-24x120-edit-ask` and `-again-ask`: the change's own row
+        // goes when its review opens, and the group with it when it had no
+        // other, and the review ends on the screen's last row. Scrolled for
+        // the taller group, the document lost those rows and left them blank
+        // under the review.
+        for beside_a_read in [true, false] {
+            let mut shell = shell();
+            let mut band = Band::new();
+            let mut failures = FrameFailures::default();
+            let mut out = screen();
+            let now = Instant::now();
+            a_turn_under_way(&mut shell, &mut band, &mut out, &mut failures, now);
+            let text = "one\n\ntwo\n\nthree\n\nfour\n\n";
+            shell.apply(UiEvent::Delta(text.to_string()));
+            shell.flush_paced();
+            if beside_a_read {
+                for event in a_call("1", "a.txt") {
+                    shell.apply(event);
+                }
+            }
+            shell.apply(UiEvent::ToolWritten {
+                call_id: "2".to_string(),
+                shown: crate::tools::mutate::EDIT_FILE.shown(&serde_json::json!({
+                    "path": "notes.txt",
+                    "old_string": "a",
+                    "new_string": "b",
+                })),
+            });
+            tick(&mut shell, &mut band, &mut out, &mut failures, now);
+            let writing = match beside_a_read {
+                true => "\u{2514} Writing an edit for notes.txt",
+                false => "\u{25cf} Writing an edit for notes.txt",
+            };
+            assert!(row_on_screen(&band, writing).is_some());
+            shell.apply(asked_inline());
+            tick(&mut shell, &mut band, &mut out, &mut failures, now);
+            assert!(row_on_screen(&band, writing).is_none());
+            assert_eq!(
+                row_on_screen(&band, "\u{25cf} Read a.txt").is_some(),
+                beside_a_read
+            );
+            let grid = band.shadow();
+            let row = |line: u16| -> String {
+                (1..=grid.cols())
+                    .filter_map(|column| match grid.cell(line, column) {
+                        Some(super::super::grid::Cell::Lead { grapheme, .. }) => {
+                            Some(grapheme.clone())
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            };
+            let last = (1..=grid.rows()).rev().find(|&line| !row(line).is_empty());
+            assert_eq!(last, Some(grid.rows()), "beside a read: {beside_a_read}");
+            assert!(row(grid.rows()).contains("esc cancel"));
+        }
+    }
+
+    #[test]
+    fn collapsing_a_group_on_the_screen_gives_its_header_the_words_of_the_rows_it_lost() {
+        // `fx-settings-collapse-40x120-collapse-on`: `Read a.txt, b.txt` reads
+        // `Read files`.
+        let mut shell = shell_of(40, 120);
+        shell.document_landed(0);
+        let mut band = Band::new();
+        let now = Instant::now();
+        shell.route_bytes(b"look\r");
+        committed(&mut shell, &mut band);
+        shell.start_turn();
+        for event in a_call("call-1", "a.txt")
+            .into_iter()
+            .chain(a_call("call-2", "b.txt"))
+        {
+            shell.apply(event);
+        }
+        shell.apply(UiEvent::Delta("Read both.\n".to_string()));
+        shell.apply(UiEvent::TurnEnded { failure: None });
+        shell.flush_paced();
+        shell.settle_band(now);
+        committed(&mut shell, &mut band);
+        assert!(row_on_screen(&band, "\u{25cf} Read a.txt, b.txt").is_some());
+        shell.route_bytes(b"/settings\r");
+        committed(&mut shell, &mut band);
+        shell.route_bytes(b"\x1b[B\x1b[B\x1b[B\x1b[B\x1b[C");
+        committed(&mut shell, &mut band);
+        assert_eq!(
+            row_on_screen(&band, "\u{25cf} Read").as_deref(),
+            Some("\u{25cf} Read files")
+        );
+        assert!(!shell.owes_collapse());
     }
 
     #[test]
@@ -6993,13 +7239,13 @@ mod tests {
         tick(&mut shell, &mut band, &mut out, &mut failures, now);
         a_command_then_an_answer(&mut shell);
         let landed = tick(&mut shell, &mut band, &mut out, &mut failures, now);
-        assert_eq!(fg_of(&landed, "\u{2514} Ran "), Some(241), "{landed:?}");
+        assert_eq!(fg_of(&landed, "Ran "), Some(241), "{landed:?}");
         assert_eq!(fg_of(&landed, "\"hi"), Some(241), "{landed:?}");
         assert_eq!(fg_of(&landed, "# note"), Some(243), "{landed:?}");
 
         shell.route_bytes(WENT_DARK);
         let dark = tick(&mut shell, &mut band, &mut out, &mut failures, now);
-        assert_eq!(fg_of(&dark, "\u{2514} Ran "), Some(245), "{dark:?}");
+        assert_eq!(fg_of(&dark, "Ran "), Some(245), "{dark:?}");
         assert_eq!(
             fg_of(&dark, "\"hi"),
             Some(250),
@@ -7009,7 +7255,7 @@ mod tests {
 
         shell.route_bytes(WENT_LIGHT);
         let again = tick(&mut shell, &mut band, &mut out, &mut failures, now);
-        assert_eq!(fg_of(&again, "\u{2514} Ran "), Some(241), "{again:?}");
+        assert_eq!(fg_of(&again, "Ran "), Some(241), "{again:?}");
         assert_eq!(fg_of(&again, "\"hi"), Some(241), "{again:?}");
         assert_eq!(
             fg_of(&again, "# note"),
@@ -7027,7 +7273,7 @@ mod tests {
             tool: "terminal".to_string(),
             shown: crate::tools::terminal::TERMINAL.shown(&serde_json::json!({
                 "action": "exec",
-                "command": "echo \"hi\" 42 | grep hi # note",
+                "command": "echo \"hi\" 42 # note",
             })),
         });
     }
@@ -7048,37 +7294,26 @@ mod tests {
         a_turn_under_way(&mut shell, &mut band, &mut out, &mut failures, now);
         a_command_running(&mut shell);
         let landed = tick(&mut shell, &mut band, &mut out, &mut failures, now);
-        assert_eq!(fg_of(&landed, "\u{2514} Running "), Some(245), "{landed:?}");
+        assert_eq!(fg_of(&landed, "Running "), Some(245), "{landed:?}");
 
         shell.route_bytes(WENT_LIGHT);
         let light = tick(&mut shell, &mut band, &mut out, &mut failures, now);
-        assert_eq!(fg_of(&light, "\u{2514} Running "), Some(241), "{light:?}");
+        assert_eq!(fg_of(&light, "Running "), Some(241), "{light:?}");
         assert_eq!(fg_of(&light, "# note"), Some(243), "{light:?}");
 
         shell.route_bytes(WENT_DARK);
         let dark = tick(&mut shell, &mut band, &mut out, &mut failures, now);
         assert_eq!(fg_of(&dark, "\"hi"), Some(250), "{dark:?}");
 
-        shell.apply(UiEvent::ToolResult {
-            call_id: "1".to_string(),
-            tool: "terminal".to_string(),
-            ok: true,
-            detail: String::new(),
-            outcome: crate::tools::Outcome::Exited(0),
-            changes: None,
-        });
+        the_command_fails(&mut shell);
         let settled = tick(&mut shell, &mut band, &mut out, &mut failures, now);
-        assert_eq!(fg_of(&settled, "\u{2514} Ran "), Some(245), "{settled:?}");
+        assert_eq!(fg_of(&settled, "Exited 3 "), Some(245), "{settled:?}");
         assert_eq!(fg_of(&settled, "\"hi"), Some(250), "{settled:?}");
 
         shell.route_bytes(WENT_LIGHT);
         let again = tick(&mut shell, &mut band, &mut out, &mut failures, now);
-        assert_eq!(fg_of(&again, "\u{2514} Ran "), Some(241), "{again:?}");
+        assert_eq!(fg_of(&again, "Exited 3 "), Some(241), "{again:?}");
         assert_eq!(fg_of(&again, "# note"), Some(243), "{again:?}");
-        // The header said the same before the result as after it, so the
-        // rewrite kept the row on the screen rather than placing it again --
-        // and it is still a row drawn again.
-        assert_eq!(fg_of(&again, "1 tool call"), Some(241), "{again:?}");
     }
 
     #[test]
@@ -7098,7 +7333,7 @@ mod tests {
         shell.route_bytes(WENT_LIGHT);
         let landed = tick(&mut shell, &mut band, &mut out, &mut failures, now);
         assert_eq!(
-            fg_of(&landed, "\u{2514} Running "),
+            fg_of(&landed, "Running "),
             Some(241),
             "the group landed in the palette it was queued in: {landed:?}"
         );
@@ -7107,22 +7342,36 @@ mod tests {
         // And it is a row drawn again like any other: back to dark.
         shell.route_bytes(WENT_DARK);
         let dark = tick(&mut shell, &mut band, &mut out, &mut failures, now);
-        assert_eq!(fg_of(&dark, "\u{2514} Running "), Some(245), "{dark:?}");
+        assert_eq!(fg_of(&dark, "Running "), Some(245), "{dark:?}");
         assert_eq!(fg_of(&dark, "\"hi"), Some(250), "{dark:?}");
     }
 
-    /// [`a_command_running`], then a notice written under its open group and
-    /// the turn's end stopping the command -- each a block of the group's,
-    /// queued and none of them drained: the group's rows, the notice under
-    /// them, and the call's own `▪ Cancelled` line.
+    /// A file change that has not returned: stopped, the line under its group
+    /// names it.
+    fn a_change_running(shell: &mut Fixture) {
+        shell.apply(UiEvent::ToolStart {
+            call_id: "1".to_string(),
+            tool: "edit_file".to_string(),
+            shown: crate::tools::mutate::EDIT_FILE.shown(&serde_json::json!({
+                "path": "notes.txt",
+                "old_string": "a",
+                "new_string": "b",
+            })),
+        });
+    }
+
+    /// [`a_change_running`], then a notice written under its open group and
+    /// the turn's end stopping the change -- each a block of the group's,
+    /// queued and none of them drained: the group's row, the notice under
+    /// it, and the group's own `▪ Cancelled` line.
     fn a_stopped_group_and_a_notice_queued(shell: &mut Fixture) {
-        a_command_running(shell);
+        a_change_running(shell);
         a_notice_a_card_and_the_stop_queued(shell);
     }
 
-    /// The writes under a group whose command is running: a notice, a card
+    /// The writes under a group whose call is running: a notice, a card
     /// (what the user said at an approval, `Trailed::Card`) and the turn's
-    /// end stopping the command, queued and not drained.
+    /// end stopping the call, queued and not drained.
     fn a_notice_a_card_and_the_stop_queued(shell: &mut Fixture) {
         shell.apply(UiEvent::Notice(super::super::notice::Notice::warning(
             "tool",
@@ -7179,19 +7428,17 @@ mod tests {
     }
 
     /// What the screen holds of a stopped group and what was written under it
-    /// ([`a_stopped_group_and_a_notice_queued`]): the group's call row, the
-    /// stopped call's mark, its `Cancelled`, its argument, its string and its
-    /// comment, the notice's label and body, and the card's rail -- its text
-    /// is bold in no colour, which no report moves.
-    fn stopped_and_notice(band: &Band) -> [Option<u8>; 9] {
+    /// ([`a_stopped_group_and_a_notice_queued`]): the group's row, the mark of
+    /// the line under it, its `Cancelled` and the file it names, the notice's
+    /// label and body, and the card's rail -- its text is bold in no colour,
+    /// which no report moves.
+    fn stopped_and_notice(band: &Band) -> [Option<u8>; 7] {
         let line = "\u{25aa} Cancelled";
         [
-            on_screen(band, "\u{2514} Cancelled ", "\u{2514}"),
+            on_screen(band, "\u{25cf} Cancelled ", "Cancelled"),
             on_screen(band, line, "\u{25aa}"),
             on_screen(band, line, "Cancelled"),
-            on_screen(band, line, " 42 "),
-            on_screen(band, line, "\"hi"),
-            on_screen(band, line, "# note"),
+            on_screen(band, line, "notes.txt"),
             on_screen(band, "! tool:", "tool:"),
             on_screen(band, "! tool:", "read_file ok"),
             on_screen(band, "\u{2503} keep the header", "\u{2503}"),
@@ -7201,10 +7448,10 @@ mod tests {
     /// Dark to light: what [`stopped_and_notice`] reads once a block queued
     /// dark has landed light -- fx's token table for the stopped line (dark
     /// 245 is light 247), the notice's and the rail's own greys.
-    const STOPPED_LIGHT: [u8; 9] = [241, 238, 235, 247, 241, 247, 238, 241, 235];
-    /// Light to dark: the stopped line drawn light keeps its argument's 245
-    /// and its comment's 243, which are in no pair of upstream's table.
-    const STOPPED_DARK: [u8; 9] = [245, 252, 255, 245, 250, 243, 252, 250, 255];
+    const STOPPED_LIGHT: [u8; 7] = [241, 238, 235, 247, 238, 241, 235];
+    /// Light to dark: the stopped line drawn light keeps its name's 245, which
+    /// is in no pair of upstream's table.
+    const STOPPED_DARK: [u8; 7] = [245, 252, 255, 245, 252, 250, 255];
 
     #[test]
     fn a_stopped_call_and_a_notice_queued_before_a_report_land_in_the_palette_the_report_set() {
@@ -7234,15 +7481,15 @@ mod tests {
         assert_eq!(
             stopped_and_notice(&band),
             STOPPED_LIGHT.map(Some),
-            "row, mark, Cancelled, argument, string, comment, label, notice, rail: {light:?}"
+            "row, mark, Cancelled, name, label, notice, rail: {light:?}"
         );
     }
 
     #[test]
     fn a_stopped_call_and_a_notice_queued_light_land_in_the_dark_palette_the_report_set() {
         // [`a_stopped_call_and_a_notice_queued_before_a_report_land_in_the_palette_the_report_set`],
-        // light to dark: the stopped line drawn light keeps its argument's 245
-        // and its comment's 243, which are in no pair of upstream's table.
+        // light to dark: the stopped line drawn light keeps its name's 245,
+        // which is in no pair of upstream's table.
         let mut other = shell();
         let mut band = Band::new();
         let mut failures = FrameFailures::default();
@@ -7257,19 +7504,21 @@ mod tests {
         assert_eq!(
             stopped_and_notice(&band),
             STOPPED_DARK.map(Some),
-            "row, mark, Cancelled, argument, string, comment, label, notice, rail: {dark:?}"
+            "row, mark, Cancelled, name, label, notice, rail: {dark:?}"
         );
     }
 
-    /// The call [`a_command_running`] started, returned.
-    fn the_command_returns(shell: &mut Fixture) {
+    /// The call [`a_command_running`] started, returned with a status its row
+    /// says at once.
+    fn the_command_fails(shell: &mut Fixture) {
         shell.apply(UiEvent::ToolResult {
             call_id: "1".to_string(),
             tool: "terminal".to_string(),
             ok: true,
             detail: String::new(),
-            outcome: crate::tools::Outcome::Exited(0),
+            outcome: crate::tools::Outcome::Exited(3),
             changes: None,
+            file: None,
         });
     }
 
@@ -7309,22 +7558,22 @@ mod tests {
         a_turn_under_way(&mut shell, &mut band, &mut out, &mut failures, now);
         a_command_running(&mut shell);
         tick(&mut shell, &mut band, &mut out, &mut failures, now);
-        the_command_returns(&mut shell);
+        the_command_fails(&mut shell);
         shell.route_bytes(WENT_LIGHT);
-        assert!(matches!(shell.resize(24, 30), Resize::Repaint(_)));
-        band.invalidate(24, 30);
+        assert!(matches!(shell.resize(24, 26), Resize::Repaint(_)));
+        band.invalidate(24, 26);
         shell.damage_told();
         tick(&mut shell, &mut band, &mut out, &mut failures, now);
-        let cut = row_on_screen(&band, "\u{2514} Ran ").expect("the call row");
+        let cut = row_on_screen(&band, "\u{25cf} Exited 3 ").expect("the call row");
         assert!(cut.ends_with('\u{2026}'), "the row was not cut: {cut:?}");
-        assert_eq!(on_screen(&band, "\u{2514} Ran ", "\u{2514}"), Some(241));
-        assert_eq!(on_screen(&band, "\u{2514} Ran ", "\"hi"), Some(241));
+        assert_eq!(on_screen(&band, "\u{25cf} Exited 3 ", "Exited"), Some(241));
+        assert_eq!(on_screen(&band, "\u{25cf} Exited 3 ", "\"hi"), Some(241));
 
         shell.route_bytes(WENT_DARK);
         tick(&mut shell, &mut band, &mut out, &mut failures, now);
-        assert_eq!(row_on_screen(&band, "\u{2514} Ran "), Some(cut));
-        assert_eq!(on_screen(&band, "\u{2514} Ran ", "\u{2514}"), Some(245));
-        assert_eq!(on_screen(&band, "\u{2514} Ran ", "\"hi"), Some(250));
+        assert_eq!(row_on_screen(&band, "\u{25cf} Exited 3 "), Some(cut));
+        assert_eq!(on_screen(&band, "\u{25cf} Exited 3 ", "Exited"), Some(245));
+        assert_eq!(on_screen(&band, "\u{25cf} Exited 3 ", "\"hi"), Some(250));
     }
 
     #[test]
@@ -7342,22 +7591,23 @@ mod tests {
         a_command_then_an_answer(&mut shell);
         shell.route_bytes(WENT_LIGHT);
         tick(&mut shell, &mut band, &mut out, &mut failures, now);
-        assert_eq!(on_screen(&band, "\u{25cf} ", "1 tool call"), Some(241));
-        assert_eq!(on_screen(&band, "\u{2514} Ran ", "\"hi"), Some(241));
-        assert_eq!(on_screen(&band, "\u{2514} Ran ", "# note"), Some(243));
+        assert_eq!(on_screen(&band, "\u{25cf} Ran ", "Ran"), Some(241));
+        assert_eq!(on_screen(&band, "\u{25cf} Ran ", "\"hi"), Some(241));
+        assert_eq!(on_screen(&band, "\u{25cf} Ran ", "# note"), Some(243));
         shell.route_bytes(WENT_DARK);
         tick(&mut shell, &mut band, &mut out, &mut failures, now);
-        assert_eq!(on_screen(&band, "\u{25cf} ", "1 tool call"), Some(245));
-        assert_eq!(on_screen(&band, "\u{2514} Ran ", "\"hi"), Some(250));
-        assert_eq!(on_screen(&band, "\u{2514} Ran ", "# note"), Some(245));
+        assert_eq!(on_screen(&band, "\u{25cf} Ran ", "Ran"), Some(245));
+        assert_eq!(on_screen(&band, "\u{25cf} Ran ", "\"hi"), Some(250));
+        assert_eq!(on_screen(&band, "\u{25cf} Ran ", "# note"), Some(245));
     }
 
     #[test]
     fn a_rewrite_queued_before_a_switch_keeps_the_rows_the_switch_drew_and_their_drawings() {
         // The group is on the screen; its call's result is queued; the
         // terminal reports light. The recolour draws the landed rows light
-        // first, and the rewrite then lands in light too -- its header the
-        // same row the recolour left, so it is kept rather than written again
+        // first, and the rewrite then lands in light too -- the row of the
+        // read before it the same the recolour left, so it is kept rather than
+        // written again
         // (`Grid::row_matches`), and recorded with the rewrite's drawings: the
         // next switch draws it dark.
         let mut shell = shell();
@@ -7366,22 +7616,25 @@ mod tests {
         let mut out = screen();
         let now = Instant::now();
         a_turn_under_way(&mut shell, &mut band, &mut out, &mut failures, now);
+        for event in a_call("0", "a.txt") {
+            shell.apply(event);
+        }
         a_command_running(&mut shell);
         tick(&mut shell, &mut band, &mut out, &mut failures, now);
-        the_command_returns(&mut shell);
+        the_command_fails(&mut shell);
         shell.route_bytes(WENT_LIGHT);
         let light = tick(&mut shell, &mut band, &mut out, &mut failures, now);
         assert_eq!(
-            light.matches("1 tool call").count(),
+            light.matches("Read a.txt").count(),
             1,
-            "the header was written again rather than kept: {light:?}"
+            "the read's row was written again rather than kept: {light:?}"
         );
-        assert_eq!(on_screen(&band, "\u{25cf} ", "1 tool call"), Some(241));
-        assert_eq!(on_screen(&band, "\u{2514} Ran ", "\"hi"), Some(241));
+        assert_eq!(on_screen(&band, "\u{251c} Read a.txt", "Read"), Some(241));
+        assert_eq!(on_screen(&band, "\u{2514} Exited 3 ", "\"hi"), Some(241));
         shell.route_bytes(WENT_DARK);
         tick(&mut shell, &mut band, &mut out, &mut failures, now);
-        assert_eq!(on_screen(&band, "\u{25cf} ", "1 tool call"), Some(245));
-        assert_eq!(on_screen(&band, "\u{2514} Ran ", "\"hi"), Some(250));
+        assert_eq!(on_screen(&band, "\u{251c} Read a.txt", "Read"), Some(245));
+        assert_eq!(on_screen(&band, "\u{2514} Exited 3 ", "\"hi"), Some(250));
     }
 
     #[test]
@@ -7405,7 +7658,7 @@ mod tests {
                 shell.route_bytes(WENT_LIGHT);
                 tick(&mut shell, &mut band, &mut out, &mut failures, now);
             }
-            a_command_running(&mut shell);
+            a_change_running(&mut shell);
             tick(&mut shell, &mut band, &mut out, &mut failures, now);
             shell.route_bytes(b"\x0f");
             tick(&mut shell, &mut band, &mut out, &mut failures, now);
@@ -7420,8 +7673,8 @@ mod tests {
             assert_eq!(
                 stopped_and_notice(&band),
                 wanted.map(Some),
-                "light first {light_first}: row, mark, Cancelled, argument, string, \
-                 comment, label, notice, rail: {back:?}"
+                "light first {light_first}: row, mark, Cancelled, name, \
+                 label, notice, rail: {back:?}"
             );
         }
     }
@@ -7443,7 +7696,7 @@ mod tests {
         let landed = tick(&mut shell, &mut band, &mut out, &mut failures, now);
         let read = |written: &str| {
             [
-                fg_spelt(written, "\u{2514} Ran "),
+                fg_spelt(written, "Ran "),
                 fg_spelt(written, "\"hi"),
                 fg_spelt(written, "# note"),
             ]
@@ -7956,12 +8209,12 @@ mod tests {
         // writing on, and the band has not been told, so nothing of the old
         // screen is repainted -- the report's recolour was dropped with it
         // (`Shell::external_damage`). The block's own rows are written in the
-        // palette in force regardless. Both ways: the mark, the argument, the
-        // comment and the notice's body as a report leaves them in that
-        // palette.
+        // palette in force regardless. Both ways: the mark of the stopped
+        // group's line, the file it names and the notice's body as a report
+        // leaves them in that palette.
         for (light_first, report, wanted) in [
-            (false, WENT_LIGHT, [238, 247, 247, 241]),
-            (true, WENT_DARK, [252, 245, 243, 250]),
+            (false, WENT_LIGHT, [238, 247, 241]),
+            (true, WENT_DARK, [252, 245, 250]),
         ] {
             let mut shell = shell();
             let mut band = Band::new();
@@ -7975,7 +8228,7 @@ mod tests {
             }
             shell.route_bytes(b"next\r");
             shell.start_turn();
-            a_command_running(&mut shell);
+            a_change_running(&mut shell);
             shell.apply(UiEvent::Notice(super::super::notice::Notice::warning(
                 "tool",
                 "queued under the group",
@@ -8002,12 +8255,11 @@ mod tests {
             assert_eq!(
                 [
                     fg_of(&landed, "\u{25aa}"),
-                    fg_of(line, " 42 "),
-                    fg_of(line, "# note"),
+                    fg_of(line, "notes.txt"),
                     fg_of(&landed, " queued under"),
                 ],
                 wanted.map(Some),
-                "light first {light_first}: mark, argument, comment, notice: {landed:?}"
+                "light first {light_first}: mark, name, notice: {landed:?}"
             );
         }
     }
@@ -12615,6 +12867,7 @@ mod tests {
                 detail: String::new(),
                 outcome: crate::tools::Outcome::Finished,
                 changes: None,
+                file: None,
             })
             .expect("the channel has room");
         events
@@ -12665,7 +12918,7 @@ mod tests {
         // user is given back when the question is answered.
         let written = String::from_utf8_lossy(&out.written).into_owned();
         let row = written
-            .find("\u{2514} Read a.txt")
+            .find("Read a.txt")
             .unwrap_or_else(|| panic!("the tool's row never reached the document: {written:?}"));
         let band_row = written
             .find(HINT_MODEL)
@@ -16015,6 +16268,7 @@ mod tests {
             detail: "echo boom (exit 0)".into(),
             outcome: crate::tools::Outcome::Exited(0),
             changes: None,
+            file: None,
         });
         shell.apply(UiEvent::ToolDetail {
             call_id: "c".into(),
@@ -16512,8 +16766,8 @@ mod tests {
         let tick = &out.vectors[started..];
         let frame = tick
             .iter()
-            .position(|vector| holds(vector, b"Thinking"))
-            .unwrap_or_else(|| panic!("the started turn painted no Thinking: {tick:?}"));
+            .position(|vector| holds(vector, b"Working"))
+            .unwrap_or_else(|| panic!("the started turn painted no Working: {tick:?}"));
         let report = tick
             .iter()
             .position(|vector| holds(vector, REPORT))
@@ -16534,7 +16788,7 @@ mod tests {
         shell.settle_band(Instant::now());
         status_tick(&mut shell, &mut band, &mut out);
         let tick = &out.vectors[before..];
-        let frame = tick.iter().position(|vector| holds(vector, b"Thinking"));
+        let frame = tick.iter().position(|vector| holds(vector, b"Working"));
         let report = tick
             .iter()
             .position(|vector| vector.as_slice() == WORKING.as_bytes());
@@ -16602,11 +16856,11 @@ mod tests {
                 "same tick {same_tick}: the start's tick did not read up to the start and stop: {:?}",
                 shown(start)
             );
-            let thinking = find(start, b"Thinking");
+            let thinking = find(start, b"Working");
             let working = find(start, WORKING.as_bytes());
             assert!(
                 thinking.is_some() && working.is_some() && thinking < working,
-                "same tick {same_tick}: no working after a frame showing Thinking: {:?}",
+                "same tick {same_tick}: no working after a frame showing Working: {:?}",
                 shown(start)
             );
             assert!(
@@ -17267,7 +17521,7 @@ mod tests {
             // In the wire's order: a report may ride a frame's lead.
             let wire = ticks.concat();
             let report = find(&wire, WORKING.as_bytes());
-            let frame = find(&wire, b"Thinking");
+            let frame = find(&wire, b"Working");
             assert!(
                 report.is_some() && frame.is_some() && report < frame,
                 "one drain {one_drain}: the prompt's working is not ahead of the frame \
@@ -17374,8 +17628,8 @@ mod tests {
             assert!(
                 out.vectors[before..]
                     .iter()
-                    .any(|vector| holds(vector, b"Thinking")),
-                "same tick {same_tick}: the queued prompt's turn painted no Thinking"
+                    .any(|vector| holds(vector, b"Working")),
+                "same tick {same_tick}: the queued prompt's turn painted no Working"
             );
             assert_eq!(
                 out.reports(),
@@ -18021,6 +18275,7 @@ mod tests {
                     detail: String::new(),
                     outcome: crate::tools::Outcome::Finished,
                     changes: None,
+                    file: None,
                 },
             ] {
                 events.try_send(event).expect("room");
@@ -18140,7 +18395,7 @@ mod tests {
             let ticks = &out.vectors[before..];
             match exit {
                 Exit::Start => {
-                    let frame = ticks.iter().position(|vector| holds(vector, b"Thinking"));
+                    let frame = ticks.iter().position(|vector| holds(vector, b"Working"));
                     let report = ticks
                         .iter()
                         .position(|vector| vector.as_slice() == WORKING.as_bytes());
@@ -18199,7 +18454,7 @@ mod tests {
         shell.settle_band(Instant::now());
         status_tick(&mut shell, &mut band, &mut out);
         let tick = &out.vectors[started..];
-        let frame = tick.iter().position(|vector| holds(vector, b"Thinking"));
+        let frame = tick.iter().position(|vector| holds(vector, b"Working"));
         let report = tick
             .iter()
             .position(|vector| vector.as_slice() == WORKING.as_bytes());
@@ -18627,6 +18882,15 @@ mod tests {
 
     /// One command call, started and settled.
     fn a_command_ran(shell: &mut Fixture, id: &str, command: &str) {
+        a_command_came_to(shell, id, command, 0);
+    }
+
+    /// One that failed, which keeps a row of its own.
+    fn a_command_failed(shell: &mut Fixture, id: &str, command: &str) {
+        a_command_came_to(shell, id, command, 3);
+    }
+
+    fn a_command_came_to(shell: &mut Fixture, id: &str, command: &str, code: i32) {
         shell.apply(UiEvent::ToolStart {
             call_id: id.to_string(),
             tool: "terminal".to_string(),
@@ -18640,38 +18904,45 @@ mod tests {
             tool: "terminal".to_string(),
             ok: true,
             detail: String::new(),
-            outcome: crate::tools::Outcome::Exited(0),
+            outcome: crate::tools::Outcome::Exited(code),
             changes: None,
+            file: None,
         });
     }
 
-    /// A group of three commands whose rows each hold a unit with a variation
-    /// selector, and the answer that closes it:
-    /// - `├ Ran echo "⚡️" 42 # note`: U+26A1 U+FE0F, two cells, mid-row, inside
-    ///   the highlighter's string;
-    /// - `├ Ran echo "☀"️ x`: a U+FE0F after the string's closing quote, which
+    /// A group of three calls that failed, so that each has a row, which holds a
+    /// unit with a variation selector, and the answer that closes it:
+    /// - `├ Exited 3 echo "⚡️" 42 # note`: U+26A1 U+FE0F, two cells, mid-row,
+    ///   inside the highlighter's string;
+    /// - `├ Exited 3 echo "☀"️ x`: a U+FE0F after the string's closing quote, which
     ///   the grid joins to the quote's one cell across the highlighter's
     ///   sequences (`Grid::place_row`) -- a cell split by a sequence on a real
     ///   tool row, one cell written together as well;
-    /// - `└ Ran echo xx…x⚡️`: U+26A1 U+FE0F in columns 79-80 of an 80-column
+    /// - `└ Couldn't read xx…x⚡️`: U+26A1 U+FE0F in columns 79-80 of an 80-column
     ///   screen, the right margin.
     fn three_selector_calls_then_an_answer(shell: &mut Fixture) {
-        a_command_ran(shell, "1", "echo \"\u{26a1}\u{fe0f}\" 42 # note");
-        a_command_ran(shell, "2", "echo \"\u{2600}\"\u{fe0f} x");
-        a_command_ran(
-            shell,
-            "3",
-            &format!("echo {}\u{26a1}\u{fe0f}", "x".repeat(67)),
-        );
+        a_command_failed(shell, "1", "echo \"\u{26a1}\u{fe0f}\" 42 # note");
+        a_command_failed(shell, "2", "echo \"\u{2600}\"\u{fe0f} x");
+        let [start, _] = a_call("3", &format!("{}\u{26a1}\u{fe0f}", "x".repeat(62)));
+        shell.apply(start);
+        shell.apply(UiEvent::ToolResult {
+            call_id: "3".to_string(),
+            tool: "read_file".to_string(),
+            ok: false,
+            detail: String::new(),
+            outcome: crate::tools::Outcome::Finished,
+            changes: None,
+            file: None,
+        });
         shell.apply(UiEvent::Delta("Done with it.\n".to_string()));
         shell.apply(UiEvent::TurnEnded { failure: None });
         shell.flush_paced();
     }
 
     const SELECTOR_ROWS: [&str; 3] = [
-        "\u{251c} Ran echo \"\u{26a1}\u{fe0f}\"",
-        "\u{251c} Ran echo \"\u{2600}\"\u{fe0f}",
-        "\u{2514} Ran echo xxx",
+        "\u{251c} Exited 3 echo \"\u{26a1}\u{fe0f}\"",
+        "\u{251c} Exited 3 echo \"\u{2600}\"\u{fe0f}",
+        "\u{2514} Couldn't read xxx",
     ];
 
     /// The cells of the screen's bottom-most row that opens with `row`, and
@@ -18763,8 +19034,8 @@ mod tests {
             .expect("the quote the selector was joined to");
         let (margin, margin_width) = column_holding(&band, SELECTOR_ROWS[2], "\u{26a1}\u{fe0f}")
             .expect("the two-cell selector glyph at the margin");
-        assert_eq!((mid, mid_width), (13, 2));
-        assert_eq!((quote, quote_width), (14, 1));
+        assert_eq!((mid, mid_width), (18, 2));
+        assert_eq!((quote, quote_width), (19, 1));
         assert_eq!(
             (margin, margin_width),
             (79, 2),
@@ -19306,6 +19577,7 @@ mod tests {
                 detail: String::new(),
                 outcome: crate::tools::Outcome::Finished,
                 changes: None,
+                file: None,
             };
             tick(&mut shell, &mut band, &mut out, &mut failures, now);
             shell.route_bytes(b"go\r");
@@ -21128,11 +21400,11 @@ mod tests {
                 COMPOSER_MARKER,
                 "the pair was not two Escapes ahead of the start"
             );
-            let thinking = find(&tick, b"Thinking");
+            let thinking = find(&tick, b"Working");
             let working = find(&tick, WORKING.as_bytes());
             assert!(
                 thinking.is_some() && working.is_some() && thinking < working,
-                "no working after a frame showing Thinking: {:?}",
+                "no working after a frame showing Working: {:?}",
                 shows(&tick)
             );
             for _ in 0..3 {
@@ -21194,11 +21466,11 @@ mod tests {
             format!("{COMPOSER_MARKER} ab"),
             "the pair was a key"
         );
-        let thinking = find(&tick, b"Thinking");
+        let thinking = find(&tick, b"Working");
         let working = find(&tick, WORKING.as_bytes());
         assert!(
             thinking.is_some() && working.is_some() && thinking < working,
-            "no working after a frame showing Thinking: {:?}",
+            "no working after a frame showing Working: {:?}",
             shows(&tick)
         );
     }
@@ -21286,11 +21558,11 @@ mod tests {
             COMPOSER_MARKER,
             "the pair was not two Escapes ahead of the start"
         );
-        let thinking = find(&tick, b"Thinking");
+        let thinking = find(&tick, b"Working");
         let working = find(&tick, WORKING.as_bytes());
         assert!(
             thinking.is_some() && working.is_some() && thinking < working,
-            "no working after a frame showing Thinking: {:?}",
+            "no working after a frame showing Working: {:?}",
             shows(&tick)
         );
         for _ in 0..3 {

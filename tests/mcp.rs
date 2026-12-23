@@ -147,7 +147,7 @@ fn a_profile_server_is_ready_in_the_menu_and_its_tool_runs_once_a_search_selects
 
     session.type_bytes(b"use the echo tool\r");
     session.wait_for("MARKER-MCP-DONE");
-    session.wait_for("Ran ");
+    session.wait_for("Used Fixture to echo");
     session.type_bytes(b"/quit\r");
     assert_eq!(session.wait_exit().code(), Some(0));
 

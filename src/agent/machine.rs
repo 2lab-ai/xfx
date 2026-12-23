@@ -1648,13 +1648,13 @@ impl TurnMachine {
 
             let shown = match spec {
                 Some(spec) => self.request.tools.shown(spec, &call.input),
-                None => crate::tools::mcp::shown(&call.name),
+                None => crate::tools::mcp::shown_in(&self.request.tools, &call.name),
             };
             events
                 .emit(&Event::ToolStart {
                     call_id: call.id.clone(),
                     tool: call.name.clone(),
-                    shown,
+                    shown: shown.clone(),
                 })
                 .map_err(TurnError::Sink)?;
 
@@ -1670,6 +1670,7 @@ impl TurnMachine {
                     .clipped(&call.name, self.request.tools.limits().max_output_bytes),
             };
 
+            let watched = result.watched.as_deref();
             events
                 .emit(&Event::ToolResult {
                     call_id: call.id.clone(),
@@ -1678,6 +1679,17 @@ impl TurnMachine {
                     detail: result.detail.to_string(),
                     outcome: result.outcome,
                     changes: result.changes,
+                    end: crate::tools::row::End {
+                        reason: crate::tools::row::reason(
+                            &shown,
+                            result.ok,
+                            result.outcome,
+                            &result.output,
+                        ),
+                        file: watched
+                            .and_then(|watched| watched.file.as_ref())
+                            .map(|file| file.display().to_string()),
+                    },
                 })
                 .map_err(TurnError::Sink)?;
 
@@ -1711,7 +1723,7 @@ impl TurnMachine {
             if let Some(change) = &result.change {
                 journal.change_made(&call.id, change);
             }
-            if let Some(presented) = &result.presented {
+            if let Some(presented) = watched.and_then(|watched| watched.presented.as_deref()) {
                 journal.presented(&call.id, &call.name, presented);
             }
             // A call that failed is said as one on the wire, and one that was
@@ -1982,6 +1994,9 @@ impl TurnMachine {
                 text: String::new(),
                 error: None,
                 streamed: Streamed::default(),
+                tools: &self.request.tools,
+                named: Vec::new(),
+                reasoned: false,
             };
             // Raced against a steer, which cuts the answer where it has got
             // to: the stream is dropped -- and its connection with it -- and
@@ -2219,6 +2234,41 @@ struct StepDeltas<'a> {
     /// What this attempt has written, as the estimates its settlement falls
     /// back on ([`super::tokens::Streamed`]).
     streamed: Streamed,
+    /// What says what a call is shown as, before it begins.
+    tools: &'a crate::tools::ToolContext,
+    /// The file changes whose file the reader has been told.
+    named: Vec<String>,
+    /// Whether the reader knows that the model reasons.
+    reasoned: bool,
+}
+
+/// How much of a file change's arguments is looked at for its file while the
+/// model is still writing them. The path comes first where a model follows
+/// the schema, and what follows it can be megabytes.
+const PATH_WITHIN_BYTES: usize = 4 * 1024;
+
+/// The `path` of a file change, out of arguments that are not whole yet.
+fn path_so_far(so_far: &str) -> Option<String> {
+    let mut end = so_far.len().min(PATH_WITHIN_BYTES);
+    while !so_far.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut rest = so_far[..end].trim_start().strip_prefix('{')?;
+    loop {
+        let (key, after) = first_value(rest)?;
+        let (value, after) = first_value(after.trim_start().strip_prefix(':')?)?;
+        if key == "path" {
+            return value.as_str().map(str::to_string);
+        }
+        rest = after.trim_start().strip_prefix(',')?;
+    }
+}
+
+/// The JSON value `text` starts with, once it is whole, and what follows it.
+fn first_value(text: &str) -> Option<(serde_json::Value, &str)> {
+    let mut values = serde_json::Deserializer::from_str(text).into_iter();
+    let value = values.next()?.ok()?;
+    Some((value, &text[values.byte_offset()..]))
 }
 
 impl StepDeltas<'_> {
@@ -2264,6 +2314,37 @@ impl DeltaSink for StepDeltas<'_> {
         let before = self.streamed.unshown();
         self.streamed.reasoning(text);
         self.unshown_moved(before);
+        if !std::mem::replace(&mut self.reasoned, true) {
+            self.events.reasoning();
+        }
+    }
+
+    fn tool_input(&mut self, id: &str, name: &str, so_far: &str) {
+        // A change can be long in the writing, so its file is said before the
+        // rest of it has come. Any other call is short.
+        if !["write_file", "edit_file"].contains(&name) || self.named.iter().any(|it| it == id) {
+            return;
+        }
+        if let Some(path) = path_so_far(so_far) {
+            self.named.push(id.to_string());
+            if let Some(spec) = Registry::builtin().spec(name) {
+                let shown = crate::tools::Shown {
+                    presentation: spec.presentation(),
+                    target: Some(path),
+                    about: crate::tools::row::About::Nothing,
+                };
+                self.events.tool_written(id, &shown);
+            }
+        }
+    }
+
+    fn tool_call(&mut self, id: &str, name: &str, input: &serde_json::Value) {
+        let shown = match Registry::builtin().spec(name) {
+            Some(spec) => self.tools.shown(spec, input),
+            None if name.starts_with("mcp_") => crate::tools::mcp::shown_in(self.tools, name),
+            None => return,
+        };
+        self.events.tool_written(id, &shown);
     }
 
     fn tool_input_delta(&mut self, text: &str) {
@@ -2322,6 +2403,84 @@ mod tests {
         let dir = tempfile::tempdir().expect("temporary workspace");
         let scope = AccessScope::primary_only(dir.path()).expect("a usable root");
         (dir, ToolContext::new(scope))
+    }
+
+    #[test]
+    fn a_calls_file_is_read_out_of_arguments_that_are_not_whole_yet() {
+        for (so_far, path) in [
+            (r#"{"path":"src/a.rs","old_string":"un"#, Some("src/a.rs")),
+            (r#" { "path" : "a\u0062" "#, Some("ab")),
+            (r#"{"replace_all":true,"n":12,"path":"a.rs""#, Some("a.rs")),
+            (r#"{"edits":[{"path":"no"}],"path":"yes""#, Some("yes")),
+            (r#"{"path":"src/a"#, None),
+            (r#"{"content":"path\":"#, None),
+            (r#"{"path":7"#, None),
+            ("", None),
+            ("{", None),
+            ("[", None),
+        ] {
+            assert_eq!(path_so_far(so_far).as_deref(), path, "{so_far}");
+        }
+        // Not looked for behind megabytes of text, which would be read again
+        // at every piece of them.
+        let far = format!(r#"{{"content":"{}","path":"a""#, "x".repeat(8192));
+        assert_eq!(path_so_far(&far), None);
+    }
+
+    #[test]
+    fn a_call_is_told_as_the_model_writes_it_and_a_change_once_its_file_is_known() {
+        #[derive(Default)]
+        struct Told(Vec<String>);
+        impl EventSink for Told {
+            fn emit(&mut self, _: &Event) -> io::Result<()> {
+                Ok(())
+            }
+            fn reasoning(&mut self) {
+                self.0.push("reasoning".to_string());
+            }
+            fn tool_written(&mut self, id: &str, shown: &crate::tools::Shown) {
+                let target = shown.target.as_deref().unwrap_or("-");
+                self.0
+                    .push(format!("{id} {} {target}", shown.presentation.running));
+            }
+        }
+        let (_dir, tools) = tools();
+        let mut told = Told::default();
+        let mut deltas = StepDeltas {
+            events: &mut told,
+            superseded: None,
+            tail: None,
+            text: String::new(),
+            error: None,
+            streamed: Streamed::default(),
+            tools: &tools,
+            named: Vec::new(),
+            reasoned: false,
+        };
+        deltas.reasoning_delta("first");
+        deltas.reasoning_delta("then");
+        let input = serde_json::json!({"path": "c.txt", "content": "x"});
+        for so_far in [
+            r#"{"pa"#,
+            r#"{"path":"c.txt""#,
+            r#"{"path":"c.txt","content":"x"#,
+        ] {
+            deltas.tool_input("w", "write_file", so_far);
+        }
+        deltas.tool_call("w", "write_file", &input);
+        // Any other call is short, and said once it is whole.
+        deltas.tool_input("r", "read_file", r#"{"path":"a.txt""#);
+        deltas.tool_call("r", "read_file", &serde_json::json!({"path": "a.txt"}));
+        deltas.tool_call("n", "no_such_tool", &serde_json::json!({}));
+        assert_eq!(
+            told.0,
+            [
+                "reasoning",
+                "w Writing c.txt",
+                "w Writing c.txt",
+                "r Reading a.txt",
+            ]
+        );
     }
 
     /// A provider that answers from a script and keeps what it was asked.
