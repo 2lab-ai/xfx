@@ -59,6 +59,8 @@ upstream `fx`.** What is and is not implemented lives in
 ### Fixed
 
 - Forking a very large session no longer reads it whole into memory.
+- A prompt sent right after launch gets its session a title. It used to be missed when
+  it came before the session was ready.
 - `/rename name` names the session `name`. Enter used to drop what followed a
   command when every word of it was found in the command's name.
 - Closing a menu gives back what you had typed, with its pictures and pasted

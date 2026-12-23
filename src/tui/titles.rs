@@ -478,9 +478,13 @@ struct Desk {
     /// since (`applySettingsCatalogChange`, `app_commands.zig:4149-4166`).
     on: bool,
     /// Where a question goes and of which model, as the runtime last published
-    /// it, or nothing -- no key, no store -- which asks nothing
+    /// it: `None` until it has for the first time, and then the model or
+    /// nobody -- no key, no store -- who is asked nothing
     /// (`provider_supports_titles`).
-    asker: Option<TitleModel>,
+    asker: Option<Option<TitleModel>>,
+    /// The first excerpt a prompt asked from before that, and the lineage it is
+    /// about: a prompt can be sent while the runtime still opens its store.
+    early: Option<(u64, String)>,
     /// The conversation a question asked now is about.
     lineage: u64,
     /// The last ticket given out.
@@ -576,6 +580,7 @@ impl TitleDesk {
                 desk: Mutex::new(Desk {
                     on,
                     asker: None,
+                    early: None,
                     lineage: 0,
                     tickets: 0,
                     running: None,
@@ -647,9 +652,18 @@ impl TitleDesk {
         self.lock().on = on;
     }
 
-    /// Where a question goes from now on, or nowhere ([`Desk::asker`]).
+    /// Where a question goes from now on, or nowhere ([`Desk::asker`]). The
+    /// first time, a prompt that could not ask yet asks, if the conversation it
+    /// is about is still the one in force.
     pub(crate) fn publish_asker(&self, asker: Option<TitleModel>) {
-        self.lock().asker = asker;
+        let mut desk = self.lock();
+        desk.asker = Some(asker);
+        let lineage = desk.lineage;
+        let early = desk.early.take().filter(|(about, _)| *about == lineage);
+        drop(desk);
+        if let Some((_, excerpt)) = early {
+            self.ask(&excerpt);
+        }
     }
 
     /// The newest messages of the conversation of a lineage, or none
@@ -778,13 +792,25 @@ impl TitleDesk {
     /// in force, and returns without waiting -- or asks nothing, silently,
     /// when the switch is off, nobody is published to ask, this conversation
     /// has asked already or a question is out (the rest of `shouldGenerate`;
-    /// the band has checked its own half). `true` when a question went out.
+    /// the band has checked its own half). Before anything is published the
+    /// excerpt is kept until it is. `true` when a question went out.
     pub(crate) fn ask(&self, excerpt: &str) -> bool {
         let mut desk = self.lock();
         if !desk.on || desk.running.is_some() || desk.asked == Some(desk.lineage) {
             return false;
         }
-        let Some(model) = desk.asker.clone() else {
+        let Some(asker) = desk.asker.clone() else {
+            let lineage = desk.lineage;
+            if desk
+                .early
+                .as_ref()
+                .is_none_or(|(about, _)| *about != lineage)
+            {
+                desk.early = Some((lineage, excerpt.to_string()));
+            }
+            return false;
+        };
+        let Some(model) = asker else {
             return false;
         };
         if matches!(model, TitleModel::Llmux { .. })
@@ -823,7 +849,7 @@ impl TitleDesk {
         let Some(excerpt) = recent.map(|(_, excerpt)| excerpt.clone()) else {
             return Start::NothingToName;
         };
-        let Some(model) = desk.asker.clone() else {
+        let Some(model) = desk.asker.clone().flatten() else {
             return Start::NobodyToAsk;
         };
         desk.renaming = self.send(&mut desk, model, About::RecentMessages, excerpt);
@@ -1736,6 +1762,7 @@ mod tests {
         let (desk, mut answers) = TitleDesk::answering(true, |excerpt| {
             Outcome::Generated(format!("About {excerpt}"))
         });
+        desk.publish_asker(None);
         assert!(!desk.ask("x"), "asked with nobody published to answer");
         published(&desk);
         desk.set_on(false);
@@ -1755,6 +1782,45 @@ mod tests {
         let record = desk.generation();
         assert_eq!(record.status, TitleStatus::Installed);
         assert_eq!(record.model.as_deref(), Some(MODEL));
+    }
+
+    #[test]
+    fn a_prompt_sent_before_the_runtime_said_whom_to_ask_is_asked_from_once_it_does() {
+        // The band takes a prompt while the runtime still opens its store: a
+        // session whose first prompt asked nobody then is never titled.
+        let about = || {
+            TitleDesk::answering(true, |excerpt| {
+                Outcome::Generated(format!("About {excerpt}"))
+            })
+        };
+        let (desk, mut answers) = about();
+        assert!(!desk.ask("the first"), "sent to nobody yet");
+        assert!(!desk.ask("the second"), "sent to nobody yet");
+        assert!(!desk.running());
+        published(&desk);
+        assert!(desk.running(), "the prompt was forgotten");
+        let titled = next_within(&mut answers).expect("an answer");
+        assert_eq!(titled.title(), Some("About the first"));
+        assert!(desk.settle(&titled));
+        published(&desk);
+        assert!(!desk.running(), "asked from it again");
+
+        // A `/new` or a resume in between: the prompt was another's.
+        let (desk, _answers) = about();
+        assert!(!desk.ask("the old one"));
+        desk.next_lineage();
+        published(&desk);
+        assert!(!desk.running(), "asked about a conversation let go of");
+        assert!(desk.ask("the new one"), "the next one's own was lost");
+
+        // Published, and there is nobody: then nobody is asked, now or later.
+        let (desk, _answers) = about();
+        assert!(!desk.ask("early"));
+        desk.publish_asker(None);
+        assert!(!desk.running());
+        assert!(!desk.ask("later"));
+        published(&desk);
+        assert!(!desk.running(), "kept past the answer that there is nobody");
     }
 
     #[test]

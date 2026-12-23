@@ -110,8 +110,14 @@ The request is fx's byte for byte (`003-title.json` of both captures).
 
 `rename-words` is new: a title in quotes, the title the session has, an open quote and an empty pair. It matched 3 of 4
 pairs at first. `/rename ""` ran the bare command in xfx, because Enter took the marked row of the `/` menu, whose
-search finds no word in `""` that the command's name lacks. `/rename name` lost its title the same way, before this unit too. Enter and Tab keep
-typed words now, as fx's `keepsTypedArguments` does, and the scenario matches @@WORDS@@ of 4.
+search finds no word in `""` that the command's name lacks. `/rename name` lost its title the same way, before this
+unit too. Enter and Tab keep typed words now, as fx's `keepsTypedArguments` does, and the scenario matches 4 of 4.
+
+## A prompt sent right after launch
+
+Its title question was dropped when the runtime had not yet said whom to ask, and nothing asked again. The desk keeps
+the first such prompt with its conversation now and asks once it is told:
+`a_prompt_sent_before_the_runtime_said_whom_to_ask_is_asked_from_once_it_does`, red before ("the prompt was forgotten").
 
 ## Titles on llmux
 
