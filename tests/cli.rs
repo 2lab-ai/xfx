@@ -602,6 +602,29 @@ fn doctor_fails_when_a_check_does_and_never_for_a_warning() {
     }
 }
 
+#[test]
+fn doctor_fails_for_a_profile_that_ask_refuses() {
+    // One that does not read, and one that reads and holds a model fx's load
+    // refuses. fx v0.0.21 fails the check for a file it does not start with
+    // (`doctor_runtime.zig:349-371`).
+    let sandbox = Sandbox::new();
+    let key = [("AI_GATEWAY_API_KEY", "a-key")];
+    for settings in ["[1, 2]", r#"{"model": " a"}"#] {
+        sandbox.write_user_settings(settings);
+        let refused = sandbox.run_with_env(&["ask", "--no-save", "hello"], &key);
+        assert_eq!(refused.stderr, "xfx: InvalidProfileConfiguration\n");
+        let doctor = sandbox.run_with_env(&["doctor"], &key);
+        assert_eq!(doctor.code, Some(1), "{settings}: {}", doctor.stdout);
+        let line = "[fail] config: `xfx ask` refuses ~/.xfx/settings.json: \
+                    InvalidProfileConfiguration\n";
+        assert!(
+            doctor.stdout.contains(line),
+            "{settings}: {}",
+            doctor.stdout
+        );
+    }
+}
+
 /// Creates a session directory the store will agree to read.
 ///
 /// `0700` on both levels, because the store re-checks that on every use: state
@@ -1128,8 +1151,8 @@ fn a_directory_where_a_settings_file_belongs_is_found_but_unusable() {
     // A directory at the settings path is present but can never be parsed.
     fs::create_dir_all(sandbox.profile_dir().join("settings.json")).expect("occupy the path");
 
-    let doctor = sandbox.run(&["doctor", "--json"]);
-    assert_eq!(doctor.code, Some(0), "doctor must still run");
+    let doctor = sandbox.run_with_env(&["doctor", "--json"], &[("AI_GATEWAY_API_KEY", "a-key")]);
+    assert_eq!(doctor.code, Some(1), "`ask` refuses such a profile");
     let details = config_details(&doctor.json());
     assert!(
         !details.iter().any(|d| d.contains("no config files found")),
@@ -2422,8 +2445,9 @@ fn the_commands_fx_answers_without_a_launch_answer_with_a_profile_it_refuses() {
             "{args:?}: {}",
             run.stderr
         );
-        let expected = if args == ["session", "last"] { 1 } else { 0 };
-        assert_eq!(run.code, Some(expected), "{args:?}: {}", run.stderr);
+        // `doctor` answers too, and what it says is that the profile fails.
+        let fails = args == ["session", "last"] || args == ["doctor"];
+        assert_eq!(run.code, Some(fails.into()), "{args:?}: {}", run.stderr);
     }
 }
 
@@ -2469,8 +2493,14 @@ fn status_stops_where_fxs_load_fails_and_the_rest_still_answer() {
                 "{name} {args:?}: {}",
                 run.stderr
             );
-            let expected = if args == ["session", "last"] { 1 } else { 0 };
-            assert_eq!(run.code, Some(expected), "{name} {args:?}: {}", run.stderr);
+            // `doctor` answers too, and what it says is that two checks failed.
+            let fails = args == ["session", "last"] || args == ["doctor"];
+            assert_eq!(
+                run.code,
+                Some(fails.into()),
+                "{name} {args:?}: {}",
+                run.stderr
+            );
         }
     }
 }

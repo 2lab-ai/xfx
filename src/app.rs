@@ -1251,6 +1251,14 @@ fn doctor_checks(config: &RuntimeConfig) -> Vec<DoctorCheck> {
         checks.retain(|check| check.name != "config" && check.name != "startup");
         checks.insert(1, fail("config", "failed to load config"));
         checks.push(fail("startup", "failed to resolve startup settings"));
+    } else if let Some(error) = config.launch_refusal(crate::config::Launch::Ask) {
+        // `status` answers for a profile no turn starts with, so that is said
+        // here, and as a failure (`doctor_runtime.zig:349-371` at v0.0.21).
+        let detail = format!(
+            "`xfx ask` refuses ~/{}/settings.json: {error}",
+            crate::config::PROFILE_DIR_NAME
+        );
+        checks.insert(1, DoctorCheck::new("config", CheckStatus::Fail, detail));
     }
     checks
 }
