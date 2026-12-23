@@ -4480,12 +4480,9 @@ def scenario_3b(run):
     # `run.marker`; what this needle has to prove is that the screen showed
     # *this scenario's own* text rather than something any fixture would emit.)
     #
-    # In paragraphs, each ended by a blank line, because the answer is shown a
-    # line at a time once the presenter has seen what follows it (`3efe232`: a
-    # prose line waits for the next one, which may make it a setext heading).
-    # One unbroken run of chunks into a stream that never closes would never
-    # show a single row -- the marker included -- so the backlog is ten chunks
-    # to a paragraph and the marker is a paragraph of its own.
+    # In paragraphs, each ended by a blank line, because the document is given
+    # a line once it has its end: the backlog is ten chunks to a paragraph and
+    # the marker is a paragraph of its own.
     deltas = [fixtures.text_delta("d", marker + "\n\n")]
     deltas.extend(
         fixtures.text_delta("d", "chunk-%d" % n + ("\n\n" if n % 10 == 9 else " "))
@@ -4503,7 +4500,7 @@ def scenario_3b(run):
     )
     # Asked of the **document** -- the screen and the scrollback above it --
     # and not of the screen alone. How much of the backlog one frame carries
-    # is the pacer's elapsed time times its rate (`src/tui/pacer.rs`), and this
+    # is what arrived since the last (`src/tui/pacer.rs`), and this
     # fault sleeps every tick: the first frame with chunks in it has carried
     # forty of them (the marker and `chunk-0` still on the screen) and eighty
     # (twenty-four rows, so the same synchronized update scrolled both into the
@@ -6370,34 +6367,33 @@ PASTE_IGNORED = "! input: Input that arrived right after the paste was ignored."
 
 
 def scenario_8(run):
-    """A stream is released over frames, arrives whole, leaks no attribute, and
-    stops on two Escapes as it does on a Ctrl-C."""
+    """A line shows while it is being written, arrives whole, leaks no
+    attribute, and stops on two Escapes as it does on a Ctrl-C."""
     head, tail = run.marker("head"), run.marker("tail")
-    # One delta, held open, with the same three hundred characters between the
-    # head and the tail -- **in paragraphs**, each ended by a blank line. The
-    # answer is shown a line at a time once the presenter has seen what
-    # follows it (`3efe232`: a prose line waits for the next one, which may
-    # make it a setext heading), so one unbroken paragraph into a stream that
-    # never closes would show nothing at all; paragraphs are what let the
-    # pacer release the head while the tail is still inside the product.
-    body = head + "\n\n" + "".join(("xx " * 10).rstrip() + "\n\n" for _ in range(10)) + tail + "\n\n"
+    # One delta, held open **inside a line**: ten paragraphs, and then a line
+    # with no break behind it and a bold run nothing closes. What is asked is
+    # that the reader has it all the same -- the text, in bold, and not the mark.
+    body = head + "\n\n" + "".join(("xx " * 10).rstrip() + "\n\n" for _ in range(10))
+    body += tail + " and **half of a li"
     fixture = start_fixture(run, [fixtures.hang(fixtures.text_delta("a", body))])
     trial = run.trial("streaming", gateway=fixture).settled()
 
     trial.send("stream " + run.nonce + "\r")
     trial.wait_for(head)
-    run.require(
-        tail not in trial.text(),
-        "the head of one delta was on the screen while its tail was not: the answer "
-        "was released rather than dumped",
-    )
     trial.wait_for(tail)
     run.require(
         any(run.nonce in captured for captured in fixture.bodies()),
         "the nonce this run minted is in the request xfx sent",
     )
+    trial.wait_until(
+        "the line that has not ended, on one row",
+        lambda _t: any(
+            trial.peek().row_text(row).strip() == tail + " and half of a li"
+            for row in range(trial.rows)
+        ),
+    )
     # Settled rather than snapshotted: the count below is a claim about the
-    # screen the user is left looking at.
+    # screen the user is left looking at. The stop keeps the line as it was.
     trial.send(b"\x03")
     stopped_on_the_grid(trial, "the first Ctrl-C to stop the stream")
     trial.send(b"\x03")
@@ -7640,9 +7636,9 @@ def scenario_14(run):
     discriminate(run, trial, fixture, marker)
 
     # The turn is over and the band says the same thing it will go on saying.
-    # Waited for rather than assumed: the pacer releases the answer against a
-    # clock, so a session measured while it is still releasing text is a session
-    # that has something to write.
+    # Waited for rather than assumed: the answer goes out a frame at a time, so
+    # a session measured while it still holds text is a session that has
+    # something to write.
     deadline = time.time() + pty.WAIT
     settled = len(trial.session.captured)
     quiet_since = time.time()
@@ -7848,9 +7844,9 @@ def scenario_15(run):
     # painting, it is still reading its keyboard and still running turns.
     trial.send(b"\x15")
     trial.send("say " + run.nonce + " again\r")
-    # Waited for on the **whole** answer rather than on its first cells: the
-    # pacer releases text against a clock, so a grid snapshotted at the marker
-    # is a screen with a third of the line on it.
+    # Waited for on the **whole** answer rather than on its first cells: a line
+    # shows while it is still arriving, so a grid snapshotted at the marker may
+    # be a screen with a third of the line on it.
     trial.wait_until(
         "the whole of the second answer on one row of the new screen",
         lambda _t: any(

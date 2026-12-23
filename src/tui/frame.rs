@@ -1552,7 +1552,7 @@ impl Band {
         // The new rows the band has already drawn where they go: the line that
         // was still being written until now (`super::shell::Shell`'s
         // `partial`). Such a row is neither erased nor written again, on the
-        // facts a settled row is reused on, below.
+        // facts a settled row is reused on, below. A blank one is.
         let in_place = !self.damaged
             && self.painted_on == Some((geometry.rows, geometry.cols))
             && self.painted == Some(anchor)
@@ -1561,6 +1561,7 @@ impl Band {
             .map(|index| {
                 let row = &rows[rows.len() - scroll.min(rows.len()) + usize::from(index)];
                 in_place
+                    && !row.is_empty()
                     && self
                         .target
                         .row_holds(anchor + index, row, geometry, &mut self.scratch)
@@ -2765,7 +2766,9 @@ impl Band {
             .map_err(Emit::rejected)?;
         let (appended, footprint, script) =
             self.render_append_recorded(scroll, rows, recorded, geometry, room);
-        if appended.is_empty() {
+        // Rows the band had drawn where they go write nothing, and are the
+        // document's from here on all the same.
+        if appended.is_empty() && rows.is_empty() {
             return Ok(());
         }
         #[cfg(test)]
@@ -2808,7 +2811,9 @@ impl Band {
             &mut self.replays,
         )
         .map_err(Emit::rejected)?;
-        out.emit(&appended)?;
+        if !appended.is_empty() {
+            out.emit(&appended)?;
+        }
         // The release rode along at the head of those bytes, so the same rule
         // applies: delivered, and only then is the band's top its divider.
         std::mem::swap(&mut self.shadow, &mut self.target);

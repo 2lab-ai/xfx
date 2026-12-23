@@ -3324,7 +3324,7 @@ mod tests {
         // for). The peak is read after every take rather than at the end,
         // because the end is the one moment it is guaranteed to be low.
         //
-        // In lines: the presenter writes a line once it has its end, so an
+        // In lines: the document gets a line once it has its end, so an
         // answer with no break in it would reach the document only when the
         // turn closed, and "nothing was ever released" below would be true of
         // a correct session.
@@ -10858,6 +10858,30 @@ mod tests {
                     whole.kept(),
                     "{step} characters a frame on {rows}x{cols}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn a_stream_never_moves_the_composer_up_nor_shows_a_mark() {
+        // What a reader would see as a flicker: a row that comes and goes
+        // while its mark decides what it is, or a mark shown until its partner
+        // takes it away.
+        for (rows, cols) in [(60, 60), (16, 40), (10, 24)] {
+            let mut streamed = Streamed::new(rows, cols);
+            let mut composer = 0;
+            for (at, character) in STREAMED.char_indices() {
+                streamed.stream(&character.to_string(), 1);
+                let screen = streamed.screen();
+                let now = screen.iter().rposition(|row| row.starts_with('\u{2503}'));
+                let now = now.expect("the composer");
+                let so_far = &STREAMED[..at + character.len_utf8()];
+                assert!(now >= composer, "{so_far:?} moved it up: {screen:#?}");
+                composer = now;
+                let shown = screen.join("\n");
+                for mark in ["**", "`", "](", "##"] {
+                    assert!(!shown.contains(mark), "{so_far:?} shows {screen:#?}");
+                }
             }
         }
     }

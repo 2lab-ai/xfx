@@ -1,8 +1,9 @@
 //! The streaming presenter (`assistant_presentation.zig`).
 //!
 //! Text arrives in arbitrary chunks. A line is held until its `\n` arrives
-//! and is then rendered at once, so prose streams line by line; a fenced or
-//! indented code block, a pipe table, and a thematic rule are held until
+//! and is then rendered at once, so committed prose comes line by line -- what
+//! is held shows meanwhile through [`MarkdownProcessor::unfinished`]; a fenced
+//! or indented code block, a pipe table, and a thematic rule are held until
 //! complete and handed to the caller whole when the caller asks for them
 //! through [`MarkdownCompletions`]. Without a completion each renders inline
 //! instead: code behind a dim `│ ` rule, a table as aligned rows, a rule as a
