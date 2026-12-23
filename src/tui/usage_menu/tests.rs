@@ -464,7 +464,7 @@ fn the_heading_gives_up_the_sign_in_then_the_other_periods_then_the_status() {
     assert_eq!(at(Status::Ready, 120), format!("{left}{}{right}", " ".repeat(46)));
     assert_eq!(
         at(Status::Ready, 60),
-        format!("{left}  API key (A\u{2026} \u{b7} updated just now")
+        format!("{left}  API key (AI\u{2026} \u{b7} updated just now")
     );
     assert_eq!(at(Status::Ready, 50), format!("{left}       updated just now"));
     assert_eq!(at(Status::Ready, 40), "Usage 5  [month]        updated just now");

@@ -110,7 +110,7 @@ use super::inline_completion;
 use super::input::{Action, Decoder, Delivery, FeatureAction, Input, Key, KeyReport};
 use super::layout::{self, Geometry};
 use super::mcp_args::{self, McpArgs};
-use super::model_column::{self, Chosen, Column, Edit as ColumnEdit, Known};
+use super::model_column::{self, Chosen, Column, InUse, Known};
 use super::model_menu::{ModelAction, ModelMenu};
 use super::notice::{self, unattributed};
 use super::pacer::Pacer;
@@ -978,18 +978,11 @@ pub(crate) struct Shell {
     /// upstream's truecolor answer until the launch says otherwise
     /// ([`Self::set_ultra_marker`]).
     ultra: &'static str,
-    /// `/model`'s inline column picker ([`super::model_column`]): which column
-    /// is open over the composer's `/model ` line, which model is pending and
-    /// which row is marked. A view of the composer like the completion menu,
-    /// reconciled with it on every change ([`Self::reconcile_column`]).
+    /// `/model`'s inline column picker ([`super::model_column`]): what is
+    /// marked in each column of the composer's `/model ` line. A view of the
+    /// composer like the completion menu, reconciled with it on every change
+    /// ([`Self::reconcile_column`]).
     column: Column,
-    /// The composer's text as the column last saw it, which is how it tells an
-    /// edit from a caret move.
-    column_seen: String,
-    /// What the change being reconciled was, as far as the column's later
-    /// stages care: set by the typing and the Backspace that may keep them, and
-    /// taken by the reconcile.
-    column_edit: ColumnEdit,
     /// What the last **completed** turn that was counted reported as its input
     /// tokens.
     ///
@@ -2702,8 +2695,6 @@ impl Shell {
             held_speed: Vec::new(),
             ultra: super::theme::ULTRA_TRUECOLOR,
             column: Column::default(),
-            column_seen: String::new(),
-            column_edit: ColumnEdit::Other,
             context_used: None,
             editor: Editor::new(),
             paste: Paste::default(),
@@ -3445,8 +3436,8 @@ impl Shell {
         let catalog = known(self.catalog_known, &self.catalog);
         let query = self
             .column
-            .active(self.editor.text(), &self.model)
-            .filter(|_| self.help_menu.is_none() && self.model_menu.is_none());
+            .active(self.editor.text(), self.in_use(), catalog)
+            .filter(|_| !self.composer_searched());
         if let Some(preview) = query.and_then(|query| self.column.preview(&query, catalog)) {
             let entry = catalog.entry(&preview.model);
             let offers =
@@ -3480,8 +3471,8 @@ impl Shell {
         // `:664-665@481104fd`; `fx-p5-effort-fork-effort-column-40x120-col-down`
         // and `-space-first`). The model and its speed are the ones in force.
         let previewed = query
-            .filter(model_column::Query::effort_command)
-            .and_then(|query| self.column.marked_level(&query, catalog));
+            .filter(|query| query.effort_command())
+            .and_then(|query| self.column.chosen_effort(&query, catalog));
         let effort = match previewed {
             Some(level) => (!level.is_default()).then_some(level),
             None => {
@@ -3642,13 +3633,11 @@ impl Shell {
         // `/effort ` column, for a model in force that has levels: one without
         // has none, and its line shows nothing here at all
         // (`app_render_runtime.zig:750@481104fd`).
+        let catalog = known(self.catalog_known, &self.catalog);
         if self
             .column
-            .active(self.editor.text(), &self.model)
-            .is_some_and(|query| {
-                self.column
-                    .shows(&query, known(self.catalog_known, &self.catalog))
-            })
+            .active(self.editor.text(), self.in_use(), catalog)
+            .is_some_and(|query| Column::shows(&query, catalog))
         {
             return Some(Slot::Column);
         }
@@ -4512,7 +4501,7 @@ impl Shell {
             return;
         }
         self.column.reset();
-        self.column.dismiss();
+        self.column.dismiss(self.editor.text());
         self.refit();
         self.render.request(Reason::Modal);
         self.render.request(Reason::Footer);
@@ -7663,8 +7652,6 @@ impl Shell {
         self.clear_composer();
         self.refit();
         self.render.request(Reason::Modal);
-        self.column
-            .run_at(&self.settings.effort, self.settings.speed());
         let entry = self.catalog.iter().find(|entry| entry.id == id).cloned();
         match entry.map(|entry| self.column.choose(&entry)) {
             Some(Chosen::Efforts(text) | Chosen::Speeds(text)) => self.write_column_text(&text),
@@ -7675,17 +7662,29 @@ impl Shell {
         }
     }
 
+    /// What the session runs at, which the inline column starts on.
+    fn in_use(&self) -> InUse<'_> {
+        InUse {
+            model: &self.model,
+            effort: &self.settings.effort,
+            speed: self.settings.speed(),
+        }
+    }
+
     /// The inline column's rows, under the argument they are about, exactly as
     /// many as the band gave it ([`model_column::height`]).
     fn column_rows(&self) -> Vec<String> {
-        let text = self.editor.text();
-        let Some(query) = self.column.active(text, &self.model) else {
+        let catalog = known(self.catalog_known, &self.catalog);
+        let Some(query) = self
+            .column
+            .active(self.editor.text(), self.in_use(), catalog)
+        else {
             return Vec::new();
         };
         let anchor = self.anchor_at(query.token_start);
         self.column.rows(
             &query,
-            known(self.catalog_known, &self.catalog),
+            catalog,
             anchor,
             self.geometry.cols,
             self.geometry.panel,
@@ -7703,16 +7702,14 @@ impl Shell {
     /// end land on the other; Tab writes the marked row into the
     /// composer; Left steps back a column -- and is the caret's from the first;
     /// Escape puts the column away and leaves the text; Enter takes the marked
-    /// row, or falls through to the composer's own submit when the column has
-    /// nothing to give (the explicit form pasted whole, an id nothing lists).
-    /// **A space is the column's** whether or not it advances, as upstream's
-    /// is: it moves on from a model spelled exactly, and does nothing else.
-    /// Home, End, the word moves and Alt's and Super's held Up and Down throw
-    /// a later column away and move the caret.
+    /// row, or falls through to the composer's own submit when the model column
+    /// has nothing to give (an id nothing lists). A space moves on from a model
+    /// or a level spelled exactly, and is text anywhere else
+    /// ([`Self::advance_column`]).
     ///
     /// **An `/effort ` line is the column's too**, with or without levels to
     /// show (`hasModelQuery`, `input_completion_runtime.zig:629-631@481104fd`):
-    /// Up and Down walk the levels, a space goes nowhere, Left is the caret's,
+    /// Up and Down walk the levels, a space is text, Left is the caret's,
     /// Tab writes `/effort <level>`, and Enter applies the level -- or, with
     /// none to apply, goes on to the composer's submit, where `/effort` says
     /// why. And Tab on a bare `/effort` opens it on the level in use
@@ -7736,26 +7733,12 @@ impl Shell {
                         | Action::Left
                         | Action::Escape
                         | Action::Submit
-                        | Action::Home
-                        | Action::End
-                        | Action::WordLeft
-                        | Action::WordRight
-                        | Action::ParagraphUp
-                        | Action::ParagraphDown
-                        | Action::DraftStart { .. }
-                        | Action::DraftEnd { .. }
                 )
         );
-        // Nor while the settings menu is up: the draft is its search, and a
-        // `/model ` typed there names a setting, not a model. Nor under
-        // `/mcp`'s menu, whose filter the draft is and which is drawn in the
-        // slot over any column: a Tab or a space it passes on is the filter's.
-        if !bound
-            || self.help_menu.is_some()
-            || self.model_menu.is_some()
-            || self.settings_menu.is_some()
-            || self.mcp_menu.is_some()
-        {
+        // Nor while a menu searches with the draft, which is drawn in the slot
+        // over any column: a `/model ` typed there names no model, and a Tab
+        // or a space it passes on is the search's.
+        if !bound || self.composer_searched() {
             return false;
         }
         // Tab on a bare `/effort`, after the menus' Tabs and before the
@@ -7768,25 +7751,26 @@ impl Shell {
             self.open_effort_column();
             return true;
         }
-        if self
-            .column
-            .active(self.editor.text(), &self.model)
-            .is_none()
-        {
+        if !model_column::shaped_line(self.editor.text()) {
             return false;
         }
         // A `/model` line, so short in every real case; owned, because what
         // the column does next writes the composer it was read from.
         let text = self.editor.text().to_string();
-        let current = self.model.clone();
-        let Some(query) = self.column.active(&text, &current) else {
+        let (model, effort) = (self.model.clone(), self.settings.effort.clone());
+        let in_use = InUse {
+            model: &model,
+            effort: &effort,
+            speed: self.settings.speed(),
+        };
+        let Some(query) =
+            self.column
+                .active(&text, in_use, known(self.catalog_known, &self.catalog))
+        else {
             return false;
         };
         match event {
-            Input::Text(' ') => {
-                self.advance_column(&query);
-                true
-            }
+            Input::Text(' ') => self.advance_column(&query),
             // No column before an `/effort ` line's to step back into.
             Input::Action(Action::Left) if query.effort_command() => false,
             // The arrows, `C-j`/`C-k` and a page -- the composer's row cap --
@@ -7831,7 +7815,7 @@ impl Shell {
             Input::Action(Action::Left) => {
                 match self
                     .column
-                    .step_back(known(self.catalog_known, &self.catalog))
+                    .step_back(&query, known(self.catalog_known, &self.catalog))
                 {
                     Some(text) => {
                         self.write_column_text(&text);
@@ -7841,72 +7825,47 @@ impl Shell {
                 }
             }
             Input::Action(Action::Escape) => {
-                self.column.dismiss();
+                self.column.dismiss(&text);
                 self.refit();
                 self.render.request(Reason::Modal);
                 self.render.request(Reason::Footer);
                 true
             }
             Input::Action(Action::Submit) => self.submit_column(&query),
-            // And Alt's and Super's held Up and Down, which fx routes through
-            // the same arm (`abandonModelPickerOptions`,
-            // `app_input_runtime.zig:298-308@481104fd`).
-            Input::Action(
-                Action::Home
-                | Action::End
-                | Action::WordLeft
-                | Action::WordRight
-                | Action::ParagraphUp
-                | Action::ParagraphDown
-                | Action::DraftStart { .. }
-                | Action::DraftEnd { .. },
-            ) => {
-                if self.column.pending().is_some() {
-                    self.column.reset();
-                }
-                false
-            }
             _ => false,
         }
     }
 
-    /// A space at the column (`advanceModelPickerOnSpace`,
-    /// `input_completion_runtime.zig:1123-1147`): from the model column, a
-    /// model spelled exactly is taken as Enter would take it -- which for a
-    /// model with no levels and no speed **makes the change**, so the rest of
-    /// a typed `/model <id> <more>` arrives in an emptied composer and is sent
-    /// as a prompt, exactly as upstream's is
-    /// (`fx-model2-40x120-explicit-bad-effort`). From the effort column, a
-    /// level spelled exactly opens the speed column for a model that offers
-    /// either speed ([`Column::advance_effort`]). Otherwise it does nothing --
-    /// and on an `/effort ` line it never does anything, there being no
-    /// column after its own (`:1221@481104fd`).
-    fn advance_column(&mut self, query: &model_column::Query<'_>) {
+    /// A space at the column (`advanceModelPickerOnSpace`), and whether it was
+    /// taken: after a model spelled exactly, the text that opens its next
+    /// column; after a level spelled exactly, the speed column of a model that
+    /// offers a speed. Anywhere else, after a model with nothing more to pick
+    /// included, it is text: a space never makes a change.
+    fn advance_column(&mut self, query: &model_column::Query<'_>) -> bool {
         if !self.editor.caret_at_end() || query.effort_command() {
-            return;
+            return false;
         }
         let catalog = known(self.catalog_known, &self.catalog);
-        match query.stage {
+        let text = match query.stage {
             model_column::Stage::Model => {
-                let Some(entry) = Column::exact_model(query.query, catalog).cloned() else {
-                    return;
-                };
-                self.chose_model(&entry);
+                Column::exact_model(query.query, catalog).and_then(|entry| {
+                    match self.column.choose(entry) {
+                        Chosen::Efforts(text) | Chosen::Speeds(text) => Some(text),
+                        Chosen::Commit(_) => None,
+                    }
+                })
             }
-            model_column::Stage::Effort => {
-                let Some(effort) = self.column.exact_effort(query, catalog) else {
-                    return;
-                };
-                let Some(entry) = self.column.pending().and_then(|id| catalog.entry(id)) else {
-                    return;
-                };
-                let entry = entry.clone();
-                if let Some(text) = self.column.advance_effort(&entry, &effort) {
-                    self.write_column_text(&text);
-                }
-            }
-            model_column::Stage::Speed => {}
-        }
+            model_column::Stage::Effort => query
+                .entry(catalog)
+                .zip(Column::exact_effort(query, catalog))
+                .and_then(|(entry, effort)| self.column.speeds_after(entry, &effort, false)),
+            model_column::Stage::Speed => None,
+        };
+        let Some(text) = text else {
+            return false;
+        };
+        self.write_column_text(&text);
+        true
     }
 
     /// Enter at the column (`submitModelPicker`,
@@ -7942,12 +7901,7 @@ impl Shell {
                 true
             }
             model_column::Stage::Effort => {
-                let Some(entry) = self
-                    .column
-                    .pending()
-                    .and_then(|id| catalog.entry(id))
-                    .cloned()
-                else {
+                let Some(entry) = query.entry(catalog).cloned() else {
                     return false;
                 };
                 // Nothing that matches: the Return is spent, the column stays.
@@ -7957,23 +7911,15 @@ impl Shell {
                 // On to the speeds for a model that offers one; the change,
                 // with this level and the session's Fast as far as the model
                 // offers it, for one that does not.
-                let next = self.column.chose_effort(&entry, &effort, query.query);
-                match next {
+                let own = self.column.passes_over(query);
+                match self.column.speeds_after(&entry, &effort, own) {
                     Some(text) => self.write_column_text(&text),
-                    None => {
-                        let effort = (!self.column.passed_over()).then_some(effort);
-                        self.commit_column(entry.id, effort, None);
-                    }
+                    None => self.commit_column(entry.id, (!own).then_some(effort), None),
                 }
                 true
             }
             model_column::Stage::Speed => {
-                let Some(entry) = self
-                    .column
-                    .pending()
-                    .and_then(|id| catalog.entry(id))
-                    .cloned()
-                else {
+                let Some(entry) = query.entry(catalog).cloned() else {
                     return false;
                 };
                 // Nothing that matches: the Return is spent, the column stays.
@@ -7985,7 +7931,7 @@ impl Shell {
                 // `session_commands.zig:899-902`).
                 let effort = self
                     .column
-                    .speed_effort()
+                    .speed_effort(query)
                     .filter(|_| !Effort::options(&entry).is_empty());
                 self.commit_column(entry.id, effort, Some(speed));
                 true
@@ -8031,17 +7977,15 @@ impl Shell {
         // Refused only by the byte budget, and a catalog id is bounded far
         // below it, into a composer this call has just emptied.
         let _ = self.editor.insert(text);
-        self.column_edit = ColumnEdit::Written;
         self.amended(None);
     }
 
     /// Tab on a bare `/effort` (`openCurrentEffortPicker`): the composer reads
     /// `/effort `, and the column under it -- for a model in force with levels
-    /// -- starts on the level in use, as after a space. Whatever `/model` had
-    /// pending is let go.
+    /// -- starts on the level in use, as after a space.
     fn open_effort_column(&mut self) {
-        let text = self.column.open_levels();
-        self.write_column_text(&text);
+        self.column.reset();
+        self.write_column_text(model_column::EFFORT_PREFIX);
     }
 
     /// Settles the inline column against what the composer now holds, and
@@ -8050,38 +7994,23 @@ impl Shell {
     /// Called from [`Self::moved`], beside the completion menu's reconcile, so
     /// every change to the draft is seen by both.
     fn reconcile_column(&mut self) {
-        let edit = std::mem::take(&mut self.column_edit);
-        // Nothing to settle for a draft that is no `/model` line, was none at
-        // the last look, and finds the column at rest -- which is every
-        // keystroke of an ordinary prompt, so it costs a prefix check and
-        // never a copy of the draft.
-        let shaped = model_column::shaped_line(self.editor.text());
-        if !shaped && self.column_seen.is_empty() && self.column.at_rest() {
+        // Nothing to settle for a draft that is no `/model` line and finds the
+        // column at rest -- which is every keystroke of an ordinary prompt, so
+        // it costs a prefix check and never a copy of the draft.
+        if !model_column::shaped_line(self.editor.text()) && self.column.at_rest() {
             return;
         }
-        self.column
-            .run_at(&self.settings.effort, self.settings.speed());
-        let at_end = self.editor.caret_at_end();
-        if self.editor.text() != self.column_seen {
-            // Only a `/model` line is remembered: it is the only text a later
-            // column's edit rule is asked about.
-            let now = if shaped {
-                self.editor.text().to_string()
-            } else {
-                String::new()
-            };
-            let before = std::mem::replace(&mut self.column_seen, now);
-            self.column
-                .edited(&before, self.editor.text(), edit, at_end);
-        }
+        self.column.settle(self.editor.text());
         // Not for an `/effort ` line: its column lists what the catalog
         // already says, as the command does, and asks for nothing.
-        if self.help_menu.is_none()
-            && self.model_menu.is_none()
-            && self.settings_menu.is_none()
+        if !self.composer_searched()
             && self
                 .column
-                .active(self.editor.text(), &self.model)
+                .active(
+                    self.editor.text(),
+                    self.in_use(),
+                    known(self.catalog_known, &self.catalog),
+                )
                 .is_some_and(|query| !query.effort_command())
         {
             self.want_catalog(CatalogAsk::AWAITED);
@@ -8136,7 +8065,11 @@ impl Shell {
             || self.composer_searched()
             || self
                 .column
-                .active(self.editor.text(), &self.model)
+                .active(
+                    self.editor.text(),
+                    self.in_use(),
+                    known(self.catalog_known, &self.catalog),
+                )
                 .is_some()
         {
             return;
@@ -9802,7 +9735,7 @@ impl Shell {
                     Action::PageDown => page,
                     _ => 1,
                 };
-                if args.step_by(delta) {
+                if args.step_by(delta, self.geometry.panel) {
                     self.render.request(Reason::Modal);
                 }
                 true
@@ -13372,7 +13305,6 @@ impl Shell {
             return;
         }
         if let Some(delta) = self.editor.insert(typed) {
-            self.column_edit = ColumnEdit::Typed;
             // Opened once the `$` is in, so the edit's own reconcile reads it.
             if mention {
                 // A new episode: a dismissed ghost is forgotten
@@ -13567,11 +13499,6 @@ impl Shell {
             | Action::ControlK
             | Action::KillToStart => {
                 let delta = self.editor.apply(action, self.text_cols());
-                // The one deletion a later column survives
-                // (`shouldPreserveModelPickerBackspace`).
-                if action == Action::Backspace {
-                    self.column_edit = ColumnEdit::Backspace;
-                }
                 self.amended(delta);
             }
             // A page of composer rows, as far as the draft goes and no
@@ -16531,7 +16458,11 @@ impl Shell {
         if !(self.render.owed() || ticked) || !matches!(self.slot(), Some(Slot::Column)) {
             return;
         }
-        let Some(query) = self.column.active(self.editor.text(), &self.model) else {
+        let Some(query) = self.column.active(
+            self.editor.text(),
+            self.in_use(),
+            known(self.catalog_known, &self.catalog),
+        ) else {
             return;
         };
         if query.stage != model_column::Stage::Model {
@@ -27998,8 +27929,8 @@ mod tests {
         // `p5-paragraph-move-menus`: fx's `visual_*` walk the open picker as
         // the arrows do (`routeNonSlashPickerMove` and the slash completion,
         // `input_completion_runtime.zig:230-259@481104fd`); `paragraph_*` and
-        // `draft_*` never reach one, and drop a later `/model` column
-        // (`abandonModelPickerOptions`, `app_input_runtime.zig:298-309`).
+        // `draft_*` never reach one: they move the caret, and the text -- which is
+        // what names a `/model` column -- is as it was.
         let mut shell = shell(24, 80);
         shell.route_bytes(b"/st");
         let marked = |shell: &Fixture| shell.picker.as_ref().expect("a menu").marked().0;
@@ -28040,16 +27971,17 @@ mod tests {
         assert_eq!(files.band_rows(), home.band_rows());
         assert_eq!(files.editor.caret(), 0);
         // `/model`'s effort column: Shift walks the levels, Alt and Super
-        // put the column back to the models.
+        // leave them.
         let mut levels = harness_shell();
         levels.route_bytes(b"/model gpt\r\x1b[1;2B");
         assert!(levels.hint().ends_with("\u{b7} low"), "{}", levels.hint());
         for key in [&b"\x1b[1;3B"[..], b"\x1b[1;3A", b"\x1b[1;9B", b"\x1b[1;10A"] {
             let mut shell = harness_shell();
             shell.route_bytes(b"/model gpt\r");
-            assert!(shell.column.pending().is_some());
+            let before = column(&shell);
             shell.route_bytes(key);
-            assert_eq!(shell.column.pending(), None, "{key:?} kept the column");
+            assert_eq!(column(&shell), before, "{key:?} moved the column");
+            assert!(shell.hint().ends_with("gpt-6-astra"), "{}", shell.hint());
         }
     }
 
@@ -28472,15 +28404,14 @@ mod tests {
     }
 
     #[test]
-    fn super_left_right_and_the_draft_edges_move_no_menu_and_drop_a_model_column() {
+    fn super_left_right_and_the_draft_edges_move_no_menu_and_no_column() {
         // To fx these are composer moves (`line_start`/`line_end`,
         // `draft_start`/`draft_end`, `modifiedArrowAction`,
         // `escape_parser.zig:73-108@481104fd`). A compact menu acts on the
         // plain arrows alone (`routeCompactCommandMenuEscapeAction`,
         // `app_input_runtime.zig:2228-2263`) and the settings menu on the
-        // plain Left and Right alone (`:984-992`); the composer's arm drops a
-        // later `/model` column and moves the caret (`abandonModelPickerOptions`,
-        // `:298-309`), as Home does (`shortcuts.zig:51-52`).
+        // plain Left and Right alone (`:984-992`); the composer's arm moves the
+        // caret, and a `/model` column stays the one the text names.
         let keys: [&[u8]; 8] = [
             b"\x1b[1;9D",
             b"\x1b[1;9C",
@@ -28514,9 +28445,9 @@ mod tests {
         for key in keys {
             let mut shell = harness_shell();
             shell.route_bytes(b"/model gpt\r");
-            assert!(shell.column.pending().is_some());
+            let before = column(&shell);
             shell.route_bytes(key);
-            assert_eq!(shell.column.pending(), None, "{key:?} kept the column");
+            assert_eq!(column(&shell), before, "{key:?} moved the column");
         }
         // What the menus are handed, once folded: Home, End or a move to the
         // draft's edge, none of them a key of a compact menu's or the
@@ -37545,6 +37476,9 @@ mod tests {
         ] {
             let mut shell = harness_shell();
             pasted(&mut shell, line);
+            // Over the column, which would take the Return itself where the
+            // text names a level or a speed.
+            shell.route_bytes(b"\x1b");
             shell.route_bytes(b"\r");
             assert_eq!(
                 shell.document().join(""),
@@ -38030,10 +37964,7 @@ mod tests {
         // And `/model` with no space is a command name, with no column.
         let mut bare = harness_shell();
         bare.route_bytes(b"/model");
-        assert!(bare
-            .column
-            .active(bare.editor.text(), &bare.model)
-            .is_none());
+        assert!(!matches!(bare.slot(), Some(Slot::Column)));
     }
 
     #[test]
@@ -38228,8 +38159,7 @@ mod tests {
         shell.route_bytes(b"xh");
         assert_eq!(column(&shell)[0], format!("{}xhigh", " ".repeat(28)));
         shell.route_bytes(b"\x7f\x7f");
-        assert_eq!(column(&shell).len(), 6);
-        assert_eq!(shell.column.pending(), Some("openai/gpt-6-astra"));
+        assert_eq!(column(&shell)[0], format!("{}default", " ".repeat(28)));
         shell.route_bytes(b"max");
         assert_eq!(
             column(&shell)[0],
@@ -38281,29 +38211,24 @@ mod tests {
 
     #[test]
     fn a_level_on_a_model_with_fast_opens_the_speeds_and_the_footer_previews_the_mark() {
-        // `fx-model-column-40x120-gpt-enter`, `effort-down`: Fast is marked
-        // for a model that offers it the moment its levels open, and the
-        // footer says so before anything is chosen.
+        // `fx-model-column-40x120-gpt-enter`, `effort-down` v0.0.21: the
+        // footer shows no speed before one is chosen.
         let mut shell = speed_shell();
         shell.route_bytes(b"/model gpt\r");
         assert_eq!(shell.editor.text(), "/model openai/gpt-6-astra ");
         assert!(
-            shell
-                .hint()
-                .ends_with("auto \u{b7} gpt-6-astra \u{b7} \u{26a1}\u{fe0e}"),
+            shell.hint().ends_with("auto \u{b7} gpt-6-astra"),
             "{}",
             shell.hint()
         );
         shell.route_bytes(b"\x1b[B");
         assert!(
-            shell
-                .hint()
-                .ends_with("auto \u{b7} gpt-6-astra \u{b7} low \u{b7} \u{26a1}\u{fe0e}"),
+            shell.hint().ends_with("auto \u{b7} gpt-6-astra \u{b7} low"),
             "{}",
             shell.hint()
         );
-        // Enter on the level opens the speeds under the next token, `fast`
-        // marked (`submitModelPicker`, `:1183`), and changes nothing yet.
+        // Enter on the level opens the speeds under the next token, the one in
+        // use marked, and changes nothing yet.
         shell.route_bytes(b"\r");
         assert_eq!(shell.editor.text(), "/model openai/gpt-6-astra low ");
         assert!(shell.controlled().is_none(), "the level made the change");
@@ -38318,8 +38243,13 @@ mod tests {
                 String::new()
             ]
         );
-        // Down to `ultrafast`: previewed in Ultra's yellow.
-        shell.route_bytes(b"\x1b[B");
+        assert!(
+            shell.hint().ends_with("auto \u{b7} gpt-6-astra \u{b7} low"),
+            "{}",
+            shell.hint()
+        );
+        // Down past `fast` to `ultrafast`: previewed in Ultra's yellow.
+        shell.route_bytes(b"\x1b[B\x1b[B");
         assert!(
             shell.hint().ends_with(&format!(
                 "auto \u{b7} gpt-6-astra \u{b7} low \u{b7} {}",
@@ -38370,16 +38300,25 @@ mod tests {
     }
 
     #[test]
-    fn the_speeds_step_back_complete_and_open_on_a_space_as_upstreams_do() {
+    fn the_speeds_step_back_complete_and_open_on_a_space() {
         let mut shell = speed_shell();
         shell.route_bytes(b"/model gpt\r\r");
-        assert_eq!(shell.editor.text(), "/model openai/gpt-6-astra auto ");
-        // Tab writes all three tokens and keeps the column.
-        shell.route_bytes(b"\t");
-        assert_eq!(shell.editor.text(), "/model openai/gpt-6-astra auto fast");
-        assert_eq!(shell.column.pending(), Some("openai/gpt-6-astra"));
-        // Left goes back to the levels, the session's speed -- Normal --
-        // marked now, so the footer previews none.
+        assert_eq!(shell.editor.text(), "/model openai/gpt-6-astra default ");
+        // Down to `fast`, and Tab writes all three tokens and keeps the column
+        // (`fx-model-speed-40x120-speed-tab` v0.0.21).
+        shell.route_bytes(b"\x1b[B\t");
+        assert_eq!(
+            shell.editor.text(),
+            "/model openai/gpt-6-astra default fast"
+        );
+        assert!(
+            shell
+                .hint()
+                .ends_with("auto \u{b7} gpt-6-astra \u{b7} \u{26a1}\u{fe0e}"),
+            "{}",
+            shell.hint()
+        );
+        // Left goes back to the levels, whose footer previews the speed in use.
         shell.route_bytes(b"\x1b[D");
         assert_eq!(shell.editor.text(), "/model openai/gpt-6-astra ");
         assert!(
@@ -38398,11 +38337,11 @@ mod tests {
             (made.effort, made.speed),
             (Some(Effort::Named("high".to_string())), Some(Speed::Normal))
         );
-        // A model with levels and no speed: the space after its level does
+        // A model with levels and no speed: the space after its level opens
         // nothing, and Enter on it commits (`zai/glm-5.2`, `models-effort.json`).
         let _ = shell.document();
         shell.route_bytes(b"/model glm\rlow ");
-        assert_eq!(shell.editor.text(), "/model zai/glm-5.2 low");
+        assert_eq!(shell.editor.text(), "/model zai/glm-5.2 low ");
         shell.route_bytes(b"\r");
         let made = change(&mut shell);
         assert_eq!((made.name.as_str(), made.speed), ("zai/glm-5.2", None));
@@ -38810,28 +38749,32 @@ mod tests {
     }
 
     #[test]
-    fn a_typed_exact_id_and_a_space_commits_a_model_with_no_levels_and_the_rest_is_a_prompt() {
-        // Trap 1 (`fx-model2-40x120-explicit-bad-effort`): typed key by key,
-        // the space after an exact id is the column's, and for a model with no
-        // levels it makes the change -- so `high` arrives in an empty composer
-        // and goes as a prompt.
+    fn a_space_after_an_exact_id_makes_no_change() {
+        // `fx-model-effort-40x120-trap` v0.0.21: typed key by key, a space
+        // after a model with nothing more to pick is text, so the level after
+        // it is refused as a pasted one is and is never sent as a prompt.
         let mut shell = harness_shell();
         shell.route_bytes(b"/model fake/model-a high\r");
-        let made = change(&mut shell);
-        assert_eq!((made.name.as_str(), made.picker), ("fake/model-a", true));
-        assert_eq!(shell.picks_up(), TurnWork::Submit("high".to_string()));
-        // A space that names nothing exactly is swallowed, as upstream's is.
+        assert!(shell.controlled().is_none(), "the space made the change");
+        assert_eq!(shell.editor.text(), "/model fake/model-a high");
+        assert_eq!(
+            shell.document(),
+            said(notice::Notice::error(
+                "",
+                "Reasoning effort is unavailable for the active model"
+            ))
+        );
+        // A space inside a search is text too (`fx-p5-input-model-rank-
+        // 40x120-c-anthropic-opus`).
         let mut other = harness_shell();
-        other.route_bytes(b"/model fake ");
-        assert_eq!(other.editor.text(), "/model fake");
-        // A model with levels moves on to them.
-        other.take_draft();
-        other.amended(None);
-        other.route_bytes(b"/model xai/grok-4.7 ");
-        assert!(other.controlled().is_some());
-        other.route_bytes(b"/model openai/gpt-6-astra ");
+        other.route_bytes(b"/model xai grok");
+        assert_eq!(other.editor.text(), "/model xai grok");
+        assert_eq!(column(&other)[0], "         xai/grok-4.7");
+        // An id in another case moves on spelled as the catalog spells it.
+        other.route_bytes(&[0x15]);
+        other.route_bytes(b"/model OPENAI/gpt-6-astra ");
         assert_eq!(other.editor.text(), "/model openai/gpt-6-astra ");
-        assert_eq!(other.column.pending(), Some("openai/gpt-6-astra"));
+        assert_eq!(column(&other)[0], format!("{}default", " ".repeat(28)));
     }
 
     #[test]
@@ -38869,16 +38812,36 @@ mod tests {
         let mut efforts = harness_shell();
         efforts.route_bytes(b"/model gpt\r\x1b[B\x1b[B\t");
         assert_eq!(efforts.editor.text(), "/model openai/gpt-6-astra medium");
-        assert_eq!(efforts.column.pending(), Some("openai/gpt-6-astra"));
+        assert_eq!(column(&efforts)[0], format!("{}medium", " ".repeat(28)));
     }
 
     #[test]
-    fn a_paste_puts_the_column_back_to_the_models() {
-        let mut shell = harness_shell();
-        shell.route_bytes(b"/model gpt\r");
-        assert!(shell.column.pending().is_some());
-        pasted(&mut shell, "low");
-        assert_eq!(shell.column.pending(), None, "a paste was taken for typing");
+    fn a_pasted_model_line_opens_the_column_its_text_names() {
+        // `fx-model-speed-40x120-explicit-bad` v0.0.21: the text is the only
+        // record of what was picked, however it was put there.
+        let mut shell = speed_shell();
+        pasted(&mut shell, "/model openai/gpt-6-astra high ultra");
+        assert_eq!(column(&shell)[0], format!("{}ultrafast", " ".repeat(33)));
+        assert!(
+            shell.hint().ends_with(&format!(
+                "auto \u{b7} gpt-6-astra \u{b7} high \u{b7} {}",
+                ultra_marker()
+            )),
+            "{}",
+            shell.hint()
+        );
+        shell.route_bytes(&[0x15]);
+        pasted(&mut shell, "/model anthropic/claude-opus-5 high ultrafast");
+        assert_eq!(
+            column(&shell)[0],
+            format!("{}no matching mode", " ".repeat(38))
+        );
+        shell.route_bytes(b"\r");
+        assert!(shell.controlled().is_none() && shell.document().is_empty());
+        assert_eq!(
+            shell.editor.text(),
+            "/model anthropic/claude-opus-5 high ultrafast"
+        );
     }
 
     #[test]
@@ -41119,10 +41082,7 @@ mod tests {
             "the menu outlived the word it was completing"
         );
         assert!(
-            with_argument
-                .column
-                .active(with_argument.editor.text(), &with_argument.model)
-                .is_some(),
+            matches!(with_argument.slot(), Some(Slot::Column)),
             "the completed /model opened no column"
         );
         assert_eq!(
@@ -44817,23 +44777,6 @@ mod tests {
     // (`app_input_runtime.zig:479-488@481104fd`, `syncCatalogMenus` at
     // `:485`), as a Backspace does.
 
-    /// The band's item rows of a catalog menu -- the catalog's or the
-    /// settings menu's, two cells in -- top first, each with whether it is
-    /// the marked one (painted in the subtitle colour where the rest are
-    /// dim).
-    fn menu_item_rows(shell: &Fixture) -> Vec<(String, bool)> {
-        let indent = "  ";
-        shell
-            .band_rows()
-            .iter()
-            .filter_map(|row| {
-                let marked = row.starts_with(&format!("{indent}{}", PALETTE.subtitle()));
-                let dim = row.starts_with(&format!("{indent}{}", PALETTE.dim()));
-                (marked || dim).then(|| (visible_text(row).trim().to_string(), marked))
-            })
-            .collect()
-    }
-
     /// Down until the window has scrolled, then Up until the mark is the
     /// window's first row: a mark and a window a reset would not give back.
     fn scrolled_mark_at_the_windows_top(
@@ -47232,7 +47175,8 @@ mod tests {
     #[test]
     fn a_mcp_line_opens_its_completions_under_the_argument_and_keeps_the_hint() {
         // `fx-p5-mcp-verbs-40x120-complete-args`, `-complete-show`: at column
-        // 7, no header, six rows, the status line under them.
+        // 7, no header, six rows, the last of an overflowing list its count,
+        // the status line under them.
         let (mut shell, runtime, _home) = mcp_args_shell();
         let hint = shell.hint();
         shell.route_bytes(b"/mcp ");
@@ -47245,7 +47189,11 @@ mod tests {
                 mcp_arg_row("add", 6, "add a server", false),
                 mcp_arg_row("remove", 6, "remove a server and its login", false),
                 mcp_arg_row("login", 6, "sign in to an HTTP server", false),
-                mcp_arg_row("logout", 6, "sign out of an HTTP server", false),
+                format!(
+                    "       {}\u{2193} 3 more{}",
+                    PALETTE.dim(),
+                    PALETTE.reset()
+                ),
             ]
         );
         assert_eq!(shell.hint(), hint, "the hint row was taken over");
@@ -55076,10 +55024,6 @@ mod tests {
         );
         shell.route_bytes(&[0x15]);
         shell.route_bytes(b"/model ");
-        assert!(shell
-            .column
-            .active(shell.editor.text(), &shell.model)
-            .is_some());
         assert!(
             !matches!(shell.slot(), Some(Slot::Column)),
             "the model column took the slot"
@@ -55807,21 +55751,22 @@ mod tests {
             "{}",
             shell.hint()
         );
-        // A space opens it on its first row, whatever is in use
-        // (`-space-first`), and the footer shows the default as no level.
+        // A space opens it on the level in use (`-space-first` v0.0.21), and
+        // the footer shows the default as no level.
         shell.route_bytes(b"/effort ");
         assert!(matches!(shell.slot(), Some(Slot::Column)));
         assert_eq!(
             column(&shell),
             levels_at_ten(&["default", "low", "medium", "high", "xhigh"])
         );
-        assert!(shell.hint().ends_with("gpt-6-astra"), "{}", shell.hint());
-        down(&mut shell, 1);
         assert!(
             shell.hint().ends_with("gpt-6-astra \u{b7} low"),
             "{}",
             shell.hint()
         );
+        shell.route_bytes(b"\x1b[A");
+        assert!(shell.hint().ends_with("gpt-6-astra"), "{}", shell.hint());
+        down(&mut shell, 1);
         shell.route_bytes(b"zz");
         assert_eq!(column(&shell)[0], "          no matching effort");
         // Nothing marked: the level in force.
