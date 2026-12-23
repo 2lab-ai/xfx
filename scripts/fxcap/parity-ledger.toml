@@ -600,8 +600,10 @@ source = ["src/tui/frame.rs:2765", "docs/parity.md:237"]
 
 # fx v0.0.21: what xfx 1.0 does otherwise on purpose. The items were decided on
 # 2026-12-22 in .prd/09-v1-scope.md under the owner's instruction to finish the
-# PRD and to question every item; each can be vetoed, and each lapses half a year
-# after 1.0, when nobody has looked at it again (there is no later [[pin]] yet).
+# PRD and to question every item. They, and every `user decision` below, were
+# decided by the agent that drives 1.0: the owner has not chosen them one by one,
+# and can veto each. Each lapses half a year after 1.0, when nobody has looked at
+# it again (there is no later [[pin]] yet).
 # A pattern holds the words that differ and no others: test_sweep.py proves for
 # each that a changed word is a defect again.
 
@@ -617,7 +619,7 @@ reason = "Allow for this session: fx opens every file of the workspace to edits,
 owner = "user decision 1.0 scope"
 resolution = "the owner takes the wider grant of fx, or keeps this one for good"
 expires = "date:2027-06-23"
-source = [".prd/09-v1-scope.md:102", "docs/parity.md:263"]
+source = [".prd/09-v1-scope.md:102", "docs/parity.md:329"]
 
 [[divergence]]
 id = "left-out-commands"
@@ -631,7 +633,7 @@ reason = "Eight commands of fx are left out of 1.0, each with its reason in the 
 owner = "user decision 1.0 scope"
 resolution = "the owner keeps the item left out for good, or it is built"
 expires = "date:2027-06-23"
-source = [".prd/09-v1-scope.md:75", ".prd/09-v1-scope.md:78", ".prd/09-v1-scope.md:89-91", "docs/parity.md:104"]
+source = [".prd/09-v1-scope.md:75", ".prd/09-v1-scope.md:78", ".prd/09-v1-scope.md:89-91", "docs/parity.md:330"]
 
 [[divergence]]
 id = "left-out-commands-count"
@@ -645,7 +647,7 @@ reason = "The number of commands in /help and under the first six rows of the sl
 owner = "user decision 1.0 scope"
 resolution = "the owner keeps the item left out for good, or it is built"
 expires = "date:2027-06-23"
-source = [".prd/09-v1-scope.md:75", "docs/parity.md:104"]
+source = [".prd/09-v1-scope.md:75", "docs/parity.md:331"]
 
 [[divergence]]
 id = "left-out-commands-count-filtered"
@@ -659,7 +661,7 @@ reason = "The same count when a word filters /help."
 owner = "user decision 1.0 scope"
 resolution = "the owner keeps the item left out for good, or it is built"
 expires = "date:2027-06-23"
-source = [".prd/09-v1-scope.md:75", "docs/parity.md:104"]
+source = [".prd/09-v1-scope.md:75", "docs/parity.md:332"]
 
 [[divergence]]
 id = "left-out-commands-count-below"
@@ -673,7 +675,7 @@ reason = "The count under the slash list when a word filters it, when skills sta
 owner = "user decision 1.0 scope"
 resolution = "the owner keeps the item left out for good, or it is built"
 expires = "date:2027-06-23"
-source = [".prd/09-v1-scope.md:75", "docs/parity.md:104"]
+source = [".prd/09-v1-scope.md:75", "docs/parity.md:333"]
 
 [[divergence]]
 id = "left-out-commands-window"
@@ -687,7 +689,7 @@ reason = "A list with other commands in it has its window on other rows of the s
 owner = "user decision 1.0 scope"
 resolution = "the owner keeps the item left out for good, or it is built"
 expires = "date:2027-06-23"
-source = [".prd/09-v1-scope.md:75", "docs/parity.md:104"]
+source = [".prd/09-v1-scope.md:75", "docs/parity.md:334"]
 
 [[divergence]]
 id = "own-trace-words"
@@ -701,7 +703,7 @@ reason = "/trace writes JSONL for fx's own support tools and says so. xfx writes
 owner = "user decision 1.0 scope"
 resolution = "the owner keeps the item left out for good, or it is built"
 expires = "date:2027-06-23"
-source = [".prd/09-v1-scope.md:87", "docs/parity.md:126"]
+source = [".prd/09-v1-scope.md:87", "docs/parity.md:335"]
 
 [[divergence]]
 id = "left-out-settings"
@@ -715,7 +717,7 @@ reason = "Two settings of fx and one value are left out: the background of messa
 owner = "user decision 1.0 scope"
 resolution = "the owner keeps the item left out for good, or it is built"
 expires = "date:2027-06-23"
-source = [".prd/09-v1-scope.md:92", "docs/parity.md:128", "docs/parity.md:134"]
+source = [".prd/09-v1-scope.md:92", "docs/parity.md:336"]
 
 [[divergence]]
 id = "left-out-settings-window"
@@ -729,7 +731,7 @@ reason = "The same list filtered or scrolled: its count, its columns and the row
 owner = "user decision 1.0 scope"
 resolution = "the owner keeps the item left out for good, or it is built"
 expires = "date:2027-06-23"
-source = [".prd/09-v1-scope.md:92", "docs/parity.md:128"]
+source = [".prd/09-v1-scope.md:92", "docs/parity.md:337"]
 
 [[divergence]]
 id = "own-prompt-and-tools"
@@ -743,7 +745,7 @@ reason = "Ctrl+O's first entry says how long the instructions are and which tool
 owner = "user decision xfx 1.0 differences"
 resolution = "the owner keeps the difference for good, or takes the form of fx"
 expires = "date:2027-06-23"
-source = ["docs/parity.md:264", "docs/parity.md:179"]
+source = ["docs/parity.md:338"]
 
 [[divergence]]
 id = "own-command-tool"
@@ -757,7 +759,7 @@ reason = "fx's tool for commands is `shell` with the action `run`, and Ctrl+O wr
 owner = "user decision xfx 1.0 differences"
 resolution = "the owner keeps the difference for good, or takes the form of fx"
 expires = "date:2027-06-23"
-source = ["docs/parity.md:179", "docs/parity.md:115"]
+source = ["docs/parity.md:339"]
 
 [[divergence]]
 id = "own-stats"
@@ -771,7 +773,7 @@ reason = "/stats counts what the program itself wrote to the terminal, so its fi
 owner = "user decision xfx 1.0 differences"
 resolution = "the owner keeps the difference for good, or takes the form of fx"
 expires = "date:2027-06-23"
-source = ["docs/parity.md:130"]
+source = ["docs/parity.md:340"]
 
 [[divergence]]
 id = "own-status-rows"
@@ -785,7 +787,7 @@ reason = "/status says two things more in xfx: that nothing confines a command, 
 owner = "user decision xfx 1.0 differences"
 resolution = "the owner keeps the difference for good, or takes the form of fx"
 expires = "date:2027-06-23"
-source = ["docs/parity.md:133", ".prd/09-v1-scope.md:90"]
+source = [".prd/09-v1-scope.md:90", "docs/parity.md:341"]
 
 [[divergence]]
 id = "no-sign-in-help"
@@ -799,7 +801,7 @@ reason = "Without a credential fx points at /login. xfx has no sign-in of its ow
 owner = "user decision xfx 1.0 differences"
 resolution = "the owner keeps the difference for good, or takes the form of fx"
 expires = "date:2027-06-23"
-source = [".prd/09-v1-scope.md:90", "docs/parity.md:131", "docs/parity.md:133"]
+source = [".prd/09-v1-scope.md:90", "docs/parity.md:342"]
 
 [[divergence]]
 id = "left-out-trust-line"
@@ -812,7 +814,7 @@ reason = "fx's launch says that a repository's .mcp.json waits for /trust. xfx h
 owner = "user decision 1.0 scope"
 resolution = "the owner keeps the item left out for good, or it is built"
 expires = "date:2027-06-23"
-source = [".prd/09-v1-scope.md:78", "docs/parity.md:118"]
+source = [".prd/09-v1-scope.md:78", "docs/parity.md:343"]
 
 [[divergence]]
 id = "left-out-mcp-words"
@@ -826,7 +828,7 @@ reason = "The usage of /mcp without what 1.0 leaves out: `--no-login`, for a sig
 owner = "user decision 1.0 scope"
 resolution = "the owner keeps the item left out for good, or it is built"
 expires = "date:2027-06-23"
-source = [".prd/09-v1-scope.md:77", ".prd/09-v1-scope.md:81", ".prd/09-v1-scope.md:90", "docs/parity.md:118"]
+source = [".prd/09-v1-scope.md:77", ".prd/09-v1-scope.md:81", ".prd/09-v1-scope.md:90", "docs/parity.md:344"]
 
 [[divergence]]
 id = "own-name-wider-source"
@@ -840,7 +842,7 @@ reason = "/mcp list makes its SOURCE column as wide as its widest path, and ~/.x
 owner = "user decision xfx 1.0 differences"
 resolution = "the owner keeps the difference for good, or takes the form of fx"
 expires = "date:2027-06-23"
-source = ["docs/parity.md:118"]
+source = ["docs/parity.md:345"]
 
 [[divergence]]
 id = "own-image-limit"
@@ -854,7 +856,7 @@ reason = "fx makes a smaller copy of a picture up to 64 MiB. xfx makes none, so 
 owner = "user decision xfx 1.0 differences"
 resolution = "the owner keeps the difference for good, or takes the form of fx"
 expires = "date:2027-06-23"
-source = ["docs/parity.md:123"]
+source = ["docs/parity.md:346"]
 
 [[divergence]]
 id = "own-skill-folders"
@@ -868,7 +870,7 @@ reason = "xfx reads skills from its own folders and from .claude/skills, which f
 owner = "user decision 1.0 scope"
 resolution = "the owner keeps the item left out for good, or it is built"
 expires = "date:2027-06-23"
-source = [".prd/09-v1-scope.md:93", "docs/parity.md:119"]
+source = [".prd/09-v1-scope.md:93", "docs/parity.md:347"]
 
 [[divergence]]
 id = "own-argument-words"
@@ -882,7 +884,7 @@ reason = "The list under a command offers only what xfx takes: no `max` for the 
 owner = "user decision 1.0 scope"
 resolution = "the owner keeps the item left out for good, or it is built"
 expires = "date:2027-06-23"
-source = [".prd/09-v1-scope.md:74", ".prd/09-v1-scope.md:92", "docs/parity.md:116", "docs/parity.md:119", "docs/parity.md:134"]
+source = [".prd/09-v1-scope.md:74", ".prd/09-v1-scope.md:92", "docs/parity.md:348"]
 
 [[divergence]]
 id = "named-marks"
@@ -896,7 +898,7 @@ reason = "The marks that turn the direction of a line or take no room, in what a
 owner = "user decision xfx 1.0 differences"
 resolution = "fx names them in what a command wrote"
 expires = "date:2027-06-23"
-source = ["docs/parity.md:264"]
+source = ["docs/parity.md:349"]
 
 [[divergence]]
 id = "named-in-a-call"
@@ -910,7 +912,7 @@ reason = "The row of a call whose pattern or path holds control characters. fx d
 owner = "user decision xfx 1.0 differences"
 resolution = "fx names them in every call's row"
 expires = "date:2027-06-23"
-source = ["docs/parity.md:264"]
+source = ["docs/parity.md:350"]
 
 [[divergence]]
 id = "skin-tone-without-emoji"
@@ -924,7 +926,7 @@ reason = "A skin tone that follows no emoji. A terminal draws it two cells wide 
 owner = "user decision xfx 1.0 differences"
 resolution = "fx counts it as a terminal draws it"
 expires = "date:2027-06-23"
-source = ["src/tui/wrap.rs:726"]
+source = ["src/tui/wrap.rs:726", "docs/parity.md:351"]
 
 [[divergence]]
 id = "named-drawn-wider"
@@ -938,7 +940,7 @@ reason = "Forty-three characters that a terminal draws wider than both programs 
 owner = "user decision xfx 1.0 differences"
 resolution = "fx names them, or counts them as a terminal draws them"
 expires = "date:2027-06-23"
-source = ["docs/parity.md:264", "docs/parity.md:263"]
+source = ["docs/parity.md:352"]
 
 [[divergence]]
 id = "own-review-keys"
@@ -952,7 +954,7 @@ reason = "A long change is walked with the wheel in fx and with Ctrl+P and Ctrl+
 owner = "user decision xfx 1.0 differences"
 resolution = "the owner keeps the difference for good, or takes the form of fx"
 expires = "date:2027-06-23"
-source = ["docs/parity.md:263"]
+source = ["docs/parity.md:353"]
 
 [[divergence]]
 id = "own-long-amendment"
@@ -966,7 +968,7 @@ reason = "A note to the model that is longer than its row. fx shows one row of i
 owner = "user decision xfx 1.0 differences"
 resolution = "the owner keeps the difference for good, or takes the form of fx"
 expires = "date:2027-06-23"
-source = ["docs/parity.md:263"]
+source = ["docs/parity.md:354"]
 
 [[divergence]]
 id = "own-command-bound"
@@ -980,7 +982,7 @@ reason = "xfx runs no command longer than 8 KiB and says so in its row, where fx
 owner = "user decision xfx 1.0 differences"
 resolution = "the owner keeps the difference for good, or takes the form of fx"
 expires = "date:2027-06-23"
-source = ["docs/parity.md:179"]
+source = ["docs/parity.md:355"]
 
 [[divergence]]
 id = "own-status-line-cut"
@@ -994,7 +996,7 @@ reason = "Beside a long note fx cuts the status line in the middle of a word. xf
 owner = "user decision xfx 1.0 differences"
 resolution = "the owner keeps the difference for good, or takes the form of fx"
 expires = "date:2027-06-23"
-source = ["docs/parity.md:266"]
+source = ["docs/parity.md:356"]
 
 [[divergence]]
 id = "own-refusal-named"
@@ -1008,7 +1010,7 @@ reason = "A model that refused three times is named with the server's own words 
 owner = "user decision xfx 1.0 differences"
 resolution = "the owner keeps the difference for good, or takes the form of fx"
 expires = "date:2027-06-23"
-source = [".prd/08-v1.md:112-113", "docs/parity.md:212"]
+source = [".prd/08-v1.md:112-113", "docs/parity.md:357"]
 
 [[divergence]]
 id = "saved-deny-applied"
@@ -1022,7 +1024,7 @@ reason = "A person told both programs to refuse this very write from now on. fx 
 owner = "user decision xfx 1.0 differences"
 resolution = "fx applies a saved rule to a change of a file"
 expires = "date:2027-06-23"
-source = ["docs/parity.md:115", "docs/parity.md:238"]
+source = ["docs/parity.md:358"]
 
 [[divergence]]
 id = "own-prompt-comes-back"
@@ -1036,7 +1038,7 @@ reason = "A prompt the provider or xfx refused stands in the composer again, to 
 owner = "user decision xfx 1.0 differences"
 resolution = "the owner keeps the difference for good, or takes the form of fx"
 expires = "date:2027-06-23"
-source = ["docs/parity.md:212"]
+source = ["docs/parity.md:359"]
 
 [[divergence]]
 id = "own-image-refusal"
@@ -1050,7 +1052,7 @@ reason = "A picture for a model that takes none. fx asks a second model of its o
 owner = "user decision xfx 1.0 differences"
 resolution = "the owner keeps the difference for good, or takes the form of fx"
 expires = "date:2027-06-23"
-source = ["docs/parity.md:123"]
+source = ["docs/parity.md:360"]
 
 [[divergence]]
 id = "own-resumed-compaction"
@@ -1063,7 +1065,7 @@ reason = "A conversation that was compacted is shown whole after a resume. fx sh
 owner = "user decision xfx 1.0 differences"
 resolution = "the owner keeps the difference for good, or takes the form of fx"
 expires = "date:2027-06-23"
-source = ["docs/parity.md:127"]
+source = ["docs/parity.md:361"]
 
 [[divergence]]
 id = "own-running-commands"
@@ -1077,7 +1079,7 @@ reason = "A command that outlived the turn which started it is named, in the sta
 owner = "user decision xfx 1.0 differences"
 resolution = "the owner keeps the difference for good, or takes the form of fx"
 expires = "date:2027-06-23"
-source = ["docs/parity.md:179", "docs/parity.md:266"]
+source = ["docs/parity.md:362"]
 
 [[divergence]]
 id = "own-failed-mark"
@@ -1091,7 +1093,7 @@ reason = "A cross after `Couldn't`, which says it already: fx puts one on a fail
 owner = "user decision xfx 1.0 differences"
 resolution = "the owner keeps the difference for good, or takes the form of fx"
 expires = "date:2027-06-23"
-source = ["docs/parity.md:264"]
+source = ["docs/parity.md:363"]
 
 [[divergence]]
 id = "own-first-count"
@@ -1105,7 +1107,7 @@ reason = "The activity row counts the prompt as soon as it is sent, before the f
 owner = "user decision xfx 1.0 differences"
 resolution = "the owner keeps the difference for good, or takes the form of fx"
 expires = "date:2027-06-23"
-source = ["docs/parity.md:266"]
+source = ["docs/parity.md:364"]
 
 [[divergence]]
 id = "own-crlf-lines"
@@ -1119,7 +1121,7 @@ reason = "A line that ends in a carriage return and a line feed is read as a lin
 owner = "user decision xfx 1.0 differences"
 resolution = "the owner keeps the difference for good, or takes the form of fx"
 expires = "date:2027-06-23"
-source = ["docs/parity.md:264"]
+source = ["docs/parity.md:365"]
 
 [[divergence]]
 id = "own-failed-edit-page"
@@ -1133,7 +1135,7 @@ reason = "An edit whose text is not in the file. The line of the call says so in
 owner = "user decision xfx 1.0 differences"
 resolution = "the owner keeps the difference for good, or takes the form of fx"
 expires = "date:2027-06-23"
-source = ["docs/parity.md:264"]
+source = ["docs/parity.md:366"]
 
 [[divergence]]
 id = "own-unsent-reason"
@@ -1147,7 +1149,7 @@ reason = "The reason a prompt could not leave. fx has a word of its tests, xfx n
 owner = "user decision xfx 1.0 differences"
 resolution = "the owner keeps the difference for good, or takes the form of fx"
 expires = "date:2027-06-23"
-source = ["docs/parity.md:212"]
+source = ["docs/parity.md:367"]
 
 [[divergence]]
 id = "left-out-providers"
@@ -1161,7 +1163,7 @@ reason = "The list of providers. fx names Vercel, Google, Codex and Grok, each w
 owner = "user decision 1.0 scope"
 resolution = "the owner keeps the item left out for good, or it is built"
 expires = "date:2027-06-23"
-source = [".prd/09-v1-scope.md:80", ".prd/09-v1-scope.md:90", "docs/parity.md:114"]
+source = [".prd/09-v1-scope.md:80", ".prd/09-v1-scope.md:90", "docs/parity.md:368"]
 
 [[divergence]]
 id = "left-out-sign-in-switch"
@@ -1175,7 +1177,7 @@ reason = "These scenarios go from one provider to another. fx's other one is Cod
 owner = "user decision 1.0 scope"
 resolution = "the owner keeps the item left out for good, or it is built"
 expires = "date:2027-06-23"
-source = [".prd/09-v1-scope.md:90", "docs/parity.md:114"]
+source = [".prd/09-v1-scope.md:90", "docs/parity.md:369"]
 
 [[divergence]]
 id = "left-out-sign-in"
@@ -1189,7 +1191,7 @@ reason = "What fx answers to /login, /logout, /feedback and /shell. xfx has none
 owner = "user decision 1.0 scope"
 resolution = "the owner keeps the item left out for good, or it is built"
 expires = "date:2027-06-23"
-source = [".prd/09-v1-scope.md:89-91"]
+source = [".prd/09-v1-scope.md:89-91", "docs/parity.md:370"]
 
 [[divergence]]
 id = "left-out-account-usage"
@@ -1203,7 +1205,7 @@ reason = "/usage for a Codex or a Grok account, and Token Pass. xfx signs in to 
 owner = "user decision 1.0 scope"
 resolution = "the owner keeps the item left out for good, or it is built"
 expires = "date:2027-06-23"
-source = [".prd/09-v1-scope.md:90", "docs/parity.md:131"]
+source = [".prd/09-v1-scope.md:90", "docs/parity.md:371"]
 
 [[divergence]]
 id = "left-out-updater"
@@ -1217,7 +1219,7 @@ reason = "`fx update` and `fx upgrade`. Homebrew updates xfx, so xfx says that i
 owner = "user decision 1.0 scope"
 resolution = "the owner keeps the item left out for good, or it is built"
 expires = "date:2027-06-23"
-source = [".prd/09-v1-scope.md:90"]
+source = [".prd/09-v1-scope.md:90", "docs/parity.md:372"]
 
 [[divergence]]
 id = "own-command-line-help"
@@ -1230,7 +1232,7 @@ reason = "`--help` of each program lists its own commands and flags. The whole s
 owner = "user decision 1.0 scope"
 resolution = "the owner keeps the item left out for good, or it is built"
 expires = "date:2027-06-23"
-source = [".prd/09-v1-scope.md:84"]
+source = [".prd/09-v1-scope.md:84", "docs/parity.md:373"]
 
 [[divergence]]
 id = "left-out-doctor-areas"
@@ -1243,7 +1245,7 @@ reason = "`doctor` of fx asks what to check and starts servers for it. xfx's che
 owner = "user decision 1.0 scope"
 resolution = "the owner keeps the item left out for good, or it is built"
 expires = "date:2027-06-23"
-source = [".prd/09-v1-scope.md:85"]
+source = [".prd/09-v1-scope.md:85", "docs/parity.md:374"]
 
 [[divergence]]
 id = "other-program-sessions"
@@ -1257,7 +1259,7 @@ reason = "Sessions that older versions of fx wrote. xfx reads its own old ones a
 owner = "user decision xfx 1.0 differences"
 resolution = "the owner keeps the difference for good, or takes the form of fx"
 expires = "date:2027-06-23"
-source = ["docs/parity.md:237"]
+source = ["docs/parity.md:375"]
 
 [[divergence]]
 id = "own-mcp-at-launch"
@@ -1271,7 +1273,7 @@ reason = "xfx starts the servers at launch, so that their tools are there for th
 owner = "user decision xfx 1.0 differences"
 resolution = "the owner keeps the difference for good, or takes the form of fx"
 expires = "date:2027-06-23"
-source = ["docs/parity.md:244"]
+source = ["docs/parity.md:376"]
 
 [[divergence]]
 id = "left-out-mcp-login"
@@ -1285,7 +1287,7 @@ reason = "/mcp login. fx looks for a way to sign in and fails here; xfx starts n
 owner = "user decision 1.0 scope"
 resolution = "the owner keeps the item left out for good, or it is built"
 expires = "date:2027-06-23"
-source = [".prd/09-v1-scope.md:90", "docs/parity.md:118"]
+source = [".prd/09-v1-scope.md:90", "docs/parity.md:377"]
 
 [[divergence]]
 id = "own-mcp-ignored-fields"
@@ -1299,7 +1301,7 @@ reason = "Two fields of fx's own MCP settings, `required` and `restart_limit`. f
 owner = "user decision xfx 1.0 differences"
 resolution = "the owner keeps the difference for good, or takes the form of fx"
 expires = "date:2027-06-23"
-source = ["docs/parity.md:244"]
+source = ["docs/parity.md:378"]
 
 [[divergence]]
 id = "own-grants-list"
@@ -1313,7 +1315,7 @@ reason = "What an `always` left behind, in /permissions. fx opened every file to
 owner = "user decision xfx 1.0 differences"
 resolution = "the owner takes the wider grant of fx, or keeps this one for good"
 expires = "date:2027-06-23"
-source = [".prd/09-v1-scope.md:102", "docs/parity.md:115"]
+source = [".prd/09-v1-scope.md:102", "docs/parity.md:379"]
 
 [[divergence]]
 id = "own-refusal-words"
@@ -1327,7 +1329,7 @@ reason = "A request the provider refused for good. fx shows the provider's words
 owner = "user decision xfx 1.0 differences"
 resolution = "the owner keeps the difference for good, or takes the form of fx"
 expires = "date:2027-06-23"
-source = ["docs/parity.md:212"]
+source = ["docs/parity.md:380"]
 
 [[divergence]]
 id = "own-note-at-a-question"
@@ -1341,7 +1343,7 @@ reason = "A note that comes up while a question or a menu has the last row. xfx 
 owner = "user decision xfx 1.0 differences"
 resolution = "the owner keeps the difference for good, or takes the form of fx"
 expires = "date:2027-06-23"
-source = ["docs/parity.md:266"]
+source = ["docs/parity.md:381"]
 
 [[divergence]]
 id = "own-unsent-session"
@@ -1355,7 +1357,7 @@ reason = "A prompt that never left, over a quit. fx saves a session for it, says
 owner = "user decision xfx 1.0 differences"
 resolution = "the owner keeps the difference for good, or takes the form of fx"
 expires = "date:2027-06-23"
-source = ["docs/parity.md:247"]
+source = ["docs/parity.md:382"]
 
 [[divergence]]
 id = "own-named-session"
@@ -1369,7 +1371,7 @@ reason = "A session somebody named and then left without a prompt. xfx keeps the
 owner = "user decision xfx 1.0 differences"
 resolution = "the owner keeps the difference for good, or takes the form of fx"
 expires = "date:2027-06-23"
-source = ["docs/parity.md:237"]
+source = ["docs/parity.md:383"]
 
 [[divergence]]
 id = "own-steer-waits"
@@ -1383,7 +1385,7 @@ reason = "Words sent while the model waits for a command. fx ends the wait, so t
 owner = "user decision xfx 1.0 differences"
 resolution = "the owner keeps the difference for good, or takes the form of fx"
 expires = "date:2027-06-23"
-source = ["docs/parity.md:179"]
+source = ["docs/parity.md:384"]
 
 [[divergence]]
 id = "own-tool-search"
@@ -1397,21 +1399,22 @@ reason = "Ctrl+O shows what each tool returned. xfx's search says what a tool is
 owner = "user decision xfx 1.0 differences"
 resolution = "the owner keeps the difference for good, or takes the form of fx"
 expires = "date:2027-06-23"
-source = ["docs/parity.md:195", "docs/parity.md:264"]
+source = ["docs/parity.md:385"]
 
 [[divergence]]
 id = "own-page-start"
 class = "user-decision"
 pins = ["v0.0.21"]
-scenarios = ["fulltranscript", "p5-transcript-resize", "p5-transcript-anchor", "p5-transcript-anchormid", "p5-transcript-tools", "p5-transcript-safe", "p5-transcript-safetab", "p5-toolgroup-ctrlo", "p5-toolgroup-ctrlo-tc", "resume-tools", "timeout", "p5-transcript-cancel", "interrupt-recovered"]
-snaps = ["full*", "live-ctrl-o*", "ctrl-o*", "rec-transcript"]
-fx_row = '^(?:    12    c line 12 of the c file|    9     c line 9 of the c file|    2     d line 2 of the d file|● Read d\.txt|    X|    11    c line 11 of the c file|  XXXXXXXX · model-a · <ms> · in 1,200 · out 40)$'
-xfx_row = '^(?:  Reading first\.|  │ 2 \+ ALPHA LINE TWO|    12    c line 12 of the c file|    4     a line 4 of the a file|    1     a line 1 of the a file|    2     d line 2 of the d file|    9     a line 9 of the a file|    6     a line 6 of the a file|    X|    11    c line 11 of the c file|    3     a line 3 of the a file|    5     c line 5 of the c file|  XXXXXXXX · model-a · <ms> · in 1,200 · out 40|    \[glob\] 1 matches for \*\*/\*\.rs|     - src/main\.rs)$'
+scenarios = ["fulltranscript", "p5-transcript-resize", "p5-transcript-anchor", "p5-transcript-anchormid", "p5-transcript-tools", "p5-transcript-safe", "p5-transcript-safetab", "p5-toolgroup-ctrlo", "p5-toolgroup-ctrlo-tc", "resume-tools", "timeout", "p5-transcript-cancel", "interrupt-recovered", "toolrows"]
+snaps = ["ctrlo", "full*", "live-ctrl-o*", "ctrl-o*", "rec-transcript"]
+rows = ["1-5", "36-40"]
+fx_row = '^(?:    12    c line 12 of the c file|    9     c line 9 of the c file|    2     d line 2 of the d file|● Read d\.txt|    X|    11    c line 11 of the c file|  XXXXXXXX · model-a · <ms> · in 1,200 · out 40|    yield_time_ms: 30000|    XXXXXXXX|● Exited 3 echo two; exit 3)$'
+xfx_row = '^(?:  Reading first\.|  │ 2 \+ ALPHA LINE TWO|    12    c line 12 of the c file|    4     a line 4 of the a file|    1     a line 1 of the a file|    2     d line 2 of the d file|    9     a line 9 of the a file|    6     a line 6 of the a file|    X|    11    c line 11 of the c file|    3     a line 3 of the a file|    5     c line 5 of the c file|  XXXXXXXX · model-a · <ms> · in 1,200 · out 40|    \[glob\] 1 matches for \*\*/\*\.rs|     - src/main\.rs|● Ran sleep 4; echo one|● Exited 3 echo two; exit 3|    yield_time_ms: 30000|    XXXXXXXX)$'
 reason = "fx's Ctrl+O page has a row more under each command, `action: run`. The page is as high as the screen, so its first and last rows are a row or two further on. These rows stand at its two ends in the captures, word for word; every row between them is compared."
 owner = "user decision xfx 1.0 differences"
 resolution = "the owner keeps the difference for good, or takes the form of fx"
 expires = "date:2027-06-23"
-source = ["docs/parity.md:264"]
+source = ["docs/parity.md:386"]
 
 [[divergence]]
 id = "own-taller-question"
@@ -1420,12 +1423,12 @@ pins = ["v0.0.21"]
 scenarios = ["cmd-wrap", "toolgroup", "resume-tools", "sound"]
 snaps = ["cmd-*", "long-*"]
 fx_row = '^(?:  I will look at the files first\.)$'
-xfx_row = '''^(?:  2 = allow every future run of exactly `echo A-C1 echo the quick brown fox jumps over the lazy dog and the command|  keeps going past the margin eeeeeeeeeeeee goes down|  A-C2:x+\\x1b|  \[31mred\\x1b\[0m|  printf '\\x1b\]8;;https://example\.com/A\\x1b\\link\\x1b\]8;;\\x1b\' \&\& echo 漢字かな \&\&\\x09tab|  A-C5:no-space-token-no-space-token-no-space-token-no-space-token-no-space-token-no-space-token-no-space-token-no-space|  -token-no-space-token-no-space-token-|  echo A-C6 echo the quick brown fox jumps over the lazy dog and the command keeps going past the margin echo zzzzzz|  after three spaces` with /bin/bash in \. for the rest of this session, and in every later `xfx ask --resume-id|  2 = allow every future run of exactly `echo B-C1 echo the quick brown fox jumps over the lazy dog and eeeeeeeeeeeee|  goes down|  B-C2:x+\\x1b\[31mred\\x1b\[0m` with /bin/bash in \. for|  the rest of this session, and in every later `xfx ask --resume-id <session-id>` of this saved|  session)$'''
+xfx_row = '''^(?:  2 = allow every future run of exactly `echo A-C1 echo the quick brown fox jumps over the lazy dog and the command|  keeps going past the margin eeeeeeeeeeeee goes down|  A-C2:x+\\x1b|  \[31mred\\x1b\[0m|  printf '\\x1b\]8;;https://example\.com/A\\x1b\\link\\x1b\]8;;\\x1b\\' \&\& echo 漢字かな \&\&\\x09tab|  A-C5:no-space-token-no-space-token-no-space-token-no-space-token-no-space-token-no-space-token-no-space-token-no-space|  -token-no-space-token-no-space-token-|  echo A-C6 echo the quick brown fox jumps over the lazy dog and the command keeps going past the margin echo zzzzzz|  after three spaces` with /bin/bash in \. for the rest of this session, and in every later `xfx ask --resume-id|  2 = allow every future run of exactly `echo B-C1 echo the quick brown fox jumps over the lazy dog and eeeeeeeeeeeee|  goes down|  B-C2:x+\\x1b\[31mred\\x1b\[0m` with /bin/bash in \. for|  the rest of this session, and in every later `xfx ask --resume-id <session-id>` of this saved|  session)$'''
 reason = "The question of a command names the whole command again in what `always` would allow, so it is taller than fx's and moves the rows above it off the screen."
 owner = "user decision xfx 1.0 differences"
 resolution = "the owner takes the wider grant of fx, or keeps this one for good"
 expires = "date:2027-06-23"
-source = [".prd/09-v1-scope.md:102", "docs/parity.md:263"]
+source = [".prd/09-v1-scope.md:102", "docs/parity.md:387"]
 
 [[divergence]]
 id = "own-skill-ghost"
@@ -1439,7 +1442,7 @@ reason = "The rest of a skill's name after a `$` word. With no list on the scree
 owner = "user decision xfx 1.0 differences"
 resolution = "the owner keeps the difference for good, or takes the form of fx"
 expires = "date:2027-06-23"
-source = ["docs/parity.md:119"]
+source = ["docs/parity.md:388"]
 
 [[divergence]]
 id = "own-mcp-first-use"
@@ -1453,7 +1456,7 @@ reason = "The same difference while the server hangs: fx connects to it for the 
 owner = "user decision xfx 1.0 differences"
 resolution = "the owner keeps the difference for good, or takes the form of fx"
 expires = "date:2027-06-23"
-source = ["docs/parity.md:244"]
+source = ["docs/parity.md:389"]
 
 [[divergence]]
 id = "own-cancelled-colour"
@@ -1467,7 +1470,7 @@ reason = "The words after `Cancelled` are dim in xfx, as what a call was about i
 owner = "user decision xfx 1.0 differences"
 resolution = "the owner keeps the difference for good, or takes the form of fx"
 expires = "date:2027-06-23"
-source = ["docs/parity.md:195"]
+source = ["docs/parity.md:390"]
 
 [[divergence]]
 id = "own-trace-file"
@@ -1481,7 +1484,21 @@ reason = "The file /trace writes, when there is no clipboard: a report for a per
 owner = "user decision xfx 1.0 differences"
 resolution = "the owner keeps the difference for good, or takes the form of fx"
 expires = "date:2027-06-23"
-source = [".prd/09-v1-scope.md:87", "docs/parity.md:126"]
+source = [".prd/09-v1-scope.md:87", "docs/parity.md:391"]
+
+[[divergence]]
+id = "own-trace-folder"
+class = "user-decision"
+pins = ["v0.0.21"]
+scenarios = ["trace-nowhere"]
+snaps = ["*"]
+fx_row = '^(?:auto · model-a +Trace copied to clipboard\. Review and redact it before sharing\.)$'
+xfx_row = '^(?:✗ Could not create trace\.|auto · model-a)$'
+reason = "A folder for temporary files that is not there. fx writes its trace somewhere else, xfx says that it could not write one."
+owner = "user decision xfx 1.0 differences"
+resolution = "the owner keeps the difference for good, or takes the form of fx"
+expires = "date:2027-06-23"
+source = ["docs/parity.md:392"]
 
 [[divergence]]
 id = "own-refusal-in-full"
@@ -1494,7 +1511,7 @@ reason = "What the model was told of a command the person declined. xfx names th
 owner = "user decision xfx 1.0 differences"
 resolution = "the owner keeps the difference for good, or takes the form of fx"
 expires = "date:2027-06-23"
-source = ["docs/parity.md:179"]
+source = ["docs/parity.md:393"]
 
 [[divergence]]
 id = "named-in-a-review"
@@ -1508,7 +1525,7 @@ reason = "A control character in a change that waits for an answer. xfx writes i
 owner = "user decision xfx 1.0 differences"
 resolution = "fx writes a change so that no two read alike"
 expires = "date:2027-06-23"
-source = ["docs/parity.md:263"]
+source = ["docs/parity.md:394"]
 
 [[divergence]]
 id = "own-caret-at-the-end"
@@ -1522,7 +1539,7 @@ reason = "Where the caret stands behind the last letter of a note: a cell of its
 owner = "user decision xfx 1.0 differences"
 resolution = "the owner keeps the difference for good, or takes the form of fx"
 expires = "date:2027-06-23"
-source = ["docs/parity.md:263"]
+source = ["docs/parity.md:395"]
 
 [[divergence]]
 id = "own-no-home-words"
@@ -1536,7 +1553,7 @@ reason = "Why a session cannot be resumed without a home folder. xfx says what i
 owner = "user decision xfx 1.0 differences"
 resolution = "the owner keeps the difference for good, or takes the form of fx"
 expires = "date:2027-06-23"
-source = ["docs/parity.md:237"]
+source = ["docs/parity.md:396"]
 
 [[divergence]]
 id = "readable-in-any-theme"
@@ -1550,7 +1567,7 @@ reason = "A theme file whose words have nearly the colour of the background. fx 
 owner = "user decision xfx 1.0 differences"
 resolution = "the owner keeps the difference for good, or takes the form of fx"
 expires = "date:2027-06-23"
-source = [".prd/09-v1-scope.md:63", "docs/parity.md:103"]
+source = [".prd/09-v1-scope.md:63", "docs/parity.md:397"]
 
 [[divergence]]
 id = "chosen-row-without-colours"
@@ -1564,7 +1581,7 @@ reason = "Without colours fx leaves nothing on the chosen row of the list of fil
 owner = "user decision xfx 1.0 differences"
 resolution = "the owner keeps the difference for good, or takes the form of fx"
 expires = "date:2027-06-23"
-source = [".prd/09-v1-scope.md:62", "docs/parity.md:263"]
+source = [".prd/09-v1-scope.md:62", "docs/parity.md:398"]
 
 [[divergence]]
 id = "own-approval-waits"
@@ -1577,7 +1594,7 @@ reason = "An answer that arrives with the question itself, before the question w
 owner = "user decision xfx 1.0 differences"
 resolution = "fx waits at every question"
 expires = "date:2027-06-23"
-source = ["docs/parity.md:263"]
+source = ["docs/parity.md:399"]
 
 [[divergence]]
 id = "own-rows-after-a-menu"
@@ -1591,7 +1608,7 @@ reason = "The rows a closed menu or question gives back, and a list on a screen 
 owner = "user decision xfx 1.0 differences"
 resolution = "the owner keeps the difference for good, or takes the form of fx"
 expires = "date:2027-06-23"
-source = ["docs/parity.md:263"]
+source = ["docs/parity.md:400"]
 
 [[divergence]]
 id = "own-flag-pairs"
@@ -1605,7 +1622,7 @@ reason = "Three letters of flags in a row. xfx reads them two by two from the le
 owner = "user decision xfx 1.0 differences"
 resolution = "the owner keeps the difference for good, or takes the form of fx"
 expires = "date:2027-06-23"
-source = ["docs/parity.md:263"]
+source = ["docs/parity.md:401"]
 
 [[divergence]]
 id = "own-suspend-row"
@@ -1618,100 +1635,51 @@ reason = "Ctrl+Z. fx clears its last rows before it stops, xfx leaves the compos
 owner = "user decision xfx 1.0 differences"
 resolution = "the owner keeps the difference for good, or takes the form of fx"
 expires = "date:2027-06-23"
-source = ["docs/parity.md:263"]
+source = ["docs/parity.md:402"]
 
 # --- causes -----------------------------------------------------------------
 #
-# Why each row that stays unresolved is unresolved, and whose fix it is. These
-# approve nothing; the first that covers a row is that row's. Read off the
-# c1db919 sweep of 2026-11-03 (xfx 1a94cdff): the README of
-# .prd/tui-phase4/receipts/sweep/ has the table.
-
-# fx v0.0.21 (V1-REPIN). One entry per screen the release changed or added, by
-# the unit of .prd/v1/loop.md that builds it. The forms every screen shares --
-# the notice's mark, the tool rows, the Ctrl+O records -- stand after the older
-# causes, so a row an older cause explains keeps it.
-
-# Phase 6 evidence precedes historical causes, including K-recover's
-# whole-snap rule. Owners here identify work. None grants a divergence.
+# Why a row that stays unresolved is unresolved. These approve nothing; the first
+# that covers a row is that row's. Every one has its end: what is left of the
+# comparison with v0.0.21 is a blank row that no pattern can name, or the clock of
+# one run.
 
 [[cause]]
-id = "p6-retry-wait"
-kind = "unit"
-owner = "V1-RETRY"
-scenarios = ["interrupt-recovered", "interrupt-retry", "p5-lifecycle-retry"]
+id = "blank-rows-of-an-approval"
+kind = "decision"
+owner = "decided for 1.0 (docs/parity.md, What stays different): the approved difference beside it"
+scenarios = ["p5-effort-fork-fork", "provider-carry", "p5-transcript-cancel", "interrupt-recovered", "fast-unavailable", "p5-mcp-menu-new", "p5-mcp-menu-old", "timeout", "p5-toolgroup-ctrlo*", "fulltranscript", "p5-transcript-*", "p5-lifecycle-relhome-resume", "cmd-wrap", "toolrows", "resume-tools", "links", "search-roots", "read-failures", "recall-edge"]
 snaps = ["*"]
-fx_row = '^⚠ (?:Gateway error|Connection lost) · retrying in (?:\d+s|<s>) \(try \d+\)$|^▪ Cancelled$'
-xfx_row = '^✓ recovered · attempt \d+$|^⚠ Provider unavailable · HTTP 50[02]\b|^✗ system: the Gateway returned HTTP 50[02]: '
-why = "fx retries the request with its try count and Esc ends the wait with Cancelled (delta-v0.0.20.md:52-53). xfx still shows an inline notice or exhausts its budget."
+rows = ["1-64"]
+fx_row = '^$'
+xfx_row = '^$'
+why = "Blank rows alone, which an approval cannot name (`cascade`, scripts/fxcap/ledger.py). An approved row more or less moves the ends of the screen, and what is left at an end is the blank row between two blocks. In `fast-unavailable` it stands between xfx's own sentence and the answer. Nothing a person reads is behind them: a row with text in the same place is not covered."
+
+[[cause]]
+id = "retry-clock"
+kind = "nondeterminism"
+owner = "the harness: the clock of one run"
+scenarios = ["interrupt-recovered", "interrupt-recovery", "interrupt-retry", "h1-refuse-pause", "interrupt", "p5-lifecycle-osc", "p5-toolgroup-live"]
+snaps = ["*"]
+fx_row = '^⚠ .+ · retrying in <s> \(try \d+\)$|^~ (?:Generating|Running|Working) \(<s>\)|^  Recovered(?: answer\.)?$|^  slow words(?: after)?$|^● (?:Running|Ran) sleep|^  (?:Ran 1 command · )?<wall> \(↑\d+ ↓\d+\)$|^▪ Cancelled|^  after recovery\.$|^  Done with it\.$|esc again to interrupt$|^auto · model-a$'
+xfx_row = '^⚠ .+ · retrying in <s> \(try \d+\)$|^~ (?:Generating|Running|Working) \(<s>\)|^  Recovered(?: answer\.)?$|^  slow words(?: after)?$|^● (?:Running|Ran) sleep|^  (?:Ran 1 command · )?<wall> \(↑\d+ ↓\d+\)$|^▪ Cancelled|^  after recovery\.$|^  Done with it\.$|esc again to interrupt$|^auto · model-a$'
+fix = "take the snap when the row that ends the wait is on the screen, not after a count of seconds; fx adds up to half a second at random to each wait, so the two sides still meet at different tries"
+why = "These snaps are taken a fixed time after a key, near the moment a request is sent again, a command ends or a second Escape is due, so a busy machine puts one side before it and the other after. The sentences of both are the same, and .prd/v1/receipts/retry/README.md has the same run where they meet."
 
 [[cause]]
 id = "preview-frame-before-the-turn-start"
 kind = ["unit", "nondeterminism"]
-owner = "SUBMIT-PREVIEW-EDGES"
+owner = "the harness: the frame a snap falls on"
 scenarios = ["p5-transcript-submit-multi"]
 snaps = ["frame1", "frame2", "card"]
 whole_snap = true
 fix = "build the frame that clears the composer against the band a running turn has, the activity row in it, whether or not the turn's start has been read -- fx draws `• Thinking` with the prompt -- so the preview and the document sit where fx's do whichever comes first"
 why = "The frame that clears the composer (the card's preview) is built in the tick after the Enter is read, whatever the worker has said by then. When the turn's start reaches the shell a tick late, that frame's band has no activity row: the preview sits one row lower and the document does not scroll as fx's does, so frame 1, frame 2 and the card's frame are one row off fx's and the base's; the frame after the card's is the base's again. Seen once in seven captures of p5-transcript-submit-multi from one build, and in neither of two instrumented runs of the same commit (.prd/tui-phase5/receipts/submit-card-preview/round3/race.txt; round4/preview-room-log.txt:2 records the second's win, and the first, round 3's probe, has no file in the receipt); any previewed card can meet it. These are check.py's frame claims, not sweep snaps."
 
-# (b) units in flight, the specific rows first.
-
-# (The launch with a profile fx v0.0.16 refuses was the cause
-# `profile-refuse-at-launch`, the whole `launch` snap of p5-panels-badsettings,
-# until PROFILE-REFUSE-AT-LAUNCH copied the refusal: xfx's TUI, line shell and
-# `ask` now exit 1 with `xfx: InvalidProfileConfiguration` before the
-# terminal is taken, and the pair is normalized-identical under
-# `tmux-dead-pane`; .prd/tui-phase5/receipts/profile-refuse-at-launch/README.md.)
-
-[[cause]]
-id = "K-recover"
-kind = "unit"
-owner = "V1-RETRY"
-scenarios = ["interrupt-recover*", "interrupt-retry"]
-snaps = ["*"]
-whole_snap = true
-why = "Stream-failure recovery: fx's `⚠ Provider unavailable · … retrying request in 1s` row, its attempt numbers out of 10 and its `✓ recovered` timing, where xfx retries three times at 250/500 ms and reports. K-recover ports the recovery; the retry budget (ssot.md:149, `gateway::DEFAULT_MAX_ATTEMPTS`, src/gateway/mod.rs:59) is its to settle against fx's ten (model_response_recovery.zig:3)."
-
-# at-ranking (I-U2) was closed by AT-RANK: xfx ranked `@` queries with c1db919's eight facts where fx v0.0.16
-# ranks by its placement score (`scoreBetter`, `choosePlacement`, `file_index.zig@481104fd`); AT-RANK's copy made
-# the four `p5-input-at` snaps it covered identical (.prd/tui-phase5/receipts/at-rank/pairs.txt). Its fifth,
-# `workspace-index` at-plan, was identical only when both runs' random run-directory names agreed: `@plan` reaches
-# the added folder only through its absolute path, so a side lists that row only if its own path holds p, l, a, n
-# in order (144 of 144 sides, .prd/tui-phase5/receipts/train-14/ci-08066ac9/read.txt). Since WORKSPACE-INDEX-AT-PLAN
-# a unit's two runs share one name (FXCAP_RUN, .prd/tui-phase5/receipts/workspace-index-at-plan/README.md): stable.
-# at-plan-run-directory (AT-RANK, e2cba14b), deleted by train 14, read that path as absolute (`/\S+/fxcap\.XXXXXX/`),
-# which no placeholder row matches (.prd/tui-phase5/receipts/train-14/README.md, "The ledger").
-
-# at-ranking-anchor (PAGE-KEYS-SETTINGS-COLUMN's `at-ranking` on `p5-page-keys-anchor` / file-one) was deleted by
-# train 14: AT-RANK closed its owner, I-U2, and the snap is normalized-identical at train 14's head at 24x60 and
-# 40x120 with no cause (.prd/tui-phase5/receipts/train-14/README.md, "The ledger").
-
-# (a) awaiting a user decision: what the approved rows push.
-
-# (d) defects with no owner yet.
-
-# (c) the capture.
-
-# No cause for where a stream stands. A snap or a keystroke at a fixed second
-# into a paced stream landed at a different chunk on each binary (`streaming`
-# mid on PR #74: fx/xfx 59/63, 63/61, 63/61, 61/59), and a cause for it covered
-# every token count of every scenario, a settled turn's too. Each scenario that
-# snaps or types mid-stream now holds the stream at a fixed event (a turn's
-# `holdAt`, fakegw.ts; capture.sh's `held` and `release`); interrupt and
-# interrupt2 deliver at once and hold the finish (`hangMs`). A count that
-# differs is a difference, on its first run (test_ci_sweep.py `TokenCounts`).
-
-# `scenario`, not `nondeterminism`, while every pair it reaches is unresolved
-# for other rows too (.prd/tui-phase5/receipts/train-12/ci-mcp-timing/
-# verbs-rows.txt): a nondeterminism cause buys each CI run up to three head
-# and three base retries of this 90 s scenario, about 18 minutes, for pairs
-# no retry can pass. Make it `nondeterminism`, or apply the fix, when MCP-V's
-# other rows match.
 [[cause]]
 id = "verbs-refused-port-word"
 kind = "scenario"
-owner = "MCP-V"
+owner = "the harness: the tries of one run"
 scenarios = ["p5-mcp-verbs"]
 snaps = ["*"]
 fx_row = '^\W*(?:(?:remote|web2?)\b.*|status\s+)\b(?:connecting|retrying)\b'
@@ -1719,33 +1687,13 @@ xfx_row = '^\W*(?:(?:remote|web2?)\b.*|status\s+)\b(?:connecting|retrying)\b'
 fix = "point remote, web and web2 at a server whose state holds through the run (mcphttp `hang` with a long startup_timeout_ms, as p5-mcp-menu-profile.json does), and give `/mcp login remote` its refused failure some other way"
 why = "remote, web and web2 sit at a refused loopback port. Each try is a 10 s discover probe and the backoffs 1, 2, 4, 8 s, on both binaries, so a row naming one with `connecting` or `retrying` turns about 10, 11, 21, 23, 33, 37, 47 and 55 s after it started, and a snap near a turn reads one word on fx and the other on xfx (.prd/tui-phase5/receipts/train-12/ci-mcp-timing/README.md). The menu scenarios hold the word with a server that never answers; here that would make `/mcp login remote` wait instead of failing, which these snaps capture."
 
-# A `nondeterminism` cause where verbs-refused-port-word's is `scenario`: this
-# pair passes on a run that lands off the try (the base passed it in PR #90's
-# CI sweep), so the retries it buys can pass it.
-# No cause for the catalog outage's window. `modelsdown <ms>` counted from the
-# fake gateway's start, and each binary launches a different time after it
-# (its first catalog read 1 to 17 s after the gateway started in train 11's
-# sweeps), so a pair turned on which side of the outage's end each binary's
-# read landed: `catalog-window`, FLAKE-MODELSDOWN (registry #19). The outage
-# now ends at a scenario line (`modelsdown` ... `modelsup`, capture.sh): every
-# read before the line fails and every read after it is answered, on every
-# run (.prd/tui-phase5/receipts/sweep-wallclock/README.md). A pair of those
-# scenarios that differs is a difference, on its first run.
-
 [[cause]]
 id = "idle-connection"
 kind = "nondeterminism"
-owner = "fakegw"
+owner = "the harness: the fake gateway"
 scenarios = ["titles-idle"]
 snaps = ["*"]
 fx_row = '^auto · model-a · fix the renderer loop, it redraw'
 xfx_row = '^auto · model-a · Fix the renderer loop$'
 fix = "the fake gateway keeps an unused connection open for fx's 30 s pool TTL (fakegw.ts idleTimeout), not a scenario file"
 why = "fx's title call goes out on the connection it warmed at launch, which the fake reset after 10 s idle, so fx keeps the derived title (receipts/w9/README.md:81-131): a property of the capture harness."
-
-# LAUNCH-SETTLE r2: the differences its conversions wait out, kept on snaps of
-# their own (receipts/launch-settle/README.md, "Differences kept").
-
-# What every screen of fx v0.0.21 shares. Last, so an older cause that names a
-# row keeps it.
-

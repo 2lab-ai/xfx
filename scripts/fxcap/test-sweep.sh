@@ -12,4 +12,5 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 for script in "$here"/*.sh; do bash -n "$script"; done
 python3 -I "$here/test_sweep.py" "$@"
+python3 -I "$here/test_approvals.py" "$@"
 exec python3 -I "$here/test_ci_sweep.py" "$@"

@@ -664,61 +664,45 @@ class Ledger(unittest.TestCase):
             with self.assertRaises(ledgermod.LedgerError, msg=bad):
                 ledgermod.load(ledger_file(LEDGER_TOML, cause % bad), REPO)
 
-    def test_the_changed_screens_have_owners_but_do_not_pass_the_comparison(self):
-        """What fx v0.0.20 and v0.0.21 changed, as a row of the capture reads,
-        and the 1.0 unit that builds it (.prd/v1/loop.md)."""
-        led = ledgermod.load(LEDGER, REPO)
-        causes = ledgermod.live_causes(led)
-        approved = ledgermod.active(led, "v0.0.21")
-        # A unit's row moves from one file to the other when it closes.
-        units = set()
-        for name in ("loop.md", "loop.done.md"):
-            with open(os.path.join(REPO, ".prd", "v1", name), encoding="utf-8") as f:
-                units |= set(re.findall(r"^\| (V1-[A-Z]+) \|", f.read(), re.M))
-        for name, label, text, owner in (
-            ("provider", "open", "            google", "left out of 1.0 (.prd/09-v1-scope.md): sign-in"),
-            ("p5-lifecycle-retry", "r04-after-esc", "▪ Cancelled", "V1-RETRY"),
-            ("interrupt-retry", "f0.55", "⚠ Gateway error · retrying in <s> (try 2)", "V1-RETRY"),
-            ("retry-resend", "cut", "⚠ Connection lost · retrying in <s> (try 2)", "V1-RETRY"),
-            ("not-sent", "asked", "! Not sent: invalid e2e gateway url", "V1-RETRY"),
-            ("p5-panels-sweep-a", "provider", "            google", "left out of 1.0 (.prd/09-v1-scope.md): sign-in"),
-            ("settings", "open", "  Message background    off  on",
-             "left out of 1.0 (.prd/09-v1-scope.md): `Message background`, `Rex session names` and the sound's `max`"),
-            ("p5-mcp-verbs", "list", "  fixture  ~/.xfx/mcp.json  stdio      connecting",
-             "decided for 1.0 (docs/parity.md, MCP client runtime): servers start at launch"),
+    def test_every_cause_has_an_end(self):
+        """Nothing is left that waits for a unit, a decision or an owner
+        (V1-LEDGER): a cause says what was decided, or that a clock of the run
+        is in the way and what would hold it."""
+        for c in ledgermod.live_causes(ledgermod.load(LEDGER, REPO)):
+            with self.subTest(c["id"]):
+                self.assertNotRegex(c["owner"], r"unowned|not yet|^user decision|^V1-|^[A-Z][A-Z0-9]*-[A-Z0-9-]+$")
+                self.assertTrue("decision" in c["kind"] or c.get("fix"), "neither decided nor to be held")
+                self.assertFalse(c["whole_snap"], "a cause of a whole screen covers what comes to it next")
+
+    def test_what_a_release_of_fx_added_and_xfx_left_out_is_approved_by_its_row(self):
+        """The rows fx v0.0.20 and v0.0.21 added that 1.0 has not, each with the
+        approval that says so; the row beside it, changed by one word, is a
+        defect."""
+        approved = ledgermod.active(ledgermod.load(LEDGER, REPO), "v0.0.21")
+        for name, label, text, wanted in (
+            ("provider", "open", "            google", "left-out-providers"),
+            ("settings", "open", "  Message background    off  on", "left-out-settings"),
+            ("p5-mcp-verbs", "list", "  fixture  ~/.xfx/mcp.json  stdio      connecting", "own-mcp-at-launch"),
             ("p5-mcp-verbs", "list", "» This repo contains .mcp.json – it's ignored until you trust this folder. Run /trust.",
-             "left out of 1.0 (.prd/09-v1-scope.md): `xfx mcp call`, `/trust`, `XFX_HOME` and sign-in"),
-            ("p5-mcp-menu-new", "list", "  remote                  • connecting            profile", "V1-MCP"),
-            ("help", "all-up-wrap", "  /trace          copy a private diagnostic trace as JSONL",
-             "xfx's own words (docs/parity.md, the `/trace` row)"),
-            ("help", "open", "  /launch         start another xfx instance on this host",
-             "left out of 1.0 (.prd/09-v1-scope.md): /launch, /close, /agents, /login, /logout, /feedback, /shell and /trust"),
-            ("draft-relaunch", "resumed", "┃ unsent words, kept", "V1-DRAFT"),
-            ("toolrows", "ctrlo", "● Couldn't edit b.txt: old_string not found in file. Re-read the file",
-             "decided for 1.0 (docs/parity.md, the full transcript): the line says the row's few words and the whole answer stands under it"),
-            ("p5-paste-lines", "cut", "auto · model-a          That edit exceeds the 1 MiB limit and was not applied.",
-             "unowned (V1-NOTICE moved the changed settings and V1-SLASH the images; these answers are left)"),
+             "left-out-trust-line"),
+            ("help", "all-up-wrap", "  /trace          copy a private diagnostic trace as JSONL", "own-trace-words"),
+            ("help", "open", "  /launch         start another xfx instance on this host", "left-out-commands"),
+            ("not-sent", "asked", "! Not sent: invalid e2e gateway url", "own-unsent-reason"),
         ):
             with self.subTest(name=name, label=label, text=text):
-                hits = ledgermod.covering(causes, name, label, 5, "fx", text)
-                self.assertTrue(hits)
-                self.assertEqual(hits[0]["owner"], owner)
-                if owner.startswith("V1-"):
-                    self.assertIn(owner, units, "a unit of the 1.0 loop")
-                # The cause is as wide as it says: a form every screen shares by
-                # its row, a screen of its own by its name, and never both.
-                cause = hits[0]
-                shared = cause["scenarios"] == ["*"]
-                self.assertFalse(shared and cause["whole_snap"], cause["id"])
-                if not shared:
-                    self.assertFalse(ledgermod.covering([cause], "startup", "start", 5, "fx", text))
-                if not cause["whole_snap"]:
-                    self.assertFalse(ledgermod.covering([cause], name, label, 5, "fx", "unrelated answer"))
-                self.assertEqual(ledgermod.classify(False, [(4, text, "")], name, label, approved)[0], "unresolved-defect")
+                self.assertEqual([d["id"] for d in ledgermod.covering(approved, name, label, 5, "fx", text)], [wanted])
+                self.assertEqual(ledgermod.covering(approved, name, label, 5, "fx", text + "s"), [])
+                self.assertEqual(ledgermod.covering(approved, name, label, 5, "xfx", text), [])
+
+    @staticmethod
+    def excuses():
+        """Whatever keeps a row from being a defect nobody has looked at."""
+        led = ledgermod.load(LEDGER, REPO)
+        return ledgermod.live_causes(led) + ledgermod.active(led, "v0.0.21")
 
     def test_no_cause_excuses_a_screen_in_a_theme(self):
         """V1-THEME built them, so a pair they differ in is a defect again."""
-        causes = ledgermod.live_causes(ledgermod.load(LEDGER, REPO))
+        causes = self.excuses()
         for name, label, text in (
             ("theme", "down1", "  Some bold text and code."),
             ("v1-theme-files", "files", "         night      your file, dark"),
@@ -728,7 +712,7 @@ class Ledger(unittest.TestCase):
 
     def test_no_cause_excuses_a_tool_row_of_the_transcript(self):
         """V1-ROWS built these, so a pair they differ in is a defect again."""
-        causes = ledgermod.live_causes(ledgermod.load(LEDGER, REPO))
+        causes = self.excuses()
         for name, label, text in (
             ("toolrows", "pending", "● Preparing to read a.txt, b.txt, missing.txt"),
             ("toolgroup", "end", "● Edited files, ran commands, read files ✗"),
@@ -742,14 +726,14 @@ class Ledger(unittest.TestCase):
 
     def test_no_cause_excuses_a_line_still_being_written(self):
         """V1-STREAM built it, so a screen that waits for the line's end is a defect again."""
-        causes = ledgermod.live_causes(ledgermod.load(LEDGER, REPO))
+        causes = self.excuses()
         for side in ("fx", "xfx"):
             with self.subTest(side=side):
                 self.assertEqual(ledgermod.covering(causes, "streaming", "mid", 5, side, "  MARKER-HEAD word0"), [])
 
     def test_no_cause_excuses_a_commands_answer(self):
         """V1-SLASH and V1-FORK built these, so a pair they differ in is a defect again."""
-        causes = ledgermod.live_causes(ledgermod.load(LEDGER, REPO))
+        causes = self.excuses()
         for name, label, text in (
             ("alias", "bare", "✗ command: Unknown command. Try /help."),
             ("alias", "name", "┃ /alias build"),
@@ -769,7 +753,7 @@ class Ledger(unittest.TestCase):
 
     def test_no_cause_excuses_a_line_of_the_transcript_page(self):
         """V1-CALLS built these, so a page they differ on is a defect again."""
-        causes = ledgermod.live_causes(ledgermod.load(LEDGER, REPO))
+        causes = self.excuses()
         for name, label, text in (
             ("fulltranscript", "full", "  XXXXXXXX · model-a · <ms> · in 1,200 · out 40"),
             ("fulltranscript", "full", "  <date> XXXXXXXX"),
@@ -794,9 +778,12 @@ class Ledger(unittest.TestCase):
         self.assertIn("c1db919", names)
         self.assertIn("v0.0.16", names)
         self.assertIn("v0.0.20", names)
-        # A new oracle starts with nothing approved.
+        # A new oracle starts with nothing approved: what is approved for one
+        # says nothing of the next (test_approvals.py holds each row).
         self.assertEqual(names[-1], "v0.0.21")
-        self.assertEqual(ledgermod.active(led, "v0.0.21"), [])
+        self.assertTrue(ledgermod.active(led, "v0.0.21"))
+        for d in ledgermod.active(led, "v0.0.21"):
+            self.assertEqual(d["pins"], ["v0.0.21"], d["id"])
         for d in led["divergences"]:
             self.assertTrue(d["source"], d["id"])
             self.assertTrue(set(d["pins"]) <= set(names), d["id"])

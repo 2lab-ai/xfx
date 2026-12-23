@@ -316,3 +316,87 @@ alias xfx answered would be a clap alias, which neither the script nor the
 parser's name list can see, so `tests/parity.rs` also runs each name through
 the built binary and compares its refusal with an unknown name's. There are
 two: `update` on `upgrade` (new in v0.0.16) and `balance` on `credits`.
+
+## What stays different from fx v0.0.21
+
+Every difference a sweep of the screens still finds, and why it stays. The names are those of the approvals in
+`scripts/fxcap/parity-ledger.toml`, which hold the rows word for word, and `scripts/fxcap/test_approvals.py` proves
+that a word changed in one of them is a defect again. The agent that drives 1.0 decided them; the owner has not chosen
+them one by one. The section is the last of the file, so that it moves no row a line citation points at.
+
+| Difference | What it is, and why it stays |
+|---|---|
+| `v21-grant-scope` | Allow for this session: fx opens every file of the workspace to edits, xfx this one file to this one tool, and says so under the choices with how long it lasts. A person is asked again for the next file, and never gives more than the row says. The patterns hold the whole sentence, wherever the screen wraps it. |
+| `left-out-commands` | Eight commands of fx are left out of 1.0, each with its reason in the scope document: a terminal multiplexer opens and lists windows, llmux holds the accounts, a new shell reads its files again, a repository's servers are approved one by one, and the form is that of fx's own project. xfx lists /goal, its own. Only these nine rows are approved; a tenth command missing from a list is a defect. |
+| `left-out-commands-count` | The number of commands in /help and under the first six rows of the slash list, less the eight that are left out and with /goal. Each number is held to the tab it stands with, so one command more or less is a defect. |
+| `left-out-commands-count-filtered` | The same count when a word filters /help. |
+| `left-out-commands-count-below` | The count under the slash list when a word filters it, when skills stand in it too, and when it has been scrolled. |
+| `left-out-commands-window` | A list with other commands in it has its window on other rows of the same table, and its columns as wide as its own widest name and words. The pattern holds every row of the table word for word, so a changed word, a new row or a mark on a row is a defect. The order of the rows is held by the_commands_fx_has_too_stand_in_its_order_with_its_words_and_categories in src/interactive.rs. A row marked at another place of the window is not told apart here. |
+| `own-trace-words` | /trace writes JSONL for fx's own support tools and says so. xfx writes a report for a person to read, so its row stops before those words. |
+| `left-out-settings` | Two settings of fx and one value are left out: the background of messages is off until somebody turns it on, the names of tabs are for a terminal of Vercel's, and `max` adds chimes where xfx has the terminal's bell. The two counts are held to their tabs, so one row more or less is a defect. |
+| `left-out-settings-window` | The same list filtered or scrolled: its count, its columns and the rows its window shows. Each row is held word for word. |
+| `own-prompt-and-tools` | Ctrl+O's first entry says how long the instructions are and which tools the model has. Each program has its own instructions and its own tools. The tools are held by name and in order, so one more or one less in the first eight is a defect, and so is another number. |
+| `own-command-tool` | fx's tool for commands is `shell` with the action `run`, and Ctrl+O writes the action under every command. xfx's is `terminal`, whose usual action goes without saying. The question of a command says where it runs: fx runs it in the person's shell with their profile, xfx in the shell the row names, without one. A grant names each tool the same way. |
+| `own-stats` | /stats counts what the program itself wrote to the terminal, so its first and fourth numbers are each program's own: xfx writes about a third less. The pieces of an answer are the provider's in fx and the document's in xfx. The other two are compared, by what the pattern holds them to. |
+| `own-status-rows` | /status says two things more in xfx: that nothing confines a command, and how large the instructions ahead of every request are. fx says its update channel. Homebrew updates xfx, so it has none. |
+| `no-sign-in-help` | Without a credential fx points at /login. xfx has no sign-in of its own, so it points at `xfx setup` and names the variables it reads. |
+| `left-out-trust-line` | fx's launch says that a repository's .mcp.json waits for /trust. xfx has no /trust: it asks about each server of the file, and the footer and /mcp name one that waits. |
+| `left-out-mcp-words` | The usage of /mcp without what 1.0 leaves out: `--no-login`, for a sign-in xfx does not start, `call`, for commands that reach a server through a socket, and `$FX_HOME`. |
+| `own-name-wider-source` | /mcp list makes its SOURCE column as wide as its widest path, and ~/.xfx/mcp.json is one letter longer than ~/.fx/mcp.json. A row that holds the path is compared as it is; the heading and a .mcp.json row have one blank more. |
+| `own-image-limit` | fx makes a smaller copy of a picture up to 64 MiB. xfx makes none, so its sentence names its own limit of 20 MiB and what to do. |
+| `own-skill-folders` | xfx reads skills from its own folders and from .claude/skills, which fx stopped reading, so /skills path names other folders. |
+| `own-argument-words` | The list under a command offers only what xfx takes: no `max` for the sound, no `install_skill` and `subagent` tools, no address for /skills. So eight tools are six, and all of them fit. |
+| `named-marks` | The marks that turn the direction of a line or take no room, in what a command wrote. fx hands them to the terminal, where they reorder or hide the text around them. xfx writes each as its number. Approved for v0.0.16 as ctrl-o-command-marks, and measured again on v0.0.21. |
+| `named-in-a-call` | The row of a call whose pattern or path holds control characters. fx drops an escape and a tab there without a word and ends the row at a carriage return, so a path can hide its own end. xfx names every one, as both do in a command's row. Approved for v0.0.16 as call-row-raw-argument. |
+| `skin-tone-without-emoji` | A skin tone that follows no emoji. A terminal draws it two cells wide and fx counts none, so fx's row runs past the edge and letters of the file are lost there. xfx counts what is drawn. Approved for v0.0.16 as filler-modifier-count. |
+| `named-drawn-wider` | Forty-three characters that a terminal draws wider than both programs count. fx writes them, and the letters after them are drawn over or lost at the edge. xfx writes each as its number, so every letter of an answer, a prompt and a file is on the screen. Approved for v0.0.16 as ctrl-o-drawn-wider-named, answer-drawn-wider-named and answer-label-and-modifier-named. xfx's rows are held letter for letter. |
+| `own-review-keys` | A long change is walked with the wheel in fx and with Ctrl+P and Ctrl+N in xfx. xfx asks the terminal for no mouse reports, so that selecting text with the mouse goes on working. A walk of one step is a row shorter. |
+| `own-long-amendment` | A note to the model that is longer than its row. fx shows one row of it and moves it sideways, xfx shows up to three, so a person sees more of what they wrote. |
+| `own-command-bound` | xfx runs no command longer than 8 KiB and says so in its row, where fx takes 64 KiB: a person who is asked about a command can read all of it. The model is told, and writes a file instead. |
+| `own-status-line-cut` | Beside a long note fx cuts the status line in the middle of a word. xfx leaves out the whole part that does not fit. |
+| `own-refusal-named` | A model that refused three times is named with the server's own words and a way to another model. fx goes on saying `Gateway error`. |
+| `saved-deny-applied` | A person told both programs to refuse this very write from now on. fx asks about it all the same, xfx refuses it. Approved for v0.0.16 as saved-write-rule-applied, and the same in v0.0.21. |
+| `own-prompt-comes-back` | A prompt the provider or xfx refused stands in the composer again, to be changed and sent. fx leaves the composer empty. |
+| `own-image-refusal` | A picture for a model that takes none. fx asks a second model of its own choice what is on it; here that failed. xfx sends a person's picture to no model they did not choose, and says what to do. |
+| `own-resumed-compaction` | A conversation that was compacted is shown whole after a resume. fx shows only what came after the compaction, so what a person read before is gone from the screen. |
+| `own-running-commands` | A command that outlived the turn which started it is named, in the status line while it runs and when the turn ends. fx says nothing of it. |
+| `own-failed-mark` | A cross after `Couldn't`, which says it already: fx puts one on a failed read after a resume, where the live session has none, and on a failed MCP call. |
+| `own-first-count` | The activity row counts the prompt as soon as it is sent, before the first request is made. |
+| `own-crlf-lines` | A line that ends in a carriage return and a line feed is read as a line. fx's tool keeps the carriage return in what the model reads, and its page shows it. |
+| `own-failed-edit-page` | An edit whose text is not in the file. The line of the call says so in three words, as the transcript does, then what was to be replaced by what, then the whole answer. fx writes the whole answer twice and not what the edit was for. |
+| `own-unsent-reason` | The reason a prompt could not leave. fx has a word of its tests, xfx names the setting that is wrong and what to do. The question, its keys and what they do are the same. |
+| `left-out-providers` | The list of providers. fx names Vercel, Google, Codex and Grok, each with a sign-in of its own; llmux holds those accounts, so xfx names itself the Gateway and llmux. |
+| `left-out-sign-in-switch` | These scenarios go from one provider to another. fx's other one is Codex, which xfx reaches through llmux, so each side has its own names, model and window. xfx's rows are held word for word. |
+| `left-out-sign-in` | What fx answers to /login, /logout, /feedback and /shell. xfx has none of the four and says that it does not know the command; one with a word after it is a prompt. xfx's rows are held word for word. |
+| `left-out-account-usage` | /usage for a Codex or a Grok account, and Token Pass. xfx signs in to neither, so the same scenario shows the Gateway's page of a team without reports. |
+| `left-out-updater` | `fx update` and `fx upgrade`. Homebrew updates xfx, so xfx says that it knows neither. |
+| `own-command-line-help` | `--help` of each program lists its own commands and flags. The whole screen is approved: tests/cli.rs holds xfx's. |
+| `left-out-doctor-areas` | `doctor` of fx asks what to check and starts servers for it. xfx's checks what it can by itself and prints it. The whole screen is approved: tests/cli.rs holds xfx's page. |
+| `other-program-sessions` | Sessions that older versions of fx wrote. xfx reads its own old ones and none of fx's, so it says there is no session. |
+| `own-mcp-at-launch` | xfx starts the servers at launch, so that their tools are there for the first prompt. fx starts one when a turn, a verb or the menu needs it. So at the same second a server of xfx has come up, or has failed and is named in the footer, where fx's is still connecting; and xfx waits ten seconds before the footer names one that waits for an answer, and says a failure until the next prompt. |
+| `left-out-mcp-login` | /mcp login. fx looks for a way to sign in and fails here; xfx starts no sign-in from its screen and says so. |
+| `own-mcp-ignored-fields` | Two fields of fx's own MCP settings, `required` and `restart_limit`. fx, which dropped them, asks for their removal at every launch. xfx never had them, reads past a field it does not know, and says nothing. |
+| `own-grants-list` | What an `always` left behind, in /permissions. fx opened every file to four tools, xfx this one file to one tool. The three rows more that fx needs move three rows off the top. |
+| `own-refusal-words` | A request the provider refused for good. fx shows the provider's words alone and waits for Esc. xfx puts who said it and the status in front of them, and the prompt back in the composer. |
+| `own-note-at-a-question` | A note that comes up while a question or a menu has the last row. xfx shows it beside the keys, fx beside the keys of a menu only. |
+| `own-unsent-session` | A prompt that never left, over a quit. fx saves a session for it, says how to resume it and asks its question again there. xfx has the prompt in the composer of the next launch, and makes no session of a conversation nobody answered. |
+| `own-named-session` | A session somebody named and then left without a prompt. xfx keeps the name in the list of /resume, fx does not. |
+| `own-steer-waits` | Words sent while the model waits for a command. fx ends the wait, so they reach the model at once and the command goes on beside it. In xfx they go with the command's result, when it ends or its wait is over. |
+| `own-tool-search` | Ctrl+O shows what each tool returned. xfx's search says what a tool is for, fx's how it is called, and each says how a server stood when the turn began. |
+| `own-page-start` | fx's Ctrl+O page has a row more under each command, `action: run`. The page is as high as the screen, so its first and last rows are a row or two further on. These rows stand at its two ends in the captures, word for word; every row between them is compared. |
+| `own-taller-question` | The question of a command names the whole command again in what `always` would allow, so it is taller than fx's and moves the rows above it off the screen. |
+| `own-skill-ghost` | The rest of a skill's name after a `$` word. With no list on the screen xfx writes it dim after the caret, and Tab takes it. fx opens its list again at any change of the word. The same skill is one key away in both. |
+| `own-mcp-first-use` | The same difference while the server hangs: fx connects to it for the first search and waits there, xfx has the tools since the launch and waits at the call. |
+| `own-cancelled-colour` | The words after `Cancelled` are dim in xfx, as what a call was about is in every row of a call. fx draws them bright for an MCP tool. The text is the same. |
+| `own-trace-file` | The file /trace writes, when there is no clipboard: a report for a person to read in xfx, records for fx's own tools in fx. |
+| `own-trace-folder` | A folder for temporary files that is not there. fx writes its trace somewhere else, xfx says that it could not write one. |
+| `own-refusal-in-full` | What the model was told of a command the person declined. xfx names the folder and the shell it would have run in. |
+| `named-in-a-review` | A control character in a change that waits for an answer. xfx writes its number as a code point, a tab and a carriage return by name and a backslash twice, so that no two files read alike on the screen where a person decides. Approved for v0.0.16 as review-diff-spelling. |
+| `own-caret-at-the-end` | Where the caret stands behind the last letter of a note: a cell of its own in xfx, and none of the row in fx. |
+| `own-no-home-words` | Why a session cannot be resumed without a home folder. xfx says what is wrong with the setting. |
+| `readable-in-any-theme` | A theme file whose words have nearly the colour of the background. fx draws them, so an approval asks about a command nobody can read. xfx gives every word a contrast of 3 to 1, or black or white. The text is the same. |
+| `chosen-row-without-colours` | Without colours fx leaves nothing on the chosen row of the list of files, so nobody sees what Enter takes. xfx draws it bold, as in every other list. The text is the same. |
+| `own-approval-waits` | An answer that arrives with the question itself, before the question was on the screen. fx takes it for a command, xfx for nothing: a person cannot have read what they would allow. |
+| `own-rows-after-a-menu` | The rows a closed menu or question gives back, and a list on a screen that became shorter. fx draws rows of the document down into the room; xfx's went into the terminal's own scrollback, are not written twice, and the room stays empty until the next row. In the list of files the window goes one row with the mark. Nothing is lost, and the next key or row ends it. |
+| `own-flag-pairs` | Three letters of flags in a row. xfx reads them two by two from the left, as a terminal draws them; fx reads the last two as the flag. |
+| `own-suspend-row` | Ctrl+Z. fx clears its last rows before it stops, xfx leaves the composer above the shell's prompt. Both draw the screen again when they go on. |
