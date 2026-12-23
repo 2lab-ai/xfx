@@ -987,10 +987,9 @@ impl TitleDesk {
     /// `app_session_runtime.zig:3950`).
     pub(crate) fn stop(&self) {
         let mut desk = self.lock();
-        for running in [desk.running.take(), desk.renaming.take()] {
-            if let Some(running) = running {
-                running.cancel.cancel();
-            }
+        let out = [desk.running.take(), desk.renaming.take()];
+        for running in out.into_iter().flatten() {
+            running.cancel.cancel();
         }
     }
 

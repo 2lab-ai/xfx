@@ -167,7 +167,7 @@ impl ForkMenu {
     /// (`openForkMenu`, `app_session_runtime.zig`); `None` when there is none,
     /// which has no menu.
     pub(crate) fn open(points: Vec<ForkPoint>) -> Option<Self> {
-        (!points.is_empty()).then(|| Self {
+        (!points.is_empty()).then_some(Self {
             selected: points.len(),
             points,
             window_start: usize::MAX,
