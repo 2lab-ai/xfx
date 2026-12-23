@@ -14279,7 +14279,7 @@ fn a_model_the_catalog_does_not_vouch_for_is_refused_before_any_request() {
         session.type_bytes(b"/image shot.png\r");
         session.wait_for("attached image: shot.png");
         session.type_bytes(b" what is in this image?\r");
-        on_screen(&session, (40, 120), &["\u{2717} system:", refusal], &[]);
+        on_screen(&session, (40, 120), &[&format!("\u{2717} {refusal}")], &[]);
         assert_eq!(gateway.request_count(), 0, "{refusal}: a request was sent");
         // The catalog read at launch was what decided it, and the answer
         // stays on the screen.
@@ -15192,17 +15192,27 @@ fn trace_records_a_failed_compaction_and_the_one_after_it() {
     // runtime's thread, and `/trace` reads the record on the screen's: a
     // report taken in between is asked for again.
     let deadline = Instant::now() + WAIT;
-    let notice = if cfg!(target_os = "macos") {
-        "Trace copied to clipboard. Review and redact it before sharing."
-    } else {
-        "Trace saved at"
-    };
     let report = loop {
-        let taken = clipboard.reports().len();
+        let taken = clipboard.reports();
         session.type_bytes(b"/trace\r");
-        // Read once the notice says the report is whole.
-        session.wait_for_count(notice, taken + 1);
-        let path = clipboard.reports().pop().expect("a report");
+        // Read once the report is whole: it is on the clipboard then, or a line
+        // says where it is. The status line's own words are no sign of a second
+        // one, since it goes on saying them.
+        let path = loop {
+            let new = clipboard.reports().into_iter().find(|p| !taken.contains(p));
+            let whole = |path: &std::path::PathBuf| {
+                let name = path.file_name().and_then(|n| n.to_str()).expect("a name");
+                match clipboard.copied_file() {
+                    Some(copied) => copied.contains(name),
+                    None => session.text().matches("Trace saved at").count() > taken.len(),
+                }
+            };
+            if let Some(path) = new.filter(whole) {
+                break path;
+            }
+            assert!(Instant::now() < deadline, "no report");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
         let report = std::fs::read_to_string(&path).expect("the report");
         if report.contains("event=committed") {
             break report;
@@ -18143,10 +18153,11 @@ fn a_paste_with_enter_behind_its_marker_on_page_ten_of_twenty_is_kept_and_answer
             "Input that arrived right after the paste was ignored.",
             "3) keepnew",
             "Pick 10?",
-            "Question 10 of 20",
         ],
         &["Pick 11?", "Paste was not applied"],
     );
+    // The note has the row for its few seconds, then the row is the panel's.
+    on_screen(&session, (40, 120), &["Question 10 of 20"], &["Input that"]);
     assert_eq!(
         gateway.request_count(),
         1,

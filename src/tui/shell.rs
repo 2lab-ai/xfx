@@ -1855,6 +1855,10 @@ pub(crate) struct Shell {
     /// one it took: the refusal is said once per such run
     /// ([`Shell::over_budget`]).
     over_limit: bool,
+    /// Whether the paste being settled was refused, and the refusal said: the
+    /// status line has one place, and what was typed behind such a paste is not
+    /// what the person has to know ([`Self::end_delivery_at`]).
+    paste_refused: bool,
     /// The number the next attached image takes. Spent only when a badge
     /// lands and never given back, so no two images in one process answer to
     /// one `[Image #N]` (`allocateImageId`, `image_attachments.zig:1366-1370`);
@@ -3121,6 +3125,7 @@ impl Shell {
             paste_mark: None,
             paste_copies: super::clipboard_image::PasteCopies::default(),
             over_limit: false,
+            paste_refused: false,
             traces: Traces::new(clipboard.clone(), trace_dir),
             copies: Copies::new(clipboard),
             images_next: 1,
@@ -6282,6 +6287,7 @@ impl Shell {
         let Some(notice) = notice else {
             return;
         };
+        self.paste_refused = true;
         match self.alternate.as_mut() {
             Some(screen) => screen.set_status(notice.to_string()),
             None => self.note(notice::Notice::error("", notice)),
@@ -12008,7 +12014,9 @@ impl Shell {
     /// [`Action::PasteEnd`], whatever followed its marker; if something did,
     /// that is said after the paste is settled ([`Self::ignored_behind_paste`]),
     /// as fx finishes the paste first and warns second
-    /// (`input_paste_runtime.zig:189-196@481104fd`). What arrives after that,
+    /// (`input_paste_runtime.zig:189-196@481104fd`) -- unless the paste was
+    /// refused: fx's warning then covers the words that say the text was not
+    /// taken, and here they stay. What arrives after that,
     /// before the input has gone quiet, is the paste's too
     /// ([`super::input::Decoder::PASTE_QUIET`]), and said the same way if the
     /// paste's delivery said nothing.
@@ -12027,8 +12035,9 @@ impl Shell {
         match self.decoder.end_delivery(now) {
             Delivery::Quiet => {}
             Delivery::Pasted { dropped } => {
+                self.paste_refused = false;
                 self.consume(vec![Input::Action(Action::PasteEnd)], Instant::now());
-                if dropped > 0 {
+                if dropped > 0 && !self.paste_refused {
                     self.ignored_behind_paste();
                 }
             }
@@ -12826,6 +12835,7 @@ impl Shell {
     /// @1790ba8e6`).
     fn over_budget(&mut self) {
         self.render.request(Reason::Footer);
+        self.paste_refused = true;
         if std::mem::replace(&mut self.over_limit, true) {
             return;
         }
@@ -14280,8 +14290,7 @@ impl Shell {
     /// -- a choice marked, an approval with no draft open, fx's
     /// `decision_prompt`. Said in the status line, the question's own row while
     /// one is up (`status_note.showOn`, `app_input_runtime.zig:1041@1790ba8e6`),
-    /// or on the review plane's status row, and there it is the last word when
-    /// the paste's own refusal was said first, the order fx writes them in.
+    /// or on the review plane's status row.
     fn ignored_behind_paste(&mut self) {
         if self.alternate.is_some() {
             self.said_after_paste(PASTE_SUFFIX);
@@ -14338,6 +14347,7 @@ impl Shell {
             Pasted::Paths(text) => self.paste_paths(&text),
             Pasted::Refused(Refusal::Oversized) => self.over_budget(),
             Pasted::Refused(Refusal::Unnumbered) => {
+                self.paste_refused = true;
                 self.notice = Some(PASTE_UNNUMBERED);
                 self.render.request(Reason::Footer);
             }
@@ -22780,12 +22790,13 @@ mod tests {
     }
 
     #[test]
-    fn a_paste_past_the_budget_with_input_behind_it_says_the_limit_then_the_ignored_input() {
-        // fx v0.0.16 finishes the paste first -- an overflowed capture is the
+    fn a_paste_past_the_budget_with_input_behind_it_says_that_it_was_not_taken() {
+        // fx finishes the paste first -- an overflowed capture is the
         // input-limit refusal (`input_paste_runtime.zig:189,210-235@481104fd`,
         // `paste_framing.zig:427-443`) -- and warns about the input behind it
-        // after (`:190-196`): two notices, in that order, and still nothing
-        // applied and nothing sent.
+        // after (`:190-196`), over the refusal in the one place both have. The
+        // person has to know that their text was not taken, so that is what
+        // stays. Nothing applied, nothing sent.
         let mut shell = shell(24, 80);
         let typed = "x".repeat(500_000);
         assert!(
@@ -22806,6 +22817,14 @@ mod tests {
             shell.sent.try_recv().is_err(),
             "the Enter behind the marker sent"
         );
+        assert_eq!(noted(&mut shell).as_deref(), Some(INPUT_LIMIT));
+        assert!(shell.document().is_empty());
+
+        // The next one goes in, and what was typed behind it is said.
+        shell.clear_composer();
+        shell.settle_input(Instant::now() + Duration::from_secs(5));
+        shell.route_bytes(b"\x1b[200~new\x1b[201~\r");
+        assert_eq!(shell.editor.text(), "new");
         warned_of_input_behind_the_paste(&mut shell);
     }
 
@@ -52144,12 +52163,12 @@ mod tests {
     }
 
     #[test]
-    fn an_oversized_paste_at_a_draft_with_input_behind_it_says_the_limit_then_the_ignored_input() {
+    fn an_oversized_paste_at_a_draft_with_input_behind_it_says_that_it_was_not_taken() {
         // fx v0.0.16 finishes the paste before it warns
         // (`input_paste_runtime.zig:189-196@481104fd`), and an overflowed
-        // capture's finish is its limit refusal (`:210-235`), so the limit's
-        // sentence comes first and the warning after -- and nothing is
-        // applied or answered either way.
+        // capture's finish is its limit refusal (`:210-235`), so its warning
+        // covers the refusal. Here the refusal stays, and nothing is applied
+        // or answered.
         let mut shell = shell(24, 80);
         asking(&mut shell);
         shell.route_bytes(b"\tkeep");
@@ -52161,7 +52180,11 @@ mod tests {
         bytes.extend(b"\x1b[201~\r");
 
         shell.route_bytes(&bytes);
-        warned_of_input_behind_the_paste(&mut shell);
+        assert_eq!(
+            noted(&mut shell).as_deref(),
+            Some(super::super::approval_amendment::INPUT_LIMIT)
+        );
+        assert!(shell.document().is_empty());
         assert_eq!(
             shell.controlled(),
             None,
@@ -52890,10 +52913,10 @@ mod tests {
     }
 
     #[test]
-    fn an_oversized_paste_with_input_behind_it_on_the_review_plane_ends_on_the_warning() {
+    fn an_oversized_paste_with_input_behind_it_on_the_review_plane_says_it_was_not_taken() {
         // fx writes two notices here, the limit's and then the warning
         // (`input_paste_runtime.zig:189-196@481104fd`); the plane has one
-        // status row, so it shows the later one. Nothing of the paste reaches
+        // status row, and the refusal keeps it. Nothing of the paste reaches
         // the draft, nothing is answered, and nothing is said behind the
         // plane.
         let mut shell = shell(40, 100);
@@ -52913,12 +52936,12 @@ mod tests {
         shell.route_bytes(&bytes);
         let painted = unwrapped(&shell.screen_rows());
         assert!(
-            painted.contains("Input that arrived right after the paste was ignored."),
+            painted.contains(super::super::approval_amendment::INPUT_LIMIT),
             "{painted:?}"
         );
         assert!(
-            !painted.contains(super::super::approval_amendment::INPUT_LIMIT),
-            "the limit's sentence is the plane's last word: {painted:?}"
+            !painted.contains("Input that arrived right after the paste was ignored."),
+            "the warning covered the refusal: {painted:?}"
         );
         assert!(
             painted.contains("keep") && !painted.contains("xxxxxxxxxx"),
