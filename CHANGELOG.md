@@ -68,6 +68,13 @@ upstream `fx`.** What is and is not implemented lives in
 
 ### Fixed
 
+- A window that changes size shows the conversation laid out for the new size: text,
+  tables, code and tool rows. Lines cut by a narrower window came back cut, and up to
+  eleven lines were lost for good when a tmux window was made shorter and then taller.
+  Nothing of what your shell printed before xfx is erased.
+- Typing stays quick in a turn that changes hundreds of files.
+- The blank row over an answer stays when its first paragraph arrives at once.
+- `/stats` counts the footer's rows and the pieces of an answer. Both read 0 before.
 - Forking a very large session no longer reads it whole into memory.
 - A prompt sent right after launch gets its session a title. It used to be missed when
   it came before the session was ready.

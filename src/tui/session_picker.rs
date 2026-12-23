@@ -592,7 +592,8 @@ impl SessionPicker {
                 | Action::Eof
                 | Action::Redraw,
             )
-            | Input::Report(_) => return None,
+            | Input::Report(_)
+            | Input::Cursor(..) => return None,
             _ => RowAnswer::None,
         };
         Some((id.clone(), answer))

@@ -604,6 +604,8 @@ pub(crate) enum QueryId {
     ThemeMode,
     /// `CSI 6 n`, the cursor report.
     CursorPosition,
+    /// `CSI 18 t`, how many rows and columns the screen has.
+    ScreenSize,
 }
 
 /// Where the caret is, or that nothing can say.
@@ -2693,6 +2695,7 @@ fn control_sequence(model: &mut TerminalModel, bytes: &[u8], at: usize) -> Resul
             _ => return Err(Reject::new("a report this crate does not ask for", at)),
         },
         (b' ', b't') => match params {
+            "18" => model.queries.push(QueryId::ScreenSize),
             "22;0" => model.title_stack = model.title_stack.saturating_add(1),
             "23;0" => {
                 if model.title_stack == 0 {

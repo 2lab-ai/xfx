@@ -495,9 +495,11 @@ fn hold(
     } else {
         probe::STARTUP_BODY_ROWS
     };
+    let answered_where = std::cell::Cell::new(false);
     let screen = settle_screen(
         || {
             let reply = cursor.read_reply(ask_background, Instant::now() + probe::DEADLINE)?;
+            answered_where.set(reply.is_some());
             let (rows, columns) = term::window_size();
             let cursor_row = reply.map(|(row, column)| probe::start_row(row, column, rows));
             Ok(Screen {
@@ -571,6 +573,9 @@ fn hold(
     // `app_lifecycle.zig:875@v0.0.21`).
     shell.document_landed(u32::from(origin(&screen, reserve).row - 1));
     shell.set_ultra_marker(theme::ultra_marker(truecolor));
+    if answered_where.get() {
+        shell.answers_where_the_cursor_is();
+    }
     open(&mut shell, config, replay, goal);
     if let Some(refused) = refused {
         shell.apply(bridge::UiEvent::Notice(refused).made_inert());
@@ -932,6 +937,7 @@ mod provider_picker;
 mod question;
 mod recall;
 mod render_request;
+mod resized;
 mod retry;
 mod router;
 mod rule_confirm;

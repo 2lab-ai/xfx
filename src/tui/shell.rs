@@ -71,8 +71,10 @@
 //! session leaves, so the message is printed by the ordinary failure path --
 //! on a terminal that has been given back first.
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::process::ExitCode;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use crate::provider::catalog_clock::{CatalogClock, CatalogDue, CatalogTime};
@@ -96,7 +98,7 @@ use super::entity::{Entities, EntityKind, Span};
 use super::file_index::Files;
 use super::file_picker::{self, FilePicker};
 use super::fork_menu::{self, ForkAction, ForkMenu, ForkPoints};
-use super::frame::Caret;
+use super::frame::{Caret, Left};
 use super::full_transcript::{self, FullTranscript};
 use super::gesture::{Escape, Gestures, Interrupt, INTERRUPTED_EXIT_CODE};
 use super::held_skills::{HeldSkills, Waiting};
@@ -122,6 +124,7 @@ use super::provider_picker::{self, ProviderPicker};
 use super::question::{self, QuestionPanel, QuestionRequest};
 use super::recall::Recall;
 use super::render_request::{Reason, RenderRequest};
+use super::resized::{Proof, Resized, Said};
 use super::retry;
 use super::router::{self, CommandHandlers};
 use super::rule_confirm::RuleConfirm;
@@ -134,7 +137,7 @@ use super::theme::{self, DocumentRow, Mode, Palette, Redraw, CANCELLED_MARK};
 use super::theme_command::Themes;
 use super::toolgroup::{Finished, Recap, ToolGroup};
 use super::trace::{Job, Traces};
-use super::transcript::{Append, Gutter, Landed, Role, Transcript};
+use super::transcript::{Append, Gutter, Laid, Landed, Layout, Role, Transcript, View};
 use super::usage_menu::{MenuAction as UsageAction, Screen as UsageScreen};
 use super::worker::{Rejected, WorkHandle};
 use super::workspace_menu::{self, MenuAction as WorkspaceAction};
@@ -803,6 +806,9 @@ pub(crate) struct StagedDocument {
     reword_debt: Vec<(Redraw, Redraw)>,
     /// What a resume's reset staged into the update moves ([`Shell::wiped`]).
     wipe: bool,
+    resized: Option<Resized>,
+    proof: Option<Proof>,
+    slip: Option<usize>,
     handoff: Option<u16>,
     tail_unknown: bool,
 }
@@ -1652,6 +1658,16 @@ pub(crate) struct Shell {
     /// than guess that it is there ([`Self::handoff`]) -- and so does a reset
     /// already owed when it is raised.
     tail_unknown: bool,
+    /// The change of size the document has not been written again for yet.
+    resized: Option<Resized>,
+    /// What the terminal is still to say of the last rows written for that, and
+    /// what it said when it was on a screen of another size
+    /// ([`Proof::slip`]).
+    proof: Option<Proof>,
+    slip: Option<usize>,
+    /// Whether the terminal says where its cursor is when it is asked, as it
+    /// did at launch.
+    pub(super) says_cursor: bool,
     /// Whether the work a reset cancelled is still reporting: the count the
     /// last reset quoted, until the runtime's fence for it arrives.
     ///
@@ -1696,6 +1712,9 @@ pub(crate) struct Shell {
     /// The rows of a closed group that will say why its last call failed if
     /// the turn makes no other ([`ToolGroup::last_word`]).
     last_word: Vec<(Redraw, Redraw)>,
+    /// The group [`Self::last_word`] is about, as the document lays it out for
+    /// a screen of another size.
+    last_group: Option<Rc<RefCell<ToolGroup>>>,
     /// Those rows, owed to the screen now that the turn has ended. The same
     /// rules as [`Self::retint_debt`]'s: the paint tick is the one writer,
     /// and it is dropped wherever that one is.
@@ -1888,10 +1907,9 @@ pub(crate) struct Shell {
 
 /// What `/stats` reports: the terminal writer's counters.
 ///
-/// Upstream's `Metrics` (`vercel-labs/fx@c1db9191
-/// src/core/shared/types.zig:15-21`), less the two it never increments
-/// ([`Metrics::body`]). Each counter is one named event and nothing else, so
-/// the three cannot count the same thing twice.
+/// Upstream's `Metrics` (`src/core/shared/types.zig:25-33@v0.0.21`). Each
+/// counter is one named event and nothing else, so no two can count the same
+/// thing.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Metrics {
     /// Bytes the terminal took, as the kernel counted them
@@ -1916,21 +1934,26 @@ pub(crate) struct Metrics {
     /// counts nothing, as upstream's returns before counting
     /// (`src/ui/resize_runtime.zig:275-283`).
     pub(crate) debounced_resizes: u64,
+    /// Rows of the footer the terminal took: every one of a whole repaint, and
+    /// else each one a frame changed ([`super::frame::Band::footer_rows`]).
+    pub(crate) footer_updates: u64,
+    /// Pieces of replies the document was given in this process -- text, a
+    /// table, a code block, a rule -- and none of a replayed one
+    /// (`noteStreamedPiece`, `app_worker_runtime.zig:2696@v0.0.21`).
+    pub(crate) stream_chunks: u64,
 }
 
 impl Metrics {
     /// The `/stats` body, in upstream's words and order
-    /// (`commandShowStats`, `src/core/app/app_commands.zig:1009-1022`).
-    ///
-    /// `footer_updates` and `stream_chunks` are written as `0` because that is
-    /// what upstream prints for them, always: nothing in it increments either
-    /// (their only assignment outside the formatter is a test fixture,
-    /// `app_input_runtime.zig:7775-7776`). Kept so the line reads the same on
-    /// both, and literal so nobody mistakes them for something xfx measures.
+    /// (`commandShowStats`, `src/core/app/app_commands.zig:1121-1134@v0.0.21`).
     pub(crate) fn body(&self) -> String {
         format!(
-            "ansi_bytes={}, redraws={}, debounced_resizes={}, footer_updates=0, stream_chunks=0",
-            self.ansi_bytes, self.redraws, self.debounced_resizes
+            "ansi_bytes={}, redraws={}, debounced_resizes={}, footer_updates={}, stream_chunks={}",
+            self.ansi_bytes,
+            self.redraws,
+            self.debounced_resizes,
+            self.footer_updates,
+            self.stream_chunks
         )
     }
 }
@@ -1991,6 +2014,50 @@ enum Trailed {
     Notice(notice::Notice),
     /// A question batch that came back with no answers ([`Mark::Asked`]).
     Asked,
+}
+
+/// The lines under an open group, laid out for `view` as the document would lay
+/// them out -- by a transcript of their own, through the same operations
+/// ([`queue_line`], [`queue_notice`]), so a notice's head, its wrap, its blank
+/// rows and the line's colours are the ones it would have had written on its
+/// own.
+fn trailer_rows(trailer: &[Trailed], view: View) -> Vec<String> {
+    if trailer.is_empty() {
+        return Vec::new();
+    }
+    // The group ends on a blank row, which is the row above the first of
+    // these: a fresh transcript starts out "ending blank" for exactly that.
+    let mut scratch = Transcript::new(view.cols);
+    for line in trailer {
+        match line {
+            Trailed::Card(text) => queue_card(&mut scratch, text),
+            Trailed::Notice(notice) => {
+                queue_notice(&mut scratch, notice);
+            }
+            Trailed::Asked => {
+                scratch.queue_gutter(Gutter::None);
+                if !scratch.ends_blank() {
+                    scratch.queue_end_line();
+                }
+                scratch.queue_push(&question::asked_row(&view.palette), Role::Plain);
+                scratch.queue_end_line();
+                scratch.queue_end_line();
+            }
+        }
+    }
+    let mut rows: Vec<String> = Vec::new();
+    while scratch
+        .emit_front(view.palette, |append| {
+            // Each append rewrites the rows it does not scroll in, at the
+            // bottom of what is already there ([`Append`]).
+            let settled = append.rows.len() - append.scroll.min(append.rows.len());
+            rows.truncate(rows.len().saturating_sub(settled));
+            rows.extend(append.rows.iter().cloned());
+            Landed::<std::convert::Infallible>::All
+        })
+        .is_some()
+    {}
+    rows
 }
 
 /// Queues one whole line onto `transcript`, on rows of its own -- the
@@ -2970,6 +3037,10 @@ impl Shell {
             activity_more: Vec::new(),
             handoff: None,
             tail_unknown: false,
+            resized: None,
+            proof: None,
+            slip: None,
+            says_cursor: false,
             draining: None,
             markdown: MarkdownProcessor::with_styles(markdown::ansi::Styles::new(theme::answer())),
             answer: Answer::default(),
@@ -2979,6 +3050,7 @@ impl Shell {
             tally: Tally::default(),
             recap: Recap::default(),
             last_word: Vec::new(),
+            last_group: None,
             reword_debt: Vec::new(),
             prompts: VecDeque::new(),
             steers: Vec::new(),
@@ -8596,7 +8668,7 @@ impl Shell {
                 return false;
             }
             Input::Action(action) => *action,
-            Input::Text(_) | Input::Report(_) => return true,
+            Input::Text(_) | Input::Report(_) | Input::Cursor(..) => return true,
         };
         let Some(request) = InfoAction::of(action) else {
             return true;
@@ -10562,7 +10634,7 @@ impl Shell {
             Input::Action(_) | Input::PasteByte(_) => return None,
             // Answered before the focus is consulted ([`Self::consume`]), for
             // the reason the same arm in [`Self::answer`] gives.
-            Input::Report(_) => return None,
+            Input::Report(_) | Input::Cursor(..) => return None,
         };
         Some(action)
     }
@@ -10917,7 +10989,7 @@ impl Shell {
             // arm exists because the match is exhaustive, and it returns
             // because a report reaching it would mean the routing above had
             // been taken apart.
-            Input::Report(_) => return,
+            Input::Report(_) | Input::Cursor(..) => return,
         };
         let (cols, rows) = (self.geometry.cols, self.geometry.rows);
         let Some(ask) = self.ask.as_mut() else {
@@ -11320,9 +11392,17 @@ impl Shell {
                 // What the turn did, in front of how long it took, where the
                 // row has room for all of it.
                 let recapped = format!("  {}{}", self.recap.words(), line.trim_start());
-                let fits = super::wrap::width(&recapped) <= self.geometry.cols;
-                let line = if fits { recapped } else { line };
-                self.write_document_line(&line, Role::Dim);
+                self.close_answer();
+                self.finish_document_line();
+                self.write_laid(Rc::new(move |view| {
+                    let fits = super::wrap::width(&recapped) <= view.cols;
+                    let line = if fits { &recapped } else { &line };
+                    let (dim, reset) = (view.palette.dim(), view.palette.reset());
+                    vec![Laid::plain(
+                        &format!("{dim}{line}{reset}"),
+                        DocumentRow::Plain,
+                    )]
+                }));
                 self.end_transcript_line();
             }
             // An amendment rides under an open tool group rather than
@@ -11344,11 +11424,18 @@ impl Shell {
                 self.write_prose(&full_transcript::drawn_wider_named(&text));
             }
             Mark::Notice(notice) => self.write_notice(&notice),
-            Mark::Block(rows) => self.write_block(&rows),
+            Mark::Block(rows) => self.write_block(&rows, None),
             Mark::Answered { answers, .. } => {
-                let cols = self.geometry.cols;
-                let rows = question::resolution_rows(&answers, cols, &self.palette);
-                self.write_block(&rows);
+                let rows =
+                    move |view: View| question::resolution_rows(&answers, view.cols, &view.palette);
+                let now = rows(self.view());
+                let layout: Layout = Rc::new(move |view| {
+                    let rows = rows(view);
+                    rows.iter()
+                        .map(|(row, kind)| Laid::plain(row, *kind))
+                        .collect()
+                });
+                self.write_block(&now, Some(layout));
             }
             // Under a group that is still open: the model may have written
             // more of its calls, and their rows are above this one.
@@ -11357,7 +11444,7 @@ impl Shell {
                     self.trail_group(Trailed::Asked);
                 } else {
                     let row = question::asked_row(&self.palette);
-                    self.write_block(&[(row, DocumentRow::Plain)]);
+                    self.write_block(&[(row, DocumentRow::Plain)], None);
                 }
             }
             // Written nowhere in the document.
@@ -11406,7 +11493,7 @@ impl Shell {
     /// every other write closes it first ([`Self::close_group`]).
     fn redraw_group(&mut self) {
         self.keep_half();
-        let trailer = self.trailer_rows();
+        let trailer = trailer_rows(&self.trailer, self.view());
         self.group.set_collapsed(self.collapse_tool_calls);
         self.group.set_cols(self.geometry.cols);
         let Some(block) = self.group.redraw(self.palette, &trailer) else {
@@ -11451,15 +11538,32 @@ impl Shell {
         self.group.close(turn_over);
         self.redraw_group();
         self.last_word = self.group.last_word(self.palette);
+        let closed = Rc::new(RefCell::new(self.group.clone()));
+        self.last_group = Some(Rc::clone(&closed));
         self.group = std::mem::take(&mut self.group).unsettled();
         // What was written under it went with the block, which keeps it.
-        self.trailer.clear();
+        let trailer = std::mem::take(&mut self.trailer);
+        self.transcript.queue_layout(Some(Rc::new(move |view| {
+            let mut group = closed.borrow_mut();
+            group.set_collapsed(view.collapsed);
+            group.set_cols(view.cols);
+            let block = group.block(view.palette);
+            let rows = block.rows.into_iter().zip(block.kinds).zip(block.redraws);
+            rows.map(|((text, kind), redraw)| Laid { text, kind, redraw })
+                .chain(
+                    trailer_rows(&trailer, view)
+                        .iter()
+                        .map(|row| Laid::plain(row, DocumentRow::Plain)),
+                )
+                .collect()
+        })));
         // Straight to the transcript: the block ends as a line does, and its
         // last row is already the blank one that separates it from what
         // follows -- or the last of the lines written under it.
         if self.transcript.queue_end_line() {
             self.owed();
         }
+        self.transcript.queue_layout(None);
         true
     }
 
@@ -11491,6 +11595,9 @@ impl Shell {
         self.close_group_as(true);
         self.group = ToolGroup::default();
         self.reword_debt = std::mem::take(&mut self.last_word);
+        if let Some(group) = self.last_group.take() {
+            group.borrow_mut().close(true);
+        }
         any
     }
 
@@ -11588,6 +11695,7 @@ impl Shell {
     /// under it, which the call came after.
     fn make_room_for_a_call(&mut self, id: &str) {
         self.last_word.clear();
+        self.last_group = None;
         if !self.trailer.is_empty() && !self.group.holds(id) {
             self.close_group();
         }
@@ -11621,50 +11729,6 @@ impl Shell {
         self.redraw_group();
     }
 
-    /// The lines under the open group, laid out at this screen's width as the
-    /// document would lay them out -- by a transcript of their own, through
-    /// the same operations ([`queue_line`], [`queue_notice`]), so a notice's
-    /// head, its wrap, its blank rows and the line's colours are the ones it
-    /// would have had written on its own.
-    fn trailer_rows(&self) -> Vec<String> {
-        if self.trailer.is_empty() {
-            return Vec::new();
-        }
-        // The group ends on a blank row, which is the row above the first of
-        // these: a fresh transcript starts out "ending blank" for exactly that.
-        let mut scratch = Transcript::new(self.geometry.cols);
-        for line in &self.trailer {
-            match line {
-                Trailed::Card(text) => queue_card(&mut scratch, text),
-                Trailed::Notice(notice) => {
-                    queue_notice(&mut scratch, notice);
-                }
-                Trailed::Asked => {
-                    scratch.queue_gutter(Gutter::None);
-                    if !scratch.ends_blank() {
-                        scratch.queue_end_line();
-                    }
-                    scratch.queue_push(&question::asked_row(&self.palette), Role::Plain);
-                    scratch.queue_end_line();
-                    scratch.queue_end_line();
-                }
-            }
-        }
-        let mut rows: Vec<String> = Vec::new();
-        while scratch
-            .emit_front(self.palette, |append| {
-                // Each append rewrites the rows it does not scroll in, at the
-                // bottom of what is already there ([`Append`]).
-                let settled = append.rows.len() - append.scroll.min(append.rows.len());
-                rows.truncate(rows.len().saturating_sub(settled));
-                rows.extend(append.rows.iter().cloned());
-                Landed::<std::convert::Infallible>::All
-            })
-            .is_some()
-        {}
-        rows
-    }
-
     /// Puts rows that are already laid out into the document as one block:
     /// a blank row above it unless the document already ends on one, each row
     /// on a row of its own, and a blank row under it -- the spacing a notice
@@ -11677,7 +11741,9 @@ impl Shell {
     /// question's text, and the document has no gutter that wide. Each is
     /// recorded as what it is ([`Transcript::queue_kind`]), for a theme report
     /// that later repaints it.
-    fn write_block(&mut self, rows: &[(String, DocumentRow)]) {
+    /// `layout` makes these rows for a screen of another width, when they are
+    /// not the same on every one.
+    fn write_block(&mut self, rows: &[(String, DocumentRow)], layout: Option<Layout>) {
         self.close_answer();
         self.finish_document_line();
         if self.transcript.queue_gutter(Gutter::None) {
@@ -11685,6 +11751,10 @@ impl Shell {
         }
         if !self.transcript.ends_blank() {
             self.end_transcript_line();
+        }
+        let laid = layout.is_some();
+        if laid {
+            self.transcript.queue_layout(layout);
         }
         let mut current = DocumentRow::Plain;
         for (row, kind) in rows {
@@ -11696,6 +11766,9 @@ impl Shell {
             }
             self.write_transcript_as(row, Role::Plain);
             self.end_transcript_line();
+        }
+        if laid {
+            self.transcript.queue_layout(None);
         }
         if current != DocumentRow::Plain && self.transcript.queue_kind(DocumentRow::Plain) {
             self.owed();
@@ -11999,6 +12072,13 @@ impl Shell {
         self.settle_mcp_args(now);
         self.settle_theme(now);
         self.settle_offer();
+        if self
+            .resized
+            .as_ref()
+            .is_some_and(|resized| resized.over(now))
+        {
+            self.cursor_told(None);
+        }
         if self.status_note.as_mut().is_some_and(|note| note.over(now)) {
             self.status_note = None;
             self.render.request(Reason::Footer);
@@ -13629,6 +13709,9 @@ impl Shell {
     /// screen went with it.
     pub(crate) fn wiped(&mut self) {
         self.wipe = false;
+        self.resized = None;
+        self.proof = None;
+        self.slip = None;
         self.handoff = None;
         self.tail_unknown = false;
         self.document_rows = 0;
@@ -13664,6 +13747,9 @@ impl Shell {
     /// supposed to carry into scrollback.
     pub(crate) fn handed_off(&mut self) {
         self.handoff = None;
+        self.resized = None;
+        self.proof = None;
+        self.slip = None;
         self.tail_unknown = false;
         self.document_rows = 0;
         self.refloat();
@@ -13814,6 +13900,10 @@ impl Shell {
                 self.retint(mode);
                 continue;
             }
+            if let Input::Cursor(said) = event {
+                self.cursor_told(Some(said));
+                continue;
+            }
             // **Before the focus, as upstream disarms before it routes**
             // (`app_input_runtime.zig:954-962`): any keystroke but the two the
             // gestures time takes back an armed exit and an armed interrupt,
@@ -13826,7 +13916,8 @@ impl Shell {
                 Input::Action(Action::Cancel | Action::PasteStart | Action::PasteEnd)
                 | Input::Action(Action::Ignore)
                 | Input::PasteByte(_)
-                | Input::Report(_) => false,
+                | Input::Report(_)
+                | Input::Cursor(..) => false,
                 Input::Action(Action::Escape) => {
                     self.ask.is_some()
                         || self.asking()
@@ -13980,7 +14071,7 @@ impl Shell {
                 // session that stops answering the keyboard.
                 Input::PasteByte(byte) => self.paste.byte(byte),
                 // Handled at the top of this loop, before the focus.
-                Input::Report(_) => {}
+                Input::Report(_) | Input::Cursor(..) => {}
             }
         }
         self.settle_lent_draft();
@@ -15586,22 +15677,25 @@ impl Shell {
     /// ([`full_transcript::shown_event`]: a character a terminal draws wider
     /// than it is counted, named).
     fn present(&mut self, event: markdown::Event) {
+        if !self.full.replaying() {
+            self.metrics.stream_chunks += 1;
+        }
         self.full.presented(&event);
         let event = full_transcript::shown_event(event);
-        let cols = self.geometry.cols;
         match event {
             markdown::Event::Text(text) => self.write_prose(&text),
             markdown::Event::CodeBlock(block) => {
-                let rows = blocks::code_block_row_bytes(&block, cols, &theme::answer());
-                self.write_structure(&rows);
+                self.write_structure(move |cols| {
+                    blocks::code_block_row_bytes(&block, cols, &theme::answer())
+                });
             }
             markdown::Event::Table(table) => {
-                let rows = blocks::table_row_bytes(&table, cols);
-                self.write_structure(&rows);
+                self.write_structure(move |cols| blocks::table_row_bytes(&table, cols));
             }
             markdown::Event::ThematicRule => {
-                let rule = blocks::render_thematic_rule(cols, theme::Slot::Rule.tag());
-                self.write_structure(&rule);
+                self.write_structure(|cols| {
+                    blocks::render_thematic_rule(cols, theme::Slot::Rule.tag())
+                });
             }
         }
     }
@@ -15652,17 +15746,40 @@ impl Shell {
         self.end_transcript_line();
     }
 
-    /// A code panel, a table or a rule: rows already laid out at the screen's
-    /// width, gutter included, and a blank row under them.
-    fn write_structure(&mut self, rows: &str) {
+    /// A code panel, a table or a rule: the rows `rows` lays out for a
+    /// screen's width, gutter included, and a blank row under them.
+    fn write_structure(&mut self, rows: impl Fn(u16) -> String + 'static) {
         self.close_prose();
         self.end_open_line();
         self.anchor_answer();
-        for row in rows.trim_end_matches('\n').split('\n') {
-            self.write_transcript_as(row, Role::Plain);
+        self.write_laid(Rc::new(move |view| {
+            rows(view.cols)
+                .trim_end_matches('\n')
+                .split('\n')
+                .map(|row| Laid::plain(row, DocumentRow::Plain))
+                .collect()
+        }));
+        self.end_transcript_line();
+    }
+
+    /// The rows a layout makes for this screen, each on a row of its own.
+    fn write_laid(&mut self, layout: Layout) {
+        let rows = layout(self.view());
+        self.transcript.queue_layout(Some(layout));
+        for row in rows {
+            self.write_transcript_as(&row.text, Role::Plain);
             self.end_transcript_line();
         }
-        self.end_transcript_line();
+        self.transcript.queue_layout(None);
+    }
+
+    /// What the document is laid out for now.
+    fn view(&self) -> View {
+        View {
+            cols: self.geometry.cols,
+            palette: self.palette,
+            collapsed: self.collapse_tool_calls,
+        }
     }
 
     /// Whatever the presenter is still holding, and the answer's block closed.
@@ -16207,7 +16324,7 @@ impl CommandHandlers for Shell {
     }
 
     /// Upstream's `» stats: ansi_bytes=…, redraws=…, debounced_resizes=…,
-    /// footer_updates=0, stream_chunks=0` (`app_commands.zig:1009-1022`): the
+    /// footer_updates=…, stream_chunks=…` (`app_commands.zig:1009-1022`): the
     /// counters as they stand **before** this notice is written, as upstream's
     /// are -- its own bytes are counted by the frame that delivers them.
     fn stats(&mut self) {
@@ -18138,6 +18255,9 @@ impl Shell {
             collapse_debt: self.collapse_debt,
             reword_debt: self.reword_debt.clone(),
             wipe: self.wipe,
+            resized: self.resized.clone(),
+            proof: self.proof,
+            slip: self.slip,
             handoff: self.handoff,
             tail_unknown: self.tail_unknown,
         }
@@ -18161,6 +18281,9 @@ impl Shell {
         self.collapse_debt = staged.collapse_debt;
         self.reword_debt = staged.reword_debt;
         self.wipe = staged.wipe;
+        self.resized = staged.resized;
+        self.proof = staged.proof;
+        self.slip = staged.slip;
         self.handoff = staged.handoff;
         self.tail_unknown = staged.tail_unknown;
         self.transcript.unstage();
@@ -18195,7 +18318,7 @@ impl Shell {
     /// given or relieved of the blank row above a panel that has taken the
     /// composer's, by how the document now ends ([`Self::placed`]): rows that
     /// landed under a panel are the document's new tail.
-    fn refloat(&mut self) {
+    pub(crate) fn refloat(&mut self) {
         let geometry = self.placed(self.geometry);
         self.unplaced_preview_gone(&geometry);
         if geometry != self.geometry {
@@ -18902,17 +19025,199 @@ impl Shell {
     /// scroll, and what leaves the top of the screen is in the terminal's
     /// native scrollback for good.
     pub(crate) fn blind(&self) -> bool {
-        self.render.resize_pending() || self.screen != (self.geometry.rows, self.geometry.cols)
+        self.render.resize_pending()
+            || self.screen != (self.geometry.rows, self.geometry.cols)
+            || self.resized.as_ref().is_some_and(Resized::waits)
+    }
+
+    /// The terminal answered a cursor report at launch, so it is asked for one
+    /// when its size changes ([`super::resized`]).
+    pub(crate) fn answers_where_the_cursor_is(&mut self) {
+        self.says_cursor = true;
+    }
+
+    /// The screen has changed size, `left` being what was on it. `primary` is
+    /// whether that is the buffer the terminal shows: where the cursor is on
+    /// the other one says nothing.
+    pub(crate) fn screen_left(&mut self, left: Left, primary: bool) {
+        // An answer inside a paste would be a part of it, and one that is late
+        // would be taken for the next.
+        let asks = self.says_cursor
+            && primary
+            && !self.decoder.pasting()
+            && !self.decoder.quarantined()
+            && (!self.decoder.expects_cursor()
+                || self.proof.is_some_and(|proof| proof.since == 0)
+                || self.resized.as_ref().is_some_and(Resized::waits));
+        if let Some(resized) = &mut self.resized {
+            resized.changed(left, asks);
+        }
+    }
+
+    /// The terminal says that its size has changed, and it is the one it was:
+    /// it can have been another between, and then its rows have moved. Asked,
+    /// where it can be, and believed otherwise.
+    pub(crate) fn screen_came_back(&mut self, left: Left, primary: bool) {
+        if self.screen != (self.geometry.rows, self.geometry.cols) {
+            return;
+        }
+        let known = self.resized.is_some();
+        self.resized.get_or_insert(Resized::new(self.screen, true));
+        self.screen_left(left, primary);
+        if !known && !self.resized.as_ref().is_some_and(Resized::waits) {
+            self.resized = None;
+        }
+    }
+
+    /// Whether the terminal is to be asked where its cursor is now. It then has
+    /// been, unless [`Self::cursor_query_refused`].
+    pub(crate) fn asks_where_the_cursor_is(&mut self, now: Instant) -> bool {
+        let asks = !self.render.resize_pending()
+            && self
+                .resized
+                .as_mut()
+                .is_some_and(|resized| resized.asks(now));
+        if asks {
+            self.decoder.expect_cursor();
+            if let Some(proof) = &mut self.proof {
+                proof.since += 1;
+            }
+        }
+        asks
+    }
+
+    /// Whether to ask the terminal, right behind the document's rows, if it was
+    /// on a screen of the size they were written for ([`Proof`]).
+    pub(crate) fn asks_what_it_was_on(&mut self) -> bool {
+        let asks = self.says_cursor
+            && !self.decoder.pasting()
+            && !self.decoder.quarantined()
+            && !self.decoder.expects_cursor();
+        if asks {
+            self.decoder.expect_cursor();
+            self.proof = Some(Proof {
+                screen: self.screen,
+                since: 0,
+            });
+        }
+        asks
+    }
+
+    pub(crate) fn cursor_query_refused(&mut self) {
+        self.decoder.unexpect_cursor();
+        self.proof = self.proof.and_then(|proof| {
+            let since = proof.since.checked_sub(1)?;
+            Some(Proof { since, ..proof })
+        });
+        if let Some(resized) = &mut self.resized {
+            resized.refused();
+        }
+    }
+
+    /// Takes where the terminal says its cursor is, or that it has not said in
+    /// time.
+    fn cursor_told(&mut self, said: Option<Said>) {
+        if let Some(said) = said {
+            if let Some(proof) = self.proof.filter(|proof| proof.since == said.since) {
+                self.proof = None;
+                self.slip = said.screen.and_then(|was| proof.slip(was));
+                return;
+            }
+            // A question before the last: nothing waits for it now.
+            if said.since > 0 {
+                return;
+            }
+        }
+        // Not of the size it has now: it is asked again.
+        if self.render.resize_pending() {
+            return;
+        }
+        // One that is owed to the screen already, or whose question is still to
+        // be written, is not what this answers.
+        let about = |resized: &mut Resized| match said {
+            Some(_) => resized.asked(),
+            None => resized.waits(),
+        };
+        let Some(mut resized) = self.resized.take_if(about) else {
+            return;
+        };
+        if said.and_then(|said| said.screen).unwrap_or(self.screen) != self.screen {
+            // The session has not been told of that size, and will be.
+            resized.behind();
+            self.resized = Some(resized);
+            return;
+        }
+        let cursor = said.map(|said| said.cursor);
+        if resized.untouched(cursor) && self.slip.is_none() {
+            return;
+        }
+        if resized.is_same() {
+            // It was another between. Everything the change of a size does.
+            let (rows, cols) = std::mem::take(&mut self.screen);
+            let _ = self.resize(rows, cols);
+            self.damage_told();
+            self.metrics.debounced_resizes += 1;
+        }
+        resized.told(cursor);
+        self.resized = Some(resized);
+        self.render.request(Reason::Resize);
+    }
+
+    /// Whether the document is to be written again for a screen of this size
+    /// ([`Self::lay_again`]). A screen that is about to be blank is not.
+    pub(crate) fn owes_again(&self) -> bool {
+        self.resized
+            .as_ref()
+            .is_some_and(|resized| !resized.waits())
+            && !self.wipe
+            && self.handoff.is_none()
+            && self.departing.is_none()
+    }
+
+    /// The document for the screen as it is now, which is blank when these rows
+    /// are written: how many rows go into the scrollback before it is, and the
+    /// rows. Within a staged frame ([`Self::stage_document`]).
+    pub(crate) fn lay_again(&mut self) -> Option<(u16, Append)> {
+        let resized = self.resized.take()?;
+        if self.group.drawn() {
+            self.redraw_group();
+        }
+        let to = self.view();
+        let from = View {
+            cols: resized.cols(),
+            ..to
+        };
+        let room = usize::from(self.geometry.floated(u32::MAX).content_bottom);
+        let held = resized.held(self.geometry.rows, to.cols);
+        // What the terminal has not said of the last ones may be so.
+        let slip = self.slip.take().or(self.proof.take().map(|_| 0));
+        let again = self.transcript.lay_again(held, slip, from, to, room);
+        // In the colours and the words of now.
+        self.retint_debt = false;
+        self.collapse_debt = false;
+        self.reword_debt.clear();
+        self.tail_unknown = false;
+        self.document_rows = 0;
+        self.refloat();
+        let foreign = u16::try_from(again.foreign)
+            .unwrap_or(u16::MAX)
+            .min(self.geometry.rows);
+        Some((foreign, again.append))
+    }
+
+    /// The document is written with what is known, on the way out.
+    pub(crate) fn waits_for_no_cursor(&mut self) {
+        if self.resized.as_ref().is_some_and(Resized::waits) {
+            self.cursor_told(None);
+        }
     }
 
     /// Re-solves the band for a screen that changed size.
     ///
-    /// The whole of what a `SIGWINCH` moves on this surface, and the boundary
-    /// is what keeps it affordable: **the band and the unfinished line, and
-    /// nothing above them.** Every finished row was written into the terminal's
-    /// own document once and is in its native scrollback now, where the
-    /// terminal re-wrapped it by rules xfx does not model -- repainting it
-    /// would mean owning a viewport this phase deliberately does not own.
+    /// The band, the unfinished line, and the document's rows that are still on
+    /// the screen, which the terminal has cut, run on or moved: they are
+    /// written again with the next frame ([`Self::lay_again`]). What has
+    /// scrolled off stays as it is.
     ///
     /// Three answers, and two of them change nothing:
     ///
@@ -18941,6 +19246,7 @@ impl Shell {
         if rows == 0 || cols == 0 || (rows, cols) == self.screen {
             return Resize::Unchanged;
         }
+        let written = (self.geometry.rows, self.geometry.cols);
         self.screen = (rows, cols);
         self.document_rows = u32::MAX;
         self.tail_unknown = true;
@@ -18962,6 +19268,9 @@ impl Shell {
         let Some(geometry) = self.fit(rows, cols) else {
             return Resize::TooSmall;
         };
+        self.resized
+            .get_or_insert(Resized::new(written, false))
+            .is_new();
         self.geometry = geometry;
         self.settle_partial();
         self.transcript.resize_unfinished(cols);
@@ -34622,20 +34931,22 @@ mod tests {
     #[test]
     fn stats_is_upstreams_five_counters_as_they_stand_before_it_is_written() {
         // `fx-stats-40x120-after.txt`: one neutral row, upstream's five keys in
-        // upstream's order, the last two always nought.
+        // upstream's order.
         let mut shell = shell(40, 120);
         shell.metrics = Metrics {
             ansi_bytes: 1732,
             redraws: 2,
             debounced_resizes: 1,
+            footer_updates: 9,
+            stream_chunks: 4,
         };
         shell.route_bytes(b"/stats\r");
         assert_eq!(
             shell.document(),
             said(notice::Notice::neutral(
                 "stats",
-                "ansi_bytes=1732, redraws=2, debounced_resizes=1, footer_updates=0, \
-                 stream_chunks=0"
+                "ansi_bytes=1732, redraws=2, debounced_resizes=1, footer_updates=9, \
+                 stream_chunks=4"
             ))
         );
         assert!(shell.sent.try_recv().is_err(), "/stats reached the runtime");
