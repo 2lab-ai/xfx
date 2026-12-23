@@ -753,7 +753,7 @@ pub fn bounded_excerpt(text: &str) -> String {
 ///    knows where the boundaries were.
 ///
 /// Text or a file's own bytes ([`byte_token`]).
-pub fn bounded_diff_side(text: impl AsRef<[u8]>) -> String {
+pub fn bounded_diff_side(text: &(impl AsRef<[u8]> + ?Sized)) -> String {
     let mut out = String::new();
     // The longest prefix, at a token boundary, that still leaves room for the
     // mark.
@@ -860,7 +860,7 @@ impl ApprovalDiff {
     /// at the start and at the end, which is exactly the change for an edit --
     /// it replaces the one place its `old_string` matched -- and the smallest
     /// span holding every change for a write.
-    pub fn around_change(before: impl AsRef<[u8]>, after: impl AsRef<[u8]>) -> Self {
+    pub fn around_change<Text: AsRef<[u8]> + ?Sized>(before: &Text, after: &Text) -> Self {
         let lines = |byte: &u8| *byte == b'\n';
         let old: Vec<&[u8]> = before.as_ref().split_inclusive(lines).collect();
         let new: Vec<&[u8]> = after.as_ref().split_inclusive(lines).collect();
