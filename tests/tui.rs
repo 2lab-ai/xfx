@@ -558,7 +558,10 @@ const STATUS_DONE: &str = "\u{1b}]7501;state=done:app=xfx\u{1b}\\";
 /// What every report begins with.
 const STATUS: &str = "\u{1b}]7501;";
 
-/// Every byte the TUI writes and the line-oriented shell never does.
+/// Every byte the TUI writes and the line-oriented shell never does -- but for
+/// the paste marks (`?2004h`), which a turn of the shell or of `ask` turns on and
+/// off again, because a paste may not answer a question
+/// ([`an_ask_on_a_terminal_reports_no_program_status`] pins the pair).
 ///
 /// A route that is not the TUI's must emit none of them: an invocation that
 /// merely *looked* like the classic path while having already stamped the
@@ -950,7 +953,14 @@ fn an_ask_on_a_terminal_reports_no_program_status() {
     assert_eq!(session.wait_exit().code(), Some(0));
     let text = session.settled_text();
     assert!(text.contains("MARKER-ASKED"), "the answer: {text:?}");
-    assert_no_mode_bytes(&text);
+    // It asks for paste marks while it runs, once, and gives them back last, as
+    // `fx ask` does (`beginRunPasteMode`, `cli_ask.zig@v0.0.21`). Nothing else.
+    let inside = text
+        .strip_prefix("\u{1b}[?2004h")
+        .and_then(|text| text.strip_suffix("\u{1b}[?2004l"))
+        .unwrap_or_else(|| panic!("the paste marks are not around the run: {text:?}"));
+    assert!(!inside.contains("\u{1b}[?2004"), "{text:?}");
+    assert_no_mode_bytes(inside);
 }
 
 #[test]
