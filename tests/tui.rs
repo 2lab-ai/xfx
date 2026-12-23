@@ -4791,7 +4791,12 @@ fn a_very_large_paste_collapses_on_screen_and_expands_on_submit() {
     session.type_bytes(b"\x1b[200~");
     session.type_bytes(block.as_bytes());
     session.type_bytes(b"\x1b[201~");
-    session.wait_for("\u{2503}\u{1b}[0m [Pasted text #1, 2 lines]");
+    on_screen(
+        &session,
+        (24, 80),
+        &["\u{2503} [Pasted text #1, 2 lines]"],
+        &[],
+    );
     assert!(
         !session.text().contains(&"y".repeat(900)),
         "1800 codepoints were rendered into the band"

@@ -18905,12 +18905,7 @@ mod tests {
                 (None, None) => break,
             };
             let tail = &rest[at..];
-            let end = if tail.starts_with("\u{1b}]7501;") {
-                tail.find("\u{1b}\\").map(|e| e + 2)
-            } else {
-                tail.find('\u{7}').map(|e| e + 1)
-            }
-            .unwrap_or(tail.len());
+            let end = tail.find("\u{1b}\\").map_or(tail.len(), |e| e + 2);
             found.push(tail[..end].to_string());
             rest = &tail[end..];
         }

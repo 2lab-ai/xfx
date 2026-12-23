@@ -3278,6 +3278,8 @@ from vt_grid import Grid, cluster_width, clusters  # noqa: E402
 # launch on the same palette, at the top of a terminal nothing else is on, and
 # off the second a silent terminal costs.
 PROBE_ANSWERS = "\x1b]11;rgb:0000/0000/0000\x1b\\\x1b[1;1R"
+# The same under the one line a trial's shell printed (`prior`).
+PROBE_ANSWERS_BELOW = PROBE_ANSWERS.replace("\x1b[1;1R", "\x1b[2;1R")
 
 # What a session says while a turn is waiting to be told whether it may act.
 PERMISSION_TITLE = "Permission needed"
@@ -3544,7 +3546,7 @@ class Trial:
         self.snapshots = 0
         if answer_probes:
             self.session.wait_for(pty.PROBE)
-            self.session.send(PROBE_ANSWERS)
+            self.session.send(PROBE_ANSWERS if prior is None else PROBE_ANSWERS_BELOW)
 
     # -- driving ----------------------------------------------------------
 
@@ -4189,36 +4191,28 @@ def scenario_1(run):
         hint_text(grid) == HINT_AUTO,
         "the hint row says what a turn would run with: %r" % hint_text(grid),
     )
-    # The push is the claim, and it is exact: the terminal reported the cursor
-    # on row 2, so the launch moves to the bottom row and writes **one**
-    # linefeed -- which carries exactly the shell's own line off the top of the
-    # screen and into the terminal's native scrollback, where the user still
-    # has it. Anything else is either a band painted over the shell's output or
-    # a scroll by a number nobody measured.
-    run.require(
-        grid.scrollback == [prior],
-        "the shell's output was pushed into scrollback, whole and by exactly one row: %r"
-        % (grid.scrollback,),
-    )
-    run.require(prior not in grid.text(), "and nothing repainted a fragment of it on the screen")
+    # The terminal reported the cursor on row 2, so the session starts there,
+    # under the shell's own line, and scrolls nothing.
+    run.require(grid.scrollback == [], "nothing was pushed off the screen: %r" % (grid.scrollback,))
     document = rows_above_band(grid, band) if band is not None else None
     run.require(
         document is not None
-        and len(document) == 2
-        and is_welcome(document[0])
-        and document[1] == "",
-        "the document above the band is the welcome line and its blank row, and nothing else: %r"
+        and len(document) == 3
+        and document[0] == prior
+        and is_welcome(document[1])
+        and document[2] == "",
+        "above the band are the shell's line, the welcome line and its blank row, and nothing else: %r"
         % (document,),
     )
     run.require(
         band is not None
         and (band.composer, band.divider, band.hint, band.activity, band.panel)
-        == ([2], 3, 4, None, []),
-        "the band floats right under it: composer on row 3, the blank rule row 4, the hint row 5 (%r)"
+        == ([3], 4, 5, None, []),
+        "the band floats right under it: composer on row 4, the blank rule row 5, the hint row 6 (%r)"
         % (band,),
     )
     painted_below = [
-        row + 1 for row in range(5, grid.rows) if grid.row_text(row).strip() != ""
+        row + 1 for row in range(6, grid.rows) if grid.row_text(row).strip() != ""
     ]
     run.require(
         not painted_below,
@@ -4273,7 +4267,7 @@ def scenario_2(run):
         pty.THEME_PROBE in trial.text(), "the launch asked the terminal for its background"
     )
     # Under the line the shell printed.
-    trial.send(PROBE_ANSWERS.replace("\x1b[1;1R", "\x1b[2;1R"))
+    trial.send(PROBE_ANSWERS_BELOW)
     trial.settled()
 
     text = trial.text()
