@@ -5210,6 +5210,33 @@ mod tests {
     }
 
     #[test]
+    fn a_command_that_never_ran_is_the_models_mistake_and_none_that_failed() {
+        // Its request was wrong, so the next try stands for it, as for a read.
+        let asked = |lines: u32| {
+            command(&format!(
+                "ls -l target/release/app 2>/dev/null && grep -rn word src | head -{lines}"
+            ))
+        };
+        let refused = || calls().failed(asked(60), "2 invalid fields");
+        assert_eq!(
+            refused()
+                .failed(asked(50), "1 invalid field")
+                .did(asked(50))
+                .closed()
+                .text(),
+            "\u{25cf} Ran ls, grep \u{b7} 3rd try \u{2713}"
+        );
+        assert_eq!(refused().closed().text(), "\u{25cf} Couldn't run ls, grep");
+        // It says no command failed of a group whose others ran well.
+        assert_eq!(
+            refused().ran("printf done").closed().text(),
+            "\u{25cf} Ran a command \u{2713}\n\
+             \u{251c} Couldn't run ls, grep\n\
+             \u{2514} Ran printf done"
+        );
+    }
+
+    #[test]
     fn a_space_after_a_command_is_not_part_of_its_row() {
         let sixty = "grep -rn createWindow desktop/src/main.ts desktop/src/win.ts";
         assert_eq!(sixty.len(), 60);

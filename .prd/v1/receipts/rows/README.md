@@ -53,9 +53,10 @@ No pair that matched before differs now. Nothing failed or timed out.
 | `p5-call-row-safe` | 0 | 0 | 2 | xfx spells every control character of a pattern and a path, fx drops some |
 | `p5-call-row-long` | 0 | 0 | 1 | xfx refuses a command over 8 KiB, fx runs it |
 
-`toolgroup` is counted from a second run at `74dc9c78f` (`rows-after2`). In the first the machine was so busy that fx
-did not see the Escape which stops a command, so three of its screens show the command ending. The same load moved the
-snaps of `settings-collapse-open` in the second run, so it is counted from the first.
+The totals are the first run's. Eight scenarios ran again at `74dc9c78f` (`rows-after2`), and `toolgroup` is listed from
+there: 4, where the first run had 3, because the machine was so busy that fx did not see the Escape which stops a
+command. The same load moved the snaps of `settings-collapse-open` in the second run, 0 of 3, so it is listed from the
+first. The other six had the same count in both.
 
 The [ledger](../../../../scripts/fxcap/parity-ledger.toml) has no cause left that excuses a tool row of the transcript.
 What was left of the old one is three narrow causes: the Ctrl+O page, the MCP names in the script, and the spelled rows.
@@ -98,16 +99,19 @@ xfx before
 
 ## The tests of fx v0.0.21
 
-`src/ui/transcript/tool_group_projection.zig` has 304 tests, sorted by their names. No test is marked one by one: the
-cases a name left in doubt were read and compared, which found two rows to fix (a space after a command, a skill that
-did not load).
+`src/ui/transcript/tool_group_projection.zig` has 304 tests. [corpus.tsv](corpus.tsv) names each one and what holds the
+same behaviour here.
 
 | Tests | What they are about | Here |
 |---:|---|---|
-| 153 | What a row or a header says | Tests of behaviour with names of their own, several cases to a test: `src/tui/toolgroup.rs`, `src/tools/row.rs`, `src/mcp/words.rs`, and `src/tui/shell.rs` for what ends a group |
+| 141 | What a row or a header says | The test named beside it, which often has several cases |
 | 38 | The short form of a command | `src/tools/short_command.rs` |
-| 92 | Sub-agents and their messages, web search and fetch, saved output, monitors, remote runners, `toolbox`, the safety review's notices, states only fx's log has | Not built: xfx has none of them |
-| 21 | How fx stores and rebuilds its entries | Not built: xfx keeps the calls of a group, not lines to read back |
+| 92 | Sub-agents and their messages, web search and fetch, saved output, monitors, remote runners, `toolbox`, the safety review's notices | Not built: xfx has none of them |
+| 33 | How fx stores its rows, reads them back and rebuilds them | Not built: xfx keeps the calls of a group, not lines to read back |
+
+The table was made by name, and the text of a test was read where a name left a doubt. That reading found two rows to
+fix (a space after a command, a skill that did not load) and two cases with no test (a command that never ran, a call
+after a notice). So a case inside a test that has more than its name says can still be missing.
 
 ## Decisions
 
@@ -119,5 +123,10 @@ did not load).
 
 ## Not verified
 
+- The branch as it stands was not captured. After the second run three rows changed (a space after a command, a skill
+  that did not load, the link of a file whose name holds a control character), and the 1.0 line was merged twice. Tests
+  hold the rows. The machine was at a load of 800, where a capture shows the load.
+- `scripts/smoke-tui.sh` waits for the new words in scenarios 9, 10, 20, 25, 26 and 26b. It did not run here, and runs
+  on the pull request.
 - The rows on a terminal other than the capture's 40x120. Widths from 1 up are tested, not captured.
 - An MCP call in v0.0.21's own words on fx's side, until the script calls it as v0.0.21 does.

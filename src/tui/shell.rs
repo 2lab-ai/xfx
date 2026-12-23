@@ -11492,15 +11492,13 @@ impl Shell {
     /// Puts one of xfx's own lines under the open tool group, as the group's
     /// last rows rather than as rows after it.
     ///
-    /// **One group per turn, broken by text and by nothing else**: upstream
-    /// gives every call of a turn's active group one presentation id
-    /// (`tool_presentation.zig:667-708`) and draws them all at the group's
-    /// anchor (`tool_group_projection.zig:1294-1319`), so a line written while
-    /// the group is open -- what the user said at an approval, a notice, the
-    /// interrupt's sentence -- lands under the group while the group's later
-    /// calls are still added above it (`fx-approvals-40x120-cmd2`: the fourth
-    /// call is counted and drawn over `┃ use capitals`). The document here is
-    /// append-only past its open block, so the line is made part of the block:
+    /// A line written while the group is open -- what the user said at an
+    /// approval, a notice, the interrupt's sentence -- lands under it, and the
+    /// calls after it start a group of their own under the line
+    /// ([`Self::make_room_for_a_call`]), as in fx v0.0.21. A call that was
+    /// already in the group still settles its row above the line, and the
+    /// document here is append-only past its open block, so the line is made
+    /// part of the block:
     /// laid out exactly as it would have been written ([`Self::trailer_rows`])
     /// and rewritten with the block until it closes.
     fn trail_group(&mut self, line: Trailed) {
@@ -40875,7 +40873,7 @@ mod tests {
     fn a_line_written_while_a_call_runs_stays_under_the_group_its_result_updates() {
         // A notice written while a call runs lands under the group, and the
         // call's result settles its row above the notice rather than starting
-        // a second group under it.
+        // a second group under it. The next call does start one.
         let mut shell = shell(24, 80);
         shell.apply(tool_start(
             "1",
@@ -40902,6 +40900,12 @@ mod tests {
                 "",
             ]
         );
+        shell.apply(tool_start(
+            "2",
+            "read_file",
+            serde_json::json!({"path": "a.txt"}),
+        ));
+        assert_eq!(shell.written(), ["\u{25cf} Reading a.txt", ""]);
     }
 
     #[test]
