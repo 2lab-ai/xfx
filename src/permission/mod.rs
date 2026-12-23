@@ -5,6 +5,7 @@
 //!
 //! - [`allowlist`]: what `/allowlist` means and says, for both shells.
 //! - [`command`]: what a command would *do*, decided from its text.
+//! - `decision_line`: which line typed on a terminal answers a question.
 //! - [`authority`]: the proofs a mutation rests on -- read records, content
 //!   digests, file identities -- and the [`ExecutionAuthority`] that carries
 //!   permission for exactly one prepared action.
@@ -46,6 +47,7 @@
 pub mod allowlist;
 pub mod authority;
 pub mod command;
+pub(crate) mod decision_line;
 mod git_attributes;
 mod gitconfig;
 mod links;

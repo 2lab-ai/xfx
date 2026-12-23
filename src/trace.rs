@@ -106,8 +106,8 @@ impl Disposition {
 ///
 /// **Blocks** for the write's `fsync` and for the clipboard tool, up to its
 /// deadline: the line shell calls it inline, the TUI from a thread of its own.
-/// `stop` gives the copy up -- the write is never given up, so a report is
-/// whole or absent ([`Stop`]).
+/// `stop` gives up what is left of it ([`Stop`]): a report that does not have
+/// its name yet never gets one, and one that has it is whole and stays.
 pub fn deliver(
     report: &str,
     dir: &Path,
@@ -115,7 +115,7 @@ pub fn deliver(
     now_ms: i64,
     stop: &Stop,
 ) -> Disposition {
-    let Ok(path) = write_report(dir, report, now_ms) else {
+    let Ok(path) = write_report(dir, report, now_ms, stop) else {
         return Disposition::Unavailable;
     };
     if clipboard.copy_file_until(&path, stop) {
@@ -162,8 +162,9 @@ const NAME_ATTEMPTS: usize = 8;
 /// any moment leaves either the whole report or no report: at worst a hidden
 /// stage, never a report that stops short.
 ///
-/// A stage that could not be written or published is removed again.
-pub fn write_report(dir: &Path, contents: &str, now_ms: i64) -> io::Result<PathBuf> {
+/// A stage that could not be written or published is removed again, and so is
+/// one whose report `stop` gives up.
+pub fn write_report(dir: &Path, contents: &str, now_ms: i64, stop: &Stop) -> io::Result<PathBuf> {
     let stamp = file_stamp(now_ms);
     write_named(
         dir,
@@ -175,6 +176,7 @@ pub fn write_report(dir: &Path, contents: &str, now_ms: i64) -> io::Result<PathB
             )
         },
         before_publish,
+        stop,
     )
 }
 
@@ -185,9 +187,13 @@ fn write_named(
     contents: &str,
     mut name: impl FnMut() -> String,
     mut staged: impl FnMut(&Path),
+    stop: &Stop,
 ) -> io::Result<PathBuf> {
     let mut last = io::Error::from(io::ErrorKind::AlreadyExists);
     for _ in 0..NAME_ATTEMPTS {
+        if stop.stopped() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         let name = name();
         let path = dir.join(&name);
         let stage = dir.join(format!(".{name}.partial"));
@@ -215,7 +221,12 @@ fn write_named(
             return Err(err);
         }
         staged(&stage);
-        match publish(&stage, &path) {
+        let published = if stop.stopped() {
+            Err(io::ErrorKind::Interrupted.into())
+        } else {
+            publish(&stage, &path)
+        };
+        match published {
             Ok(()) => return Ok(path),
             Err(err) => {
                 let _ = std::fs::remove_file(&stage);
@@ -276,7 +287,7 @@ fn file_stamp(now_ms: i64) -> String {
 
 /// `YYYY-MM-DDTHH:MM:SSZ`: the report's `generated:` line
 /// (`app_commands.zig:2240-2252`).
-fn generated_stamp(now_ms: i64) -> String {
+pub(crate) fn generated_stamp(now_ms: i64) -> String {
     let (year, month, day, hour, minute, second, _) = utc(now_ms.max(0));
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
@@ -1259,7 +1270,7 @@ fn calls(state: &DurableState) -> Vec<Call<'_>> {
 /// `text` clipped to `max` bytes on a character boundary, saying how much was
 /// left out (`writeToolFieldBlock`'s `... (N more bytes)`,
 /// `app_commands.zig:3351-3353`).
-fn clipped(text: &str, max: usize) -> Cow<'_, str> {
+pub(crate) fn clipped(text: &str, max: usize) -> Cow<'_, str> {
     if text.len() <= max {
         return Cow::Borrowed(text);
     }
@@ -1275,7 +1286,7 @@ fn clipped(text: &str, max: usize) -> Cow<'_, str> {
 }
 
 /// `text` on one line: every control character a space.
-fn one_line(text: &str) -> String {
+pub(crate) fn one_line(text: &str) -> String {
     text.chars()
         .map(|character| {
             if character.is_control() {
@@ -3118,7 +3129,8 @@ pub(crate) mod tests {
     #[test]
     fn a_report_is_a_new_owner_only_file_named_for_its_moment() {
         let dir = tempfile::tempdir().expect("a directory");
-        let path = write_report(dir.path(), "# xfx trace\n", NOW).expect("written");
+        let path =
+            write_report(dir.path(), "# xfx trace\n", NOW, &Stop::default()).expect("written");
         let name = path.file_name().unwrap().to_str().unwrap().to_string();
         let hex = name
             .strip_prefix("xfx-trace-2026-10-07-031245-")
@@ -3134,7 +3146,7 @@ pub(crate) mod tests {
             assert_eq!(mode & 0o777, 0o600, "{mode:o}");
         }
         // A second report in the same second is a second file.
-        let again = write_report(dir.path(), "two", NOW).expect("written");
+        let again = write_report(dir.path(), "two", NOW, &Stop::default()).expect("written");
         assert_ne!(again, path);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "# xfx trace\n");
         // And the two reports are all there is: no stage is left behind.
@@ -3162,6 +3174,7 @@ pub(crate) mod tests {
                 "# xfx trace\nthe whole report\n",
                 || "xfx-trace-2026-10-07-031245-0123456789ab.md".to_string(),
                 |_| panic!("killed"),
+                &Stop::default(),
             );
         });
         assert!(killed.is_err());
@@ -3187,12 +3200,45 @@ pub(crate) mod tests {
                     "the stage is published before it is whole"
                 );
             },
+            &Stop::default(),
         )
         .expect("published");
         assert_eq!(
             std::fs::read_to_string(published).unwrap(),
             "# xfx trace\nthe whole report\n"
         );
+    }
+
+    #[test]
+    fn a_report_given_up_before_it_has_its_name_leaves_nothing() {
+        // A session that ends does not wait for one: given up before the
+        // write it is not begun, and between the write and the rename its
+        // stage goes (`runSteps`'s two looks at its cancel,
+        // `app_trace_job_runtime.zig`, v0.0.21).
+        let dir = tempfile::tempdir().expect("a directory");
+        for begun in [false, true] {
+            let stop = Stop::default();
+            if !begun {
+                stop.stop();
+            }
+            let mut staged = false;
+            let given_up = write_named(
+                dir.path(),
+                "report",
+                || "xfx-trace-1.md".to_string(),
+                |stage| {
+                    staged = stage.exists();
+                    stop.stop();
+                },
+                &stop,
+            );
+            assert_eq!(
+                given_up.map_err(|err| err.kind()),
+                Err(io::ErrorKind::Interrupted)
+            );
+            assert_eq!(staged, begun);
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        }
     }
 
     #[test]
@@ -3215,6 +3261,7 @@ pub(crate) mod tests {
                     std::fs::write(stage.with_file_name("xfx-trace-1.md"), "theirs").unwrap();
                 }
             },
+            &Stop::default(),
         )
         .expect("published under the next name");
         assert_eq!(path.file_name().unwrap(), "xfx-trace-2.md");
@@ -3245,6 +3292,7 @@ pub(crate) mod tests {
                 name
             },
             |_| {},
+            &Stop::default(),
         );
         assert_eq!(
             refused.map_err(|err| err.kind()).unwrap_err(),
@@ -3400,6 +3448,7 @@ pub(crate) mod tests {
             target: action.target(),
             summary: action.summary(),
             always_scope: action.always_scope(),
+            why: None,
             diff: None,
             subject: action.subject(),
         };

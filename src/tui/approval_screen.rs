@@ -531,6 +531,7 @@ mod tests {
             always_scope:
                 "allow every future edit_file to `notes.txt` for the rest of this session"
                     .to_string(),
+            why: None,
             diff: Some(ApprovalDiff {
                 before: before.to_string(),
                 after: after.to_string(),
@@ -767,6 +768,7 @@ mod tests {
         let real = "A\n".repeat(3);
         let literal = "A\\n".repeat(3);
         let screen = ApprovalScreen::new(ApprovalRequest {
+            why: None,
             diff: Some(crate::permission::ApprovalDiff::of(&real, &literal)),
             ..asked_about("", "")
         });

@@ -1058,21 +1058,27 @@ fn commit_frame_led(
             // The same disposal `/clear` gets, for the same reasons.
             // `Rejected` and `ZeroProgress` moved no byte, so the question is
             // handed back and offered again next tick under the existing
-            // budget; `Partial` is fatal on the spot and is not re-armed --
-            // there is no next tick for it to survive into.
+            // budget. A prefix asked nothing either, and moved no cell: the
+            // cleanup's `CAN` ends the sequence it left open, and the whole
+            // query goes once more in this same call ([`recover_tear`]). The
+            // cleanup shows the caret too, so a frame is owed.
             //
             // **And a query that lands does not mend the budget.** A frame is
             // what proves the screen is taking bytes; seven bytes with no cells
             // behind them are not, and calling `succeeded` here would let a
             // session that has refused every frame for `FRAME_BUDGET` reset the
             // run each time a resync happened to slip through.
-            let rearm = matches!(emit, Emit::Rejected(_) | Emit::ZeroProgress(_));
+            if matches!(emit, Emit::Partial { .. }) {
+                shell.render.request(Reason::Footer);
+                return recover_tear(emit, failures, now, "theme query", || {
+                    write_cleanup(out)?;
+                    out.emit(query)
+                });
+            }
             return match disposed(emit, failures, now) {
                 Some(fatal) => Err(fatal),
                 None => {
-                    if rearm {
-                        shell.restore_theme_query();
-                    }
+                    shell.restore_theme_query();
                     Ok(())
                 }
             };
@@ -1955,6 +1961,11 @@ fn owes_document_write(shell: &Shell, band: &Band) -> bool {
 /// * **Only the opener** (`?2026h ?25l`): no cell moved. The records go back,
 ///   the cleanup vector closes the update, and the tick is a recovered tear
 ///   that the next frame must prove ([`recover_tear`]).
+/// * **Part of the recolour that leads it** ([`commit_recolour`]), with no
+///   reset ahead of it: it scrolls nothing and addresses every cell it writes,
+///   and every one is a cell this session wrote. The records go back, and the
+///   cleanup vector and the same recolour go out in this same call. The rows
+///   behind it never left and are owed as they were.
 /// * **Part of the document**: rows may be in scrollback that nothing can take
 ///   back, which no vector this session could write is known to finish. The
 ///   cleanup vector closes the update, and the session ends -- upstream's
@@ -2014,7 +2025,13 @@ fn commit_primary(
         }
         shell.wiped();
     }
-    let paid = match commit_document(shell, band, &mut assembly, failures, now) {
+    let wiped = assembly.0.len() > BEGIN_FRAME.len();
+    let mut recoloured = assembly.0.len();
+    let staging = commit_recolour(shell, band, &mut assembly, failures, now).and_then(|paid| {
+        recoloured = assembly.0.len();
+        Ok(paid && commit_document(shell, band, &mut assembly, failures, now)?)
+    });
+    let paid = match staging {
         Ok(paid) => paid,
         Err(fatal) => {
             // The session is leaving on a refusal the budget had no room for,
@@ -2169,6 +2186,19 @@ fn commit_primary(
                     })
                     .map(|()| false)
                 }
+                Emit::Partial { delivered, .. } if !wiped && delivered <= lead + recoloured => {
+                    shell.render.request(Reason::Transcript);
+                    recover_tear(emit, failures, now, "recolour", || {
+                        write_cleanup(out)?;
+                        let palette = shell.palette();
+                        let replayed = band.retint_document(out, &palette, &shell.geometry)?;
+                        if matches!(replayed, Retint::Settled(_)) {
+                            shell.retint_paid();
+                        }
+                        Ok(())
+                    })
+                    .map(|()| false)
+                }
                 Emit::Partial { .. } => {
                     // Best effort: the update must not be left open on a
                     // terminal the session is about to give back, and the
@@ -2251,6 +2281,51 @@ fn recover_tear(
     }
 }
 
+/// **The recolour a theme report owes the rows already on the screen, and it
+/// goes first.** It writes no scroll, so it cannot move anything the document's
+/// other writers ([`commit_document`]) are about to address -- and ahead of
+/// them a row that is carried off the top of the screen leaves in the palette
+/// the user has now rather than the one they had. It answers as they do.
+///
+/// Only from the primary plane's update, which is the ordinary tick and the
+/// barrier that pays that plane before a question takes the other one: on the
+/// alternate plane this is never called at all, so the debt waits, and on a
+/// screen no band fits on `commit_frame` returns above it for the reason every
+/// other coordinate does.
+///
+/// Nothing is taken, so nothing is re-armed: the debt is cleared only by a
+/// call that settled it, and a refused one leaves it owed under the same
+/// budget as every other refused write. It is not a frame and does not count
+/// as one -- `failures.succeeded` stays where the frames are.
+fn commit_recolour(
+    shell: &mut Shell,
+    band: &mut Band,
+    out: &mut impl Sink,
+    failures: &mut FrameFailures,
+    now: Instant,
+) -> io::Result<bool> {
+    if !shell.owes_retint() {
+        return Ok(true);
+    }
+    match band.retint_document(out, &shell.palette(), &shell.geometry) {
+        // Settled: the cells were repainted, or the screen already held
+        // them, or this session owns no document row on it.
+        Ok(Retint::Settled(_)) => shell.retint_paid(),
+        // Deferred, and the tick **goes on**. The band cannot describe the
+        // screen yet, so the debt stands -- and the frame below is exactly
+        // what makes the next tick able to answer it, so returning early
+        // here would starve the repair that settles this.
+        Ok(Retint::Deferred) => {}
+        Err(emit) => {
+            return match disposed(emit, failures, now) {
+                Some(fatal) => Err(fatal),
+                None => Ok(false),
+            }
+        }
+    }
+    Ok(true)
+}
+
 /// What the **document** is owed: the rows a growing band pushed up, and the
 /// appends the session has not written yet.
 ///
@@ -2272,40 +2347,6 @@ fn commit_document(
     failures: &mut FrameFailures,
     now: Instant,
 ) -> io::Result<bool> {
-    // **The recolour a theme report owes the rows already on the screen, and
-    // it goes first.** It writes no scroll, so it cannot move anything the two
-    // writers below are about to address -- and ahead of them a row that is
-    // carried off the top of the screen leaves in the palette the user has
-    // now rather than the one they had.
-    //
-    // Only from here, which is the ordinary primary tick and the barrier that
-    // pays the primary plane before a question takes the other one: on the
-    // alternate plane this is never called at all, so the debt waits, and on a
-    // screen no band fits on `commit_frame` returns above it for the reason
-    // every other coordinate does.
-    //
-    // Nothing is taken, so nothing is re-armed: the debt is cleared only by a
-    // call that settled it, and a refused one leaves it owed under the same
-    // budget as every other refused write. It is not a frame and does not count
-    // as one -- `failures.succeeded` stays where the frames are.
-    if shell.owes_retint() {
-        match band.retint_document(out, &shell.palette(), &shell.geometry) {
-            // Settled: the cells were repainted, or the screen already held
-            // them, or this session owns no document row on it.
-            Ok(Retint::Settled(_)) => shell.retint_paid(),
-            // Deferred, and the tick **goes on**. The band cannot describe the
-            // screen yet, so the debt stands -- and the frame below is exactly
-            // what makes the next tick able to answer it, so returning early
-            // here would starve the repair that settles this.
-            Ok(Retint::Deferred) => {}
-            Err(emit) => {
-                return match disposed(emit, failures, now) {
-                    Some(fatal) => Err(fatal),
-                    None => Ok(false),
-                }
-            }
-        }
-    }
     // The tool groups on the screen, collapsed where they stand, before
     // anything moves the rows they are on. The same rules as the recolour
     // above: settled is paid, deferred stands and the tick goes on, refused is
@@ -2671,9 +2712,10 @@ fn paint_alternate(
     }
 }
 
-/// Failure disposition for every write except the two recoverable repaints'
-/// `Partial` -- `commit_band`'s primary band and `paint_alternate`'s repaint of
-/// a plane it already owns -- which [`recover_tear`] answers instead.
+/// Failure disposition for every write except the recoverable ones' `Partial`
+/// -- `commit_band`'s primary band, `paint_alternate`'s repaint of a plane it
+/// already owns, a recolour that leads its update and the theme query -- which
+/// [`recover_tear`] answers instead.
 ///
 /// Two roads, and which one a failure takes is settled by one question: is any
 /// byte of that vector already on the terminal?
@@ -6011,31 +6053,153 @@ mod tests {
     }
 
     #[test]
-    fn a_partial_theme_query_ends_the_session_and_is_not_rearmed() {
-        // The sibling that does not resume. A terminal that took part of the
-        // vector holds a fragment of an escape sequence, and offering the whole
-        // thing again would put that fragment on the screen twice; `disposed`
-        // ends the session on it, and re-arming would be a flag nobody reads.
+    fn a_torn_theme_query_is_ended_and_asked_once_more_and_the_session_goes_on() {
+        // A prefix of the query asked nothing, and it moves no cell: the `CAN`
+        // that leads the cleanup ends the sequence the terminal was left in,
+        // and the same query is a first question rather than a second.
         let mut shell = shell();
         let mut band = Band::new();
         let mut failures = FrameFailures::default();
-        let mut out = HalfDeaf::taking(3);
+        let start = Instant::now();
+        let _ = vectors_of(&mut shell, &mut band);
+        let torn = |delivered| {
+            Err(Emit::Partial {
+                delivered,
+                cause: io::Error::new(io::ErrorKind::WouldBlock, "full"),
+            })
+        };
+        let mut out = ScriptedSink::new([torn(3)]);
 
         shell.resync_theme();
-        let err = commit_frame(
+        let frame =
+            |shell: &mut Shell, band: &mut Band, out: &mut ScriptedSink, failures: &mut _, now| {
+                commit_frame(shell, band, out, failures, now, Reconciled)
+            };
+        frame(&mut shell, &mut band, &mut out, &mut failures, start)
+            .expect("a torn query does not end the session");
+        assert_eq!(
+            out.calls,
+            [
+                THEME_QUERY.as_bytes(),
+                super::super::check::RECOVERY_CLEANUP.as_bytes(),
+                THEME_QUERY.as_bytes(),
+            ],
+            "the query, the cleanup, the query again"
+        );
+        assert!(
+            !shell.take_theme_query(),
+            "the answered question is still owed"
+        );
+        assert!(failures.pending_recovery, "the tear was not counted as one");
+
+        // The cleanup showed the caret, so a frame is owed and is a real one.
+        frame(&mut shell, &mut band, &mut out, &mut failures, at(start, 8)).expect("the frame");
+        let next = String::from_utf8_lossy(&out.calls[3]).into_owned();
+        assert!(
+            next.starts_with(OPENS) && next.ends_with(CLOSES),
+            "{next:?}"
+        );
+        assert!(!failures.pending_recovery && failures.first.is_none());
+
+        // Asked again once: a terminal that tears that too is not answering.
+        shell.resync_theme();
+        let mut out = ScriptedSink::new([torn(3), Ok(()), torn(5)]);
+        let err = frame(
             &mut shell,
             &mut band,
             &mut out,
             &mut failures,
-            Instant::now(),
-            Reconciled,
+            at(start, 16),
         )
-        .expect_err("a query the terminal took part of ends the session");
-        assert!(err.to_string().contains('3'), "{err}");
-        assert!(
-            !shell.take_theme_query(),
-            "a partial query left the intent armed as if nothing had reached the terminal"
-        );
+        .expect_err("the second tear ends the session");
+        assert_eq!(out.calls.len(), 3, "{:?}", out.calls);
+        assert!(err.to_string().contains("a torn theme query"), "{err}");
+    }
+
+    #[test]
+    fn a_recolour_torn_inside_an_update_is_replayed_and_the_rows_after_it_still_scroll_once() {
+        // The recolour leads the update, addresses every cell by its row and
+        // column and scrolls nothing, so what the terminal has of it is some of
+        // the same cells: written again whole, they are the ones that were
+        // meant. The row behind it never left.
+        let now = Instant::now();
+        let torn_at = |place: fn(&str) -> usize| {
+            let mut shell = shell();
+            let mut band = Band::new();
+            let mut failures = FrameFailures::default();
+            a_document_on_the_screen(&mut shell, &mut band, &mut screen(), &mut failures, now);
+            shell.route_bytes(WENT_LIGHT);
+            shell.write_transcript("a row behind it\n");
+            struct Tears(fn(&str) -> usize, Vec<String>);
+            impl Sink for Tears {
+                fn emit(&mut self, bytes: &[u8]) -> Result<(), Emit> {
+                    self.1.push(String::from_utf8_lossy(bytes).into_owned());
+                    if self.1.len() > 1 {
+                        return Ok(());
+                    }
+                    Err(Emit::Partial {
+                        delivered: (self.0)(&self.1[0]),
+                        cause: io::Error::new(io::ErrorKind::WouldBlock, "full"),
+                    })
+                }
+            }
+            let mut out = Tears(place, Vec::new());
+            let ended = commit_frame(
+                &mut shell,
+                &mut band,
+                &mut out,
+                &mut failures,
+                now,
+                Reconciled,
+            );
+            (ended, out, shell, band, failures)
+        };
+        let recoloured = format!("{NOTICE_LIGHT} read_file ok");
+
+        // In the middle of its first escape sequence, and of its text.
+        let places: [fn(&str) -> usize; 2] = [
+            |update| update.find(OPENS).expect("the opener") + OPENS.len() + 3,
+            |update| update.find("read_file ok").expect("the recolour") + 4,
+        ];
+        for place in places {
+            let (ended, mut out, mut shell, mut band, mut failures) = torn_at(place);
+            ended.expect("a torn recolour does not end the session");
+            assert_eq!(out.1.len(), 3, "{:?}", out.1);
+            assert!(out.1[0].contains("a row behind it"), "{:?}", out.1[0]);
+            assert_eq!(out.1[1], super::super::check::RECOVERY_CLEANUP);
+            assert!(
+                out.1[2].contains(&recoloured) && !out.1[2].contains("a row behind it"),
+                "the replay is not the recolour alone: {:?}",
+                out.1[2]
+            );
+            assert!(
+                !out.1[2].contains('\n'),
+                "a replay scrolled: {:?}",
+                out.1[2]
+            );
+            assert!(!shell.owes_retint() && shell.owes_document());
+            assert!(failures.pending_recovery, "the tear was not counted as one");
+
+            commit_frame(
+                &mut shell,
+                &mut band,
+                &mut out,
+                &mut failures,
+                at(now, 8),
+                Reconciled,
+            )
+            .expect("the rows behind it");
+            assert_eq!(out.1.len(), 4, "{:?}", out.1);
+            assert_eq!(out.1[3].matches("a row behind it").count(), 1);
+            assert!(!out.1[3].contains(&recoloured), "{:?}", out.1[3]);
+            assert!(!shell.owes_document() && !failures.pending_recovery);
+        }
+
+        // One byte into the row, and some of it may be in the scrollback.
+        let (ended, out, ..) =
+            torn_at(|update| update.find("a row behind it").expect("the row") + 1);
+        ended.expect_err("a torn row ends the session");
+        assert_eq!(out.1.len(), 2, "{:?}", out.1);
     }
 
     #[test]
@@ -7576,44 +7740,6 @@ mod tests {
             !converged.contains(&format!("{NOTICE_DARK} read_file ok")),
             "the retry wrote the palette of the report that was refused rather \
              than the one the terminal has now: {converged:?}"
-        );
-    }
-
-    #[test]
-    fn a_recolour_the_terminal_took_part_of_ends_the_session_rather_than_being_replayed() {
-        // The road every document vector is on. A terminal that took a prefix
-        // and stopped holds a fragment of an escape sequence, and the whole
-        // vector is the only thing this session could offer again -- which
-        // would put that fragment on the screen twice. There is no recovery
-        // and no replay for one of these: `disposed` ends the session on the
-        // spot, whatever the budget says.
-        let mut shell = shell();
-        let mut band = Band::new();
-        let mut failures = FrameFailures::default();
-        let mut out = screen();
-        let now = Instant::now();
-        a_document_on_the_screen(&mut shell, &mut band, &mut out, &mut failures, now);
-
-        shell.route_bytes(WENT_LIGHT);
-        // Three bytes into the recolour, which is the first part of the update
-        // that carries it.
-        let torn_at = OPENS.len() + 3;
-        let mut torn = HalfDeaf::taking(torn_at);
-        let err = commit_frame(
-            &mut shell,
-            &mut band,
-            &mut torn,
-            &mut failures,
-            now,
-            Reconciled,
-        )
-        .expect_err("a recolour the terminal took part of ends the session");
-        assert!(err.to_string().contains(&torn_at.to_string()), "{err}");
-        // The vector the terminal tore is **this** one: a tick that had
-        // recoloured nothing would have settled the debt on its way past.
-        assert!(
-            shell.owes_retint(),
-            "the torn vector was not the recolour, so this case proves nothing"
         );
     }
 
@@ -11701,6 +11827,7 @@ mod tests {
             always_scope:
                 "allow every future edit_file to `notes.txt` for the rest of this session"
                     .to_string(),
+            why: None,
             diff: None,
             subject: crate::permission::ApprovalSubject::Path("notes.txt".to_string()),
         }
@@ -11728,6 +11855,7 @@ mod tests {
                 target: "readme.md".to_string(),
                 summary: "edit `readme.md`: replace \"old\" with \"new\"".to_string(),
                 always_scope: "allow every future edit_file to `readme.md`".to_string(),
+                why: None,
                 diff: None,
                 subject: crate::permission::ApprovalSubject::Path("readme.md".to_string()),
             },
@@ -11744,6 +11872,7 @@ mod tests {
                 target: "notes.txt".to_string(),
                 summary: "edit `notes.txt`: replace \"alpha\" with \"beta\"".to_string(),
                 always_scope: "allow every future edit_file to `notes.txt`".to_string(),
+                why: None,
                 diff: Some(crate::permission::ApprovalDiff {
                     before: "alpha\n".repeat(40),
                     after: "beta\n".repeat(40),

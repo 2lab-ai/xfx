@@ -1434,6 +1434,19 @@ pub trait EventSink {
         let _ = (call_id, shown);
     }
 
+    /// A sentence of xfx's about how the turn is going, beside the answer and
+    /// no part of it. A hook for the reason [`Self::resending`] is.
+    fn remark(&mut self, sentence: &str) {
+        let _ = sentence;
+    }
+
+    /// The answer is whole and the turn goes on to another with no tool call
+    /// between them, as a goal does: the next text is a paragraph of its own.
+    /// A [`Event::ToolStart`] says the same by itself.
+    fn answer_follows(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+
     /// The marker that closed a goal's answer (`crate::goal::closing`), as the
     /// model wrote it. It is said to xfx and not to the reader, so a sink
     /// shows nothing of it; the JSONL stream is a record and writes it.
@@ -1443,9 +1456,84 @@ pub trait EventSink {
     }
 }
 
+/// What stands between two answers on one stream: one blank line, counting the
+/// line breaks the last text ended with and those the next one starts with
+/// (`pushRawAssistantText`, `src/core/cli/cli_ask.zig:4851-4869` at v0.0.21).
+/// Line breaks alone go out as they are and count for the text after them.
+#[derive(Debug, Clone, Default)]
+struct Paragraphs {
+    /// Whether anything was written.
+    written: bool,
+    /// The line breaks it ends with, at most two.
+    breaks: usize,
+    /// Whether the next text belongs to another answer.
+    another: bool,
+}
+
+impl Paragraphs {
+    /// The next text belongs to another answer than what was written.
+    fn another(&mut self) {
+        self.another = self.written;
+    }
+
+    /// Counts `text`, and says what has to be written ahead of it.
+    fn before(&mut self, text: &str) -> &'static str {
+        const BREAKS: [char; 2] = ['\r', '\n'];
+        if text.is_empty() {
+            return "";
+        }
+        let count = |breaks: &str| breaks.matches('\n').count();
+        let content = text.trim_start_matches(BREAKS);
+        let mut apart = "";
+        if self.another && !content.is_empty() {
+            let leading = count(&text[..text.len() - content.len()]);
+            apart = &"\n\n"[(self.breaks + leading).min(2)..];
+            self.another = false;
+        }
+        let trailing = count(&text[text.trim_end_matches(BREAKS).len()..]);
+        let earlier = if content.is_empty() { self.breaks } else { 0 };
+        self.breaks = (earlier + trailing).min(2);
+        self.written = true;
+        apart
+    }
+}
+
+/// The answers of one turn as one text, a paragraph each.
+#[derive(Debug, Default)]
+pub(crate) struct Answers {
+    text: String,
+    paragraphs: Paragraphs,
+}
+
+impl Answers {
+    /// Adds an answer that is whole, or the end of one: what comes after it is
+    /// another.
+    pub(crate) fn add(&mut self, answer: &str) {
+        self.add_half(answer);
+        self.paragraphs.another();
+    }
+
+    /// Adds an answer the next one goes on from.
+    pub(crate) fn add_half(&mut self, answer: &str) {
+        self.text.push_str(self.paragraphs.before(answer));
+        self.text.push_str(answer);
+    }
+
+    pub(crate) fn take(&mut self) -> String {
+        std::mem::take(self).text
+    }
+}
+
 /// Emits one newline-terminated JSON object per event.
 pub struct JsonlSink<W: Write> {
     writer: W,
+    /// The fragments written, whose sum is the final output: what stands
+    /// between two answers is a fragment too.
+    paragraphs: Paragraphs,
+    /// [`Self::paragraphs`] where the answer being written began, and what was
+    /// written ahead of it: a restart takes both back with the answer.
+    began: Paragraphs,
+    apart: &'static str,
     /// Whether the stream is written to a terminal, and so carries no code
     /// point raw that a terminal hides or obeys ([`json_for_a_terminal`]).
     terminal: bool,
@@ -1455,6 +1543,9 @@ impl<W: Write> JsonlSink<W> {
     pub fn new(writer: W) -> Self {
         Self {
             writer,
+            paragraphs: Paragraphs::default(),
+            began: Paragraphs::default(),
+            apart: "",
             terminal: false,
         }
     }
@@ -1471,6 +1562,18 @@ impl<W: Write> JsonlSink<W> {
 
     pub fn into_inner(self) -> W {
         self.writer
+    }
+
+    fn write(&mut self, event: &Event) -> io::Result<()> {
+        let line = serde_json::to_string(event).expect("events are always serializable");
+        let line = if self.terminal {
+            json_for_a_terminal(&line)
+        } else {
+            Cow::Borrowed(line.as_str())
+        };
+        self.writer.write_all(line.as_bytes())?;
+        self.writer.write_all(b"\n")?;
+        self.writer.flush()
     }
 }
 
@@ -1534,15 +1637,30 @@ fn json_for_a_terminal(line: &str) -> Cow<'_, str> {
 
 impl<W: Write> EventSink for JsonlSink<W> {
     fn emit(&mut self, event: &Event) -> io::Result<()> {
-        let line = serde_json::to_string(event).expect("events are always serializable");
-        let line = if self.terminal {
-            json_for_a_terminal(&line)
-        } else {
-            Cow::Borrowed(line.as_str())
-        };
-        self.writer.write_all(line.as_bytes())?;
-        self.writer.write_all(b"\n")?;
-        self.writer.flush()
+        match event {
+            Event::AssistantDelta { text } => {
+                let apart = self.paragraphs.before(text);
+                if !apart.is_empty() {
+                    self.apart = apart;
+                    self.write(&Event::AssistantDelta { text: apart.into() })?;
+                }
+            }
+            Event::AssistantRestarted { discarded } => {
+                let discarded = format!("{}{discarded}", std::mem::take(&mut self.apart));
+                self.paragraphs = self.began.clone();
+                return self.write(&Event::AssistantRestarted { discarded });
+            }
+            Event::ToolStart { .. } => self.answer_follows()?,
+            _ => {}
+        }
+        self.write(event)
+    }
+
+    fn answer_follows(&mut self) -> io::Result<()> {
+        self.paragraphs.another();
+        self.began = self.paragraphs.clone();
+        self.apart = "";
+        Ok(())
     }
 
     fn goal_marker(&mut self, text: &str) -> io::Result<()> {
@@ -1560,10 +1678,10 @@ impl<W: Write> EventSink for JsonlSink<W> {
 pub struct TextSink<W: Write, D: Write> {
     writer: W,
     diagnostics: D,
-    /// Whether any assistant text has been written, and whether it ended in a
-    /// newline. A streamed answer rarely ends in one, and a shell prompt landing
-    /// mid-sentence looks like truncated output.
-    pending_newline: bool,
+    /// What was written to [`Self::writer`] and how it ended. A streamed answer
+    /// rarely ends in a newline, and a shell prompt landing mid-sentence looks
+    /// like truncated output.
+    paragraphs: Paragraphs,
     /// Whether tool activity is announced on the diagnostic stream.
     tool_notices: bool,
     /// Whether the answer is written to a terminal, and so reaches it inert
@@ -1625,7 +1743,7 @@ impl<W: Write, D: Write> TextSink<W, D> {
         Self {
             writer,
             diagnostics,
-            pending_newline: false,
+            paragraphs: Paragraphs::default(),
             tool_notices: false,
             terminal: false,
         }
@@ -1659,10 +1777,10 @@ impl<W: Write, D: Write> TextSink<W, D> {
 
     /// Terminates the assistant line, once, if it needs it.
     fn end_line(&mut self) -> io::Result<()> {
-        if !self.pending_newline {
+        if !self.paragraphs.written || self.paragraphs.breaks > 0 {
             return Ok(());
         }
-        self.pending_newline = false;
+        self.paragraphs.breaks = 1;
         self.writer.write_all(b"\n")?;
         self.writer.flush()
     }
@@ -1713,12 +1831,13 @@ impl<W: Write, D: Write> EventSink for TextSink<W, D> {
                 if text.is_empty() {
                     return Ok(());
                 }
+                let apart = self.paragraphs.before(text);
+                self.writer.write_all(apart.as_bytes())?;
                 if self.terminal {
                     self.writer.write_all(inert_answer(text).as_bytes())?;
                 } else {
                     self.writer.write_all(text.as_bytes())?;
                 }
-                self.pending_newline = !text.ends_with('\n');
                 self.writer.flush()
             }
             // **The user's own sentence, read back to them.** Not behind
@@ -1744,6 +1863,8 @@ impl<W: Write, D: Write> EventSink for TextSink<W, D> {
             // raw output, `cli_ask.zig` at v0.0.21).
             Event::AssistantRestarted { .. } => {
                 self.end_line()?;
+                self.paragraphs.another = false;
+                self.paragraphs.breaks = 2;
                 writeln!(self.writer, "\n{RESTARTED}\n")
             }
             // The final output is the concatenation of the deltas already
@@ -1758,6 +1879,7 @@ impl<W: Write, D: Write> EventSink for TextSink<W, D> {
             // the answer alone.
             Event::Final { .. } => self.notice(CUT_SHORT),
             Event::ToolStart { tool, .. } => {
+                self.answer_follows()?;
                 if !self.tool_notices {
                     return Ok(());
                 }
@@ -1794,10 +1916,18 @@ impl<W: Write, D: Write> EventSink for TextSink<W, D> {
         }
     }
 
+    fn answer_follows(&mut self) -> io::Result<()> {
+        self.paragraphs.another();
+        Ok(())
+    }
+
     fn resending(&mut self, resend: &Resend<'_>) {
-        let line = resend_line(&resend.cause(), resend.delay, resend.attempt);
+        self.remark(&resend_line(&resend.cause(), resend.delay, resend.attempt));
+    }
+
+    fn remark(&mut self, sentence: &str) {
         // Nothing waits on it: a diagnostic stream that has gone costs a line.
-        let _ = self.notice(&format!("[notice] {line}"));
+        let _ = self.notice(&format!("[notice] {sentence}"));
     }
 }
 
@@ -2631,12 +2761,162 @@ mod tests {
                 text: "two".to_string(),
             },
             Event::Final {
-                output: "one two".to_string(),
+                output: "one \n\ntwo".to_string(),
                 finish_reason: None,
             },
         ]);
-        assert_eq!(stdout, "one two\n");
+        assert_eq!(stdout, "one \n\ntwo\n");
         assert_eq!(stderr, "");
+    }
+
+    /// The answer as each place that writes one has it, for the pieces of two
+    /// answers: a tool call between them, or none.
+    fn written(first: &str, called: bool, second: &[&str]) -> [String; 3] {
+        let said = |text: &str| Event::AssistantDelta {
+            text: text.to_string(),
+        };
+        let mut events = vec![said(first)];
+        if called {
+            events.push(Event::ToolStart {
+                call_id: "c1".to_string(),
+                tool: "read_file".to_string(),
+                shown: crate::tools::read::READ_FILE.shown(&serde_json::json!({})),
+            });
+        }
+        events.extend(second.iter().map(|text| said(text)));
+        let mut together = Answers::default();
+        if called {
+            together.add(first);
+            together.add(&second.concat());
+        } else {
+            together.add(&format!("{first}{}", second.concat()));
+        }
+        [
+            text_sink_output(&events).0,
+            said_as_json(&jsonl(&events)),
+            together.take(),
+        ]
+    }
+
+    /// What a reader of the JSON lines has of the answer: every fragment, less
+    /// what each restart took back.
+    fn said_as_json(lines: &str) -> String {
+        let mut said = String::new();
+        for line in lines.lines() {
+            let line: serde_json::Value = serde_json::from_str(line).unwrap();
+            match line["kind"].as_str().unwrap() {
+                "assistant_delta" => said.push_str(line["text"].as_str().unwrap()),
+                "assistant_restarted" => {
+                    let discarded = line["discarded"].as_str().unwrap();
+                    let kept = said.strip_suffix(discarded);
+                    said.truncate(kept.expect("the fragments just before it").len());
+                }
+                _ => {}
+            }
+        }
+        said
+    }
+
+    #[test]
+    fn one_blank_line_stands_between_two_answers_and_none_inside_one() {
+        // fx's own cases (`cli_ask.zig:13030-13050` at v0.0.21).
+        let writing = "Writing numbers.txt now.";
+        let wrote = "Wrote it in smaller steps.";
+        let ends = |with: &str| format!("{writing}{with}");
+        for (first, called, second, answer) in [
+            (ends(""), true, vec![wrote], ends("\n\n") + wrote),
+            (
+                ends(""),
+                false,
+                vec![" And the rest."],
+                ends(" And the rest."),
+            ),
+            (ends(""), true, vec!["\n\n", wrote], ends("\n\n") + wrote),
+            (ends(""), true, vec!["\n\nWrote it."], ends("\n\nWrote it.")),
+            (ends(""), true, vec!["\nWrote it."], ends("\n\nWrote it.")),
+            (
+                ends(""),
+                true,
+                vec!["\n", "\nWrote it."],
+                ends("\n\nWrote it."),
+            ),
+            (
+                ends(""),
+                true,
+                vec!["\n", "Wrote it."],
+                ends("\n\nWrote it."),
+            ),
+            (
+                ends(""),
+                true,
+                vec!["\r\n\r\n", wrote],
+                ends("\r\n\r\n") + wrote,
+            ),
+            (
+                ends(""),
+                true,
+                vec!["\r\n", "\r\n", wrote],
+                ends("\r\n\r\n") + wrote,
+            ),
+            (ends("\n"), true, vec![wrote], ends("\n\n") + wrote),
+            (
+                ends("\r\n\r\n"),
+                true,
+                vec![wrote],
+                ends("\r\n\r\n") + wrote,
+            ),
+            (
+                ends("\n"),
+                true,
+                vec!["\r", "\nWrote it."],
+                ends("\n\r\nWrote it."),
+            ),
+            // More than a blank line is the model's own.
+            (ends("\n\n\n"), true, vec![wrote], ends("\n\n\n") + wrote),
+            // Nothing was said before the call.
+            (String::new(), true, vec![wrote], wrote.to_string()),
+        ] {
+            let [plain, json, together] = written(&first, called, &second);
+            assert_eq!(plain, answer, "plain: {first:?} then {second:?}");
+            assert_eq!(json, answer, "json: {first:?} then {second:?}");
+            assert_eq!(together, answer, "final: {first:?} then {second:?}");
+        }
+    }
+
+    #[test]
+    fn an_answer_started_over_keeps_its_place_after_the_one_before_it() {
+        let events = |whole: &str| {
+            [
+                Event::AssistantDelta {
+                    text: "I will read it.".to_string(),
+                },
+                Event::ToolStart {
+                    call_id: "c1".to_string(),
+                    tool: "read_file".to_string(),
+                    shown: crate::tools::read::READ_FILE.shown(&serde_json::json!({})),
+                },
+                Event::AssistantDelta {
+                    text: "It s".to_string(),
+                },
+                Event::AssistantRestarted {
+                    discarded: "It s".to_string(),
+                },
+                Event::AssistantDelta {
+                    text: whole.to_string(),
+                },
+            ]
+        };
+        for whole in ["It says hi.", "\nIt says hi."] {
+            assert_eq!(
+                said_as_json(&jsonl(&events(whole))),
+                "I will read it.\n\nIt says hi.",
+                "{whole:?}"
+            );
+        }
+        assert_eq!(
+            text_sink_output(&events("It says hi.")).0,
+            format!("I will read it.\n\nIt s\n\n{RESTARTED}\n\nIt says hi.")
+        );
     }
 
     #[test]
@@ -2731,16 +3011,17 @@ mod tests {
                 end: Default::default(),
             },
             Event::AssistantDelta {
-                text: " done".to_string(),
+                text: "done".to_string(),
             },
             Event::Final {
-                output: "reading done".to_string(),
+                output: "reading\n\ndone".to_string(),
                 finish_reason: None,
             },
         ]);
-        // The answer is unchanged except for the newline the notice forced, so
-        // a notice never lands in the middle of a sentence.
-        assert_eq!(stdout, "reading\n done\n");
+        // The newline the notice forced is one of the two that stand between
+        // the answers, so a notice never lands in the middle of a sentence and
+        // costs the answer no line.
+        assert_eq!(stdout, "reading\n\ndone\n");
         assert_eq!(stderr, "[tool] read_file running\n[tool] read_file ok\n");
     }
 

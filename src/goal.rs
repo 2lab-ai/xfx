@@ -16,8 +16,9 @@ pub(crate) const UNWATCHED_STEPS: u32 = 200;
 /// How much of a goal the notice of a resumed session quotes.
 const NAMED_BYTES: usize = 200;
 pub(crate) const CONTINUE: &str = "Continue working on the active goal. Check the result before reporting completion. If the goal is satisfied, end with [goal:complete]. If input or authorization is needed, say what is needed and end with [goal:blocked].";
-/// What stands between an answer and the one a follow-up brings, on the
-/// screen and in the output: they are two messages, so two paragraphs.
+/// What stands between an answer and the one a follow-up brings on the
+/// full screen: they are two messages, so two paragraphs. An output counts the
+/// line breaks that are there (`crate::output`).
 pub(crate) const BETWEEN_ANSWERS: &str = "\n\n";
 const MARKERS: [(&str, Status); 2] = [
     ("[goal:complete]", Status::Complete),

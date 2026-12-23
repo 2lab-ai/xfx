@@ -12335,6 +12335,12 @@ impl Shell {
                         crate::image::NO_CLIPBOARD_IMAGE,
                     ));
                 }
+                Err(crate::clipboard::ImageReadError::TimedOut) => {
+                    self.announce(notice::Notice::error(
+                        crate::image::TOPIC,
+                        "clipboard read timed out",
+                    ));
+                }
                 Err(crate::clipboard::ImageReadError::Unsupported) => {}
                 Err(crate::clipboard::ImageReadError::Failed(name)) => {
                     self.announce(notice::Notice::error(
@@ -16459,6 +16465,10 @@ impl CommandHandlers for Shell {
         // so records of one moment keep their order.
         network.extend(self.work.title_calls());
         network.sort_by_key(|entry| entry.at_ms);
+        #[cfg(feature = "fault-injection")]
+        if super::fault::injected(super::fault::Fault::QuotingPanic) {
+            panic!("the screen came apart over {timeline:?} {status:?}");
+        }
         let job = Job {
             status,
             facts,
@@ -24075,6 +24085,7 @@ mod tests {
             always_scope:
                 "allow every future edit_file to `notes.txt` for the rest of this session"
                     .to_string(),
+            why: None,
             diff: None,
             subject: crate::permission::ApprovalSubject::Path("notes.txt".to_string()),
         }
@@ -24250,6 +24261,7 @@ mod tests {
             target: "echo hi".to_string(),
             summary: "run `echo hi`".to_string(),
             always_scope: "allow every future run of exactly `echo hi` in .".to_string(),
+            why: None,
             diff: None,
             subject: crate::permission::ApprovalSubject::Command {
                 command: "echo hi".to_string(),

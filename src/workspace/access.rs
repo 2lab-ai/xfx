@@ -19,7 +19,7 @@
 //! directory or `/` are directories like any other. Each is admitted here as
 //! it is there, and what it grants is what it grants there: reads and writes
 //! inside it, as inside the workspace (`crate::permission::TargetScope`), with
-//! auto still refusing the files that decide what runs later
+//! auto still asking about the files that decide what runs later
 //! (`crate::permission::MutationPlan::sensitive_auto_write_target`) and every
 //! mode still refusing `.git` and `.xfx` (`crate::workspace::path`). Nothing
 //! here widens a root past the directory the user named: it is resolved once,
