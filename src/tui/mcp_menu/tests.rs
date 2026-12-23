@@ -3,6 +3,7 @@
 
 use super::super::theme::Mode;
 use super::*;
+use crate::tui::theme::Drawn as _;
 
 const PALETTE: Palette = Palette { mode: Mode::Dark };
 
@@ -455,7 +456,7 @@ fn remove_asks_on_its_own_row_and_only_yes_runs_it() {
         "\u{2190}\u{2192} choose     enter confirm     esc cancel"
     );
     let answers = |menu: &McpMenu| {
-        let row = &menu.rows(120, 9, PALETTE)[6];
+        let row = &menu.rows(120, 9, PALETTE).drawn()[6];
         (
             row.contains("\u{1b}[1;38;5;255myes"),
             row.contains("\u{1b}[1;38;5;255mno"),
@@ -1121,7 +1122,7 @@ fn up_and_down_on_a_question_leave_its_answer() {
     menu.press(Key::Enter);
     menu.press(Key::Enter);
     let answer = |menu: &McpMenu| {
-        let row = &menu.rows(120, 11, PALETTE)[7];
+        let row = &menu.rows(120, 11, PALETTE).drawn()[7];
         row.contains("\u{1b}[1;38;5;255mno")
     };
     // Read after every key: a pair that each flipped it would cancel out.

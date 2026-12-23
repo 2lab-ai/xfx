@@ -15,6 +15,8 @@
 
 use std::io;
 use std::os::fd::{BorrowedFd, RawFd};
+#[cfg(not(test))]
+use std::sync::atomic::AtomicU8;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use std::thread::ThreadId;
@@ -105,16 +107,43 @@ pub(crate) const RESTORE: &str =
 pub(crate) const RESTORE_TMUX: &str =
     "\x1b[?2026l\x1b]0;\x1b\\\x1b[23;0t\x1b[>4;0m\x1b[?2004l\x1b]7501;state=clear\x1b\\\x1b[?2031l\x1b[?7h\x1b[?25h";
 
+/// [`ABNORMAL_RESTORE`]'s bytes, as a literal another can be made of.
+macro_rules! abnormal {
+    () => {
+        "\x1b[?2026l\x1b[?1049l\x1b[23;0t\x1b[>4;0m\x1b[<u\x1b[?2004l\x1b]7501;state=clear\x1b\\\x1b[?2031l\x1b[?7h\x1b[?25h"
+    };
+}
+
+/// [`ABNORMAL_RESTORE_TMUX`]'s.
+macro_rules! abnormal_tmux {
+    () => {
+        "\x1b[?2026l\x1b[?1049l\x1b[23;0t\x1b[>4;0m\x1b[?2004l\x1b]7501;state=clear\x1b\\\x1b[?2031l\x1b[?7h\x1b[?25h"
+    };
+}
+
 /// The restore sequence for an exit that is *not* the planned one, which leads
 /// with `1049l` defensively: a crash may have happened while a surface xfx does
 /// not own was on screen (`app_lifecycle.zig:36-38`). Behind `?2026l`, in
 /// upstream's order (`app_lifecycle.zig:41`, pinned by `:2280-2282`).
-pub(crate) const ABNORMAL_RESTORE: &str =
-    "\x1b[?2026l\x1b[?1049l\x1b[23;0t\x1b[>4;0m\x1b[<u\x1b[?2004l\x1b]7501;state=clear\x1b\\\x1b[?2031l\x1b[?7h\x1b[?25h";
+pub(crate) const ABNORMAL_RESTORE: &str = abnormal!();
 
 /// The abnormal restore for tmux.
-pub(crate) const ABNORMAL_RESTORE_TMUX: &str =
-    "\x1b[?2026l\x1b[?1049l\x1b[23;0t\x1b[>4;0m\x1b[?2004l\x1b]7501;state=clear\x1b\\\x1b[?2031l\x1b[?7h\x1b[?25h";
+pub(crate) const ABNORMAL_RESTORE_TMUX: &str = abnormal_tmux!();
+
+/// A restore, and behind it what gives back the terminal's own text colour,
+/// its background, or both, by the marks a session left ([`recoloured`]).
+macro_rules! giving_back {
+    ($restore:ident) => {
+        [
+            $restore!(),
+            concat!($restore!(), "\x1b]110\x1b\\"),
+            concat!($restore!(), "\x1b]111\x1b\\"),
+            concat!($restore!(), "\x1b]110\x1b\\\x1b]111\x1b\\"),
+        ]
+    };
+}
+const RESTORES: [&str; 4] = giving_back!(abnormal);
+const RESTORES_TMUX: [&str; 4] = giving_back!(abnormal_tmux);
 
 // **The build refuses a restore that lost its clear**, or moved it from behind
 // `?2004l`: the four literals above cannot be concatenated from
@@ -406,12 +435,42 @@ fn unread_output(owned: &Owned) -> libc::c_int {
 /// `1049l` unconditionally, behind only the `?2026l` every restore opens with. An approval screen that was up when the process died
 /// is therefore given back by exactly the same bytes as a session that never
 /// took one, and neither path has to consult a state a handler may not read.
+///
+/// One more thing decides, and it is a mark a handler may read: which of the
+/// terminal's own two colours are a theme's ([`recoloured`]). One nobody set is
+/// not reset, because its user may have set it from their shell.
 pub(crate) fn abnormal_restore(tmux: bool) -> &'static str {
-    if tmux {
-        ABNORMAL_RESTORE_TMUX
-    } else {
-        ABNORMAL_RESTORE
-    }
+    let restores = if tmux { &RESTORES_TMUX } else { &RESTORES };
+    let [text, background] = is_recoloured();
+    restores[usize::from(text) + 2 * usize::from(background)]
+}
+
+/// Whether the terminal's text colour is this session's, and whether its
+/// background is: two bits of one number, so that a handler reads both as they
+/// were at one moment. A test's own thread's in a test, which shares its
+/// process with others.
+#[cfg(not(test))]
+static RECOLOURED: AtomicU8 = AtomicU8::new(0);
+#[cfg(test)]
+thread_local! {
+    static RECOLOURED: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// Records which of the two are ([`super::event_loop`]).
+pub(crate) fn recoloured([text, background]: [bool; 2]) {
+    let marks = u8::from(text) | u8::from(background) << 1;
+    #[cfg(not(test))]
+    RECOLOURED.store(marks, Ordering::Release);
+    #[cfg(test)]
+    RECOLOURED.set(marks);
+}
+
+fn is_recoloured() -> [bool; 2] {
+    #[cfg(not(test))]
+    let marks = RECOLOURED.load(Ordering::Acquire);
+    #[cfg(test)]
+    let marks = RECOLOURED.get();
+    [marks & 1 != 0, marks & 2 != 0]
 }
 
 /// The normal exit, in upstream's order (`app_lifecycle.zig:578-593`): write the
@@ -552,6 +611,24 @@ fn shutdown_with(
     // *worked*: what a terminal holding a prefix is showing is not knowable
     // from here.
     let took_a_prefix = matches!(screen, Err(Emit::Partial { .. }));
+    // The terminal's own colours, those of the two a theme had: a segment of
+    // its own, under the same rule as the cleanup's.
+    let orders: Vec<super::theme::ColourOrder> = [10, 11]
+        .into_iter()
+        .zip(is_recoloured())
+        .filter(|(_, ours)| *ours)
+        .map(|(which, _)| (which, None))
+        .collect();
+    let colours = if !orders.is_empty() && !took_a_prefix {
+        let bytes = super::theme::spelled_orders(&orders);
+        check_colours(&bytes, &orders, screen_size)
+            .map_err(Emit::rejected)
+            .and_then(|()| out.emit(bytes.as_bytes()))
+            .map(|()| recoloured([false; 2]))
+            .map_err(Emit::into_error)
+    } else {
+        Ok(())
+    };
     let cleanup = match band_top {
         // Leaves the cursor where the band began, on a line of its own under
         // the transcript (`emitShutdownCleanupAndResume`,
@@ -565,7 +642,28 @@ fn shutdown_with(
         }
         _ => Ok(()),
     };
-    screen.map_err(Emit::into_error).and(attrs).and(cleanup)
+    screen
+        .map_err(Emit::into_error)
+        .and(attrs)
+        .and(colours)
+        .and(cleanup)
+}
+
+/// The colours segment: the resets it owes and nothing else.
+fn check_colours(
+    bytes: &str,
+    orders: &[super::theme::ColourOrder],
+    (rows, columns): (u16, u16),
+) -> io::Result<()> {
+    super::check::preflight(
+        &super::check::TerminalModel::seed_foreign(rows, columns, None),
+        bytes.as_bytes(),
+        &super::check::Declared::new(
+            super::check::Intent::Colours(orders),
+            super::check::Footprint::none(super::check::PlaneKind::Primary),
+        ),
+    )?;
+    Ok(())
 }
 
 /// The restore segment against what it says it gives back: the modes, the title
@@ -1625,6 +1723,36 @@ mod tests {
             String::from_utf8(screen).expect("the screen bytes are utf-8"),
             RESTORE
         );
+    }
+
+    #[test]
+    fn a_recoloured_terminal_gets_its_users_colours_back_on_every_way_out() {
+        // Of the two, those a theme set and no other.
+        for (ours, back) in [
+            ([false, false], ""),
+            ([true, false], "\u{1b}]110\u{1b}\\"),
+            ([false, true], "\u{1b}]111\u{1b}\\"),
+            ([true, true], "\u{1b}]110\u{1b}\\\u{1b}]111\u{1b}\\"),
+        ] {
+            recoloured(ours);
+            for (tmux, plain) in [(false, ABNORMAL_RESTORE), (true, ABNORMAL_RESTORE_TMUX)] {
+                assert_eq!(abnormal_restore(tmux), format!("{plain}{back}"));
+            }
+            let (_master, input) = open_pty();
+            let saved = tcgetattr(&input).expect("read the terminal");
+            let owned = owned_over(&input, &input, saved);
+            let mut screen = Vec::new();
+            shutdown_with(&mut screen, &owned, false, Some(20), false, (24, 80))
+                .expect("shut down");
+            let screen = String::from_utf8(screen).expect("the screen bytes are utf-8");
+            // Behind the restore, and before the rows are cleared in the
+            // colours they are cleared in.
+            assert!(
+                screen.starts_with(&format!("{RESTORE}{back}\u{1b}[20;1H\u{1b}[J")),
+                "{screen:?}"
+            );
+            assert_eq!(is_recoloured(), [false; 2]);
+        }
     }
 
     #[test]

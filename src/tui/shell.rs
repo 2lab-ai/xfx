@@ -130,7 +130,8 @@ use super::settings::{self, Setting, SettingsAction, SettingsMenu};
 use super::skills_menu::{self, Origin as SkillsOrigin, SkillsMenu};
 use super::sound::Sound;
 use super::statusline::{self, MenuAction as StatuslineAction};
-use super::theme::{DocumentRow, Mode, Palette, Redraw, CANCELLED_MARK};
+use super::theme::{self, DocumentRow, Mode, Palette, Redraw, CANCELLED_MARK};
+use super::theme_command::Themes;
 use super::toolgroup::{Finished, Recap, ToolGroup};
 use super::trace::{Job, Traces};
 use super::transcript::{Append, Gutter, Landed, Role, Transcript};
@@ -176,7 +177,7 @@ pub(crate) fn cancelled_line(palette: Palette, asks: bool) -> String {
 
 /// Upstream's welcome line, for this binary (`render.zig:160-193`, `c1db919`).
 ///
-/// The brand in the subtitle style, then the build and where the commands are
+/// The brand in bold, then the build and where the commands are
 /// listed in the dim one. The build is `v`, then the version line every
 /// surface says ([`crate::BuildInfo::version`]),
 /// `v0.2.0 (preview 2026-11-10-0019-ec40c7ad2e50)`: the version, the channel,
@@ -193,7 +194,7 @@ pub(crate) fn welcome_line(palette: Palette) -> String {
 fn welcome_line_of(build: crate::BuildInfo, palette: Palette) -> String {
     format!(
         "{}x\u{1d487}x{}{} v{} \u{b7} Run /help for commands{}",
-        palette.subtitle(),
+        palette.bold(),
         palette.reset(),
         palette.dim(),
         build.version(),
@@ -217,10 +218,10 @@ pub(crate) fn resume_handoff(id: &str, bash_only: bool, palette: Palette) -> Str
     } else {
         ("", "")
     };
-    format!(
+    theme::drawn(&format!(
         "{open}{RESUME_LABEL}\n{}{close}\n",
         resume_command(id, bash_only)
-    )
+    ))
 }
 
 /// The command that opens the session `id` as this one is run. A Bash-only one
@@ -826,20 +827,13 @@ pub(crate) struct Shell {
     /// ([`Self::retint`]). Held here rather than consulted per frame for the
     /// reason [`Self::model`] is -- one field, not a borrow of the launch.
     palette: Palette,
-    /// Whether the user fixed the palette themselves, in which case no report
-    /// may move it.
+    /// The theme the session is in, and what `/theme` has to do with it.
     ///
-    /// Decided at launch and never again: it is exactly "`XFX_THEME` named one
-    /// of the two modes" (`super::theme::decided`), which is the one source
-    /// that outranks the terminal. Carried in rather than read here, so that
-    /// nothing in this module touches the process environment and a case about
-    /// a locked session is a constructor argument rather than a global.
-    ///
-    /// **`COLORFGBG` is not a lock.** It is a guess a terminal exports once and
-    /// never updates, and it is consulted only when the terminal would not
-    /// answer at all; a session that started from it must still follow the
-    /// terminal when the terminal finally says something.
-    theme_locked: bool,
+    /// Carried in ([`Self::dress`]) rather than read here, so that nothing in
+    /// this module touches the process environment.
+    themes: Themes,
+    /// What the terminal was last told of its own text and background.
+    told_colours: theme::TerminalColours,
     /// Whether the terminal owes an answer to [`super::theme::MODE_QUERY`] that
     /// nothing has written yet.
     ///
@@ -2312,8 +2306,8 @@ enum Mark {
     /// Rows laid out already -- wrapped at the screen they were composed for
     /// and painted in the palette's own colours -- each with what it is, as
     /// one block of the document with a blank row above and below it
-    /// ([`Shell::write_block`]), and the mode it was painted in.
-    Block(Vec<(String, DocumentRow)>, Mode),
+    /// ([`Shell::write_block`]).
+    Block(Vec<(String, DocumentRow)>),
     /// A question batch that was answered, one block as well, laid out at the
     /// screen it lands on ([`question::resolution_rows`]).
     /// `id` is the call's when a resumed session replays it.
@@ -2714,6 +2708,8 @@ impl Shell {
         // writes what is there already, and a handle a test built starts where
         // the test's configuration says.
         work.set_session_titles(config.session_titles);
+        let themes = Themes::plain(palette.mode, theme_locked);
+        theme::show(themes.look());
         // The user's clipboard -- except in a shell a test built, which
         // reaches none unless the test hands it a fake one: typing `/copy`
         // in a case about something else must not be able to write the
@@ -2772,7 +2768,8 @@ impl Shell {
             geometry: geometry.floated(0),
             screen: (geometry.rows, geometry.cols),
             palette,
-            theme_locked,
+            themes,
+            told_colours: [None; 2],
             // Nothing is owed at launch: the probe already asked
             // ([`super::probe::CursorProbe::ask`]), and asking again from the
             // first frame would be a second query on a terminal that is still
@@ -2965,9 +2962,7 @@ impl Shell {
             handoff: None,
             tail_unknown: false,
             draining: None,
-            markdown: MarkdownProcessor::with_styles(markdown::ansi::Styles::new(
-                markdown::theme::builtin(palette.mode == Mode::Light),
-            )),
+            markdown: MarkdownProcessor::with_styles(markdown::ansi::Styles::new(theme::answer())),
             answer: Answer::default(),
             group: ToolGroup::default(),
             abandoned: Vec::new(),
@@ -4154,7 +4149,7 @@ impl Shell {
     fn write_raw_rows(&mut self, rows: [&str; 2]) {
         let rows = rows.map(|row| super::bridge::inert(row).into_owned());
         let recorded = rows.clone().map(|row| (row, DocumentRow::Plain));
-        self.full.block(&recorded, self.palette.mode);
+        self.full.block(&recorded);
         self.close_group();
         self.close_answer();
         self.finish_document_line();
@@ -4452,10 +4447,10 @@ impl Shell {
             // it as upstream's replay does, and recorded as a stopped row so a
             // theme report repaints its two greys.
             Ending::Cancelled if stop_said => self.run_mark(Mark::EndOfLine),
-            Ending::Cancelled => self.run_mark(Mark::Block(
-                vec![(cancelled_line(self.palette, true), DocumentRow::ToolStopped)],
-                self.palette.mode,
-            )),
+            Ending::Cancelled => self.run_mark(Mark::Block(vec![(
+                cancelled_line(self.palette, true),
+                DocumentRow::ToolStopped,
+            )])),
             // And for one that failed, whatever the live turn's sentence was.
             Ending::Failed => {
                 self.run_mark(Mark::Notice(notice::Notice::error("system", "failed")));
@@ -5918,10 +5913,7 @@ impl Shell {
             Mark::Summary(line) => self.full.usage(line),
             // Upstream's full transcript has it as the user prompt it is.
             Mark::Amendment(text) => self.full.prompt(&card_text(text, &BadgeLinks::new())),
-            Mark::Block(rows, drawn_in) => {
-                // With each row's kind, for a theme report's recolouring.
-                self.full.block(rows, *drawn_in);
-            }
+            Mark::Block(rows) => self.full.block(rows),
             Mark::ToolWritten { id, shown } => self.full.tool_written(id, shown),
             Mark::ToolsUnwritten => self.full.tools_unwritten(),
             Mark::Answered { id, answers } => self.full.answered(id.as_deref(), answers),
@@ -9500,6 +9492,13 @@ impl Shell {
                 self.complete(name);
                 true
             }
+            // `/theme` waits for its argument, so that its list opens
+            // (`enterOpensArgumentList`, `app_input_runtime.zig:4618-4626
+            // @v0.0.21`).
+            PickerOutcome::Run(name) if name == mcp_args::THEME => {
+                self.complete(name);
+                true
+            }
             PickerOutcome::Run(name) => {
                 // Closed before the word is replaced, so the name written in
                 // its place does not open a menu of its own on the way to
@@ -9904,7 +9903,14 @@ impl Shell {
             self.picker = None;
             return;
         }
-        self.mcp_args = McpArgs::fixed(text, Instant::now());
+        self.mcp_args = match mcp_args::theme_query(text) {
+            Some(query) => {
+                let opens = !self.mcp_args.as_ref().is_some_and(McpArgs::lists_themes);
+                let (rows, start) = self.themes.rows(query, opens);
+                McpArgs::themes(text, rows, start, Instant::now())
+            }
+            None => McpArgs::fixed(text, Instant::now()),
+        };
         if self.mcp_args.is_some() {
             self.picker = None;
             return;
@@ -10945,10 +10951,10 @@ impl Shell {
             // Escape or Ctrl-C: the turn's own stop, and **only** it.
             question::Answered::Cancelled => {
                 self.ask = None;
-                self.mark(Mark::Block(
-                    vec![(question::cancelled_row(&self.palette), DocumentRow::Plain)],
-                    self.palette.mode,
-                ));
+                self.mark(Mark::Block(vec![(
+                    question::cancelled_row(&self.palette),
+                    DocumentRow::Plain,
+                )]));
                 self.settled_question();
                 // **The question's `▪ Cancelled` is the turn's line**, and
                 // nothing follows it: upstream's `cancelQuestionPrompt` records
@@ -11324,7 +11330,7 @@ impl Shell {
                 self.write_prose(&full_transcript::drawn_wider_named(&text));
             }
             Mark::Notice(notice) => self.write_notice(&notice),
-            Mark::Block(rows, _) => self.write_block(&rows),
+            Mark::Block(rows) => self.write_block(&rows),
             Mark::Answered { answers, .. } => {
                 let cols = self.geometry.cols;
                 let rows = question::resolution_rows(&answers, cols, &self.palette);
@@ -11397,7 +11403,7 @@ impl Shell {
         // report puts back on them rather than recolouring them.
         if self
             .transcript
-            .queue_block(block.rows, block.kinds, block.redraws, self.palette.mode)
+            .queue_block(block.rows, block.kinds, block.redraws)
         {
             self.owed();
         }
@@ -11977,6 +11983,7 @@ impl Shell {
         self.settle_mcp();
         self.settle_mcp_menu(now);
         self.settle_mcp_args(now);
+        self.settle_theme(now);
         self.settle_offer();
         if self.status_note.as_mut().is_some_and(|note| note.over(now)) {
             self.status_note = None;
@@ -13116,6 +13123,7 @@ impl Shell {
         }
         let output = self.tally.output();
         let colours = super::activity::Colours {
+            mark: self.palette.accent(),
             label: self.palette.activity(),
             dim: self.palette.dim(),
             reset: self.palette.reset(),
@@ -13353,9 +13361,8 @@ impl Shell {
     /// Two ways this changes nothing, and each of them is a decision rather
     /// than an omission:
     ///
-    /// * **A locked session.** `XFX_THEME` outranks the terminal at launch
-    ///   (`super::theme::detect`), so it outranks it here too -- a user who
-    ///   named a palette is not overruled by the terminal they named it on.
+    /// * **A theme fixed to one mode**, `light` or `dark`: a user who named a
+    ///   palette is not overruled by the terminal they named it on.
     /// * **The mode it already has.** A terminal may re-report the same mode,
     ///   and an answer to [`super::theme::MODE_QUERY`] after a resume usually
     ///   is one; repainting the band for it would be a frame per report.
@@ -13372,20 +13379,68 @@ impl Shell {
     /// still owed ([`Self::handoff`]) is the same: the rows are on their way
     /// into scrollback, which is never recoloured.
     fn retint(&mut self, mode: Mode) {
-        if self.theme_locked {
+        // Its own echo ([`Themes::tmux`]).
+        if self.themes.tmux && self.told_colours[1].is_some() {
+            return;
+        }
+        // Kept either way, for a theme that follows the terminal again.
+        let refused = self.themes.terminal_is(mode);
+        if self.themes.locked() {
             return;
         }
         // The terminal's own word, even when it says what was only assumed.
-        crate::process::terminal_background(mode == Mode::Light);
-        if self.palette.mode == mode {
+        self.tell_background();
+        self.wear();
+        if let Some(refused) = refused {
+            self.announce(refused);
+        }
+    }
+
+    /// Takes the theme the launch settled on.
+    pub(crate) fn dress(&mut self, themes: Themes) {
+        self.themes = themes;
+        self.tell_background();
+        self.wear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn themes_in_tmux(&mut self, tmux: bool) {
+        self.themes.tmux = tmux;
+    }
+
+    /// Tells the commands the agent runs what they are read on
+    /// ([`Themes::background`]).
+    fn tell_background(&self) {
+        if let Some(mode) = self.themes.background() {
+            crate::process::terminal_background(mode == Mode::Light);
+        }
+    }
+
+    /// Shows the theme `/theme`'s list marks while it marks one, and follows
+    /// the files.
+    fn settle_theme(&mut self, now: Instant) {
+        // A screen of its own is drawn in the theme in use.
+        let covered = self.full.is_open() || self.owner == ScreenOwner::Alternate;
+        let marked = match self.slot() {
+            Some(Slot::McpArgs(args)) if !covered => args.theme().map(str::to_string),
+            _ => None,
+        };
+        self.themes.preview(marked.as_deref());
+        let said = self.themes.follow(now);
+        self.wear();
+        for notice in said {
+            self.announce(notice);
+        }
+    }
+
+    /// Paints everything in the theme the session shows now, when that is
+    /// another than the screen has.
+    fn wear(&mut self) {
+        if !theme::show(self.themes.look()) {
             return;
         }
-        self.palette.mode = mode;
-        // The answer's own styles follow the mode too, as upstream's theme
-        // switch re-applies them (`theme.zig` `applyTheme`/`activate`).
-        let theme = markdown::theme::builtin(mode == Mode::Light);
-        self.markdown.apply_theme(&theme);
-        self.markdown.activate_theme(theme);
+        self.palette.mode = self.themes.mode();
+        self.tell_background();
         if !self.damage_untold && self.handoff.is_none() {
             self.retint_debt = true;
         }
@@ -13396,6 +13451,7 @@ impl Shell {
     }
 
     /// The palette the band and the document are painted in now.
+    #[cfg(test)]
     pub(crate) fn palette(&self) -> Palette {
         self.palette
     }
@@ -13490,10 +13546,45 @@ impl Shell {
     /// answer it would act on, and a query is a sequence written onto a user's
     /// terminal.
     pub(crate) fn resync_theme(&mut self) {
-        if self.theme_locked {
+        if self.themes.locked() {
             return;
         }
         self.theme_query = true;
+    }
+
+    /// What the terminal is owed of its own text and background, and what it
+    /// was last told; taken so it is written once.
+    pub(crate) fn take_colour_orders(
+        &mut self,
+    ) -> Option<(theme::TerminalColours, Vec<theme::ColourOrder>)> {
+        let wanted = theme::terminal_colours();
+        let orders = theme::colour_orders(self.told_colours, wanted);
+        if orders.is_empty() {
+            return None;
+        }
+        let was = std::mem::replace(&mut self.told_colours, wanted);
+        // With its own background back tmux has something to say again.
+        if self.themes.tmux && was[1].is_some() && wanted[1].is_none() {
+            self.resync_theme();
+        }
+        Some((was, orders))
+    }
+
+    /// Hands them back when the write moved no byte.
+    pub(crate) fn restore_colour_orders(&mut self, told: theme::TerminalColours) {
+        self.told_colours = told;
+    }
+
+    /// Whether the terminal's text is in a colour of this session's, and
+    /// whether its background is.
+    pub(crate) fn coloured_terminal(&self) -> [bool; 2] {
+        self.told_colours.map(|colour| colour.is_some())
+    }
+
+    /// Records that a stop gave them back (`super::term::ABNORMAL_RESTORE`),
+    /// so the next frame sets them again.
+    pub(crate) fn colours_given_back(&mut self) {
+        self.told_colours = [None; 2];
     }
 
     /// Whether a theme query is owed, taken so it is written once.
@@ -14752,9 +14843,9 @@ impl Shell {
         if !self.transcript.ends_blank() {
             self.end_transcript_line();
         }
-        let (line, mode) = (cancelled_line(self.palette, asks), self.palette.mode);
+        let line = cancelled_line(self.palette, asks);
         self.write_transcript_as(&line, Role::Plain);
-        self.full.block(&[(line, DocumentRow::Plain)], mode);
+        self.full.block(&[(line, DocumentRow::Plain)]);
         self.end_transcript_line();
         self.end_transcript_line();
     }
@@ -15360,7 +15451,7 @@ impl Shell {
         // break ends a row's attributes here, as upstream's card re-applies
         // its style per row (`user_message_card.zig:365,374`). A skill run is
         // handed to the line it is on, measured from that line's start.
-        let accent = self.palette.notice_label();
+        let accent = self.palette.card_accent();
         let mut at = 0usize;
         text.split('\n')
             .map(|line| {
@@ -15485,17 +15576,16 @@ impl Shell {
         match event {
             markdown::Event::Text(text) => self.write_prose(&text),
             markdown::Event::CodeBlock(block) => {
-                let theme = markdown::theme::builtin(self.palette.mode == Mode::Light);
-                let rows = blocks::code_block_row_bytes(&block, cols, &theme);
-                self.write_structure(&rows, DocumentRow::Code);
+                let rows = blocks::code_block_row_bytes(&block, cols, &theme::answer());
+                self.write_structure(&rows);
             }
             markdown::Event::Table(table) => {
                 let rows = blocks::table_row_bytes(&table, cols);
-                self.write_structure(&rows, DocumentRow::Table);
+                self.write_structure(&rows);
             }
             markdown::Event::ThematicRule => {
-                let rule = blocks::render_thematic_rule(cols);
-                self.write_structure(&rule, DocumentRow::Plain);
+                let rule = blocks::render_thematic_rule(cols, theme::Slot::Rule.tag());
+                self.write_structure(&rule);
             }
         }
     }
@@ -15548,25 +15638,13 @@ impl Shell {
 
     /// A code panel, a table or a rule: rows already laid out at the screen's
     /// width, gutter included, and a blank row under them.
-    ///
-    /// The rows are recorded as `kind` ([`Transcript::queue_kind`]) and the
-    /// blank row under them as plain, in [`Self::write_block`]'s order: a code
-    /// panel's rows are the highlighter's greys, which a theme report repaints
-    /// by their own rule ([`DocumentRow::Code`]), and a table's are left as
-    /// they were drawn ([`DocumentRow::Table`]).
-    fn write_structure(&mut self, rows: &str, kind: DocumentRow) {
+    fn write_structure(&mut self, rows: &str) {
         self.close_prose();
         self.end_open_line();
         self.anchor_answer();
-        if kind != DocumentRow::Plain && self.transcript.queue_kind(kind) {
-            self.owed();
-        }
         for row in rows.trim_end_matches('\n').split('\n') {
             self.write_transcript_as(row, Role::Plain);
             self.end_transcript_line();
-        }
-        if kind != DocumentRow::Plain && self.transcript.queue_kind(DocumentRow::Plain) {
-            self.owed();
         }
         self.end_transcript_line();
     }
@@ -16324,6 +16402,22 @@ impl CommandHandlers for Shell {
             return;
         };
         self.set_statusline(item, !self.statusline.get(item), true);
+    }
+
+    /// `/theme [name]` ([`Themes::choose`]).
+    fn theme(&mut self, argument: &str) {
+        let said = self.themes.choose(argument);
+        self.wear();
+        // One that follows a terminal nobody has asked yet.
+        if self.themes.unsure() {
+            self.resync_theme();
+        }
+        for notice in &said.notices {
+            self.write_notice(notice);
+        }
+        if let Some(note) = said.note {
+            self.note(note);
+        }
     }
 
     /// `/fast` (`toggleFastForModel`, `session_commands.zig:733-751`): Fast
@@ -18925,6 +19019,7 @@ mod tests {
     use super::super::paste::MAX_PASTE_BYTES;
     use super::*;
     use crate::provider::model::REFRESH_INTERVAL;
+    use crate::tui::theme::Drawn as _;
 
     use std::collections::BTreeMap;
     use std::sync::atomic::Ordering;
@@ -19301,15 +19396,30 @@ mod tests {
     /// case that streams inline code has to read [`Fixture::take_pending`]
     /// instead.
     fn unpainted(row: &str) -> String {
-        row.replace(&notice::Tone::Neutral.mark(PALETTE), "")
-            .replace(&notice::Tone::Error.mark(PALETTE), "")
-            .replace(&notice::Tone::Cancelled.mark(PALETTE), "")
-            .replace(PALETTE.hint(), "")
-            .replace(PALETTE.notice(), "")
-            .replace(PALETTE.notice_label(), "")
-            .replace(PALETTE.notice_heading(), "")
-            .replace(PALETTE.dim(), "")
-            .replace(PALETTE.reset(), "")
+        use notice::Tone;
+        // What a notice, a card and a resolution are painted in, and nothing
+        // else: a colour that is not one of them stays to be seen.
+        let tones = [
+            Tone::Neutral,
+            Tone::Success,
+            Tone::Warning,
+            Tone::Error,
+            Tone::Cancelled,
+        ];
+        let marks = tones.map(|tone| tone.mark(PALETTE));
+        let marks = marks.iter().map(String::as_str);
+        let labels = tones.map(|tone| tone.label(PALETTE));
+        marks
+            .chain(labels)
+            .chain([
+                PALETTE.card(),
+                PALETTE.hint(),
+                PALETTE.notice(),
+                PALETTE.notice_heading(),
+                PALETTE.answer(),
+                PALETTE.reset(),
+            ])
+            .fold(row.to_string(), |row, sgr| row.replace(sgr, ""))
     }
 
     /// The words of a notice that wrapped, as one line: each row's two-column
@@ -19354,12 +19464,12 @@ mod tests {
         vec![format!("{RAIL} {BOLD}{text}"), String::new()]
     }
 
-    /// The card's row as it is handed to the terminal: the rail in the hint
-    /// grey, a space, and the submitted text in bold.
+    /// The card's row as it is handed to the terminal: the rail in the card's
+    /// colour, a space, and the submitted text in bold.
     fn card_row(text: &str) -> String {
         format!(
             "{}{RAIL}{} {BOLD}{text}{RESET}",
-            PALETTE.hint(),
+            PALETTE.card(),
             PALETTE.reset()
         )
     }
@@ -23837,7 +23947,10 @@ mod tests {
         // rather than of the row's first cell, which is a bare blank while the
         // marker is dark.
         assert!(
-            rows[0].contains("\u{1b}[38;5;252m Working (2s)"),
+            rows[0]
+                .clone()
+                .drawn()
+                .contains("\u{1b}[38;5;252m Working (2s)"),
             "the activity row is not painted in the dark palette's literal \
              foreground: {rows:?}"
         );
@@ -23867,7 +23980,7 @@ mod tests {
         let started = turn_running(&mut shell, b"ask something\r");
         shell.settle_band(started + Duration::from_secs(2));
 
-        let rows = shell.band_rows();
+        let rows = shell.band_rows().drawn();
         assert!(
             rows[0].contains("Working") && rows[0].contains("(2s)"),
             "{rows:?}"
@@ -29268,7 +29381,7 @@ mod tests {
             .flat_map(|append| append.rows)
             .collect();
         assert_eq!(
-            rows,
+            rows.drawn(),
             vec![
                 "\u{1b}[38;5;252m\u{25aa}\u{1b}[0m \u{1b}[38;5;255mCancelled\u{1b}[0m \u{b7} What can xfx do differently?"
                     .to_string(),
@@ -29281,7 +29394,7 @@ mod tests {
             mode: super::super::theme::Mode::Light,
         };
         assert_eq!(
-            cancelled_line(light, true),
+            theme::under(Mode::Light, cancelled_line)(light, true).drawn(),
             "\u{1b}[38;5;238m\u{25aa}\u{1b}[0m \u{1b}[38;5;235mCancelled\u{1b}[0m \u{b7} What can xfx do differently?"
         );
     }
@@ -29726,7 +29839,12 @@ mod tests {
         };
         let mut shell = shell_with(24, 80, light, false);
         shell.escape_armed = true;
-        let row = shell.band_rows().last().cloned().expect("a hint row");
+        let row = shell
+            .band_rows()
+            .last()
+            .cloned()
+            .expect("a hint row")
+            .drawn();
         let closed = |row: &str, cue: &str| {
             let at = row.find(cue).expect("the cue");
             let before = &row[..at];
@@ -29743,7 +29861,12 @@ mod tests {
 
         shell.escape_armed = false;
         shell.interrupt_armed = true;
-        let row = shell.band_rows().last().cloned().expect("a hint row");
+        let row = shell
+            .band_rows()
+            .last()
+            .cloned()
+            .expect("a hint row")
+            .drawn();
         assert!(closed(&row, "esc again to interrupt"), "{row:?}");
     }
 
@@ -30049,7 +30172,7 @@ mod tests {
                     .as_str()
                 )
             );
-            assert_eq!(PALETTE.warning(), "\u{1b}[38;5;252m");
+            assert_eq!(theme::drawn(PALETTE.warning()), "\u{1b}[38;5;252m");
             shell.settle_band(now + Duration::from_secs(1));
             assert_eq!(
                 uncoloured(shell.activity_row.as_deref().expect("the row")),
@@ -30779,11 +30902,12 @@ mod tests {
             shell.route_bytes(&[0x0d]);
 
             // `/provider`'s answer is its argument's prefix in the composer,
-            // which is the one draft a command leaves behind on purpose.
-            let left = if *name == "/provider" {
-                provider_picker::PROVIDER_PREFIX
-            } else {
-                ""
+            // which is a draft a command leaves behind on purpose.
+            // And `/theme` waits for its own.
+            let left = match *name {
+                "/provider" => provider_picker::PROVIDER_PREFIX,
+                "/theme" => "/theme ",
+                _ => "",
             };
             assert_eq!(
                 shell.editor.text(),
@@ -30824,6 +30948,13 @@ mod tests {
                     "/model wrote to the document: {document:?}"
                 );
                 assert!(!shell.leaving(), "{name} ended the session");
+            } else if *name == "/theme" {
+                // Under its argument the list hangs.
+                assert!(matches!(shell.slot(), Some(Slot::McpArgs(_))));
+                assert!(
+                    document.is_empty(),
+                    "/theme wrote to the document: {document:?}"
+                );
             } else if *name == "/help" {
                 assert!(shell.help_menu.is_some(), "/help opened no catalog");
                 assert!(
@@ -31006,6 +31137,7 @@ mod tests {
                         0,
                         80,
                         super::super::activity::Colours {
+                            mark: PALETTE.accent(),
                             label: "",
                             dim: "",
                             reset: ""
@@ -34618,7 +34750,7 @@ mod tests {
             "worth knowing",
         )));
         assert_eq!(
-            shell.take_pending()[0].rows,
+            shell.take_pending()[0].rows.clone().drawn(),
             vec![format!(
                 "\u{1b}[38;5;255m\u{1b}[1mi {RESET}\u{1b}[38;5;255mtip:{RESET}\
                  \u{1b}[38;5;250m worth knowing{RESET}"
@@ -34791,7 +34923,7 @@ mod tests {
             welcome_line_of(preview, PALETTE),
             format!(
                 "{}x\u{1d487}x{}{} v{v} (preview 2026-11-10-0019-ec40c7ad2e50) \u{b7} Run /help for commands{}",
-                PALETTE.subtitle(),
+                PALETTE.bold(),
                 PALETTE.reset(),
                 PALETTE.dim(),
                 PALETTE.reset()
@@ -34804,7 +34936,7 @@ mod tests {
                 welcome_line_of(crate::BuildInfo { channel, id: None }, PALETTE),
                 format!(
                     "{}x\u{1d487}x{}{} v{v} {label} \u{b7} Run /help for commands{}",
-                    PALETTE.subtitle(),
+                    PALETTE.bold(),
                     PALETTE.reset(),
                     PALETTE.dim(),
                     PALETTE.reset()
@@ -34829,7 +34961,7 @@ mod tests {
             mode: super::super::theme::Mode::Light,
         };
         assert_eq!(
-            resume_handoff("abc", true, light),
+            theme::under(Mode::Light, resume_handoff)("abc", true, light),
             "\u{1b}[38;5;247mResume this session with:\nxfx --bash-only --resume abc\u{1b}[0m\n"
         );
     }
@@ -35789,9 +35921,9 @@ mod tests {
         for (from, to) in live.owes_reword() {
             let row = live_rows
                 .iter_mut()
-                .find(|row| row.as_str() == from.drawn(Mode::Dark))
+                .find(|row| row.as_str() == from.drawn())
                 .expect("a row of the group");
-            *row = to.drawn(Mode::Dark).to_string();
+            *row = to.drawn().to_string();
         }
 
         // Replayed: the same turn as the log keeps it.
@@ -48030,6 +48162,137 @@ mod tests {
         }
     }
 
+    // -----------------------------------------------------------------------
+    // `/theme`
+    // -----------------------------------------------------------------------
+
+    /// A session at `/theme`'s list, one row down from fx's own theme, which
+    /// it is in: `geist` is marked, and shown.
+    fn previewing() -> (Fixture, Instant) {
+        let mut shell = shell(40, 120);
+        let now = Instant::now();
+        shell.route_bytes(b"/theme ");
+        shell.settle_band(now);
+        assert_eq!(
+            theme::drawn(PALETTE.dim()),
+            "\u{1b}[38;5;245m",
+            "it opened on another"
+        );
+        shell.route_bytes(b"\x1b[B");
+        shell.settle_band(now);
+        assert_eq!(
+            theme::drawn(PALETTE.dim()),
+            GEIST_DIM,
+            "nothing is previewed"
+        );
+        (shell, now)
+    }
+
+    const GEIST_DIM: &str = "\u{1b}[38;2;161;161;161m";
+
+    #[test]
+    fn the_theme_list_hangs_under_the_argument_and_marks_the_theme_in_use() {
+        // `fx-theme-40x120-open`: column 9, six rows.
+        let (mut shell, _) = previewing();
+        assert!(shell.picker.is_none(), "the slash menu is up too");
+        let rows: Vec<String> = menu(&shell).iter().map(|row| uncoloured(row)).collect();
+        assert_eq!(
+            rows,
+            [
+                "         off        the terminal's own colors",
+                "         fx         fx's own colors, the default \u{b7} current",
+                "         geist      grays and teal, only colors from the Geist palette",
+                "         breadbin   light blue and lavender, like an 8-bit home computer",
+                "         dotmatrix  olive greens, like a handheld game screen",
+                "         beige      cream, brown, and olive, like a beige PC",
+            ]
+        );
+        assert!(menu(&shell)[2].contains(&format!("{}geist", PALETTE.subtitle())));
+        shell.route_bytes(b"\x15/theme BE");
+        assert_eq!(menu(&shell).len(), 6);
+        assert!(uncoloured(&menu(&shell)[0]).contains("beige"));
+    }
+
+    #[test]
+    fn enter_on_the_bare_name_opens_the_list_and_after_escape_asks_what_is_in_use() {
+        let mut shell = shell(40, 120);
+        let now = Instant::now();
+        shell.route_bytes(b"/theme\r");
+        assert_eq!(shell.editor.text(), "/theme ");
+        assert!(matches!(shell.slot(), Some(Slot::McpArgs(args)) if args.theme() == Some("fx")));
+        shell.route_bytes(b"\x7f\x1b");
+        shell.settle_input(now + Duration::from_millis(100));
+        assert_eq!(shell.editor.text(), "/theme");
+        let _ = shell.document();
+        shell.route_bytes(b"\r");
+        assert_eq!(
+            joined(&shell.document()),
+            "\u{bb} theme: fx (follows the terminal) \u{b7} choose off, fx, light, dark, geist, \
+             breadbin, dotmatrix, or beige"
+        );
+    }
+
+    #[test]
+    fn however_the_theme_list_goes_away_the_theme_in_use_is_back() {
+        type Leave = fn(&mut Fixture, Instant);
+        let leaves: [(&str, Leave); 9] = [
+            ("Escape", |shell, now| {
+                shell.route_bytes(b"\x1b");
+                shell.settle_input(now + Duration::from_millis(100));
+            }),
+            ("Ctrl-C", |shell, _| shell.route_bytes(b"\x03")),
+            ("Ctrl-U", |shell, _| shell.route_bytes(b"\x15")),
+            ("an edit nothing matches", |shell, _| {
+                shell.route_bytes(b"zz")
+            }),
+            ("back out of the argument", |shell, _| {
+                shell.route_bytes(b"\x7f")
+            }),
+            ("Ctrl-O", |shell, _| shell.route_bytes(b"\x0f")),
+            ("a question", |shell, _| {
+                let _ = asking_question(shell, a_batch());
+            }),
+            ("another menu", |shell, _| shell.route_bytes(b"\x15/help\r")),
+            ("up to its own row", |shell, _| shell.route_bytes(b"\x1b[A")),
+        ];
+        for (name, leave) in leaves {
+            let (mut shell, now) = previewing();
+            leave(&mut shell, now);
+            shell.settle_band(now + Duration::from_millis(200));
+            assert_eq!(
+                theme::drawn(PALETTE.dim()),
+                "\u{1b}[38;5;245m",
+                "{name} left the preview on the screen"
+            );
+            // And nothing was chosen.
+            assert_eq!(shell.themes.look(), Themes::plain(Mode::Dark, false).look());
+        }
+    }
+
+    #[test]
+    fn escape_leaves_the_line_and_enter_takes_the_marked_theme() {
+        let (mut shell, now) = previewing();
+        shell.route_bytes(b"\x1b");
+        shell.settle_input(now + Duration::from_millis(100));
+        assert_eq!(shell.editor.text(), "/theme ");
+        assert!(!matches!(shell.slot(), Some(Slot::McpArgs(_))));
+
+        let (mut shell, now) = previewing();
+        let _ = shell.take_pending();
+        shell.route_bytes(b"\r");
+        shell.settle_band(now);
+        assert_eq!(theme::drawn(PALETTE.dim()), GEIST_DIM);
+        assert_eq!(shell.editor.text(), "");
+        assert!(shell.hint().ends_with("theme: geist"), "{:?}", shell.hint());
+        assert!(
+            shell.owes_retint(),
+            "the rows on the screen keep the old one"
+        );
+        // This one has no home to keep it in.
+        let said = shell.document().join(" ");
+        assert!(said.contains("not saved to user settings"), "{said}");
+    }
+
     /// A shell over an MCP runtime whose profile has one server it never
     /// connects -- switched off -- so `/mcp `'s completions have a name.
     fn mcp_args_shell() -> (Fixture, Arc<crate::mcp::McpRuntime>, tempfile::TempDir) {
@@ -52234,16 +52497,16 @@ mod tests {
         let _ = shell.render.begin();
         shell.route_bytes(WENT_LIGHT);
 
-        let rows = shell.band_rows();
+        let rows = shell.band_rows().drawn();
         assert!(
-            rows[0].starts_with(LIGHT.hint()) && rows[0] != composer_row(""),
+            rows[0].starts_with("\u{1b}[38;5;235m"),
             "the composer's rail was not repainted in the light palette: {:?}",
             rows[0]
         );
         assert!(
             rows.last()
                 .expect("a hint row")
-                .starts_with(LIGHT.statusline()),
+                .starts_with("\u{1b}[38;5;241m"),
             "the hint row was not repainted in the light palette: {rows:?}"
         );
         assert!(
@@ -52255,7 +52518,7 @@ mod tests {
         let _ = shell.render.begin();
         shell.route_bytes(WENT_DARK);
         assert!(
-            shell.band_rows()[0].starts_with(PALETTE.hint()),
+            shell.band_rows().drawn()[0].starts_with("\u{1b}[38;5;255m"),
             "the band did not come back to the dark palette"
         );
         assert!(shell.render.begin().is_some(), "the way back owed no frame");
@@ -52485,7 +52748,8 @@ mod tests {
             .take_pending()
             .into_iter()
             .flat_map(|append| append.rows)
-            .collect()
+            .collect::<Vec<_>>()
+            .drawn()
     }
 
     #[test]
@@ -52592,7 +52856,7 @@ mod tests {
         let full = format!("  MARKER-A {}", words[..15].join(" "));
         assert_eq!(full.len(), 120, "the fixture's first row is not a full one");
         assert_eq!(
-            rows,
+            rows.drawn(),
             vec![
                 "  Opening line of the answer.".to_string(),
                 String::new(),
@@ -56081,7 +56345,7 @@ mod tests {
         assert_eq!(colourless(row), "\u{2717} credits: HTTP 404: not found");
         // The glyph and topic in the outcome label's grey, the body in the
         // notice grey (`\e[38;5;252m✗ credits:\e[38;5;250m HTTP 404…`).
-        assert!(row.starts_with(PALETTE.notice_label()), "{row:?}");
+        assert!(row.starts_with(PALETTE.danger()), "{row:?}");
         assert!(
             row.contains(&format!("{} HTTP 404: not found", PALETTE.notice())),
             "{row:?}"
@@ -57970,7 +58234,7 @@ mod tests {
         assert!(shell
             .activity_row
             .as_deref()
-            .is_some_and(|row| row.contains(&format!("{}\u{2022}", PALETTE.activity()))));
+            .is_some_and(|row| row.contains(&format!("{}\u{2022}", PALETTE.accent()))));
         // The clock is the compaction's own, from the keystroke, and the wait
         // for its notes moves the number.
         let mut row_after = |update, millis| {
@@ -59105,7 +59369,7 @@ mod tests {
         assert!(
             card.contains(&format!(
                 "{BOLD}{}demo{RESET}{BOLD} run it",
-                PALETTE.notice_label()
+                PALETTE.card_accent()
             )),
             "{card:?}"
         );
@@ -59785,15 +60049,16 @@ mod tests {
             let mut shell = skilled();
             shell.route_bytes(draft);
             let rows = slash_rows(&shell);
-            assert!(rows.len() > 1, "{rows:?}");
-            shell.route_bytes(b"\x1b[B");
+            let skill = rows.iter().position(|row| !row.starts_with('/'));
+            let skill = skill.unwrap_or_else(|| panic!("{rows:?}"));
+            shell.route_bytes(&b"\x1b[B".repeat(skill));
             assert!(shell.ghost().is_none(), "{draft:?}");
             shell.route_bytes(b"\t");
             let lead = &draft[..draft.len() - b"/he".len()];
             let lead = std::str::from_utf8(lead).expect("blanks");
             assert_eq!(
                 shell.editor.text(),
-                format!("{lead}{} ", rows[1]),
+                format!("{lead}{} ", rows[skill]),
                 "{draft:?}"
             );
             assert_eq!(shell.editor.entities().skills().len(), 1, "{draft:?}");
@@ -63286,32 +63551,33 @@ mod tests {
         for (mut fixture, dark, light) in [
             (
                 stopped,
-                cancelled_line(PALETTE, true),
-                cancelled_line(LIGHT, true),
+                cancelled_line(PALETTE, true).drawn(),
+                theme::under(Mode::Light, cancelled_line)(LIGHT, true).drawn(),
             ),
             (
                 asked,
-                super::super::question::cancelled_row(&PALETTE),
-                super::super::question::cancelled_row(&LIGHT),
+                theme::under(Mode::Dark, super::super::question::cancelled_row)(&PALETTE).drawn(),
+                theme::under(Mode::Light, super::super::question::cancelled_row)(&LIGHT).drawn(),
             ),
         ] {
+            theme::under(Mode::Dark, ());
             fixture.route_bytes(b"\x0f");
             assert!(
-                fixture.screen_rows().contains(&dark),
+                fixture.screen_rows().drawn().contains(&dark),
                 "{:#?}",
                 fixture.screen_rows()
             );
             fixture.route_bytes(b"\x0f");
             fixture.route_bytes(WENT_LIGHT);
             fixture.route_bytes(b"\x0f");
-            let full = fixture.screen_rows();
+            let full = fixture.screen_rows().drawn();
             assert!(full.contains(&light), "{light:?} in {full:#?}");
             assert!(!full.contains(&dark), "{full:#?}");
             // And back: the rows as they were drawn, byte for byte.
             fixture.route_bytes(b"\x0f");
             fixture.route_bytes(WENT_DARK);
             fixture.route_bytes(b"\x0f");
-            let full = fixture.screen_rows();
+            let full = fixture.screen_rows().drawn();
             assert!(full.contains(&dark), "{dark:?} in {full:#?}");
         }
     }
@@ -63465,7 +63731,7 @@ mod tests {
         live.route_bytes(WENT_LIGHT);
         live.route_bytes(b"\x0f");
         let light = live.screen_rows();
-        assert_ne!(light, dark, "the palette is in the rows");
+        assert_eq!(light, dark, "a row names its colours and holds none");
         assert_eq!(timeless(&light), fresh_ctrl_o(120, LIGHT), "light, 120");
 
         // A resize while Ctrl-O is open: the heading wraps at 40 columns.
@@ -63533,27 +63799,28 @@ mod tests {
             shell
         };
         let mut live = session(PALETTE);
-        let dark = live.screen_rows();
-        assert!(dark.contains(&cancelled_line(PALETTE, true)), "{dark:#?}");
+        let dark = live.screen_rows().drawn();
+        let stopped = cancelled_line(PALETTE, true);
+        assert!(dark.contains(&stopped.clone().drawn()), "{dark:#?}");
         let label = format!("\u{2500} {WIDER_LABEL_NAMED} \u{2500}");
         assert!(
             dark.iter().any(|row| colourless(row).contains(&label)),
             "{dark:#?}"
         );
         live.route_bytes(WENT_LIGHT);
-        let light = live.screen_rows();
-        assert!(light.contains(&cancelled_line(LIGHT, true)), "{light:#?}");
+        let light = live.screen_rows().drawn();
+        assert!(light.contains(&stopped.clone().drawn()), "{light:#?}");
         assert!(
-            !light.contains(&cancelled_line(PALETTE, true)),
+            !light.contains(&theme::under(Mode::Dark, stopped).drawn()),
             "{light:#?}"
         );
         assert_eq!(
             timeless(&light),
-            timeless(&session(LIGHT).screen_rows()),
+            timeless(&session(LIGHT).screen_rows().drawn()),
             "the open screen after the report"
         );
         live.route_bytes(WENT_DARK);
-        assert_eq!(live.screen_rows(), dark, "the report back");
+        assert_eq!(live.screen_rows().drawn(), dark, "the report back");
     }
 
     /// ARGROW-CACHE: a turn still running whose calls carry arguments Ctrl-O
@@ -63870,7 +64137,7 @@ mod tests {
         // A theme report while it is open, and back.
         live.route_bytes(WENT_LIGHT);
         let light = shown_and_whole(&live);
-        assert_ne!(light, joined, "the palette is in the rows");
+        assert_eq!(light, joined, "a row names its colours and holds none");
         assert_eq!(light, fresh_arguments(120, LIGHT, &traced, true), "light");
         live.route_bytes(WENT_DARK);
         assert_eq!(

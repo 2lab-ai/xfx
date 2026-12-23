@@ -34,7 +34,12 @@ pub(super) fn write_heading(
     for sequence in open {
         out.extend_from_slice(sequence.as_bytes());
     }
+    // A theme's heading colour goes on top of the level's attributes
+    // (`block_render.zig:32-46@v0.0.21`).
+    let colour = cx.styles.active().heading_open.clone();
+    out.extend_from_slice(colour.as_bytes());
     inline_render::write_inline_no_bold(cx, content, out, level == 1 || level == 3 || level == 5);
+    out.extend_from_slice(ansi::close_of(&colour).as_bytes());
     for sequence in close {
         out.extend_from_slice(sequence.as_bytes());
     }
@@ -49,7 +54,11 @@ pub(super) fn write_blockquote_line(
 ) {
     out.resize(out.len() + blockquote.indent, b' ');
     for _ in 0..blockquote.depth {
-        ansi::write_dim(out, ansi::VERTICAL_RULE_PREFIX.as_bytes());
+        ansi::write_mark(
+            out,
+            &cx.styles.active().quote_open,
+            ansi::VERTICAL_RULE_PREFIX.as_bytes(),
+        );
     }
     write_quoted_block_content(cx, content, line_has_lf, out);
 }
@@ -121,7 +130,11 @@ pub(super) fn write_list_line(
             );
             return true;
         }
-        ansi::write_dim(out, ansi::BULLET_MARKER.as_bytes());
+        ansi::write_mark(
+            out,
+            &cx.styles.active().list_marker_open,
+            ansi::BULLET_MARKER.as_bytes(),
+        );
         inline_render::write_inline(
             cx,
             tu::without_terminal_hard_break_marker(parsed.content, line_has_lf),
@@ -135,7 +148,7 @@ pub(super) fn write_list_line(
         if markers == OrderedMarkers::RightAligned {
             out.resize(out.len() + ordered_marker_pad(parsed.marker), b' ');
         }
-        ansi::write_dim(out, parsed.marker);
+        ansi::write_mark(out, &cx.styles.active().list_marker_open, parsed.marker);
         out.push(b' ');
         if let Some(task) = bp::parse_task_list_item(parsed.content) {
             write_task_list_marker(cx.styles, out, task);

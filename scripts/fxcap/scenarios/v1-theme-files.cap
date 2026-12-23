@@ -1,0 +1,42 @@
+# Theme files of the person's own (fx v0.0.21, `~/.fx/themes`): one in fx's
+# format, an editor's, and one with a value that is no color. The list has the
+# files after the themes that ship and the broken one last with why; each is
+# picked in turn, `off` after them, and the broken one changes nothing.
+gateway theme-turns.json
+themefile night.json v1-theme-night.json
+themefile editor.json v1-theme-editor.json
+themefile bad.json v1-theme-bad.json
+wait 2
+type a line to colour
+key Enter
+until shown fn main
+wait 1
+type /theme
+key Enter
+wait 1
+key Up
+wait 0.3
+key Up
+wait 0.3
+key Up
+wait 0.6
+snap files
+key C-u
+wait 0.5
+type /theme night
+key Enter
+wait 1
+snap night
+type /theme editor
+key Enter
+wait 1
+snap editor
+type /theme bad
+key Enter
+wait 1
+snap bad
+type /theme off
+key Enter
+wait 1
+snap off
+home after-off

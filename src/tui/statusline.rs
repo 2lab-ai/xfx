@@ -716,6 +716,7 @@ pub(crate) fn mcp_status_line(views: &[ServerView], notes: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::theme::Drawn as _;
 
     use super::super::theme::Mode;
 
@@ -812,7 +813,9 @@ mod tests {
         // `cap/fx-statusline-40x120-bare.ansi`, rows 4-8, in this palette's
         // spelling of the same attributes (tmux re-serializes both).
         let menu = Menu::open();
-        let rows = menu.rows(120, Menu::height(40), StatusLine::default(), PALETTE);
+        let rows = menu
+            .rows(120, Menu::height(40), StatusLine::default(), PALETTE)
+            .drawn();
         assert_eq!(
             rows,
             vec![
@@ -826,7 +829,7 @@ mod tests {
         // `…-enter`: Session marked and on.
         let mut menu = Menu::open();
         menu.step(true);
-        let rows = menu.rows(120, 5, line(false, true, false), PALETTE);
+        let rows = menu.rows(120, 5, line(false, true, false), PALETTE).drawn();
         assert_eq!(
             rows[3],
             format!("  {BRIGHT}Session{RESET}      {DIM}off{RESET}  {BRIGHT}on{RESET}")
@@ -859,7 +862,7 @@ mod tests {
         let state = StatusLine::default();
         // Four rows: the title, the blank and the two items that end on the mark.
         assert_eq!(
-            plain(menu.rows(120, 4, state, PALETTE)),
+            plain(menu.rows(120, 4, state, PALETTE).drawn()),
             [
                 "Status line",
                 "",
@@ -870,12 +873,12 @@ mod tests {
         assert_eq!(menu.marked_row(4), 3);
         // Two: the title and the marked item. One: the marked item alone.
         assert_eq!(
-            plain(menu.rows(120, 2, state, PALETTE)),
+            plain(menu.rows(120, 2, state, PALETTE).drawn()),
             ["Status line", "  Workspace    off  on"]
         );
         assert_eq!(menu.marked_row(2), 1);
         assert_eq!(
-            plain(menu.rows(120, 1, state, PALETTE)),
+            plain(menu.rows(120, 1, state, PALETTE).drawn()),
             ["  Workspace    off  on"]
         );
         assert_eq!(menu.marked_row(1), 0);

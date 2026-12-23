@@ -84,6 +84,8 @@ pub(crate) trait CommandHandlers {
     /// the bare toggle. Read by `crate::sound::Request::parse`, which is also
     /// what refuses a word that is not a level.
     fn sound(&mut self, argument: &str);
+    /// `/theme [name]`.
+    fn theme(&mut self, argument: &str);
     /// `/stats`: what this surface's terminal writer has done so far.
     fn stats(&mut self);
     /// `/usage`: the provider's usage dashboard. It takes nothing.
@@ -243,6 +245,7 @@ pub(crate) fn route(submitted: &Submitted, handlers: &mut impl CommandHandlers) 
         Slash::Trace => handlers.trace(),
         Slash::Compact => handlers.compact(),
         Slash::Sound => handlers.sound(argument),
+        Slash::Theme => handlers.theme(argument),
         Slash::Stats => handlers.stats(),
         Slash::Usage => handlers.usage(),
         Slash::Credits => handlers.credits(),
@@ -361,6 +364,9 @@ mod tests {
         fn compact(&mut self) {
             self.calls.push("compact".to_string());
         }
+        fn theme(&mut self, argument: &str) {
+            self.calls.push(format!("theme {argument}"));
+        }
         fn sound(&mut self, argument: &str) {
             self.calls.push(format!("sound {argument}"));
         }
@@ -445,6 +451,7 @@ mod tests {
             ("/trace", "trace"),
             ("/compact", "compact"),
             ("/sound", "sound "),
+            ("/theme", "theme "),
             ("/stats", "stats"),
             ("/usage", "usage"),
             ("/credits", "credits"),
