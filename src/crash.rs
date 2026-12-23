@@ -215,7 +215,9 @@ fn source(file: &str) -> &str {
 
 /// The functions on a stack, the innermost first: each one's name, and how far
 /// it is from [`install`]. The published build has no names in it, so there
-/// the distance is all, and it is the same in a build that has them.
+/// the distance is all. `cargo rustc --release --bin xfx -- -C strip=none`,
+/// at the same revision and toolchain, builds one that has them at the same
+/// distances. `CARGO_PROFILE_RELEASE_STRIP` does not: it moves the code.
 ///
 /// Read from what the standard library prints, `<n>: <address> - <name>`,
 /// which is all it gives. Its `at <file>` lines are left: they hold paths of
