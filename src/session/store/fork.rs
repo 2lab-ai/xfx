@@ -154,11 +154,14 @@ impl SessionStore {
         // Before anything is made: a store that cannot be read refuses the
         // fork, as it refuses every call the source makes -- a deny in it
         // must not lapse in the fork because its file broke.
-        let rules = carried_rules(&self.session_dir(source)).map_err(|reason| {
-            corrupt(format!(
-                "its saved-session permission rules cannot be forked: {reason}"
-            ))
-        })?;
+        let rules_now = || {
+            carried_rules(&self.session_dir(source)).map_err(|reason| {
+                corrupt(format!(
+                    "its saved-session permission rules cannot be forked: {reason}"
+                ))
+            })
+        };
+        rules_now()?;
 
         let id = SessionId::generate();
         let destination = self.session_dir(&id);
@@ -321,6 +324,9 @@ impl SessionStore {
             sync_directory(&ours)?;
         }
 
+        // Read again now, for a long log took its time: what the person took
+        // back since is not in the fork either.
+        let rules = rules_now()?;
         // In the stage, so the fork is never seen without them: owner-only,
         // published with `link(2)` and read back ([`session_rules::seed`]).
         if let Some(rules) = &rules {

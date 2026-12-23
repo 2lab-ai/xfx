@@ -1113,15 +1113,14 @@ fn quitting_a_bash_only_session_names_the_command_that_continues_it_bash_only() 
             // The full transcript's record of a fresh session names the tools
             // it was given.
             session.type_bytes(b"\x0f");
-            session.wait_for("tools: 1 advertised (terminal)");
+            session.wait_for("tools the model can use: 1 (terminal)");
             session.type_bytes(b"\x0f");
         } else {
             // A fork names the session it left the same way.
             open_the_fork_menu(&session);
             session.type_bytes(b"\r");
-            session.wait_for("original session xfx --bash-only --resume ");
-            // The fork's prompt is back in the composer.
-            session.type_bytes(b"\x15");
+            session.wait_for("Resume the original session with:");
+            session.wait_for("xfx --bash-only --resume ");
         }
         session.type_bytes(b"/quit\r");
         assert_eq!(session.wait_exit().code(), Some(0));
@@ -13295,7 +13294,25 @@ fn a_save_that_fails_is_said_once_for_fast_and_for_effort() {
     let mut session =
         Session::spawn_without_taking_the_terminal(&pty, tui_with(&sandbox, &gateway));
     session.wait_for(READY);
-    session.type_bytes(b"/model openai/gpt-6-astra\r");
+    // Once the catalog is in: before that, Enter takes the name as typed and
+    // asks for no level.
+    session.type_bytes(b"/model ");
+    on_screen(&session, (40, 120), &["         openai/gpt-6-astra"], &[]);
+    session.type_bytes(b"gpt\r");
+    on_screen(
+        &session,
+        (40, 120),
+        &["                            high"],
+        &[],
+    );
+    session.type_bytes(b"\r");
+    on_screen(
+        &session,
+        (40, 120),
+        &["                                 fast"],
+        &[],
+    );
+    session.type_bytes(b"\r");
     session.wait_for("Switched to openai/gpt-6-astra");
     // The band says `Switched to` before the runtime saves the model, so the
     // file is broken only once that save has landed: a save straddling the
@@ -15622,6 +15639,8 @@ fn a_gpt_turn_through_llmux_is_on_the_meter_in_the_log_and_in_the_sessions_total
     let counts: Vec<Value> = session_frames(&sandbox)
         .into_iter()
         .filter(|frame| frame["event"]["kind"] == "usage_recorded")
+        // The turn's, not those of its requests, which add up to it.
+        .filter(|frame| frame["event"]["call"].is_null())
         .map(|frame| frame["event"]["input_tokens"].clone())
         .collect();
     assert_eq!(counts, [Value::from(0), Value::from(12_345)]);
