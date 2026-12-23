@@ -4139,9 +4139,8 @@ pub(crate) mod tests {
         // (`benchmarks/file_index_bench.zig:16-31`, `:82-135@481104fd`):
         // 100,000 entries, p95 under 16 ms a search. Here every prefix of
         // each query is timed, as every keystroke looks the query up again
-        // ([`Files::lookup`]), and the p95 is held to xfx's frame: the lookup
-        // runs on the thread that paints, which comes round every `TICK`
-        // (8 ms, `event_loop.rs`). It asserts under optimization only, where
+        // ([`Files::lookup`]) on the thread that paints, and the p95 is held
+        // to the same bound. It asserts under optimization only, where
         // `scripts/check-at-search-cost.sh` runs it alone; a debug build --
         // the ordinary `cargo test` -- searches each whole query once and
         // asserts nothing. `XFX_AT_BENCH_TREE` names a tree on disk to walk
