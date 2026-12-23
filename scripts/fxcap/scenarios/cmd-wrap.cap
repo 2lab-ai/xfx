@@ -16,6 +16,10 @@ fx: seed approvals-fx-settings.json
 fx: env FX_PERMISSION_MODE=ask
 xfx: env XFX_PERMISSION_MODE=ask
 wait 10
+# xfx's question ends with the whole command again, in the row that says what `2`
+# would grant: a screen this tall holds it and the prompt above it.
+resize 64x120
+wait 2
 type run the two commands
 wait 2
 key Enter

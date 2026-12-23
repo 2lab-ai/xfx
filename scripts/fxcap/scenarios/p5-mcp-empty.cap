@@ -17,10 +17,6 @@ key Escape
 wait 0.5
 snap menu-esc
 key C-u
-type /mcp help
-key Enter
-wait 1.5
-snap help
 type /mcp list
 key Enter
 wait 1.5
@@ -94,3 +90,9 @@ wait 1
 snap bogus
 snapfull end
 home end
+# fx's usage has two lines more (`/mcp call`, left out of 1.0), so it is asked for
+# last: a longer answer moves every screen after it.
+type /mcp help
+key Enter
+wait 1.5
+snap help

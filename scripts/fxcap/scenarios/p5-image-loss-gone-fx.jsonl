@@ -10,17 +10,5 @@
 {"v":1,"seq":10,"ts":1793702399279,"kind":"item","turn":1,"type":"turn_end","data":{"files":[],"turn_summary":{"started_at_ms":1793702399165,"completed_at_ms":1793702399274,"thinking_duration_ms":1,"turn_duration_ms":109,"token_progress":{"input_tokens":6,"output_tokens":40,"input_exact":false,"output_exact":true}}},"crc":"5e8c0288"}
 {"v":1,"seq":11,"ts":1793702399279,"kind":"turn_committed","turn":1,"crc":"259f74d7"}
 {"v":1,"seq":12,"ts":1793702399279,"kind":"set","key":"language","value":"und-Latn","crc":"4e0ce20a"}
-{"v":1,"seq":13,"ts":1793702399279,"kind":"set","key":"title","value":"first prompt alpha","crc":"d408ca96"}
-{"v":1,"seq":14,"ts":1793702402186,"kind":"turn_started","turn":2,"crc":"6e1b79bc"}
-{"v":1,"seq":15,"ts":1793702402186,"kind":"item","turn":2,"type":"user","data":{"text":"second prompt beta","images":[],"work_id":null},"crc":"b62af124"}
-{"v":1,"seq":16,"ts":1793702402304,"kind":"set","key":"usage","value":{"input_tokens":2400,"output_tokens":80,"cache_read_tokens":null,"cache_write_tokens":null,"reasoning_tokens":null},"crc":"4858e799"}
-{"v":1,"seq":17,"ts":1793702402309,"kind":"item","turn":2,"type":"assistant","data":{"text":"BETA answer.","provider_replay":null,"standalone_response":false},"crc":"11718cbc"}
-{"v":1,"seq":18,"ts":1793702402309,"kind":"item","turn":2,"type":"turn_end","data":{"files":[],"turn_summary":{"started_at_ms":1793702402185,"completed_at_ms":1793702402304,"thinking_duration_ms":0,"turn_duration_ms":119,"token_progress":{"input_tokens":5,"output_tokens":40,"input_exact":false,"output_exact":true}}},"crc":"0f1d771f"}
-{"v":1,"seq":19,"ts":1793702402309,"kind":"turn_committed","turn":2,"crc":"e4691068"}
-{"v":1,"seq":20,"ts":1793702405204,"kind":"turn_started","turn":3,"crc":"569f103e"}
-{"v":1,"seq":21,"ts":1793702405204,"kind":"item","turn":3,"type":"user","data":{"text":"third prompt gamma that runs long enough to wrap past three lines of the fork menu at this width so the menu has to cut it and end the third line with an ellipsis rather than show every word of it, one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen","images":[],"work_id":null},"crc":"e09247ed"}
-{"v":1,"seq":22,"ts":1793702405315,"kind":"set","key":"usage","value":{"input_tokens":3600,"output_tokens":120,"cache_read_tokens":null,"cache_write_tokens":null,"reasoning_tokens":null},"crc":"8cd1ff2f"}
-{"v":1,"seq":23,"ts":1793702405324,"kind":"item","turn":3,"type":"assistant","data":{"text":"GAMMA answer.","provider_replay":null,"standalone_response":false},"crc":"94e80ed9"}
-{"v":1,"seq":24,"ts":1793702405324,"kind":"item","turn":3,"type":"turn_end","data":{"files":[],"turn_summary":{"started_at_ms":1793702405204,"completed_at_ms":1793702405315,"thinking_duration_ms":1,"turn_duration_ms":111,"token_progress":{"input_tokens":75,"output_tokens":40,"input_exact":false,"output_exact":true}}},"crc":"af000fc0"}
-{"v":1,"seq":25,"ts":1793702405324,"kind":"turn_committed","turn":3,"crc":"ba043168"}
-{"v":1,"seq":26,"ts":1793702413338,"kind":"closed","crc":"9ebe0f76"}
+{"v":1,"seq":13,"ts":1793702399279,"kind":"set","key":"title","value":"[Image #1] first prompt alpha","crc":"6d576e7e"}
+{"v":1,"seq":14,"ts":1793702402186,"kind":"closed","crc":"eb0c5e7a"}

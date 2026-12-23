@@ -1,0 +1,10 @@
+[
+ {"tool": {"id": "call_search", "name": "toolbox", "input": {"search": "echo text through the web server"}}},
+ {"tool": {"id": "call_echo", "name": "toolbox", "input": {"run": "mcp_web_echo", "arguments": {"text": "hi"}}}},
+ {"chunks": ["done."]},
+ {"tool": {"id": "call_search2", "name": "toolbox", "input": {"search": "echo text through the web server"}}},
+ {"tool": {"id": "call_echo2", "name": "toolbox", "input": {"run": "mcp_web_echo", "arguments": {"text": "again"}}}},
+ {"tool": {"id": "call_search3", "name": "toolbox", "input": {"search": "echo text through the web server"}}},
+ {"tool": {"id": "call_echo3", "name": "toolbox", "input": {"run": "mcp_web_echo", "arguments": {"text": "refused"}}}},
+ {"chunks": ["it failed."]}
+]

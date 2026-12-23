@@ -1,0 +1,4 @@
+[
+ {"tool": {"id": "call_echo", "name": "toolbox", "input": {"run": "mcp_fixture_echo", "arguments": {"text": "hi"}}}},
+ {"chunks": ["done."]}
+]
