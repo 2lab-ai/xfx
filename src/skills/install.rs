@@ -22,8 +22,9 @@ use std::path::{Path, PathBuf};
 
 use super::contract;
 
-/// What a failed install says (`installCommandResult`, `skills.zig:156-171`).
-pub const FAILED: &str = "Failed to install. Check the source path or URL and try again.";
+/// What a failed install says (`installCommandResult`, `skills.zig:156-171`),
+/// less upstream's `path or URL`: xfx reads a folder and nothing else.
+pub const FAILED: &str = "Failed to install. Check the source folder and try again.";
 
 /// The directory the per-skill locks are kept in, beside the managed root
 /// (`install_lock_dir_name`, `skills.zig:640`).

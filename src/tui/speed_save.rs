@@ -85,7 +85,7 @@ struct Writer {
 pub(crate) struct Saves {
     settings: Option<PathBuf>,
     /// The layers a fresh session's fields come from, as the launch ranked
-    /// them. A `/setup` switch re-reads the profile, but the layers that can
+    /// them. A `/provider` switch re-reads the profile, but the layers that can
     /// stand above it -- the environment and this workspace's entry -- are not
     /// something a session changes.
     sources: Sources,
@@ -290,7 +290,7 @@ pub(crate) fn save(
 fn not_saved(topic: &'static str, reason: &str) -> Notice {
     Notice::error(
         topic,
-        format!("active for this process but not saved to user settings ({reason})"),
+        format!("active for this process but not saved to global settings ({reason})"),
     )
 }
 
@@ -372,7 +372,7 @@ mod tests {
             ),
             Some(Notice::neutral(
                 "fast",
-                "saved to user settings (scope=user); fresh sessions here use \
+                "saved to global settings (scope=global); fresh sessions here use \
                  higher-precedence model=process_override"
             ))
         );
@@ -395,7 +395,7 @@ mod tests {
         assert!(
             failed
                 .body
-                .starts_with("active for this process but not saved to user settings ("),
+                .starts_with("active for this process but not saved to global settings ("),
             "{failed:?}"
         );
         assert_eq!(std::fs::read_to_string(&path).expect("read"), "{ not json");

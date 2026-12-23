@@ -4931,7 +4931,7 @@ mod tests {
             .find("Read both.")
             .unwrap_or_else(|| panic!("the line under the group did not move: {written:?}"));
         let saved = written
-            .find("saved to user settings")
+            .find("saved to global settings")
             .unwrap_or_else(|| panic!("the switch said nothing: {written:?}"));
         assert!(
             moved < saved,
@@ -5296,7 +5296,7 @@ mod tests {
             1,
             Some(super::super::notice::Notice::neutral(
                 "fast",
-                "saved to user settings (scope=user); fresh sessions here use \
+                "saved to global settings (scope=global); fresh sessions here use \
                  higher-precedence model=process_override",
             )),
         );
