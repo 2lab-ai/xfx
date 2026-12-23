@@ -1,0 +1,6 @@
+[
+ {"tool": {"id": "call_echo", "name": "toolbox", "input": {"run": "mcp_web_echo", "arguments": {"text": "hi"}}}},
+ {"chunks": ["done."]},
+ {"tool": {"id": "call_echo2", "name": "toolbox", "input": {"run": "mcp_web_echo", "arguments": {"text": "refused"}}}},
+ {"chunks": ["it failed."]}
+]

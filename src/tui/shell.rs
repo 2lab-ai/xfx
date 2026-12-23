@@ -666,15 +666,18 @@ const PASTE_OVER_A_PANEL: &str = "paste not added while a menu is open; paste ag
 /// rather than left for the user to discover in what the model answers.
 const RECALL_UNNUMBERED: &str = "no paste numbers left; the recalled blocks are words now";
 
+/// What a launch with no usable `HOME` says of its session.
+const NOT_SAVED: &str = "Sessions are not saved: HOME is not set, so xfx has no folder to keep \
+                         them in. This chat cannot be resumed.";
+
 /// What a line that names no command -- or names one with something after it
 /// that the command does not take -- is answered with: upstream's own
 /// sentence, an error under the topic `command` (`app_commands.zig:2162-2169`).
 const UNKNOWN_COMMAND: &str = "Unknown command. Try /help.";
 
-/// What `/provider` says while a turn is running or a prompt is waiting for
-/// one, under the topic `provider`: upstream's own sentence
-/// (`provider_busy_message`, `app_auth_runtime.zig:30`, written at
-/// `:430-439`). When that is is [`Shell::provider_work_busy`].
+/// What `/provider` says in the status line while a turn is running or a prompt
+/// is waiting for one: upstream's own sentence (`provider_busy_message`,
+/// `app_auth_runtime.zig:2574@1790ba8e6`). When that is is [`Shell::provider_work_busy`].
 const PROVIDER_BUSY: &str =
     "Provider switching is unavailable until active and queued work finishes.";
 
@@ -757,7 +760,15 @@ enum SpeedCommand {
 /// none -- and the speed: `ultrafast` with Ultra on, `fast` with Fast on or for
 /// an id that is a fast one itself (`intrinsic_fast`,
 /// `model_capabilities.zig:117-119`), and `normal` otherwise.
-fn switched(next_turn: bool, model: &str, settings: &TurnSettings) -> String {
+///
+/// `entry` is the model's catalog row: a level it does not list is not the one
+/// its requests go out with (`effectiveEffort`, `model_capabilities.zig`).
+fn switched(
+    next_turn: bool,
+    model: &str,
+    settings: &TurnSettings,
+    entry: Option<&CatalogEntry>,
+) -> String {
     let lead = if next_turn {
         "Next turn will use "
     } else {
@@ -770,9 +781,13 @@ fn switched(next_turn: bool, model: &str, settings: &TurnSettings) -> String {
     } else {
         Speed::Normal
     };
+    let effort = match entry {
+        Some(entry) if !settings.effort.supported_by(entry) => &Effort::Auto,
+        _ => &settings.effort,
+    };
     format!(
         "{lead}{model} (effort: {}, speed: {})",
-        settings.effort.display(),
+        effort.display(),
         speed.label()
     )
 }
@@ -1840,6 +1855,10 @@ pub(crate) struct Shell {
     /// one it took: the refusal is said once per such run
     /// ([`Shell::over_budget`]).
     over_limit: bool,
+    /// Whether the paste being settled was refused, and the refusal said: the
+    /// status line has one place, and what was typed behind such a paste is not
+    /// what the person has to know ([`Self::end_delivery_at`]).
+    paste_refused: bool,
     /// The number the next attached image takes. Spent only when a badge
     /// lands and never given back, so no two images in one process answer to
     /// one `[Image #N]` (`allocateImageId`, `image_attachments.zig:1366-1370`);
@@ -2016,6 +2035,31 @@ enum Trailed {
     Asked,
 }
 
+/// What a turn that failed is said to have failed of: an error with no topic,
+/// as a person reads it (`formatErrorBody`, `app_process_runtime.zig:184-190`,
+/// `error_words.zig`, `vercel-labs/fx@1790ba8e6`). A name out of the code is
+/// its parts in lower case: `Request failed: context capacity exceeded`.
+fn failure_words(failure: &str) -> String {
+    let failure = unattributed(failure);
+    let mut said = String::with_capacity(failure.len() + 8);
+    match failure.strip_prefix("request failed: ") {
+        Some(name) if name.bytes().all(|byte| byte.is_ascii_alphanumeric()) => {
+            said.push_str("request failed: ");
+            for (at, letter) in name.char_indices() {
+                if at > 0 && letter.is_ascii_uppercase() {
+                    said.push(' ');
+                }
+                said.push(letter.to_ascii_lowercase());
+            }
+        }
+        _ => said.push_str(failure),
+    }
+    if let Some(first) = said.get_mut(..1) {
+        first.make_ascii_uppercase();
+    }
+    said
+}
+
 /// The lines under an open group, laid out for `view` as the document would lay
 /// them out -- by a transcript of their own, through the same operations
 /// ([`queue_line`], [`queue_notice`]), so a notice's head, its wrap, its blank
@@ -2131,7 +2175,7 @@ pub(crate) fn queue_notice(transcript: &mut Transcript, notice: &notice::Notice)
         owed |= push_notice_text(transcript, &mut headed, &label, gap, &pending, notice.tone);
         pending.clear();
         owed |= transcript.queue_gutter(Gutter::Branch(branch));
-        owed |= transcript.queue_push(rest, Role::Notice);
+        owed |= transcript.queue_push_runs(&body_runs(rest));
     }
     owed |= push_notice_text(transcript, &mut headed, &label, gap, &pending, notice.tone);
     owed |= transcript.queue_end_line();
@@ -2164,14 +2208,24 @@ fn push_notice_text(
     text: &str,
     tone: notice::Tone,
 ) -> bool {
-    if std::mem::replace(headed, true) {
-        return !text.is_empty() && transcript.queue_push(text, Role::Notice);
+    let mut runs = body_runs(text);
+    if !std::mem::replace(headed, true) {
+        runs.splice(0..0, [(label, Role::Label(tone)), (gap, Role::Notice)]);
     }
-    transcript.queue_push_runs(&[
-        (label, Role::Label(tone)),
-        (gap, Role::Notice),
-        (text, Role::Notice),
-    ])
+    transcript.queue_push_runs(&runs)
+}
+
+/// A notice's body in runs: its words, and each address in them, underlined as
+/// an answer's is.
+fn body_runs(mut text: &str) -> Vec<(&str, Role)> {
+    let mut runs = Vec::new();
+    while let Some(address) = markdown::next_bare_url(text) {
+        runs.push((&text[..address.start], Role::Notice));
+        runs.push((&text[address.clone()], Role::Address));
+        text = &text[address.end..];
+    }
+    runs.push((text, Role::Notice));
+    runs
 }
 
 /// The images a card's prompt sent, by the number the prompt names each by,
@@ -3071,6 +3125,7 @@ impl Shell {
             paste_mark: None,
             paste_copies: super::clipboard_image::PasteCopies::default(),
             over_limit: false,
+            paste_refused: false,
             traces: Traces::new(clipboard.clone(), trace_dir),
             copies: Copies::new(clipboard),
             images_next: 1,
@@ -4163,6 +4218,16 @@ impl Shell {
         }
     }
 
+    /// With no profile a session has nowhere to be kept, and the launch says so
+    /// before anything is typed into it (`writeSessionsUnsavedNotice`,
+    /// `app_session_runtime.zig:1199-1215@1790ba8e6`), so a chat that cannot be
+    /// opened again is never found out later.
+    pub(crate) fn not_saved(&mut self) {
+        if self.unsaved {
+            self.announce(notice::Notice::warning("session", NOT_SAVED));
+        }
+    }
+
     /// With no profile, the prompt history has nowhere to be kept, and the
     /// launch says so after its configuration notice, as upstream's does
     /// when its history is unavailable (`app_bootstrap_runtime.zig:667-673`,
@@ -4405,7 +4470,7 @@ impl Shell {
             self.announce(notice::Notice::warning("model", MODEL_NOT_RESTORED));
         }
         if let Some(moved) = replay.moved {
-            self.announce(notice::Notice::neutral("session", moved));
+            self.announce(notice::Notice::information("session", moved));
         }
         // **A resume or a fork is activity**, as upstream's is
         // (`startResumedSessionWarmup` -> `startModelCacheWarmup`,
@@ -5182,7 +5247,8 @@ impl Shell {
                     // catalog that could not be read, because upstream adds
                     // none.
                     ModelAnswer::Applied { .. } | ModelAnswer::Unchanged => {
-                        let line = switched(next_turn, &self.model, &self.settings);
+                        let entry = self.catalog_row(&self.model);
+                        let line = switched(next_turn, &self.model, &self.settings, entry);
                         self.announce(notice::Notice::neutral("", line));
                     }
                     // xfx's own words, from the selector. Nothing of the id is
@@ -5462,10 +5528,8 @@ impl Shell {
                         let said = format!("Not sent: {cause}");
                         self.announce(notice::Notice::warning("", said));
                     }
-                    // Upstream reports a request that failed as an error under
-                    // `system` (`app_process_runtime.zig:58-63`).
                     (Some(failure), _) => {
-                        self.announce(notice::Notice::error("system", unattributed(&failure)));
+                        self.announce(notice::Notice::error("", failure_words(&failure)));
                     }
                     (None, Some(summary)) => {
                         self.mark(Mark::Summary(summary));
@@ -6209,13 +6273,11 @@ impl Shell {
     /// Says whatever the standing question owes the user, on the plane they can
     /// see.
     ///
-    /// An error under `input` in the document, above the panel, as upstream
-    /// writes an amendment's refusal (`input_limit_feedback.zig:31-41`,
-    /// `fx-approvals-amend-limit-40x120-refused`). While the review plane is up
-    /// it owns every row of the terminal, so a sentence written into the
-    /// document is a sentence behind a screen nobody can look past: the plane
-    /// says it on its own status row instead -- the same rule the readiness
-    /// refusal follows.
+    /// Beside the question's keys for a few seconds, as upstream says an
+    /// amendment's refusal (`input_limit_feedback.zig:33-41@1790ba8e6`). While
+    /// the review plane is up it owns every row of the terminal, and says it on
+    /// its own status row instead -- the same rule the readiness refusal
+    /// follows.
     fn notice_at_the_question(&mut self) {
         let notice = match (self.panel.as_mut(), self.alternate.as_mut()) {
             (Some(panel), _) => panel.take_notice(),
@@ -6225,9 +6287,10 @@ impl Shell {
         let Some(notice) = notice else {
             return;
         };
+        self.paste_refused = true;
         match self.alternate.as_mut() {
             Some(screen) => screen.set_status(notice.to_string()),
-            None => self.announce(notice::Notice::error("input", notice)),
+            None => self.note(notice::Notice::error("", notice)),
         }
     }
 
@@ -6697,7 +6760,11 @@ impl Shell {
             permission_mode: self.mode,
             session_titles: self.work.session_titles(),
             sound: self.sound.notifications(),
-            search: self.editor.text(),
+            search: match &self.model_menu {
+                None => self.editor.text(),
+                // The composer searches the models under the Model row.
+                Some(_) => "",
+            },
             prompt_history: self.recall.enabled,
             // `/model`'s menu beside the settings menu is the Model row's
             // list: nothing else opens one while the settings menu is up.
@@ -7026,6 +7093,21 @@ impl Shell {
     /// `app_input_runtime.zig:2489-2552`).
     fn open_settings_models(&mut self) {
         self.open_models_with("");
+        self.search_moved();
+    }
+
+    /// The composer's search goes from the settings to the models under the
+    /// Model row, or back: it starts empty, with the mark on that row
+    /// (`clearSettingsSearch`, `app_input_runtime.zig:4284@1790ba8e6`).
+    fn search_moved(&mut self) {
+        self.clear_composer();
+        let Some(mut menu) = self.settings_menu.take() else {
+            return;
+        };
+        menu.select(Setting::Model, &self.settings_snapshot());
+        self.settings_menu = Some(menu);
+        self.refit();
+        self.render.request(Reason::Modal);
     }
 
     /// The list's Left or Enter: the marked model, chosen as a picker chooses
@@ -7044,6 +7126,7 @@ impl Shell {
             return;
         };
         self.model_menu = None;
+        self.search_moved();
         // `selectModelFromPicker(app, selected, app.effort, app.fast_mode,
         // false)`: the session's Fast mode, no Ultra -- a picker's `None`.
         self.request_change(ModelChange {
@@ -9833,7 +9916,9 @@ impl Shell {
                 menu.set_query(text);
             }
             if let Some(menu) = self.settings_menu.as_mut() {
-                menu.set_query(text);
+                if self.model_menu.is_none() {
+                    menu.set_query(text);
+                }
             }
             // `/model`'s, and the settings menu's Model row's.
             if let Some(menu) = self.model_menu.as_mut() {
@@ -10346,7 +10431,7 @@ impl Shell {
             return false;
         };
         if self.provider_work_busy() {
-            self.write_notice(&notice::Notice::neutral("provider", PROVIDER_BUSY));
+            self.note(notice::Notice::neutral("", PROVIDER_BUSY));
             return true;
         }
         self.switch_provider(provider);
@@ -11929,7 +12014,9 @@ impl Shell {
     /// [`Action::PasteEnd`], whatever followed its marker; if something did,
     /// that is said after the paste is settled ([`Self::ignored_behind_paste`]),
     /// as fx finishes the paste first and warns second
-    /// (`input_paste_runtime.zig:189-196@481104fd`). What arrives after that,
+    /// (`input_paste_runtime.zig:189-196@481104fd`) -- unless the paste was
+    /// refused: fx's warning then covers the words that say the text was not
+    /// taken, and here they stay. What arrives after that,
     /// before the input has gone quiet, is the paste's too
     /// ([`super::input::Decoder::PASTE_QUIET`]), and said the same way if the
     /// paste's delivery said nothing.
@@ -11948,8 +12035,9 @@ impl Shell {
         match self.decoder.end_delivery(now) {
             Delivery::Quiet => {}
             Delivery::Pasted { dropped } => {
+                self.paste_refused = false;
                 self.consume(vec![Input::Action(Action::PasteEnd)], Instant::now());
-                if dropped > 0 {
+                if dropped > 0 && !self.paste_refused {
                     self.ignored_behind_paste();
                 }
             }
@@ -12742,14 +12830,16 @@ impl Shell {
     }
 
     /// An edit the prompt's byte budget refused: the composer is exactly as it
-    /// was, and the document says so once per run of refusals, as upstream's
-    /// `input_limit_feedback.report` does (`input_limit_feedback.zig:5-42`).
+    /// was, and the status line says so once per run of refusals, as upstream's
+    /// `input_limit_feedback.report` does (`input_limit_feedback.zig:6-42
+    /// @1790ba8e6`).
     fn over_budget(&mut self) {
         self.render.request(Reason::Footer);
+        self.paste_refused = true;
         if std::mem::replace(&mut self.over_limit, true) {
             return;
         }
-        self.announce(notice::Notice::error("input", INPUT_LIMIT));
+        self.note(notice::Notice::error("", INPUT_LIMIT));
     }
 
     /// A paste that names image files: each one that loads becomes its badge
@@ -13136,9 +13226,11 @@ impl Shell {
         self.edited(None);
     }
 
-    /// Says how each `/trace` that has finished went, in upstream's one
-    /// sentence and with no topic (`finish_trace_notice`,
-    /// `app_commands.zig:55-65`): an error when the copy or the write failed.
+    /// Says how each `/trace` that has finished went, in the status line, and
+    /// where a report the clipboard does not hold is, in the document
+    /// (`collectTraceFacts`, `app_commands.zig:662-688@1790ba8e6`): the note goes
+    /// after a few seconds and can be too short for a path. A report that was
+    /// not written says so in the document alone.
     fn settle_traces(&mut self) {
         while let Some(done) = self.traces.finished() {
             let tone = if done.failed() {
@@ -13146,7 +13238,15 @@ impl Shell {
             } else {
                 notice::Tone::Neutral
             };
-            self.announce(notice::Notice::new(tone, "", done.sentence()));
+            let Some(said) = done.note() else {
+                self.announce(notice::Notice::new(tone, "", done.sentence()));
+                continue;
+            };
+            if let Some(path) = done.uncopied() {
+                let line = format!("Trace saved at {}.", path.display());
+                self.announce(notice::Notice::neutral("", line));
+            }
+            self.note(notice::Notice::new(tone, "", said));
         }
     }
 
@@ -13928,7 +14028,12 @@ impl Shell {
                 }
                 _ => true,
             };
-            if disarms && self.gestures.other_key() {
+            let disarmed = match &event {
+                _ if !disarms => false,
+                Input::Action(Action::Escape) => self.gestures.escape_elsewhere(),
+                _ => self.gestures.other_key(),
+            };
+            if disarmed {
                 self.render.request(Reason::Footer);
             }
             // Every Enter while `/mcp`'s menu is up, whichever surface takes
@@ -14183,15 +14288,19 @@ impl Shell {
     /// owns it (`app_input_runtime.zig:9686-9741@481104fd`): the composer, an
     /// amendment, a question's answer, and a question that was taking no text
     /// -- a choice marked, an approval with no draft open, fx's
-    /// `decision_prompt`. Said on the plane the user can see: the review
-    /// plane's own status row while it is up, as every notice at a question is
-    /// ([`Self::notice_at_the_question`]), and there it is the last word when
-    /// the paste's own refusal was said first, the order fx writes them in.
+    /// `decision_prompt`. Said in the status line, the question's own row while
+    /// one is up (`status_note.showOn`, `app_input_runtime.zig:1041@1790ba8e6`),
+    /// or on the review plane's status row.
     fn ignored_behind_paste(&mut self) {
-        self.said_after_paste(PASTE_SUFFIX);
+        if self.alternate.is_some() {
+            self.said_after_paste(PASTE_SUFFIX);
+        } else {
+            self.note(notice::Notice::warning("", PASTE_SUFFIX));
+        }
     }
 
-    /// `text` under `input`, as [`Self::ignored_behind_paste`] says its own.
+    /// `text` under `input`: why keys are ignored now. In the document and not
+    /// in the status line, which would cut it.
     ///
     /// On the review plane it is given up whole when the screen is too short
     /// for all of it ([`super::approval_screen::ApprovalScreen::set_whole_status`]):
@@ -14238,6 +14347,7 @@ impl Shell {
             Pasted::Paths(text) => self.paste_paths(&text),
             Pasted::Refused(Refusal::Oversized) => self.over_budget(),
             Pasted::Refused(Refusal::Unnumbered) => {
+                self.paste_refused = true;
                 self.notice = Some(PASTE_UNNUMBERED);
                 self.render.request(Reason::Footer);
             }
@@ -16799,10 +16909,8 @@ impl CommandHandlers for Shell {
     /// report's own thread's ([`super::trace`]). Like `/copy`, it is answered
     /// at once mid-turn too, and the report says the turn was running.
     ///
-    /// **No `Preparing trace...` first.** Upstream writes that notice and
-    /// replaces it in place with the outcome; this document is append-only,
-    /// so the outcome is the one notice written, when it is known -- the
-    /// screen upstream ends on.
+    /// **No `Preparing trace…` first**, which upstream has in the status line
+    /// until the outcome takes its place.
     fn trace(&mut self) {
         let (status, facts) = self.work.trace_facts();
         let (timeline, mut network) = self.full.traced(TRACE_COLS, self.palette);
@@ -17458,7 +17566,8 @@ impl Shell {
             self.model = change.name.clone();
             self.settings = settings;
             self.fast_bound = true;
-            let line = switched(change.next_turn, &self.model, &self.settings);
+            let entry = self.catalog_row(&self.model);
+            let line = switched(change.next_turn, &self.model, &self.settings, entry);
             self.announce(notice::Notice::neutral("", line));
             self.render.request(Reason::Footer);
         }
@@ -17607,8 +17716,9 @@ impl Shell {
         }
     }
 
-    /// Answers a changed setting in the status line for a few seconds, in place
-    /// of what it says now, and nowhere else ([`super::status_note`]).
+    /// Says a changed setting, or what became of the input, in the status line
+    /// for a few seconds, in place of what it says now, and nowhere else
+    /// ([`super::status_note`]).
     fn note(&mut self, notice: notice::Notice) {
         self.status_note = Some(super::status_note::StatusNote::of(&notice));
         self.render.request(Reason::Footer);
@@ -17760,7 +17870,7 @@ impl Shell {
             Some(provider)
         };
         if self.provider_work_busy() {
-            self.write_notice(&notice::Notice::neutral("provider", PROVIDER_BUSY));
+            self.note(notice::Notice::neutral("", PROVIDER_BUSY));
             return;
         }
         match provider {
@@ -18299,6 +18409,12 @@ impl Shell {
         self
     }
 
+    /// What the status line's note says.
+    #[cfg(test)]
+    pub(crate) fn status_noted(&self) -> Option<&str> {
+        self.status_note.as_ref().map(|note| note.text())
+    }
+
     /// Whether the markdown presenter holds `text` in the line it has not
     /// seen the end of, which [`Self::close_answer`] would write.
     #[cfg(test)]
@@ -18468,6 +18584,10 @@ impl Shell {
         self.fork_prompt_held = None;
         self.history.leave();
         self.recalled_slash = false;
+        // Escape closes a list until the text changes, whatever the change
+        // (`dismissInlinePicker`, `picker_state.zig:333-339@1790ba8e6`).
+        self.dismissed.forget();
+        self.provider_dismissed = false;
         self.edited(delta);
     }
 
@@ -22228,11 +22348,14 @@ mod tests {
     /// fx v0.0.16's warning for input behind a paste's end marker, spelled
     /// out here rather than read from the code under test
     /// (`input_paste_runtime.zig:190-196@481104fd`).
-    fn ignored_behind_the_paste() -> notice::Notice {
-        notice::Notice::warning(
-            "input",
-            "Input that arrived right after the paste was ignored.",
-        )
+    const IGNORED_BEHIND_THE_PASTE: &str = "Input that arrived right after the paste was ignored.";
+
+    /// That warning is what the status line says, and the document says
+    /// nothing.
+    #[track_caller]
+    fn warned_of_input_behind_the_paste(shell: &mut Fixture) {
+        assert_eq!(shell.document(), Vec::<String>::new());
+        assert_eq!(noted(shell).as_deref(), Some(IGNORED_BEHIND_THE_PASTE));
     }
 
     #[test]
@@ -22251,11 +22374,7 @@ mod tests {
             shell.sent.try_recv().is_err(),
             "the Enter behind the end marker sent a prompt"
         );
-        assert_eq!(
-            shell.document(),
-            said(ignored_behind_the_paste()),
-            "the ignored input was not said in fx's words"
-        );
+        warned_of_input_behind_the_paste(&mut shell);
 
         // `:9399-9418`: a second end marker and a slash command behind an
         // empty paste -- all of it is the paste's suffix, none of it a
@@ -22263,7 +22382,7 @@ mod tests {
         shell.route_bytes(b"\x1b[200~\x1b[201~/version\r\x1b[201~");
         assert_eq!(shell.editor.text(), "priornew");
         assert!(shell.sent.try_recv().is_err(), "a pasted /version ran");
-        assert_eq!(shell.document(), said(ignored_behind_the_paste()));
+        warned_of_input_behind_the_paste(&mut shell);
 
         shell.route_bytes(&[0x0d]);
         assert!(
@@ -22289,7 +22408,7 @@ mod tests {
             shell.sent.try_recv().is_err(),
             "the second read's Enter sent"
         );
-        assert_eq!(shell.document(), said(ignored_behind_the_paste()));
+        warned_of_input_behind_the_paste(&mut shell);
         shell.end_delivery_at(Instant::now() + super::super::input::Decoder::PASTE_QUIET);
 
         // The same bytes in two deliveries with the input quiet between them
@@ -22336,7 +22455,7 @@ mod tests {
             "priornew",
             "the bytes after the gap were typed"
         );
-        assert_eq!(shell.document(), said(ignored_behind_the_paste()));
+        warned_of_input_behind_the_paste(&mut shell);
     }
 
     /// xfx's own sentence for input that keeps arriving inside a paste's
@@ -22390,7 +22509,7 @@ mod tests {
         shell.end_delivery();
         assert!(shell.sent.try_recv().is_err());
         assert_eq!(shell.editor.text(), "onetwo\n/version\n");
-        assert_eq!(shell.document(), said(ignored_behind_the_paste()));
+        warned_of_input_behind_the_paste(&mut shell);
     }
 
     #[test]
@@ -22418,7 +22537,7 @@ mod tests {
             "priornew",
             "the second paste was typed"
         );
-        assert_eq!(shell.document(), said(ignored_behind_the_paste()));
+        warned_of_input_behind_the_paste(&mut shell);
     }
 
     #[test]
@@ -22446,9 +22565,8 @@ mod tests {
         // Then the input stops: no more is said, and a key is a key again.
         shell.end_delivery_at(at + tick);
         shell.end_delivery_at(at + tick + super::super::input::Decoder::PASTE_QUIET);
-        let mut both = said(ignored_behind_the_paste());
-        both.extend(said(still_ignored_after_the_paste()));
-        assert_eq!(shell.document(), both);
+        assert_eq!(noted(&mut shell).as_deref(), Some(IGNORED_BEHIND_THE_PASTE));
+        assert_eq!(shell.document(), said(still_ignored_after_the_paste()));
         assert_eq!(shell.editor.text(), "priornew", "a dropped byte was typed");
         shell.route_bytes(b"z");
         assert_eq!(
@@ -22510,7 +22628,8 @@ mod tests {
         // stream's last fifth of a second, said at the first check a second
         // after that, once it had stopped; and the key typed after the pause,
         // which was dropped too. Every one in the words of the open paste.
-        let mut said_so = said(ignored_behind_the_paste());
+        assert_eq!(noted(&mut shell).as_deref(), Some(IGNORED_BEHIND_THE_PASTE));
+        let mut said_so = Vec::new();
         for _ in 0..3 {
             said_so.extend(said(still_ignored_while_a_paste_is_open()));
         }
@@ -22557,7 +22676,8 @@ mod tests {
             !shell.decoder.quarantined(),
             "the pause after the broken marker"
         );
-        let mut said_so = said(ignored_behind_the_paste());
+        assert_eq!(noted(&mut shell).as_deref(), Some(IGNORED_BEHIND_THE_PASTE));
+        let mut said_so = Vec::new();
         said_so.extend(said(still_ignored_while_a_sequence_is_open()));
         said_so.extend(said(still_ignored_after_the_paste()));
         assert_eq!(shell.document(), said_so);
@@ -22603,7 +22723,8 @@ mod tests {
             shell.decoder.quarantined(),
             "a pause released a continued marker"
         );
-        let mut said_so = said(ignored_behind_the_paste());
+        assert_eq!(noted(&mut shell).as_deref(), Some(IGNORED_BEHIND_THE_PASTE));
+        let mut said_so = Vec::new();
         said_so.extend(said(still_ignored_while_a_sequence_is_open()));
         assert_eq!(
             shell.document(),
@@ -22661,19 +22782,21 @@ mod tests {
             shell.decoder.quarantined(),
             "a pause released a held marker"
         );
-        let mut said_so = said(ignored_behind_the_paste());
+        assert_eq!(noted(&mut shell).as_deref(), Some(IGNORED_BEHIND_THE_PASTE));
+        let mut said_so = Vec::new();
         said_so.extend(said(still_ignored_after_the_paste()));
         said_so.extend(said(still_ignored_while_a_sequence_is_open()));
         assert_eq!(shell.document(), said_so);
     }
 
     #[test]
-    fn a_paste_past_the_budget_with_input_behind_it_says_the_limit_then_the_ignored_input() {
-        // fx v0.0.16 finishes the paste first -- an overflowed capture is the
+    fn a_paste_past_the_budget_with_input_behind_it_says_that_it_was_not_taken() {
+        // fx finishes the paste first -- an overflowed capture is the
         // input-limit refusal (`input_paste_runtime.zig:189,210-235@481104fd`,
         // `paste_framing.zig:427-443`) -- and warns about the input behind it
-        // after (`:190-196`): two notices, in that order, and still nothing
-        // applied and nothing sent.
+        // after (`:190-196`), over the refusal in the one place both have. The
+        // person has to know that their text was not taken, so that is what
+        // stays. Nothing applied, nothing sent.
         let mut shell = shell(24, 80);
         let typed = "x".repeat(500_000);
         assert!(
@@ -22694,9 +22817,15 @@ mod tests {
             shell.sent.try_recv().is_err(),
             "the Enter behind the marker sent"
         );
-        let mut both = said(notice::Notice::error("input", INPUT_LIMIT));
-        both.extend(said(ignored_behind_the_paste()));
-        assert_eq!(shell.document(), both);
+        assert_eq!(noted(&mut shell).as_deref(), Some(INPUT_LIMIT));
+        assert!(shell.document().is_empty());
+
+        // The next one goes in, and what was typed behind it is said.
+        shell.clear_composer();
+        shell.settle_input(Instant::now() + Duration::from_secs(5));
+        shell.route_bytes(b"\x1b[200~new\x1b[201~\r");
+        assert_eq!(shell.editor.text(), "new");
+        warned_of_input_behind_the_paste(&mut shell);
     }
 
     #[test]
@@ -22877,7 +23006,7 @@ mod tests {
         shell.route_bytes(block.as_bytes());
         shell.route_bytes(b"\x1b[201~");
         let draft = shell.editor.text().len();
-        let said_it = shell.document();
+        let said_it = noted(&mut shell);
 
         shell.route_bytes(&[0x0d]);
         let TurnWork::Submit(prompt) = shell.picks_up() else {
@@ -22890,8 +23019,8 @@ mod tests {
         );
         assert_eq!(draft, typed.len(), "the refused paste changed the draft");
         assert_eq!(
-            said_it,
-            said(notice::Notice::error("input", INPUT_LIMIT)),
+            said_it.as_deref(),
+            Some(INPUT_LIMIT),
             "the paste was dropped without a word"
         );
     }
@@ -23950,11 +24079,7 @@ mod tests {
             "a draft worth keeping",
             "a paste that did not fit took the draft with it"
         );
-        assert_eq!(
-            shell.document(),
-            said(notice::Notice::error("input", INPUT_LIMIT)),
-            "a paste larger than the budget vanished without a word"
-        );
+        assert_eq!(noted(&mut shell).as_deref(), Some(INPUT_LIMIT));
         // Each paste begins a run of its own, so a second one is said again
         // (`fx-approvals-amend-limit-40x120-refused-again`).
         shell.route_bytes(b"\x1b[200~");
@@ -23962,10 +24087,7 @@ mod tests {
             shell.route_bytes(&chunk);
         }
         shell.route_bytes(b"\x1b[201~");
-        assert_eq!(
-            shell.document(),
-            said(notice::Notice::error("input", INPUT_LIMIT))
-        );
+        assert_eq!(noted(&mut shell).as_deref(), Some(INPUT_LIMIT));
     }
 
     #[test]
@@ -23984,21 +24106,12 @@ mod tests {
         };
         assert!(shell.editor.insert_entity(&summary, block).is_some());
         shell.route_bytes(b"ab");
-        assert_eq!(
-            shell.document(),
-            said(notice::Notice::error("input", INPUT_LIMIT))
-        );
+        assert_eq!(noted(&mut shell).as_deref(), Some(INPUT_LIMIT));
         shell.route_bytes(b"c");
-        assert!(
-            shell.document().is_empty(),
-            "a refusal was said twice in one run"
-        );
+        assert_eq!(noted(&mut shell), None, "said twice in one run");
         shell.route_bytes(b"\x7f");
         shell.route_bytes(b"de");
-        assert_eq!(
-            shell.document(),
-            said(notice::Notice::error("input", INPUT_LIMIT))
-        );
+        assert_eq!(noted(&mut shell).as_deref(), Some(INPUT_LIMIT));
     }
 
     // -----------------------------------------------------------------------
@@ -28504,7 +28617,7 @@ mod tests {
             None,
             "the Enter behind the end marker answered"
         );
-        assert_eq!(fixture.document(), said(ignored_behind_the_paste()));
+        warned_of_input_behind_the_paste(&mut fixture);
 
         // An Enter of its own takes the answer with the paste in it.
         fixture.route_bytes(&[0x0d]);
@@ -28535,7 +28648,7 @@ mod tests {
             "{}",
             fixture.marked()
         );
-        assert_eq!(fixture.document(), said(ignored_behind_the_paste()));
+        warned_of_input_behind_the_paste(&mut fixture);
     }
 
     #[test]
@@ -31920,24 +32033,38 @@ mod tests {
         (written[0].clone(), report)
     }
 
-    /// What `/trace` says once its report is written, on a `rows` by `cols`
-    /// screen: copied on macOS, where the fake `osascript` took it, and saved
-    /// everywhere else.
-    ///
-    /// Laid out by a fresh shell of the same size rather than assumed to be
-    /// one row: a saved report's sentence names its path, which is as long as
-    /// the temporary directory makes it, so whether it wraps -- and where --
-    /// is the transcript's to say ([`a_notice_naming_a_path_wraps_where_upstreams_does`]
-    /// is the case about that).
-    fn traced(rows: u16, cols: u16, path: &std::path::Path) -> Vec<String> {
-        let done = if cfg!(target_os = "macos") {
-            crate::trace::Disposition::Copied(path.to_path_buf())
-        } else {
-            crate::trace::Disposition::Saved(path.to_path_buf())
+    /// Waits for `/trace` to say how it went, and checks it: the note, and the
+    /// file's line in the document when the clipboard does not hold it. On
+    /// macOS the fake `osascript` takes it unless it was told to fail;
+    /// everywhere else nothing is tried.
+    #[track_caller]
+    fn trace_settled(shell: &mut Fixture, dir: &std::path::Path, taken: bool) {
+        let deadline = Instant::now() + START_PATIENCE;
+        let mut document = Vec::new();
+        let said = loop {
+            shell.settle_band(Instant::now());
+            document.extend(shell.document());
+            if let Some(said) = noted(shell) {
+                break said;
+            }
+            assert!(Instant::now() < deadline, "/trace never said how it went");
+            std::thread::sleep(std::time::Duration::from_millis(5));
         };
-        let mut reference = shell(rows, cols);
-        reference.announce(notice::Notice::neutral("", done.sentence()));
-        reference.document()
+        let (path, _) = the_report(dir);
+        let done = match (cfg!(target_os = "macos"), taken) {
+            (true, true) => crate::trace::Disposition::Copied(path),
+            (true, false) => crate::trace::Disposition::CopyFailed(path),
+            (false, _) => crate::trace::Disposition::Saved(path),
+        };
+        assert_eq!(Some(said.as_str()), done.note());
+        let named = done.uncopied().map_or_else(Vec::new, |path| {
+            let (rows, cols) = shell.screen;
+            let mut reference = self::shell(rows, cols);
+            let line = format!("Trace saved at {}.", path.display());
+            reference.announce(notice::Notice::neutral("", line));
+            reference.document()
+        });
+        assert_eq!(document, named);
     }
 
     #[test]
@@ -31970,9 +32097,8 @@ mod tests {
         let _ = shell.document();
 
         shell.route_bytes(b"/trace\r");
-        let document = copy_settled(&mut shell);
+        trace_settled(&mut shell, dir.path(), true);
         let (path, report) = the_report(dir.path());
-        assert_eq!(document, traced(40, 120, &path));
         assert!(
             path.file_name()
                 .and_then(|name| name.to_str())
@@ -32024,7 +32150,7 @@ mod tests {
         shell.work.give_back();
         let _ = shell.document();
         shell.route_bytes(b"/trace\r");
-        let _ = copy_settled(&mut shell);
+        trace_settled(&mut shell, dir.path(), true);
         let (_, report) = the_report(dir.path());
         assert!(
             report.contains("deploy it with PASSWORD=[redacted]"),
@@ -32034,29 +32160,64 @@ mod tests {
     }
 
     #[test]
-    fn trace_that_the_clipboard_refused_says_where_the_file_is_as_an_error() {
-        // `format_trace_notice`'s `copy_failed` (`app_commands.zig:85`) on
-        // macOS, where a file copy was tried; everywhere else nothing is tried
-        // and the report is `saved`, as upstream's e2e splits it
-        // (`tui-command-permissions.test.ts:1722-1726`).
+    fn trace_that_the_clipboard_refused_says_where_the_file_is_in_the_document() {
+        // `tracePathLine` (`app_commands.zig:166-176@1790ba8e6`): the status
+        // line says that the copy failed, and goes; the path stays.
         let tool = crate::clipboard::fake::FakeTool::keeping();
         tool.fail();
         let dir = tempfile::tempdir().expect("a report directory");
-        // Wide enough that the sentence and the path it names are one row.
         let mut shell = shell(24, 250);
         shell.traces = Traces::new(tool.clipboard(), dir.path().to_path_buf());
         shell.route_bytes(b"/trace\r");
-        let document = copy_settled(&mut shell);
-        let (path, _) = the_report(dir.path());
-        let expected = if cfg!(target_os = "macos") {
-            said(notice::Notice::error(
-                "",
-                crate::trace::Disposition::CopyFailed(path).sentence(),
-            ))
-        } else {
-            traced(24, 250, &path)
-        };
-        assert_eq!(document, expected);
+        trace_settled(&mut shell, dir.path(), false);
+    }
+
+    #[test]
+    fn a_failure_is_said_as_a_person_reads_it_and_under_no_topic() {
+        for (failure, said) in [
+            (
+                "request failed: ContextCapacityExceeded",
+                "Request failed: context capacity exceeded",
+            ),
+            (
+                "request failed: image exceeds the 20 MiB limit (ImageTooLarge)",
+                "Request failed: image exceeds the 20 MiB limit (ImageTooLarge)",
+            ),
+            (
+                "xfx: the Gateway returned HTTP 400: Synthetic bad request",
+                "The Gateway returned HTTP 400: Synthetic bad request",
+            ),
+            (
+                crate::image::CAPABILITY_UNKNOWN,
+                crate::image::CAPABILITY_UNKNOWN,
+            ),
+            ("", ""),
+        ] {
+            let mut shell = shell(24, 200);
+            turn_running(&mut shell, b"ask\r");
+            let _ = shell.document();
+            shell.apply(UiEvent::TurnEnded {
+                failure: Some(failure.to_string()),
+            });
+            assert_eq!(
+                shell.released(),
+                self::said(notice::Notice::error("", said)),
+                "{failure:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_launch_with_no_home_says_that_the_session_is_not_saved() {
+        let mut shell = shell(24, 140);
+        shell.not_saved();
+        assert_eq!(shell.document(), Vec::<String>::new());
+        shell.unsaved = true;
+        shell.not_saved();
+        assert_eq!(
+            shell.document(),
+            said(notice::Notice::warning("session", NOT_SAVED))
+        );
     }
 
     #[test]
@@ -32125,9 +32286,8 @@ mod tests {
         shell.route_bytes(b"first\r");
         let _ = shell.document();
         shell.route_bytes(b"/trace\r");
-        let document = copy_settled(&mut shell);
-        let (path, report) = the_report(dir.path());
-        assert_eq!(document, traced(24, 80, &path));
+        trace_settled(&mut shell, dir.path(), true);
+        let (_, report) = the_report(dir.path());
         assert!(
             report.contains(
                 "- report captured an active turn; the session log may end mid-turn \
@@ -34929,6 +35089,35 @@ mod tests {
     }
 
     #[test]
+    fn an_address_in_a_notice_is_underlined_as_an_answers_is() {
+        // `allowlist2 after-reset` and `p5-mcp-discover-http-modern show`: the
+        // quote that follows without a blank is part of it, as in an answer.
+        let mut transcript = Transcript::new(120);
+        queue_notice(
+            &mut transcript,
+            &notice::Notice::neutral("mcp", "at \"https://e.x/*\" now\n  http://e.x/mcp."),
+        );
+        let mut rows = String::new();
+        while transcript
+            .emit_front(PALETTE, |append| {
+                rows.push_str(&append.rows.join("\n"));
+                super::super::transcript::Landed::<std::convert::Infallible>::All
+            })
+            .is_some()
+        {}
+        let underlined: Vec<&str> = rows
+            .split("\u{1b}[4m")
+            .skip(1)
+            .filter_map(|rest| rest.split('\u{1b}').next())
+            .collect();
+        assert_eq!(
+            underlined,
+            ["https://e.x/*\"", "http://e.x/mcp"],
+            "{rows:?}"
+        );
+    }
+
+    #[test]
     fn stats_is_upstreams_five_counters_as_they_stand_before_it_is_written() {
         // `fx-stats-40x120-after.txt`: one neutral row, upstream's five keys in
         // upstream's order.
@@ -35442,12 +35631,16 @@ mod tests {
         let mut shell = shell(24, 240);
         let mut replay = replay(Some("first question alpha"), Vec::new());
         replay.model_replaced = true;
+        replay.moved = Some("/a no longer exists".to_string());
         shell.apply(UiEvent::Resumed(replay));
         let mut expected = said(notice::Notice::neutral(
             "session resumed",
             "first question alpha",
         ));
         expected.extend(said(notice::Notice::warning("model", MODEL_NOT_RESTORED)));
+        // And that its folder is gone, with fx's mark for it
+        // (`writeLaunchFolderGone`, `app_session_runtime.zig:2389@1790ba8e6`).
+        expected.extend(["i session: /a no longer exists".to_string(), String::new()]);
         assert_eq!(shell.document(), expected);
         // An ordinary resume says nothing of it.
         let mut quiet = self::shell(24, 240);
@@ -38870,15 +39063,15 @@ mod tests {
             "{}",
             shell.hint()
         );
-        // The effort is the session's: a model that does not list it hides it
-        // on the footer and keeps it for the next one that does.
+        // The effort is the session's: a model that does not list it runs at
+        // its default, and the next one that does has it again.
         shell.shell.use_model("fake/model-a");
         let _ = change(&mut shell);
         assert_eq!(
             shell.document(),
             said(notice::Notice::neutral(
                 "",
-                "Switched to fake/model-a (effort: xhigh, speed: normal)"
+                "Switched to fake/model-a (effort: default, speed: normal)"
             ))
         );
         assert!(
@@ -41567,7 +41760,7 @@ mod tests {
                 "",
                 "\u{25aa} Cancelled c.txt \u{b7} What can xfx do differently?",
                 "",
-                "\u{2717} system: the turn was cancelled",
+                "\u{2717} The turn was cancelled",
                 "",
             ]
         );
@@ -41812,7 +42005,7 @@ mod tests {
             vec![
                 "  part of an answer",
                 "",
-                "\u{2717} system: the turn was cancelled",
+                "\u{2717} The turn was cancelled",
                 ""
             ]
         );
@@ -42210,28 +42403,35 @@ mod tests {
     }
 
     #[test]
-    fn a_dismissal_survives_query_growth_until_the_draft_stops_being_a_command() {
-        let mut shell = shell(24, 80);
-        shell.route_bytes(b"/he");
-        shell.route_bytes(&[0x1b]);
-        shell.settle_input(Instant::now() + Decoder::ESC_TIMEOUT);
-        assert_eq!(shell.geometry.panel, 0);
-
-        shell.route_bytes(b"l");
-        assert_eq!(
-            shell.geometry.panel, 0,
-            "the menu came back on the next letter of the word it was dismissed for"
-        );
-        assert_eq!(shell.editor.text(), "/hel");
-
-        // The word goes, and the dismissal with it.
-        shell.route_bytes(&[0x15]);
-        assert!(shell.editor.is_empty());
-        shell.route_bytes(b"/h");
-        assert!(
-            shell.geometry.panel > 0,
-            "a new slash word inherited the old one's dismissal"
-        );
+    fn escape_closes_a_list_until_the_text_changes_whatever_the_change() {
+        // `Esc hides a picker list until the next edit, whatever the edit`
+        // (`picker_state.zig:1026-1066@1790ba8e6`): a caret move is no edit; a
+        // letter, a letter taken away and a blank are. One draft for each kind
+        // of list a line of commands has.
+        for (draft, more) in [
+            (&b"/he"[..], &b"l"[..]),
+            (b"/hel", b"\x7f"),
+            (b"  /he", b"l"),
+            (b"/provider ", b"ll"),
+            (b"/pro", b"vider "),
+            (b"/statusline ", b"\x7f"),
+            (b"/stat", b"usline "),
+        ] {
+            let what = String::from_utf8_lossy(draft).into_owned();
+            let mut shell = shell(24, 80);
+            shell.route_bytes(draft);
+            assert!(shell.geometry.panel > 0, "{what:?} opened no list");
+            shell.route_bytes(&[0x1b]);
+            shell.settle_input(Instant::now() + Decoder::ESC_TIMEOUT);
+            assert_eq!(shell.geometry.panel, 0, "{what:?}: Escape left it up");
+            shell.route_bytes(b"\x1b[D\x1b[C");
+            assert_eq!(shell.geometry.panel, 0, "{what:?}: a caret move opened it");
+            shell.route_bytes(more);
+            assert!(
+                shell.geometry.panel > 0,
+                "{what:?}: an edit did not open it"
+            );
+        }
     }
 
     #[test]
@@ -42265,97 +42465,6 @@ mod tests {
         said.route_bytes(b"say /he");
         assert!(said.picker.is_none());
         assert_eq!(said.geometry.panel, 0);
-    }
-
-    #[test]
-    fn a_dismissal_lasts_while_the_draft_still_begins_with_a_slash() {
-        // `suppressionAfterEdit` keeps a dismissal while the kind is `.slash`
-        // (`picker_state.zig:520-532@481104fd`), and the kind is a draft whose
-        // first byte past the blanks is `/` (`:293-294`): a space after the
-        // word, and the word back, is not a new menu
-        // (`fx-p5-slash-leading-ws-40x120-esc-space-back`); nor are blanks
-        // before it (`-spaces-esc-grow`).
-        let mut plain = shell(24, 80);
-        plain.route_bytes(b"/he");
-        plain.route_bytes(&[0x1b]);
-        plain.settle_input(Instant::now() + Decoder::ESC_TIMEOUT);
-        assert_eq!(plain.geometry.panel, 0);
-        plain.route_bytes(b" ");
-        plain.route_bytes(&[0x7f]);
-        assert_eq!(plain.editor.text(), "/he");
-        assert_eq!(plain.geometry.panel, 0, "the menu came back after a space");
-
-        let mut spaced = shell(24, 80);
-        spaced.route_bytes(b"  /he");
-        assert!(spaced.geometry.panel > 0);
-        spaced.route_bytes(&[0x1b]);
-        spaced.settle_input(Instant::now() + Decoder::ESC_TIMEOUT);
-        spaced.route_bytes(b"l");
-        assert_eq!(spaced.editor.text(), "  /hel");
-        assert_eq!(spaced.geometry.panel, 0, "the menu came back on a letter");
-        // Upstream's `/provider ` line is the `.provider` kind, not `.slash`
-        // (`:287-289`): a dismissal made over `/pro` is forgotten once the
-        // draft is that line, and the menu is back for `/provider` again.
-        let mut provider = shell(24, 80);
-        provider.route_bytes(b"/pro");
-        assert!(provider.geometry.panel > 0);
-        provider.route_bytes(&[0x1b]);
-        provider.settle_input(Instant::now() + Decoder::ESC_TIMEOUT);
-        provider.route_bytes(b"vid");
-        assert_eq!(provider.geometry.panel, 0, "the menu came back on a letter");
-        provider.route_bytes(b"er x");
-        provider.route_bytes(&[0x7f, 0x7f]);
-        assert_eq!(provider.editor.text(), "/provider");
-        assert!(
-            provider.picker.is_some(),
-            "a dismissal outlived the `/provider ` line"
-        );
-    }
-
-    #[test]
-    fn a_dismissal_lasts_across_a_mcp_line_whose_kind_is_still_slash() {
-        // `rawFilePickerQuery` refuses a `/mcp` line
-        // (`picker_state.zig:279-285@481104fd`), so `/mcp x` is the `.slash`
-        // kind (`:293-294`) and a dismissal made over `/mc` lasts across it
-        // (`suppressionAfterEdit`, `:520-532`): back at `/mcp`, no menu.
-        let mut shell = shell(24, 80);
-        shell.route_bytes(b"/mc");
-        assert!(shell.picker.is_some());
-        shell.route_bytes(&[0x1b]);
-        shell.settle_input(Instant::now() + Decoder::ESC_TIMEOUT);
-        shell.route_bytes(b"p x");
-        assert_eq!(shell.editor.text(), "/mcp x");
-        shell.route_bytes(&[0x7f, 0x7f]);
-        assert_eq!(shell.editor.text(), "/mcp");
-        assert!(
-            shell.picker.is_none(),
-            "a dismissal made over `/mc` was forgotten at `/mcp x`"
-        );
-        // A draft that stops beginning with `/` forgets it.
-        shell.route_bytes(&[0x15]);
-        shell.route_bytes(b"/mc");
-        assert!(shell.picker.is_some());
-    }
-
-    #[test]
-    fn a_dismissed_slash_line_shows_no_ghost_while_it_is_still_one() {
-        // The ghost asks for the `.slash` kind and an unsuppressed query
-        // (`visibleInlineSlashCompletion`, `input_completion_runtime.zig:653-661`;
-        // `activeInlineSlashQuery`, `picker_state.zig:274-277@481104fd`), and
-        // `/he x /ve` is still that kind (`:293-294`): the dismissal made over
-        // `/he` hides the ghost of `/ve` after it.
-        let mut shell = shell(24, 80);
-        shell.route_bytes(b"/he");
-        shell.route_bytes(&[0x1b]);
-        shell.settle_input(Instant::now() + Decoder::ESC_TIMEOUT);
-        shell.route_bytes(b" x /ve");
-        assert_eq!(shell.editor.text(), "/he x /ve");
-        assert!(shell.ghost().is_none(), "the ghost outlived the dismissal");
-        // A draft that does not begin with `/` is another kind: the ghost is
-        // back.
-        shell.route_bytes(&[0x15]);
-        shell.route_bytes(b"say /ve");
-        assert!(shell.ghost().is_some());
     }
 
     #[test]
@@ -45191,7 +45300,7 @@ mod tests {
     }
 
     #[test]
-    fn escape_closes_the_list_until_the_caret_leaves_the_word() {
+    fn escape_closes_the_file_list_until_the_next_edit() {
         let (_workspace, mut shell) = in_ws2(24, 80);
         shell.route_bytes(b"@sch");
         listed(&mut shell);
@@ -45203,13 +45312,6 @@ mod tests {
         assert_eq!(shell.editor.text(), "@sch");
         assert_eq!(shell.hint(), IDLE_HINT);
         shell.route_bytes(b"e");
-        assert!(
-            shell.file_picker.is_none(),
-            "the next letter of the word opened it again"
-        );
-        // A new `@` word is a new trigger.
-        shell.route_bytes(&[0x15]);
-        shell.route_bytes(b"@");
         assert!(shell.file_picker.is_some());
     }
 
@@ -46468,9 +46570,8 @@ mod tests {
 
     #[test]
     fn c_j_under_the_full_transcript_over_the_provider_column_is_a_new_line() {
-        // `provider-ctrlo cj`: the line is still the column's, and its
-        // argument -- a new line -- matches no provider (fx's `no matching
-        // providers`).
+        // `provider-ctrlo cj`: the line is still the column's, and a new line
+        // is no word that filters it.
         let mut shell = provider_column_second_row();
         shell.route_bytes(&[0x0a]);
         assert_eq!(
@@ -46484,8 +46585,8 @@ mod tests {
                 .provider_picker
                 .as_ref()
                 .and_then(ProviderPicker::chosen),
-            None,
-            "a provider matched the new line"
+            Some(ProviderId::Gateway),
+            "the new line hid the providers"
         );
         assert!(shell.full.is_open(), "C-j closed the transcript");
         assert!(shell.sent.try_recv().is_err(), "C-j sent the line");
@@ -46778,9 +46879,9 @@ mod tests {
         listed(&mut shell);
         shell.dismiss_picker();
         assert!(shell.file_picker.is_none());
-        // Dismissed, not dropped: the same word does not bring it back.
+        // Dismissed, as Escape dismisses it: the next letter brings it back.
         shell.route_bytes(b"s");
-        assert!(shell.file_picker.is_none());
+        assert!(shell.file_picker.is_some());
     }
 
     // -----------------------------------------------------------------------
@@ -49071,8 +49172,9 @@ mod tests {
             ),
         ] {
             shell.route_bytes(format!("/allowlist {line}\r").as_bytes());
+            let shown: Vec<String> = shell.document().iter().map(|r| visible_text(r)).collect();
             assert_eq!(
-                shell.document(),
+                shown,
                 said(notice::Notice::neutral("allowlist", body)),
                 "{line:?}"
             );
@@ -49343,56 +49445,6 @@ mod tests {
     }
 
     #[test]
-    fn one_dismissal_closes_the_slash_menu_and_every_argument_list_for_the_line() {
-        // fx's one `.slash` kind (`visibleInlinePickerKind`,
-        // `input_completion_runtime.zig:142-169`; `suppressionAfterEdit`,
-        // `picker_state.zig:520-532`): Escape over an argument list lasts
-        // while the draft is a slash line -- back to the bare name, where the
-        // slash menu stays closed, and on to another command's list.
-        let (mut shell, runtime, _home) = mcp_args_shell();
-        shell.route_bytes(b"/mcp ");
-        assert_eq!(menu(&shell).len(), 6);
-        escape(&mut shell);
-        shell.route_bytes(&[0x7f]);
-        assert_eq!(shell.editor.text(), "/mcp");
-        assert!(shell.picker.is_none(), "the slash menu came back");
-        assert!(menu(&shell).is_empty());
-        shell.route_bytes(&[0x15]);
-        shell.route_bytes(b"/sound ");
-        assert_eq!(menu(&shell).len(), 6);
-        escape(&mut shell);
-        shell.route_bytes(&[0x7f, 0x7f]);
-        assert!(shell.picker.is_none(), "the slash menu came back");
-        shell.route_bytes(b"d ");
-        assert!(menu(&shell).is_empty(), "the list came back");
-        // A dismissal of the slash menu holds over the list the name grows into,
-        // `/mcp `'s servers included.
-        shell.route_bytes(&[0x15]);
-        shell.route_bytes(b"/stat");
-        assert!(shell.picker.is_some());
-        escape(&mut shell);
-        shell.route_bytes(b"usline ");
-        assert!(
-            menu(&shell).is_empty(),
-            "the list opened under the dismissal"
-        );
-        shell.route_bytes(&[0x15]);
-        shell.route_bytes(b"/mc");
-        assert!(shell.picker.is_some());
-        escape(&mut shell);
-        shell.route_bytes(b"p ");
-        assert!(
-            menu(&shell).is_empty(),
-            "/mcp's list opened under the dismissal"
-        );
-        // An empty draft ends the line, and the dismissal with it.
-        shell.route_bytes(&[0x15]);
-        shell.route_bytes(b"/statusline ");
-        assert_eq!(menu(&shell).len(), 6);
-        runtime.shutdown();
-    }
-
-    #[test]
     fn the_prefix_typed_with_its_space_keeps_its_spelling_and_its_column() {
         // Typed rather than run, `/Provider ` stays as it is and the column
         // sits under its argument, column 12. A session with no credential has
@@ -49498,10 +49550,9 @@ mod tests {
     }
 
     #[test]
-    fn escape_closes_the_column_until_the_draft_stops_being_its() {
+    fn escape_closes_the_column_until_the_next_edit() {
         // `fx-provider-40x120-esc` and `arg-esc`: the text stays and the band
-        // gives the rows back; editing the argument does not bring the column
-        // back, and leaving the command does forget the dismissal.
+        // gives the rows back.
         let mut shell = shell(40, 120);
         shell.route_bytes(b"/provider ");
         escape(&mut shell);
@@ -49509,9 +49560,6 @@ mod tests {
         assert!(shell.provider_picker.is_none());
         assert_eq!(shell.geometry.panel, 0);
         shell.route_bytes(b"ll");
-        assert!(shell.provider_picker.is_none(), "an edit reopened it");
-        shell.route_bytes(&[0x15]);
-        shell.route_bytes(b"/provider ");
         assert!(shell.provider_picker.is_some(), "the dismissal outlived it");
     }
 
@@ -49566,9 +49614,7 @@ mod tests {
         shell.route_bytes(b"/provider\r");
         assert!(shell.provider_picker.is_none(), "the column opened");
         assert!(shell.editor.is_empty(), "the composer was reseeded");
-        let busy = "» provider: Provider switching is unavailable until active and \
-                    queued work finishes.";
-        assert_eq!(shell.document(), vec![busy.to_string(), String::new()]);
+        assert_eq!(noted(&mut shell).as_deref(), Some(PROVIDER_BUSY));
 
         shell.route_bytes(b"/provider llmux");
         assert!(shell.provider_picker.is_some());
@@ -49577,7 +49623,8 @@ mod tests {
         assert_eq!(shell.editor.text(), "/provider llmux", "the text was lost");
         assert!(shell.provider_picker.is_some());
         assert!(shell.sent.try_recv().is_err(), "a switch was queued");
-        assert_eq!(shell.document(), vec![busy.to_string(), String::new()]);
+        assert_eq!(noted(&mut shell).as_deref(), Some(PROVIDER_BUSY));
+        assert_eq!(shell.document(), Vec::<String>::new());
     }
 
     #[test]
@@ -49594,10 +49641,7 @@ mod tests {
             shell.provider_picker.is_none(),
             "a waiting prompt let it open"
         );
-        assert!(shell
-            .document()
-            .iter()
-            .any(|row| row.starts_with("» provider: Provider switching is unavailable")));
+        assert_eq!(noted(&mut shell).as_deref(), Some(PROVIDER_BUSY));
 
         // The turn starts and ends: nothing is running or waiting any more.
         shell.start_turn();
@@ -49634,10 +49678,7 @@ mod tests {
             );
             shell.route_bytes(b"\x1b[B\r");
             assert_eq!(shell.picks_up(), TurnWork::Setup(ProviderId::Llmux));
-            assert!(!shell
-                .document()
-                .iter()
-                .any(|row| row.contains("Provider switching is unavailable")));
+            assert_ne!(noted(&mut shell).as_deref(), Some(PROVIDER_BUSY));
         }
     }
 
@@ -51842,13 +51883,11 @@ mod tests {
         }
         shell.decide(Input::Action(Action::PasteEnd), Instant::now());
 
+        assert_eq!(shell.document(), Vec::<String>::new());
         assert_eq!(
-            shell.document(),
-            said(notice::Notice::error(
-                "input",
-                super::super::approval_amendment::INPUT_LIMIT
-            )),
-            "the refusal was not said in the document"
+            noted(&mut shell).as_deref(),
+            Some(super::super::approval_amendment::INPUT_LIMIT),
+            "the refusal was not said beside the keys"
         );
         assert!(
             band(&shell).contains("keep this"),
@@ -51943,7 +51982,7 @@ mod tests {
             None,
             "the Enter behind the end marker answered"
         );
-        assert_eq!(shell.document(), said(ignored_behind_the_paste()));
+        warned_of_input_behind_the_paste(&mut shell);
 
         // An Enter of its own answers, with the paste in the draft.
         delivered(&mut shell);
@@ -51970,7 +52009,7 @@ mod tests {
         shell.route_bytes(b"\x1b[200~\x1b[201~1\r");
         assert_eq!(shell.controlled(), None, "a `1` behind the marker answered");
         assert!(shell.panel.is_some(), "the question went away");
-        assert_eq!(shell.document(), said(ignored_behind_the_paste()));
+        warned_of_input_behind_the_paste(&mut shell);
     }
 
     #[test]
@@ -52055,7 +52094,7 @@ mod tests {
             "the keys after the gap answered the question"
         );
         assert!(shell.panel.is_some(), "the question went away");
-        assert_eq!(shell.document(), said(ignored_behind_the_paste()));
+        warned_of_input_behind_the_paste(&mut shell);
     }
 
     #[test]
@@ -52077,7 +52116,7 @@ mod tests {
         shell.end_delivery();
         assert_eq!(shell.controlled(), None, "the paste answered the question");
         assert!(shell.panel.is_some(), "the question went away");
-        assert_eq!(shell.document(), said(ignored_behind_the_paste()));
+        warned_of_input_behind_the_paste(&mut shell);
         assert_eq!(
             shell.editor.text(),
             "",
@@ -52124,12 +52163,12 @@ mod tests {
     }
 
     #[test]
-    fn an_oversized_paste_at_a_draft_with_input_behind_it_says_the_limit_then_the_ignored_input() {
+    fn an_oversized_paste_at_a_draft_with_input_behind_it_says_that_it_was_not_taken() {
         // fx v0.0.16 finishes the paste before it warns
         // (`input_paste_runtime.zig:189-196@481104fd`), and an overflowed
-        // capture's finish is its limit refusal (`:210-235`), so the limit's
-        // sentence comes first and the warning after -- and nothing is
-        // applied or answered either way.
+        // capture's finish is its limit refusal (`:210-235`), so its warning
+        // covers the refusal. Here the refusal stays, and nothing is applied
+        // or answered.
         let mut shell = shell(24, 80);
         asking(&mut shell);
         shell.route_bytes(b"\tkeep");
@@ -52141,12 +52180,11 @@ mod tests {
         bytes.extend(b"\x1b[201~\r");
 
         shell.route_bytes(&bytes);
-        let mut both = said(notice::Notice::error(
-            "input",
-            super::super::approval_amendment::INPUT_LIMIT,
-        ));
-        both.extend(said(ignored_behind_the_paste()));
-        assert_eq!(shell.document(), both);
+        assert_eq!(
+            noted(&mut shell).as_deref(),
+            Some(super::super::approval_amendment::INPUT_LIMIT)
+        );
+        assert!(shell.document().is_empty());
         assert_eq!(
             shell.controlled(),
             None,
@@ -52402,11 +52440,12 @@ mod tests {
         let t0 = Instant::now();
         let mut notices: Vec<(Instant, String)> = Vec::new();
         let mut take = |shell: &mut Fixture, at: Instant| {
-            let said: Vec<String> = shell
+            let mut said: Vec<String> = shell
                 .document()
                 .into_iter()
                 .filter(|row| row.starts_with("! input: "))
                 .collect();
+            said.extend(noted(shell));
             assert!(said.len() <= 1, "one turn said {said:?}");
             notices.extend(said.into_iter().map(|row| (at, row)));
         };
@@ -52435,8 +52474,7 @@ mod tests {
             notices.len() >= 4,
             "too few said to mean anything: {notices:?}"
         );
-        let warning = format!("! input: {PASTE_SUFFIX}");
-        assert_eq!(notices[0].1, warning, "fx's warning is said first");
+        assert_eq!(notices[0].1, PASTE_SUFFIX, "fx's warning is said first");
         for (_, row) in &notices[1..] {
             assert!(
                 QUARANTINE_SENTENCES
@@ -52875,10 +52913,10 @@ mod tests {
     }
 
     #[test]
-    fn an_oversized_paste_with_input_behind_it_on_the_review_plane_ends_on_the_warning() {
+    fn an_oversized_paste_with_input_behind_it_on_the_review_plane_says_it_was_not_taken() {
         // fx writes two notices here, the limit's and then the warning
         // (`input_paste_runtime.zig:189-196@481104fd`); the plane has one
-        // status row, so it shows the later one. Nothing of the paste reaches
+        // status row, and the refusal keeps it. Nothing of the paste reaches
         // the draft, nothing is answered, and nothing is said behind the
         // plane.
         let mut shell = shell(40, 100);
@@ -52898,12 +52936,12 @@ mod tests {
         shell.route_bytes(&bytes);
         let painted = unwrapped(&shell.screen_rows());
         assert!(
-            painted.contains("Input that arrived right after the paste was ignored."),
+            painted.contains(super::super::approval_amendment::INPUT_LIMIT),
             "{painted:?}"
         );
         assert!(
-            !painted.contains(super::super::approval_amendment::INPUT_LIMIT),
-            "the limit's sentence is the plane's last word: {painted:?}"
+            !painted.contains("Input that arrived right after the paste was ignored."),
+            "the warning covered the refusal: {painted:?}"
         );
         assert!(
             painted.contains("keep") && !painted.contains("xxxxxxxxxx"),
@@ -56061,10 +56099,7 @@ mod tests {
         shell.route_bytes(b"draft");
         found_text(&shell, Ask::ImageOrText, &"x".repeat(MAX_PASTE_BYTES));
         shell.settle_band(Instant::now());
-        assert_eq!(
-            shell.document(),
-            said(notice::Notice::error("input", INPUT_LIMIT))
-        );
+        assert_eq!(noted(&mut shell).as_deref(), Some(INPUT_LIMIT));
         assert_eq!(shell.editor.text(), "draft");
     }
 
@@ -58117,21 +58152,31 @@ mod tests {
         escape(&mut shell);
         assert!(shell.hint().ends_with("xhigh"), "{}", shell.hint());
 
-        // A model with no levels and the default in force: the value alone,
-        // and Right changes nothing.
-        shell.model = "fake/model-a".to_string();
-        shell.settings.effort = Effort::Auto;
-        let _ = shell.document();
-        while shell.controlled().is_some() {}
-        shell.route_bytes(b"/settings\r");
-        down(&mut shell, 6);
-        assert_eq!(
-            settings_text(&shell)[8],
-            "  Reasoning effort         default"
-        );
-        shell.route_bytes(RIGHT);
-        assert!(shell.document().is_empty());
-        assert_eq!(shell.controlled(), None);
+        // A model with no levels: the default alone, whatever was saved for
+        // another, and Right changes nothing.
+        for saved in [Effort::Auto, Effort::Named("xhigh".to_string())] {
+            shell.model = "fake/model-a".to_string();
+            shell.settings.effort = saved.clone();
+            let _ = shell.document();
+            while shell.controlled().is_some() {}
+            shell.route_bytes(b"/settings\r");
+            down(&mut shell, 6);
+            assert_eq!(
+                settings_text(&shell)[8],
+                "  Reasoning effort         default"
+            );
+            shell.route_bytes(RIGHT);
+            assert!(shell.document().is_empty());
+            assert_eq!(shell.controlled(), None);
+            assert_eq!(shell.settings.effort, saved);
+            escape(&mut shell);
+            // And the line that says a switch says the level it runs at.
+            let entry = shell.catalog_row("fake/model-a");
+            assert_eq!(
+                switched(false, "fake/model-a", &shell.settings, entry),
+                "Switched to fake/model-a (effort: default, speed: normal)"
+            );
+        }
     }
 
     #[test]
@@ -58278,17 +58323,18 @@ mod tests {
         shell.route_bytes(b"\r");
         assert!(shell.settings_menu.is_some(), "the settings menu closed");
         assert!(shell.model_menu.is_some(), "no list under the row");
-        assert_eq!(shell.editor.text(), "model used", "the search was taken");
+        assert_eq!(shell.editor.text(), "", "the models are searched for that");
         assert_eq!(
             shell.controlled(),
             Some(TurnControl::Catalog(CatalogAsk::TOLD))
         );
         assert!(shell.document().is_empty());
-        // Waiting for the catalog: one dim line, four columns in.
+        // Waiting for the catalog: one dim line, four columns in, and under it
+        // the settings of an empty search.
         assert_eq!(
-            settings_text(&shell)[2..],
+            settings_text(&shell)[2..4],
             [
-                format!("  Model    {}", shell.model),
+                format!("  Model                    {}", shell.model),
                 "    Loading models\u{2026}".to_string(),
             ]
         );
@@ -58305,41 +58351,27 @@ mod tests {
             provider: ProviderId::Gateway,
             entries: harness_rows(),
         });
+        let under = |name: &str| format!("{}{name}", " ".repeat(27));
         assert_eq!(
-            settings_text(&shell)[2..],
+            settings_text(&shell)[2..7],
             [
-                format!("  Model    {}", shell.model),
-                "           openai/gpt-6-astra".to_string(),
-                "           anthropic/claude-opus-5".to_string(),
-                "           fake/model-a".to_string(),
-                "           xai/grok-4.7".to_string(),
+                format!("  Model                    {}", shell.model),
+                under("openai/gpt-6-astra"),
+                under("anthropic/claude-opus-5"),
+                under("fake/model-a"),
+                under("xai/grok-4.7"),
             ]
         );
         let (bright, dim, reset) = (PALETTE.subtitle(), PALETTE.dim(), PALETTE.reset());
-        assert_eq!(
-            menu(&shell)[3],
-            format!("           {bright}openai/gpt-6-astra{reset}")
-        );
-        assert_eq!(
-            menu(&shell)[4],
-            format!("           {dim}anthropic/claude-opus-5{reset}")
-        );
-        assert_eq!(
-            shell.geometry.panel, 7,
-            "the band did not grow for the list"
-        );
+        let under = |colour: &str, name: &str| under(&format!("{colour}{name}{reset}"));
+        assert_eq!(menu(&shell)[3], under(bright, "openai/gpt-6-astra"));
+        assert_eq!(menu(&shell)[4], under(dim, "anthropic/claude-opus-5"));
 
         // The arrows are the list's, and wrap.
         shell.route_bytes(b"\x1b[B\x1b[B");
-        assert_eq!(
-            menu(&shell)[5],
-            format!("           {bright}fake/model-a{reset}")
-        );
+        assert_eq!(menu(&shell)[5], under(bright, "fake/model-a"));
         shell.route_bytes(b"\x1b[A\x1b[A\x1b[A");
-        assert_eq!(
-            menu(&shell)[6],
-            format!("           {bright}xai/grok-4.7{reset}")
-        );
+        assert_eq!(menu(&shell)[6], under(bright, "xai/grok-4.7"));
         // Right is nothing; Left uses the marked model, as a picker does, and
         // closes the list with the settings menu still up.
         shell.route_bytes(RIGHT);
@@ -58359,10 +58391,8 @@ mod tests {
                 "Switched to xai/grok-4.7 (effort: default, speed: normal)"
             ))
         );
-        assert_eq!(
-            settings_text(&shell)[2..],
-            ["  Model    xai/grok-4.7".to_string()]
-        );
+        let model = "  Model                    xai/grok-4.7".to_string();
+        assert!(settings_text(&shell).contains(&model));
 
         // Right opens it too, and Tab is its provider tab's, as in `/model`
         // (`fx-settings-model-list-40x120-tab` v0.0.21).
@@ -58415,9 +58445,11 @@ mod tests {
     }
 
     #[test]
-    fn the_model_list_searches_the_composer_from_its_first_edit() {
-        // `syncCatalogMenus` (`app_input_runtime.zig:2922-2928`): an edit is
-        // the settings menu's search and the list's.
+    fn the_open_model_list_has_the_search_and_gives_it_back() {
+        // `openSettingsModelList`, `closeSettingsModelList`
+        // (`app_input_runtime.zig:4270-4292@1790ba8e6`): with the models open
+        // the composer searches them alone, and the settings are those of an
+        // empty search, the mark on Model.
         let root = tempfile::tempdir().expect("a root");
         let mut shell = with_settings(root.path());
         shell.apply(UiEvent::CatalogLoaded {
@@ -58425,47 +58457,42 @@ mod tests {
             provider: ProviderId::Gateway,
             entries: harness_rows(),
         });
-        shell.route_bytes(b"mod");
-        shell.route_bytes(b"\r");
-        assert_eq!(settings_text(&shell)[3].trim(), "openai/gpt-6-astra");
-        // `model` finds the effort and speed rows too (their descriptions name
-        // the model), so the value column is past `Reasoning effort`.
-        shell.route_bytes(b"el");
+        let settings = |shell: &Fixture| {
+            let rows = settings_text(shell);
+            rows.iter().filter(|row| row.contains("  off")).count()
+        };
+        shell.route_bytes(b"used\r");
+        assert_eq!(shell.editor.text(), "");
+        let under = settings(&shell);
+        assert!(under > 0, "the search still narrowed the settings");
+        shell.route_bytes(b"zzz");
         assert_eq!(
-            settings_text(&shell)[2..],
-            [
-                format!("  Model               {}", shell.model),
-                "                      fake/model-a".to_string(),
-                "  Reasoning effort    default".to_string(),
-                "  Fast mode           off".to_string(),
-                "  Ultrafast mode      off".to_string(),
-            ]
+            settings_text(&shell)[3],
+            "    No models found",
+            "{:?}",
+            settings_text(&shell)
         );
-
-        // A search the Model row matches and no model does: one dim line, and
-        // nothing listed is nothing to use.
-        let mut none = with_settings(root.path());
-        none.apply(UiEvent::CatalogLoaded {
-            due: CatalogDue::at(catalog_now() + crate::provider::model::REFRESH_INTERVAL),
-            provider: ProviderId::Gateway,
-            entries: harness_rows(),
-        });
-        none.route_bytes(b"used");
-        none.route_bytes(b"\r");
-        assert_eq!(settings_text(&none).len(), 7, "{:?}", settings_text(&none));
-        none.route_bytes(b" ");
         assert_eq!(
-            settings_text(&none)[2..],
-            [
-                format!("  Model    {}", none.model),
-                "    No models found".to_string(),
-            ]
+            settings(&shell),
+            under,
+            "the models' search hid the settings"
         );
-        none.route_bytes(LEFT);
-        assert!(none.model_menu.is_some());
-        // The menu's own ask for the catalog, and no change.
-        assert!(std::iter::from_fn(|| none.controlled())
+        // Nothing listed is nothing to use.
+        shell.route_bytes(LEFT);
+        assert!(shell.model_menu.is_some());
+        assert!(std::iter::from_fn(|| shell.controlled())
             .all(|asked| matches!(asked, TurnControl::Catalog(_))));
+        // One that is found is used, and the settings are searched again.
+        shell.route_bytes(&[0x15]);
+        shell.route_bytes(b"opus-5\r");
+        assert_eq!(shell.model, "anthropic/claude-opus-5");
+        assert!(shell.model_menu.is_none());
+        assert_eq!(shell.editor.text(), "");
+        let marked = shell.settings_menu.as_ref().and_then(|menu| {
+            let snapshot = shell.settings_snapshot();
+            menu.selected(&snapshot)
+        });
+        assert_eq!(marked, Some(Setting::Model));
     }
 
     #[test]
@@ -60239,7 +60266,7 @@ mod tests {
     }
 
     #[test]
-    fn escape_dismisses_the_skill_ghost_until_the_word_stops_being_one() {
+    fn escape_dismisses_the_skill_ghost_until_the_next_edit() {
         // `app_input_runtime Escape dismisses an idle inline skill completion`.
         let mut shell = skilled();
         dollar_word_without_a_menu(&mut shell, "de");
@@ -60251,11 +60278,7 @@ mod tests {
             !shell.gestures.escape_armed(Instant::now()),
             "Escape armed the clear"
         );
-        // The same word, grown: still dismissed.
         shell.route_bytes(b"m");
-        assert!(shell.ghost().is_none());
-        // A word that stopped being one forgets it.
-        shell.route_bytes(b" \x7f");
         assert_eq!(shell.band_rows()[0], ghosted("explain $dem", "o"));
         // Escape on the `$` menu takes its word's ghost with it
         // (`cancelSkillsMenu`), and a `$` typed again forgets that.
@@ -60313,13 +60336,13 @@ mod tests {
             shell.picks_up(),
             TurnWork::Submit("explain /he".to_string())
         );
-        // Escape dismisses it, the draft kept; the next letter keeps it so.
+        // Escape dismisses it, the draft kept, until the next letter.
         shell.route_bytes(b"explain /he");
         escape(&mut shell);
         assert_eq!(shell.editor.text(), "explain /he");
         assert!(shell.ghost().is_none());
         shell.route_bytes(b"l");
-        assert!(shell.ghost().is_none());
+        assert_eq!(shell.band_rows()[0], ghosted("explain /hel", "p"));
         // A draft that is one slash word is the popup's and has no ghost.
         shell.clear_composer();
         shell.route_bytes(b"/he");
@@ -60711,26 +60734,6 @@ mod tests {
         shell.route_bytes(b"\r");
         assert_eq!(shell.editor.text(), "pointer ");
         assert_eq!(shell.editor.entities().skills().len(), 1);
-    }
-
-    #[test]
-    fn escape_over_the_skills_past_a_blank_lasts_while_the_line_is_a_slash_line() {
-        // One `.slash` kind (`visibleInlinePickerKind`,
-        // `input_completion_runtime.zig:133-169@481104fd`): `-git-log-esc`,
-        // `-git-log-esc-x`.
-        let mut shell = mixed();
-        shell.route_bytes(b"/git log");
-        assert!(shell.picker.is_some());
-        escape(&mut shell);
-        assert!(shell.picker.is_none());
-        shell.route_bytes(b" x");
-        assert!(shell.picker.is_none(), "the menu came back");
-        shell.route_bytes(&[0x7f, 0x7f]);
-        assert_eq!(shell.editor.text(), "/git log");
-        assert!(shell.picker.is_none(), "the menu came back");
-        shell.route_bytes(&[0x15]);
-        shell.route_bytes(b"/git log");
-        assert_eq!(slash_rows(&shell), ["release-notes"]);
     }
 
     // -----------------------------------------------------------------------
@@ -62788,7 +62791,7 @@ mod tests {
             assert_eq!(
                 (
                     wire,
-                    text.contains("system: the session log could not be written: disk full"),
+                    text.contains("The session log could not be written: disk full"),
                     text.matches("\u{25aa} Cancelled").count()
                 ),
                 (
@@ -64511,9 +64514,9 @@ mod tests {
     }
 
     /// `/trace` typed, its report written to `dir` through a fake clipboard,
-    /// and the shell left to settle until the record holds what it was
-    /// answered with: that sentence (on macOS the report is copied,
-    /// elsewhere saved and named), and the report.
+    /// and the shell left to settle until the status line says so: what the
+    /// record holds of it (nothing on macOS, where the report is copied, and
+    /// elsewhere the line that names it), and the report.
     ///
     /// `/trace` lays the record out at its own width, `TRACE_COLS`, through
     /// the same argument caches the screen uses (`FullTranscript::traced`).
@@ -64521,41 +64524,13 @@ mod tests {
         shell: &mut Fixture,
         tool: &crate::clipboard::fake::FakeTool,
         dir: &std::path::Path,
-    ) -> (String, String) {
-        // One word of the sentence, which a row break never splits: on Linux
-        // the sentence names the report's path and may wrap.
-        const SAID: &str = "redact";
-        // How many times the record says it. Laid out at the screen's width
-        // only while Ctrl-O is open, as every frame of it lays the record out
-        // anyway; with it closed the inline document is read instead, so
-        // nothing of the record is laid out before the report is.
-        let open = shell.full.is_open();
-        let said = |shell: &mut Fixture| {
-            if open {
-                shell
-                    .full
-                    .all_rows(shell.geometry.cols, shell.palette)
-                    .iter()
-                    .filter(|row| colourless(row).contains(SAID))
-                    .count()
-            } else {
-                shell
-                    .document()
-                    .iter()
-                    .filter(|row| row.contains(SAID))
-                    .count()
-            }
-        };
-        let before = if open { said(shell) } else { 0 };
-        if !open {
-            let _ = shell.document();
-        }
+    ) -> (Option<String>, String) {
         shell.traces = Traces::new(tool.clipboard(), dir.to_path_buf());
         shell.route_bytes(b"/trace\r");
         let deadline = Instant::now() + START_PATIENCE;
         loop {
             shell.settle_band(Instant::now());
-            if said(shell) > before {
+            if noted(shell).is_some() {
                 break;
             }
             assert!(
@@ -64565,12 +64540,9 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         let (path, report) = the_report(dir);
-        let done = if cfg!(target_os = "macos") {
-            crate::trace::Disposition::Copied(path)
-        } else {
-            crate::trace::Disposition::Saved(path)
-        };
-        (done.sentence(), report)
+        let named =
+            (!cfg!(target_os = "macos")).then(|| format!("Trace saved at {}.", path.display()));
+        (named, report)
     }
 
     /// The record rows of the screen the shell shows now (the footer under
@@ -64619,7 +64591,7 @@ mod tests {
             report.lines().filter(|line| line.contains(&token)).count() == 2,
             "on the call's line and on the argument's row, at the report's width: {report}"
         );
-        traced.push(sentence);
+        traced.extend(sentence);
         live.route_bytes(b"\x0f");
         let opened = shown_and_whole(&live);
         assert!(
@@ -64658,7 +64630,7 @@ mod tests {
         // columns' rows its entries were laid out with, and a theme switch
         // lays them out again at 120, from the argument's own text.
         let (sentence, _) = a_trace(&mut live, &tool, dirs[1].path());
-        traced.push(sentence);
+        traced.extend(sentence);
         let after_trace = shown_and_whole(&live);
         assert!(
             after_trace
@@ -64691,7 +64663,7 @@ mod tests {
         // every member out again at 120 from its own text, not the report's
         // 200 columns.
         let (sentence, _) = a_trace(&mut live, &tool, dirs[2].path());
-        traced.push(sentence);
+        traced.extend(sentence);
         assert_eq!(
             shown_and_whole(&live),
             fresh_arguments(120, PALETTE, &traced, false),

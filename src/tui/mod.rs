@@ -641,6 +641,7 @@ fn open(
         None => {
             shell.welcome();
             shell.session_assembled();
+            shell.not_saved();
         }
     }
     shell.keep_drafts_in(config.profile_dir.as_deref());

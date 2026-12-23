@@ -16,6 +16,11 @@ snap list
 key Escape
 wait 0.3
 key C-u
+# Every verb below has a screen of its own, so that a longer answer on one side
+# moves nothing of the next.
+type /clear
+key Enter
+wait 0.7
 type /mcp show fixture
 key Enter
 wait 4
@@ -27,59 +32,103 @@ wait 4
 # `remote` has failed, and count the two from then on.
 until shown 2 MCP need attention · /mcp
 snap show-fixture
+type /clear
+key Enter
+wait 0.7
 type /mcp show remote
 key Enter
-wait 4
+# The answer comes when the server has refused, not a count of seconds after.
+until shown it refused or never answered
+wait 1
 snap show-remote
+type /clear
+key Enter
+wait 0.7
 type /mcp show proj
 key Enter
 wait 3
 snap show-proj
+type /clear
+key Enter
+wait 0.7
 type /mcp login fixture
 key Enter
 wait 2
 snap login-stdio
+type /clear
+key Enter
+wait 0.7
 type /mcp login remote
 key Enter
 wait 5
 snap login-remote
+type /clear
+key Enter
+wait 0.7
 type /mcp auth remote
 key Enter
 wait 5
 snap auth-remote
+type /clear
+key Enter
+wait 0.7
 type /mcp logout remote
 key Enter
 wait 2
 snap logout-remote
+type /clear
+key Enter
+wait 0.7
 type /mcp add two -- @BUN@ @SCENARIOS@/p5-mcp-stdio.ts
 key Enter
 wait 4
 snap add-new-syntax
+type /clear
+key Enter
+wait 0.7
 type /mcp add three @BUN@ @SCENARIOS@/p5-mcp-stdio.ts
 key Enter
 wait 4
 snap add-old-syntax
+type /clear
+key Enter
+wait 0.7
 type /mcp add --transport http web http://127.0.0.1:9/web
 key Enter
 wait 3
 snap add-old-http
+type /clear
+key Enter
+wait 0.7
 type /mcp add web2 http://127.0.0.1:9/web2
 key Enter
 wait 3
 snap add-new-http
+type /clear
+key Enter
+wait 0.7
 type /mcp add bad.name http://127.0.0.1:9/x
 key Enter
 wait 2
 snap add-badname
 home after-add
+type /clear
+key Enter
+wait 0.7
 type /mcp approve proj
 key Enter
 wait 4
 snap approve
+type /clear
+key Enter
+wait 0.7
 type /mcp trust approve proj
 key Enter
 wait 4
 snap trust-approve
+type /clear
+key Enter
+wait 0.7
 type /mcp list
 key Enter
 wait 2
@@ -87,42 +136,72 @@ snap list-after
 key Escape
 wait 0.3
 key C-u
+type /clear
+key Enter
+wait 0.7
 type /mcp reject proj
 key Enter
 wait 3
 snap reject
+type /clear
+key Enter
+wait 0.7
 type /mcp remove two
 key Enter
 wait 3
 snap remove-two
+type /clear
+key Enter
+wait 0.7
 type /mcp remove three
 key Enter
 wait 3
 snap remove-three
+type /clear
+key Enter
+wait 0.7
 type /mcp remove web
 key Enter
 wait 3
 snap remove-web
+type /clear
+key Enter
+wait 0.7
 type /mcp remove web2
 key Enter
 wait 3
 snap remove-web2
+type /clear
+key Enter
+wait 0.7
 type /mcp resource list fixture
 key Enter
 wait 2
 snap resource-list
+type /clear
+key Enter
+wait 0.7
 type /mcp prompt list fixture
 key Enter
 wait 2
 snap prompt-list
+type /clear
+key Enter
+wait 0.7
 type /mcp show
 key Enter
 wait 1
 snap show-bare
+type /clear
+key Enter
+wait 0.7
 type /mcp 
 wait 1.5
 snap complete-args
 key C-u
+type /clear
+key Enter
+wait 0.7
 type /mcp show 
 wait 1.5
 snap complete-show

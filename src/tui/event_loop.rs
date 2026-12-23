@@ -11356,6 +11356,39 @@ mod tests {
     }
 
     #[test]
+    fn a_blank_row_stands_under_the_card_when_the_answer_waits_for_its_table() {
+        // `fulltranscript-response-split`, `table`: the paragraph before the
+        // table is whole in the first piece and the table is not. On a screen
+        // with room, and on one the document fills.
+        for before in [1, 60] {
+            let mut streamed = Streamed::new(24, 80);
+            for line in 0..before {
+                streamed.stream(&format!("line {line}\n\n"), usize::MAX);
+            }
+            streamed.shell.apply(UiEvent::TurnEnded { failure: None });
+            streamed.frame();
+            streamed.shell.route_bytes(b"the table\r");
+            streamed.frame();
+            streamed.shell.start_turn();
+            streamed.frame();
+            let head = "| name | size |\n|---|---|\n| alpha | 1 |\n";
+            streamed.stream(&format!("Before the table.\n\n{head}"), usize::MAX);
+            streamed.stream("| beta | 2 |\n", usize::MAX);
+            streamed.stream("\nAfter the table.\n", usize::MAX);
+            streamed.shell.apply(UiEvent::TurnEnded { failure: None });
+            streamed.frame();
+            let screen = streamed.screen();
+            let card = screen.iter().position(|row| row.ends_with("the table"));
+            let card = card.expect("the card");
+            assert_eq!(
+                screen[card + 1..card + 4],
+                ["", "  Before the table.", ""],
+                "after {before} lines: {screen:#?}"
+            );
+        }
+    }
+
+    #[test]
     fn a_stream_never_moves_the_composer_up_nor_shows_a_mark() {
         // What a reader would see as a flicker: a row that comes and goes
         // while its mark decides what it is, or a mark shown until its partner
@@ -13219,7 +13252,7 @@ mod tests {
         // only once a band has painted.
         let mut shell = shell_of(40, 120);
         shell.with_document_rows(2);
-        shell.route_bytes(b"\x1b[200~UNPAINTED-ONE\nUNPAINTED-TWO\x1b[201~\r");
+        shell.route_bytes(b"/unknown\r");
         let mut band = Band::new();
         let mut failures = FrameFailures::default();
         let mut out = screen();
@@ -13243,7 +13276,7 @@ mod tests {
         assert!(broken.is_none(), "the screen refused: {broken:?}");
         let written = String::from_utf8_lossy(&out.written).into_owned();
         assert!(
-            !written.contains("\u{1b}[?2026h") && !written.contains("UNPAINTED"),
+            !written.contains("\u{1b}[?2026h") && !written.contains("Unknown command"),
             "an exit before the band painted wrote a frame: {written:?}"
         );
     }
@@ -21086,15 +21119,9 @@ mod tests {
             shell._work.try_recv().is_err(),
             "the Enter more than 32 reads behind the end marker submitted the draft"
         );
-        let said = shell
-            .take_pending()
-            .into_iter()
-            .flat_map(|append| append.rows)
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(
-            said.contains("Input that arrived right after the paste was ignored."),
-            "{said:?}"
+        assert_eq!(
+            shell.status_noted(),
+            Some("Input that arrived right after the paste was ignored.")
         );
 
         // An Enter of its own, once the input has been quiet, sends the draft.
@@ -22129,18 +22156,11 @@ mod tests {
             "the bytes after the gap were typed"
         );
         // Said once, as the same bytes in one delivery are.
-        let said = shell
-            .take_pending()
-            .into_iter()
-            .flat_map(|append| append.rows)
-            .collect::<Vec<_>>();
         assert_eq!(
-            said.iter()
-                .filter(|row| row.contains("Input that arrived right after the paste was ignored."))
-                .count(),
-            1,
-            "{said:?}"
+            shell.status_noted(),
+            Some("Input that arrived right after the paste was ignored.")
         );
+        assert!(shell.take_pending().is_empty(), "said in the document too");
 
         // An idle turn finds nothing, and so does one a quiet period later:
         // the quarantine is over, and an Enter is a key again.
@@ -22280,15 +22300,9 @@ mod tests {
             at: std::cell::Cell::new(0),
         };
         assert_eq!(stream.turn(&mut shell), READ_BURSTS * BURST_BYTES);
-        let said = shell
-            .take_pending()
-            .into_iter()
-            .flat_map(|append| append.rows)
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(
-            said.contains("Input that arrived right after the paste was ignored."),
-            "the cap said nothing: {said:?}"
+        assert_eq!(
+            shell.status_noted(),
+            Some("Input that arrived right after the paste was ignored.")
         );
         assert_eq!(composer(&shell), format!("{COMPOSER_MARKER} priornew"));
         assert!(shell._work.try_recv().is_err(), "a turn was started");

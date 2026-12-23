@@ -17,10 +17,11 @@ key Escape
 wait 0.5
 snap menu-esc
 key C-u
-type /mcp help
+# Every answer has a screen of its own: fx's usage is two lines longer (`/mcp
+# call`, left out of 1.0) and would move every screen after it.
+type /clear
 key Enter
-wait 1.5
-snap help
+wait 0.7
 type /mcp list
 key Enter
 wait 1.5
@@ -28,69 +29,124 @@ snap list
 key Escape
 wait 0.3
 key C-u
+type /clear
+key Enter
+wait 0.7
 type /mcp path
 key Enter
 wait 1
 snap path
+type /clear
+key Enter
+wait 0.7
 type /mcp reload
 key Enter
 wait 2
 snap reload
+type /clear
+key Enter
+wait 0.7
 type /mcp auth nope
 key Enter
 wait 1
 snap auth-nope
+type /clear
+key Enter
+wait 0.7
 type /mcp trust
 key Enter
 wait 1
 snap trust-bare
+type /clear
+key Enter
+wait 0.7
 type /mcp resource list nope
 key Enter
 wait 1
 snap resource-nope
+type /clear
+key Enter
+wait 0.7
 type /mcp prompt
 key Enter
 wait 1
 snap prompt-bare
+type /clear
+key Enter
+wait 0.7
 type /mcp show nope
 key Enter
 wait 2
 snap show-nope
+type /clear
+key Enter
+wait 0.7
 type /mcp login nope
 key Enter
 wait 1
 snap login-nope
+type /clear
+key Enter
+wait 0.7
 type /mcp logout nope
 key Enter
 wait 1
 snap logout-nope
+type /clear
+key Enter
+wait 0.7
 type /mcp remove nope
 key Enter
 wait 1
 snap remove-nope
+type /clear
+key Enter
+wait 0.7
 type /mcp approve
 key Enter
 wait 1
 snap approve-bare
+type /clear
+key Enter
+wait 0.7
 type /mcp reject nope
 key Enter
 wait 1
 snap reject-nope
+type /clear
+key Enter
+wait 0.7
 type /mcp add
 key Enter
 wait 1
 snap add-bare
+type /clear
+key Enter
+wait 0.7
 type /mcp add -h
 key Enter
 wait 1
 snap add-help
+type /clear
+key Enter
+wait 0.7
 type /mcp list --connect
 key Enter
 wait 1
 snap list-connect
+type /clear
+key Enter
+wait 0.7
 type /mcp bogus
 key Enter
 wait 1
 snap bogus
 snapfull end
 home end
+type /clear
+key Enter
+wait 0.7
+type /mcp help
+key Enter
+wait 1.5
+snap help

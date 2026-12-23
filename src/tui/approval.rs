@@ -1698,7 +1698,7 @@ mod tests {
                 String::new(),
                 "  Would you like to run the following command?".to_string(),
                 String::new(),
-                "  $ # terminal.exec shell=/bin/bash cwd=.".to_string(),
+                "  $ # runs in /bin/bash".to_string(),
                 "    echo hi > out.txt && cat out.txt".to_string(),
                 String::new(),
                 "  ❯ 1. Yes".to_string(),

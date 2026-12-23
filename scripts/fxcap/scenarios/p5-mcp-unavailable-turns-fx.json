@@ -1,0 +1,4 @@
+[
+ {"tool": {"id": "call_search", "name": "toolbox", "input": {"search": "weather forecast"}}},
+ {"chunks": ["none."]}
+]

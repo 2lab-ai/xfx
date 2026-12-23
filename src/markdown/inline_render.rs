@@ -1482,6 +1482,13 @@ fn parse_bare_url(
     })
 }
 
+/// The next bare address in `text`, by the rule an answer's links are found.
+pub(crate) fn next_bare_url(text: &str) -> Option<std::ops::Range<usize>> {
+    text.match_indices("http").find_map(|(start, _)| {
+        parse_bare_url(text.as_bytes(), start, false).map(|link| start..link.end)
+    })
+}
+
 fn malformed_inline_link_candidate_end(text: &[u8], start: usize) -> Option<usize> {
     if start >= text.len() || text[start] != b'[' {
         return None;

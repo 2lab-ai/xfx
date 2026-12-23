@@ -1139,11 +1139,12 @@ fn read_only_store(config: &RuntimeConfig) -> Option<SessionStore> {
 }
 
 /// Why a store command did nothing: there is no home to find the store in.
-/// Upstream's words, `fx <kind>: HOME is not set`, with this product's name
-/// (`writeLookupFailure`, `src/core/cli/cli_surface.zig:2923-2927@481104fd`).
-const HOME_NOT_SET: &str = "HOME is not set";
+/// Upstream's words with this product's name (`no_home_dir_reason`,
+/// `src/core/shared/io.zig:1381@1790ba8e6`): a relative `HOME` is set, and is
+/// none.
+pub(crate) const HOME_NOT_SET: &str = "HOME is not set to an absolute path";
 
-/// `xfx <kind>: HOME is not set` on stderr, and the rejected exit.
+/// `xfx <kind>: ` and why, on stderr, and the rejected exit.
 fn refuse_without_home(stderr: &mut dyn Write, kind: &str) -> Result<ExitCode, AppError> {
     writeln!(stderr, "xfx {kind}: {HOME_NOT_SET}")?;
     Ok(ExitCode::from(REJECTED_EXIT_CODE))

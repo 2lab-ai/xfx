@@ -19,7 +19,7 @@
    "name": "terminal",
    "input": {
     "action": "exec",
-    "command": "echo hi > out.txt"
+    "command": "echo hi > out.txt", "yield_time_ms": 30000
    }
   }
  },

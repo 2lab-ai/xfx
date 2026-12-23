@@ -1155,6 +1155,10 @@ def parse_args(argv):
     for k in ("fx", "xfx", "scenarios", "tmp", "ledger"):
         if getattr(args, k):
             setattr(args, k, os.path.abspath(getattr(args, k)))
+    # A temporary folder behind a link (macOS's /tmp) has two names: fx says a
+    # file's own and xfx the one it was given, so each would name the same file
+    # otherwise. The folder's own name is given to both.
+    args.tmp = os.path.realpath(args.tmp)
     return args
 
 

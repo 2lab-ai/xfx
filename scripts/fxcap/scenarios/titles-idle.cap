@@ -22,7 +22,7 @@ title answered
 type /trace
 wait 0.5
 key Enter
-wait 2
+until shown Trace copied to clipboard.
 snap trace
 reports report
 gwlog

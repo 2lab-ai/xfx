@@ -1650,7 +1650,10 @@ fn with_no_usable_home_the_session_runs_unsaved_and_writes_nothing() {
         on_screen(
             &session,
             size,
-            &["! history: durable prompt history unavailable"],
+            &[
+                "! session: Sessions are not saved: HOME is not set, so xfx has no folder to keep them in. This chat",
+                "! history: durable prompt history unavailable",
+            ],
             &[],
         );
         session.type_bytes(b"hello\r");
@@ -1791,8 +1794,8 @@ fn with_no_usable_home_an_attached_files_copy_never_lands_under_a_relative_tmpdi
 
 #[test]
 fn with_no_usable_home_a_resume_has_nothing_to_continue() {
-    // fx's launch, asked to resume with no store, prints `fx: HomeNotSet`
-    // and exits 1 (`p5-lifecycle-relhome-resume`); nothing is made.
+    // fx's launch, asked to resume with no store, prints `fx: home not set`
+    // and exits 1. xfx says it as `xfx sessions` does (`p5-lifecycle-relhome-resume`); nothing is made.
     let sandbox = Sandbox::new();
     std::fs::create_dir_all(sandbox.workspace.join("relative/home"))
         .expect("the folder a relative HOME names");
@@ -1810,7 +1813,9 @@ fn with_no_usable_home_a_resume_has_nothing_to_continue() {
     let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
     assert_eq!(session.wait_exit().code(), Some(1));
     assert!(
-        session.settled_text().contains("xfx: HomeNotSet"),
+        session
+            .settled_text()
+            .contains("xfx: HOME is not set to an absolute path"),
         "{}",
         session.text()
     );
@@ -4265,7 +4270,7 @@ fn a_paste_whose_end_marker_shares_a_read_with_enter_is_kept_and_submits_nothing
         &session,
         (40, 120),
         &[
-            "! input: Input that arrived right after the paste was ignored.",
+            "Input that arrived right after the paste was ignored.",
             "\u{2503} priornew",
         ],
         &["Paste was not applied"],
@@ -5087,7 +5092,7 @@ fn hostile_paste_types_nothing(pause: std::time::Duration, before: &[usize]) {
             (40, 120),
             &[
                 "\u{2503} xz",
-                "! input: Input that arrived right after the paste was ignored.",
+                "Input that arrived right after the paste was ignored.",
             ],
             &["K0000"],
         );
@@ -5184,7 +5189,7 @@ fn an_enter_one_read_behind_a_paste_s_end_marker_is_behind_it_too() {
     on_screen(
         &session,
         (40, 120),
-        &["! input: Input that arrived right after the paste was ignored."],
+        &["Input that arrived right after the paste was ignored."],
         &[],
     );
     assert_eq!(
@@ -14256,7 +14261,7 @@ fn a_model_the_catalog_does_not_vouch_for_is_refused_before_any_request() {
         ),
         (
             catalog_tagging(&["tool-use"]),
-            "request failed: SubscriptionNativeImageUnavailable",
+            "This model takes no images, so the image was not sent.",
         ),
     ] {
         let gateway = FakeGateway::start(vec![support::fake_gateway::Reply::Sse(
@@ -14274,7 +14279,7 @@ fn a_model_the_catalog_does_not_vouch_for_is_refused_before_any_request() {
         session.type_bytes(b"/image shot.png\r");
         session.wait_for("attached image: shot.png");
         session.type_bytes(b" what is in this image?\r");
-        on_screen(&session, (40, 120), &["\u{2717} system:", refusal], &[]);
+        on_screen(&session, (40, 120), &[&format!("\u{2717} {refusal}")], &[]);
         assert_eq!(gateway.request_count(), 0, "{refusal}: a request was sent");
         // The catalog read at launch was what decided it, and the answer
         // stays on the screen.
@@ -15187,17 +15192,27 @@ fn trace_records_a_failed_compaction_and_the_one_after_it() {
     // runtime's thread, and `/trace` reads the record on the screen's: a
     // report taken in between is asked for again.
     let deadline = Instant::now() + WAIT;
-    let notice = if cfg!(target_os = "macos") {
-        "Trace copied to clipboard. Review and redact it before sharing."
-    } else {
-        "Trace saved at"
-    };
     let report = loop {
-        let taken = clipboard.reports().len();
+        let taken = clipboard.reports();
         session.type_bytes(b"/trace\r");
-        // Read once the notice says the report is whole.
-        session.wait_for_count(notice, taken + 1);
-        let path = clipboard.reports().pop().expect("a report");
+        // Read once the report is whole: it is on the clipboard then, or a line
+        // says where it is. The status line's own words are no sign of a second
+        // one, since it goes on saying them.
+        let path = loop {
+            let new = clipboard.reports().into_iter().find(|p| !taken.contains(p));
+            let whole = |path: &std::path::PathBuf| {
+                let name = path.file_name().and_then(|n| n.to_str()).expect("a name");
+                match clipboard.copied_file() {
+                    Some(copied) => copied.contains(name),
+                    None => session.text().matches("Trace saved at").count() > taken.len(),
+                }
+            };
+            if let Some(path) = new.filter(whole) {
+                break path;
+            }
+            assert!(Instant::now() < deadline, "no report");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
         let report = std::fs::read_to_string(&path).expect("the report");
         if report.contains("event=committed") {
             break report;
@@ -16310,7 +16325,7 @@ fn a_prompt_still_too_large_after_a_compaction_is_not_sent_and_ends_in_upstreams
     on_screen(
         &session,
         (40, 120),
-        &["\u{2717} system: request failed: ContextCapacityExceeded"],
+        &["\u{2717} Request failed: context capacity exceeded"],
         &["Compacting "],
     );
     // Only the first turn's request went; the first turn was compacted.
@@ -18135,13 +18150,14 @@ fn a_paste_with_enter_behind_its_marker_on_page_ten_of_twenty_is_kept_and_answer
         &session,
         (40, 120),
         &[
-            "! input: Input that arrived right after the paste was ignored.",
+            "Input that arrived right after the paste was ignored.",
             "3) keepnew",
             "Pick 10?",
-            "Question 10 of 20",
         ],
         &["Pick 11?", "Paste was not applied"],
     );
+    // The note has the row for its few seconds, then the row is the panel's.
+    on_screen(&session, (40, 120), &["Question 10 of 20"], &["Input that"]);
     assert_eq!(
         gateway.request_count(),
         1,

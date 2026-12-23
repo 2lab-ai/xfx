@@ -7,7 +7,9 @@
 # `@SCENARIOS@` (capture.sh writes both in), and xfx is given the same profile.
 fx: homefile .fx/mcp.json p5-mcp-wire-profile.json
 xfx: homefile .xfx/mcp.json p5-mcp-wire-profile.json
-gateway p5-mcp-turns.json
+# fx v0.0.21 reaches an MCP tool, and the search for one, through its `toolbox`.
+fx: gateway p5-mcp-turns-fx.json
+xfx: gateway p5-mcp-turns.json
 env MCPSTDIO_WIRE_LOG=@HOME@/p5-mcp-wire.ndjson
 fx: env FX_PERMISSION_MODE=full-access
 xfx: env XFX_PERMISSION_MODE=yolo

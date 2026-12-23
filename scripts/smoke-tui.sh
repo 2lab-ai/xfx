@@ -6376,11 +6376,11 @@ def scenario_7(run):
     fixture.stop()
 
 
-# What input behind a paste's end marker leaves in the document
-# (`src/tui/shell.rs`'s `PASTE_SUFFIX` under `input`, as a warning notice;
+# What input behind a paste's end marker leaves in the status line
+# (`src/tui/shell.rs`'s `PASTE_SUFFIX`, for eight seconds;
 # `tests/tui.rs`'s `a_paste_whose_end_marker_shares_a_read_with_enter_is_kept_and_submits_nothing`
 # reads the same row), spelled out as every needle here is.
-PASTE_IGNORED = "! input: Input that arrived right after the paste was ignored."
+PASTE_IGNORED = "Input that arrived right after the paste was ignored."
 
 
 # ---------------------------------------------------------------------------
