@@ -13414,7 +13414,7 @@ fn slash_copy_puts_the_reply_on_the_clipboard_as_the_model_wrote_it() {
     session.wait_for(READY);
 
     session.type_bytes(b"/copy\r");
-    session.wait_for("No assistant reply to copy.");
+    on_screen(&session, (24, 80), &["No assistant reply to copy."], &[]);
     assert_eq!(clipboard.copied(), None, "a copy ran with nothing to copy");
 
     session.type_bytes(b"copy this answer\r");
@@ -13423,16 +13423,33 @@ fn slash_copy_puts_the_reply_on_the_clipboard_as_the_model_wrote_it() {
     // the conclusion is sent (`worker::run_turn`).
     session.wait_for("\u{1b}]0;copy this answer\u{1b}\\");
     session.type_bytes(b"/copy\r");
-    session.wait_for("Copied to clipboard.");
+    on_screen(&session, (24, 80), &["Copied to clipboard."], &[]);
     assert_eq!(
         clipboard.copied().expect("the clipboard was written"),
         reply.as_bytes(),
         "not the reply as the model wrote it"
     );
 
+    // One block of it, by a part of its name (v0.0.21).
+    session.type_bytes(b"/copy second");
+    on_screen(
+        &session,
+        (24, 80),
+        &["        paragraph_second_paragraph_with_code"],
+        &["paragraph_alpha"],
+    );
+    // The note of the copy before goes by itself; the next one is this copy's.
+    on_screen(&session, (24, 80), &[], &["Copied to clipboard."]);
+    session.type_bytes(b"\r");
+    on_screen(&session, (24, 80), &["Copied to clipboard."], &[]);
+    assert_eq!(
+        clipboard.copied().as_deref(),
+        Some(b"Second paragraph with `code`.\tTAB-END".as_slice())
+    );
+
     clipboard.fail();
     session.type_bytes(b"/copy\r");
-    session.wait_for("Failed to copy to clipboard.");
+    on_screen(&session, (24, 80), &["Failed to copy to clipboard."], &[]);
 
     session.type_bytes(&[0x04]);
     assert_eq!(session.wait_exit().code(), Some(0));
@@ -14328,8 +14345,8 @@ fn llmux_is_sent_anthropics_image_block_and_its_refusal_is_reported_as_it_said_i
 #[test]
 fn paste_reads_the_clipboard_through_the_tool_on_the_path_and_badges_it() {
     // The clipboard is a fake on `PATH` -- an `osascript` that writes the
-    // image to the file its script names, an `xclip` that prints it -- so the
-    // user's own clipboard is never read.
+    // image to the file its script names, an `xclip` that prints it, a text
+    // beside it -- so the user's own clipboard is never read.
     let sandbox = Sandbox::new();
     let tools = sandbox.home.join("fake-tools");
     std::fs::create_dir(&tools).expect("a tool directory");
@@ -14343,7 +14360,14 @@ fn paste_reads_the_clipboard_through_the_tool_on_the_path_and_badges_it() {
                 held.display()
             ),
         ),
-        ("xclip", format!("cat '{}'\n", held.display())),
+        (
+            "xclip",
+            format!(
+                "case \"$*\" in *image/png*) cat '{}';; *) printf 'a text\\nof two rows';; esac\n",
+                held.display()
+            ),
+        ),
+        ("pbpaste", "printf 'a text\\nof two rows'\n".to_string()),
     ];
     for (name, body) in scripts {
         use std::os::unix::fs::PermissionsExt;
@@ -14378,9 +14402,20 @@ fn paste_reads_the_clipboard_through_the_tool_on_the_path_and_badges_it() {
         !session.text().contains("attached image"),
         "a pasted image wrote a notice"
     );
-    // The badges are still in the draft; a line delete takes them, and the
-    // empty composer's Ctrl-D leaves.
+    // The badges are still in the draft; a line delete takes them.
     session.type_bytes(&[0x15]);
+    // With no image on the clipboard Ctrl-V pastes its text, whose line break
+    // sends nothing.
+    std::fs::remove_file(&held).expect("take the image off the clipboard");
+    session.type_bytes(&[0x16]);
+    on_screen(
+        &session,
+        (40, 120),
+        &["\u{2503} a text", "\u{2503} of two rows"],
+        &[],
+    );
+    // And the empty composer's Ctrl-D leaves.
+    session.type_bytes(&[0x15, 0x7f, 0x15]);
     session.type_bytes(&[0x04]);
     assert_eq!(session.wait_exit().code(), Some(0));
     assert_eq!(gateway.request_count(), 0);
@@ -16465,8 +16500,9 @@ fn a_copy_running_at_the_end_is_given_up_after_the_last_frame_and_before_the_res
     // joins it, the tool killed and reaped. Then `term::shutdown` writes the
     // restore, the program status clear in it.
     //
-    // The copy is `/copy`, whose tool has no deadline (`copy_until` passes
-    // none) and is the same fake on both platforms; held, it writes a
+    // The copy is `/copy`, whose tool has five seconds from its start, which
+    // the quit below does not wait for (`crate::clipboard`'s `TEXT_DEADLINE`),
+    // and is the same fake on both platforms; held, it writes a
     // heartbeat (`BEAT`, one `write(2)`, about every 10 ms) into the pty's
     // slave, the stream xfx writes to. Every check reads the whole stream
     // once the session has exited (`settled_text`), so none depends on when

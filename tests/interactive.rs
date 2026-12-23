@@ -1260,9 +1260,13 @@ fn slash_copy_puts_the_last_answer_on_the_clipboard_as_the_model_wrote_it() {
         answer.as_bytes(),
         "not the reply as the model wrote it"
     );
+    // A block of it by its name, and a name no block has (v0.0.21).
+    session.type_line("/copy nosuch");
+    session.wait_for("xfx: Copy target not found.");
+    assert_eq!(clipboard.copied().as_deref(), Some(answer.as_bytes()));
 
     clipboard.fail();
-    session.type_line("/copy");
+    session.type_line("/copy paragraph_alpha_answer_line_one");
     session.wait_for("xfx: Failed to copy to clipboard.");
 
     assert_eq!(session.quit().code(), Some(0));
