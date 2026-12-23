@@ -912,7 +912,7 @@ snaps = ["short-up1"]
 fx_row = '^  items/f-\d\d\.txt$'
 xfx_row = '^  items/f-\d\d\.txt$'
 xfx = ["src/tui/file_picker.rs:776"]
-fx = ["src/ui/list_window.zig:55-68@481104fd"]
+fx = ["src/core/shared/list_window.zig:60@1790ba8e6"]
 why = "The rows of the @ list on a screen that became shorter, and then Up: fx's window stays on the rows it shows and the mark goes up in it, xfx's slides one row, for it keeps where its last move left the window and not where the shorter list was painted from. No resize paints it wrong: `short` and every snap after the next Up are the same."
 
 [[cause]]
@@ -923,7 +923,7 @@ scenarios = ["resize-document"]
 snaps = ["no-menu"]
 whole_snap = true
 xfx = ["src/tui/layout.rs:192"]
-fx = ["src/ui/render_engine/frame_layout.zig:255-296@481104fd"]
+fx = ["src/ui/render_engine/frame_layout.zig:276-343@1790ba8e6"]
 why = "A menu that closes over a document taller than the screen: fx draws the document's rows down into the ones it gives back; xfx's went into the scrollback when it opened and are not taken out, so the band stands higher with blank rows under it, until the next rows of the document or the next resize. The same with no resize before it."
 
 [[cause]]
@@ -934,7 +934,7 @@ scenarios = ["resize-document"]
 snaps = ["mid"]
 whole_snap = true
 xfx = ["src/tui/shell.rs:18160"]
-fx = ["src/ui/render_engine/frame_layout.zig:949-968@481104fd"]
+fx = ["src/ui/render_engine/frame_layout.zig:414-442@1790ba8e6"]
 why = "An answer whose first paragraph arrives whole, under a prompt on a full screen: the blank row between the card and the answer is written over, so the rows above stand one lower. No resize is before it, and the next one puts the blank row back (`mid-narrow`, `streamed`). Not traced to the line."
 # (a) awaiting a user decision: what the approved rows push.
 
@@ -1011,7 +1011,7 @@ id = "composer-drawn-wider"
 kind = "decision"
 owner = "COMPOSER-WIDER"
 scenarios = ["p5-ctrlo-wider-inline-fam"]
-snaps = ["composer", "margin"]
+snaps = ["composer", "margin", "resized"]
 fx_row = '^┃ '
 xfx_row = '^┃ '
 why = "The dispatcher's decision (2026-11-08, reversible): the composer writes the draft as fx v0.0.16 does, the scalars a terminal draws wider than the count (`src/tui/drawn_wider.rs`) raw, because the draft is the user's own text -- a precondition the user makes, not the model or a file. Both lose glyphs there alike (.prd/tui-phase5/receipts/ctrlo-wider/measure.txt, the composer's forms, measured and not checked): the short line typed reads `fam ☝ ⸺ 🖐 x` U+E0002 `b  c  d  e` on tmux 3.7b, the anchor after `a` U+FE0F putting the cursor back over `y a`, and loses its `a` on libghostty-vt 1.3.2; four U+261D in front cost the row `w T A I` on tmux, and a U+261D at the margin is not drawn there. xfx's composer is fx's cell for cell (`composer`, `margin`), so this covers no row a sweep leaves unresolved; it records the decision and its owner. COMPOSER-WIDER owns naming them in the composer for display only, with a map from the draft's characters to the caret's cells, so the draft sent stays as typed. A file name an `@` completion puts in the draft is the way a file's text could reach the composer (PLAUSIBLE, not traced); that route is COMPOSER-WIDER's too."
