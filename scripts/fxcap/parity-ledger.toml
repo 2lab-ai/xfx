@@ -1121,16 +1121,6 @@ xfx = ["src/tui/layout.rs:98"]
 fx = ["src/ui/render_engine/footer_layout.zig:50@c1db9191"]
 why = "With the whole answer delivered and the turn held open, fx leaves a blank row between the answer's last line and the activity row and xfx does not (the same in two retakes with the fixed turns file, xfx at plan de6618de); in this sweep it is mixed with the stream's timing."
 
-[[cause]]
-id = "settings-downs"
-kind = "scenario"
-owner = "scenario (fixed in this branch)"
-scenarios = ["settings-perm", "settings2"]
-snaps = ["*"]
-whole_snap = true
-fix = "one Down count for both binaries (fx's): xfx's /settings has fx's 14 rows since the speed rows landed, so `xfx: key Down` x7 and x8 mark Fast mode and Ultra mode where fx marks Permission mode and Sound level"
-why = "The per-binary Down counts predate xfx's Fast and Ultra rows: xfx's Right moved another row, so neither the notice (`! permissions: mode set to …`, `* sound: on`) nor the footer's mode follows."
-
 # No cause for where a stream stands. A snap or a keystroke at a fixed second
 # into a paced stream landed at a different chunk on each binary (`streaming`
 # mid on PR #74: fx/xfx 59/63, 63/61, 63/61, 61/59), and a cause for it covered

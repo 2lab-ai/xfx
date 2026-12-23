@@ -11,6 +11,8 @@
 # the search spoils no snap before them. The list is opened from a menu
 # opened again, so where the pages before left the mark does not matter.
 # fx's harness launches it with FX_SOUND=0; xfx is given the same start.
+# fx has a row more above it, `Message background`, that xfx leaves out
+# (.prd/09-v1-scope.md), so fx takes one Down more to the same setting.
 fx: env FX_AUTO_UPGRADE=0
 xfx: env XFX_SOUND=off
 models p5-input-row-limit-models.json
@@ -40,6 +42,7 @@ type /settings
 key Enter
 wait 1.2
 key Down Down Down Down Down
+fx: key Down
 wait 0.3
 key Right
 wait 1.5
