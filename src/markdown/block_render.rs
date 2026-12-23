@@ -414,6 +414,8 @@ pub(super) fn write_footnote_body(
     number: usize,
 ) {
     let continuation = " ".repeat(format!("[{number}] ").len());
+    // Only a body's last line can be the one still arriving.
+    let open_end = cx.open_end;
     let mut start = 0;
     let mut is_first = true;
     while start <= body.len() {
@@ -422,6 +424,7 @@ pub(super) fn write_footnote_body(
             out.push(b'\n');
             ansi::write_dim(out, continuation.as_bytes());
         }
+        cx.open_end = open_end && end == body.len();
         inline_render::write_inline(cx, &body[start..end], out, false);
         if end == body.len() {
             break;

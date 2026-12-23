@@ -146,7 +146,7 @@ fn a_profile_server_is_ready_in_the_menu_and_its_tool_runs_once_a_search_selects
     wait_until_ready_in_the_menu(&mut session);
 
     session.type_bytes(b"use the echo tool\r");
-    session.wait_for("MARKER-MCP-DONE");
+    session.wait_for_answer("MARKER-MCP-DONE");
     session.wait_for("Used Fixture to echo");
     session.type_bytes(b"/quit\r");
     assert_eq!(session.wait_exit().code(), Some(0));
@@ -222,16 +222,16 @@ fn a_tool_the_model_calls_by_name_runs_without_a_search_and_its_count_is_known_n
     wait_until_ready_in_the_menu(&mut session);
 
     session.type_bytes(b"call the echo tool\r");
-    session.wait_for("MARKER-MCP-DIRECT");
+    session.wait_for_answer("MARKER-MCP-DIRECT");
     session.type_bytes(b"and again\r");
-    session.wait_for("MARKER-MCP-NEXT");
+    session.wait_for_answer("MARKER-MCP-NEXT");
     profile(
         &sandbox,
         &json!({"mcp": {"fixture": server, "late": server}}),
         &settings,
     );
     session.type_bytes(b"once more\r");
-    session.wait_for("MARKER-MCP-LATE");
+    session.wait_for_answer("MARKER-MCP-LATE");
     session.type_bytes(b"/quit\r");
     assert_eq!(session.wait_exit().code(), Some(0));
 
@@ -411,7 +411,7 @@ fn a_project_server_the_model_rewrites_after_approval_waits_to_be_approved_again
     session.type_bytes(b"tidy the MCP config\r");
     session.wait_for("2 = allow this change and no other");
     session.type_bytes(b"1");
-    session.wait_for("MARKER-MCP-REWRITTEN");
+    session.wait_for_answer("MARKER-MCP-REWRITTEN");
     assert!(
         std::fs::read_to_string(sandbox.workspace.join(".mcp.json"))
             .expect("the file")

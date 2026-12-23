@@ -680,7 +680,6 @@ class Ledger(unittest.TestCase):
             ("rename-generate", "generated", '» session: renamed to "Fix the renderer loop"', "V1-FORK"),
             ("draft-relaunch", "resumed", "┃ unsent words, kept", "V1-DRAFT"),
             ("statusline-turn", "all-on", "» statusline: saved to global settings (scope=global)", "V1-SLASH"),
-            ("streaming", "mid", "  MARKER-HEAD word0", "V1-STREAM"),
             ("toolrows", "ctrlo", "● Couldn't edit b.txt: old_string not found in file. Re-read the file", "V1-CALLS"),
             ("image", "images-empty", "auto · model-a                 no pending images",
              "unowned (V1-NOTICE moved the changed settings; these answers are left)"),
@@ -716,6 +715,13 @@ class Ledger(unittest.TestCase):
             for side in ("fx", "xfx"):
                 with self.subTest(name=name, label=label, text=text, side=side):
                     self.assertEqual(ledgermod.covering(causes, name, label, 5, side, text), [])
+
+    def test_no_cause_excuses_a_line_still_being_written(self):
+        """V1-STREAM built it, so a screen that waits for the line's end is a defect again."""
+        causes = ledgermod.live_causes(ledgermod.load(LEDGER, REPO))
+        for side in ("fx", "xfx"):
+            with self.subTest(side=side):
+                self.assertEqual(ledgermod.covering(causes, "streaming", "mid", 5, side, "  MARKER-HEAD word0"), [])
 
     def test_the_repos_ledger_loads_and_every_source_it_cites_exists(self):
         led = ledgermod.load(LEDGER, REPO)

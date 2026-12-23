@@ -24,6 +24,7 @@ mod events;
 mod inline;
 mod links;
 mod setext_footnotes;
+mod unfinished;
 
 /// How many times longer the long line is than a short one in
 /// [`assert_renders_in_linear_time`], and how many short lines its render is

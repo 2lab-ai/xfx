@@ -1462,6 +1462,9 @@ pub(crate) struct Shell {
     /// carry or a resize between the two frames moves no preview row into
     /// the terminal's scrollback.
     preview: Option<Vec<String>>,
+    /// The line the model is still writing, at the band's top, where the
+    /// document will have it ([`Self::settle_partial`]).
+    partial: PartialLine,
     /// A preview's frame has landed and the card behind it is owed: the
     /// tick writes the card's frame next, before it reads anything or takes
     /// a resize ([`Self::take_preview_shown`]).
@@ -2393,6 +2396,29 @@ struct Answer {
     held: usize,
 }
 
+/// How much of a line is drawn before it is whole.
+///
+/// Every frame renders it and wraps it from its start, so this is what bounds
+/// a frame's work: 4096 characters of four bytes, which is more than a screen
+/// shows of one line. What runs on past it without a break is not prose; it is
+/// written once it ends.
+const MAX_PARTIAL_BYTES: usize = 4096 * 4;
+
+/// What the presenter still holds of the answer, as rows of the band.
+///
+/// **Rows of the band and never of the document**: the text in them may still
+/// change -- a mark closes, an address arrives, a wrap moves a word -- and a
+/// document row is written once ([`super::transcript`]). A band is drawn
+/// again in place, by what changed, and nothing of it is scrolled into the
+/// terminal's history. The rows leave in the frame that writes their line.
+#[derive(Default)]
+struct PartialLine {
+    /// What the rows were made of: the presenter's revision, where the answer
+    /// stands, the screen's width and the palette.
+    of: Option<(u64, bool, usize, u16, Palette)>,
+    rows: Vec<String>,
+}
+
 /// What the summary under a turn's answer says: how long the turn took and the
 /// tokens it moved (`transcript/runtime.zig:540-547`), by upstream's rule
 /// ([`crate::agent::tokens`]). In is the prompt's estimate, fixed when the
@@ -2867,6 +2893,7 @@ impl Shell {
             fork_prompt_held: None,
             raw_gap: false,
             preview: None,
+            partial: PartialLine::default(),
             preview_shown: false,
             landed_bottom: None,
             effort_menu: None,
@@ -2992,19 +3019,25 @@ impl Shell {
         // A submitted card's newest rows and the blank row under them, while
         // the band has them ([`Self::preview`]): the geometry gives the band
         // every one of them or none (`placed`), and a row it gave that the
-        // preview no longer has is written blank.
+        // preview no longer has is written blank. Or the newest rows of the
+        // line still being written that the screen has room for.
+        let above = usize::from(self.geometry.preview);
+        let shown = match &self.preview {
+            Some(card) => &card[..],
+            None => &self.partial.rows[self.partial.rows.len().saturating_sub(above)..],
+        };
         rows.extend(
-            self.preview
+            shown
                 .iter()
-                .flatten()
                 .cloned()
                 .chain(std::iter::repeat(String::new()))
-                .take(usize::from(self.geometry.preview)),
+                .take(above),
         );
         // The blank row above a panel that has taken the composer's, under a
         // document that does not end on one ([`layout::Geometry::gapped`]):
         // the band's own, so it is written blank rather than left with
-        // whatever the last frame put there. Never with a turn's row.
+        // whatever the last frame put there. Or the one between an answer
+        // still being written and the turn's row.
         rows.extend(std::iter::repeat_n(
             String::new(),
             usize::from(self.geometry.gap),
@@ -4506,7 +4539,7 @@ impl Shell {
     /// document -- the card first -- waits for the frame that shows them
     /// ([`Self::preview`]).
     pub(crate) fn previewing(&self) -> bool {
-        self.geometry.preview > 0
+        self.preview.is_some() && self.geometry.preview > 0
     }
 
     /// A band frame landed. One that showed a card's preview was the frame
@@ -11058,6 +11091,65 @@ impl Shell {
         self.run_due_marks();
     }
 
+    /// Lays out what the presenter still holds of the answer -- the line whose
+    /// end has not arrived, and one a setext underline could still make a
+    /// heading -- as the rows it will take in the document, formatted as it
+    /// stands ([`MarkdownProcessor::unfinished`]).
+    ///
+    /// Upstream draws its tail after the committed rows and keeps it out of
+    /// the terminal's history in the same way (`assistant_tail`,
+    /// `transcript/runtime.zig:6466`; `tail_start`,
+    /// `transcript_release.zig:20-22@v0.0.21`). Its queue of tails waiting for
+    /// their frame is bounded at 4096 (`pacer.zig:63`); here only the newest
+    /// is ever kept.
+    fn settle_partial(&mut self) {
+        let of = (
+            self.markdown.revision(),
+            self.answer.open,
+            self.answer.held,
+            self.geometry.cols,
+            self.palette,
+        );
+        if self.partial.of == Some(of) {
+            return;
+        }
+        self.partial.of = Some(of);
+        let rows = self.partial_rows();
+        if rows != self.partial.rows {
+            self.partial.rows = rows;
+            self.refit();
+            self.render.request(Reason::Footer);
+        }
+    }
+
+    /// The rows [`Self::write_prose`] would write of what the presenter holds.
+    fn partial_rows(&self) -> Vec<String> {
+        let text = self.markdown.unfinished_within(MAX_PARTIAL_BYTES);
+        let text = full_transcript::drawn_wider_named(&text);
+        let mut body = text.trim_end_matches('\n');
+        if !self.answer.open {
+            body = body.trim_start_matches('\n');
+        }
+        if body.is_empty() {
+            return Vec::new();
+        }
+        // The first held break ends the document's open line, and each one
+        // after it is a blank row.
+        let blank = if self.answer.open {
+            self.answer.held.saturating_sub(1)
+        } else {
+            0
+        };
+        let mut rows = vec![String::new(); blank];
+        rows.append(&mut super::transcript::pushed_rows(
+            body,
+            self.geometry.cols,
+            Gutter::Indent,
+            self.palette,
+        ));
+        rows
+    }
+
     /// Puts one emission into the document, **stopping at every mark it
     /// crossed**.
     ///
@@ -11138,6 +11230,7 @@ impl Shell {
         // And the presenter's own hold: the line it has not seen the end of yet
         // is the end of the answer when there is no more stream to come.
         self.close_answer();
+        self.settle_partial();
     }
 
     /// Runs the marks the stream has now reached.
@@ -11175,6 +11268,9 @@ impl Shell {
         // holding goes on under it ([`Self::write_notice`]). Operational text
         // ends nothing: it is the answer's prose.
         if !matches!(mark, Mark::Notice(_) | Mark::Operational(_)) {
+            if matches!(mark, Mark::Answer(Edge::Cut)) {
+                self.freeze_answer();
+            }
             self.close_answer();
         }
         // After the answer's close, which is the document's order: what the
@@ -11364,6 +11460,12 @@ impl Shell {
     /// event that empties it -- and its bound is the channel's.
     pub(crate) fn paced_backlog(&self) -> usize {
         self.pacer.pending()
+    }
+
+    /// Whether the presenter holds text no write has put in the document, so
+    /// that an exit still owes it.
+    pub(crate) fn holds_answer(&self) -> bool {
+        !self.markdown.clone().finish().is_empty()
     }
 
     /// Why the session is ending, when the runtime is why.
@@ -11935,6 +12037,7 @@ impl Shell {
         // turn of the loop is what releases it. Last, so the rows it adds are
         // measured against a band this turn has already settled.
         self.pace(now);
+        self.settle_partial();
         // Once nothing is left to present, a turn that ended is a bell
         // (upstream's `presentationFinished`): the reader has reached the end
         // the provider reached a while ago.
@@ -12929,6 +13032,11 @@ impl Shell {
     /// ran last. What is settled here is only the half that is this thread's:
     /// **when** the turn the runtime announced started being measured.
     fn tick_activity(&mut self, now: Instant) {
+        // The count moved with text that waits for its frame, and goes with it:
+        // a frame of its own for the number would double them.
+        if self.pacer.waits(now) {
+            return;
+        }
         if self.activity.working() && !self.activity.started() {
             self.activity.begin(now);
         }
@@ -14591,9 +14699,8 @@ impl Shell {
     fn abandon_answer(&mut self) {
         self.pacer.forget();
         self.emitted = self.enqueued;
-        // Before the marks, which close the answer as they run: closing it
-        // with the held line still in the presenter would paint that line.
-        self.markdown.reset();
+        // Before the marks, which close the answer as they run.
+        self.freeze_answer();
         self.run_due_marks();
         self.close_prose();
     }
@@ -15441,6 +15548,19 @@ impl Shell {
     fn close_answer(&mut self) {
         self.finish_markdown();
         self.close_prose();
+    }
+
+    /// Whatever the presenter is still holding, written as it stands on the
+    /// screen: the answer broke off, so its open marks stay the bold or the
+    /// code they are drawn as, and a panel or a table keeps the rows that
+    /// came (`freezeAssistantTail`, `transcript/store.zig:3622-3650@v0.0.21`).
+    fn freeze_answer(&mut self) {
+        let drawn = self.markdown.unfinished();
+        if !drawn.is_empty() {
+            self.markdown.reset();
+            self.present(markdown::Event::Text(drawn));
+        }
+        self.finish_markdown();
     }
 
     /// Whatever the presenter is still holding, written.
@@ -17901,19 +18021,23 @@ impl Shell {
     /// every block written after the document asks it ([`Transcript::ends_blank`]):
     /// the rows a frame is about to land are the tail the band sits under.
     fn placed(&self, geometry: Geometry) -> Geometry {
+        // The line still being written is above the gap, and never ends blank.
+        let geometry =
+            geometry.gapped(self.transcript.ends_blank() && self.partial.rows.is_empty());
         // A submitted card's preview at the band's top, when the screen has
         // the rows for it and a document row besides; none otherwise, and the
-        // card is written at once ([`Self::preview`]).
-        let preview = self
-            .preview
-            .as_ref()
-            .and_then(|rows| u16::try_from(rows.len() + 1).ok());
-        let geometry = preview
-            .and_then(|rows| geometry.previewed(rows))
-            .or_else(|| geometry.previewed(0))
-            .unwrap_or(geometry);
+        // card is written at once ([`Self::preview`]). Or the line still being
+        // written, which gives way: what the screen has no room for is shown
+        // once it is the document's.
+        let rows = match &self.preview {
+            Some(rows) => u16::try_from(rows.len() + 1).unwrap_or(u16::MAX),
+            None => u16::try_from(self.partial.rows.len())
+                .unwrap_or(u16::MAX)
+                .min(geometry.preview_room()),
+        };
         geometry
-            .gapped(self.transcript.ends_blank())
+            .previewed(rows)
+            .unwrap_or(geometry)
             .floated(self.document_rows)
     }
 
@@ -18637,6 +18761,8 @@ impl Shell {
         // A card's preview was cut for the screen that is gone; the card is
         // written whole by the frame this owes ([`Self::preview`]).
         self.preview = None;
+        // The unfinished line's rows were too: laid out again below.
+        self.partial = PartialLine::default();
         // And a handoff still owed -- deferred behind a question or a screen
         // no band fits on -- was measured against the rows the terminal has
         // just reflowed.
@@ -18645,6 +18771,7 @@ impl Shell {
             return Resize::TooSmall;
         };
         self.geometry = geometry;
+        self.settle_partial();
         self.transcript.resize_unfinished(cols);
         // The terminal re-wrapped what was on it: what `/mcp`'s menu last drew
         // is no longer known to be there.
@@ -18666,7 +18793,7 @@ impl Shell {
         self.collapse_debt = false;
         self.reword_debt.clear();
         self.damage_untold = true;
-        Resize::Repaint(geometry)
+        Resize::Repaint(self.geometry)
     }
 
     /// How deep the composer's undo and redo stacks are.
@@ -18739,7 +18866,6 @@ mod tests {
     use super::super::bridge::TurnControl;
     use super::super::edit_history::DeltaKind;
     use super::super::gesture::EXIT_WINDOW;
-    use super::super::pacer::{MAX_CPS, MIN_CPS};
     use super::super::question::QuestionId;
     use crate::tools::question::{QuestionEntry, QuestionOption};
 
@@ -29753,11 +29879,12 @@ mod tests {
 
     #[test]
     fn what_a_cancelled_turn_was_still_saying_never_reaches_the_screen() {
-        // Upstream paints nothing of an answer after the cancel
+        // Upstream paints nothing more of an answer after the cancel
         // (`fx-interrupt-40x120-cc-0.3`, `fx-interrupt2-40x120-esc2`): not the
-        // line it had not finished, not the text still being released, not the
-        // deltas still crossing the channel -- and the conclusion that follows
-        // adds no summary and no `✗ system:` for a failure the user asked for.
+        // text still being released, not the deltas still crossing the channel
+        // -- and the conclusion that follows adds no summary and no
+        // `✗ system:` for a failure the user asked for. The line it was
+        // writing stays as it was drawn since v0.0.21 (`freezeAssistantTail`).
         let mut shell = running("stream please");
         shell.apply(UiEvent::Delta("a whole line\n".to_string()));
         shell.flush_paced();
@@ -29766,8 +29893,9 @@ mod tests {
             shown.iter().any(|row| row.contains("a whole line")),
             "{shown:?}"
         );
-        shell.apply(UiEvent::Delta("MARKER-HEAD word0 word1 ".to_string()));
+        shell.apply(UiEvent::Delta("DRAWN **word0 word1 ".to_string()));
         shell.settle_band(Instant::now());
+        shell.apply(UiEvent::Delta("MARKER-UNSHOWN ".to_string()));
         shell.route_bytes(&[0x03]);
         shell.apply(UiEvent::Delta("word2 MARKER-TAIL".to_string()));
         shell.apply(UiEvent::TurnEnded {
@@ -29779,6 +29907,10 @@ mod tests {
         assert!(
             !text.contains("MARKER"),
             "the stopped answer was painted: {after:?}"
+        );
+        assert_eq!(
+            after[0], "  DRAWN \u{1b}[1mword0 word1 \u{1b}[22m",
+            "the line on the screen went, or changed: {after:?}"
         );
         assert!(
             !text.contains("system"),
@@ -31654,7 +31786,6 @@ mod tests {
             });
             if failure.is_none() {
                 assert!(shell.pacer.pending() > 0, "nothing was left to present");
-                shell.settle_band(started);
                 assert_eq!(shell.take_bells(), 0, "rang ahead of the answer");
             }
             let mut now = started;
@@ -40083,84 +40214,145 @@ mod tests {
         assert_eq!(bold.len(), 2, "{document:?}");
     }
 
-    #[test]
-    fn an_answer_is_released_over_several_frames_rather_than_dumped() {
-        // What the pacer is for. A provider sends a burst; a UI that appended
-        // it whole shows the answer as a jump, and this one shows it as a
-        // stream -- `pacer::MIN_CPS` at the slowest, so a fragment this size
-        // takes a tenth of a second and not one frame.
-        //
-        // In paragraphs, because the presenter writes a line once it has seen
-        // what comes after it (`Shell::write_answer`; a prose line waits for
-        // the next one, which may make it a setext heading): each paragraph
-        // here -- its one-letter line and the blank line that ends it -- is
-        // exactly what one tick of the floor rate pays for, so the first tick
-        // shows the first paragraph and nothing after it.
-        let mut shell = shell(24, 80);
-        let start = Instant::now();
-        let per_tick = usize::try_from(MIN_CPS).expect("a rate") * 8 / 1000;
-        let lines: Vec<String> = (b'a'..b'u')
-            .map(|letter| char::from(letter).to_string().repeat(per_tick - 2))
-            .collect();
-        let answer: String = lines.iter().map(|line| format!("{line}\n\n")).collect();
-        shell.apply(UiEvent::Delta(answer));
-        // The clock's first reading. Nothing is owed for it, which is the
-        // difference between a pacer and a queue.
-        shell.settle_band(start);
-        assert!(
-            shell.document().is_empty(),
-            "the whole delta was appended the instant it arrived"
-        );
-        let first = shell.paced(start, TICK_MILLIS);
-        assert_eq!(
-            first,
-            vec![format!("  {}", lines[0])],
-            "one tick released more than the floor rate pays for"
-        );
-        // and the rest of it arrives, over the ticks that pay for it
-        let rows = shell.paced(start + Duration::from_millis(TICK_MILLIS), 200);
-        assert_eq!(rows.last(), Some(&format!("  {}", lines[19])));
+    /// The rows at the band's top that show the line still being written.
+    fn partial(shell: &Shell) -> Vec<String> {
+        let above = usize::from(shell.geometry.preview);
+        shell.band_rows()[..above]
+            .iter()
+            .map(|row| unpainted(row))
+            .collect()
     }
 
     #[test]
-    fn a_turn_that_ended_drains_what_is_left_of_it_faster() {
-        // The wiring claim for `pacer::DRAIN_TARGET`: `TurnEnded` reaches the
-        // pacer, so what is left of a finished answer is aimed at a fifth of a
-        // second instead of at a second and a half. Stated as the contrast
-        // between two identical sessions rather than as "empty by then",
-        // because the rate is recomputed against a backlog that is shrinking
-        // as it is spent -- the target is what it aims at, and the floor is
-        // what finishes it.
-        let answer = "y".repeat(1200);
+    fn a_line_shows_as_it_arrives_and_is_the_documents_once_it_ends() {
+        let mut shell = shell(24, 80);
         let start = Instant::now();
-
-        let mut running = shell(24, 80);
-        running.apply(UiEvent::Delta(answer.clone()));
-        running.settle_band(start);
-        running.paced(start, 200);
-
-        let mut ended = shell(24, 80);
-        ended.apply(UiEvent::Delta(answer.clone()));
-        ended.apply(UiEvent::TurnEnded { failure: None });
-        ended.settle_band(start);
-        ended.paced(start, 200);
-
-        assert!(
-            ended.shell.paced_backlog() < running.shell.paced_backlog(),
-            "a turn that ended was still paced at reading speed: {} left against {}",
-            ended.shell.paced_backlog(),
-            running.shell.paced_backlog()
+        let mut now = start;
+        let mut arrives = |shell: &mut Fixture, text: &str| {
+            now += super::super::pacer::REVEAL_FRAME;
+            shell.apply(UiEvent::Delta(text.to_string()));
+            shell.settle_band(now);
+        };
+        arrives(&mut shell, "Hel");
+        assert_eq!(
+            partial(&shell),
+            ["  Hel"],
+            "the first text waits for nothing"
         );
-        // and the ceiling still holds over the drain, whatever the deadline
-        // asks for: two hundred milliseconds buy `MAX_CPS` fifths of a second
-        // and not the whole backlog.
-        let ceiling = usize::try_from(MAX_CPS).expect("a rate") * 200 / 1000;
-        assert!(
-            ended.shell.paced_backlog() >= answer.len().saturating_sub(ceiling),
-            "the drain outran the ceiling: {} left of {}",
-            ended.shell.paced_backlog(),
-            answer.len()
+        arrives(&mut shell, "lo **wor");
+        assert_eq!(
+            partial(&shell),
+            ["  Hello \u{1b}[1mwor\u{1b}[22m"],
+            "no mark shows, and what it opened does"
         );
+        assert!(shell.document().is_empty(), "none of it is the document's");
+        arrives(&mut shell, "ld** and\n\nnext");
+        assert_eq!(shell.document(), ["  Hello \u{1b}[1mworld\u{1b}[22m and"]);
+        assert_eq!(
+            partial(&shell),
+            ["", "  next"],
+            "the blank row between them is not written yet either"
+        );
+        shell.apply(UiEvent::TurnEnded { failure: None });
+        shell.settle_band(now);
+        assert!(partial(&shell).is_empty());
+        assert!(shell
+            .document()
+            .ends_with(&["  next".into(), String::new()]));
+    }
+
+    #[test]
+    fn the_end_of_a_turn_waits_for_no_frame() {
+        // `TurnEnded` reaches the pacer, so what came with it is the
+        // document's at once rather than a frame later.
+        let mut shell = shell(24, 80);
+        let start = Instant::now();
+        shell.apply(UiEvent::Delta("one\n\n".to_string()));
+        shell.settle_band(start);
+        assert_eq!(shell.paced_backlog(), 0);
+        shell.apply(UiEvent::Delta("two".to_string()));
+        shell.settle_band(start + Duration::from_millis(1));
+        assert_eq!(shell.paced_backlog(), 3, "it did not wait for its frame");
+        shell.apply(UiEvent::TurnEnded { failure: None });
+        shell.settle_band(start + Duration::from_millis(2));
+        assert_eq!(shell.paced_backlog(), 0);
+    }
+
+    #[test]
+    fn a_line_taller_than_the_screen_shows_its_end_and_leaves_a_document_row() {
+        let mut shell = shell(12, 20);
+        shell.apply(UiEvent::Delta(
+            (0..60).map(|word| format!("word{word:02} ")).collect(),
+        ));
+        shell.settle_band(Instant::now());
+        let rows = partial(&shell);
+        assert_eq!(shell.geometry.content_bottom, 1, "{rows:?}");
+        assert!(rows.last().is_some_and(|row| row.contains("word59")));
+        // All of it is written once it is whole, and none of it before.
+        assert!(shell.document().is_empty());
+        shell.apply(UiEvent::Delta("\n\n".to_string()));
+        shell.settle_band(Instant::now() + Duration::from_secs(1));
+        let written = shell.document().join(" ");
+        assert!((0..60).all(|word| written.contains(&format!("word{word:02}"))));
+        assert!(partial(&shell).is_empty());
+    }
+
+    #[test]
+    fn a_line_past_the_bound_is_drawn_no_further_until_it_ends() {
+        let mut shell = shell(24, 80);
+        let start = Instant::now();
+        let frame = super::super::pacer::REVEAL_FRAME;
+        let long = "word ".repeat(MAX_PARTIAL_BYTES);
+        shell.apply(UiEvent::Delta(long[..MAX_PARTIAL_BYTES].to_string()));
+        shell.settle_band(start);
+        let drawn = partial(&shell);
+        assert!(!drawn.is_empty());
+        shell.apply(UiEvent::Delta(" and more LAST".to_string()));
+        shell.settle_band(start + frame);
+        assert_eq!(partial(&shell), drawn);
+        // A screen of another size has the line too.
+        shell.resize(24, 60);
+        let narrow = partial(&shell);
+        assert_eq!(narrow.len(), drawn.len(), "as many as there is room for");
+        assert!(narrow
+            .iter()
+            .all(|row| row.starts_with("  word") && row.len() <= 60));
+        shell.resize(24, 80);
+        assert_eq!(partial(&shell), drawn);
+        shell.apply(UiEvent::Delta("\n\nnext".to_string()));
+        shell.settle_band(start + frame * 2);
+        assert!(shell.document().iter().any(|row| row.contains("LAST")));
+        assert_eq!(partial(&shell), ["", "  next"]);
+        // And one that is past it at once takes the place of the line before.
+        shell.apply(UiEvent::Delta(format!(" line\n\n{long}")));
+        shell.settle_band(start + frame * 3);
+        assert!(shell.document().iter().any(|row| row == "  next line"));
+        assert_eq!(partial(&shell), drawn);
+    }
+
+    #[test]
+    fn a_notice_goes_above_the_line_still_being_written() {
+        let mut shell = shell(24, 80);
+        shell.apply(UiEvent::Delta("one\n\ntwo is no".to_string()));
+        shell.settle_band(Instant::now());
+        shell.announce(notice::Notice::neutral("version", "x"));
+        shell.settle_band(Instant::now());
+        let document = shell.document();
+        assert!(document.iter().any(|row| row.contains("version: x")));
+        assert!(!document.iter().any(|row| row.contains("two")));
+        assert_eq!(partial(&shell), ["  two is no"]);
+    }
+
+    #[test]
+    fn a_resize_lays_the_line_still_being_written_out_again() {
+        let mut shell = shell(24, 80);
+        shell.apply(UiEvent::Delta("alpha beta gamma delta".to_string()));
+        shell.settle_band(Instant::now());
+        assert_eq!(partial(&shell), ["  alpha beta gamma delta"]);
+        shell.resize(24, 40);
+        assert_eq!(partial(&shell), ["  alpha beta gamma delta"]);
+        shell.resize(24, 20);
+        assert_eq!(partial(&shell), ["  alpha beta ", "  gamma delta"]);
     }
 
     #[test]
@@ -40816,9 +41008,13 @@ mod tests {
         // xfx's own text and does not go through the queue, so a notice written
         // the moment it arrives would overtake the answer it belongs after and
         // land in the middle of a sentence the user is still reading. It is
-        // held at the position the stream had reached instead.
+        // held at the position the stream had reached instead -- here in the
+        // frame after the one that began the answer.
         let mut shell = shell(24, 80);
         let start = Instant::now();
+        shell.apply(UiEvent::Delta("so\n\n".to_string()));
+        shell.settle_band(start);
+        assert_eq!(shell.document(), ["  so"]);
         // A whole paragraph, so the presenter writes it as soon as the pacer
         // has released its end: text the presenter is still holding for what
         // comes next -- an unfinished line, or a finished one that a setext
@@ -40833,7 +41029,7 @@ mod tests {
         // the presenter writes it as soon as the pacer has released that end
         // rather than at the answer's close.
         shell.apply(UiEvent::Delta("and the second\n\n".to_string()));
-        shell.settle_band(start);
+        shell.settle_band(start + Duration::from_millis(1));
         assert!(
             shell.document().is_empty(),
             "the notice was written before any of the answer was"
@@ -40846,10 +41042,12 @@ mod tests {
             .expect("the notice");
         // The notice ends the answer's block where the stream had reached, so
         // what is above it is the first half and the blank row that block
-        // ends on, and nothing else.
+        // ends on, and nothing else. (An append writes its open line again: the
+        // first two rows are that line and the one it ends on, which the next
+        // write fills.)
         assert_eq!(
             rows[..notice],
-            ["  the first half", ""],
+            ["  so", "", "", "  the first half", ""],
             "the notice landed before the text it came after: {rows:?}"
         );
         assert_eq!(
@@ -62043,8 +62241,8 @@ mod tests {
             }
             shell.apply(UiEvent::TurnEnded { failure: None });
             shell.work.give_back();
-            shell.settle_band(Instant::now());
             if branch == "the full transcript" {
+                shell.settle_band(Instant::now());
                 shell.route_bytes(b"\x0f");
                 assert!(shell.full.is_open(), "the full transcript did not open");
             } else {
@@ -62092,15 +62290,12 @@ mod tests {
         shell.apply(UiEvent::Delta("word ".repeat(400)));
         shell.apply(UiEvent::TurnEnded { failure: None });
         shell.work.give_back();
-        shell.settle_band(Instant::now());
         shell.route_bytes(b"/compact\r");
         assert_eq!(shell.picks_up(), TurnWork::Compact);
+        assert!(shell.pacer.pending() > 0, "the answer was released");
         shell.route_bytes(b"next\r");
         shell.settle_band(Instant::now());
-        assert!(
-            shell.pacer.pending() > 0 && shell.compacting(),
-            "the answer was released, or no compaction is on the row"
-        );
+        assert!(shell.compacting(), "no compaction is on the row");
         let rows = shell.band_rows();
         assert!(
             !rows.join("\n").contains("next"),
@@ -62232,7 +62427,6 @@ mod tests {
         shell.apply(UiEvent::Delta("word ".repeat(400)));
         shell.apply(UiEvent::TurnEnded { failure: None });
         shell.work.give_back();
-        shell.settle_band(Instant::now());
         let _ = shell.take_status_moved_by_input();
         let _ = status_of(&mut shell);
         assert!(
