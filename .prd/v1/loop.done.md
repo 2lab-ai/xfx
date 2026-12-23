@@ -58,6 +58,23 @@ These three close the slice that #129 carries. The hosted result at its head is 
 | V1-GUARD | ✅ | File tools outside the workspace in full access, control files ask in every mode, more secret forms | `1c1baf4d3` to `24ba960f7`, 183 permission tests. Two security reviews. Not taken: a race by a program that already runs as the same user, which could read the file itself, and an MCP server's own writes, which the README says are not covered. A reported leak of keys cut short with three dots did not reproduce, and the test that shows it stays. | 2026-12-23 |
 | V1-LONGCMD | ✅ | A command outlasts its call; wait, stop and quit leave no process behind | `a_command_ends_with_xfx_even_when_none_of_xfxs_code_runs`: close, stop and `kill -9` of xfx end every process of the command, also one that stopped its own group. Driven with two background `xfx ask` and a grandchild. Words sent during a wait reach the model after one second. Two security reviews: the reported deadlock at 16 commands and the stopped group did not reproduce, and tests hold both. Left: a process that moved to its own session, or a command that kills its guard. | 2026-12-23 |
 | V1-MCP | ✅ | Servers that fail say so; stable names; outside edits; left-out reasons | `1ce3e751b`. A deny holds under any name a tool had. The `/mcp` menu matches fx row for row but for the marker's phase and `/trust`. `Mcp-Param-*` headers for a 2026-07-28 server. Two security reviews without a must-fix. Not taken: a `${VAR}` in a project server is shown by name when it is approved, and an "always" stays when the person changes their own server. | 2026-12-23 |
+
+### Round section
+
+First units of the slice after #129.
+
+#129 reached `main` as `ad5840111`. Hosted CI passed on all four targets at `8b6292874`
+([run](https://github.com/2lab-ai/xfx/actions/runs/51111453615)), the preview of that commit was published
+([run](https://github.com/2lab-ai/xfx/actions/runs/51111453816)), installed from Homebrew and driven on a live model.
+
+## R6 — closed
+
+The third slice of 1.0: asking in `auto`, the crash record, the open issues, tables, the launch and the compaction row.
+
+### Closed rows
+
+| ID | Status | Scope | Verification Evidence | Last Measured |
+|---|---|---|---|---|
 | V1-AUTO | ✅ | `auto` asks where a person can answer instead of refusing | `3616e6535`. Live with a real model: one question, the tests ran, the goal completed, where it ended in `needs input` before. Three reviews: `--json` asks nobody, and only a line typed after the question answers it (both fixed). Not taken: paste marks stay on while xfx is stopped with Ctrl+Z, as in fx, and text that arrives together with a yes makes it a no. | 2026-12-23 |
 | V1-CRASH | ✅ | A panic leaves one private record without the session's words | [Receipt](receipts/crash/README.md), seven fault tests. Review: the record is written before the panic's own words, so a blocked standard error cannot stop it (fixed). Not taken: a swap of the folder by a program of the same user, and a stale record that is replaced by rename, which is the intent. | 2026-12-23 |
 | V1-ISSUES | ✅ | #6, #14, #16, #27, `doctor`, blank line, empty answer, malformed call, image paste, `edit_file` on bytes | `79198f8c2` to `322f28580`, evidence per issue in the commits. #14 refuted by a test. Of #6, two refactors without a visible effect are left out. | 2026-12-23 |
@@ -67,8 +84,5 @@ These three close the slice that #129 carries. The hosted result at its head is 
 
 ### Round section
 
-First units of the slice after #129.
-
-#129 reached `main` as `ad5840111`. Hosted CI passed on all four targets at `8b6292874`
-([run](https://github.com/2lab-ai/xfx/actions/runs/51111453615)), the preview of that commit was published
-([run](https://github.com/2lab-ai/xfx/actions/runs/51111453816)), installed from Homebrew and driven on a live model.
+Built on 2026-12-23 on branches from the second slice and merged one by one. A unit was
+held to its named tests, and the whole suite is the hosted run of the slice.
