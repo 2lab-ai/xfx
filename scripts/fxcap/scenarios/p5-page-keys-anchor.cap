@@ -9,10 +9,9 @@
 # first row and breaks onto the second, where the caret is; the slash word
 # then with the caret moved up a row. No typed text starts with `-`, which
 # tmux would read as a flag. Run it at 24x60: at 120 columns every token
-# fits its row and the `-wrapped` snaps are one-row ones. (A `resize 24x60`
-# first would not do: from a wider launch fx clears the screen and writes
-# its document again at the top, xfx keeps its band at the bottom -- the
-# ledger's `resize-document-repaint` -- so every row would differ.) The
+# fits its row and the `-wrapped` snaps are one-row ones. (It does not
+# `resize 24x60` first: when this was written only fx wrote its document
+# again after a resize, and every row would have differed.) The
 # provider query is `q`, which no provider matches, so the one-row list is
 # its status row on both sides and not the two products' provider sets.
 fx: env FX_AUTO_UPGRADE=0

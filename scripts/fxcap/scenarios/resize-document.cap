@@ -25,7 +25,7 @@ snap wider
 resize 40x120
 wait 1.5
 snap back
-type /
+type /stat
 wait 1
 resize 30x80
 wait 1.5
@@ -60,5 +60,4 @@ until shown THE-CHOICE-IS-MADE
 until gone Generating (
 wait 1
 snap answered
-snapfull answered
 gwlog
