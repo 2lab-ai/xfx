@@ -930,11 +930,11 @@ fn the_session_reports_its_status_between_frames_and_clears_it_on_the_way_out() 
         .collect();
     assert_eq!(reports, [STATUS_IDLE, STATUS_WORKING, STATUS_DONE]);
     // And the keystroke's `working` after the frame that shows what the key
-    // did -- the prompt's `Thinking` -- as upstream reports a key's work on
+    // did -- the prompt's `Working` -- as upstream reports a key's work on
     // the pass after the one that handled it (`osc/w02-done`).
-    let thinking = text.find("Thinking");
+    let working = text.find("Working");
     assert!(
-        thinking.is_some() && thinking < text.find(STATUS_WORKING),
+        working.is_some() && working < text.find(STATUS_WORKING),
         "the keystroke's working went ahead of the frame that shows it: {text:?}"
     );
     // Between frames: never inside an update a frame opened.
@@ -3305,6 +3305,222 @@ fn a_notification_that_answers_the_launch_decides_the_palette_the_first_frame_pa
 }
 
 // ---------------------------------------------------------------------------
+// colours off, a terminal without cursor movement, and what a command is told
+// ---------------------------------------------------------------------------
+
+/// Whether one attribute of an SGR ([`sgr_attributes`]) names a colour, a
+/// default one included: `30`-`49`, `58`, `59`, `90`-`107`.
+fn is_a_colour(attribute: &str) -> bool {
+    let code: u16 = attribute
+        .split([';', ':'])
+        .next()
+        .and_then(|code| code.parse().ok())
+        .unwrap_or(0);
+    matches!(code, 30..=49 | 58 | 59 | 90..=107)
+}
+
+/// One session on a black terminal, with `set` on top of the ordinary
+/// environment: a prompt, a Markdown answer, the `@` list, `/help`, the
+/// terminal gone light, and `/quit`. Everything it wrote, to the last byte.
+fn a_whole_session(set: &[(&str, &str)]) -> String {
+    let gateway = FakeGateway::start(vec![support::fake_gateway::Reply::Sse(
+        support::fake_gateway::content_only(&[
+            "# Heading\n\nsome **bold-words** *slanted* and `code`, ",
+            "[a link](https://example.com/x)\n\n",
+            "```sh\necho \"hi\" # note\n```\n\n| a | b |\n|---|---|\n| `1` | **2** |\n\nMARKER-DONE\n",
+        ]),
+    )]);
+    let sandbox = Sandbox::new();
+    std::fs::write(sandbox.workspace.join("a-file.txt"), "x").expect("a file to pick");
+    let pty = Pty::open_silent();
+    pty.resize(40, 100);
+    let mut command = tui_with(&sandbox, &gateway);
+    command.envs(set.iter().copied());
+    let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
+    session.wait_for(THEME_PROBE);
+    session.type_bytes(b"\x1b]11;rgb:0000/0000/0000\x1b\\\x1b[2;1R");
+    session.wait_for(FRAME_END);
+    session.type_bytes(b"say it\r");
+    session.wait_for("MARKER-DONE");
+    wait_for_the_turn_to_conclude(&sandbox);
+    let size = (40, 100);
+    session.type_bytes(b"@a-f");
+    on_screen(&session, size, &["a-file.txt"], &[]);
+    session.type_bytes(&[0x1b]);
+    on_screen(&session, size, &["@a-f"], &["a-file.txt"]);
+    session.type_bytes(&[0x15]);
+    session.type_bytes(b"\x1b[?997;2n");
+    session.type_bytes(b"/help\r");
+    on_screen(&session, size, &["/status"], &[]);
+    session.type_bytes(&[0x1b]);
+    on_screen(&session, size, &[], &["/status"]);
+    session.type_bytes(b"/quit\r");
+    assert_eq!(session.wait_exit().code(), Some(0));
+    session.settled_text()
+}
+
+#[test]
+fn no_color_keeps_the_session_and_its_emphasis_and_writes_no_colour() {
+    // fx v0.0.21: `NO_COLOR` set to anything but nothing (`noColorValue`,
+    // `terminal_env.zig:11-13`) keeps the session and drops every colour, while
+    // bold, italic, reverse and links stay (`colors_enabled`,
+    // `engine.zig:3804-3809`). The same session with it set to nothing is the
+    // other half: it is drawn in colours, so the first half cannot pass on a
+    // session that had none.
+    let coloured = a_whole_session(&[("NO_COLOR", "")]);
+    assert!(
+        sgr_attributes(&coloured)
+            .iter()
+            .any(|attribute| is_a_colour(attribute)),
+        "an empty NO_COLOR counts as unset: {coloured:?}"
+    );
+
+    let plain = a_whole_session(&[("NO_COLOR", "1")]);
+    let attributes = sgr_attributes(&plain);
+    let colours: Vec<&String> = attributes
+        .iter()
+        .filter(|attribute| is_a_colour(attribute))
+        .collect();
+    assert_eq!(colours, Vec::<&String>::new(), "colours went out");
+    for kept in ["1", "3"] {
+        assert!(attributes.iter().any(|attribute| attribute == kept));
+    }
+    assert!(plain.contains("\u{1b}]8;"), "the answer's link is gone");
+
+    // The way back in goes out after the last frame, and is plain text
+    // (`exitLineStyle`, `render.zig:956-960`).
+    let after = after_the_restore(&plain);
+    let handoff = after
+        .find("Resume this session with:\r\nxfx --resume ")
+        .unwrap_or_else(|| panic!("the exit named no session: {after:?}"));
+    assert!(!after[handoff..].contains('\u{1b}'), "{after:?}");
+    assert_eq!(sgr_runs(after), Vec::<String>::new(), "{after:?}");
+}
+
+#[test]
+fn a_dumb_terminal_is_refused_before_it_is_taken_and_told_of_ask() {
+    // `ensureInteractive` (`shell_runtime.zig:203-210@v0.0.21`) and the line it
+    // is said in (`app_entry_runtime.zig:227-230`).
+    let sandbox = Sandbox::new();
+    let pty = Pty::open();
+    let before = modes(&pty);
+    let mut command = tui(&sandbox);
+    command.env("TERM", "dumb");
+    let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
+    assert_eq!(session.wait_exit().code(), Some(1));
+    assert_eq!(
+        session.settled_text(),
+        "xfx: TERM=dumb can't show the interactive session; use xfx ask, or run xfx in a \
+         terminal that supports cursor movement\r\n"
+    );
+    assert_eq!(before, modes(&pty), "a refused launch touched the terminal");
+
+    // The line shell moves no cursor, so it still opens there.
+    let pty = Pty::open();
+    let mut command = sandbox.command();
+    command.env("TERM", "dumb");
+    let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
+    session.wait_for("> ");
+    session.type_line("/quit");
+    assert_eq!(session.wait_exit().code(), Some(0));
+}
+
+#[test]
+fn a_command_learns_whether_the_terminal_is_light_only_when_the_terminal_said_so() {
+    // fx v0.0.21 (`detectTheme`, `theme_detection.zig:33-52`; `programIdentity`,
+    // `tool_runtime.zig:342-348`; e2e `tui-startup.test.ts:462`): what the
+    // terminal answered or reported reaches a command as `COLORFGBG`; a dark
+    // screen nobody confirmed, and a theme the user pinned, do not.
+    use support::fake_gateway::{content_only, finish, sse_body, tool_call, Reply};
+    const WHITE: &[u8] = b"\x1b]11;rgb:ffff/ffff/ffff\x1b\\";
+    const BLACK: &[u8] = b"\x1b]11;rgb:0000/0000/0000\x1b\\";
+    const NOTHING: &[u8] = b"";
+    const TURNED_LIGHT: &[u8] = b"\x1b[?997;2n";
+    for (answer, set, reported, told) in [
+        (WHITE, None, NOTHING, "0;15"),
+        (BLACK, None, NOTHING, "15;0"),
+        (BLACK, None, TURNED_LIGHT, "0;15"),
+        (NOTHING, None, NOTHING, "unset"),
+        (NOTHING, Some(("COLORFGBG", "0;15")), NOTHING, "0;15"),
+        (WHITE, Some(("NO_COLOR", "1")), NOTHING, "0;15"),
+        (NOTHING, Some(("XFX_THEME", "light")), TURNED_LIGHT, "unset"),
+    ] {
+        let gateway = FakeGateway::start(vec![
+            Reply::Sse(sse_body(&[
+                tool_call(
+                    "call-0",
+                    "terminal",
+                    serde_json::json!({
+                        "action": "exec",
+                        "command": "printf %s \"${COLORFGBG-unset}\" > told.txt",
+                    }),
+                ),
+                finish("tool-calls"),
+            ])),
+            Reply::Sse(content_only(&["MARKER-TOLD"])),
+        ]);
+        let sandbox = Sandbox::new();
+        let pty = Pty::open_silent();
+        pty.resize(24, 80);
+        let mut command = tui_with(&sandbox, &gateway);
+        command.env("XFX_PERMISSION_MODE", "yolo");
+        command.envs(set);
+        let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
+        session.wait_for(PROBE);
+        session.type_bytes(answer);
+        session.type_bytes(b"\x1b[2;1R");
+        session.wait_for(FRAME_END);
+        session.type_bytes(reported);
+        session.type_bytes(b"probe\r");
+        session.wait_for("MARKER-TOLD");
+        wait_for_the_turn_to_conclude(&sandbox);
+        let said = std::fs::read_to_string(sandbox.workspace.join("told.txt"))
+            .expect("the command ran and wrote what it was told");
+        assert_eq!(said, told, "{answer:?} {set:?} {reported:?}");
+        session.type_bytes(&[0x04]);
+        assert_eq!(session.wait_exit().code(), Some(0));
+    }
+}
+
+#[test]
+fn an_ask_on_a_terminal_writes_no_colour_and_no_link_however_it_is_told() {
+    // fx's `ask` draws its answer in colours unless `--no-color`, `NO_COLOR`
+    // or `TERM=dumb` says not to (`cli_ask.zig:2037-2038@v0.0.21`). xfx's
+    // prints the answer as text, so the flag is taken and holds.
+    for (flag, name, value) in [
+        (None, "NO_COLOR", ""),
+        (None, "NO_COLOR", "1"),
+        (None, "TERM", "dumb"),
+        (Some("--no-color"), "NO_COLOR", ""),
+    ] {
+        let gateway = FakeGateway::start(vec![support::fake_gateway::Reply::Sse(
+            support::fake_gateway::content_only(&[
+                "**bold** and `code`, [x](https://example.com) ok",
+            ]),
+        )]);
+        let sandbox = Sandbox::new();
+        let pty = Pty::open();
+        let mut command = tui_with(&sandbox, &gateway);
+        command.env(name, value);
+        command.args(["ask", "--no-save"]).args(flag).arg("hello");
+        let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
+        assert_eq!(
+            session.wait_exit().code(),
+            Some(0),
+            "{flag:?} {name}={value}"
+        );
+        let text = session.settled_text();
+        assert!(text.contains("**bold** and `code`"), "{text:?}");
+        assert_eq!(
+            sgr_runs(&text),
+            Vec::<String>::new(),
+            "{flag:?} {name}={value}"
+        );
+        assert!(!text.contains("\u{1b}]8;"), "{text:?}");
+    }
+}
+
+// ---------------------------------------------------------------------------
 // the band
 // ---------------------------------------------------------------------------
 //
@@ -5316,7 +5532,7 @@ fn a_running_turn_says_what_it_is_doing_on_the_row_above_the_composer() {
         "a completed frame carrying the activity row and the composer below it",
         |text| {
             last_frame(text).is_some_and(|frame| {
-                frame.contains(";1H\u{1b}[38;5;252m\u{2022} Thinking")
+                frame.contains(";1H\u{1b}[38;5;252m\u{2022} Working")
                     && frame.contains("\u{1b}[38;5;255m\u{2503}")
             })
         },
@@ -5332,7 +5548,7 @@ fn a_running_turn_says_what_it_is_doing_on_the_row_above_the_composer() {
     // the first dash, whatever byte carried the transition there.
     let frame = last_frame(&activated).expect("a completed frame carrying the activity row");
     assert!(
-        frame.contains(";1H\u{1b}[38;5;252m\u{2022} Thinking"),
+        frame.contains(";1H\u{1b}[38;5;252m\u{2022} Working"),
         "the completed frame lost the activity row's own literal foreground: {frame:?}"
     );
     assert!(
@@ -5379,12 +5595,12 @@ fn the_activity_rows_literal_foreground_is_the_light_palettes_too_on_a_real_term
         "a completed frame carrying the activity row in the light palette",
         |text| {
             last_frame(text)
-                .is_some_and(|frame| frame.contains(";1H\u{1b}[38;5;238m\u{2022} Thinking"))
+                .is_some_and(|frame| frame.contains(";1H\u{1b}[38;5;238m\u{2022} Working"))
         },
     );
     let frame = last_frame(&activated).expect("a completed frame carrying the activity row");
     assert!(
-        frame.contains(";1H\u{1b}[38;5;238m\u{2022} Thinking"),
+        frame.contains(";1H\u{1b}[38;5;238m\u{2022} Working"),
         "the completed frame lost the activity row's own literal foreground: {frame:?}"
     );
 
@@ -5903,7 +6119,7 @@ fn a_command_that_outlasts_its_turn_is_on_the_screen_and_ends_with_the_session()
             &session,
             (24, 100),
             &[
-                "\u{2514} Still running sleep 60 & echo $! > it.pid; wait",
+                "\u{25cf} Still running sleep, echo",
                 "still running: sleep 60 & echo $! > it.pid; wait (",
                 "\u{b7} it ends with this session",
                 "running sleep 60 & echo",
@@ -5950,8 +6166,8 @@ fn a_command_that_outlasts_its_turn_is_on_the_screen_and_ends_with_the_session()
 #[test]
 fn escape_twice_stops_a_running_command_and_its_group_at_once_as_upstreams_does() {
     // Upstream kills a running command at the keystroke
-    // (`fx-interrupt-cmd-40x120-cmd-cc`: `└ Cancelled sleep 6` and the call's
-    // own `Cancelled sleep 6 · …` line at once) and the next request answers the call
+    // (`fx-interrupt-cmd-40x120-cmd-cc`: `● Cancelled sleep 6` and the group's
+    // own `▪ Cancelled · …` line at once) and the next request answers the call
     // `{"type":"error-text","value":"aborted by user"}` before `<turn_aborted>`
     // (`fx-interrupt-next-cmd-40x120-bodies/003-completion.json`;
     // `vercel-labs/fx@c1db9191 src/core/session/session.zig:64`, `:2701-2747`).
@@ -5999,7 +6215,7 @@ fn escape_twice_stops_a_running_command_and_its_group_at_once_as_upstreams_does(
         );
         std::thread::sleep(std::time::Duration::from_millis(20));
     };
-    on_screen(&session, (24, 80), &["Running sleep 30"], &[]);
+    on_screen(&session, (24, 80), &["Running sleep, echo"], &[]);
 
     // Escape, and a second one inside upstream's one-second window.
     let stopped_at = std::time::Instant::now();
@@ -6020,7 +6236,10 @@ fn escape_twice_stops_a_running_command_and_its_group_at_once_as_upstreams_does(
     on_screen(
         &session,
         (24, 80),
-        &["\u{2514} Cancelled sleep 30", "\u{25aa} Cancelled sleep 30"],
+        &[
+            "\u{25cf} Cancelled sleep, echo",
+            "\u{25aa} Cancelled \u{b7} What can",
+        ],
         &["Running sleep"],
     );
 
@@ -6098,7 +6317,7 @@ fn an_interrupt_drops_the_steer_that_was_waiting_rather_than_delivering_it() {
     on_screen(
         &session,
         (24, 80),
-        &["\u{25aa} Cancelled sleep 30"],
+        &["\u{25aa} Cancelled \u{b7} What can"],
         &["\u{250b} change tone"],
     );
     assert!(matches!(session.state(), Wait::Running));
@@ -8059,7 +8278,7 @@ fn a_rule_that_asks_before_a_read_puts_the_read_band_up_in_auto_and_a_no_is_deni
     on_screen(
         &session,
         (40, 120),
-        &["Denied secret.txt", "1 denied", "MARKER-AFTER-NO"],
+        &["\u{25cf} Denied secret.txt", "MARKER-AFTER-NO"],
         &["Would you like to allow this action?"],
     );
     let requests = gateway.requests();
@@ -8233,9 +8452,8 @@ fn a_refusal_in_the_band_leaves_the_file_alone() {
     );
     // The refusal reached the user as well, on a row of its own: a denial
     // nobody can see is the same as no denial at all. Said as upstream's tool
-    // group says it -- the call's row and the header's count
-    // (`fx-approvals-cc-40x120-after-cc`: `└ Denied file`, `· 1 denied`).
-    let text = session.wait_for("Denied file");
+    // group says it -- the call's row and the header's count.
+    let text = session.wait_for("Denied notes.txt");
     assert!(
         text.contains("1 denied"),
         "the turn was told no and the header did not count it: {text:?}"
@@ -8315,7 +8533,7 @@ fn the_thinking_clock_is_frozen_while_the_panel_is_up() {
     session.type_bytes(b"edit the notes\r");
     // Without the row, its absence below would prove nothing.
     session.wait_until("the turn's row while its first request is held", |text| {
-        thinking_row(text)
+        working_row(text)
     });
     release.store(true, std::sync::atomic::Ordering::SeqCst);
     let shown = session.wait_for(PERMISSION_TITLE);
@@ -8338,7 +8556,7 @@ fn the_thinking_clock_is_frozen_while_the_panel_is_up() {
     // ` <label> (`), because the document may say the same words -- a tool
     // line reads `Running sleep 30`.
     let screen = Screen::painted(&text, 24, 80).expect("a complete frame");
-    for label in ["Thinking", "Running", "Generating"] {
+    for label in ["Working", "Thinking", "Running", "Generating"] {
         assert!(
             !beside.contains(label),
             "a turn row was painted beside the question: {beside:?}"
@@ -8388,7 +8606,7 @@ fn ctrl_c_at_a_question_denies_only_the_call_and_the_turn_goes_on() {
     // The refusal is the call's own row in the tool group, as upstream draws
     // a call the user refused.
     assert!(
-        session.text().contains("\u{2514} Denied file"),
+        session.text().contains("Denied notes.txt"),
         "the refusal never reached the user: {:?}",
         session.text()
     );
@@ -9515,11 +9733,11 @@ fn an_ordinary_exit_leaves_no_independent_diagnostic_behind() {
     );
 }
 
-/// Whether the turn's row has said `Thinking (<seconds>s)` -- the row's own
+/// Whether the turn's row has said `Working (<seconds>s)` -- the row's own
 /// text (`src/tui/activity.rs`'s `marked_row`), whole, so neither half can be
 /// satisfied by something else on the terminal.
-fn thinking_row(text: &str) -> bool {
-    const LABEL: &str = " Thinking (";
+fn working_row(text: &str) -> bool {
+    const LABEL: &str = " Working (";
     text.match_indices(LABEL).any(|(at, _)| {
         let rest = &text[at + LABEL.len()..];
         let digits = rest.bytes().take_while(u8::is_ascii_digit).count();

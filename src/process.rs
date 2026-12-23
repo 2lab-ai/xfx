@@ -55,6 +55,7 @@
 use std::ffi::OsStr;
 use std::io;
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// Held by every start of a child of xfx's ([`spawn`]), and by every pipe
@@ -211,6 +212,31 @@ pub fn command(program: impl AsRef<OsStr>) -> Command {
     #[cfg(unix)]
     clean_signals(&mut command);
     command
+}
+
+/// What the terminal said of its background: nothing yet, dark or light.
+/// Written by the thread that draws, read by the one that starts a command.
+static TERMINAL_BACKGROUND: AtomicU8 = AtomicU8::new(UNSAID);
+const UNSAID: u8 = 0;
+const DARK: u8 = 1;
+const LIGHT: u8 = 2;
+
+/// Records that the terminal said it is `light`, or not: its answer, its
+/// environment or its report, never a theme the user pinned and never the dark
+/// a launch assumes (`noteTerminalMode`, `theme.zig:637-645@v0.0.21`).
+pub(crate) fn terminal_background(light: bool) {
+    TERMINAL_BACKGROUND.store(if light { LIGHT } else { DARK }, Ordering::Release);
+}
+
+/// `COLORFGBG` for a command the model starts, "foreground;background" as vim,
+/// bat and delta read it, or nothing when the terminal said nothing
+/// (`child_env.zig:164-187@v0.0.21`).
+pub(crate) fn colorfgbg() -> Option<&'static str> {
+    match TERMINAL_BACKGROUND.load(Ordering::Acquire) {
+        DARK => Some("15;0"),
+        LIGHT => Some("0;15"),
+        _ => None,
+    }
 }
 
 /// This process started over with `args` in `folder`: xfx itself, going on

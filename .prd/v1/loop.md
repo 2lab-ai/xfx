@@ -22,12 +22,10 @@ machine-wide lock, and at most one of them owns `src/tui/shell.rs`.
 
 | ID | Status | Branch | Scope and next evidence |
 |---|---|---|---|
-| V1-RESUME | 🟡 | v1/resume | Folder question, question asked again, note on calls that may have run, 100 MB log. |
-| V1-FORK | 🔴 | v1/fork | Fork after the last turn, title on demand, titles on llmux. |
+| V1-FORK | 🟡 | v1/fork | Fork after the last turn, title on demand, titles on llmux. |
 | V1-ROWS | 🟡 | v1/rows | v0.0.21 row corpus and paired captures. |
 | V1-STREAM | 🔴 | v1/stream | Partial lines formatted, no flicker, bounded frames. |
-| V1-COLOR | 🟡 | v1/color | `NO_COLOR`, `--no-color`, `TERM=dumb`, child `COLORFGBG`. |
-| V1-THEME | 🔴 | v1/theme | Shipped and user themes, live preview, rollback, tables repainted. |
+| V1-THEME | 🟡 | v1/theme | Shipped and user themes, live preview, rollback, tables repainted. |
 | V1-COPY | 🟡 | v1/copy | Targets and picker. Text paste. |
 | V1-SLASH | 🔴 | v1/slash | Registry, arguments, retired aliases, help entries. |
 | V1-CALLS | 🔴 | v1/calls | One line per call with model, time and tokens. |

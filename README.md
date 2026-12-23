@@ -427,6 +427,9 @@ switch for the terminal bell the full-screen shell rings when a turn ends and
 when it stops to ask you something -- and any other value starts it on;
 otherwise the profile's `notifications` decides, and on a machine that never
 set it the bell is on for macOS and off elsewhere, as upstream's sounds are.
+`NO_COLOR`, set to anything, opens the full-screen shell without colors; bold,
+reverse and links stay. On `TERM=dumb` it does not open: use `xfx ask` or
+`XFX_TUI=0` there.
 
 A link in a workspace skill root (`.xfx/skills`, `skills/`) is followed only
 when it resolves inside that workspace, or inside a directory you name: the

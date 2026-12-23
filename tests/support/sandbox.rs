@@ -98,9 +98,9 @@ impl Sandbox {
         command.current_dir(&self.workspace);
         clear_env(command);
         command.env("HOME", &self.home);
-        // A shell is a terminal program; a terminal that claims to be nothing
-        // is still a terminal, and the shell must not depend on this.
-        command.env("TERM", "dumb");
+        // A terminal that moves its cursor: the TUI refuses `TERM=dumb`, and
+        // nothing else reads the name. The cases that say so name it.
+        command.env("TERM", "xterm-256color");
         // A bare `xfx` on a terminal is the TUI. The controlled environment
         // pins the line shell, because that is what every suite but
         // `tests/tui.rs` drives through its pty; the TUI suite opts back in.

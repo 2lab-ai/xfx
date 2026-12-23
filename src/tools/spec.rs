@@ -222,6 +222,23 @@ impl ToolInput {
         }
     }
 
+    /// What the call's row says besides [`Self::target`].
+    pub fn about(&self) -> super::row::About {
+        use super::row::About;
+        let folder = |path: &Option<String>| path.clone().map_or(About::Nothing, About::Folder);
+        match self {
+            Self::ReadFile(input) => About::Lines {
+                first: Some(input.start_line as u64).filter(|first| *first > 1),
+                count: input.line_count.map(|count| count as u64),
+            },
+            Self::GlobFiles(input) => folder(&input.path),
+            Self::GrepFiles(input) => folder(&input.path),
+            Self::Terminal(input) => About::command(input.target()),
+            Self::McpSelectTool(input) => About::Mcp(crate::mcp::words::guessed(&input.name, None)),
+            _ => About::Nothing,
+        }
+    }
+
     /// The verbs this call's row is shown with, when they are not its tool's:
     /// a `skill` call that reads a resource other than `SKILL.md` is
     /// `Reading skill resource`, as upstream's per-call presentation says
@@ -300,6 +317,19 @@ pub struct Shown {
     /// The call's own argument ([`ToolInput::target`]), or `None` when it had
     /// none or did not decode.
     pub target: Option<String>,
+    /// What else its row says ([`ToolInput::about`]).
+    pub about: super::row::About,
+}
+
+impl Shown {
+    /// A call about a command that already runs, named by that command.
+    pub(crate) fn of_command(self, command: String) -> Self {
+        Self {
+            about: super::row::About::command(&command),
+            target: Some(command),
+            ..self
+        }
+    }
 }
 
 /// How a call ended, for the person watching it -- beside [`ToolResult::ok`],
@@ -471,20 +501,31 @@ pub struct ToolResult {
     /// result is returned by value through every refusal path, and most
     /// carry no change.
     pub change: Option<Box<ApprovalDiff>>,
-    /// What the person watching is shown of the call where that is not what
-    /// the model is told: a command its turn stopped, whose model-facing
-    /// answer is only `aborted by user` while upstream's full transcript
-    /// shows the command's output and the signal it died of
-    /// (`fx-resume-tools-40x120-live-ctrl-o`: `│ signal 15`). Never part of
+    /// What only the person watching is told of the call. Never part of
     /// [`Self::output`] or of the session's log. Boxed for the reason
     /// [`Self::change`] is.
-    pub presented: Option<Box<String>>,
+    pub watched: Option<Box<Watched>>,
     /// The image the result carries for the model beside [`Self::output`]:
     /// `read_file` of an image file (`read_file.zig:228-278`), and none for
     /// any other call. Only a result that succeeded carries one. Boxed: a
     /// result travels by value through every refusal path, and almost none
     /// carries an image.
     pub image: Option<Box<crate::image::ToolImage>>,
+}
+
+/// What only the person watching is told of a call ([`ToolResult::watched`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Watched {
+    /// What they are shown where that is not what the model is told: a command
+    /// its turn stopped, whose model-facing answer is only `aborted by user`
+    /// while upstream's full transcript shows the command's output and the
+    /// signal it died of (`fx-resume-tools-40x120-live-ctrl-o`:
+    /// `│ signal 15`).
+    pub presented: Option<String>,
+    /// The file it read or changed, as it was resolved: what the call's row
+    /// links to. Never the path the model named, which a symlink can make
+    /// another file.
+    pub file: Option<std::path::PathBuf>,
 }
 
 /// What follows the tool's name in every refusal ([`ToolResult::refused`]).
@@ -512,7 +553,7 @@ impl ToolResult {
             outcome: Outcome::Finished,
             changes: None,
             change: None,
-            presented: None,
+            watched: None,
             image: None,
         }
     }
@@ -555,15 +596,27 @@ impl ToolResult {
             outcome: Outcome::Finished,
             changes: None,
             change: None,
-            presented: None,
+            watched: None,
             image: None,
         }
     }
 
+    /// The same result, of a call that read or changed `file`.
+    pub fn of_file(mut self, file: &std::path::Path) -> Self {
+        self.watched.get_or_insert_default().file = Some(file.to_path_buf());
+        self
+    }
+
+    /// What the person watching is shown instead of the output
+    /// ([`Watched::presented`]).
+    pub fn presented(&self) -> Option<&str> {
+        self.watched.as_deref()?.presented.as_deref()
+    }
+
     /// The same result, showing the person watching `presented` instead of
-    /// its output ([`Self::presented`]).
+    /// its output ([`Watched::presented`]).
     pub fn presenting(mut self, presented: String) -> Self {
-        self.presented = Some(Box::new(presented));
+        self.watched.get_or_insert_default().presented = Some(presented);
         self
     }
 
@@ -626,6 +679,10 @@ fn summarize(text: &str) -> String {
     }
 }
 
+/// How [`execution_failure`] opens, by which a row knows a failure written for
+/// the model alone (`super::row::reason`).
+pub(crate) const EXECUTION_FAILURE: &str = r#"{"error":{"type":"tool_execution_failed""#;
+
 /// Upstream's model-facing failure of a tool call that got past its
 /// preflight and then could not be done (`toolExecutionFailureJson`,
 /// `vercel-labs/fx@c1db9191 src/core/tooling/tool_result_errors.zig:323-347`),
@@ -644,7 +701,7 @@ pub(crate) fn execution_failure(
 ) -> String {
     let quoted = |text: &str| serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_string());
     let mut out = format!(
-        r#"{{"error":{{"type":"tool_execution_failed","tool_name":{},"message":{}"#,
+        r#"{EXECUTION_FAILURE},"tool_name":{},"message":{}"#,
         quoted(tool),
         quoted(message)
     );
@@ -1274,7 +1331,7 @@ impl ToolContext {
         let mut shown = spec.shown(input);
         if let Some(id) = super::terminal::asked_about(spec, input) {
             let command = self.commands().command_of(&id);
-            shown.target = Some(command.unwrap_or_else(|| super::terminal::unnamed(&id)));
+            shown = shown.of_command(command.unwrap_or_else(|| super::terminal::unnamed(&id)));
         }
         shown
     }
@@ -1363,6 +1420,7 @@ impl ToolSpec {
                 .as_ref()
                 .and_then(ToolInput::presentation)
                 .unwrap_or(self.presentation),
+            about: decoded.as_ref().map(ToolInput::about).unwrap_or_default(),
             target: decoded.and_then(|decoded| decoded.target().map(str::to_string)),
         }
     }

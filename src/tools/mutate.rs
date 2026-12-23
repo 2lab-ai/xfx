@@ -812,6 +812,7 @@ fn commit(
             format!("No changes to {}", plan.display()),
             format!("{} is already what was asked for", plan.display()),
         )
+        .of_file(plan.target())
         .ending(Outcome::Unchanged);
     }
 
@@ -870,6 +871,7 @@ fn commit(
             }
             let summary = describe(plan);
             ToolResult::success(summary.clone(), summary)
+                .of_file(plan.target())
                 .with_changes(changes)
                 .with_change(plan.diff().cloned())
                 .with_feedback(feedback)

@@ -32,7 +32,41 @@
 //! a [`Mode`] and nothing else, so a session following one is following which
 //! way round the terminal is rather than re-reading its background colour.
 
+use std::ffi::OsStr;
+use std::sync::OnceLock;
+
 use super::check::Color;
+
+/// Whether this process draws colours, once a launch has decided it.
+static COLOURS: OnceLock<bool> = OnceLock::new();
+
+/// Whether colours are on: the one place that says so.
+///
+/// Off, a session keeps everything else it draws -- bold, italic, underline,
+/// strike, reverse and links -- as fx v0.0.21's does (`colors_enabled`,
+/// `src/core/terminal/engine.zig:3804-3809`). What asks is what writes: the
+/// row every painter goes through ([`super::frame::row_text`]) and the line
+/// that names the session to resume. A palette goes on answering with its
+/// colours either way, so a painter never has to ask; a new writer outside a
+/// row -- a terminal colour set with `OSC 10` or `11` -- does.
+///
+/// For the whole process, as fx's is, because the painter, the grid and the
+/// output check read a row apart and have to read it alike.
+pub(crate) fn colours_on() -> bool {
+    COLOURS.get().copied().unwrap_or(true)
+}
+
+/// Decides [`colours_on`] from the value of `NO_COLOR`, before anything is
+/// painted. The first call decides; a session never changes its mind.
+pub(crate) fn decide_colours(no_color: Option<&OsStr>) {
+    let _ = COLOURS.set(wants_colours(no_color));
+}
+
+/// `NO_COLOR` set to anything but nothing turns colours off, `0` too
+/// (`noColorValue`, `terminal_env.zig:11-13@v0.0.21`; no-color.org).
+fn wants_colours(no_color: Option<&OsStr>) -> bool {
+    no_color.is_none_or(OsStr::is_empty)
+}
 
 /// The variable that fixes the palette without asking the terminal.
 ///
@@ -349,26 +383,54 @@ pub(crate) enum DocumentRow {
 /// Shared, not copied: a row is handed from the group to the transcript, the
 /// append and the grid's two copies of the screen.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Redraw(std::sync::Arc<[String; 2]>);
+pub(crate) struct Redraw {
+    drawn: std::sync::Arc<[String; 2]>,
+    /// What the row is once the rows under it are collapsed away, for a
+    /// group's header, which then counts what they said.
+    folded: Option<std::sync::Arc<[String; 2]>>,
+}
 
 impl Redraw {
     /// The row drawn in the dark palette and in the light one.
     pub(crate) fn new(dark: String, light: String) -> Self {
-        Self(std::sync::Arc::new([dark, light]))
+        Self {
+            drawn: std::sync::Arc::new([dark, light]),
+            folded: None,
+        }
+    }
+
+    /// The same row, which is `folded` once the rows under it go.
+    pub(crate) fn folding_to(self, folded: Self) -> Self {
+        Self {
+            folded: Some(folded.drawn),
+            ..self
+        }
+    }
+
+    /// The row once the rows under it have gone, where that is another.
+    pub(crate) fn folded(&self) -> Option<Self> {
+        self.folded.as_ref().map(|drawn| Self {
+            drawn: std::sync::Arc::clone(drawn),
+            folded: None,
+        })
     }
 
     /// The row as it is drawn in `mode`.
     pub(crate) fn drawn(&self, mode: Mode) -> &str {
         match mode {
-            Mode::Dark => &self.0[0],
-            Mode::Light => &self.0[1],
+            Mode::Dark => &self.drawn[0],
+            Mode::Light => &self.drawn[1],
         }
     }
 
     /// Both drawings, each changed by `cut` -- cut to the width the row is
     /// written at (`super::transcript`'s `ellipsized`).
     pub(crate) fn map(&self, mut cut: impl FnMut(&str) -> String) -> Self {
-        Self::new(cut(&self.0[0]), cut(&self.0[1]))
+        let mut both = |drawn: &[String; 2]| std::sync::Arc::new([cut(&drawn[0]), cut(&drawn[1])]);
+        Self {
+            drawn: both(&self.drawn),
+            folded: self.folded.as_deref().map(both),
+        }
     }
 }
 
@@ -402,6 +464,12 @@ impl Palette {
     /// The hint row's own text (`statusline_style`).
     pub(crate) fn statusline(&self) -> &'static str {
         self.paint(STATUSLINE)
+    }
+
+    /// The mark of a call that did what it was asked, in the full transcript
+    /// (`system_notice_text_style`).
+    pub(crate) fn succeeded(&self) -> &'static str {
+        self.paint(NOTICE)
     }
 
     /// Secondary text: the welcome line's version, a turn's summary.
@@ -796,6 +864,22 @@ pub(crate) fn detect(env_theme: Option<&str>, osc: Option<Mode>, colorfgbg: Opti
         .unwrap_or(Mode::Dark)
 }
 
+/// The mode the terminal **said** it is in, by its answer or by its
+/// environment: [`detect`] without the user's pin and without the dark that is
+/// only assumed (`Detection.known`, `theme_detection.zig:16-19,33-52@v0.0.21`).
+///
+/// What a command may be told ([`crate::process::terminal_background`]).
+pub(crate) fn measured(
+    env_theme: Option<&str>,
+    osc: Option<Mode>,
+    colorfgbg: Option<&str>,
+) -> Option<Mode> {
+    if decided(env_theme) {
+        return None;
+    }
+    osc.or_else(|| colorfgbg.and_then(from_colorfgbg))
+}
+
 /// The colour the hint row's `⚡︎` is said in while Ultra mode is on: one
 /// yellow on either screen (`appendSessionStatusSegments`, `render.zig:396-400`,
 /// `c1db919`), `38;2;255;204;0` where upstream believes in truecolor and
@@ -1002,6 +1086,30 @@ mod tests {
         assert_eq!(detect(None, None, Some("0;15")), Mode::Light);
         assert_eq!(detect(None, None, None), Mode::Dark);
         assert_eq!(detect(Some("nonsense"), None, None), Mode::Dark);
+    }
+
+    #[test]
+    fn no_color_counts_only_when_it_holds_something() {
+        // `terminal_env.zig` "NO_COLOR counts only when it is set to something".
+        let wants = |value: Option<&str>| wants_colours(value.map(OsStr::new));
+        assert!(wants(None));
+        assert!(wants(Some("")));
+        assert!(!wants(Some("1")));
+        assert!(!wants(Some("0")));
+        // And a process nobody decided for -- every unit test -- draws them.
+        assert!(colours_on());
+    }
+
+    #[test]
+    fn a_mode_is_measured_only_when_the_terminal_gave_it() {
+        // `theme_detection.zig:33-52@v0.0.21`, its `known`.
+        let light = Some(Mode::Light);
+        assert_eq!(measured(None, light, Some("15;0")), light);
+        assert_eq!(measured(None, None, Some("0;15")), light);
+        assert_eq!(measured(None, None, Some("nonsense")), None);
+        assert_eq!(measured(None, None, None), None, "dark is only assumed");
+        assert_eq!(measured(Some("light"), light, Some("0;15")), None);
+        assert_eq!(measured(Some("nonsense"), light, None), light);
     }
 
     #[test]

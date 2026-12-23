@@ -80,6 +80,17 @@ pub fn run_blocking(cli: Cli) -> ExitCode {
         }
     }
     let _last = LetGo;
+    // The session draws by moving the cursor, which such a terminal cannot do.
+    // Refused first, as fx does, and not handed to the line shell
+    // (`ensureInteractive`, `shell_runtime.zig:203-210@v0.0.21`, and
+    // `app_entry_runtime.zig:227-230`).
+    if env_exception!(var_os("TERM")).is_some_and(|term| term == "dumb") {
+        return fail(
+            "TERM=dumb can't show the interactive session; use xfx ask, or run xfx in a terminal \
+             that supports cursor movement",
+        );
+    }
+    theme::decide_colours(env_exception!(var_os("NO_COLOR")).as_deref());
     let (resume, bash_only) = match cli.command {
         Command::Interactive { resume, bash_only } => (resume, bash_only),
         _ => (None, false),
@@ -531,12 +542,13 @@ fn hold(
     let colorterm = env_exception!(var("COLORTERM")).ok();
     // The variable a terminal names itself in (`theme_protocol.zig:49-51`).
     let term_program = env_exception!(var("TERM_PROGRAM")).ok();
+    let answered = cursor.background().and_then(theme::parse_osc11);
+    let (pinned, exported) = (env_theme.as_deref(), colorfgbg.as_deref());
+    if let Some(mode) = theme::measured(pinned, answered, exported) {
+        crate::process::terminal_background(mode == theme::Mode::Light);
+    }
     let palette = theme::Palette {
-        mode: theme::detect(
-            env_theme.as_deref(),
-            cursor.background().and_then(theme::parse_osc11),
-            colorfgbg.as_deref(),
-        ),
+        mode: theme::detect(pinned, answered, exported),
     };
 
     // The window title is the shell's to decide (`Shell::take_title`) and

@@ -4022,7 +4022,7 @@ fn a_command_past_its_deadline_is_killed_at_once_and_the_screen_says_it_timed_ou
         "{}",
         result.output
     );
-    let presented = result.presented.as_deref().expect("the screen's account");
+    let presented = result.presented().expect("the screen's account");
     assert!(
         presented.contains("<timed_out/>\n<stdout>\nstarted\n"),
         "{presented}"
@@ -4089,7 +4089,7 @@ fn a_stopped_command_is_asked_to_stop_and_the_screen_is_shown_how_it_ended() {
     };
     let (result, took) = stop_after("echo started; echo began > began; sleep 30");
     assert_eq!(result.output, "aborted by user");
-    let presented = result.presented.as_deref().expect("the screen's account");
+    let presented = result.presented().expect("the screen's account");
     assert!(presented.contains("<signal>15</signal>"), "{presented}");
     assert!(presented.contains("started"), "{presented}");
     // The line above is also met by the `<command>` line, which spells the
@@ -4100,7 +4100,7 @@ fn a_stopped_command_is_asked_to_stop_and_the_screen_is_shown_how_it_ended() {
     // One that will not stop when asked is killed once the grace is over.
     let (result, took) = stop_after("trap '' TERM; echo began > began; sleep 30 & wait");
     assert_eq!(result.output, "aborted by user");
-    let presented = result.presented.as_deref().expect("the screen's account");
+    let presented = result.presented().expect("the screen's account");
     assert!(
         presented.contains("<signal>9</signal>") || presented.contains("<exit_code>"),
         "{presented}"
