@@ -11286,6 +11286,24 @@ mod tests {
             self.terminal.lines.iter().map(row).collect()
         }
 
+        /// [`Self::screen`] without what the clock says: how many seconds the
+        /// turn took, and the dot that blinks while it runs. To hold one
+        /// session's to another's.
+        fn still(&self) -> Vec<String> {
+            let timeless = |row: String| {
+                let row = match row.strip_prefix("\u{2022} ") {
+                    Some(said) => format!("  {said}"),
+                    None => row,
+                };
+                let Some(at) = row.find("s (\u{2191}") else {
+                    return row;
+                };
+                let head = row[..at].trim_end_matches(|c: char| c.is_ascii_digit());
+                format!("{head}0{}", &row[at..])
+            };
+            self.screen().into_iter().map(timeless).collect()
+        }
+
         /// Everything the user can scroll back to and the screen, down to the
         /// turn's summary.
         fn kept(&self) -> Vec<String> {
@@ -11615,15 +11633,7 @@ mod tests {
     #[test]
     fn a_screen_of_another_size_holds_what_one_of_that_size_from_the_start_does() {
         // Every row: none that was painted for the old width, and none short of
-        // what a document laid out for this one shows. The turn's dot blinks by
-        // the clock.
-        let still = |it: Streamed| -> Vec<String> {
-            let row = |row: String| match row.strip_prefix("\u{2022} ") {
-                Some(said) => format!("  {said}"),
-                None => row,
-            };
-            it.screen().into_iter().map(row).collect()
-        };
+        // what a document laid out for this one shows.
         for over in [
             Over::Nothing,
             Over::Stream,
@@ -11632,7 +11642,7 @@ mod tests {
             Over::Approval,
         ] {
             for (rows, cols) in [(24, 50), (24, 120), (14, 80), (45, 80), (16, 44), (60, 130)] {
-                let wanted = still(with_a_document(rows, cols, over));
+                let wanted = with_a_document(rows, cols, over).still();
                 for says in [true, false] {
                     let sized = |sizes: &[(u16, u16)]| {
                         let mut it = with_a_document(24, 80, over);
@@ -11640,7 +11650,7 @@ mod tests {
                         for (rows, cols) in sizes {
                             it.resize(*rows, *cols);
                         }
-                        still(it)
+                        it.still()
                     };
                     assert_eq!(
                         sized(&[(rows, cols)]),
@@ -11650,7 +11660,7 @@ mod tests {
                     // And back: what the smaller screen had is not all it has.
                     assert_eq!(
                         sized(&[(rows, cols), (24, 80)]),
-                        still(with_a_document(24, 80, over)),
+                        with_a_document(24, 80, over).still(),
                         "{over:?} back from {rows}x{cols}, {says}"
                     );
                 }
@@ -11910,7 +11920,7 @@ mod tests {
             for met in [(18, 80), (24, 80)] {
                 let what = format!("{comes:?}, met {met:?}");
                 let whole = |it: &Streamed, rows, cols, step: &str| {
-                    assert_eq!(it.screen(), turn(rows, cols).screen(), "{what}: {step}");
+                    assert_eq!(it.still(), turn(rows, cols).still(), "{what}: {step}");
                     let (lost, _) = lost_and_twice(&it.terminal, 20);
                     assert_eq!(lost, [0; 0], "{what}: {step}");
                 };
@@ -11923,7 +11933,7 @@ mod tests {
                 let from = it.out.written.len();
                 assert!(asks(&it, 0), "{what}: not asked behind the rows");
                 let late = it.terminal.says();
-                let mut deliver = |it: &mut Streamed, late: &str| {
+                let deliver = |it: &mut Streamed, late: &str| {
                     it.shell.route_bytes(late.as_bytes());
                 };
 
@@ -12008,7 +12018,7 @@ mod tests {
         it.answer();
         it.answer();
         assert!(!it.band.on_alternate(), "the buffer was not given back");
-        assert_eq!(it.screen(), turn(24, 60).screen());
+        assert_eq!(it.still(), turn(24, 60).still());
         assert_eq!(lost_and_twice(&it.terminal, 20).0, [0; 0]);
     }
 
