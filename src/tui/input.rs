@@ -1026,9 +1026,9 @@ impl Decoder {
         }
     }
 
-    /// The terminal has been asked where its cursor is: the answer to the last
-    /// question is an [`Input::Cursor`], and one to a question before it is
-    /// nothing. Whether one is still to come is [`Self::expects_cursor`].
+    /// The terminal has been asked where its cursor is, and will say it in an
+    /// [`Input::Cursor`]. Whether one is still to come is
+    /// [`Self::expects_cursor`].
     pub(crate) fn expect_cursor(&mut self) {
         self.cursor_asked += 1;
     }
@@ -1652,10 +1652,11 @@ impl Decoder {
                         }
                         self.cursor_asked -= 1;
                         let screen = self.screen.take();
-                        out.push(match self.cursor_asked {
-                            0 => Input::Cursor(Said { cursor, screen }),
-                            _ => Input::Action(Action::Ignore),
-                        });
+                        out.push(Input::Cursor(Said {
+                            cursor,
+                            screen,
+                            since: self.cursor_asked,
+                        }));
                         return;
                     }
                 }
@@ -6844,25 +6845,26 @@ mod tests {
             }
             out
         };
-        let said = |row, column, screen| {
+        let said = |row, column, screen, since| {
             Input::Cursor(Said {
                 cursor: (row, column),
                 screen,
+                since,
             })
         };
         decoder.expect_cursor();
         assert_eq!(
             read(&mut decoder, b"a\x1b[12;40Rb"),
-            [Input::Text('a'), said(12, 40, None), Input::Text('b')]
+            [Input::Text('a'), said(12, 40, None, 0), Input::Text('b')]
         );
         assert!(!decoder.expects_cursor());
         assert_eq!(read(&mut decoder, b"\x1b[1;2R"), key);
-        // Two questions: the answer is the last one's.
+        // Two questions, and which of them an answer is to.
         decoder.expect_cursor();
         decoder.expect_cursor();
         assert_eq!(
             read(&mut decoder, b"\x1b[3;1R\x1b[4;1R"),
-            [Input::Action(Action::Ignore), said(4, 1, None)]
+            [said(3, 1, None, 1), said(4, 1, None, 0)]
         );
         // A terminal that says how large it is says it first, of its own
         // question.
@@ -6872,15 +6874,21 @@ mod tests {
             &mut decoder,
             b"\x1b[8;20;80t\x1b[3;1R\x1b[8;30;100t\x1b[4;1R",
         );
-        assert_eq!(sized.last(), Some(&said(4, 1, Some((30, 100)))));
-        assert!(sized[..sized.len() - 1]
-            .iter()
-            .all(|event| *event == Input::Action(Action::Ignore)));
+        let ignored = Input::Action(Action::Ignore);
+        assert_eq!(
+            sized,
+            [
+                ignored.clone(),
+                said(3, 1, Some((20, 80)), 1),
+                ignored,
+                said(4, 1, Some((30, 100)), 0)
+            ]
+        );
         decoder.expect_cursor();
         decoder.expect_cursor();
         assert_eq!(
             read(&mut decoder, b"\x1b[8;20;80t\x1b[3;1R\x1b[4;1R").last(),
-            Some(&said(4, 1, None))
+            Some(&said(4, 1, None, 0))
         );
         // What is no place on a screen is no answer.
         decoder.expect_cursor();

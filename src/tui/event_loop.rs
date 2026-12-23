@@ -1164,21 +1164,11 @@ fn commit_frame_led(
     // Where the cursor is, for the document of a screen that changed size
     // ([`super::resized`]): above the exits for the reason the theme query is,
     // and disposed of as it is, but for a prefix, which is asked again.
-    if !band.on_alternate() && shell.asks_where_the_cursor_is(now) {
-        let query = super::resized::QUERY.as_bytes();
-        if let Err(emit) = check_cursor_query(query)
-            .map_err(Emit::rejected)
-            .and_then(|()| out.emit(query))
-        {
-            shell.cursor_query_refused();
-            if matches!(emit, Emit::Partial { .. }) {
-                return recover_tear(emit, failures, now, "cursor query", || write_cleanup(out));
-            }
-            return match disposed(emit, failures, now) {
-                Some(fatal) => Err(fatal),
-                None => Ok(()),
-            };
-        }
+    if !band.on_alternate()
+        && shell.asks_where_the_cursor_is(now)
+        && !ask_the_terminal(shell, out, failures, now)?
+    {
+        return Ok(());
     }
     // The terminal's own text and background, where the theme sets them, for
     // the same reasons in the same place: ahead of the frame that is painted
@@ -1826,6 +1816,28 @@ fn aside_refused(
     }
 }
 
+/// Writes the question the shell has just said is asked
+/// ([`super::resized::QUERY`]). `Ok(false)` when it did not reach the terminal
+/// whole.
+fn ask_the_terminal(
+    shell: &mut Shell,
+    out: &mut impl Sink,
+    failures: &mut FrameFailures,
+    now: Instant,
+) -> io::Result<bool> {
+    let query = super::resized::QUERY.as_bytes();
+    let asked = check_cursor_query(query).map_err(Emit::rejected);
+    let Err(emit) = asked.and_then(|()| out.emit(query)) else {
+        return Ok(true);
+    };
+    shell.cursor_query_refused();
+    if matches!(emit, Emit::Partial { .. }) {
+        let cleaned = recover_tear(emit, failures, now, "cursor query", || write_cleanup(out));
+        return cleaned.map(|()| false);
+    }
+    disposed(emit, failures, now).map_or(Ok(false), Err)
+}
+
 /// [`check_theme_query`], for the question where the cursor is.
 fn check_cursor_query(bytes: &[u8]) -> io::Result<()> {
     let plane = super::check::PlaneKind::Primary;
@@ -2195,6 +2207,7 @@ fn commit_primary(
     }
     let staged = shell.stage_document();
     band.save_document();
+    let again = shell.owes_again();
     let mut assembly = Assembly(Vec::new());
     assembly.0.extend_from_slice(BEGIN_FRAME.as_bytes());
     // A resume's terminal reset, first in the update and ahead of the replay,
@@ -2348,13 +2361,15 @@ fn commit_primary(
         Ok(()) => {
             shell.settle_document();
             band.forget_saved();
-            let Some(ready) = ready else {
-                return Ok(settled);
-            };
-            if framed {
-                band.frame_landed_primary(&shell.geometry, ready.cursor);
+            if let Some(ready) = ready {
+                if framed {
+                    band.frame_landed_primary(&shell.geometry, ready.cursor);
+                }
+                landed_band(shell, failures, &ready);
             }
-            landed_band(shell, failures, &ready);
+            if again && shell.asks_what_it_was_on() {
+                ask_the_terminal(shell, out, failures, now)?;
+            }
             Ok(settled)
         }
         // The document landed whole and the band did not.
@@ -11568,7 +11583,7 @@ mod tests {
         fn is_told(&mut self, rows: u16, cols: u16) {
             adopt_resize(&mut self.shell, &mut self.band, || (rows, cols));
             self.answer();
-            self.frame();
+            self.answer();
         }
 
         fn answer(&mut self) {
@@ -11761,6 +11776,29 @@ mod tests {
             assert_eq!(it.screen(), before, "{rows}x{cols}");
             let (lost, _) = lost_and_twice(&it.terminal, 20);
             assert_eq!(lost, [0; 0], "{rows}x{cols}");
+        }
+        // And one it goes to after it has answered, with the rows for the
+        // other on their way.
+        for ((rows, cols), then) in [
+            ((14, 80), (24, 80)),
+            ((18, 80), (30, 80)),
+            ((30, 80), (18, 80)),
+            ((24, 60), (24, 80)),
+            ((24, 100), (20, 70)),
+        ] {
+            let mut it = Streamed::new(24, 80);
+            it.shell.says_cursor = true;
+            it.stream(&numbered(20), usize::MAX);
+            it.shell.apply(UiEvent::TurnEnded { failure: None });
+            it.frame();
+            it.terminal.resize(rows, cols);
+            adopt_resize(&mut it.shell, &mut it.band, || (rows, cols));
+            it.answer();
+            it.terminal.resize(then.0, then.1);
+            it.answer();
+            it.is_told(then.0, then.1);
+            let (lost, _) = lost_and_twice(&it.terminal, 20);
+            assert_eq!(lost, [0; 0], "{rows}x{cols} and then {then:?}");
         }
         // One that is never told of it is held no longer than a while.
         let mut it = Streamed::new(24, 80);

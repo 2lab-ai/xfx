@@ -681,8 +681,9 @@ pub(crate) struct Transcript {
     /// owed exactly as a refused append always did ([`Landed::None`]).
     staged: Option<Staged>,
     /// What the terminal has been given, for a screen of another size
-    /// ([`Self::lay_again`]).
+    /// ([`Self::lay_again`]), and the part of it that call last began with.
     written: Written,
+    laid_from: usize,
     /// The long rows the last write of a block cut, and the ones this write
     /// has cut so far, each with the width it was cut for and what it was cut
     /// to ([`Self::cut_for_screen`]).
@@ -765,6 +766,7 @@ struct Staged {
     block: bool,
     block_frozen: usize,
     since_anchor: Option<usize>,
+    laid_from: usize,
     taken: Vec<Op>,
 }
 
@@ -794,6 +796,7 @@ impl Transcript {
             block_open: false,
             staged: None,
             written: Written::new(),
+            laid_from: usize::MAX,
             kept_rows: RefCell::default(),
             #[cfg(test)]
             cut_long: std::cell::Cell::new(0),
@@ -1492,6 +1495,7 @@ impl Transcript {
             block: self.block,
             block_frozen: self.block_frozen,
             since_anchor: self.since_anchor,
+            laid_from: self.laid_from,
             taken: Vec::new(),
         });
     }
@@ -1522,6 +1526,7 @@ impl Transcript {
         self.block = staged.block;
         self.block_frozen = staged.block_frozen;
         self.since_anchor = staged.since_anchor;
+        self.laid_from = staged.laid_from;
         for op in staged.taken.into_iter().rev() {
             self.queue.push_front(op);
         }
@@ -1537,11 +1542,20 @@ impl Transcript {
     /// The document for a screen of another size: what was on the old one --
     /// its last rows, as `held` says -- laid out at `to`, everything queued
     /// with it, and at least `room` rows of it where there are that many.
+    /// `slip` says that the rows the last call gave cannot be relied on, nor so
+    /// many over them ([`super::resized::Proof::slip`]).
     ///
     /// Inside a staged frame, whose rows these are: the queue is taken as if
     /// it had been written, up to a half answer taken back, which the next
     /// write decides on its own.
-    pub(crate) fn lay_again(&mut self, held: Held, from: View, to: View, room: usize) -> Again {
+    pub(crate) fn lay_again(
+        &mut self,
+        held: Held,
+        slip: Option<usize>,
+        from: View,
+        to: View,
+        room: usize,
+    ) -> Again {
         let before = self.written.rows(from);
         let mut written = self.written.clone();
         while !matches!(self.queue.front(), None | Some(Op::TakeBack)) {
@@ -1574,6 +1588,15 @@ impl Transcript {
                 (first, if written.whole() { left } else { 0 })
             }
         };
+        let first = match slip {
+            None => first,
+            Some(over) => before
+                .iter()
+                .take(first)
+                .position(|row| row.part >= self.laid_from)
+                .unwrap_or(first)
+                .saturating_sub(over),
+        };
         let first = self.written.find(&before, first, &after, from, to);
         let since_anchor = written.since_anchor(&after);
         let Open {
@@ -1600,6 +1623,7 @@ impl Transcript {
         (self.tail, self.roles, self.painted) = (text, roles, rows);
         (self.block, self.kind, self.since_anchor) = (block, kind, since_anchor);
         let rows = after.split_off(first.min(after.len().saturating_sub(room)));
+        self.laid_from = rows.first().map_or(usize::MAX, |row| row.part);
         Again {
             foreign,
             append: Append {

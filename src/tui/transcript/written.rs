@@ -50,7 +50,7 @@ pub(crate) struct Laid {
 /// `at` of the `of` that part `part` takes there.
 pub(crate) struct Row {
     pub(crate) laid: Laid,
-    part: usize,
+    pub(super) part: usize,
     at: usize,
     of: usize,
 }
@@ -550,7 +550,9 @@ mod tests {
                         rows: rows.len(),
                         grown: 0,
                     };
-                    let mut again = transcript.lay_again(held, view(from), view(to), 0).append;
+                    let mut again = transcript
+                        .lay_again(held, None, view(from), view(to), 0)
+                        .append;
                     transcript.settle();
                     assert_eq!(again.rows, wanted, "{from} to {to}, {step}");
                     // And what is written next goes on from there.
@@ -587,7 +589,9 @@ mod tests {
                     rows: kept,
                     grown: 0,
                 };
-                let again = transcript.lay_again(held, view(from), view(to), 0).append;
+                let again = transcript
+                    .lay_again(held, None, view(from), view(to), 0)
+                    .append;
                 transcript.unstage();
                 let (had, has) = (letters(&rows[rows.len() - kept..]), letters(&again.rows));
                 // A row of the block is cut where the screen ends.
@@ -616,7 +620,7 @@ mod tests {
         transcript.resize_unfinished(20);
         let mut kept = |held| {
             transcript.stage();
-            let again = transcript.lay_again(held, view(40), view(20), 0);
+            let again = transcript.lay_again(held, None, view(40), view(20), 0);
             transcript.unstage();
             (again.append.rows.len(), again.foreign)
         };

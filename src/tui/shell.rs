@@ -124,7 +124,7 @@ use super::provider_picker::{self, ProviderPicker};
 use super::question::{self, QuestionPanel, QuestionRequest};
 use super::recall::Recall;
 use super::render_request::{Reason, RenderRequest};
-use super::resized::{Resized, Said};
+use super::resized::{Proof, Resized, Said};
 use super::retry;
 use super::router::{self, CommandHandlers};
 use super::rule_confirm::RuleConfirm;
@@ -807,6 +807,7 @@ pub(crate) struct StagedDocument {
     /// What a resume's reset staged into the update moves ([`Shell::wiped`]).
     wipe: bool,
     resized: Option<Resized>,
+    slip: Option<usize>,
     handoff: Option<u16>,
     tail_unknown: bool,
 }
@@ -1658,6 +1659,11 @@ pub(crate) struct Shell {
     tail_unknown: bool,
     /// The change of size the document has not been written again for yet.
     resized: Option<Resized>,
+    /// What the terminal is still to say of the last rows written for that, and
+    /// what it said when it was on a screen of another size
+    /// ([`Proof::slip`]).
+    proof: Option<Proof>,
+    slip: Option<usize>,
     /// Whether the terminal says where its cursor is when it is asked, as it
     /// did at launch.
     pub(super) says_cursor: bool,
@@ -3031,6 +3037,8 @@ impl Shell {
             handoff: None,
             tail_unknown: false,
             resized: None,
+            proof: None,
+            slip: None,
             says_cursor: false,
             draining: None,
             markdown: MarkdownProcessor::with_styles(markdown::ansi::Styles::new(theme::answer())),
@@ -13701,6 +13709,8 @@ impl Shell {
     pub(crate) fn wiped(&mut self) {
         self.wipe = false;
         self.resized = None;
+        self.proof = None;
+        self.slip = None;
         self.handoff = None;
         self.tail_unknown = false;
         self.document_rows = 0;
@@ -13737,6 +13747,8 @@ impl Shell {
     pub(crate) fn handed_off(&mut self) {
         self.handoff = None;
         self.resized = None;
+        self.proof = None;
+        self.slip = None;
         self.tail_unknown = false;
         self.document_rows = 0;
         self.refloat();
@@ -18243,6 +18255,7 @@ impl Shell {
             reword_debt: self.reword_debt.clone(),
             wipe: self.wipe,
             resized: self.resized.clone(),
+            slip: self.slip,
             handoff: self.handoff,
             tail_unknown: self.tail_unknown,
         }
@@ -18267,6 +18280,7 @@ impl Shell {
         self.reword_debt = staged.reword_debt;
         self.wipe = staged.wipe;
         self.resized = staged.resized;
+        self.slip = staged.slip;
         self.handoff = staged.handoff;
         self.tail_unknown = staged.tail_unknown;
         self.transcript.unstage();
@@ -19030,6 +19044,7 @@ impl Shell {
             && !self.decoder.pasting()
             && !self.decoder.quarantined()
             && (!self.decoder.expects_cursor()
+                || self.proof.is_some_and(|proof| proof.since == 0)
                 || self.resized.as_ref().is_some_and(Resized::waits));
         if let Some(resized) = &mut self.resized {
             resized.changed(left, asks);
@@ -19061,12 +19076,36 @@ impl Shell {
                 .is_some_and(|resized| resized.asks(now));
         if asks {
             self.decoder.expect_cursor();
+            if let Some(proof) = &mut self.proof {
+                proof.since += 1;
+            }
+        }
+        asks
+    }
+
+    /// Whether to ask the terminal, right behind the document's rows, if it was
+    /// on a screen of the size they were written for ([`Proof`]).
+    pub(crate) fn asks_what_it_was_on(&mut self) -> bool {
+        let asks = self.says_cursor
+            && !self.decoder.pasting()
+            && !self.decoder.quarantined()
+            && !self.decoder.expects_cursor();
+        if asks {
+            self.decoder.expect_cursor();
+            self.proof = Some(Proof {
+                screen: self.screen,
+                since: 0,
+            });
         }
         asks
     }
 
     pub(crate) fn cursor_query_refused(&mut self) {
         self.decoder.unexpect_cursor();
+        self.proof = self.proof.and_then(|proof| {
+            let since = proof.since.checked_sub(1)?;
+            Some(Proof { since, ..proof })
+        });
         if let Some(resized) = &mut self.resized {
             resized.refused();
         }
@@ -19075,6 +19114,17 @@ impl Shell {
     /// Takes where the terminal says its cursor is, or that it has not said in
     /// time.
     fn cursor_told(&mut self, said: Option<Said>) {
+        if let Some(said) = said {
+            if let Some(proof) = self.proof.filter(|proof| proof.since == said.since) {
+                self.proof = None;
+                self.slip = said.screen.and_then(|was| proof.slip(was));
+                return;
+            }
+            // A question before the last: nothing waits for it now.
+            if said.since > 0 {
+                return;
+            }
+        }
         // Not of the size it has now: it is asked again.
         if self.render.resize_pending() {
             return;
@@ -19089,7 +19139,7 @@ impl Shell {
             return;
         }
         let cursor = said.map(|said| said.cursor);
-        if resized.untouched(cursor) {
+        if resized.untouched(cursor) && self.slip.is_none() {
             return;
         }
         if resized.is_same() {
@@ -19130,7 +19180,8 @@ impl Shell {
         };
         let room = usize::from(self.geometry.floated(u32::MAX).content_bottom);
         let held = resized.held(self.geometry.rows, to.cols);
-        let again = self.transcript.lay_again(held, from, to, room);
+        let slip = self.slip.take();
+        let again = self.transcript.lay_again(held, slip, from, to, room);
         // In the colours and the words of now.
         self.retint_debt = false;
         self.collapse_debt = false;

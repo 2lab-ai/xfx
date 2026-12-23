@@ -34,6 +34,29 @@ pub(crate) const QUERY: &str = "\x1b[18t\x1b[6n";
 pub(crate) struct Said {
     pub(crate) cursor: (u16, u16),
     pub(crate) screen: Option<(u16, u16)>,
+    /// How many times it has been asked since the question this answers.
+    pub(crate) since: usize,
+}
+
+/// That the document was written for a screen of this size, until the terminal
+/// has said which one it was on: it can have gone to another between its answer
+/// and the rows. It is asked again right behind them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Proof {
+    pub(crate) screen: (u16, u16),
+    /// How many times it has been asked since.
+    pub(crate) since: usize,
+}
+
+impl Proof {
+    /// When it was on one of another size, `was`, none of those rows can be
+    /// relied on: a taller screen does not scroll where they were to scroll it,
+    /// a shorter one has them on its last row, a narrower one cuts them. And
+    /// so many more: the rows of the document they went over, which had come
+    /// back out of the scrollback of a taller one.
+    pub(crate) fn slip(self, was: (u16, u16)) -> Option<usize> {
+        (was != self.screen).then(|| usize::from(was.0.saturating_sub(self.screen.0)))
+    }
 }
 
 /// How long an answer is waited for, with nothing written meanwhile, and how
