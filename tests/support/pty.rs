@@ -325,7 +325,13 @@ impl Session {
     /// terminal, because that is what makes a typed Ctrl-C become a real SIGINT
     /// in the child's foreground process group rather than a byte in a buffer.
     pub fn spawn(pty: &Pty, command: Command) -> Self {
-        Self::spawn_owning(pty, command, true)
+        Self::spawn_owning(pty, command, true, None)
+    }
+
+    /// [`Self::spawn`] with standard output in a pipe, which the caller reads
+    /// from [`Self::child`]: `xfx ... | reader` typed at a terminal.
+    pub fn spawn_piping_stdout(pty: &Pty, command: Command) -> Self {
+        Self::spawn_owning(pty, command, true, Some(Stdio::piped()))
     }
 
     /// Spawns a child on the pty that does **not** take it as a controlling
@@ -344,16 +350,22 @@ impl Session {
     /// typed Ctrl-C becoming a real `SIGINT` needs one, and this constructor
     /// cannot prove that.
     pub fn spawn_without_taking_the_terminal(pty: &Pty, command: Command) -> Self {
-        Self::spawn_owning(pty, command, false)
+        Self::spawn_owning(pty, command, false, None)
     }
 
-    fn spawn_owning(pty: &Pty, mut command: Command, take_terminal: bool) -> Self {
+    fn spawn_owning(
+        pty: &Pty,
+        mut command: Command,
+        take_terminal: bool,
+        stdout: Option<Stdio>,
+    ) -> Self {
         let slave = open_slave(&pty.slave_path);
         let stdin = slave.try_clone().expect("clone the pty slave");
-        let stdout = slave.try_clone().expect("clone the pty slave");
+        let stdout =
+            stdout.unwrap_or_else(|| Stdio::from(slave.try_clone().expect("clone the pty slave")));
         command
             .stdin(Stdio::from(stdin))
-            .stdout(Stdio::from(stdout))
+            .stdout(stdout)
             .stderr(Stdio::from(slave));
         if take_terminal {
             // SAFETY: both calls are async-signal-safe and touch only this

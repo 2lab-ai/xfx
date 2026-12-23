@@ -712,6 +712,210 @@ fn auto_mode_reviews_an_unknown_command_instead_of_assuming_it_is_safe() {
     assert!(reason.contains("not recognized"), "{reason}");
 }
 
+/// A context over `tree` in `auto`, asking `prompter` when there is one.
+fn auto_asking(tree: &Tree, prompter: Option<ScriptedPrompter>) -> ToolContext {
+    let session = session(PermissionMode::Auto);
+    ToolContext::new(AccessScope::primary_only(tree.root()).expect("a usable primary root"))
+        .with_permissions(match prompter {
+            Some(prompter) => session.with_prompter(Box::new(prompter)),
+            None => session,
+        })
+}
+
+#[test]
+fn auto_with_nobody_to_ask_refuses_in_the_words_it_always_did() {
+    let tree = Tree::new();
+    let context = auto_asking(&tree, None);
+    assert_eq!(
+        fails(
+            &context,
+            "terminal",
+            json!({ "action": "exec", "command": "python3 -m unittest" }),
+        ),
+        "terminal was not permitted: `python3 -m unittest` is not admitted in auto mode because its arguments are outside the admitted grammar; ask the user to approve it, or use a command that only reads"
+    );
+    assert_eq!(
+        fails(
+            &context,
+            "write_file",
+            json!({ "path": ".zshrc", "content": "echo hi\n" }),
+        ),
+        "write_file was not permitted: auto mode does not change `.zshrc` on its own because `.zshrc` decides what runs later; ask the user to approve it"
+    );
+    assert!(!tree.root().join(".zshrc").exists());
+    let command = plan(&tree, "cargo test");
+    let mut nobody = session(PermissionMode::Auto);
+    assert_eq!(
+        nobody.decide_with_feedback(ProposedAction::Command(&command)).decision,
+        PolicyDecision::Deny {
+            cause: DenyCause::NotAutoAdmissible,
+            reason: "`cargo test` is not admitted in auto mode because it compiles or runs code from the workspace, which automatic mode is allowed to write; ask the user to approve it, or use a command that only reads".to_string(),
+        }
+    );
+    let server = xfx::permission::McpCallPlan {
+        alias: "mcp_x_echo".to_string(),
+        server: "x".to_string(),
+        arguments: "{}".to_string(),
+        key: "{}".to_string(),
+        control: None,
+    };
+    assert_eq!(
+        nobody.decide_with_feedback(ProposedAction::Mcp(&server)).decision,
+        PolicyDecision::Deny {
+            cause: DenyCause::NotAutoAdmissible,
+            reason: "the MCP tool `mcp_x_echo` is not admitted in auto mode because xfx cannot bound what a server's tool does; ask the user to allow it with a rule, or approve it in ask mode".to_string(),
+        }
+    );
+}
+
+#[test]
+fn auto_asks_about_a_command_it_does_not_run_by_itself_and_each_answer_is_what_it_is_in_ask() {
+    let run = json!({ "action": "exec", "command": "echo ran > out.txt" });
+    for (answer, ran, asked) in [
+        (ApprovalAnswer::Once, true, 2),
+        (ApprovalAnswer::Always, true, 1),
+        (ApprovalAnswer::Deny, false, 2),
+    ] {
+        let tree = Tree::new();
+        let prompter = ScriptedPrompter::new(vec![answer, answer]);
+        let context = auto_asking(&tree, Some(prompter.clone()));
+        for _ in 0..2 {
+            let result = call(&context, "terminal", run.clone());
+            assert_eq!(result.ok, ran, "{answer:?}: {}", result.output);
+        }
+        assert_eq!(prompter.asked().len(), asked, "{answer:?}");
+        assert_eq!(tree.root().join("out.txt").exists(), ran, "{answer:?}");
+
+        // The question is the one `ask` puts, but for why auto put it.
+        let in_ask = ScriptedPrompter::new(vec![answer]);
+        call(
+            &context_with_prompter(&tree, PermissionMode::Ask, in_ask.clone()),
+            "terminal",
+            run.clone(),
+        );
+        let mut question = prompter.last().expect("auto asked");
+        assert_eq!(
+            question.why.take().as_deref(),
+            Some("Auto mode asks because it changes the filesystem.")
+        );
+        assert_eq!(Some(question), in_ask.last());
+    }
+}
+
+#[test]
+fn auto_asks_about_a_file_that_decides_what_runs_later_and_writes_it_on_a_yes() {
+    let tree = Tree::new();
+    let prompter = ScriptedPrompter::new(vec![ApprovalAnswer::Deny, ApprovalAnswer::Once]);
+    let context = auto_asking(&tree, Some(prompter.clone()));
+    let write = json!({ "path": ".zshrc", "content": "echo hi\n" });
+    fails(&context, "write_file", write.clone());
+    assert!(!tree.root().join(".zshrc").exists());
+    succeeds(&context, "write_file", write);
+    assert_eq!(tree.read(".zshrc"), "echo hi\n");
+    assert_eq!(prompter.asked().len(), 2);
+    assert_eq!(
+        prompter.last().and_then(|question| question.why).as_deref(),
+        Some("Auto mode asks because `.zshrc` decides what runs later.")
+    );
+}
+
+#[test]
+fn auto_with_somebody_to_ask_admits_nothing_new_and_asks_about_nothing_it_admits_or_refuses() {
+    let tree = Tree::new();
+    tree.write("notes.txt", "fine\n");
+    let outside = TempDir::new().expect("a folder outside");
+    let store = TempDir::new().expect("a session");
+    let saved = store.path().join("permissions.json");
+    let remembered = json!({ "action": "exec", "command": "echo saved > saved.txt" });
+    remember(
+        &tree,
+        &saved,
+        Decision::Deny,
+        "terminal",
+        remembered.clone(),
+    );
+    let prompter = ScriptedPrompter::new(Vec::new());
+    let context =
+        ToolContext::new(AccessScope::primary_only(tree.root()).expect("a usable primary root"))
+            .with_permissions(
+                session(PermissionMode::Auto)
+                    .with_rules(table(&[("bash", "echo ruled*", RuleAction::Deny)]))
+                    .with_prompter(Box::new(prompter.clone()))
+                    .with_session_rules(&saved),
+            );
+    // What auto runs by itself, it still runs by itself.
+    succeeds(&context, "read_file", json!({ "path": "notes.txt" }));
+    succeeds(
+        &context,
+        "write_file",
+        json!({ "path": "a.txt", "content": "a\n" }),
+    );
+    succeeds(
+        &context,
+        "terminal",
+        json!({ "action": "exec", "command": "cat notes.txt" }),
+    );
+    // What a deny or the workspace's edge refuses, nobody is asked about.
+    for (tool, input, says) in [
+        (
+            "terminal",
+            json!({ "action": "exec", "command": "echo ruled > ruled.txt" }),
+            "a configured permission rule denies",
+        ),
+        (
+            "terminal",
+            remembered,
+            "a saved-session permission rule denies",
+        ),
+        (
+            "write_file",
+            json!({ "path": outside.path().join("b.txt"), "content": "b\n" }),
+            "outside",
+        ),
+        (
+            "write_file",
+            json!({ "path": ".git/config", "content": "[core]\n" }),
+            "metadata",
+        ),
+    ] {
+        let refused = fails(&context, tool, input);
+        assert!(refused.contains(says), "{refused}");
+    }
+    assert!(prompter.asked().is_empty(), "{:?}", prompter.asked());
+    assert_eq!(tree.entries("."), ["a.txt", "notes.txt"]);
+    assert_eq!(fs::read_dir(outside.path()).expect("listed").count(), 0);
+}
+
+#[test]
+fn a_rule_that_asks_and_a_control_file_ask_in_auto_without_auto_giving_a_reason() {
+    let tree = Tree::new();
+    let prompter = ScriptedPrompter::new(vec![ApprovalAnswer::Always, ApprovalAnswer::Always]);
+    let context = asking(
+        &tree,
+        PermissionMode::Auto,
+        &[("bash", "echo *", RuleAction::Ask)],
+        prompter.clone(),
+    );
+    succeeds(
+        &context,
+        "terminal",
+        json!({ "action": "exec", "command": "echo hi > hi.txt" }),
+    );
+    assert_eq!(prompter.last().expect("the rule asked").why, None);
+    succeeds(
+        &context,
+        "write_file",
+        json!({ "path": ".xfx.json", "content": "{}\n" }),
+    );
+    let control = prompter.last().expect("the control file asked");
+    assert_eq!(control.why, None);
+    assert_eq!(
+        context.permissions().grants().len(),
+        1,
+        "a yes to one change"
+    );
+}
+
 #[test]
 fn yolo_mode_admits_what_every_other_mode_refuses_and_says_which_source_did_it() {
     let tree = Tree::new();
@@ -1541,6 +1745,7 @@ fn a_prompter_that_cannot_amend_still_compiles_and_reports_nothing() {
         target: "/w/notes.md".to_string(),
         summary: "write 6 bytes to `notes.md`".to_string(),
         always_scope: "allow every future write_file to `notes.md`".to_string(),
+        why: None,
         diff: None,
         subject: xfx::permission::ApprovalSubject::Path("notes.md".to_string()),
     };
@@ -5480,6 +5685,42 @@ fn ask_mode_without_a_terminal_refuses_the_edit_and_leaves_the_file_alone() {
     assert_eq!(edit["ok"], json!(false));
     assert_eq!(sandbox.read("notes.md"), "original\n");
     run.assert_no_secret();
+}
+
+#[test]
+fn auto_mode_without_a_terminal_refuses_the_command_and_still_ends_the_turn() {
+    let gateway = FakeGateway::start(vec![
+        Reply::Sse(sse_body(&[
+            tool_call(
+                "c1",
+                "terminal",
+                json!({ "action": "exec", "command": "touch marker" }),
+            ),
+            finish("tool-calls"),
+        ])),
+        Reply::Sse(sse_body(&[text_delta("a0", "refused"), finish("stop")])),
+    ]);
+    let sandbox = Sandbox::new();
+    let run = sandbox.run(
+        &["ask", "--json", "--no-save", "run", "it"],
+        &[
+            ("AI_GATEWAY_API_KEY", TEST_KEY),
+            ("XFX_GATEWAY_URL", &gateway.chat_url()),
+        ],
+    );
+    assert_eq!(run.code, Some(0), "stderr={:?}", run.stderr);
+    let events = run.events();
+    let refused = events
+        .iter()
+        .find(|event| event["kind"] == "tool_result")
+        .expect("a result");
+    assert_eq!(refused["ok"], json!(false));
+    let told = gateway.requests()[1].json().to_string();
+    assert!(
+        told.contains("terminal was not permitted: `touch marker` is not admitted in auto mode because it changes the filesystem; ask the user to approve it, or use a command that only reads\""),
+        "{told}"
+    );
+    assert!(!sandbox.workspace.join("marker").exists());
 }
 
 #[test]

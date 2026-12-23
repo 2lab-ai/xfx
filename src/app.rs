@@ -631,8 +631,18 @@ async fn run_ask(
     // unreachable from the binary.
     watch_for_interrupt(cancel.clone());
 
-    let mut permissions =
-        permission_session(mode, LiveRules::new(config.permission.effective().clone()));
+    let rules = LiveRules::new(config.permission.effective().clone());
+    // A script reads JSON, on a terminal too, so it is refused rather than
+    // asked, unless the run is in the mode whose whole point is to ask. fx asks
+    // there only with `--prompt-permissions` (`commands.zig:430@v0.0.21`).
+    let mut permissions = if request.json && mode != PermissionMode::Ask {
+        PermissionSession::new(mode).with_live_rules(rules)
+    } else {
+        permission_session(mode, rules)
+    };
+    let _marks = permissions
+        .has_prompter()
+        .then(crate::permission::decision_line::mark_pastes);
     // The prompt has to state the scope it is actually selling. When this turn
     // is being recorded, an "always" answer outlives the process and will be
     // reused by any later `ask --resume-id <id>`, so the id goes into the
@@ -965,6 +975,7 @@ fn watch_for_interrupt(cancel: CancelToken) {
         if cancel.is_cancelled() {
             // Asked twice. The first request is still being honored somewhere;
             // the user has decided not to wait for it.
+            crate::permission::decision_line::leave_paste_marks();
             std::process::exit(INTERRUPTED_EXIT_CODE);
         }
         cancel.cancel();
@@ -1336,13 +1347,19 @@ fn permissions_check(mode: PermissionMode) -> DoctorCheck {
             };
             DoctorCheck::new("permissions", status, detail)
         }
-        PermissionMode::Auto => DoctorCheck::new(
-            "permissions",
-            CheckStatus::Ok,
-            format!(
-                "mode=auto: bounded workspace changes and reporting commands run without asking, but nothing that compiles or runs project code; sandbox={sandbox}"
-            ),
-        ),
+        PermissionMode::Auto => {
+            let rest = match TtyPrompter::available() {
+                Some(_) => "asks for approval on this terminal",
+                None => "is refused, because this run has no terminal to ask on",
+            };
+            DoctorCheck::new(
+                "permissions",
+                CheckStatus::Ok,
+                format!(
+                    "mode=auto: bounded workspace changes and reporting commands run without asking; anything else that no rule of yours allows, such as compiling or running project code, {rest}; sandbox={sandbox}"
+                ),
+            )
+        }
         PermissionMode::Yolo => DoctorCheck::new(
             "permissions",
             CheckStatus::Warn,

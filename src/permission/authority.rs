@@ -354,7 +354,7 @@ pub enum TargetScope {
 /// or git's own configuration -- so a write there is not "reversible" in the
 /// sense the rest of a root is: by the time anybody reverses it, it has run.
 /// Upstream sends these to its classifier; xfx's auto has no reviewer to send
-/// them to, so it refuses them and leaves the decision to `ask`.
+/// them to, so it asks the person, and refuses them with nobody to ask.
 ///
 /// The additions, and what each one runs:
 ///

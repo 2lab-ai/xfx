@@ -25,7 +25,7 @@
 //! - **Direct.** The argv is executed with no shell process anywhere. Nothing
 //!   re-parses the command text, so quoting, globbing, substitution, and
 //!   redirection are not merely disallowed -- there is no component present that
-//!   could perform them. This is the only route `auto` admits.
+//!   could perform them. This is the only route `auto` admits by itself.
 //! - **Reviewed shell.** `/bin/bash --noprofile --norc -c <command>` in every
 //!   mode -- `/bin/sh -c <command>` where there is no `/bin/bash` -- with the
 //!   exact shell, text, cwd, and environment that were fingerprinted at
