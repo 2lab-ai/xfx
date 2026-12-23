@@ -3507,7 +3507,7 @@ class Trial:
         env = {
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
             "HOME": self.home,
-            "TERM": "dumb",
+            "TERM": "xterm-256color",
             "XFX_TUI": "1",
             "AI_GATEWAY_API_KEY": FAKE_KEY,
         }
