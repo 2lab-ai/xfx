@@ -539,7 +539,7 @@ fn status_defaults_permission_mode_to_auto() {
 #[test]
 fn doctor_json_reports_aggregate_counts_and_named_checks() {
     let sandbox = Sandbox::new();
-    let run = sandbox.run(&["doctor", "--json"]);
+    let run = sandbox.run_with_env(&["doctor", "--json"], &[("AI_GATEWAY_API_KEY", "a-key")]);
     assert_eq!(run.code, Some(0));
     assert_eq!(run.stderr, "");
     let json = run.json();
@@ -578,6 +578,26 @@ fn doctor_json_reports_aggregate_counts_and_named_checks() {
             names.contains(&expected),
             "doctor must run the `{expected}` check, got {names:?}"
         );
+    }
+}
+
+#[test]
+fn doctor_fails_when_a_check_does_and_never_for_a_warning() {
+    // A script reads the exit code, so it says what the counts say
+    // (`cli_surface.zig:11021` at v0.0.21).
+    // A machine with no profile yet has a warning of its own.
+    let sandbox = Sandbox::new();
+    let key = ("AI_GATEWAY_API_KEY", "a-key");
+    let yolo = ("XFX_PERMISSION_MODE", "yolo");
+    for (env, warns, fails) in [(vec![key], 1, 0), (vec![key, yolo], 2, 0), (vec![], 1, 1)] {
+        for args in [vec!["doctor", "--json"], vec!["doctor"]] {
+            let run = sandbox.run_with_env(&args, &env);
+            assert_eq!(run.code, Some(fails), "{args:?} {env:?}: {}", run.stdout);
+            assert_eq!(run.stderr, "", "{args:?} {env:?}");
+        }
+        let json = sandbox.run_with_env(&["doctor", "--json"], &env).json();
+        let counts = (json["warn_count"].as_i64(), json["fail_count"].as_i64());
+        assert_eq!(counts, (Some(warns), Some(fails.into())), "{env:?}: {json}");
     }
 }
 
@@ -683,8 +703,9 @@ fn doctor_reports_a_staged_manifest_left_by_an_interrupted_write() {
 #[test]
 fn doctor_text_reports_counts_and_one_line_per_check() {
     let sandbox = Sandbox::new();
-    let text = sandbox.run(&["doctor"]);
-    let json = sandbox.run(&["doctor", "--json"]).json();
+    let key = [("AI_GATEWAY_API_KEY", "a-key")];
+    let text = sandbox.run_with_env(&["doctor"], &key);
+    let json = sandbox.run_with_env(&["doctor", "--json"], &key).json();
     assert_eq!(text.code, Some(0));
     assert_eq!(text.stderr, "");
     assert!(
@@ -725,7 +746,7 @@ fn read_only_commands_never_create_the_profile_directory() {
         vec!["--help"],
         vec!["--version"],
     ] {
-        let run = sandbox.run(&args);
+        let run = sandbox.run_with_env(&args, &[("AI_GATEWAY_API_KEY", "a-key")]);
         assert_eq!(run.code, Some(0), "{args:?} must succeed");
         assert!(
             !sandbox.profile_dir().exists(),
@@ -805,12 +826,12 @@ fn the_oidc_token_outranks_the_gateway_key_unless_it_is_blank() {
 }
 
 #[test]
-fn missing_credentials_are_a_reported_fact_not_a_failure() {
+fn missing_credentials_are_a_fact_to_status_and_a_failed_check_to_doctor() {
     let sandbox = Sandbox::new();
     let status = sandbox.run(&["status", "--json"]);
     let doctor = sandbox.run(&["doctor", "--json"]);
     assert_eq!(status.code, Some(0), "status must not require credentials");
-    assert_eq!(doctor.code, Some(0), "doctor must not require credentials");
+    assert_eq!(doctor.code, Some(1), "no turn can run without credentials");
 
     let status_json = status.json();
     assert_eq!(status_json["auth"], "missing");
@@ -1827,7 +1848,7 @@ fn disagreement_diagnostic_surfaces_in_doctor_json() {
           \"workspaces\":{{{}:{{\"backend\":\"gateway\"}}}}}}",
         serde_json::to_string(&sandbox.workspace.display().to_string()).unwrap()
     ));
-    let run = sandbox.run(&["doctor", "--json"]);
+    let run = sandbox.run_with_env(&["doctor", "--json"], &[("AI_GATEWAY_API_KEY", "a-key")]);
     assert_eq!(run.code, Some(0));
 
     let output: serde_json::Value =

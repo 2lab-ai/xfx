@@ -3577,7 +3577,7 @@ fn read_only_session_commands_create_no_profile_state() {
         vec!["status"],
         vec!["doctor"],
     ] {
-        let run = sandbox.run(&args, &[]);
+        let run = sandbox.run(&args, &[("AI_GATEWAY_API_KEY", "a-key")]);
         assert_eq!(run.code, Some(0), "{args:?} stderr={:?}", run.stderr);
         assert!(
             !sandbox.profile_dir().exists(),

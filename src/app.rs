@@ -354,7 +354,12 @@ async fn run_streams(
                 "{}",
                 snapshot.render(OutputFormat::from_json_flag(json))
             )?;
-            Ok(ExitCode::SUCCESS)
+            // A script reads the code: a failed check is a turn that cannot
+            // run, a warning is not (`cli_surface.zig:11021` at v0.0.21).
+            Ok(match snapshot.fail_count {
+                0 => ExitCode::SUCCESS,
+                _ => ExitCode::from(REJECTED_EXIT_CODE),
+            })
         }
         Command::Rejected { message } => {
             // Diagnostics go to stderr so a rejected `--json` invocation never
