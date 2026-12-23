@@ -10119,6 +10119,338 @@ mod faults {
             assert_eq!(staged.len(), 1, "{signal:?}: {staged:?}");
         }
     }
+
+    #[test]
+    fn a_quit_does_not_wait_for_a_report_that_is_still_being_written() {
+        // The fault stands in for a disk that does not answer: the report's
+        // thread waits a minute between the write and the rename. fx cancels
+        // its job at the exit and publishes nothing after it
+        // (`app_trace_job_runtime.zig` `leaveForExit`, v0.0.21).
+        let gateway = FakeGateway::start(Vec::new());
+        let clipboard = support::fake_clipboard::FakeClipboard::new();
+        let sandbox = Sandbox::new();
+        let pty = Pty::open();
+        pty.resize(40, 120);
+        let before = modes(&pty);
+        let mut command = tui_with(&sandbox, &gateway);
+        command.env("XFX_TUI_FAULT", "trace-before-publish");
+        clipboard.first_on_path(&mut command);
+        clipboard.reports_into(&mut command);
+        let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
+        session.wait_for(READY);
+        session.type_bytes(b"/trace\r");
+        let deadline = Instant::now() + WAIT;
+        while trace_files(&clipboard.reports()).1.is_empty() {
+            assert!(Instant::now() < deadline, "the report was never begun");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let quit = Instant::now();
+        session.type_bytes(b"/quit\r");
+        assert_eq!(session.wait_exit().code(), Some(0));
+        assert!(
+            quit.elapsed() < Duration::from_secs(30),
+            "the exit waited for the report: {:?}",
+            quit.elapsed()
+        );
+        assert_eq!(before, modes(&pty));
+        let (published, _) = trace_files(&clipboard.reports());
+        assert!(published.is_empty(), "{published:?}");
+        assert_eq!(clipboard.copied_file(), None);
+    }
+
+    // -----------------------------------------------------------------------
+    // what a panic leaves behind (`xfx::crash`)
+    // -----------------------------------------------------------------------
+
+    const SAVED: &str = "xfx: crash report saved to ";
+    const NOT_SAVED: &str = "xfx: crash report not saved: ";
+
+    fn record_of(sandbox: &Sandbox) -> std::path::PathBuf {
+        sandbox.home.join(".xfx/diagnostics/last-crash.jsonl")
+    }
+
+    fn mode_of(path: &std::path::Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        let metadata = std::fs::symlink_metadata(path).expect("stat");
+        metadata.permissions().mode() & 0o7777
+    }
+
+    /// What a session holds that no record of its crash may: the prompt, what
+    /// a tool read, the answer, a value from the environment, the key.
+    const PROMPT: &str = "PROMPT-SAYS-THIS";
+    const TOOL_OUTPUT: &str = "THE-FILE-SAYS-THIS";
+    const ANSWER: &str = "THE-ANSWER-SAYS-THIS";
+    const MODEL: &str = "vendor/model-out-of-the-environment";
+
+    /// A gateway whose turn reads a file and answers, and `command` set to
+    /// panic over all of it.
+    fn quoting(sandbox: &Sandbox, tui: bool) -> (FakeGateway, Command) {
+        use support::fake_gateway::{content_only, finish, sse_body, tool_call, Reply};
+        std::fs::write(sandbox.workspace.join("note.txt"), TOOL_OUTPUT).expect("write a note");
+        let read = tool_call("c1", "read_file", serde_json::json!({ "path": "note.txt" }));
+        let gateway = FakeGateway::start(vec![
+            Reply::Sse(sse_body(&[read, finish("tool-calls")])),
+            Reply::Sse(content_only(&[ANSWER])),
+        ]);
+        let mut command = if tui {
+            tui_with(sandbox, &gateway)
+        } else {
+            sandbox.command_with(&gateway)
+        };
+        command.env("XFX_MODEL", MODEL);
+        command.env("XFX_TUI_FAULT", "quoting-panic");
+        (gateway, command)
+    }
+
+    /// The record `sandbox` holds: private, one line, the closed set of facts
+    /// and nothing of the session's or of its user's.
+    fn read_record(sandbox: &Sandbox) -> Value {
+        let path = record_of(sandbox);
+        assert_eq!(mode_of(&path), 0o600);
+        assert_eq!(mode_of(path.parent().expect("a folder")), 0o700);
+        let left: Vec<_> = std::fs::read_dir(path.parent().expect("a folder"))
+            .expect("the folder")
+            .map(|entry| entry.expect("an entry").file_name())
+            .collect();
+        assert_eq!(left, ["last-crash.jsonl"], "a stage was left behind");
+        let text = std::fs::read_to_string(&path).expect("the record");
+        assert!(text.len() <= 32 * 1024, "{} bytes", text.len());
+        assert_eq!(text.matches('\n').count(), 1, "{text}");
+        let root = sandbox.home.parent().expect("a root").display().to_string();
+        let user_home = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(1)
+            .expect("a folder above the checkout")
+            .display()
+            .to_string();
+        for never in [
+            PROMPT,
+            TOOL_OUTPUT,
+            ANSWER,
+            MODEL,
+            support::sandbox::TEST_KEY,
+            "note.txt",
+            &root,
+            &user_home,
+        ] {
+            assert!(!text.contains(never), "{never:?} is in the record: {text}");
+        }
+        let record: Value = serde_json::from_str(&text).expect("one JSON document");
+        let mut keys: Vec<&str> = record
+            .as_object()
+            .expect("an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "at",
+                "backtrace",
+                "format_version",
+                "location",
+                "message",
+                "platform",
+                "revision",
+                "thread",
+                "type",
+                "version"
+            ]
+        );
+        assert_eq!(record["type"], "crash");
+        assert_eq!(record["version"], xfx::build_info().version());
+        assert_eq!(record["revision"].as_str(), xfx::build_info().revision());
+        record
+    }
+
+    /// Whether some function on the record's stack is named `name`.
+    fn on_the_stack(record: &Value, name: &str) -> bool {
+        let frames = record["backtrace"].as_array().expect("a stack");
+        frames
+            .iter()
+            .any(|frame| frame.as_str().is_some_and(|frame| frame.contains(name)))
+    }
+
+    #[test]
+    fn a_panic_in_ask_leaves_one_private_record_that_quotes_nothing_of_the_session() {
+        let sandbox = Sandbox::new();
+        let (_gateway, mut command) = quoting(&sandbox, false);
+        let output = xfx::process::output(command.args(["ask", PROMPT])).expect("run ask");
+        assert_eq!(output.status.code(), Some(101), "{output:?}");
+        let said = String::from_utf8(output.stderr).expect("text");
+        // The premise: the panic's own words, on the person's own screen, do
+        // quote the session.
+        for held in [PROMPT, TOOL_OUTPUT, ANSWER, MODEL] {
+            assert!(said.contains(held), "{held:?} was not in the panic: {said}");
+        }
+        let line = format!("{SAVED}{}\n", record_of(&sandbox).display());
+        assert!(said.ends_with(&line), "{line:?} does not end {said}");
+        assert_eq!(said.matches("crash report").count(), 1, "{said}");
+
+        let record = read_record(&sandbox);
+        assert_eq!(record["thread"], "main");
+        let location = record["location"].as_str().expect("a location");
+        assert!(location.starts_with("src/app.rs:"), "{location}");
+        assert!(on_the_stack(&record, "::app::run_ask"), "{record}");
+    }
+
+    #[test]
+    fn a_panic_on_the_ui_thread_names_its_record_last_on_a_terminal_given_back() {
+        let sandbox = Sandbox::new();
+        let pty = Pty::open();
+        pty.resize(40, 120);
+        let before = modes(&pty);
+        let (_gateway, command) = quoting(&sandbox, true);
+        let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
+        session.wait_for(READY);
+        session.type_line(PROMPT);
+        on_screen(&session, (40, 120), &[ANSWER], &[]);
+        session.type_bytes(b"/trace\r");
+        assert_eq!(session.wait_exit().code(), Some(101));
+
+        let text = session.settled_text();
+        let restored = text.find(ABNORMAL_RESTORE).expect("the restore ran");
+        let after = &text[restored + ABNORMAL_RESTORE.len()..];
+        for held in ["panicked", PROMPT, TOOL_OUTPUT, ANSWER, MODEL] {
+            assert!(after.contains(held), "{held:?} is not in {after:?}");
+        }
+        let line = format!("{SAVED}{}\r\n", record_of(&sandbox).display());
+        assert!(after.ends_with(&line), "{line:?} does not end {after:?}");
+        assert_eq!(text.matches("crash report").count(), 1);
+        assert_eq!(before, modes(&pty));
+
+        let record = read_record(&sandbox);
+        assert_eq!(record["thread"], "main");
+        assert!(on_the_stack(&record, "::tui::shell::Shell"), "{record}");
+    }
+
+    #[test]
+    fn a_panic_the_session_outlives_is_recorded_at_once_and_named_after_the_restore() {
+        // In a turn, which the runtime thread catches and the session ends on,
+        // and on a thread of its own, which the session goes on without: both
+        // while another thread is painting, so the line waits for the end.
+        for (fault, words, thread, code) in [
+            ("worker-turn", "a turn panicked", "xfx-turn", 1),
+            (
+                "non-owner-panic",
+                "a turn came apart off the ui thread",
+                "xfx-fault",
+                0,
+            ),
+        ] {
+            let gateway = FakeGateway::start(Vec::new());
+            let sandbox = Sandbox::new();
+            let pty = Pty::open();
+            pty.resize(24, 80);
+            let before = modes(&pty);
+            let mut command = tui_with(&sandbox, &gateway);
+            command.env("XFX_TUI_FAULT", fault);
+            let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
+            session.wait_for(READY);
+            if fault == "worker-turn" {
+                session.type_bytes(b"anything\r");
+            } else {
+                assert!(record_of(&sandbox).exists(), "{fault}: not written at once");
+                session.type_bytes(&[0x04]);
+            }
+            assert_eq!(session.wait_exit().code(), Some(code), "{fault}");
+
+            let text = session.settled_text();
+            let restored = text.find(RESTORE).expect("the exit restored");
+            let said = text.find(SAVED).expect("the line that names the file");
+            assert!(restored < said, "{fault}: said on a raw terminal: {text:?}");
+            assert_eq!(text.matches("crash report").count(), 1, "{fault}: {text:?}");
+            assert_eq!(before, modes(&pty), "{fault}");
+
+            // Its words are a literal of xfx's own, so they are kept.
+            let record = read_record(&sandbox);
+            assert_eq!(record["message"], words, "{fault}");
+            assert_eq!(record["thread"], thread, "{fault}");
+        }
+    }
+
+    #[test]
+    fn a_place_that_cannot_hold_the_record_is_left_as_it_was_and_hides_no_panic() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let chmod = |path: &std::path::Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+        };
+        let folder = |path: &std::path::Path| {
+            std::fs::create_dir(path).expect("a folder");
+            chmod(path, 0o700);
+        };
+        for case in [
+            "a link at the file",
+            "a link at the folder",
+            "a pipe at the file",
+            "a folder at the file",
+            "a home nothing can be written to",
+        ] {
+            let sandbox = Sandbox::new();
+            let elsewhere = sandbox.workspace.join("elsewhere");
+            let (_gateway, mut command) = quoting(&sandbox, false);
+            // Not saved, so the refusal is this record's and not the session
+            // store's.
+            command.args(["ask", "--no-save", PROMPT]);
+            let profile = sandbox.home.join(".xfx");
+            let diagnostics = profile.join("diagnostics");
+            let file = record_of(&sandbox);
+            if case == "a home nothing can be written to" {
+                chmod(&sandbox.home, 0o500);
+            } else {
+                folder(&profile);
+                if case == "a link at the folder" {
+                    folder(&elsewhere);
+                    symlink(&elsewhere, &diagnostics).expect("plant a link");
+                } else {
+                    folder(&diagnostics);
+                }
+            }
+            match case {
+                "a link at the file" => {
+                    std::fs::write(&elsewhere, "untouched").expect("a file elsewhere");
+                    symlink(&elsewhere, &file).expect("plant a link");
+                }
+                "a pipe at the file" => {
+                    let made = xfx::process::status(support::command("mkfifo").arg(&file))
+                        .expect("run mkfifo");
+                    assert!(made.success(), "mkfifo failed: {made:?}");
+                }
+                "a folder at the file" => folder(&file),
+                _ => {}
+            }
+            let kind = |path: &std::path::Path| {
+                std::fs::symlink_metadata(path)
+                    .map(|metadata| metadata.file_type())
+                    .ok()
+            };
+            let planted = (kind(&diagnostics), kind(&file));
+
+            let output = xfx::process::output(&mut command).expect("run ask");
+            chmod(&sandbox.home, 0o700);
+            assert_eq!(output.status.code(), Some(101), "{case}: {output:?}");
+            let said = String::from_utf8(output.stderr).expect("text");
+            let panicked = said.find("panicked").expect("the panic was hidden");
+            let refused = said
+                .find(NOT_SAVED)
+                .unwrap_or_else(|| panic!("{case}: no line says why there is no record: {said}"));
+            assert!(panicked < refused, "{case}: {said}");
+            assert!(!said.contains(SAVED), "{case}: {said}");
+
+            assert_eq!(planted, (kind(&diagnostics), kind(&file)), "{case}");
+            match case {
+                "a link at the file" => assert_eq!(
+                    std::fs::read_to_string(&elsewhere).expect("read back"),
+                    "untouched"
+                ),
+                "a link at the folder" => {
+                    assert_eq!(std::fs::read_dir(&elsewhere).expect("read back").count(), 0)
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

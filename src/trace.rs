@@ -276,7 +276,7 @@ fn file_stamp(now_ms: i64) -> String {
 
 /// `YYYY-MM-DDTHH:MM:SSZ`: the report's `generated:` line
 /// (`app_commands.zig:2240-2252`).
-fn generated_stamp(now_ms: i64) -> String {
+pub(crate) fn generated_stamp(now_ms: i64) -> String {
     let (year, month, day, hour, minute, second, _) = utc(now_ms.max(0));
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
@@ -1259,7 +1259,7 @@ fn calls(state: &DurableState) -> Vec<Call<'_>> {
 /// `text` clipped to `max` bytes on a character boundary, saying how much was
 /// left out (`writeToolFieldBlock`'s `... (N more bytes)`,
 /// `app_commands.zig:3351-3353`).
-fn clipped(text: &str, max: usize) -> Cow<'_, str> {
+pub(crate) fn clipped(text: &str, max: usize) -> Cow<'_, str> {
     if text.len() <= max {
         return Cow::Borrowed(text);
     }
@@ -1275,7 +1275,7 @@ fn clipped(text: &str, max: usize) -> Cow<'_, str> {
 }
 
 /// `text` on one line: every control character a space.
-fn one_line(text: &str) -> String {
+pub(crate) fn one_line(text: &str) -> String {
     text.chars()
         .map(|character| {
             if character.is_control() {

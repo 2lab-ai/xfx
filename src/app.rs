@@ -739,6 +739,12 @@ async fn run_ask(
         }
     };
 
+    #[cfg(all(unix, feature = "fault-injection"))]
+    if crate::tui::fault::injected(crate::tui::fault::Fault::QuotingPanic) {
+        let session = opened.recorder.as_ref().map(|recorder| recorder.state());
+        panic!("the turn came apart over {session:?}");
+    }
+
     // Approvals the user gave during the turn are recorded after it, once, so a
     // grant survives to the next resume. Reading them back from the shared
     // context is what makes this the real list rather than a second tally, and

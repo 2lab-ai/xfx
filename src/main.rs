@@ -14,6 +14,8 @@ use xfx::app;
 use xfx::cli::Cli;
 
 fn main() -> ExitCode {
+    // First, so that no panic is without its record.
+    xfx::crash::install();
     // Before any child: every stop signals a group while its leader is still
     // there to be collected, which an inherited `SIGCHLD` ignore undoes.
     #[cfg(unix)]
