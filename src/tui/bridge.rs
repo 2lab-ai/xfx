@@ -365,6 +365,8 @@ pub(crate) enum UiEvent {
     /// band writes each one's card now, at its delivery, as upstream writes a
     /// steer's (`append_user_feedback`, `worker_runtime.zig:1233-1240`).
     Steered { ids: Vec<u64> },
+    /// The prompt that opened the turn is in the session's log.
+    Recorded,
     /// The answer stopped at its output limit
     /// ([`crate::output::Event::Final`]'s `finish_reason`). Not a
     /// [`Self::Notice`], which goes above the line the presenter still holds:
@@ -867,6 +869,7 @@ impl UiEvent {
             },
             // Numbers the band gave out.
             Self::Steered { ids } => Self::Steered { ids },
+            Self::Recorded => Self::Recorded,
             Self::TurnEnded { failure } => Self::TurnEnded {
                 failure: failure.map(display),
             },

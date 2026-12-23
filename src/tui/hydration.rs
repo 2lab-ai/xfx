@@ -173,7 +173,7 @@ pub(crate) enum Ending {
     /// `session.zig:45-50`, written at `:4801-4803`), whatever the live turn's
     /// sentence was.
     Failed,
-    /// Its conclusion never reached the log: a process that died mid-turn.
+    /// Its process left it: it wrote no conclusion of its own.
     Unconcluded,
 }
 
@@ -328,6 +328,7 @@ fn turn(turn: &HistoryTurn) -> HydratedTurn {
     // a step without a question writes it, rather than dropped.
     steps.append(&mut held);
     let ending = match &turn.outcome {
+        Some(outcome) if outcome.is_left() => Ending::Unconcluded,
         Some(crate::session::TurnConclusion::Final { .. }) => {
             let timing = turn.timing;
             let elapsed = timing

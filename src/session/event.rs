@@ -217,7 +217,27 @@ impl CancellationOrigin {
     }
 }
 
+/// Why a turn its process left did not finish: what its conclusion says when
+/// the next open writes one for it.
+const LEFT: &str = "xfx stopped before this turn finished";
+
 impl TurnConclusion {
+    /// How a turn its process left ended: it was killed, it crashed, or its
+    /// window went, so the turn wrote no conclusion of its own
+    /// ([`super::store::left`]). Told by its sentence, which only xfx writes
+    /// here, so an older build reads it as the failure it is.
+    pub fn left() -> Self {
+        Self::Interrupted {
+            reason: LEFT.to_string(),
+            terminal_reason: Some(TerminalReason::Failed),
+            cancellation_origin: CancellationOrigin::Turn,
+        }
+    }
+
+    pub fn is_left(&self) -> bool {
+        matches!(self, Self::Interrupted { reason, .. } if reason == LEFT)
+    }
+
     pub fn label(&self) -> &'static str {
         match self {
             Self::Final { .. } => "final",

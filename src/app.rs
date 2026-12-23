@@ -928,14 +928,17 @@ fn open_session(
     match &request.resume {
         Some(selector) => {
             let resumed = store.resume(selector, &config.workspace_root)?;
-            let state = resumed.session.state();
+            let mut recorder = SessionRecorder::new(store, resumed.session);
+            // Nobody is here to answer what its last turn may have asked.
+            recorder.conclude_left_turn();
+            let state = recorder.state();
             // The model the turn will be sent to.
             let model = resumed_model(config, state);
             let replay = state.history_messages(config.provider.wire(), model);
             let restored_grants = state.grants.clone();
             let restored_model = Some(model.to_string());
             Ok(OpenedSession {
-                recorder: Some(SessionRecorder::new(store, resumed.session)),
+                recorder: Some(recorder),
                 history: replay.messages,
                 copies: replay.copies,
                 restored_grants,

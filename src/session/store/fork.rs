@@ -44,7 +44,8 @@ use super::{
 };
 use crate::permission::session_rules;
 use crate::session::event::{
-    new_identifier, EventEnvelope, ForkOrigin, SessionEvent, TitleSource, EVENT_SCHEMA_VERSION,
+    new_identifier, EventEnvelope, ForkOrigin, SessionEvent, TitleSource, TurnConclusion,
+    EVENT_SCHEMA_VERSION,
 };
 
 /// The folder under the profile home a fork is built in, one folder per fork
@@ -213,6 +214,15 @@ impl SessionStore {
                 frame.timestamp_ms
             };
             log.push(at, event)?;
+        }
+        // A kept turn its process left is over in the fork too.
+        if log.state.open_turn().is_some() {
+            log.push(
+                now,
+                SessionEvent::TurnConcluded {
+                    outcome: TurnConclusion::left(),
+                },
+            )?;
         }
         // An "always" the source has withdrawn since S stays withdrawn: the
         // grants the copied frames recorded are cleared and the ones the

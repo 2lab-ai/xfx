@@ -16968,6 +16968,70 @@ mod unsent_text {
     }
 
     #[test]
+    fn a_kill_in_a_turn_keeps_what_was_sent_behind_it_and_says_the_turn_was_left() {
+        use support::fake_gateway::{finish, sse_body, tool_call};
+        // A command that ends when the test says so, or by itself in time.
+        let command = "for n in $(seq 300); do [ -e go ] && break; sleep 0.1; done";
+        let input = serde_json::json!({ "action": "exec", "command": command });
+        let gateway = FakeGateway::start(vec![
+            Reply::Sse(sse_body(&[
+                tool_call("t1", "terminal", input),
+                finish("tool-calls"),
+            ])),
+            Reply::Sse(content_only(&["MARKER-AFTER"])),
+        ]);
+        let sandbox = Sandbox::new();
+        let yolo = || {
+            let mut command = tui_with(&sandbox, &gateway);
+            command.env("XFX_PERMISSION_MODE", "yolo");
+            command
+        };
+        let (_pty, first) = open(yolo());
+        first.type_bytes(b"first question\r");
+        on_screen(&first, SIZE, &["Running for n in"], &[]);
+        // Two prompts for the turn that runs, which takes them once the
+        // command is over, and words not sent at all.
+        first.type_bytes(b"also the tests\r");
+        kept(&sandbox, &["also the tests"]);
+        first.type_bytes(b"and the docs\r");
+        first.type_bytes(b"half a thought");
+        let all = "also the tests\n\nand the docs\n\nhalf a thought";
+        kept(&sandbox, &[all]);
+        killed(first);
+        std::fs::write(sandbox.workspace.join("go"), "").expect("let the command end");
+
+        let id = sandbox.session_ids().remove(0);
+        let mut command = yolo();
+        command.arg("--resume").arg(&id);
+        let (_pty, mut back) = open(command);
+        let shown = [
+            "\u{2503} first question",
+            "! xfx stopped before this turn finished",
+            "also the tests",
+            "and the docs",
+            "half a thought",
+        ];
+        on_screen(&back, SIZE, &shown, &[]);
+        assert_eq!(gateway.request_count(), 1, "it was sent by itself");
+        back.type_bytes(b"\r");
+        back.wait_for("MARKER-AFTER");
+        // The turn that was left is told as one, then the prompts.
+        let request = gateway.requests()[1].json();
+        assert!(
+            request.to_string().contains("so it may have partly run"),
+            "{request}"
+        );
+        let said = user_messages(&request);
+        assert_eq!(said.len(), 3, "{said:?}");
+        assert_eq!(said[0], "first question");
+        assert!(said[1].starts_with("<turn_aborted>"), "{said:?}");
+        assert_eq!(said[2], all);
+        wait_for_conclusions(&sandbox, 2);
+        assert_eq!(back.quit().code(), Some(0));
+        kept(&sandbox, &[]);
+    }
+
+    #[test]
     fn a_goal_left_at_its_question_keeps_the_question_the_draft_and_the_goal() {
         use support::fake_gateway::{finish, sse_body, tool_call};
         let question = serde_json::json!({ "questions": [{

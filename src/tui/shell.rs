@@ -295,6 +295,9 @@ const RESUME_COMMAND: &str = "xfx --resume";
 /// (`session_display_metadata.zig:14`).
 const UNTITLED_SESSION: &str = session_picker::UNTITLED;
 
+/// What stands under a turn whose process left it.
+const LEFT_TURN: &str = "xfx stopped before this turn finished";
+
 /// What `/resume` says while a turn is in hand, rather than opening a picker
 /// (`openSessionPickerWithScope`, `app_session_runtime.zig:2588-2595`): a
 /// neutral notice under `session`.
@@ -1367,6 +1370,9 @@ pub(crate) struct Shell {
     given_back: VecDeque<HistoryEntry>,
     /// The prompt of the turn in hand, as the composer held it.
     turn_prompt: Option<HistoryEntry>,
+    /// The same, until the log has it ([`UiEvent::Recorded`]): a compaction or
+    /// a catalog the turn waits for comes first ([`Self::unrecorded_text`]).
+    unrecorded: Option<HistoryEntry>,
     /// A Super+X whose clipboard write has not answered yet: its number and
     /// the draft and selection it was made against. The text leaves the draft
     /// only once the clipboard has it, and only if the draft is still what it
@@ -2152,6 +2158,14 @@ struct WaitingPrompt {
     sent: Option<HistoryEntry>,
 }
 
+impl WaitingPrompt {
+    /// Whether it was sent while a turn was in hand, so it waits for longer
+    /// than its own turn takes to begin.
+    fn waited(&self) -> bool {
+        self.shown || self.queued_at_once
+    }
+}
+
 /// [`BadgeLinks`] for these images.
 fn badge_links<'a>(images: impl IntoIterator<Item = (u32, &'a std::path::Path)>) -> BadgeLinks {
     images
@@ -2790,6 +2804,7 @@ impl Shell {
             drafts: Drafts::new(None),
             given_back: VecDeque::new(),
             turn_prompt: None,
+            unrecorded: None,
             pending_cut: None,
             cuts: 0,
             help_menu: None,
@@ -4373,9 +4388,13 @@ impl Shell {
             Ending::Failed => {
                 self.run_mark(Mark::Notice(notice::Notice::error("system", "failed")));
             }
-            // The card alone: nothing after a stop the compaction took, as
-            // nothing reached the log of a turn that never concluded.
-            Ending::CompactionCancelled | Ending::Unconcluded => self.run_mark(Mark::EndOfLine),
+            // The card alone, after a stop the compaction took.
+            Ending::CompactionCancelled => self.run_mark(Mark::EndOfLine),
+            // fx's line for a turn it was itself the end of
+            // (`stopped_turn_notice`, `session.zig` v0.0.21).
+            Ending::Unconcluded => {
+                self.run_mark(Mark::Notice(notice::Notice::warning("", LEFT_TURN)));
+            }
         }
         self.full.replay(false);
         concluded
@@ -4685,13 +4704,7 @@ impl Shell {
                 {
                     self.prompts.pop_front();
                 }
-                let WaitingPrompt {
-                    estimate,
-                    title,
-                    card,
-                    sent,
-                    ..
-                } = if self
+                let next = if self
                     .prompts
                     .front()
                     .is_some_and(|prompt| prompt.submission == submission)
@@ -4700,6 +4713,14 @@ impl Shell {
                 } else {
                     WaitingPrompt::default()
                 };
+                self.unrecorded.clone_from(&next.sent);
+                let WaitingPrompt {
+                    estimate,
+                    title,
+                    card,
+                    sent,
+                    ..
+                } = next;
                 self.tally.begin(Instant::now(), estimate);
                 self.turn_title = title;
                 self.turn_prompt = sent;
@@ -5118,7 +5139,9 @@ impl Shell {
 
                 self.ask_question(request);
             }
+            UiEvent::Recorded => self.unrecorded = None,
             UiEvent::TurnEnded { failure } => {
+                self.unrecorded = None;
                 self.files.end_edits();
                 // What the terminal is told the turn came to, read before the
                 // cancel is taken below: a turn the user stopped is idle, as
@@ -15519,6 +15542,14 @@ fn kept_text(text: &str, entities: &Entities) -> String {
     out
 }
 
+/// One number for `value`: two looks at it that differ are told apart.
+fn hash_of(value: &impl std::hash::Hash) -> u64 {
+    use std::hash::{DefaultHasher, Hasher};
+    let mut hasher = DefaultHasher::new();
+    value.hash(&mut hasher);
+    hasher.finish()
+}
+
 /// Whether the line gives a goal its task, which goes out as a prompt -- or
 /// would, were it not one that is refused.
 fn starts_goal(submitted: &Submitted) -> bool {
@@ -17353,6 +17384,7 @@ impl Shell {
         // title nothing: none of them belongs to the session that starts now.
         // Nor will a steer sent into that turn.
         self.prompts.clear();
+        self.unrecorded = None;
         self.work.drop_steers();
         self.steers.clear();
         // A `/fork` about the conversation being dropped: its menu, the
@@ -17462,6 +17494,7 @@ impl Shell {
             | UiEvent::Notice(_)
             | UiEvent::Retrying { .. }
             | UiEvent::Restarted
+            | UiEvent::Recorded
             | UiEvent::NotSent { .. }
             | UiEvent::Steered { .. }
             | UiEvent::CutShort
@@ -18059,6 +18092,30 @@ impl Shell {
         }
     }
 
+    /// The prompts that were sent and are not in the log yet, oldest first:
+    /// the one whose turn has just begun, those sent into the running turn
+    /// that it has not taken, and those that wait behind it. A crash would
+    /// take them, so the draft holds them until the log does, and a session
+    /// opened again has them in its composer (`input_accepted`,
+    /// `src/core/session/session_adapter.zig`, `vercel-labs/fx` v0.0.21, which
+    /// keeps them in its log). `last` is the exit's: the turn it stops writes
+    /// its own prompt down.
+    fn unrecorded_text(&self, last: bool) -> String {
+        let kept =
+            |entry: &HistoryEntry| kept_text(entry.text(), &Entities::recalled(entry.entities()));
+        let waiting = self
+            .waiting_prompts()
+            .filter(|prompt| prompt.waited())
+            .filter_map(|prompt| prompt.sent.as_ref());
+        self.unrecorded
+            .iter()
+            .filter(|_| !last)
+            .map(kept)
+            .chain(self.steers.iter().map(|(_, prompt, _)| prompt.clone()))
+            .chain(waiting.map(kept))
+            .fold(String::new(), |held, next| crate::draft::join(&held, &next))
+    }
+
     /// Hands the unsent text to the thread that keeps it, when it is due, and
     /// says whether it did. `last` is the exit's.
     fn hand_draft(&mut self, now: Instant, last: bool) -> bool {
@@ -18070,14 +18127,23 @@ impl Shell {
             .then(|| self.work.saved_session())
             .flatten();
         let (holder, text) = self.own_draft();
+        // By their numbers, so a pasted prompt is not read once a tick.
+        let begun = self.unrecorded.is_some() && !last;
+        let steers: Vec<u64> = self.steers.iter().map(|(id, _, _)| *id).collect();
+        let waiting: Vec<usize> = self
+            .waiting_prompts()
+            .filter(|prompt| prompt.waited())
+            .map(|prompt| prompt.submission)
+            .collect();
         let look = Look {
             holder,
             revision: self.draft_revision,
-            empty: text.is_empty(),
+            sent: hash_of(&(begun, &steers, &waiting)),
+            empty: text.is_empty() && !begun && steers.is_empty() && waiting.is_empty(),
         };
         let due = self.drafts.due(session.as_ref(), look, now, last);
         if due {
-            let text = self.own_draft_kept();
+            let text = crate::draft::join(&self.unrecorded_text(last), &self.own_draft_kept());
             self.drafts.hand(session.as_ref(), text);
         }
         due
@@ -64815,6 +64881,38 @@ mod tests {
         shell.route_bytes(b"\x15");
         drafts_settled(&mut shell, after(901));
         assert_eq!(drafts_on_disk(home.path()), []);
+    }
+
+    #[test]
+    fn a_prompt_that_waits_for_its_turn_is_kept_until_the_log_has_it() {
+        let home = tempfile::tempdir().expect("a home");
+        let mut shell = keeping(home.path(), Some(SESSION_A));
+        turn_running(&mut shell, b"edit the notes\r");
+        let mut now = Instant::now();
+        let mut settled = |shell: &mut Fixture| {
+            for _ in 0..2 {
+                now += Duration::from_secs(1);
+                drafts_settled(shell, now);
+            }
+            drafts_on_disk(home.path())
+        };
+        let kept = |text: &str| of_session(SESSION_A, text);
+        // A turn may wait for a compaction before the log has its prompt.
+        assert_eq!(settled(&mut shell), kept("edit the notes"));
+        shell.apply(UiEvent::Recorded);
+        assert_eq!(settled(&mut shell), []);
+        // Another waits behind it.
+        shell.route_bytes(b"then the tests\r");
+        shell.route_bytes(b"half");
+        let both = "then the tests\n\nhalf";
+        assert_eq!(settled(&mut shell), kept(both));
+        // Its turn begins, and still nothing has written it down.
+        let submission = shell.work.accepted();
+        shell.apply(UiEvent::TurnEnded { failure: None });
+        shell.apply(UiEvent::TurnStarted { submission });
+        assert_eq!(settled(&mut shell), kept(both));
+        shell.apply(UiEvent::Recorded);
+        assert_eq!(settled(&mut shell), kept("half"));
     }
 
     #[test]

@@ -4292,6 +4292,9 @@ async fn compact_between_turns(
     if !state.has_context_to_compact() {
         return Feedback::NoOp;
     }
+    if let Some(open) = state.conversation.as_mut() {
+        open.recorder.conclude_left_turn();
+    }
     // A compaction admitted as work takes the next turn id, as upstream's does
     // (`queued.turn_id = debug_trace.nextTurnId()`, `worker_runtime.zig:989`).
     let context = Context {
@@ -6460,6 +6463,11 @@ async fn one_turn(
 
     if let Err(message) = state.ready(&turn.mirror) {
         return not_sent(events, turn, message).await;
+    }
+    if fresh {
+        if let Some(open) = state.conversation.as_mut() {
+            open.recorder.conclude_left_turn();
+        }
     }
     let carries_images = !images.is_empty()
         || state.conversation.as_ref().is_some_and(|conversation| {

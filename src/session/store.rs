@@ -760,8 +760,9 @@ pub struct HistoryTurn {
     #[serde(skip)]
     pub goal: bool,
     pub steps: Vec<TurnStep>,
-    /// `None` for a turn whose conclusion never reached the log, which is what a
-    /// crash mid-turn looks like.
+    /// `None` for a turn whose conclusion has not reached the log: one still
+    /// running, or the newest of a session its process left, until the next
+    /// open concludes it ([`SessionRecorder::conclude_left_turn`]).
     pub outcome: Option<TurnConclusion>,
     /// When it was asked and when it ended, and what the provider said it
     /// wrote: the facts a resumed screen's turn summary is made of
@@ -795,6 +796,8 @@ impl HistoryTurn {
             }
             None => false,
         };
+        // A turn its process left kept its prompt: nobody gave it back.
+        let failed = failed && !self.outcome.as_ref().is_some_and(TurnConclusion::is_left);
         let wrote = self.timing.output_tokens.is_some_and(|tokens| tokens > 0);
         failed
             && !wrote
@@ -1110,9 +1113,9 @@ impl DurableState {
     /// got its result is answered `aborted by user` as an error, and otherwise
     /// the turn's last answer is closed by a sentence saying it ended before
     /// completion; then the model is told, in a message of its own, not to
-    /// carry the turn on unasked ([`TURN_ABORTED`]). A turn with no conclusion
-    /// in the log -- a crash -- is replayed as it always was, the incomplete
-    /// group dropped.
+    /// carry the turn on unasked ([`TURN_ABORTED`]). A turn its process left
+    /// is closed the same way, but nobody aborted its calls: the one that was
+    /// running may have run, and is said so ([`left`]).
     ///
     /// **A compacted conversation is sent in place of the turns it covers**
     /// ([`Self::checkpoint`]): one user message holding its text, then the
@@ -1250,7 +1253,9 @@ pub fn turn_messages(
         stopped,
         ..
     } = replay_steps(turn, active, model, copies);
-    if matches!(turn.outcome, Some(TurnConclusion::Interrupted { .. })) {
+    if turn.outcome.as_ref().is_some_and(TurnConclusion::is_left) {
+        left::close(turn, &mut out, pending);
+    } else if matches!(turn.outcome, Some(TurnConclusion::Interrupted { .. })) {
         let stopped_under = stopped || !awaiting.is_empty();
         close_interrupted(
             &mut out,
@@ -3242,6 +3247,17 @@ impl SessionRecorder {
         }
     }
 
+    /// Concludes the turn the session's last process left, if it left one:
+    /// said by whoever opened the session, before the first thing it does with
+    /// the conversation. Until then the log is as it was found.
+    pub fn conclude_left_turn(&mut self) {
+        if self.state().open_turn().is_some() {
+            self.commit(SessionEvent::TurnConcluded {
+                outcome: TurnConclusion::left(),
+            });
+        }
+    }
+
     /// Makes durable every approval in `granted` this log does not already
     /// carry, so an "always" answered during a turn survives to the next
     /// resume.
@@ -3778,26 +3794,33 @@ fn apply(state: &mut DurableState, envelope: &EventEnvelope) -> Result<(), Strin
         SessionEvent::ProjectContextRecorded { sources, .. } => {
             state.context_sources = sources.clone();
         }
-        SessionEvent::UserMessage { text } => state.turns.push(HistoryTurn {
-            user: text.clone(),
-            images: Vec::new(),
-            // A turn sets the goal it carries active before it opens.
-            goal: state
-                .goal
-                .as_ref()
-                .is_some_and(|goal| goal.status == crate::goal::Status::Active),
-            steps: Vec::new(),
-            outcome: None,
-            timing: TurnTiming {
-                started_at_ms: envelope.timestamp_ms,
-                ..TurnTiming::default()
-            },
-            seqs: TurnSeqs {
-                opened: envelope.seq,
-                last: envelope.seq,
+        SessionEvent::UserMessage { text } => {
+            // A turn another one follows is not running. A log from before a
+            // left turn was concluded has it so.
+            if let Some(before) = state.turns.last_mut().filter(|turn| turn.outcome.is_none()) {
+                before.outcome = Some(TurnConclusion::left());
+            }
+            state.turns.push(HistoryTurn {
+                user: text.clone(),
+                images: Vec::new(),
+                // A turn sets the goal it carries active before it opens.
+                goal: state
+                    .goal
+                    .as_ref()
+                    .is_some_and(|goal| goal.status == crate::goal::Status::Active),
                 steps: Vec::new(),
-            },
-        }),
+                outcome: None,
+                timing: TurnTiming {
+                    started_at_ms: envelope.timestamp_ms,
+                    ..TurnTiming::default()
+                },
+                seqs: TurnSeqs {
+                    opened: envelope.seq,
+                    last: envelope.seq,
+                    steps: Vec::new(),
+                },
+            });
+        }
         SessionEvent::ImagesAttached { images } => {
             let turn = open_turn(state, "an image", envelope.seq)?;
             // Right behind the message that names them, once: anything else is

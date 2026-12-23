@@ -1867,6 +1867,120 @@ fn a_prompt_the_provider_never_answered_is_not_told_to_the_model_after_a_resume(
 }
 
 #[test]
+fn the_model_is_told_which_calls_of_a_turn_its_process_left_may_have_run() {
+    // A crash in the middle of a step: the first call came back, the second
+    // was running and the third had not begun.
+    let gateway = FakeGateway::start(vec![
+        Reply::Sse(content_only(&["looked"])),
+        Reply::Sse(content_only(&["and on"])),
+    ]);
+    let sandbox = Sandbox::new();
+    let store = SessionStore::open(&sandbox.profile_dir()).expect("a store");
+    let mut session = store
+        .create(id("crashed"), new_session(&sandbox.workspace))
+        .expect("create");
+    let call = |id: &str, name: &str, input: Value| RecordedToolCall {
+        id: id.to_string(),
+        name: name.to_string(),
+        input,
+    };
+    for event in [
+        SessionEvent::UserMessage {
+            text: "deploy it".to_string(),
+        },
+        SessionEvent::AssistantMessage {
+            text: "On it.".to_string(),
+            tool_calls: vec![
+                call("c1", "read_file", serde_json::json!({"path": "a.txt"})),
+                call("c2", "terminal", serde_json::json!({"command": "./deploy"})),
+                call("c3", "terminal", serde_json::json!({"command": "./notify"})),
+            ],
+            raw_content: Vec::new(),
+            responses_state: Vec::new(),
+            wire: None,
+            model: None,
+        },
+        SessionEvent::ToolResult {
+            call_id: "c1".to_string(),
+            tool: "read_file".to_string(),
+            ok: true,
+            output: "1\tready".to_string(),
+            ending: None,
+            lines: None,
+            change: None,
+        },
+    ] {
+        store.append(&mut session, event).expect("append");
+        store.publish(&mut session).expect("publish");
+    }
+    drop(session);
+
+    let url = gateway.chat_url();
+    let run = sandbox.run(
+        &["ask", "--resume", "crashed", "what happened"],
+        &gateway_env(&url, TEST_KEY),
+    );
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    let told = |request: usize| -> Vec<(String, String)> {
+        gateway.requests()[request].json()["prompt"]
+            .as_array()
+            .expect("a prompt")
+            .iter()
+            .filter(|message| message["role"] != "system")
+            .flat_map(|message| {
+                let role = message["role"].as_str().unwrap_or_default().to_string();
+                message["content"]
+                    .as_array()
+                    .expect("parts")
+                    .iter()
+                    .map(move |part| {
+                        let said = match part["type"].as_str() {
+                            Some("tool-call") => part["toolCallId"].as_str(),
+                            Some("tool-result") => part["output"]["value"].as_str(),
+                            _ => part["text"].as_str(),
+                        };
+                        (role.clone(), said.unwrap_or_default().to_string())
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    };
+    let user = |text: &str| ("user".to_string(), text.to_string());
+    let tool = |text: &str| ("tool".to_string(), text.to_string());
+    let assistant = |text: &str| ("assistant".to_string(), text.to_string());
+    let left = [
+        user("deploy it"),
+        assistant("On it."),
+        assistant("c1"),
+        assistant("c2"),
+        assistant("c3"),
+        tool("1\tready"),
+        tool(
+            "xfx stopped while this tool was running, so it may have partly run. Check its \
+             effects before running it again.",
+        ),
+        tool("xfx stopped before this tool ran."),
+        user(
+            "<turn_aborted>\nThe previous turn ended before completion. Any tools or commands may \
+             have partially executed. Do not continue this request unless the user explicitly \
+             asks to continue.\n</turn_aborted>",
+        ),
+    ];
+    let first = told(0);
+    assert_eq!(first[..left.len()], left, "{first:#?}");
+    assert_eq!(first[left.len()..], [user("what happened")]);
+
+    // The same words in every later request, for the log says so now.
+    let run = sandbox.run(
+        &["ask", "--resume", "crashed", "go on"],
+        &gateway_env(&url, TEST_KEY),
+    );
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    let second = told(1);
+    assert_eq!(second[..left.len()], left, "{second:#?}");
+}
+
+#[test]
 fn a_goals_turn_the_provider_never_answered_is_not_told_to_the_model_twice() {
     let sandbox = Sandbox::new();
     let first = FakeGateway::start(vec![Reply::Status(400, "not now".to_string())]);

@@ -13,8 +13,11 @@
 //! that a session was left at one, and [`stopped_turn`] is the turn for the
 //! machine to go on with once the person has answered.
 
-use super::{replay_steps, Checkpoint, DurableState, HistoryTurn, SavedCopy, TurnStep};
-use crate::gateway::protocol::Message;
+use super::{
+    replay_steps, Checkpoint, DurableState, HistoryTurn, SavedCopy, TurnStep,
+    ENDED_BEFORE_COMPLETION, TURN_ABORTED,
+};
+use crate::gateway::protocol::{Message, Role};
 use crate::provider::Wire;
 use crate::session::event::RecordedToolCall;
 use crate::tools::question::{self, ASK_USER_QUESTION};
@@ -39,6 +42,32 @@ pub fn answer(at: usize, call: &str) -> &'static str {
     } else {
         NOT_RUN
     }
+}
+
+/// Closes the messages of a turn its process left: `pending` is the step it
+/// was in, each call of which is answered with what is known of it. A turn
+/// that was in no step ends as one that was cut off does.
+pub(super) fn close(turn: &HistoryTurn, out: &mut Vec<Message>, mut pending: Vec<Message>) {
+    let owed = turn.unanswered();
+    let answers = owed
+        .iter()
+        .enumerate()
+        .map(|(at, call)| Message::tool_error(call.id.clone(), &call.name, answer(at, &call.name)));
+    // Ahead of what the person said beside the step's results, so nothing
+    // stands between a call and its answer.
+    let after = pending
+        .iter()
+        .rposition(|message| message.role != Role::User)
+        .map_or(pending.len(), |last| last + 1);
+    pending.splice(after..after, answers);
+    out.append(&mut pending);
+    if owed.is_empty() {
+        out.push(Message::assistant(
+            Some(ENDED_BEFORE_COMPLETION),
+            Vec::new(),
+        ));
+    }
+    out.push(Message::user(TURN_ABORTED));
 }
 
 impl HistoryTurn {
@@ -135,7 +164,10 @@ pub fn stopped_turn(state: &DurableState, active: &Wire, model: &str) -> Option<
 mod tests {
     use super::*;
 
-    use crate::session::event::{EventEnvelope, SessionEvent, EVENT_SCHEMA_VERSION};
+    use super::super::turn_messages;
+    use crate::session::event::{
+        EventEnvelope, SessionEvent, TurnConclusion, EVENT_SCHEMA_VERSION,
+    };
     use serde_json::json;
 
     fn state(events: Vec<SessionEvent>) -> DurableState {
@@ -264,5 +296,68 @@ mod tests {
             },
         );
         assert_eq!(held(&events), 3);
+    }
+
+    #[test]
+    fn a_compaction_past_a_turn_its_process_left_takes_every_turn_before_it() {
+        let answered = |text: &str| {
+            [
+                user(text),
+                SessionEvent::AssistantMessage {
+                    text: format!("{text}!"),
+                    tool_calls: Vec::new(),
+                    raw_content: Vec::new(),
+                    responses_state: Vec::new(),
+                    wire: None,
+                    model: None,
+                },
+                SessionEvent::TurnConcluded {
+                    outcome: TurnConclusion::Final {
+                        finish_reason: "stop".to_string(),
+                        steps: 1,
+                    },
+                },
+            ]
+        };
+        // As an older build left it: no conclusion between the second turn's
+        // call and the third turn.
+        let mut events = answered("one").to_vec();
+        events.extend([user("two"), step(&[("t", "terminal")])]);
+        events.extend(answered("three"));
+        let before = state(events.clone());
+        assert_eq!(before.turns[1].outcome, Some(TurnConclusion::left()));
+        let said: Vec<String> = before
+            .history_messages(Wire::VercelGateway, "m")
+            .messages
+            .iter()
+            .map(Message::text)
+            .collect();
+        assert_eq!(said[0], "one");
+        assert!(said.contains(&TURN_ABORTED.to_string()), "{said:?}");
+        assert_eq!(said.last().map(String::as_str), Some("three!"));
+
+        let covers_through_seq = before.last_event_seq;
+        events.push(SessionEvent::ContextCheckpoint {
+            covers_through_seq,
+            compacted: Default::default(),
+        });
+        let after = state(events);
+        assert!(after.uncovered_turns().is_empty(), "a turn is sent twice");
+    }
+
+    #[test]
+    fn a_turn_left_before_the_model_wrote_anything_is_still_told_to_it() {
+        // Its prompt went back to nobody, unlike that of a turn that failed.
+        let left = state(vec![user("asked"), user("and again")]);
+        assert!(!left.turns[0].answered_nothing());
+        let said = turn_messages(&left.turns[0], &Wire::VercelGateway, "m", None);
+        assert_eq!(
+            said,
+            [
+                Message::user("asked"),
+                Message::assistant(Some(ENDED_BEFORE_COMPLETION), Vec::new()),
+                Message::user(TURN_ABORTED),
+            ]
+        );
     }
 }
