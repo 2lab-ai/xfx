@@ -4015,7 +4015,7 @@ mod tests {
         let (out, _) = allowlist_said("view local", &config, &rules);
         assert_eq!(
             out,
-            "[allowlist] local persistent allow rules:\n  commands:\n    git *\n"
+            "[allowlist] workspace persistent allow rules:\n  commands:\n    git *\n"
         );
         let (out, err) = allowlist_said("reset", &config, &rules);
         assert_eq!(out, "");

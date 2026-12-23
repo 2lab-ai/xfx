@@ -1,4 +1,4 @@
-//! `/skills [list|add|install|show|create|remove|path] [name|url|path]`: the
+//! `/skills [list|add|install|show|create|remove|path] [name|path]`: the
 //! grammar and what each form does, as upstream's
 //! (`vercel-labs/fx@c1db9191 src/builtins/skills.zig:93-197`,
 //! `src/core/app/app_commands.zig:1739-1945`).
@@ -13,18 +13,18 @@
 //! * **`add` and `install` take a local directory only.** Upstream tries one
 //!   and then runs `git clone --depth 1 https://github.com/<source>.git`
 //!   (`installFromGitHub`, `skills.zig:265-280`). xfx answers a source that is
-//!   not an existing directory exactly as upstream answers a clone that
-//!   failed -- `Failed to install. Check the source path or URL and try
-//!   again.` -- and reaches no network to get there. A decided default, in
-//!   `docs/parity.md`.
+//!   not an existing directory as upstream answers a clone that failed, says
+//!   `folder` where upstream says `path or URL`, and reaches no network. A
+//!   decided default, in `docs/parity.md`.
 
 use std::path::{Path, PathBuf};
 
 use super::discovery::Discovery;
 use super::install;
 
-/// Upstream's usage line, which the command answers anything else with.
-pub const USAGE: &str = "usage: /skills [list|add|install|show|create|remove|path] [name|url|path]";
+/// The usage line, which the command answers anything else with: upstream's
+/// less the `url` it installs from and xfx does not.
+pub const USAGE: &str = "usage: /skills [list|add|install|show|create|remove|path] [name|path]";
 
 /// The topic every answer is said under.
 pub const TOPIC: &str = "skills";

@@ -767,12 +767,22 @@ mod tests {
         let found = |query: &str| names(&HelpMenu::open(query));
         // The category label, the summary and the name are all searched.
         assert_eq!(found("general"), in_category("General"));
-        // `/status` by its summary's "session ID" (`commands.zig:455@481104fd`).
+        // `/status` by its summary's "session ID", `/statusline` by the
+        // argument its entry names.
         assert_eq!(
             found("SESSION"),
             [
-                "/status", "/new", "/reset", "/resume", "/rename", "/fork", "/goal", "/undo",
-                "/copy", "/compact"
+                "/status",
+                "/new",
+                "/reset",
+                "/resume",
+                "/rename",
+                "/fork",
+                "/goal",
+                "/undo",
+                "/copy",
+                "/compact",
+                "/statusline"
             ]
         );
         // `/clear` by its summary's "processes", as upstream's `ses` finds it
@@ -780,8 +790,18 @@ mod tests {
         assert_eq!(
             found("ses"),
             [
-                "/clear", "/status", "/new", "/reset", "/resume", "/rename", "/fork", "/goal",
-                "/undo", "/copy", "/compact"
+                "/clear",
+                "/status",
+                "/new",
+                "/reset",
+                "/resume",
+                "/rename",
+                "/fork",
+                "/goal",
+                "/undo",
+                "/copy",
+                "/compact",
+                "/statusline"
             ]
         );
         assert_eq!(found("/version"), ["/version"]);
@@ -792,9 +812,12 @@ mod tests {
         assert_eq!(found("session fresh"), ["/new", "/compact"]);
         assert_eq!(found("  fresh \t session "), ["/new", "/compact"]);
         assert_eq!(found("fresh session start"), ["/new"]);
-        // `/provider`'s alias finds it as `/exit` finds `/quit`; its summary
-        // is upstream's now and names no provider of xfx's.
-        assert_eq!(found("setup"), ["/provider"]);
+        // An argument its entry names finds a command that says it nowhere
+        // else, and one no command takes finds none.
+        assert_eq!(found("llmux"), ["/provider"]);
+        assert_eq!(found("reject"), ["/mcp"]);
+        assert_eq!(found("max"), Vec::<&str>::new());
+        assert_eq!(found("setup"), Vec::<&str>::new());
         // `/usage`'s v0.0.16 summary, "show your provider's usage and spend"
         // (`commands.zig:454@481104fd`), has the word too.
         assert_eq!(found("provider"), ["/provider", "/usage"]);

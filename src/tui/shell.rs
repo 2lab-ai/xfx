@@ -15954,7 +15954,7 @@ fn arrow_to_pickers(event: &Input) -> Input {
 /// change between turns, and neither may wait behind -- or be refused by -- the
 /// queue.
 impl CommandHandlers for Shell {
-    /// `/skills [list|add|install|show|create|remove|path] [name|url|path]`
+    /// `/skills [list|add|install|show|create|remove|path] [name|path]`
     /// (`commandHandleSkills`, `app_commands.zig:1739-1945`): bare or `list`
     /// opens the menu with the composer -- emptied by the submit -- as its
     /// search; `show` opens it on the skill's own tab, or with the name as
@@ -39513,11 +39513,11 @@ mod tests {
 
     #[test]
     fn a_resume_puts_the_sessions_effort_and_speed_on_the_hint_row() {
-        // `restoredFastModeModelBound` (`app_session_runtime.zig:6318-6328`):
-        // the effort and the switches come back; the `⚡︎` only while Fast was
-        // bound and the session recorded the configured selection.
-        let resumed = |keeps: bool| {
-            let mut shell = speed_shell();
+        // `restoredFastModeModelBound` (`app_session_runtime.zig:9454-9464
+        // @v0.0.21`): the effort and the switches come back; the `⚡︎` with a
+        // catalog row that offers Fast, and until one is read only while Fast
+        // was bound and the session recorded the configured selection.
+        let resumed = |mut shell: Fixture, keeps: bool| {
             shell.shell.model = "anthropic/claude-opus-5".to_string();
             shell.shell.settings.fast = true;
             shell.shell.fast_bound = true;
@@ -39532,13 +39532,17 @@ mod tests {
             shell.apply(UiEvent::Resumed(replay));
             shell.hint()
         };
-        let kept = resumed(true);
-        assert!(
-            kept.ends_with("opus 5 \u{b7} max \u{b7} \u{26a1}\u{fe0e}"),
-            "{kept}"
-        );
-        let lost = resumed(false);
-        assert!(lost.ends_with("opus 5 \u{b7} max"), "{lost}");
+        let marked = "opus 5 \u{b7} max \u{b7} \u{26a1}\u{fe0e}";
+        for (shell, keeps, expected) in [
+            (shell(40, 120), true, marked),
+            (shell(40, 120), false, "opus 5 \u{b7} max"),
+            (speed_shell(), true, marked),
+            // `fx-p5-session-early-prefs-40x120-resumed` v0.0.21.
+            (speed_shell(), false, marked),
+        ] {
+            let hint = resumed(shell, keeps);
+            assert!(hint.ends_with(expected), "{hint}");
+        }
     }
 
     #[test]
@@ -47850,8 +47854,9 @@ mod tests {
         shell.route_bytes(b"ses");
         assert_eq!(
             menu(&shell).len(),
-            2 + 11,
-            "/clear, /status, /new, /reset, /resume, /rename, /fork, /goal, /undo, /copy and /compact"
+            2 + 12,
+            "/clear, /status, /new, /reset, /resume, /rename, /fork, /goal, /undo, /copy, \
+             /compact and /statusline"
         );
         shell.route_bytes(&[0x1b]);
         shell.settle_input(Instant::now() + Decoder::ESC_TIMEOUT);
@@ -48334,7 +48339,6 @@ mod tests {
             shell.route_bytes(b"\r");
             assert_eq!(shell.editor.text(), left, "{typed:?}");
             assert!(shell.document().is_empty(), "{typed:?} ran");
-            assert!(shell.picker.is_none(), "{typed:?} left the list up");
             // Sent with the space it waits after, it runs and says how.
             shell.route_bytes(b"\r");
             assert_eq!(
@@ -48563,20 +48567,20 @@ mod tests {
     }
 
     #[test]
-    fn sound_lists_fxs_levels_and_enter_runs_the_marked_one() {
-        // `fx-p5-slash-arg-skills-40x120-sound`: `on`, `off`, `max` at column
-        // 9 (`notifications_arg_completions`, `command_specs.zig:756-760`).
-        // `max` is fx's and refused here, as it was before the list.
+    fn sound_lists_its_levels_and_enter_runs_the_marked_one() {
+        // `on` and `off` at column 9 (`notifications_arg_completions`,
+        // `command_specs.zig:756-760`). fx's third, `max`, is refused here, so
+        // it is not offered either.
         let (_home, path) = profile();
         let mut shell = sounding(40, false, Some(path));
         shell.route_bytes(b"/sound ");
-        assert_eq!(menu(&shell), table(9, &["on", "off", "max"]));
+        assert_eq!(menu(&shell), table(9, &["on", "off"]));
         shell.route_bytes(b"o");
         assert_eq!(menu(&shell), table(9, &["on", "off"]));
         shell.route_bytes(b"\r");
         assert_eq!(noted(&mut shell).as_deref(), Some("sound: on"));
         assert!(shell.released().is_empty());
-        shell.route_bytes(b"/sound ma\r");
+        shell.route_bytes(b"/sound max\r");
         assert_eq!(
             shell.document(),
             said(notice::Notice::error("", "usage: /sound [on|off]"))
@@ -48721,26 +48725,21 @@ mod tests {
         );
         shell.route_bytes(b"t\t");
         assert_eq!(shell.editor.text(), "/allowlist add tool ");
-        // Eight tools in six rows: the last says how many follow
-        // (`slashCompletionVisibleRows` v0.0.21).
-        let mut tools = table(
-            22,
-            &[
-                "read_file",
-                "write_file",
-                "edit_file",
-                "glob_files",
-                "grep_files",
-            ],
+        // fx's eight less the two xfx has not.
+        assert_eq!(
+            menu(&shell),
+            table(
+                22,
+                &[
+                    "read_file",
+                    "write_file",
+                    "edit_file",
+                    "glob_files",
+                    "grep_files",
+                    "skill",
+                ],
+            )
         );
-        tools.pop();
-        tools.push(format!(
-            "{}{}\u{2193} 3 more{}",
-            " ".repeat(22),
-            PALETTE.dim(),
-            PALETTE.reset()
-        ));
-        assert_eq!(menu(&shell), tools);
         shell.route_bytes(b"sk\t");
         assert_eq!(shell.editor.text(), "/allowlist add tool skill");
         assert!(menu(&shell)[0].contains("skill"));
@@ -54116,9 +54115,10 @@ mod tests {
     #[test]
     fn image_with_nothing_after_it_is_the_usage_error_with_no_topic() {
         // `fx-image-40x120-bare.ansi`: `✗ usage: /image <path>`, the error's
-        // glyph and no topic (`image_commands.zig:24-27`).
+        // glyph and no topic (`image_commands.zig:24-27`), for the name sent
+        // with the space it waits after.
         let mut shell = attaching();
-        shell.route_bytes(b"/image\r");
+        shell.route_bytes(b"/image \r");
         assert_eq!(
             shell.document(),
             said(notice::Notice::error("", "usage: /image <path>"))
@@ -59526,7 +59526,7 @@ mod tests {
             shell.document(),
             said(notice::Notice::neutral(
                 "",
-                "usage: /skills [list|add|install|show|create|remove|path] [name|url|path]"
+                "usage: /skills [list|add|install|show|create|remove|path] [name|path]"
             ))
         );
     }

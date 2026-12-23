@@ -17259,7 +17259,7 @@ fn slash_skills_lists_installs_from_a_local_directory_and_never_from_the_network
     on_screen(
         &session,
         (40, 120),
-        &["» skills: Failed to install. Check the source path or URL and try again."],
+        &["» skills: Failed to install. Check the source folder and try again."],
         &[],
     );
     // The installed skill is in the next search. By its whole name: a search

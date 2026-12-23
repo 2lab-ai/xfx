@@ -15293,12 +15293,11 @@ mod tests {
     }
 
     #[test]
-    fn a_speed_change_saves_what_upstream_saves_beside_it_under_a_model_override() {
+    fn a_speed_change_is_saved_with_its_model_unless_that_is_the_one_the_environment_chose() {
         // `applyFastMode` (`session_commands.zig:781-790`): the provider, the
-        // model in force -- here the one `XFX_MODEL` pinned, as upstream writes
-        // `provider_runtime.model(app)` -- and the switches with the binding;
-        // and the commit report keeps the shadowing suffix
-        // (`appendShadowedUserSource`, `:225-240`).
+        // model in force and the switches with the binding -- and nothing
+        // under `XFX_MODEL`'s model, which is this run's
+        // (`savesModeChange`, `:1674-1682@v0.0.21`).
         let home = tempfile::tempdir().expect("a home");
         let workspace = tempfile::tempdir().expect("a workspace");
         let env = Environment::new(
@@ -15308,30 +15307,24 @@ mod tests {
         let config = RuntimeConfig::load_with(&env, workspace.path()).expect("load");
         let store = open_store(&config).expect("a store");
         let mut state = Runtime::with_environment(config, env, store, a_prompter(), a_questioner());
-        let _ = ran_speed(
-            &mut state,
-            SpeedChange {
-                fast: true,
-                ultrafast: false,
-                topic: "fast",
-                provider: ProviderId::Gateway,
-            },
-        );
+        let fast = SpeedChange {
+            fast: true,
+            ultrafast: false,
+            topic: "fast",
+            provider: ProviderId::Gateway,
+        };
+        let _ = ran_speed(&mut state, fast.clone());
+        assert!(state.settings.fast, "it is in force for this run");
+        let profile = home.path().join(".xfx").join("settings.json");
+        assert!(!profile.exists(), "the run's own model was saved");
+        // Another model is the person's choice, and its speed is saved with it.
+        let _ = state.use_exact_model("fake/model-a");
+        let _ = ran_speed(&mut state, fast);
         assert_eq!(
             settings(home.path()),
-            serde_json::json!({"models": {"gateway": "pinned/model"}, "provider": "gateway",
+            serde_json::json!({"models": {"gateway": "fake/model-a"}, "provider": "gateway",
                                "fast_mode": true, "ultrafast_mode": false,
                                "fast_mode_model_bound": true})
-        );
-        // What the band's write of the same change says, above its `» fast:
-        // on` (`super::speed_save`).
-        assert_eq!(
-            state.save_speed("fast"),
-            Some(super::super::notice::Notice::neutral(
-                "fast",
-                "saved to global settings (scope=global); fresh sessions here use \
-                 higher-precedence model=process_override"
-            ))
         );
     }
 

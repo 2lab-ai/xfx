@@ -8254,10 +8254,9 @@ def scenario_16(run):
     it, and keeps it closed while the same word grows), and that a completed
     command **runs once** rather than being sent to a model.
 
-    `/setup` is what supplies the alias: it is a real registry alias for
-    `/provider` rather than a fixture, so the ranking asserted here is the
-    ranking the product has. (It was `/exit` for `/e` until fx v0.0.16's
-    `/effort` took that prefix; see the alias block below.)
+    `/exit` is what supplies the alias: it is a real registry alias for `/quit`
+    rather than a fixture, so the ranking asserted here is the ranking the
+    product has.
 
     **Restated for fx's popup** (`.prd/tui-phase4/receipts/wu-b`). The menu used
     to list every command at once, marked with `> `, and a completed `/model`
@@ -8412,49 +8411,37 @@ def scenario_16(run):
 
     # --- a name, an alias, and then what is inside a name ------------------
     #
-    # `/se` begins `/settings`, and `/provider` is on this list for one reason:
-    # its `/setup` alias -- shown under its own name, as upstream's popup shows
-    # an alias that matched (`receipts/wu-b`, `filter-ex`). So the prefix tier
-    # has a name and an alias in it, and under them `/reset`, with an `se` in
-    # the middle, and `/statusline`, with an `s` and an `e` in that order.
-    #
-    # **Restated for fx v0.0.16** (EF1g). This used to type `/e`, whose only
-    # prefix was the `/exit` alias. `/effort` (`commands.zig:459@481104fd`) is a
-    # name with that prefix and comes first in the registry, so `/e` opens on
-    # `/effort` and no longer pins an alias above the substrings.
-    #
-    # **Restated for fx v0.0.20** (`ranked_matches`). v0.0.16 kept one prefix
-    # tier in the registry's order, `/setup` before `/settings`; inside a tier
-    # a command's own name now comes before another's alias, and a name that has
-    # the letters in order but apart is a tier of its own, the last. fx itself
-    # shows `/settings`, `/reset`, `/statusline` in that order, with commands of
-    # its own among them and no `/setup`.
+    # `/e` begins `/effort`, and `/quit` is on this list for one reason: its
+    # `/exit` alias -- shown under its own name, as upstream's popup shows an
+    # alias that matched (`receipts/wu-b`, `filter-ex`). So the prefix tier has
+    # a name and an alias in it, the name first, and under them every name with
+    # an `e` further in (`ranked_matches`).
     trial.send(b"\x15")
-    trial.send("/se")
-    expected = ranked_completions(registry, "/se")
+    trial.send("/e")
+    expected = ranked_completions(registry, "/e")
     trial.wait_until(
         "the menu to rank the alias above what is only inside a name",
-        lambda _t: composer_text(trial.peek()) == "/se"
+        lambda _t: composer_text(trial.peek()) == "/e"
         and sorted(offered(trial.peek())) == sorted(expected),
     )
     ranked = trial.grid("menu-alias-ranking")
-    inside = [at for at, name in enumerate(expected) if not name.startswith("/se")]
+    inside = [at for at, name in enumerate(expected) if not name.startswith("/e")]
     run.require(
-        expected[:2] == ["/settings", "/setup"] and len(inside) >= 2,
-        "the registry gives /se a name, then an alias, then two that hold it inside, or this "
+        expected[:2] == ["/effort", "/exit"] and len(inside) >= 2,
+        "the registry gives /e a name, then an alias, then two that hold it inside, or this "
         "pins nothing: %r" % (expected,),
     )
     run.require(
-        expected.index("/setup") < min(inside),
+        expected.index("/exit") < min(inside),
         "the alias is above every name that holds it inside, in the expected list: %r"
         % (expected,),
     )
     run.require(
         menu_header(ranked) == (len(expected), 0),
-        "the /se menu shows its %d entries and nothing more: %r"
+        "the /e menu shows its %d entries and nothing more: %r"
         % (len(expected), menu_header(ranked)),
     )
-    walked, windows, wrapped = walk_menu(trial, len(expected), "the /se menu")
+    walked, windows, wrapped = walk_menu(trial, len(expected), "the /e menu")
     run.require(
         [name for name, _category in walked] == expected
         and wrapped == walked[0]
@@ -8462,7 +8449,7 @@ def scenario_16(run):
         "the alias prefix outranks every name that holds it inside: %r" % (walked,),
     )
     run.require(
-        walked[1][1] == next(spec.category for spec in registry if "/setup" in spec.aliases),
+        walked[1][1] == next(spec.category for spec in registry if "/exit" in spec.aliases),
         "the alias is filed under its command's category: %r" % (walked[:2],),
     )
 
@@ -8476,24 +8463,20 @@ def scenario_16(run):
     # either way would fail here -- and that the registry still gives such a
     # tie is checked before the menu is.
     #
-    # `/et` is the ties across spellings: `/reset` and `/settings` have an `et`
-    # inside their names, the `/setup` alias has one too and comes after both
-    # though its command is before `/settings` in the registry, and `/effort`
-    # and the `/exit` alias, with an `e` and a `t` apart, come last in the
-    # same way.
+    # `/ce` is the ties across spellings: `/trace` and `/workspace` have a `ce`
+    # inside their names, and the `/balance` alias has one too and comes after
+    # both though its command, `/credits`, is before `/workspace` in the
+    # registry.
     #
     # Waited for by the draft as well as by the list: a list read before the
     # word is in the composer would be the last probe's.
-    #
-    # **Restated for fx v0.0.20** (`ranked_matches`): `/et` used to be the one
-    # tie probe, an alias kept in its command's registry place.
     def tied_alike(typed):
         """The expected list of `typed` and its first tier, ties of one kind only."""
         matches = ranked_matches(registry, typed)
         first = [name for tier, field, name in matches if (tier, field) == matches[0][:2]]
         return [name for _tier, _field, name in matches], first
 
-    for typed in ("/or", "/et"):
+    for typed in ("/or", "/ce"):
         expected, tied = tied_alike(typed)
         trial.send(b"\x15")
         trial.send(typed)
@@ -8516,8 +8499,8 @@ def scenario_16(run):
             )
         else:
             run.require(
-                expected[len(tied) : len(tied) + 1] == ["/setup"]
-                and canonical.index("/provider") < canonical.index(tied[-1]),
+                expected[len(tied) : len(tied) + 1] == ["/balance"]
+                and canonical.index("/credits") < canonical.index(tied[-1]),
                 "an alias of a command the registry has earlier comes after the tied names, or "
                 "this pins no spelling order: %r" % (expected,),
             )
@@ -9103,11 +9086,10 @@ def scenario_18(run):
     #
     # **Restated for fx's `/provider`** (`.prd/tui-phase4/receipts/d3`,
     # `provider-switch`: `* provider: Preparing …`, then `* provider: Switched to
-    # … with <model>. The next prompt starts a fresh conversation.`). `/setup`
-    # is upstream's alias for `/provider` (`src/interactive.rs`'s registry), and
-    # the line a switch finishes on is that sentence where it used to be
+    # … with <model>. The next prompt starts a fresh conversation.`). The
+    # line a switch finishes on is that sentence where it used to be
     # `[shell] provider=llmux`.
-    trial.send("/setup llmux\r")
+    trial.send("/provider llmux\r")
     # The line the switch is **finished** on. It is sent after the document was
     # committed and the configuration re-read from it, so waiting for it is
     # waiting for the reload rather than for the write -- which is the whole
