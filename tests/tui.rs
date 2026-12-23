@@ -13626,14 +13626,14 @@ fn slash_trace_writes_a_private_report_and_copies_the_file_rather_than_its_text(
 // ---------------------------------------------------------------------------
 
 /// What upstream's own e2e refuses anywhere in a transcript after a
-/// compaction (`COMPACTION_OUTPUT`, `tui-compaction-activity.test.ts:24`),
-/// less the notes marker, which only the requests may carry.
-const COMPACTION_WORDS: [&str; 4] = [
-    "Compacting",
-    "compaction",
-    "Context compacted",
-    "No context to compact",
-];
+/// compaction (`assertCompactionQuiet`,
+/// `tui-compaction-activity.test.ts:319-343@v0.0.21`), less the notes marker,
+/// which only the requests may carry.
+const COMPACTION_WORDS: [&str; 3] = ["Compacting", "compaction", "No context to compact"];
+
+/// And the one line it asks for: of each compaction that succeeded, with the
+/// time its row showed last.
+const COMPACTED: &str = "\u{2713} Context compacted (";
 
 /// Every frame of the sandbox's sessions, in each log's order.
 fn session_frames(sandbox: &Sandbox) -> Vec<Value> {
@@ -13802,8 +13802,13 @@ fn compact_replaces_the_older_turn_in_every_later_request_and_a_resume_keeps_it(
         "the compacted turn's tool result was still sent"
     );
 
-    // Nothing about it on the screen or on the full transcript.
-    on_screen(&session, (40, 120), &["MARKER-THREE"], &COMPACTION_WORDS);
+    // One line of it on the screen and on the full transcript.
+    on_screen(
+        &session,
+        (40, 120),
+        &["MARKER-THREE", COMPACTED],
+        &COMPACTION_WORDS,
+    );
     session.type_bytes(&[0x0f]);
     let text = session.wait_until("the full transcript", |text| {
         last_hidden_frame(text).is_some_and(|frame| frame.contains(FULL_FOOTER))
@@ -13815,6 +13820,7 @@ fn compact_replaces_the_older_turn_in_every_later_request_and_a_resume_keeps_it(
             "{word:?} on the full transcript: {full:?}"
         );
     }
+    assert_eq!(full.matches(COMPACTED).count(), 1, "{full:?}");
     session.type_bytes(&[0x0f]);
     session.wait_until("the band back on the primary plane", |text| {
         text.rfind(LEAVES_ALTERNATE)
@@ -13866,6 +13872,59 @@ fn compact_replaces_the_older_turn_in_every_later_request_and_a_resume_keeps_it(
     wait_for_conclusions(&sandbox, 5);
     second.type_bytes(b"/quit\r");
     assert_eq!(second.wait_exit().code(), Some(0));
+}
+
+#[test]
+fn a_compactions_number_goes_on_when_its_notes_break_off_and_another_model_writes_them() {
+    // `tui-compaction-activity.test.ts:680-713@v0.0.21`: two of the five
+    // sections arrive and the stream breaks, so the notes are asked for
+    // again, of another model, from their start.
+    use support::fake_gateway::{content_only, text_delta, Reply};
+    let mut script = read_then_answer("MARKER-ONE");
+    script.push(Reply::Sse(content_only(&["MARKER-TWO"])));
+    script.push(Reply::SseThenAbort(vec![format!(
+        "data: {}\n\n",
+        text_delta("notes", "Rules:\nnone\n\nDecisions:\nnone\n\nSta")
+    )]));
+    let (notes, release) = Reply::held(Reply::Sse(content_only(&[NOTES])));
+    script.push(notes);
+    let gateway = FakeGateway::start(script);
+    let sandbox = Sandbox::new();
+    support::sandbox::with_notes(&sandbox);
+    let pty = Pty::open();
+    pty.resize(40, 120);
+    let mut session =
+        Session::spawn_without_taking_the_terminal(&pty, tui_with(&sandbox, &gateway));
+    session.wait_for(READY);
+    session.type_bytes(b"first question\r");
+    session.wait_for("MARKER-ONE");
+    wait_for_conclusions(&sandbox, 1);
+    session.type_bytes(b"second question\r");
+    session.wait_for("MARKER-TWO");
+    wait_for_conclusions(&sandbox, 2);
+    session.type_bytes(b"/compact\r");
+
+    // The numbers the row has shown, in order.
+    let shown = |text: &str| -> Vec<usize> {
+        without_colour(text)
+            .split("Compacting ")
+            .skip(1)
+            .filter_map(|rest| rest.split_once("% (")?.0.parse().ok())
+            .collect()
+    };
+    // The second request waits, and the row is past what the first one wrote:
+    // two sections are a third of these notes, and the wait goes on from there.
+    let text = session.wait_until("the row moving on from a third", |text| {
+        gateway.request_count() == 5 && shown(text).last().is_some_and(|last| *last > 33)
+    });
+    assert!(shown(&text).iter().all(|number| *number < 100), "{text}");
+    release.store(true, std::sync::atomic::Ordering::Release);
+    on_screen(&session, (40, 120), &[COMPACTED], &["Compacting"]);
+    let numbers = shown(&session.text());
+    assert!(numbers.is_sorted(), "the number went back: {numbers:?}");
+    assert_eq!(checkpoints(&sandbox).len(), 1);
+    session.type_bytes(b"/quit\r");
+    assert_eq!(session.wait_exit().code(), Some(0));
 }
 
 #[test]
@@ -14101,13 +14160,13 @@ fn ctrl_c_stops_a_compaction_that_is_waiting_for_its_notes() {
     session.wait_for("MARKER-TWO");
     wait_for_conclusions(&sandbox, 2);
     session.type_bytes(b"/compact\r");
-    on_screen(&session, (40, 120), &["Compacting ("], &[]);
+    on_screen(&session, (40, 120), &["Compacting ", "% ("], &[]);
     session.type_bytes(&[0x03]);
     on_screen(
         &session,
         (40, 120),
         &["Compaction cancelled. Try /compact again when ready."],
-        &["Compacting ("],
+        &["Compacting "],
     );
     assert!(checkpoints(&sandbox).is_empty());
     // The keystroke wrote nothing into the document.
@@ -14169,7 +14228,7 @@ fn compact_with_no_credential_is_not_started_and_asks_nobody() {
     on_screen(
         &resumed,
         (40, 120),
-        &["Compaction was not started. Try /compact again."],
+        &["Compaction was not started. Check authentication and try /compact again."],
         &[],
     );
     assert_eq!(gateway.request_count(), 2);
@@ -14270,7 +14329,12 @@ fn a_turn_that_reaches_the_compaction_point_is_compacted_before_it_is_sent() {
     );
     // The catalog was read once, at launch, and the window came from it.
     assert_eq!(gateway.catalog_requests().len(), 1);
-    on_screen(&session, (40, 120), &["MARKER-TWO"], &COMPACTION_WORDS);
+    on_screen(
+        &session,
+        (40, 120),
+        &["MARKER-TWO", COMPACTED],
+        &COMPACTION_WORDS,
+    );
     wait_for_conclusions(&sandbox, 2);
     session.type_bytes(b"/quit\r");
     assert_eq!(session.wait_exit().code(), Some(0));
@@ -14387,7 +14451,12 @@ fn a_turn_whose_tool_result_reaches_the_compaction_point_is_compacted_before_its
     let concluded = at("turn_concluded", asked).expect("the conclusion");
     assert!(checkpoint < concluded, "the checkpoint was not mid-turn");
     assert_eq!(frames[concluded]["event"]["outcome"]["kind"], "final");
-    on_screen(&session, (40, 120), &["MARKER-TWO"], &COMPACTION_WORDS);
+    on_screen(
+        &session,
+        (40, 120),
+        &["MARKER-TWO", COMPACTED],
+        &COMPACTION_WORDS,
+    );
     session.type_bytes(b"/quit\r");
     assert_eq!(session.wait_exit().code(), Some(0));
 
@@ -14758,8 +14827,8 @@ fn a_session_s_first_turn_too_large_for_the_window_compacts_its_own_reads_when_r
     on_screen(
         &session,
         (40, 120),
-        &["MARKER-ANSWER"],
-        &["context_length_exceeded", "\u{2717}", "ompact"],
+        &["MARKER-ANSWER", COMPACTED],
+        &["context_length_exceeded", "\u{2717}", "Compacting"],
     );
     session.type_bytes(b"/quit\r");
     assert_eq!(session.wait_exit().code(), Some(0));
@@ -14876,7 +14945,12 @@ F1 (T3): MARKER-HANDOFF-77 the files are evidence\n";
         Some(1),
         "the turn in progress is not a compacted turn"
     );
-    on_screen(&session, (40, 120), &["MARKER-ANSWER"], &COMPACTION_WORDS);
+    on_screen(
+        &session,
+        (40, 120),
+        &["MARKER-ANSWER", COMPACTED],
+        &COMPACTION_WORDS,
+    );
 
     // The next turn carries the compacted form, then the first turn's
     // message and its answer -- and still none of its reads.
@@ -15030,7 +15104,12 @@ fn the_catalog_is_read_at_launch_and_a_session_s_first_turn_is_sized_by_it() {
     assert_eq!(&users[1..], ["read all three"]);
     assert_eq!(checkpoints(&sandbox).len(), 1);
     assert_eq!(gateway.catalog_requests().len(), 1);
-    on_screen(&session, (40, 120), &["MARKER-ANSWER"], &COMPACTION_WORDS);
+    on_screen(
+        &session,
+        (40, 120),
+        &["MARKER-ANSWER", COMPACTED],
+        &COMPACTION_WORDS,
+    );
     session.type_bytes(b"/quit\r");
     assert_eq!(session.wait_exit().code(), Some(0));
 }
@@ -15068,7 +15147,7 @@ fn a_prompt_still_too_large_after_a_compaction_is_not_sent_and_ends_in_upstreams
         &session,
         (40, 120),
         &["\u{2717} system: request failed: ContextCapacityExceeded"],
-        &["Compacting ("],
+        &["Compacting "],
     );
     // Only the first turn's request went; the first turn was compacted.
     assert_eq!(gateway.request_count(), 1);
@@ -15246,13 +15325,13 @@ fn ctrl_c_stops_an_automatic_compaction_and_its_turn_and_the_log_says_the_turn_s
     session.wait_for("MARKER-ONE");
     wait_for_conclusions(&sandbox, 1);
     session.type_bytes(b"second question\r");
-    on_screen(&session, (40, 120), &["Compacting ("], &[]);
+    on_screen(&session, (40, 120), &["Compacting ", "% ("], &[]);
     session.type_bytes(&[0x03]);
     on_screen(
         &session,
         (40, 120),
         &["Compaction cancelled. Try /compact again when ready."],
-        &["Compacting ("],
+        &["Compacting "],
     );
     wait_for_conclusions(&sandbox, 2);
     assert!(checkpoints(&sandbox).is_empty(), "a checkpoint was saved");

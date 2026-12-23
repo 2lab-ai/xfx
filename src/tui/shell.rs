@@ -2373,6 +2373,9 @@ struct Answer {
 #[derive(Debug, Default)]
 struct Tally {
     started: Option<Instant>,
+    /// How much of the time since was a compaction's, which the summary
+    /// leaves out (`turn_duration_ms`, `telemetry.zig:220-229@v0.0.21`).
+    compacted: Duration,
     input: u64,
     settled: u64,
     streamed: Estimator,
@@ -2411,7 +2414,9 @@ impl Tally {
 
     fn line(&self, now: Instant) -> String {
         let seconds = self.started.map_or(0, |started| {
-            now.saturating_duration_since(started).as_secs()
+            now.saturating_duration_since(started)
+                .saturating_sub(self.compacted)
+                .as_secs()
         });
         summary_line(seconds, self.input, self.output())
     }
@@ -5376,7 +5381,8 @@ impl Shell {
                     self.render.request(Reason::Footer);
                 }
             }
-            // A compaction, on the row above the divider and nowhere else.
+            // A compaction, on the row above the divider, and in one line once
+            // it has succeeded.
             UiEvent::Compaction(update) => self.compaction_update(update),
             // The conversation a reset asked to drop is gone, and nothing the
             // runtime sends from here on is about it -- once this is the fence
@@ -12788,8 +12794,8 @@ impl Shell {
         if self.activity.working() && !self.activity.started() {
             self.activity.begin(now);
         }
-        // A manual compaction's clock starts on the same tick a turn's does,
-        // and a sentence whose time is up is gone.
+        // A wait for a compaction's notes moves its number, and a sentence
+        // whose time is up is gone.
         if let Some(compaction) = self.compaction.as_mut() {
             compaction.tick(now);
             if !compaction.visible(now) {
@@ -12803,8 +12809,10 @@ impl Shell {
         // lives in -- so the row and the reason for it cannot disagree, and
         // both calls are idempotent (`super::activity`). Either plane: what the
         // interval measures is the person, and a person reading a change on a
-        // screen of its own is no less a person than one reading a band.
-        if self.modal() {
+        // screen of its own is no less a person than one reading a band. A
+        // compaction stops it too, and counts its own time
+        // (`src/core/output/turn_clock.zig:27-34@v0.0.21`).
+        if self.modal() || self.compacting() {
             self.activity.freeze(now);
         } else {
             self.activity.thaw(now);
@@ -12852,15 +12860,10 @@ impl Shell {
             .as_ref()
             .filter(|row| self.activity.working() || matches!(row, retry::Row::NotSent { .. }))
             .map(|row| row.label(now));
-        let compaction = self.compaction.as_ref().and_then(|compaction| {
-            compaction.row(
-                now,
-                self.phase,
-                self.geometry.cols,
-                self.activity.elapsed(now),
-                colours,
-            )
-        });
+        let compaction = self
+            .compaction
+            .as_ref()
+            .and_then(|compaction| compaction.row(now, self.phase, self.geometry.cols, colours));
         let (row, more) = match (said, compaction) {
             _ if self.modal() => (None, Vec::new()),
             (Some(label), _) => {
@@ -12933,12 +12936,17 @@ impl Shell {
             // one begins here, inside its turn.
             compaction::Update::Began { automatic } => {
                 if !self.compacting() {
-                    self.compaction = Some(Compaction::began(automatic));
+                    self.compaction = Some(Compaction::began(automatic, Instant::now()));
                 }
             }
-            compaction::Update::Summarizing => {
+            compaction::Update::Notes(progress) => {
                 if let Some(compaction) = self.compaction.as_mut() {
-                    compaction.summarizing();
+                    compaction.told(progress, Instant::now());
+                }
+            }
+            compaction::Update::Saving => {
+                if let Some(compaction) = self.compaction.as_mut() {
+                    compaction.saving();
                 }
             }
             // Only a stopped one can have been dropped, and only one that
@@ -12977,9 +12985,18 @@ impl Shell {
                     self.program_status
                         .compaction(program_status::of_compaction(feedback));
                 }
-                self.compaction
-                    .get_or_insert_with(|| Compaction::began(automatic))
-                    .settle(feedback, Instant::now());
+                let compaction = self
+                    .compaction
+                    .get_or_insert_with(|| Compaction::began(automatic, Instant::now()));
+                let was_running = compaction.active();
+                compaction.settle(feedback, Instant::now());
+                let (took, line) = (compaction.took(), compaction.done_line());
+                if was_running && automatic {
+                    self.tally.compacted += took;
+                }
+                if let Some(line) = line.filter(|_| was_running) {
+                    self.announce(notice::Notice::new(notice::Tone::Success, "", line));
+                }
                 // The meter is left as it is, success or not: it is the last
                 // number a turn's provider said, and upstream's moves only on
                 // that (`agentReportUsage`, `app_callbacks.zig:1447-1451`) --
@@ -16206,7 +16223,7 @@ impl CommandHandlers for Shell {
     /// answered by nothing; a conversation with no turn in it is `No context
     /// to compact.`; a turn running or a prompt waiting is the busy warning,
     /// and the user is told to wait rather than having it queued; otherwise
-    /// the runtime is asked, and the row says `Preparing compaction` from this
+    /// the runtime is asked, and the row says `Compacting 0%` from this
     /// keystroke on. Nothing is written into the document, in any case.
     ///
     /// The runtime decides the rest -- whether anything is older than the
@@ -16239,7 +16256,7 @@ impl CommandHandlers for Shell {
             return;
         }
         match self.work.submit(TurnWork::Compact) {
-            Ok(()) => self.compaction = Some(Compaction::began(false)),
+            Ok(()) => self.compaction = Some(Compaction::began(false, now)),
             Err(rejected) => self.refused(rejected),
         }
     }
@@ -31178,7 +31195,6 @@ mod tests {
                         Instant::now(),
                         0,
                         80,
-                        Duration::ZERO,
                         super::super::activity::Colours {
                             label: "",
                             dim: "",
@@ -57214,15 +57230,22 @@ mod tests {
         shell
     }
 
+    /// The rows of the document that hold something.
+    fn filled_rows(shell: &mut Fixture) -> Vec<String> {
+        let mut rows = shell.released();
+        rows.retain(|row| !row.trim().is_empty());
+        rows
+    }
+
     #[test]
-    fn compact_asks_the_runtime_and_says_so_on_the_row_and_nowhere_else() {
+    fn compact_asks_the_runtime_and_says_so_on_the_row_and_then_in_one_line() {
         let mut shell = with_a_turn();
         shell.route_bytes(b"/compact\r");
         assert_eq!(shell.picks_up(), TurnWork::Compact);
         let now = Instant::now();
         assert_eq!(
             compaction_row(&mut shell, now).as_deref(),
-            Some("\u{2022} Preparing compaction (0s)")
+            Some("\u{2022} Compacting 0% (0s)")
         );
         // The marker and the label in the activity grey, as the turn's row
         // is painted (`receipts/w4/fx-compact-40x120-compacting-1.9s`:
@@ -57231,12 +57254,31 @@ mod tests {
             .activity_row
             .as_deref()
             .is_some_and(|row| row.contains(&format!("{}\u{2022}", PALETTE.activity()))));
-        shell.apply(UiEvent::Compaction(compaction::Update::Summarizing));
-        // The clock is the compaction's own, from the keystroke's tick.
-        let row = compaction_row(&mut shell, now + Duration::from_millis(2_100)).expect("a row");
-        assert!(row.ends_with("Compacting (2s)"), "{row:?}");
-        // Nothing in the document, before or after it ends.
-        assert!(shell.document().is_empty());
+        // The clock is the compaction's own, from the keystroke, and the wait
+        // for its notes moves the number.
+        let mut row_after = |update, millis| {
+            shell.apply(UiEvent::Compaction(update));
+            let row = compaction_row(&mut shell, now + Duration::from_millis(millis));
+            assert!(
+                shell.document().is_empty(),
+                "it runs, and the document says so"
+            );
+            row.map(|row| row[row.find('C').expect("a label")..].to_string())
+        };
+        use crate::agent::compact::Progress::{Asked, Written};
+        use compaction::Update::{Notes, Saving};
+        for (update, millis, row) in [
+            (Notes(Asked), 2_100, "Compacting 1% (2s)"),
+            (Notes(Written(50)), 3_100, "Compacting 50% (3s)"),
+            (Notes(Written(100)), 3_200, "Compacting 99% (3s)"),
+            (Saving, 3_300, "Compacting 100% (3s)"),
+        ] {
+            let got = row_after(update, millis);
+            assert!(
+                got.as_deref().is_some_and(|got| got == row),
+                "{row}: {got:?}"
+            );
+        }
         shell.apply(UiEvent::Compaction(compaction::Update::Settled(
             compaction::Feedback::Succeeded,
         )));
@@ -57244,7 +57286,12 @@ mod tests {
             compaction_row(&mut shell, now + Duration::from_secs(3)),
             None
         );
-        assert!(shell.document().is_empty(), "a success wrote something");
+        assert_eq!(filled_rows(&mut shell), ["\u{2713} Context compacted (0s)"]);
+        // Told again, it has nothing more to say.
+        shell.apply(UiEvent::Compaction(compaction::Update::Settled(
+            compaction::Feedback::Succeeded,
+        )));
+        assert!(filled_rows(&mut shell).is_empty());
     }
 
     #[test]
@@ -57332,7 +57379,7 @@ mod tests {
             "a second compaction was asked"
         );
         assert!(compaction_row(&mut shell, Instant::now())
-            .is_some_and(|row| row.contains("Preparing compaction")));
+            .is_some_and(|row| row.contains("Compacting 0%")));
     }
 
     #[test]
@@ -57346,7 +57393,7 @@ mod tests {
         assert_eq!(shell.picks_up(), TurnWork::Submit("after it".to_string()));
         assert_eq!(shell.controlled(), None, "the compaction was cancelled");
         assert!(compaction_row(&mut shell, Instant::now())
-            .is_some_and(|row| row.contains("Preparing compaction")));
+            .is_some_and(|row| row.contains("Compacting 0%")));
     }
 
     #[test]
@@ -57522,7 +57569,7 @@ mod tests {
         shell.apply(UiEvent::Compaction(compaction::Update::Dropped));
         assert_eq!(
             compaction_row(&mut shell, Instant::now()).as_deref(),
-            Some("\u{2022} Preparing compaction (0s)")
+            Some("\u{2022} Compacting 0% (0s)")
         );
         let mut shell = with_a_turn();
         shell.apply(UiEvent::Compaction(compaction::Update::Dropped));
@@ -57605,23 +57652,51 @@ mod tests {
     }
 
     #[test]
-    fn an_automatic_compaction_takes_the_turns_row_on_the_turns_clock() {
+    fn an_automatic_compaction_counts_its_own_time_and_the_turns_clock_waits_for_it() {
+        // `activity_status.zig:390-412@v0.0.21`: 10m15s into the turn.
         let mut shell = with_a_turn();
-        let started = turn_running(&mut shell, b"a long one\r");
+        turn_running(&mut shell, b"a long one\r");
+        let now = Instant::now();
+        let secs = Duration::from_secs;
+        shell.activity.begin(now - secs(615));
         shell.apply(UiEvent::Compaction(compaction::Update::Began {
             automatic: true,
         }));
-        shell.apply(UiEvent::Compaction(compaction::Update::Summarizing));
-        let row =
-            compaction_row(&mut shell, started + Duration::from_millis(3_200)).expect("a row");
-        assert!(row.ends_with("Compacting (3s)"), "{row:?}");
+        let mut row = |after| compaction_row(&mut shell, now + secs(after)).expect("a row");
+        assert!(row(0).ends_with("Compacting 0% (0s)"), "{:?}", row(0));
+        assert!(row(41).ends_with("Compacting 0% (40s)"), "{:?}", row(41));
         shell.apply(UiEvent::Compaction(compaction::Update::Settled(
             compaction::Feedback::Succeeded,
         )));
-        let row =
-            compaction_row(&mut shell, started + Duration::from_millis(3_300)).expect("a row");
-        assert!(row.contains("Thinking (3s)"), "the turn goes on: {row:?}");
-        assert!(shell.document().is_empty());
+        let mut row = |after| compaction_row(&mut shell, now + secs(after)).expect("a row");
+        assert!(row(41).contains("Thinking (10m15s)"), "{:?}", row(41));
+        assert!(row(46).contains("Thinking (10m20s)"), "{:?}", row(46));
+    }
+
+    #[test]
+    fn a_turn_that_compacted_says_so_once_and_leaves_it_out_of_its_time() {
+        // `tui-compaction-activity.test.ts:747-760@v0.0.21`.
+        for (feedback, line) in [
+            (
+                compaction::Feedback::Succeeded,
+                Some("\u{2713} Context compacted (40s)"),
+            ),
+            (compaction::Feedback::NoOp, None),
+        ] {
+            let mut shell = with_a_turn();
+            turn_running(&mut shell, b"a long one\r");
+            let now = Instant::now();
+            shell.tally.started = Some(now - Duration::from_secs(100));
+            let began = now - Duration::from_secs(40);
+            shell.compaction = Some(Compaction::began(true, began));
+            shell.apply(UiEvent::Compaction(compaction::Update::Settled(feedback)));
+            assert_eq!(filled_rows(&mut shell), Vec::from_iter(line));
+            shell.apply(UiEvent::Delta("ANSWER".to_string()));
+            shell.apply(UiEvent::TurnEnded { failure: None });
+            let ended = filled_rows(&mut shell);
+            assert_eq!(ended.len(), 2, "{ended:?}");
+            assert!(ended[1].starts_with("  1m 0s"), "{ended:?}");
+        }
     }
 
     #[test]
@@ -57681,10 +57756,17 @@ mod tests {
         shell.route_bytes(b"/new\r");
         assert_eq!(compaction_row(&mut shell, Instant::now()), None);
         // What the cancelled compaction still says is about the old one.
-        shell.apply(UiEvent::Compaction(compaction::Update::Settled(
+        // One that was already saved says no word of it on the new screen.
+        for feedback in [
             compaction::Feedback::Cancelled,
-        )));
-        assert_eq!(compaction_row(&mut shell, Instant::now()), None);
+            compaction::Feedback::Succeeded,
+        ] {
+            shell.apply(UiEvent::Compaction(compaction::Update::Settled(feedback)));
+            assert_eq!(compaction_row(&mut shell, Instant::now()), None);
+            assert!(!filled_rows(&mut shell)
+                .iter()
+                .any(|row| row.contains("ompact")));
+        }
     }
 
     /// A shell over the capture's workspace (`research/media-ext/scenarios/
@@ -62333,7 +62415,7 @@ mod tests {
                         .submit(TurnWork::Compact)
                         .expect("the compaction");
                     let _ = shell.picks_up();
-                    shell.compaction = Some(Compaction::began(false));
+                    shell.compaction = Some(Compaction::began(false, Instant::now()));
                 }
             }
             wire.push(status_of(&mut shell));
@@ -62395,7 +62477,7 @@ mod tests {
             .submit(TurnWork::Compact)
             .expect("the compaction");
         let _ = shell.picks_up();
-        shell.compaction = Some(Compaction::began(false));
+        shell.compaction = Some(Compaction::began(false, Instant::now()));
         assert_eq!(status_of(&mut shell).as_deref(), Some("working"));
         shell.apply(UiEvent::Compaction(compaction::Update::Settled(
             compaction::Feedback::Failed,
@@ -62412,7 +62494,7 @@ mod tests {
             .submit(TurnWork::Compact)
             .expect("the compaction");
         let _ = shell.picks_up();
-        shell.compaction = Some(Compaction::began(false));
+        shell.compaction = Some(Compaction::began(false, Instant::now()));
         assert_eq!(status_of(&mut shell).as_deref(), Some("working"));
         shell.apply(UiEvent::Compaction(compaction::Update::Settled(
             compaction::Feedback::Succeeded,

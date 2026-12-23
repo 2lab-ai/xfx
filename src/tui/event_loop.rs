@@ -19417,7 +19417,7 @@ mod tests {
                 case,
                 cleared,
                 band_says(&shell, COMPACTION_CANCELLED),
-                band_says(&shell, "Preparing compaction"),
+                band_says(&shell, "Compacting 0%"),
             ));
         }
         assert_eq!(
