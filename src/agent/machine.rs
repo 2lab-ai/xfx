@@ -1604,7 +1604,7 @@ impl TurnMachine {
             if let Some(change) = &result.change {
                 journal.change_made(&call.id, change);
             }
-            if let Some(presented) = watched.and_then(|watched| watched.presented.as_ref()) {
+            if let Some(presented) = watched.and_then(|watched| watched.presented.as_deref()) {
                 journal.presented(&call.id, &call.name, presented);
             }
             // A call that failed is said as one on the wire, and one that was

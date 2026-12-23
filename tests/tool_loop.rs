@@ -786,7 +786,7 @@ fn a_close_name_that_would_break_out_of_its_quotes_is_encoded_for_the_model() {
         "Path not found: q/plan.md. Similar files in that directory: \"q/a&quot;&lt;b&gt;&#x1b;[2J&#x0a;x_plan.md\""
     );
     assert_eq!(
-        result.presented.as_deref().map(String::as_str),
+        result.presented(),
         Some("Path not found: q/plan.md. Similar files in that directory: \"q/a\"<b>\u{1b}[2J\nx_plan.md\"")
     );
     assert_eq!(result.detail.lines().count(), 1);

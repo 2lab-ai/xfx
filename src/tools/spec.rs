@@ -607,6 +607,12 @@ impl ToolResult {
         self
     }
 
+    /// What the person watching is shown instead of the output
+    /// ([`Watched::presented`]).
+    pub fn presented(&self) -> Option<&str> {
+        self.watched.as_deref()?.presented.as_deref()
+    }
+
     /// The same result, showing the person watching `presented` instead of
     /// its output ([`Watched::presented`]).
     pub fn presenting(mut self, presented: String) -> Self {
