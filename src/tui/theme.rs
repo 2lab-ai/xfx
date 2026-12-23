@@ -1145,6 +1145,17 @@ impl Palette {
         Slot::DiffRemoved.tag()
     }
 
+    /// The number and the sign of an added line, over what they stand in: a
+    /// theme nobody picked leaves them as that.
+    pub(crate) fn added_sign(&self) -> &'static str {
+        Slot::DiffAddedMarker.tag()
+    }
+
+    /// And of a removed one.
+    pub(crate) fn removed_sign(&self) -> &'static str {
+        Slot::DiffRemovedMarker.tag()
+    }
+
     /// The answer under an answered question, in the document's summary of a
     /// question batch (`statusline_style`, `question_ui.zig:481`).
     pub(crate) fn answer(&self) -> &'static str {

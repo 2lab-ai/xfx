@@ -2480,6 +2480,9 @@ fn fx_first_error_refuses(layer: &Layer, global: bool, routing_fails: bool) -> O
     let history = |v: &Value| v.as_object().is_some_and(|o| bools(o, &["enabled"]));
     let effort = |v: &Value| v.is_null() || v.as_str().and_then(Effort::parse).is_some();
     let status_line = |v: &Value| v.as_object().map_or(!global, |o| bools(o, items));
+    // Its newer name's is ignored where it is no object, in either layer
+    // (`config_runtime.zig:3041-3043@v0.0.21`).
+    let renamed = |v: &Value| v.as_object().is_none_or(|o| bools(o, items));
     let switches = ["turn_end", "attention_required", "max"];
     let notifications = |v: &Value| v.as_object().is_some_and(|o| bools(o, &switches));
     let table = |v: &Value| RuleSet::parse(v).is_ok();
@@ -2500,7 +2503,7 @@ fn fx_first_error_refuses(layer: &Layer, global: bool, routing_fails: bool) -> O
         (PROMPT_HISTORY_KEY, &history, true),
         (EFFORT_KEY, &effort, true),
         (STATUS_LINE_KEY, &status_line, true),
-        (STATUS_LINE_ALIAS, &status_line, true),
+        (STATUS_LINE_ALIAS, &renamed, true),
         (THEME_KEY, &Value::is_string, true),
         (NOTIFICATIONS_KEY, &notifications, true),
         (PERMISSION_KEY, &table, true),
@@ -4971,6 +4974,7 @@ mod tests {
             (r#"{"notifications": {"max": "loud"}}"#, Some(Rejected)),
             (r#"{"statusLine": 5}"#, Some(Rejected)),
             (r#"{"status_line": {"context": "x"}}"#, Some(Rejected)),
+            (r#"{"status_line": 5}"#, None),
             (r#"{"theme": 5}"#, Some(Rejected)),
             (r#"{"statusLine": {"workspace": "x"}}"#, Some(Rejected)),
             (r#"{"prompt_history": {"enabled": "x"}}"#, Some(Rejected)),
@@ -5209,7 +5213,14 @@ mod tests {
     /// does (`config_runtime.zig:1898-1953`).
     #[test]
     fn every_profile_key_xfx_reads_is_one_fxs_parse_checks() {
-        let not_checked = ["backend", "llmux_url", "workspaces", "credential_source"];
+        let not_checked = [
+            "backend",
+            "llmux_url",
+            "workspaces",
+            "credential_source",
+            // Of any type but an object it is ignored.
+            STATUS_LINE_ALIAS,
+        ];
         let project_safe = ["max_agent_steps", "context_limits"];
         for key in PROFILE_ONLY_KEYS
             .iter()

@@ -143,6 +143,11 @@ pub(crate) struct Styles {
     pub added: &'static str,
     /// A removed one and the `-N` (`diff_removed_style`).
     pub removed: &'static str,
+    /// Over the number and the sign of each, where a picked theme colours them
+    /// (`diff_added_marker_style`, `diff_removed_marker_style`,
+    /// `approval_screen.zig:1628-1650@v0.0.21`).
+    pub added_sign: &'static str,
+    pub removed_sign: &'static str,
     /// The dotted rule above the header (`divider_style`).
     pub rule: &'static str,
     /// The draft's one-cell caret (`ESC[7m`, `approval_ui.zig:1662`, `:1679`).
@@ -160,6 +165,8 @@ impl Styles {
         dim: "",
         added: "",
         removed: "",
+        added_sign: "",
+        removed_sign: "",
         rule: "",
         reverse: "",
         reset: "",
@@ -174,6 +181,8 @@ impl Styles {
             dim: palette.dim(),
             added: palette.added(),
             removed: palette.removed(),
+            added_sign: palette.added_sign(),
+            removed_sign: palette.removed_sign(),
             rule: palette.divider(),
             reverse: palette.reverse(),
             reset: palette.reset(),
@@ -557,6 +566,11 @@ impl Review {
                     continue;
                 }
             };
+            let mark = match line {
+                Line::Added(..) => styles.added_sign,
+                Line::Removed(..) => styles.removed_sign,
+                _ => "",
+            };
             let segments = safe_rows(&text, budget);
             for (index, segment) in segments.iter().enumerate() {
                 let row = if index == 0 {
@@ -564,8 +578,8 @@ impl Review {
                     format!(
                         "{}{} {} {}",
                         " ".repeat(INSET + number_width - number.len()),
-                        styles.run(styles.quiet, &number),
-                        styles.run(style, sign),
+                        styles.run(&[styles.quiet, mark].concat(), &number),
+                        styles.run(&[style, mark].concat(), sign),
                         styles.run(style, segment)
                     )
                 } else {
@@ -3006,6 +3020,34 @@ mod tests {
                     "use \u{1b}[0m\u{1b}[1;38;5;255m\u{1b}[7mc\u{1b}[0m\u{1b}[1;38;5;255mapitals"
                 )
         );
+    }
+
+    #[test]
+    fn a_picked_theme_colours_the_number_and_the_sign_of_a_changed_line() {
+        // fx v0.0.21 under `geist` (`v1-theme-review` `edit`): the number, the
+        // sign and the text of a changed line in the diff's colour, a kept
+        // line's in the statusline's.
+        use crate::tui::theme::{show, Look, Mode};
+        let geist = crate::tui::theme_colours::shipped("geist", Mode::Dark).expect("it ships");
+        show(Look::of(&geist, true, true));
+        let styles = Styles::of(&Palette { mode: Mode::Dark });
+        let rows = Review::of_diff(&diff("a\nb\n", "a\nc\n")).rows(120, &styles);
+        let rows: Vec<String> = rows.into_iter().map(|(row, _)| row).collect();
+        let (red, green, quiet) = ("255;97;102", "98;192;115", "161;161;161");
+        for (row, ink, cells) in [
+            (&rows[0], quiet, ["1", "a"]),
+            (&rows[1], red, ["2", "-"]),
+            (&rows[2], green, ["2", "+"]),
+        ] {
+            let row = row.clone().drawn();
+            for cell in cells {
+                let at = row.find(&format!("m{cell}")).expect(cell);
+                assert!(
+                    row[..=at].ends_with(&format!("38;2;{ink}m")),
+                    "{cell}: {row:?}"
+                );
+            }
+        }
     }
 
     #[test]

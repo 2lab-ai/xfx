@@ -1520,16 +1520,6 @@ why = "The scripted model calls `capability_search` and then `mcp_web_echo`, whi
 fix = "give fx a script of its own, with `toolbox` calls for the same server and tool"
 
 [[cause]]
-id = "v21-label-colour"
-kind = "unit"
-owner = "V1-THEME"
-scenarios = ["allowlist-remember", "p5-panels*", "p5-permissions*", "p5-usage*"]
-snaps = ["*"]
-fx_row = '^  [A-Z][A-Za-z ]{2,18} {2,}\S'
-xfx_row = '^  [A-Z][A-Za-z ]{2,18} {2,}\S'
-why = "The label slot of fx's own theme is one step brighter, 255 on a dark screen and 235 on a light one (fx 01fb023342), so the labels of a panel differ in colour and not in text."
-
-[[cause]]
 id = "v21-drawn-wider"
 kind = "decision"
 owner = "V1-QA: renew or drop the approvals of v0.0.16 (CTRLO-WIDER), which lapsed on 2026-12-04"

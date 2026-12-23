@@ -1090,10 +1090,8 @@ mod tests {
         std::fs::create_dir(dir.join("dir.json")).expect("a folder");
         // A pipe nobody writes to: opening it must not wait.
         let pipe = dir.join("pipe.json");
-        let status = std::process::Command::new("mkfifo")
-            .arg(&pipe)
-            .status()
-            .expect("mkfifo");
+        let status = crate::process::status(crate::process::command("mkfifo").arg(&pipe))
+            .expect("run mkfifo");
         assert!(status.success());
         // Over the limit by one byte, and exactly at it.
         let pad = |len: u64| format!("{{}}{}", " ".repeat(len as usize - 2));
