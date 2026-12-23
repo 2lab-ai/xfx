@@ -151,7 +151,8 @@ impl ProviderPicker {
     /// (`provider_picker_runtime.zig:76-78`).
     pub(crate) fn open(text: &str, current: Option<ProviderId>) -> Option<Self> {
         let query = query_of(text)?;
-        let needle = query.query.trim_matches([' ', '\t']).to_ascii_lowercase();
+        // A line break a Ctrl+J put there names no provider either.
+        let needle = query.query.trim().to_ascii_lowercase();
         let rows = ProviderId::ALL
             .iter()
             .filter(|id| needle.is_empty() || id.label().to_ascii_lowercase().contains(&needle))
@@ -452,7 +453,9 @@ mod tests {
         assert_eq!(labels(&open("/provider  gate \t", None)), ["gateway"]);
         assert_eq!(labels(&open("/provider u", None)), ["llmux"]);
         assert_eq!(labels(&open("/provider a", None)), ["gateway"]);
-        assert_eq!(labels(&open("/provider   ", None)), ["gateway", "llmux"]);
+        for blank in ["/provider   ", "/provider \n"] {
+            assert_eq!(labels(&open(blank, None)), ["gateway", "llmux"]);
+        }
         // The marked row is the first match, and it is painted marked.
         let filtered = open("/provider ll", Some(ProviderId::Llmux));
         assert_eq!(

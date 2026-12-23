@@ -13886,7 +13886,12 @@ impl Shell {
                 }
                 _ => true,
             };
-            if disarms && self.gestures.other_key() {
+            let disarmed = match &event {
+                _ if !disarms => false,
+                Input::Action(Action::Escape) => self.gestures.escape_elsewhere(),
+                _ => self.gestures.other_key(),
+            };
+            if disarmed {
                 self.render.request(Reason::Footer);
             }
             // Every Enter while `/mcp`'s menu is up, whichever surface takes
@@ -46162,9 +46167,8 @@ mod tests {
 
     #[test]
     fn c_j_under_the_full_transcript_over_the_provider_column_is_a_new_line() {
-        // `provider-ctrlo cj`: the line is still the column's, and its
-        // argument -- a new line -- matches no provider (fx's `no matching
-        // providers`).
+        // `provider-ctrlo cj`: the line is still the column's, and a new line
+        // is no word that filters it.
         let mut shell = provider_column_second_row();
         shell.route_bytes(&[0x0a]);
         assert_eq!(
@@ -46178,8 +46182,8 @@ mod tests {
                 .provider_picker
                 .as_ref()
                 .and_then(ProviderPicker::chosen),
-            None,
-            "a provider matched the new line"
+            Some(ProviderId::Gateway),
+            "the new line hid the providers"
         );
         assert!(shell.full.is_open(), "C-j closed the transcript");
         assert!(shell.sent.try_recv().is_err(), "C-j sent the line");
