@@ -213,7 +213,8 @@ band that came back.
   `OSC` is a finding**, `OSC 52` first among them -- a band that started writing
   the user's clipboard would otherwise be an escape sequence nobody looked at
 * `XTWINOPS` `CSI 22 ; 0 t` / `CSI 23 ; 0 t`, the title stack xfx pushes at
-  entry and pops on every restore path
+  entry and pops on every restore path, and `CSI 18 t`, the question of how large
+  the screen is that a resize asks (`src/tui/resized.rs`)
 * `CR`, `LF` with a scroll at the bottom margin, and `BEL` -- counted in
   `bells` and moving nothing, `/sound`'s bell (`check.rs`'s `Intent::Bell`)
 * whether a synchronized update is open (`synchronized`): `check.rs` refuses a
@@ -285,8 +286,9 @@ LINK_SCHEMES = ("http", "https", "file", "mailto")
 MAX_URI_BYTES = 2083
 
 # The window operations xfx is allowed to write: push and pop of the title
-# stack, so a session gives the terminal's title back the way it found it.
-KNOWN_WINDOW_OPS = {"22;0", "23;0"}
+# stack, so a session gives the terminal's title back the way it found it, and
+# the question of how large the screen is, which a resize asks.
+KNOWN_WINDOW_OPS = {"22;0", "23;0", "18"}
 
 # The keyboard-protocol sequences of `src/tui/term.rs:56-113`, spelled out:
 # `>4;2m`/`>4;0m` are modifyOtherKeys on and off, `>1u` pushes the kitty
@@ -628,7 +630,7 @@ class Grid:
             if params != "6":
                 self.unknown.append(match.group(0))
         elif final == "t":
-            # `XTWINOPS`. Only the title stack, and it changes no cell.
+            # `XTWINOPS`. The title stack and one question; no cell changes.
             if params not in KNOWN_WINDOW_OPS:
                 self.unknown.append(match.group(0))
         else:
@@ -1477,10 +1479,11 @@ def an_sgr_with_one_foreign_group_is_a_finding_that_moves_no_pen():
 
 
 def the_title_stack_is_accepted_and_other_window_operations_are_not():
-    grid = fed("".join(TITLE_STACK))
-    require(not grid.unknown, "the title stack was rejected: %r" % (grid.unknown,))
-    grid = fed("\x1b[18t")
-    require(grid.unknown, "an undeclared window operation passed the oracle unremarked")
+    grid = fed("".join(TITLE_STACK) + "\x1b[18t")
+    require(not grid.unknown, "a declared window operation was rejected: %r" % (grid.unknown,))
+    for sequence in ("\x1b[8;24;80t", "\x1b[14t"):
+        grid = fed(sequence)
+        require(grid.unknown, "%r passed the oracle unremarked" % sequence)
 
 
 def a_control_byte_on_the_screen_is_still_a_finding():
@@ -7707,61 +7710,46 @@ def scenario_14(run):
 # ---------------------------------------------------------------------------
 
 
-def rows_a_gesture_wrote_on(written):
-    """Every terminal row a captured run of bytes placed the cursor on.
-
-    **Every column, not only the first**, and that is the whole of what makes
-    this an instrument rather than a decoration. The band places its own rows at
-    column 1, but a frame is a *difference*: `src/tui/grid.rs` emits its `CUP`
-    at the **first changed column** of a row, and a frame ends by putting the
-    caret wherever the composer's text ends. So a detector matching only `;1H`
-    would report "xfx wrote nothing above the band" for a session that had
-    rewritten a row of the user's transcript from its second cell onwards --
-    which is precisely the claim scenario 15 exists to make, and a detector that
-    cannot fail is not evidence.
-    """
-    return [int(row) for row in re.findall(r"\x1b\[(\d+);\d+H", written)]
-
-
 def scenario_15(run):
-    """A screen that changed size gets the whole band back, where it now goes.
+    """A screen that changed size shows the document laid out for it, once.
 
-    Item 12, end to end on a real terminal. The claim has two halves and the
-    second is what bounds the work: **the band and the composer reflow to the
-    screen that now exists, and the terminal's own document is left alone.**
-    Everything above the divider was written into the terminal's document once
-    and is in its native scrollback now, where the terminal re-wrapped it by
-    rules xfx does not model -- so this scenario does not require xfx to
-    repaint one, and would be wrong to.
+    What scrolled off is the terminal's and stays as it is. What the screen
+    shows is written again at the new width (`src/tui/resized.rs`), and the band
+    floats under it as it did before: no row laid out for the old width stays,
+    no row is there twice, none is lost, and the scrollback is not erased, for
+    what the shell printed before xfx is in it.
     """
     before_marker = run.marker("before")
     wide_marker = run.marker("wide")
-    # The second answer is one unbroken token longer than the old screen was
-    # wide: on a 120-column terminal it is one document row, and a transcript
-    # still wrapping to the 80 it launched on would put it on two.
+    # The first answer is two rows of eighty columns and one of a hundred and
+    # twenty, so the row it must become is not one the old screen had.
+    before_answer = before_marker + " word" * 12 + " its-last-word"
+    # The second is one unbroken token longer than the old screen was wide: a
+    # transcript still wrapping to the 80 it launched on would put it on two.
     wide_answer = wide_marker + "y" * 80
     fixture = start_fixture(
         run,
-        [fixtures.content_only(before_marker), fixtures.content_only(wide_answer)],
+        [fixtures.content_only(before_answer), fixtures.content_only(wide_answer)],
     )
     trial = run.trial("reflow", gateway=fixture).settled()
     from_a_known_composer(run, trial, "reflow")
-
-    # The instrument, falsified before it is trusted. A `CUP` above the band at
-    # a column other than the first is exactly what a cell diff emits, so a
-    # detector that missed one would pass this scenario for a session that had
-    # rewritten the user's transcript. Synthetic and non-vacuous: the row at
-    # column 2 must be seen, and the row at column 1 must still be.
-    run.require(
-        rows_a_gesture_wrote_on("\x1b[7;2Hx\x1b[9;1Hy") == [7, 9],
-        "the above-band detector sees a CUP at a column other than the first: %r"
-        % rows_a_gesture_wrote_on("\x1b[7;2Hx\x1b[9;1Hy"),
-    )
 
     # An answer in the terminal's own document, and the discriminator every
     # scenario owes: the nonce in the request, the fixture's marker on the
     # screen, and only sequences xfx declares.
     discriminate(run, trial, fixture, before_marker, label="before-resize")
+
+    def document(grid):
+        """The rows over the band that hold something, from the top."""
+        band = find_band(grid)
+        rows = range(band.top if band is not None else grid.rows)
+        return [grid.row_text(row).strip() for row in rows if grid.row_text(row).strip()]
+
+    def gap(grid):
+        """How many blank rows are between the document and the composer."""
+        band = find_band(grid)
+        rows = range(band.composer[0])
+        return band.composer[0] - 1 - max(row for row in rows if grid.row_text(row).strip())
 
     # A draft that wraps at eighty and does not at a hundred and twenty: the
     # composer's height is a function of the width, so a band re-solved without
@@ -7773,15 +7761,6 @@ def scenario_15(run):
         lambda _t: composer_text(trial.peek()) == draft,
     )
     narrow = trial.grid("before-resize-band")
-    # **Restated for the floating band** (`fcc8e44`): this used to pin the
-    # narrow band to rows 21-24 (a rule, two composer rows, the hint) and the
-    # wide one to rows 28-30 under a rule on row 28. The band now floats under
-    # the document until the screen fills, and a resize pins it to the bottom
-    # (where a terminal reflowed its rows is unknowable), so the narrow band is
-    # read where it floats -- two composer rows, the blank rule row and the
-    # hint right under them -- and the wide one must be **at the bottom** of
-    # the taller screen: one composer row on row 28, the blank rule row 29, the
-    # hint on row 30.
     narrow_band = find_band(narrow)
     run.require(
         narrow_band is not None
@@ -7792,66 +7771,68 @@ def scenario_15(run):
         "the draft is on two composer rows to begin with, over the blank rule row and the "
         "hint: %r" % (narrow_band,),
     )
-    old_top = narrow_band.top if narrow_band is not None else 0
+    run.require(
+        before_answer not in document(narrow)
+        and any(row.endswith("its-last-word") for row in document(narrow)),
+        "the first answer is on two rows of the narrow screen: %r" % document(narrow),
+    )
 
     # Where the wire stands before the resize, so what is scanned below is this
     # gesture's bytes and nothing else.
     wire = len(trial.session.captured)
     trial.resize(30, 120)
 
-    def pinned(grid):
+    def reflowed(grid):
         band = find_band(grid)
         return (
             band is not None
-            and band.hint == grid.rows - 1
-            and band.divider == grid.rows - 2
-            and band.composer == [grid.rows - 3]
+            and len(band.composer) == 1
+            and band.divider == band.composer[0] + 1
+            and band.hint == band.divider + 1
+            and before_answer in document(grid)
         )
 
     trial.wait_until(
-        "the band pinned to the foot of the taller screen",
-        lambda _t: pinned(trial.peek()) and composer_text(trial.peek()) == draft,
+        "the document and the band laid out for the wider screen",
+        lambda _t: reflowed(trial.peek()) and composer_text(trial.peek()) == draft,
     )
     wide = trial.grid("after-resize-band")
     wide_band = find_band(wide)
     run.require(
-        pinned(wide),
-        "the band is pinned to the bottom of the new screen -- composer row 28, the blank "
-        "rule row 29, the hint row 30: %r" % (wide_band,),
+        reflowed(wide) and gap(wide) == gap(narrow),
+        "the band floats under the document as it did, on one composer row, the blank rule "
+        "row and the hint: %r" % (wide_band,),
     )
     run.require(
-        composer_text(wide) == draft and composer_first_row(wide) == 27,
+        composer_text(wide) == draft,
         "the draft is back on one composer row and it is still the whole draft: %r"
         % composer_text(wide),
     )
     run.require(
         hint_text(wide) == HINT_AUTO,
-        "the hint row on the last row of the new screen says what a turn runs with: %r"
-        % hint_text(wide),
+        "the hint row says what a turn runs with: %r" % hint_text(wide),
     )
-    # **No stale rows.** The rows the band owned on the old screen are not the
-    # band's now, and nothing in this phase repaints a document row -- so a band
-    # that merely drew itself somewhere else would leave a second composer and
-    # a second hint row on the screen for the rest of the session.
-    stale = [
-        row + 1
-        for row in range(old_top, (narrow_band.hint + 1) if narrow_band is not None else 0)
-        if wide_band is not None and row < wide_band.top and wide.row_text(row).strip() != ""
-    ]
-    run.require(not stale, "the band the resize left behind is gone from rows %r" % stale)
-    # **And nothing above them was touched.** The committed transcript is the
-    # terminal's own document and its own scrollback; the terminal re-wrapped it
-    # when it changed size, by rules xfx does not model, so a session that
-    # repainted one of those rows would be overwriting text it cannot describe.
-    # The rows this gesture is allowed to write are the band's own -- from the
-    # top row the band had on the old screen downwards.
-    written = bytes(trial.session.captured)[wire:].decode("utf-8", "replace")
-    above = sorted({row for row in rows_a_gesture_wrote_on(written) if row < old_top + 1})
+    # **Each row once.** The narrow screen's rows, with the answer's two joined,
+    # are the wide one's: nothing lost, doubled, out of order or left over.
+    expected = []
+    for row in document(narrow):
+        if expected and expected[-1].startswith(before_marker) and before_answer.endswith(row):
+            expected[-1] += " " + row
+        else:
+            expected.append(row)
     run.require(
-        old_top > 0 and not above,
-        "the resize wrote on the terminal's own document (above row %d), at row(s) %r"
-        % (old_top + 1, above),
+        document(wide) == expected,
+        "the document is on the wider screen once and in order: %r, not %r"
+        % (document(wide), expected),
     )
+    below = [
+        row + 1
+        for row in range(wide_band.hint + 1, wide.rows)
+        if wide.row_text(row).strip()
+    ]
+    run.require(not below, "the band the resize left behind is gone from rows %r" % below)
+    written = bytes(trial.session.captured)[wire:].decode("utf-8", "replace")
+    run.require("\x1b[3J" not in written, "the resize left the scrollback alone")
     run.require(
         not wide.unknown, "xfx emitted only the sequences it declares: %r" % wide.unknown
     )
