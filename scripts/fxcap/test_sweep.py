@@ -682,7 +682,6 @@ class Ledger(unittest.TestCase):
             ("p5-mcp-menu-new", "list", "  remote                  • connecting            profile", "V1-MCP"),
             ("help", "open", "  /launch         start another xfx instance on this host",
              "left out of 1.0 (.prd/09-v1-scope.md): /launch, /close, /agents, /login, /logout, /feedback, /shell and /trust"),
-            ("theme", "down1", "  Some bold text and code.", "V1-THEME"),
             ("draft-relaunch", "resumed", "┃ unsent words, kept", "V1-DRAFT"),
             ("toolrows", "ctrlo", "● Couldn't edit b.txt: old_string not found in file. Re-read the file",
              "decided for 1.0 (docs/parity.md, the full transcript): the line says the row's few words and the whole answer stands under it"),
@@ -705,6 +704,16 @@ class Ledger(unittest.TestCase):
                 if not cause["whole_snap"]:
                     self.assertFalse(ledgermod.covering([cause], name, label, 5, "fx", "unrelated answer"))
                 self.assertEqual(ledgermod.classify(False, [(4, text, "")], name, label, approved)[0], "unresolved-defect")
+
+    def test_no_cause_excuses_a_screen_in_a_theme(self):
+        """V1-THEME built them, so a pair they differ in is a defect again."""
+        causes = ledgermod.live_causes(ledgermod.load(LEDGER, REPO))
+        for name, label, text in (
+            ("theme", "down1", "  Some bold text and code."),
+            ("v1-theme-files", "files", "         night      your file, dark"),
+        ):
+            with self.subTest(name=name, label=label):
+                self.assertFalse(ledgermod.covering(causes, name, label, 5, "fx", text))
 
     def test_no_cause_excuses_a_tool_row_of_the_transcript(self):
         """V1-ROWS built these, so a pair they differ in is a defect again."""

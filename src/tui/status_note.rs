@@ -153,6 +153,7 @@ impl StatusNote {
 mod tests {
     use super::super::theme::Mode;
     use super::*;
+    use crate::tui::theme::Drawn as _;
 
     const PALETTE: Palette = Palette { mode: Mode::Dark };
 
@@ -221,7 +222,7 @@ mod tests {
             "",
             "the search takes only text, and the clipboard holds no text",
         ));
-        let wide = said.beside(keys.to_string(), 120, false, PALETTE);
+        let wide = said.beside(keys.to_string(), 120, false, PALETTE).drawn();
         assert!(wide.starts_with(keys));
         assert!(
             wide.ends_with("\u{1b}[38;5;245mthe search takes only text, and the clipboard holds no text\u{1b}[0m"),
@@ -241,7 +242,7 @@ mod tests {
         let cue = "press ctrl+c again to exit";
         let short = note(Notice::warning("", "Copy failed."));
         assert_eq!(
-            short.beside_whole(cue.to_string(), 80, PALETTE),
+            short.beside_whole(cue.to_string(), 80, PALETTE).drawn(),
             format!(
                 "{cue}{}\u{1b}[38;5;252mCopy failed.\u{1b}[0m",
                 " ".repeat(42)

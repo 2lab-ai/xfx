@@ -11,7 +11,7 @@ xfx is an unofficial Rust port of [`vercel-labs/fx`](https://github.com/vercel-l
 | Reference executable | `fx` · SHA-256 `1e1110a90e22f8314dd547f3178cb7bcd554682ed69fdc6ea89e45c8c2547760` |
 | Upstream license | Apache-2.0, Copyright 2025 Vercel, Inc. |
 | xfx license | Apache-2.0, Copyright 2026 2lab.ai |
-| Relationship | Independent reimplementation. No Zig source is copied. |
+| Relationship | Independent reimplementation. No Zig source is copied; four themes' colour values are ([below](#values-reused)). |
 
 xfx is not affiliated with or endorsed by Vercel. Every behavioral claim below
 cites a file and line at the original pin. When a claim here disagrees with the
@@ -50,6 +50,23 @@ divergence carries over to this release. fx v0.0.21 removed `/sandbox` and
 `/hook`, reads skills only from `.fx/skills` and `.agents/skills`, and keeps an
 unsent draft. The [receipt](.prd/v1/receipts/repin-v0.0.21/README.md) has the
 hashes, the inventory change and what the comparison dropped.
+
+## Values reused
+
+The colours of the four themes xfx ships -- `geist`, `breadbin`, `dotmatrix`
+and `beige` -- are fx v0.0.21's, from `src/core/shared/themes/<name>-dark.json`
+and `<name>-light.json` at `1790ba8e60805e815050114481c3110f260ab7d0`, and so
+are the one line each is described by and the slot names a theme file uses.
+
+| | |
+|---|---|
+| License of those files | Apache-2.0, Copyright 2025 Vercel, Inc.: fx's `LICENSE` covers the repository, and neither the files nor `THIRD_PARTY_NOTICES` name another for them |
+| What is reused | Colour values, as data. A theme picked by name has to look the same in both |
+| Where | [`src/tui/theme_colours.rs`](src/tui/theme_colours.rs), a table of xfx's own by slot; its code is xfx's |
+| Origin fx gives | `geist` is made of the Geist palette's published tokens (`scripts/themes/audit.py`) |
+
+The indices of fx's own theme (`src/tui/theme.rs`) are xterm palette numbers
+measured from fx's output, as before.
 
 ## Behavior taken from upstream
 

@@ -271,7 +271,7 @@ pub(crate) fn marked_row(
     let suffix =
         super::frame::clip(&suffix, u16::try_from(suffix_room).unwrap_or(u16::MAX)).to_string();
     let marker = if lit(phase) {
-        format!("{}{MARKER}{}", colours.label, colours.reset)
+        format!("{}{MARKER}{}", colours.mark, colours.reset)
     } else {
         DARK.to_string()
     };
@@ -284,9 +284,10 @@ pub(crate) fn marked_row(
     row
 }
 
-/// The three sequences the row is painted with.
+/// The sequences the row is painted with.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Colours {
+    pub(crate) mark: &'static str,
     pub(crate) label: &'static str,
     pub(crate) dim: &'static str,
     pub(crate) reset: &'static str,
@@ -348,6 +349,7 @@ mod tests {
 
     /// Upstream's dark activity greys, spelled out.
     const PLAIN: Colours = Colours {
+        mark: "\u{1b}[38;5;252m",
         label: "\u{1b}[38;5;252m",
         dim: "\u{1b}[38;5;245m",
         reset: "\u{1b}[0m",

@@ -343,6 +343,7 @@ fn clipped(text: &str, budget: usize) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::theme::Drawn as _;
 
     use super::super::theme::Mode;
 
@@ -408,7 +409,7 @@ mod tests {
         // the last provider down to six.
         let picker = open("/provider ", Some(ProviderId::Gateway));
         assert_eq!(labels(&picker), ["gateway", "llmux"]);
-        let rows = picker.rows(120, 12, 6, PALETTE);
+        let rows = picker.rows(120, 12, 6, PALETTE).drawn();
         let pad = " ".repeat(12);
         assert_eq!(
             rows,
@@ -428,7 +429,7 @@ mod tests {
         let llmux = open("/provider ", Some(ProviderId::Llmux));
         let pad = " ".repeat(9);
         assert_eq!(
-            llmux.rows(120, 9, 6, PALETTE)[..2],
+            llmux.rows(120, 9, 6, PALETTE).drawn()[..2],
             [
                 format!("{pad}{MARKED}gateway{RESET}"),
                 format!("{pad}{DIM}llmux{RESET}{DIM} \u{b7} current{RESET}"),
@@ -439,6 +440,7 @@ mod tests {
         let none = open("/provider ", None);
         assert!(none
             .rows(120, 12, 6, PALETTE)
+            .drawn()
             .iter()
             .all(|row| !row.contains(CURRENT)));
     }
@@ -454,7 +456,7 @@ mod tests {
         // The marked row is the first match, and it is painted marked.
         let filtered = open("/provider ll", Some(ProviderId::Llmux));
         assert_eq!(
-            filtered.rows(120, 12, 6, PALETTE)[0],
+            filtered.rows(120, 12, 6, PALETTE).drawn()[0],
             format!(
                 "{}{MARKED}llmux{RESET}{DIM} \u{b7} current{RESET}",
                 " ".repeat(12)
@@ -473,7 +475,7 @@ mod tests {
         ] {
             let mut picker = open(text, Some(ProviderId::Gateway));
             assert!(picker.rows.is_empty(), "{text:?}");
-            let rows = picker.rows(120, 12, 6, PALETTE);
+            let rows = picker.rows(120, 12, 6, PALETTE).drawn();
             assert_eq!(
                 rows[0],
                 format!("{}{DIM}no matching providers{RESET}", " ".repeat(12))
@@ -492,7 +494,7 @@ mod tests {
         assert_eq!(picker.chosen(), Some(ProviderId::Gateway));
         assert!(picker.step(true));
         assert_eq!(picker.chosen(), Some(ProviderId::Llmux));
-        let rows = picker.rows(120, 12, 6, PALETTE);
+        let rows = picker.rows(120, 12, 6, PALETTE).drawn();
         assert!(rows[0].starts_with(&format!("{}{DIM}gateway", " ".repeat(12))));
         assert!(rows[1].starts_with(&format!("{}{MARKED}llmux", " ".repeat(12))));
         assert!(picker.step(true));
@@ -562,9 +564,9 @@ mod tests {
     #[test]
     fn one_row_of_body_scrolls_to_keep_the_mark_in_view() {
         let mut picker = open("/provider ", None);
-        assert!(picker.rows(120, 12, 1, PALETTE)[0].contains("gateway"));
+        assert!(picker.rows(120, 12, 1, PALETTE).drawn()[0].contains("gateway"));
         assert!(picker.step(true));
-        let rows = picker.rows(120, 12, 1, PALETTE);
+        let rows = picker.rows(120, 12, 1, PALETTE).drawn();
         assert_eq!(
             rows,
             vec![format!("{}{MARKED}llmux{RESET}", " ".repeat(12))]
@@ -575,17 +577,25 @@ mod tests {
     fn a_narrow_screen_gives_up_the_annotation_and_then_the_label() {
         let picker = open("/provider ", Some(ProviderId::Gateway));
         // Room for `gateway` and not for ` · current`: the label alone.
-        let rows = picker.rows(24, 12, 2, PALETTE);
+        let rows = picker.rows(24, 12, 2, PALETTE).drawn();
         assert_eq!(rows[0], format!("{}{MARKED}gateway{RESET}", " ".repeat(12)));
         // Room for five cells: the label is cut, by the painter's measure.
-        let rows = picker.rows(17, 12, 2, PALETTE);
+        let rows = picker.rows(17, 12, 2, PALETTE).drawn();
         assert_eq!(rows[0], format!("{}{MARKED}gatew{RESET}", " ".repeat(12)));
         // An anchor at or past the edge has nothing to paint.
-        assert!(picker.rows(12, 12, 2, PALETTE).iter().all(String::is_empty));
-        assert!(picker.rows(10, 12, 2, PALETTE).iter().all(String::is_empty));
+        assert!(picker
+            .rows(12, 12, 2, PALETTE)
+            .drawn()
+            .iter()
+            .all(String::is_empty));
+        assert!(picker
+            .rows(10, 12, 2, PALETTE)
+            .drawn()
+            .iter()
+            .all(String::is_empty));
         // Every row fits the screen it was built for.
         for cols in 1..40 {
-            for row in picker.rows(cols, 12, 2, PALETTE) {
+            for row in picker.rows(cols, 12, 2, PALETTE).drawn() {
                 assert!(cells(&row) <= usize::from(cols), "{cols}: {row:?}");
             }
         }

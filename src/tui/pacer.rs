@@ -385,14 +385,16 @@ pub(crate) fn colour_at(text: &str) -> Option<usize> {
 ///   the highlighter paint;
 /// * `38 ; 2 ; <r> ; <g> ; <b>` -- a direct-colour foreground, the Ultra
 ///   mark's yellow (`super::theme::ULTRA_TRUECOLOR`);
-/// * `48 ; 5 ; <n>` and `49` -- the one background the band paints, the `@`
-///   file picker's marked row (`approval_button_inactive_style`,
-///   `super::theme::Palette::selected`), `48;5` at every depth as upstream's
-///   (`theme.zig:97,140@481104fd`), and its close. No `48;2`, because xfx has
-///   upstream's two builtins and nothing else: upstream's named themes
-///   (`~/.fx/themes/<name>.json`) resolve hex colours to `38;2`/`48;2` on a
-///   truecolor terminal (`theme.zig:10-11`), so porting them widens this
-///   again;
+/// * `48 ; 5 ; <n>`, `48 ; 2 ; <r> ; <g> ; <b>` and `49` -- a background: the
+///   `@` file picker's marked row in fx's own theme, and whatever a theme file
+///   gives one (`theme.zig:10-11`);
+/// * `30`-`37` and `90`-`97` -- the terminal's own sixteen as a foreground,
+///   which the `off` theme is made of. As a background they are none: no theme
+///   writes one;
+/// * `38 ; 9 ; <n>` -- a slot's name (`super::theme::Slot::tag`), which the
+///   painter writes in place of a colour and [`super::theme::Pen`] takes out
+///   again. A row may carry it and a terminal never sees it: `super::check`
+///   refuses it on the wire;
 ///
 /// The attributes this drops are the ones with a cost: `conceal` makes a row
 /// invisible and `blink` makes it move. None of them is in upstream's
@@ -419,15 +421,16 @@ fn is_palette_sgr(text: &str) -> bool {
         match group {
             "0" | "1" | "2" | "3" | "4" | "7" | "9" | "22" | "23" | "24" | "27" | "29" | "39"
             | "49" => {}
+            "30" | "31" | "32" | "33" | "34" | "35" | "36" | "37" | "90" | "91" | "92" | "93"
+            | "94" | "95" | "96" | "97" => {}
             "38" | "48" => {
                 // The number of parameters each colour shape carries after its
                 // selector. Each one a terminal reads as a number, and nothing
                 // else: an empty one is a zero to a terminal, and a `38;5;`
                 // with the index left off is not a colour this crate writes.
-                // A direct background is none either.
                 let wanted = match (group, params.next()) {
-                    (_, Some("5")) => 1,
-                    ("38", Some("2")) => 3,
+                    (_, Some("5")) | ("38", Some("9")) => 1,
+                    (_, Some("2")) => 3,
                     _ => return false,
                 };
                 for _ in 0..wanted {
@@ -463,7 +466,7 @@ pub(crate) fn sgr_without_colour(sgr: &str) -> String {
             // `38;5;n` and `38;2;r;g;b`: the numbers behind it are its own.
             38 | 48 | 58 => {
                 let operands = match params.next() {
-                    Some("5") => 1,
+                    Some("5" | "9") => 1,
                     Some("2") => 3,
                     _ => 0,
                 };
@@ -600,6 +603,12 @@ impl SgrState {
             .strip_prefix("\u{1b}[")
             .and_then(|body| body.strip_suffix('m'))
             .ok_or(MalformedSlot)?;
+        // The terminal's own sixteen are the first of its 256.
+        match body.parse::<u8>() {
+            Ok(code @ 30..=37) => return Ok(Color::Indexed(code - 30)),
+            Ok(code @ 90..=97) => return Ok(Color::Indexed(code - 90 + 8)),
+            _ => {}
+        }
         let mut params = body.split(';');
         if params.next() != Some("38") {
             return Err(MalformedSlot);
@@ -687,7 +696,7 @@ impl SgrState {
             // behind as a parameter of its own is "dim".
             let taken = if matches!(code, 38 | 48 | 58) {
                 match params.get(index + 1).map(|kind| kind.parse::<u16>()) {
-                    Some(Ok(5)) => 3,
+                    Some(Ok(5 | 9)) => 3,
                     Some(Ok(2)) => 5,
                     _ => 1,
                 }
@@ -1006,9 +1015,15 @@ mod tests {
             "\u{1b}[27m",
             "\u{1b}[1;7m",
             // The file picker's marked row: its background, and the
-            // background's close.
+            // background's close. A theme file's is direct.
             "\u{1b}[48;5;239m",
+            "\u{1b}[48;2;78;78;78m",
             "\u{1b}[49m",
+            // The terminal's own sixteen, which `off` is made of, and a slot's
+            // name, which no terminal sees.
+            "\u{1b}[31m",
+            "\u{1b}[1;97m",
+            "\u{1b}[38;9;7m",
         ] {
             assert_eq!(
                 colour_at(painted),
@@ -1027,11 +1042,12 @@ mod tests {
             "\u{1b}[41m",
             "\u{1b}[48;5m",
             "\u{1b}[48;2;1;2m",
-            // A direct background: the palette paints its one background
-            // `48;5` at every depth, as upstream's builtins are
-            // (`theme.zig:97,140@481104fd`), so nothing here writes one.
-            "\u{1b}[48;2;78;78;78m",
-            "\u{1b}[31m",
+            // One of the sixteen as a background, which no theme writes, and
+            // a slot's name as one.
+            "\u{1b}[101m",
+            "\u{1b}[48;9;7m",
+            "\u{1b}[38;9m",
+            "\u{1b}[38;5:1m",
             "\u{1b}[1;8m",
             "\u{1b}[38;5m",
             "\u{1b}[38;5;m",

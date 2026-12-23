@@ -120,6 +120,27 @@ impl Styles {
     }
 }
 
+/// `bytes` dim, in `colour` where the theme has one for them (`mark` and
+/// `writeMarked`, `ansi.zig:41-55@v0.0.21`). fx's colour takes the place of
+/// the dim; here it is drawn on it, and the TUI's `theme::Pen` lifts the dim
+/// from under a colour a theme set.
+pub(super) fn write_mark(out: &mut Vec<u8>, colour: &str, bytes: &[u8]) {
+    out.extend_from_slice(DIM_OPEN.as_bytes());
+    out.extend_from_slice(colour.as_bytes());
+    out.extend_from_slice(bytes);
+    out.extend_from_slice(close_of(colour).as_bytes());
+    out.extend_from_slice(DIM_CLOSE.as_bytes());
+}
+
+/// What closes `colour`: nothing for none.
+pub(crate) fn close_of(colour: &str) -> &'static str {
+    if colour.is_empty() {
+        ""
+    } else {
+        theme::closing_for(colour)
+    }
+}
+
 pub(super) fn write_dim(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(DIM_OPEN.as_bytes());
     out.extend_from_slice(bytes);

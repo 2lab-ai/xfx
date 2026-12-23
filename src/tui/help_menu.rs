@@ -544,6 +544,7 @@ pub(crate) fn names_exactly(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::theme::Drawn as _;
 
     use crate::interactive::Slash;
 
@@ -724,7 +725,7 @@ mod tests {
         // `Commands 7` and the twelve tabs are exactly 120 cells, so upstream's
         // own rule (`<= width`) shows all of them.
         let menu = HelpMenu::open("");
-        let row = menu.header(7, 120, PALETTE);
+        let row = menu.header(7, 120, PALETTE).drawn();
         let mut expected = format!("{BRIGHT}Commands 7{RESET}  {BRIGHT}[All]{RESET}");
         for label in SLASH_CATEGORIES {
             expected.push_str(&format!("  {DIM}{label}{RESET}"));
@@ -737,7 +738,7 @@ mod tests {
 
     #[test]
     fn a_narrow_header_packs_a_prefix_and_an_ellipsis_and_keeps_the_active_tab() {
-        let all = HelpMenu::open("").header(7, 80, PALETTE);
+        let all = HelpMenu::open("").header(7, 80, PALETTE).drawn();
         assert_eq!(
             plain(&all),
             "Commands 7  [All]  General  Session  Account  Model  Appearance  Security  \u{2026}"
@@ -749,7 +750,9 @@ mod tests {
         assert!(cells(&all) <= 80);
         // The active tab past the prefix comes after the ellipsis, bracketed
         // and bright.
-        let product = on_tab(SLASH_CATEGORIES.len()).header(0, 80, PALETTE);
+        let product = on_tab(SLASH_CATEGORIES.len())
+            .header(0, 80, PALETTE)
+            .drawn();
         assert_eq!(
             plain(&product),
             "Commands 0  All  General  Session  Account  Model  Appearance  \u{2026}  [Product]"
@@ -838,7 +841,7 @@ mod tests {
             2 + visible,
             "only as tall as what it lists, up to upstream's cap"
         );
-        let rows = menu.rows(120, menu.height(40, 0), PALETTE);
+        let rows = menu.rows(120, menu.height(40, 0), PALETTE).drawn();
         assert_eq!(rows.len(), 2 + visible);
         assert_eq!(rows[1], "", "the blank row under the header");
         // The marked row: name and summary bright, each closed, the spaces
@@ -896,21 +899,24 @@ mod tests {
         assert_eq!(visible, 3);
         // Up from the first command is the last, with the window at the end.
         assert!(menu.step(false, visible));
-        let rows = menu.rows(120, 5, PALETTE);
+        let rows = menu.rows(120, 5, PALETTE).drawn();
         assert_eq!(shown(&rows), ["/c27", "/c28", "/the-widest-name"]);
         assert!(rows[4].starts_with(&format!("  {BRIGHT}")), "{rows:?}");
         // Down from the last is the first, and the window goes with it.
         assert!(menu.step(true, visible));
-        let rows = menu.rows(120, 5, PALETTE);
+        let rows = menu.rows(120, 5, PALETTE).drawn();
         assert_eq!(shown(&rows), ["/c00", "/c01", "/c02"]);
         assert!(rows[2].starts_with(&format!("  {BRIGHT}")), "{rows:?}");
         // The window scrolls only at its edge: three Downs, then one Up.
         for _ in 0..3 {
             assert!(menu.step(true, visible));
         }
-        assert_eq!(shown(&menu.rows(120, 5, PALETTE)), ["/c01", "/c02", "/c03"]);
+        assert_eq!(
+            shown(&menu.rows(120, 5, PALETTE).drawn()),
+            ["/c01", "/c02", "/c03"]
+        );
         assert!(menu.step(false, visible));
-        let rows = menu.rows(120, 5, PALETTE);
+        let rows = menu.rows(120, 5, PALETTE).drawn();
         assert_eq!(shown(&rows), ["/c01", "/c02", "/c03"]);
         assert!(rows[3].starts_with(&format!("  {BRIGHT}")), "{rows:?}");
         // The live registry wraps the same way: up from the first is the last
@@ -941,7 +947,7 @@ mod tests {
         let mut agents = on_tab(9);
         assert_eq!(agents.category, Some(8));
         assert_eq!(agents.height(40, 0), 3);
-        let rows = agents.rows(120, 3, PALETTE);
+        let rows = agents.rows(120, 3, PALETTE).drawn();
         assert!(plain(&rows[0]).starts_with("Commands 0  All"), "{rows:?}");
         assert!(plain(&rows[0]).contains("[Agents]"), "{rows:?}");
         assert_eq!(rows[1], "");
@@ -952,7 +958,7 @@ mod tests {
         // And a search that finds nothing is the same row.
         let none = HelpMenu::open("sessionzz");
         assert_eq!(
-            none.rows(120, none.height(40, 0), PALETTE)[2],
+            none.rows(120, none.height(40, 0), PALETTE).drawn()[2],
             format!("{DIM}No commands found.{RESET}")
         );
     }
@@ -1005,7 +1011,7 @@ mod tests {
         // Two rows or fewer: no header, the commands themselves.
         let menu = HelpMenu::open("");
         assert_eq!(menu.height(12, 0), 2);
-        let rows = menu.rows(80, 2, PALETTE);
+        let rows = menu.rows(80, 2, PALETTE).drawn();
         assert!(rows[0].starts_with(&format!("  {BRIGHT}/help")), "{rows:?}");
         assert!(plain(&rows[1]).starts_with("  /clear"), "{rows:?}");
     }

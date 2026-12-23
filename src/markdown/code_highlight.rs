@@ -208,7 +208,10 @@ pub fn highlight(
                     styled_word = true;
                 } else if in_packed_list(token, token_hash, profile.literals, profile.keyword_case)
                 {
-                    append_styled(&mut styled, &palette.number_style, token, base);
+                    append_styled(&mut styled, &palette.constant_style, token, base);
+                    styled_word = true;
+                } else if let Some(style) = code_word_style(&palette, source, token, end) {
+                    append_styled(&mut styled, style, token, base);
                     styled_word = true;
                 }
             }
@@ -223,6 +226,11 @@ pub fn highlight(
             index = end;
             continue;
         }
+        if !profile.command_words && !palette.punctuation_style.is_empty() && is_punctuation(byte) {
+            append_styled(&mut styled, &palette.punctuation_style, &[byte], base);
+            index += 1;
+            continue;
+        }
         styled.push(byte);
         if !tu::is_ascii_whitespace(byte) {
             command_position = false;
@@ -231,6 +239,34 @@ pub fn highlight(
     }
 
     tu::into_string(styled)
+}
+
+/// The colour of a code word that is neither keyword nor literal: a name
+/// called, or a PascalCase one, where the theme colours them
+/// (`codeWordStyle`, `code_highlight.zig:206-210@v0.0.21`).
+fn code_word_style<'p>(
+    palette: &'p SyntaxPalette,
+    source: &[u8],
+    token: &[u8],
+    end: usize,
+) -> Option<&'p str> {
+    let style = if source.get(end) == Some(&b'(') && !palette.call_style.is_empty() {
+        &palette.call_style
+    } else if is_pascal_case(token) {
+        &palette.type_style
+    } else {
+        return None;
+    };
+    (!style.is_empty()).then_some(style)
+}
+
+fn is_pascal_case(token: &[u8]) -> bool {
+    matches!(token, [first, rest @ ..]
+        if first.is_ascii_uppercase() && rest.iter().any(u8::is_ascii_lowercase))
+}
+
+fn is_punctuation(byte: u8) -> bool {
+    b"(){}[],;.:".contains(&byte)
 }
 
 /// Control keywords after which the next word is again a command.

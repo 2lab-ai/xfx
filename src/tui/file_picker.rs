@@ -1123,6 +1123,7 @@ fn within_hold(started: std::time::Instant, now: std::time::Instant) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::theme::Drawn as _;
 
     use crate::tui::theme::Mode;
 
@@ -1311,7 +1312,7 @@ mod tests {
 
     #[test]
     fn the_list_is_six_rows_at_the_at_column_with_the_mark_a_grey_bar() {
-        let rows = picker(&ws2()).rows(3, 120, 6, DARK);
+        let rows = picker(&ws2()).rows(3, 120, 6, DARK).drawn();
         // `fx-composer-40x120-at.ansi`, rows 5-10, in upstream's wire order
         // (background, then foreground; tmux re-serializes them the other way).
         assert_eq!(
@@ -1331,7 +1332,7 @@ mod tests {
     fn the_matched_letters_are_bold_inside_the_rows_own_style() {
         let mut found = file("src/deep/sched.rs");
         found.spans = std::iter::once(9..12).collect();
-        let rows = picker(&[found]).rows(3, 120, 6, DARK);
+        let rows = picker(&[found]).rows(3, 120, 6, DARK).drawn();
         // `fx-composer-40x120-at-sch.ansi`, row 5, and five blank rows under it.
         assert_eq!(
             rows[0],
@@ -1354,7 +1355,7 @@ mod tests {
             list.marked().map(|found| found.path.as_str()),
             Some("src/main.rs")
         );
-        let rows = list.rows(3, 120, 6, DARK);
+        let rows = list.rows(3, 120, 6, DARK).drawn();
         // The window scrolled to keep the last row in view: the mark is on the
         // bottom row, three rows of it below the start of the list.
         assert!(
@@ -1395,7 +1396,7 @@ mod tests {
     fn an_empty_list_says_why_at_the_at_column() {
         let mut list = FilePicker::open(query("see @zz").expect("a query"));
         assert_eq!(
-            list.rows(7, 120, 6, DARK)[0],
+            list.rows(7, 120, 6, DARK).drawn()[0],
             "      \u{1b}[38;5;245mindexing files...\u{1b}[0m"
         );
         assert_eq!(
@@ -1405,7 +1406,7 @@ mod tests {
         );
         list.settle(Lookup::Rows(Vec::new()));
         assert_eq!(
-            list.rows(7, 120, 6, DARK)[0],
+            list.rows(7, 120, 6, DARK).drawn()[0],
             "      \u{1b}[38;5;245mno matching files\u{1b}[0m"
         );
         // Until a frame has shown that, Enter waits (`acceptedEmpty`,
@@ -1417,13 +1418,13 @@ mod tests {
         assert_eq!(list.enter(), Enter::Submit);
         list.settle(Lookup::Unavailable);
         assert_eq!(
-            list.rows(7, 120, 6, DARK)[0],
+            list.rows(7, 120, 6, DARK).drawn()[0],
             "      \u{1b}[38;5;245mFiles unavailable. tab to retry; esc to dismiss.\u{1b}[0m"
         );
         let mut browsed = FilePicker::open(query("@nope/").expect("a query"));
         browsed.settle(Lookup::Unavailable);
         assert_eq!(
-            browsed.rows(3, 40, 1, DARK),
+            browsed.rows(3, 40, 1, DARK).drawn(),
             ["  \u{1b}[38;5;245mDirectory unavailable. tab to retry; e\u{1b}[0m"]
         );
         // Round 5: a query that cannot be decoded -- a quoted path ending in
@@ -1436,7 +1437,7 @@ mod tests {
         assert_eq!(undecodable.lookup(), None);
         assert!(undecodable.indexed());
         assert_eq!(
-            undecodable.rows(3, 60, 1, DARK),
+            undecodable.rows(3, 60, 1, DARK).drawn(),
             ["  \u{1b}[38;5;245mFiles unavailable. tab to retry; esc to dismiss.\u{1b}[0m"]
         );
     }
@@ -1715,12 +1716,12 @@ mod tests {
             list.step(1, 10);
         }
         assert_eq!(mark_and_window(&list), (12, 3));
-        let rows = list.rows(1, 40, 10, DARK);
+        let rows = list.rows(1, 40, 10, DARK).drawn();
         assert_eq!(plain(&rows[0]), "./03.txt");
         assert_eq!(plain(&rows[9]), "./12.txt");
         assert!(rows[9].contains("\u{1b}[48;5;239m"), "{rows:?}");
         // Six rows now: the frame shows 07-12, and the window stays at 3.
-        let rows = list.rows(1, 40, 6, DARK);
+        let rows = list.rows(1, 40, 6, DARK).drawn();
         assert_eq!(rows.len(), 6);
         assert_eq!(plain(&rows[0]), "./07.txt");
         assert_eq!(plain(&rows[5]), "./12.txt");
@@ -1728,7 +1729,7 @@ mod tests {
         // So one Up scrolls six rows from 3: the window moves to 6.
         list.step(-1, 6);
         assert_eq!(mark_and_window(&list), (11, 6));
-        let rows = list.rows(1, 40, 6, DARK);
+        let rows = list.rows(1, 40, 6, DARK).drawn();
         assert_eq!(plain(&rows[0]), "./06.txt");
         assert_eq!(plain(&rows[5]), "./11.txt");
     }

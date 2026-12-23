@@ -3396,6 +3396,109 @@ fn no_color_keeps_the_session_and_its_emphasis_and_writes_no_colour() {
     assert_eq!(sgr_runs(after), Vec::<String>::new(), "{after:?}");
 }
 
+/// A theme that sets the terminal's own text and background, as the TUI tells
+/// a terminal of them, and what gives them back.
+const NIGHT: &str = r##"{"background": "#0b1020", "colors": {"foreground": "#d0d8ff",
+    "dim": "#a1b2c3"}}"##;
+const NIGHT_SET: &str = "\u{1b}]10;#d0d8ff\u{1b}\\\u{1b}]11;#0b1020\u{1b}\\";
+const NIGHT_GONE: &str = "\u{1b}]110\u{1b}\\\u{1b}]111\u{1b}\\";
+
+/// A session whose profile names the theme file `night`.
+fn a_night_session(pty: &Pty) -> (Sandbox, std::path::PathBuf, Session) {
+    a_session_in(pty, NIGHT, NIGHT_SET)
+}
+
+/// One whose file is `theme`, once the terminal was told `set` of it.
+fn a_session_in(pty: &Pty, theme: &str, set: &str) -> (Sandbox, std::path::PathBuf, Session) {
+    // Wide enough for a sentence about a file on one row.
+    pty.resize(24, 200);
+    let sandbox = Sandbox::new();
+    sandbox.write_profile(r#"{"theme": "night"}"#);
+    let settings = sandbox.settings_path();
+    let themes = settings.parent().expect("a profile").join("themes");
+    std::fs::create_dir(&themes).expect("a folder");
+    let file = themes.join("night.json");
+    std::fs::write(&file, theme).expect("a theme");
+    let mut command = tui(&sandbox);
+    command.env_remove("XFX_THEME");
+    let session = Session::spawn_without_taking_the_terminal(pty, command);
+    session.wait_for(set);
+    session.wait_for(FRAME_END);
+    (sandbox, file, session)
+}
+
+#[test]
+fn a_theme_of_the_persons_own_is_drawn_reloaded_and_given_back_at_the_exit() {
+    let pty = Pty::open();
+    let (_sandbox, file, mut session) = a_night_session(&pty);
+    session.wait_for("\u{1b}[38;2;161;178;195m");
+    // An edit is on the screen by the next look, two seconds apart, and one
+    // that does not load changes no colour and is said.
+    let edit = |text: &str| {
+        let beside = file.with_extension("tmp");
+        std::fs::write(&beside, text).expect("an edit");
+        std::fs::rename(beside, &file).expect("a rename");
+    };
+    edit(&NIGHT.replace("#a1b2c3", "#a4b5c6"));
+    session.wait_for("\u{1b}[38;2;164;181;198m");
+    edit("{");
+    session.wait_for("night.json is not valid JSON, so xfx keeps night's colors");
+    // The mark of a list previews, and nothing it wrote reached the settings.
+    session.type_bytes(b"/theme gei");
+    session.wait_for(NIGHT_GONE);
+    session.type_bytes(b"\x15/theme fx\r");
+    session.wait_for("theme: fx");
+    session.type_bytes(b"/quit\r");
+    assert_eq!(session.wait_exit().code(), Some(0));
+    assert!(
+        !after_the_restore(&session.settled_text()).contains("\u{1b}]1"),
+        "a terminal with its user's colours was told to reset them"
+    );
+}
+
+#[test]
+fn a_signal_gives_the_terminals_own_colours_back() {
+    // Both, and of a theme that sets one of them that one alone: the other is
+    // what the user gave their terminal.
+    for (theme, set, gone) in [
+        (NIGHT, NIGHT_SET, NIGHT_GONE),
+        (
+            r##"{"colors": {"foreground": "#d0d8ff"}}"##,
+            "\u{1b}]10;#d0d8ff\u{1b}\\",
+            "\u{1b}]110\u{1b}\\",
+        ),
+        (
+            r##"{"background": "#0b1020"}"##,
+            "\u{1b}]11;#0b1020\u{1b}\\",
+            "\u{1b}]111\u{1b}\\",
+        ),
+    ] {
+        let pty = Pty::open();
+        let (_sandbox, _file, mut session) = a_session_in(&pty, theme, set);
+        session.signal(Signal::TERM);
+        let state = session.wait_state("the child to die", |state| !matches!(state, Wait::Running));
+        assert_eq!(state, Wait::Signalled(Signal::TERM.as_raw()));
+        let _ = session.wait_exit();
+        let text = session.settled_text();
+        assert!(
+            text.ends_with(&format!("{ABNORMAL_RESTORE}{gone}")),
+            "{text:?}"
+        );
+
+        // And so does an exit in the theme, behind its restore.
+        let pty = Pty::open();
+        let (_sandbox, _file, mut session) = a_session_in(&pty, theme, set);
+        session.type_bytes(b"/quit\r");
+        assert_eq!(session.wait_exit().code(), Some(0));
+        let text = session.settled_text();
+        let after = after_the_restore(&text);
+        assert!(
+            after.starts_with(&format!("{RESTORE}{gone}\u{1b}[")),
+            "{after:?}"
+        );
+    }
+}
+
 #[test]
 fn a_dumb_terminal_is_refused_before_it_is_taken_and_told_of_ask() {
     // `ensureInteractive` (`shell_runtime.zig:203-210@v0.0.21`) and the line it

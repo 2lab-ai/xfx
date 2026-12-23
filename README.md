@@ -65,7 +65,7 @@ are running can be tied back to a source revision; a build from a tag answers
 |---|---|
 | **Ask** | `xfx ask "..."` runs one multi-step turn: streamed assistant text, tool calls executed locally, then exactly one terminal event. `--json` gives you JSONL. |
 | **Goal** | `/goal ...` or `xfx goal "..."` keeps working until the model says the task is done or needs you, and says why it stopped. It grants no permission: `xfx goal` takes `--auto` or `--yolo` as `xfx ask` does. It exits 0 only when the goal is complete. |
-| **Shell** | `XFX_TUI=0` on a bare `xfx` opens the line-oriented shell instead of the TUI. It never takes the alternate screen, so your scrollback survives. It knows the same commands -- `/help` lists them -- and the ones that need the full screen (`/resume`, `/fork`, `/settings`, `/mcp`, `/usage`, `/stats`, `/compact`, `/effort`, `/fast`, `/ultrafast`, `/image`, `/images`, `/paste`) say so and point back to it. |
+| **Shell** | `XFX_TUI=0` on a bare `xfx` opens the line-oriented shell instead of the TUI. It never takes the alternate screen, so your scrollback survives. It knows the same commands -- `/help` lists them -- and the ones that need the full screen (`/resume`, `/fork`, `/settings`, `/mcp`, `/usage`, `/stats`, `/compact`, `/effort`, `/fast`, `/ultrafast`, `/theme`, `/image`, `/images`, `/paste`) say so and point back to it. |
 | **TUI** | A bare `xfx` with a terminal on both ends opens a full-screen band: a divider, the composer and a status row at the bottom of the terminal's **normal** buffer, with a slash-completion menu, an `@` file picker, prompt history, framed paste and every command, their menus and panels among them. It borrows the alternate screen for two things only -- reviewing a change too large for the band, and the full transcript Ctrl-O opens -- and gives it straight back. `XFX_TUI=0` opts out to the line shell. Subcommands never open the TUI (what changed in their output is in [`CHANGELOG.md`](CHANGELOG.md)'s Breaking items), and a bare `xfx` with a pipe on either end opens neither shell and points at `xfx ask`. The default, and narrower than upstream's: [`docs/parity.md`](docs/parity.md)'s `full-screen TUI` row is the whole contract. |
 | **Models** | `/model` opens a menu of the provider's models -- the Gateway's catalog or a llmux daemon's -- with their context window, output ceiling and Fast/Ultra facts; `/model <query>` switches to the model the query names best (or to the id as typed) from the next turn on, records it in the session and saves it as the provider's model in `~/.xfx/settings.json`. `/provider <gateway\|llmux>` switches which backend a prompt goes to. |
 | **Tools** | `list_files`, `glob_files`, `grep_files`, `read_file`, `write_file`, `edit_file`, `create_folder`, `terminal` (one action: `exec`), `capability_search`, `skill`, `mcp_select_tool` and `ask_user_question`. The two MCP tools are offered only where an MCP client runs, the TUI, and `ask_user_question` is answered only there. Reads are bounded; writes are canonicalized inside the workspace, staged in the same directory, and renamed atomically. |
@@ -427,6 +427,8 @@ switch for the terminal bell the full-screen shell rings when a turn ends and
 when it stops to ask you something -- and any other value starts it on;
 otherwise the profile's `notifications` decides, and on a machine that never
 set it the bell is on for macOS and off elsewhere, as upstream's sounds are.
+`/theme` chooses the colors and saves the choice; your own themes are files in
+`~/.xfx/themes`. `XFX_THEME` names one for a single session.
 `NO_COLOR`, set to anything, opens the full-screen shell without colors; bold,
 reverse and links stay. On `TERM=dumb` it does not open: use `xfx ask` or
 `XFX_TUI=0` there.
@@ -443,7 +445,8 @@ there is no limit, except that a goal run from the command line stops after 200
 steps when it is not set. It is the one key a project `.xfx.json` can set. Every other key
 is **profile-only** -- among them `model`, `models`, `provider`,
 `permission_mode`, `backend`, `llmux_url`, the `permission` rules `/allowlist`
-writes, and what `/settings`, `/statusline`, `/sound` and `/workspace` save.
+writes, and what `/settings`, `/statusline`, `/sound`, `/theme` and
+`/workspace` save.
 Profile-only means a project `.xfx.json` cannot set them and is reported by
 `xfx doctor` when it tries: a
 repository is shared, so cloning one must not be able to choose the model, the
