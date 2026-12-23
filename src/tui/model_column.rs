@@ -219,12 +219,22 @@ pub(crate) struct Column {
     /// Retain the model identity when catalog refresh moves its row.
     model_highlight: Option<String>,
     model_window: usize,
-    effort_index: usize,
+    /// The level the arrows moved to, or Tab wrote. With none, the mark is on
+    /// the level the text spells, or on the one in use while nothing is typed
+    /// (`highlightRow`, `src/core/input/picker_columns.zig` v0.0.21), so an
+    /// Enter that changes nothing keeps it.
+    effort_highlight: Option<Effort>,
     effort_window: usize,
-    /// The marked speed, as an index into [`Speed::ALL`] whatever the model
-    /// offers (`model_picker_fast_index`).
-    speed_index: usize,
+    /// The same for the speed.
+    speed_highlight: Option<Speed>,
     speed_window: usize,
+    /// The level a speed column was opened after.
+    level: Effort,
+    /// Whether that level is the one in use, which an Enter passed over: the
+    /// session keeps its own then (`untouchedEffortPick`).
+    untouched: bool,
+    /// What the session runs at, as [`Self::run_at`] was last told.
+    in_use: (Effort, Speed),
     /// Escape put the column away; it stays away until the text stops being a
     /// `/model` line (`dismissed_until_trigger_change`, `picker_state.zig:156-159`).
     dismissed: bool,
@@ -314,6 +324,7 @@ impl Column {
         self.stage == Stage::Model
             && self.pending.is_none()
             && self.model_highlight.is_none()
+            && self.effort_highlight.is_none()
             && self.model_window == 0
             && !self.dismissed
     }
@@ -351,16 +362,14 @@ impl Column {
                 Edit::Written | Edit::Other => false,
             };
         if kept {
-            // `resetActiveModelPickerIndex`: the open column's mark only -- a
-            // level typed at goes back to `default` with the speed it was
-            // offered with, and a speed typed at goes back to `normal`.
+            // The open column's mark only: the list under it changed.
             match self.stage {
                 Stage::Effort => {
-                    self.effort_index = 0;
+                    self.effort_highlight = None;
                     self.effort_window = 0;
                 }
                 Stage::Speed => {
-                    self.speed_index = 0;
+                    self.speed_highlight = None;
                     self.speed_window = 0;
                 }
                 Stage::Model => {}
@@ -375,9 +384,18 @@ impl Column {
 
     /// Back to the model column, nothing pending (`clearModelPickerFlow`).
     pub(crate) fn reset(&mut self) {
-        let dismissed = self.dismissed;
-        *self = Self::default();
-        self.dismissed = dismissed;
+        *self = Self {
+            dismissed: self.dismissed,
+            in_use: std::mem::take(&mut self.in_use),
+            ..Self::default()
+        };
+    }
+
+    /// What the session runs at, which the later columns start on.
+    pub(crate) fn run_at(&mut self, effort: &Effort, speed: Speed) {
+        if self.in_use.0 != *effort || self.in_use.1 != speed {
+            self.in_use = (effort.clone(), speed);
+        }
     }
 
     /// The models `query` lists, ranked as the menu ranks them -- better
@@ -500,41 +518,48 @@ impl Column {
         rows.get(at).copied()
     }
 
-    /// The level Enter takes: the one the query spells, else the marked row
-    /// (`selectedEffortCompletion`, `:1348-1359`) -- which is how an
-    /// `/effort HIGH` is `high`: no level is spelled `HIGH`, and of the two
-    /// rows the filter keeps, ignoring case, the first is marked
-    /// (`input_completion_runtime.zig:1491-1503@481104fd`).
-    pub(crate) fn chosen_effort(&self, query: &Query<'_>, catalog: Known<'_>) -> Option<Effort> {
-        if let Some(exact) = self.exact_effort(query, catalog) {
-            return Some(exact);
-        }
-        self.marked_level(query, catalog)
-    }
-
-    /// The marked row among the levels the filter keeps, whatever the text
-    /// spells -- what an `/effort` line's footer previews
-    /// (`effort_command_preview`, `app_render_runtime.zig:546-584@481104fd`):
-    /// `/effort high` with the mark moved to `xhigh` previews `xhigh`, though
-    /// Enter would take `high`.
-    pub(crate) fn marked_level(&self, query: &Query<'_>, catalog: Known<'_>) -> Option<Effort> {
-        let efforts = self.efforts(query, catalog);
-        (!efforts.is_empty()).then(|| efforts[self.effort_index % efforts.len()].clone())
-    }
-
-    /// Tab on a bare `/effort` (`openCurrentEffortPicker`,
-    /// `input_completion_runtime.zig:1312-1328@481104fd`): whatever `/model`
-    /// had pending is let go, the mark goes on `current` among `row`'s levels
-    /// -- the first, `default`, for one it does not list -- with the window
-    /// over it, and the composer becomes the text returned.
-    pub(crate) fn open_levels(&mut self, row: Option<&CatalogEntry>, current: &Effort) -> String {
-        self.reset();
-        let levels = row.map(effort_menu::offered).unwrap_or_default();
-        self.effort_index = levels
-            .iter()
-            .position(|level| level == current)
+    /// The levels the filter keeps and the one marked: where the arrows went,
+    /// else the one the text spells, else the one in use while nothing is
+    /// typed, else the first (`effortColumnFrom`,
+    /// `input_completion_runtime.zig` v0.0.21).
+    fn effort_rows(&self, query: &Query<'_>, catalog: Known<'_>) -> (Vec<Effort>, usize) {
+        let rows = self.efforts(query, catalog);
+        let at = |level: &Effort| rows.iter().position(|row| row == level);
+        let blank = query.query.trim_matches([' ', '\t']).is_empty();
+        let index = self
+            .effort_highlight
+            .as_ref()
+            .and_then(at)
+            .or_else(|| self.exact_effort(query, catalog).as_ref().and_then(at))
+            .or_else(|| blank.then(|| at(&self.in_use.0)).flatten())
             .unwrap_or(0);
-        self.effort_window = edge_start(0, levels.len(), self.effort_index, MOST_ROWS);
+        (rows, index)
+    }
+
+    /// The level Enter takes: where the arrows went, else the one the query
+    /// spells, else the marked row (`selectedEffortCompletionFrom`) -- which
+    /// is how an `/effort HIGH` is `high`: no level is spelled `HIGH`, and of
+    /// the two rows the filter keeps, ignoring case, the first is marked.
+    pub(crate) fn chosen_effort(&self, query: &Query<'_>, catalog: Known<'_>) -> Option<Effort> {
+        let marked = self.marked_level(query, catalog);
+        if marked.is_some() && marked == self.effort_highlight {
+            return marked;
+        }
+        self.exact_effort(query, catalog).or(marked)
+    }
+
+    /// The marked row among the levels the filter keeps, which an `/effort`
+    /// line's footer previews (`effort_command_preview`).
+    pub(crate) fn marked_level(&self, query: &Query<'_>, catalog: Known<'_>) -> Option<Effort> {
+        let (rows, index) = self.effort_rows(query, catalog);
+        rows.into_iter().nth(index)
+    }
+
+    /// Tab on a bare `/effort` (`openCurrentEffortPicker`): whatever `/model`
+    /// had pending is let go, and the composer becomes the text returned,
+    /// whose column starts on the level in use.
+    pub(crate) fn open_levels(&mut self) -> String {
+        self.reset();
         EFFORT_PREFIX.to_string()
     }
 
@@ -551,129 +576,125 @@ impl Column {
             .collect()
     }
 
-    /// Where the marked speed is among `listed`: on the row that names it, or
-    /// the first when the filter hid it (`speedPickerIndex`, `:1396-1404`).
-    fn speed_row(&self, listed: &[Speed]) -> usize {
-        let marked = Speed::ALL[self.speed_index % Speed::ALL.len()];
-        listed
-            .iter()
-            .position(|speed| *speed == marked)
+    /// Where the mark is among `listed`: where the arrows went, else on the
+    /// one spelled out, else on the one in use while nothing is typed, else on
+    /// the first (`speedColumn`).
+    fn speed_row(&self, typed: &str, listed: &[Speed]) -> usize {
+        let typed = typed.trim_matches([' ', '\t']);
+        let at = |speed: Speed| listed.iter().position(|row| *row == speed);
+        self.speed_highlight
+            .and_then(at)
+            .or_else(|| Speed::parse(typed).and_then(at))
+            .or_else(|| typed.is_empty().then(|| at(self.in_use.1)).flatten())
             .unwrap_or(0)
     }
 
-    /// The speed Enter takes (`selectedSpeedCompletion`, `:1426-1441`): with
-    /// nothing listed, none; one spelled out, if it is listed, and none if it
-    /// is not; else the marked one.
+    /// The speed Enter takes: the marked one, and none with nothing listed
+    /// (`selectedSpeedCompletion`).
     pub(crate) fn chosen_speed(&self, query: &Query<'_>, catalog: Known<'_>) -> Option<Speed> {
-        let typed = query.query.trim_matches([' ', '\t']);
-        let listed = self.speeds(typed, catalog);
-        if listed.is_empty() {
-            return None;
-        }
-        if let Some(spelled) = Speed::parse(typed) {
-            return listed.contains(&spelled).then_some(spelled);
-        }
-        Some(listed[self.speed_row(&listed)])
+        let listed = self.speeds(query.query, catalog);
+        listed.get(self.speed_row(query.query, &listed)).copied()
     }
 
-    /// The level a speed column was opened with: the one at the effort
-    /// column's mark (`reasoningEffortAtIndex`), `default` for a model with
-    /// none.
-    pub(crate) fn speed_effort(&self, catalog: Known<'_>) -> Effort {
-        self.pending
-            .as_deref()
-            .and_then(|id| catalog.entry(id))
-            .and_then(|entry| Effort::options(entry).into_iter().nth(self.effort_index))
-            .unwrap_or_default()
+    /// The level a speed column was opened after, or `None` for one passed
+    /// over in the effort column: the session keeps its own, which a model
+    /// that lists it runs at again (`pickedEffort`).
+    pub(crate) fn speed_effort(&self) -> Option<Effort> {
+        (!self.untouched).then(|| self.level.clone())
     }
 
-    /// Opens what comes after `entry` (`beginModelPickerOptions`,
-    /// `:1227-1258`): its levels, with the default marked; or, for a model
-    /// with none, its speeds; or -- for a model with neither -- nothing, and
-    /// the change is made. Fast is marked for a model that offers it, which
-    /// the footer previews from here on.
+    /// Opens what comes after `entry` (`openModelOptionColumn`): its levels;
+    /// or, for a model with none, its speeds; or -- for a model with neither
+    /// -- nothing, and the change is made. Each starts on what is in use.
     pub(crate) fn choose(&mut self, entry: &CatalogEntry) -> Chosen {
-        let levels = !Effort::options(entry).is_empty();
-        if !levels && !Speed::chosen_for(entry) {
-            self.reset();
-            return Chosen::Commit(entry.id.clone());
-        }
-        self.open(
-            entry,
-            if levels { Stage::Effort } else { Stage::Speed },
-            0,
-            Speed::of(entry.facts.fast, false),
-        );
-        if levels {
+        if !Effort::options(entry).is_empty() {
+            self.open(entry, Stage::Effort);
             Chosen::Efforts(format!("{PREFIX}{} ", entry.id))
+        } else if Speed::chosen_for(entry) {
+            Chosen::Speeds(self.open_speeds(entry, &Effort::Auto))
         } else {
-            Chosen::Speeds(format!("{PREFIX}{} {} ", entry.id, Effort::Auto.label()))
+            self.reset();
+            Chosen::Commit(entry.id.clone())
         }
     }
 
-    /// Enter on `effort` in the effort column (`submitModelPicker`,
-    /// `:1174-1191`): the speed column, with `fast` marked, for a model that
-    /// offers Fast -- the composer becomes the text returned -- and `None`
-    /// for one that does not, whose change is made with that level.
-    pub(crate) fn chose_effort(&mut self, entry: &CatalogEntry, effort: &Effort) -> Option<String> {
-        if !entry.facts.fast {
-            return None;
-        }
-        Some(self.open_speeds(entry, effort, Speed::Fast))
+    /// Enter on `effort` in the effort column (`submitModelPicker`): the speed
+    /// column for a model that offers either speed -- the composer becomes
+    /// the text returned -- and `None` for one that does not, whose change is
+    /// made with that level. `typed` is the column's query: a level nobody
+    /// moved to or typed is the session's own.
+    pub(crate) fn chose_effort(
+        &mut self,
+        entry: &CatalogEntry,
+        effort: &Effort,
+        typed: &str,
+    ) -> Option<String> {
+        let untouched = self.effort_highlight.is_none()
+            && typed.trim_matches([' ', '\t']).is_empty()
+            && self.runs_at(entry) == *effort;
+        let text = Speed::chosen_for(entry).then(|| self.open_speeds(entry, effort));
+        self.untouched = untouched;
+        text
     }
 
-    /// A space after a level spelled exactly (`advanceModelPickerOnSpace`,
-    /// `:1133-1144`): the speed column for a model that offers either speed,
-    /// with `fast` marked where it is offered, and `None` -- the space does
-    /// nothing -- for one that offers neither.
+    /// Whether the level an Enter just took is the session's own, which nobody
+    /// moved to or typed.
+    pub(crate) fn passed_over(&self) -> bool {
+        self.untouched
+    }
+
+    /// The level `entry` runs at as the session asks: its own, or the default
+    /// where the model does not list it.
+    fn runs_at(&self, entry: &CatalogEntry) -> Effort {
+        if self.in_use.0.supported_by(entry) {
+            self.in_use.0.clone()
+        } else {
+            Effort::Auto
+        }
+    }
+
+    /// A space after a level spelled exactly (`advanceModelPickerOnSpace`):
+    /// the speed column for a model that offers either speed, and `None` --
+    /// the space does nothing -- for one that offers neither.
     pub(crate) fn advance_effort(
         &mut self,
         entry: &CatalogEntry,
         effort: &Effort,
     ) -> Option<String> {
-        if !Speed::chosen_for(entry) {
-            return None;
-        }
-        Some(self.open_speeds(entry, effort, Speed::of(entry.facts.fast, false)))
+        Speed::chosen_for(entry).then(|| self.open_speeds(entry, effort))
     }
 
-    /// Opens the speed column after `effort`, with `marked` marked.
-    fn open_speeds(&mut self, entry: &CatalogEntry, effort: &Effort, marked: Speed) -> String {
-        let index = level_index(entry, effort);
-        self.open(entry, Stage::Speed, index, marked);
-        format!("{PREFIX}{} {} ", entry.id, effort.label())
+    /// Opens the speed column after `effort`.
+    fn open_speeds(&mut self, entry: &CatalogEntry, effort: &Effort) -> String {
+        self.open(entry, Stage::Speed);
+        self.level = effort.clone();
+        format!("{PREFIX}{} {} ", entry.id, effort.display())
     }
 
-    /// `beginModelPickerFlow` (`picker_state.zig:399-419`): `entry` pending
-    /// at `stage`, the level at `effort_index` and `speed` marked, every
-    /// window at its top.
-    fn open(&mut self, entry: &CatalogEntry, stage: Stage, effort_index: usize, speed: Speed) {
+    /// `entry` pending at `stage`, nothing marked by hand, every window at its
+    /// top.
+    fn open(&mut self, entry: &CatalogEntry, stage: Stage) {
+        self.reset();
         self.stage = stage;
         self.pending = Some(entry.id.clone());
-        self.effort_index = effort_index;
-        self.effort_window = 0;
-        self.speed_index = speed.index();
-        self.speed_window = 0;
     }
 
-    /// Left: back one column (`stepBackModelPicker`, `:1263-1287`), and the
-    /// text the composer goes back to. From the speeds, the levels of a model
-    /// that has them -- the level it was opened with still marked, and the
-    /// session's own speed marked for the footer, as upstream passes its
-    /// `fast_mode` and `ultrafast_mode` there -- and the model column for one
-    /// that has none; from the levels, the model column: the model spelled
-    /// out, with the mark on it. `None` from the model column, where Left
-    /// moves the caret.
-    pub(crate) fn step_back(&mut self, catalog: Known<'_>, session: Speed) -> Option<String> {
+    /// Left: back one column (`stepBackModelPicker`), and the text the
+    /// composer goes back to. From the speeds, the levels of a model that has
+    /// them, with the level it was opened after marked, and the model column
+    /// for one that has none; from the levels, the model column: the model
+    /// spelled out, with the mark on it. `None` from the model column, where
+    /// Left moves the caret.
+    pub(crate) fn step_back(&mut self, catalog: Known<'_>) -> Option<String> {
         if self.stage == Stage::Model {
             return None;
         }
         if self.stage == Stage::Speed {
             let entry = catalog.entry(self.pending.as_deref()?)?;
-            let levels = Effort::options(entry);
-            if !levels.is_empty() {
-                let index = self.effort_index % levels.len();
-                self.open(entry, Stage::Effort, index, session);
+            if !Effort::options(entry).is_empty() {
+                let level = self.speed_effort();
+                self.open(entry, Stage::Effort);
+                self.effort_highlight = level;
                 return Some(format!("{PREFIX}{} ", entry.id));
             }
         }
@@ -692,21 +713,17 @@ impl Column {
     }
 
     /// Tab: the marked row written into the composer
-    /// (`autocompleteModelPickerSelection`, `:1085-1121`) -- the model's id,
-    /// with the column still on the models and the mark back on the first
-    /// row the written line lists, which under the ranks can be more than
-    /// that model (`commit`, `src/core/input/composer_text_replacement.zig:
-    /// 73-92@481104fd`, `model_completion_index = 0`); or the level after the
-    /// model, with the column still on the levels and the mark on it. On an `/effort`
-    /// line, the level after `/effort ` as it is shown -- `default` for the
-    /// default -- and, the text being replaced, the mark back on the first
-    /// row the line now lists (`:1168-1175@481104fd`; `replace` clears the
-    /// flow, `composer_text_replacement.zig:82`).
+    /// (`autocompleteModelPickerSelection`), which stays marked whatever rows
+    /// the written word filters to: the model's id, with the column still on
+    /// the models; the level after the model, or after `/effort `; or the
+    /// speed after the level.
     pub(crate) fn complete(&mut self, query: &Query<'_>, catalog: Known<'_>) -> Option<String> {
         if query.effort_command() {
             let effort = self.chosen_effort(query, catalog)?;
             self.reset();
-            return Some(format!("{EFFORT_PREFIX}{}", effort.display()));
+            let text = format!("{EFFORT_PREFIX}{}", effort.display());
+            self.effort_highlight = Some(effort);
+            return Some(text);
         }
         match query.stage {
             Stage::Model => {
@@ -717,26 +734,19 @@ impl Column {
             }
             Stage::Effort => {
                 let effort = self.chosen_effort(query, catalog)?;
-                let entry = catalog.entry(self.pending.as_deref()?)?;
-                let index = level_index(entry, &effort);
-                self.open(
-                    entry,
-                    Stage::Effort,
-                    index,
-                    Speed::of(entry.facts.fast, false),
-                );
-                Some(format!("{PREFIX}{} {}", entry.id, effort.label()))
+                let text = format!("{PREFIX}{} {}", self.pending.as_deref()?, effort.display());
+                self.effort_highlight = Some(effort);
+                self.effort_window = 0;
+                Some(text)
             }
             Stage::Speed => {
                 let speed = self.chosen_speed(query, catalog)?;
-                let entry = catalog.entry(self.pending.as_deref()?)?;
-                let effort = self.speed_effort(catalog);
-                let index = level_index(entry, &effort);
-                self.open(entry, Stage::Speed, index, speed);
+                self.speed_highlight = Some(speed);
+                self.speed_window = 0;
                 Some(format!(
                     "{PREFIX}{} {} {}",
-                    entry.id,
-                    effort.label(),
+                    self.pending.as_deref()?,
+                    self.level.display(),
                     speed.label()
                 ))
             }
@@ -753,14 +763,14 @@ impl Column {
     pub(crate) fn step_by(&mut self, query: &Query<'_>, catalog: Known<'_>, delta: i64) -> bool {
         if query.stage == Stage::Speed {
             // Walked over the rows listed, and kept as the speed the new row
-            // names (`navigateModelPicker`, `:1080-1094@481104fd`).
+            // names (`navigateModelPicker`).
             let listed = self.speeds(query.query, catalog);
             if listed.is_empty() {
                 return false;
             }
-            let mut row = self.speed_row(&listed);
+            let mut row = self.speed_row(query.query, &listed);
             advance(&mut row, &mut self.speed_window, listed.len(), delta);
-            self.speed_index = listed[row].index();
+            self.speed_highlight = Some(listed[row]);
             return true;
         }
         if query.stage == Stage::Model {
@@ -772,25 +782,21 @@ impl Column {
             self.model_highlight = Some(models[index].id.clone());
             return true;
         }
-        let count = self.efforts(query, catalog).len();
-        if count == 0 {
+        let (rows, mut index) = self.effort_rows(query, catalog);
+        if rows.is_empty() {
             return false;
         }
-        advance(
-            &mut self.effort_index,
-            &mut self.effort_window,
-            count,
-            delta,
-        );
+        advance(&mut index, &mut self.effort_window, rows.len(), delta);
+        self.effort_highlight = rows.into_iter().nth(index);
         true
     }
 
     /// What the footer previews while a later column is open
-    /// (`app_render_runtime.zig:653-668`, `pendingPickerEffort` and
-    /// `pendingPickerSpeed` at `:862-916`): the pending model; the level the
-    /// text spells while the effort column is open, else the marked one; and
-    /// the speed the text spells -- any of the three -- while the speed column
-    /// is open, else the marked one, which the effort column already has.
+    /// (`pickerEffortPreview` and `pickerSpeedPreview`,
+    /// `app_render_runtime.zig` v0.0.21): the pending model; the level Enter
+    /// would take, or the one the speed column was opened after; and the
+    /// speed Enter would take in the speed column, else the one in use. A
+    /// speed nobody has chosen is not shown as chosen.
     ///
     /// Nothing for an `/effort` line: whatever `/model` has pending, its
     /// footer is the model in force's, with only the level previewed
@@ -800,25 +806,18 @@ impl Column {
             return None;
         }
         let model = self.pending()?;
-        let marked = || {
-            catalog
-                .entry(model)
-                .and_then(|entry| Effort::options(entry).into_iter().nth(self.effort_index))
-                .unwrap_or_default()
+        let (effort, speed) = match query.stage {
+            Stage::Speed => (Some(self.level.clone()), self.chosen_speed(query, catalog)),
+            Stage::Effort | Stage::Model => (self.chosen_effort(query, catalog), None),
         };
-        let effort = match query.stage {
-            Stage::Effort => self.exact_effort(query, catalog).unwrap_or_else(marked),
-            Stage::Speed | Stage::Model => marked(),
-        };
-        let speed = match query.stage {
-            Stage::Speed => Speed::parse(query.query.trim_matches([' ', '\t'])),
-            Stage::Effort | Stage::Model => None,
-        }
-        .unwrap_or(Speed::ALL[self.speed_index % Speed::ALL.len()]);
         Some(Preview {
             model: model.to_string(),
-            effort,
-            speed,
+            effort: effort.unwrap_or_else(|| {
+                catalog
+                    .entry(model)
+                    .map_or(Effort::Auto, |entry| self.runs_at(entry))
+            }),
+            speed: speed.unwrap_or(self.in_use.1),
         })
     }
 
@@ -846,14 +845,16 @@ impl Column {
                     self.model_window,
                 )
             }
-            Stage::Effort => (
-                self.efforts(query, catalog)
-                    .iter()
-                    .map(|effort| effort.display().to_string())
-                    .collect(),
-                self.effort_index,
-                self.effort_window,
-            ),
+            Stage::Effort => {
+                let (rows, index) = self.effort_rows(query, catalog);
+                (
+                    rows.iter()
+                        .map(|effort| effort.display().to_string())
+                        .collect(),
+                    index,
+                    self.effort_window,
+                )
+            }
             Stage::Speed => {
                 let listed = self.speeds(query.query, catalog);
                 (
@@ -861,7 +862,7 @@ impl Column {
                         .iter()
                         .map(|speed| speed.label().to_string())
                         .collect(),
-                    self.speed_row(&listed),
+                    self.speed_row(query.query, &listed),
                     self.speed_window,
                 )
             }
@@ -953,15 +954,6 @@ fn starts_with_ignoring_case(text: &str, prefix: &str) -> bool {
 /// How many blanks `text` begins with, in bytes (`skipPickerSpaces`).
 fn blanks(text: &str) -> usize {
     text.len() - text.trim_start_matches([' ', '\t']).len()
-}
-
-/// Where `effort` is among the levels `entry` offers, `default` first
-/// (`reasoningEffortIndex`); the default's place for one it does not offer.
-fn level_index(entry: &CatalogEntry, effort: &Effort) -> usize {
-    Effort::options(entry)
-        .iter()
-        .position(|offered| offered == effort)
-        .unwrap_or(0)
 }
 
 /// A move of `delta` rows of a mark over `count` rows -- past either end to
@@ -1258,13 +1250,13 @@ mod tests {
         let known = Known::Rows(&rows);
         let mut column = Column::default();
         assert_eq!(
-            column.step_back(known, Speed::Normal),
+            column.step_back(known),
             None,
             "Left moves the caret here"
         );
         column.choose(&rows[1]);
         assert_eq!(
-            column.step_back(known, Speed::Normal),
+            column.step_back(known),
             Some("/model anthropic/claude-opus-5".to_string())
         );
         let query = column
@@ -1397,19 +1389,18 @@ mod tests {
                 speed,
             })
         };
-        // Fast marked from the moment the effort column opens, for a model
-        // that offers it: the `⚡︎` of `fx-model-column-40x120-gpt-enter`.
+        // The speed in use until one is chosen, though the model offers Fast:
+        // `fx-model-column-40x120-gpt-enter` has no `⚡︎`.
         assert_eq!(
             column.preview(&query, known),
-            preview(Effort::Auto, Speed::Fast)
+            preview(Effort::Auto, Speed::Normal)
         );
         column.step_by(&query, known, 1);
         assert_eq!(
             column.preview(&query, known),
-            preview(Effort::Named("low".to_string()), Speed::Fast)
+            preview(Effort::Named("low".to_string()), Speed::Normal)
         );
-        // Typing at the level keeps the speed marked (`resetActiveModelPickerIndex`
-        // resets only the open column's mark).
+        // Typing puts the mark on the best match.
         column.edited(
             "/model openai/gpt-6-astra ",
             "/model openai/gpt-6-astra hi",
@@ -1421,9 +1412,9 @@ mod tests {
             .expect("query");
         assert_eq!(
             column.preview(&typed, known),
-            preview(Effort::Auto, Speed::Fast)
+            preview(Effort::Named("high".to_string()), Speed::Normal)
         );
-        // A model with no Fast marks `normal`.
+        // A model with no Fast the same.
         let mut opus = Column::default();
         opus.choose(&shapes()[0]);
         let shaped = shapes();
@@ -1438,15 +1429,15 @@ mod tests {
     }
 
     #[test]
-    fn enter_on_a_level_opens_the_speeds_only_for_a_model_that_offers_fast() {
+    fn enter_on_a_level_opens_the_speeds_for_a_model_that_offers_one() {
         let rows = catalog();
         let known = Known::Rows(&rows);
         let mut column = Column::default();
         column.choose(&rows[0]);
         let high = Effort::Named("high".to_string());
-        // `submitModelPicker` `:1183`: on to the speeds, `fast` marked.
+        // `submitModelPicker`: on to the speeds, the one in use marked.
         assert_eq!(
-            column.chose_effort(&rows[0], &high),
+            column.chose_effort(&rows[0], &high, "high"),
             Some("/model openai/gpt-6-astra high ".to_string())
         );
         let text = "/model openai/gpt-6-astra high ";
@@ -1459,17 +1450,18 @@ mod tests {
             column.speeds(query.query, known),
             [Speed::Normal, Speed::Fast, Speed::Ultrafast]
         );
-        assert_eq!(column.chosen_speed(&query, known), Some(Speed::Fast));
-        assert_eq!(column.speed_effort(known), high);
+        assert_eq!(column.chosen_speed(&query, known), Some(Speed::Normal));
+        assert_eq!(column.speed_effort(), Some(high.clone()));
         assert_eq!(column.pending(), Some("openai/gpt-6-astra"));
-        // Ultra and no Fast: the level commits (`None`), so Ultra cannot be
-        // chosen this way -- as upstream's cannot.
+        // Ultra and no Fast opens them too, by Enter and by a space after a
+        // level spelled out (`advanceModelPickerOnSpace`).
         let shaped = shapes();
         let mut ultra = Column::default();
         ultra.choose(&shaped[0]);
-        assert_eq!(ultra.chose_effort(&shaped[0], &high), None);
-        // But a space after a level spelled out opens it for Ultra too, with
-        // `normal` marked (`advanceModelPickerOnSpace`, `:1133-1144`).
+        assert_eq!(
+            ultra.chose_effort(&shaped[0], &high, "high"),
+            Some("/model openai/ultra-leveled high ".to_string())
+        );
         assert_eq!(
             ultra.advance_effort(&shaped[0], &high),
             Some("/model openai/ultra-leveled high ".to_string())
@@ -1486,39 +1478,42 @@ mod tests {
             ultra.chosen_speed(&query, shaped_known),
             Some(Speed::Normal)
         );
-        // A model with levels and no speed: a space does nothing.
+        // A model with levels and no speed: Enter commits the level, and a
+        // space does nothing.
         let mut glm = Column::default();
         glm.choose(&shaped[3]);
+        assert_eq!(glm.chose_effort(&shaped[3], &high, "high"), None);
         assert_eq!(glm.advance_effort(&shaped[3], &high), None);
     }
 
     #[test]
-    fn a_model_with_no_levels_and_a_speed_opens_the_speeds_at_auto() {
+    fn a_model_with_no_levels_and_a_speed_opens_the_speeds_at_the_default() {
         let shaped = shapes();
         let known = Known::Rows(&shaped);
         let mut column = Column::default();
         assert_eq!(
             column.choose(&shaped[1]),
-            Chosen::Speeds("/model openai/ultra-only auto ".to_string())
+            Chosen::Speeds("/model openai/ultra-only default ".to_string())
         );
         let query = column
-            .query("/model openai/ultra-only auto ", "")
+            .query("/model openai/ultra-only default ", "")
             .expect("query");
         assert_eq!(query.stage, Stage::Speed);
         assert_eq!(column.speeds("", known), [Speed::Normal, Speed::Ultrafast]);
         assert_eq!(column.chosen_speed(&query, known), Some(Speed::Normal));
-        assert_eq!(column.speed_effort(known), Effort::Auto);
+        assert_eq!(column.speed_effort(), Some(Effort::Auto));
         // Left goes back to the models: there are no levels to go back to.
         assert_eq!(
-            column.step_back(known, Speed::Normal),
+            column.step_back(known),
             Some("/model openai/ultra-only".to_string())
         );
         assert_eq!(column.pending(), None);
-        // Fast alone marks `fast`.
+        // Fast alone starts on the speed in use too.
         let mut fast = Column::default();
+        fast.run_at(&Effort::Auto, Speed::Fast);
         fast.choose(&shaped[2]);
         let query = fast
-            .query("/model acme/fast-only auto ", "")
+            .query("/model acme/fast-only default ", "")
             .expect("query");
         assert_eq!(fast.chosen_speed(&query, known), Some(Speed::Fast));
     }
@@ -1529,7 +1524,7 @@ mod tests {
         let known = Known::Rows(&rows);
         let mut column = Column::default();
         column.choose(&rows[0]);
-        column.chose_effort(&rows[0], &Effort::Named("low".to_string()));
+        column.chose_effort(&rows[0], &Effort::Named("low".to_string()), "low");
         let at = |column: &Column, text: &'static str| column.query(text, "").expect("query");
         // The token starts after the level's word, whatever it is, and the
         // blanks after it; with no level token there is no speed query.
@@ -1553,14 +1548,10 @@ mod tests {
         let ultra = at(&column, "/model openai/gpt-6-astra low ULTRAFAST");
         assert_eq!(column.chosen_speed(&ultra, known), Some(Speed::Ultrafast));
         let open = at(&column, "/model openai/gpt-6-astra low ");
-        assert!(column.step_by(&open, known, 1));
-        assert_eq!(column.chosen_speed(&open, known), Some(Speed::Ultrafast));
-        assert!(column.step_by(&open, known, 1));
-        assert_eq!(
-            column.chosen_speed(&open, known),
-            Some(Speed::Normal),
-            "wrapped"
-        );
+        for speed in [Speed::Fast, Speed::Ultrafast, Speed::Normal] {
+            assert!(column.step_by(&open, known, 1));
+            assert_eq!(column.chosen_speed(&open, known), Some(speed));
+        }
         // A mark the filter hides shows on the first row listed.
         let hidden = at(&column, "/model openai/gpt-6-astra low fa");
         assert_eq!(column.chosen_speed(&hidden, known), Some(Speed::Fast));
@@ -1575,7 +1566,7 @@ mod tests {
         let opus_rows = catalog();
         let mut opus = Column::default();
         opus.choose(&opus_rows[1]);
-        opus.chose_effort(&opus_rows[1], &Effort::Auto);
+        opus.chose_effort(&opus_rows[1], &Effort::Auto, "");
         let query = opus
             .query("/model anthropic/claude-opus-5 auto ultrafast", "")
             .expect("query");
@@ -1583,32 +1574,35 @@ mod tests {
     }
 
     #[test]
-    fn typing_a_speed_marks_normal_and_the_preview_follows_the_typed_word() {
+    fn the_preview_shows_a_speed_once_it_is_the_one_enter_takes() {
         let rows = catalog();
         let known = Known::Rows(&rows);
         let mut column = Column::default();
         column.choose(&rows[0]);
-        column.chose_effort(&rows[0], &Effort::Named("low".to_string()));
+        column.chose_effort(&rows[0], &Effort::Named("low".to_string()), "low");
         let before = "/model openai/gpt-6-astra low ";
         let open = column.query(before, "").expect("query");
         assert_eq!(
             column.preview(&open, known).map(|p| p.speed),
-            Some(Speed::Fast)
+            Some(Speed::Normal)
         );
         assert_eq!(
             column.preview(&open, known).map(|p| p.effort),
             Some(Effort::Named("low".to_string()))
         );
-        // `resetActiveModelPickerIndex` at the speed stage: `normal`.
+        // Down goes to `fast`, and typing puts the mark on the best match.
+        assert!(column.step_by(&open, known, 1));
+        assert_eq!(
+            column.preview(&open, known).map(|p| p.speed),
+            Some(Speed::Fast)
+        );
         let after = "/model openai/gpt-6-astra low u";
         column.edited(before, after, Edit::Typed, true);
         let typed = column.query(after, "").expect("query");
         assert_eq!(
             column.preview(&typed, known).map(|p| p.speed),
-            Some(Speed::Normal)
+            Some(Speed::Ultrafast)
         );
-        // A whole word is what the footer previews, offered or not -- the
-        // footer asks the row (`pendingPickerSpeed`).
         let word = "/model openai/gpt-6-astra low ultrafast";
         column.edited(after, word, Edit::Typed, true);
         let typed = column.query(word, "").expect("query");
@@ -1624,11 +1618,11 @@ mod tests {
         let known = Known::Rows(&rows);
         let mut column = Column::default();
         column.choose(&rows[0]);
-        column.chose_effort(&rows[0], &Effort::Named("high".to_string()));
-        // `stepBackModelPicker` `:1276-1285`: the level it was opened with
-        // still marked, and the session's speed -- not the model's -- marked.
+        column.chose_effort(&rows[0], &Effort::Named("high".to_string()), "high");
+        // `stepBackModelPicker`: the level it was opened with still marked, and
+        // the session's speed previewed.
         assert_eq!(
-            column.step_back(known, Speed::Normal),
+            column.step_back(known),
             Some("/model openai/gpt-6-astra ".to_string())
         );
         let query = column
@@ -1646,16 +1640,57 @@ mod tests {
     }
 
     #[test]
+    fn a_column_starts_on_what_is_in_use_and_a_passed_over_level_stays_the_sessions() {
+        // `highlightRow` and `untouchedEffortPick` v0.0.21: an Enter that
+        // changes nothing keeps what the session runs at.
+        let rows = catalog();
+        let known = Known::Rows(&rows);
+        let named = |level: &str| Effort::Named(level.to_string());
+        let mut column = Column::default();
+        column.run_at(&named("high"), Speed::Fast);
+        column.choose(&rows[0]);
+        let text = "/model openai/gpt-6-astra ";
+        let query = column.query(text, "").expect("query");
+        assert_eq!(column.chosen_effort(&query, known), Some(named("high")));
+        assert_eq!(
+            column.preview(&query, known).map(|p| (p.effort, p.speed)),
+            Some((named("high"), Speed::Fast))
+        );
+        column.chose_effort(&rows[0], &named("high"), "");
+        assert_eq!(column.speed_effort(), None, "the session keeps its own");
+        // Moved to, it is the person's choice.
+        column.choose(&rows[0]);
+        assert!(column.step_by(&query, known, 1));
+        assert_eq!(column.chosen_effort(&query, known), Some(named("xhigh")));
+        column.chose_effort(&rows[0], &named("xhigh"), "");
+        assert_eq!(column.speed_effort(), Some(named("xhigh")));
+        // A level the model does not list: it runs at its default, and the
+        // session still keeps its own for a model that lists it.
+        column.run_at(&named("max"), Speed::Normal);
+        column.choose(&rows[0]);
+        assert_eq!(column.chosen_effort(&query, known), Some(Effort::Auto));
+        column.chose_effort(&rows[0], &Effort::Auto, "");
+        assert_eq!(column.speed_effort(), None);
+        // An `/effort ` line starts on it as well, after a space or a Tab.
+        column.run_at(&named("medium"), Speed::Normal);
+        assert_eq!(column.open_levels(), "/effort ");
+        let query = column
+            .query("/effort ", "openai/gpt-6-astra")
+            .expect("query");
+        assert_eq!(column.marked_level(&query, known), Some(named("medium")));
+    }
+
+    #[test]
     fn tab_at_the_speeds_writes_all_three_tokens_and_keeps_the_column() {
         let rows = catalog();
         let known = Known::Rows(&rows);
         let mut column = Column::default();
         column.choose(&rows[0]);
-        column.chose_effort(&rows[0], &Effort::Named("medium".to_string()));
+        column.chose_effort(&rows[0], &Effort::Named("medium".to_string()), "medium");
         let query = column
             .query("/model openai/gpt-6-astra medium ", "")
             .expect("query");
-        assert!(column.step_by(&query, known, 1));
+        assert!(column.step_by(&query, known, 2));
         assert_eq!(
             column.complete(&query, known),
             Some("/model openai/gpt-6-astra medium ultrafast".to_string())
@@ -1760,10 +1795,12 @@ mod tests {
             column.chosen_effort(&at("/effort Default"), known),
             Some(Effort::Auto)
         );
-        // The mark moved: Enter takes the spelled level, the footer the marked one.
+        // The mark moved: Enter takes the row the footer shows, whatever is
+        // spelled (`follows_arrows` v0.0.21).
         let typed = at("/effort high");
-        assert!(column.step_by(&typed, known, 1));
         assert_eq!(column.chosen_effort(&typed, known), Some(named("high")));
+        assert!(column.step_by(&typed, known, 1));
+        assert_eq!(column.chosen_effort(&typed, known), Some(named("xhigh")));
         assert_eq!(column.marked_level(&typed, known), Some(named("xhigh")));
         let partial = at("/effort hi");
         assert_eq!(column.chosen_effort(&partial, known), Some(named("xhigh")));
@@ -1780,42 +1817,43 @@ mod tests {
     }
 
     #[test]
-    fn a_space_opens_the_effort_column_on_its_first_row_and_tab_on_the_level_in_use() {
+    fn a_space_and_a_tab_open_the_effort_column_on_the_level_in_use() {
         // `fx-p5-effort-fork-effort-column-40x120-space-first` and
-        // `-tab-current`: `low` in use.
+        // `-tab-current` v0.0.21: `low` in use.
         let rows = catalog();
         let known = Known::Rows(&rows);
         let mut column = Column::default();
+        column.run_at(&named("low"), Speed::Normal);
         column.edited("/effort", "/effort ", Edit::Typed, true);
         let open = column.query("/effort ", ASTRA).expect("query");
-        assert_eq!(column.marked_level(&open, known), Some(Effort::Auto));
+        assert_eq!(column.marked_level(&open, known), Some(named("low")));
         // Tab on a bare `/effort`, with a `/model` flow to let go of.
         column.choose(&rows[1]);
-        assert_eq!(
-            column.open_levels(known.row_for(ASTRA), &named("low")),
-            "/effort "
-        );
+        assert_eq!(column.open_levels(), "/effort ");
         assert_eq!(column.pending(), None);
         assert_eq!(column.marked_level(&open, known), Some(named("low")));
         // A level the row does not list marks the first.
-        column.open_levels(known.row_for(ASTRA), &named("max"));
+        column.run_at(&named("max"), Speed::Normal);
+        column.open_levels();
         assert_eq!(column.marked_level(&open, known), Some(Effort::Auto));
         // Typing puts the mark back on the first row the filter keeps.
-        column.open_levels(known.row_for(ASTRA), &named("medium"));
+        column.run_at(&named("medium"), Speed::Normal);
+        column.open_levels();
         column.edited("/effort ", "/effort h", Edit::Typed, true);
         let typed = column.query("/effort h", ASTRA).expect("query");
         assert_eq!(column.marked_level(&typed, known), Some(named("high")));
     }
 
     #[test]
-    fn tab_in_the_effort_column_writes_the_level_and_marks_the_first_row() {
+    fn tab_in_the_effort_column_writes_the_level_and_keeps_it_marked() {
         // `fx-p5-effort-fork-effort-column-40x120-col-fill`, from `medium`:
         // Down to `high`, Tab writes `/effort high`, which lists `high` and
         // `xhigh` with `high` marked.
         let rows = catalog();
         let known = Known::Rows(&rows);
         let mut column = Column::default();
-        column.open_levels(known.row_for(ASTRA), &named("medium"));
+        column.run_at(&named("medium"), Speed::Normal);
+        column.open_levels();
         let open = column.query("/effort ", ASTRA).expect("query");
         assert!(column.step_by(&open, known, 1));
         assert_eq!(
@@ -1825,7 +1863,7 @@ mod tests {
         let filled = column.query("/effort high", ASTRA).expect("query");
         assert_eq!(column.marked_level(&filled, known), Some(named("high")));
         // The default is written as it is shown.
-        let first = column.query("/effort ", ASTRA).expect("query");
+        let first = column.query("/effort def", ASTRA).expect("query");
         assert_eq!(
             column.complete(&first, known),
             Some("/effort default".to_string())

@@ -461,7 +461,7 @@ fn the_heading_gives_up_the_sign_in_then_the_other_periods_then_the_status() {
     };
     let left = "Usage 5  today  7d  [month]";
     let right = "API key (AI_GATEWAY_API_KEY) \u{b7} updated just now";
-    assert_eq!(at(Status::Ready, 120), format!("{left}{}{right}", " ".repeat(47)));
+    assert_eq!(at(Status::Ready, 120), format!("{left}{}{right}", " ".repeat(46)));
     assert_eq!(
         at(Status::Ready, 60),
         format!("{left}  API key (A\u{2026} \u{b7} updated just now")
@@ -485,7 +485,7 @@ fn the_heading_gives_up_the_sign_in_then_the_other_periods_then_the_status() {
 #[test]
 fn the_current_model_is_the_bright_row_and_a_search_moves_no_column() {
     let mut screen = screen(snapshot(Status::Ready, false, &month_models()));
-    assert_eq!(marked(&screen, 40), "anthropic/claude-opus-5");
+    assert_eq!(marked(&screen, 40), "anthropic/claude-opus-5.5");
     let header = |screen: &Screen| draw(screen, 120, 40)[screen.table_rows() - 1].clone();
     let whole = header(&screen);
     screen.set_query("sol");

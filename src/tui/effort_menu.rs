@@ -720,7 +720,7 @@ mod tests {
             key_help(38),
             "\u{2191}\u{2193} navigate  enter use  esc close"
         );
-        assert_eq!(key_help(32), "\u{2191}\u{2193} move  enter  esc");
+        assert_eq!(key_help(32), "\u{2191}\u{2193} move  enter use  esc");
         assert_eq!(key_help(18), "enter esc");
     }
 

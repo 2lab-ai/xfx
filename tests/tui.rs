@@ -976,14 +976,14 @@ fn quit_after_a_conversation_names_the_session_and_resume_continues_it() {
     let ids = sandbox.session_ids();
     assert_eq!(ids.len(), 1, "one conversation is one session: {ids:?}");
     let id = &ids[0];
-    let line = format!("Continue session with: xfx --resume {id}");
+    let line = format!("Resume this session with:\r\nxfx --resume {id}");
     let text = first.settled_text();
     let after = after_the_restore(&text);
     let named = after
         .find(&line)
         .unwrap_or_else(|| panic!("the exit did not name the session: {after:?}"));
     // On a terminal that is the user's again: after the band's erase, in the
-    // dim grey, ended by a reset and its own line.
+    // dim grey, the command on a line to itself, ended by a reset.
     let erased = after.find("\u{1b}[J").expect("the band's erase");
     assert!(
         erased < named,
@@ -998,7 +998,7 @@ fn quit_after_a_conversation_names_the_session_and_resume_continues_it() {
         "the line is not upstream's dim row: {after:?}"
     );
     assert_eq!(
-        after.matches("Continue session with").count(),
+        after.matches("Resume this session with").count(),
         1,
         "{after:?}"
     );

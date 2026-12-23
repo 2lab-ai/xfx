@@ -6752,8 +6752,7 @@ fn fast_unavailable(state: &Runtime) -> bool {
 /// in Ultra mode -- that a response's finish did not confirm the Ultra tier
 /// (`orchestrator.zig:8015-8022`; the tier is the Gateway's own word,
 /// [`crate::gateway::protocol::Completion::service_tier`]). After the
-/// response, as upstream checks it once the stream has completed, so the
-/// sentence lands ahead of the line the answer's presenter still holds.
+/// response, as upstream checks it once the stream has completed.
 struct ServedUltra<'a> {
     provider: &'a dyn crate::gateway::Provider,
     ultrafast: bool,

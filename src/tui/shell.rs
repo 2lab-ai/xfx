@@ -200,25 +200,16 @@ fn welcome_line_of(build: crate::BuildInfo, palette: Palette) -> String {
 }
 
 /// Upstream's way back into a session, written to standard output once the
-/// terminal has been given back (`formatResumeHandoff`, `render.zig:795-810`,
-/// `c1db919`; written at `app_entry_runtime.zig:424-438`).
-///
-/// The label, then the command: on the same row when the whole line fits the
-/// screen, and on the next one, two columns in, when it does not -- all of it
-/// in the dim grey, ended by a reset and a line feed. `xfx` where upstream says
-/// `fx`, because the command has to be one this binary answers: a bare
-/// `xfx --resume <id>` is the TUI on that session (`crate::cli`).
-pub(crate) fn resume_handoff(id: &str, bash_only: bool, columns: u16, palette: Palette) -> String {
-    let command = resume_command(id, bash_only);
-    let one_row = RESUME_LABEL.len() + 1 + command.len();
-    let separator = if one_row <= usize::from(columns) {
-        " "
-    } else {
-        "\n  "
-    };
+/// terminal has been given back (`formatResumeHandoff`, `src/ui/render.zig:964`
+/// v0.0.21): the label and, on a line to itself so that selecting it copies
+/// only the command, the command -- in the dim grey, ended by a reset and a
+/// line feed. `xfx` where upstream says `fx`, because the command has to be
+/// one this binary answers.
+pub(crate) fn resume_handoff(id: &str, bash_only: bool, palette: Palette) -> String {
     format!(
-        "{}{RESUME_LABEL}{separator}{command}{}\n",
+        "{}{RESUME_LABEL}\n{}{}\n",
         palette.dim(),
+        resume_command(id, bash_only),
         palette.reset()
     )
 }
@@ -233,8 +224,8 @@ fn resume_command(id: &str, bash_only: bool) -> String {
     }
 }
 
-/// Upstream's label for that line (`render.zig:801`).
-const RESUME_LABEL: &str = "Continue session with:";
+/// Upstream's label above it.
+const RESUME_LABEL: &str = "Resume this session with:";
 
 /// An Enter this soon after the Enter before it answers none of `/mcp`'s
 /// questions ([`Shell::offer_to_mcp`]): a terminal's autorepeat sends one
@@ -687,7 +678,7 @@ const NO_FAST_MODE: &str = "This model does not come with a fast mode.";
 /// `/ultrafast on` for a model whose row offers no Ultra mode
 /// (`applyUltrafastMode`, `session_commands.zig:802-815`): a **warning**, not
 /// an error, topic `ultrafast`, and nothing changed.
-const NO_ULTRA_MODE: &str = "Ultra mode is unavailable for this model and may increase cost.";
+const NO_ULTRA_MODE: &str = "This model does not come with an Ultrafast mode.";
 
 /// `/ultrafast` with anything but `on`, `off` or `status`
 /// (`handleUltrafast`, `session_commands.zig:704-723`): an error with no topic.
@@ -2284,11 +2275,8 @@ enum Mark {
     /// The end of the answer's line, and nothing else. What a turn that ended
     /// without a failure owes: the next thing written starts on a new row.
     EndOfLine,
-    /// Operational text ([`UiEvent::Operational`]): answer prose written
-    /// beside the presenter, which keeps the line it is holding for after it,
-    /// as upstream's operational push reaches its presentation while the
-    /// markdown presenter still holds the unfinished line
-    /// (`fx-fast-unconfirmed-40x120-turn`).
+    /// Operational text ([`UiEvent::Operational`]): answer prose of xfx's own,
+    /// under the answer's last line, which [`Mark::EndOfLine`] ends before it.
     Operational(String),
     /// A tool call started: a row in the open group, or a group of its own.
     ToolStart { id: String, shown: Shown },
@@ -4676,6 +4664,10 @@ impl Shell {
             // answer that arrived before it.
             UiEvent::Operational(text) => {
                 if !self.cancelling {
+                    // Under the last line of the answer it is about, which the
+                    // presenter lets go of first (`fx-fast-unconfirmed-40x120-
+                    // turn` v0.0.21).
+                    self.mark(Mark::EndOfLine);
                     self.mark(Mark::Operational(text));
                 } else if self.keeps_late_text() {
                     self.late.push(Late::Operational(text));
@@ -7671,6 +7663,8 @@ impl Shell {
         self.clear_composer();
         self.refit();
         self.render.request(Reason::Modal);
+        self.column
+            .run_at(&self.settings.effort, self.settings.speed());
         let entry = self.catalog.iter().find(|entry| entry.id == id).cloned();
         match entry.map(|entry| self.column.choose(&entry)) {
             Some(Chosen::Efforts(text) | Chosen::Speeds(text)) => self.write_column_text(&text),
@@ -7835,10 +7829,10 @@ impl Shell {
                 true
             }
             Input::Action(Action::Left) => {
-                match self.column.step_back(
-                    known(self.catalog_known, &self.catalog),
-                    self.settings.speed(),
-                ) {
+                match self
+                    .column
+                    .step_back(known(self.catalog_known, &self.catalog))
+                {
                     Some(text) => {
                         self.write_column_text(&text);
                         true
@@ -7960,12 +7954,16 @@ impl Shell {
                 let Some(effort) = self.column.chosen_effort(query, catalog) else {
                     return true;
                 };
-                // On to the speeds for a model that offers Fast; the change,
+                // On to the speeds for a model that offers one; the change,
                 // with this level and the session's Fast as far as the model
                 // offers it, for one that does not.
-                match self.column.chose_effort(&entry, &effort) {
+                let next = self.column.chose_effort(&entry, &effort, query.query);
+                match next {
                     Some(text) => self.write_column_text(&text),
-                    None => self.commit_column(entry.id, Some(effort), None),
+                    None => {
+                        let effort = (!self.column.passed_over()).then_some(effort);
+                        self.commit_column(entry.id, effort, None);
+                    }
                 }
                 true
             }
@@ -7985,8 +7983,10 @@ impl Shell {
                 // The level goes with a model that has levels; one with none
                 // leaves the session's as it is (`selectModelFromPicker`,
                 // `session_commands.zig:899-902`).
-                let effort = (!Effort::options(&entry).is_empty())
-                    .then(|| self.column.speed_effort(catalog));
+                let effort = self
+                    .column
+                    .speed_effort()
+                    .filter(|_| !Effort::options(&entry).is_empty());
                 self.commit_column(entry.id, effort, Some(speed));
                 true
             }
@@ -8035,15 +8035,12 @@ impl Shell {
         self.amended(None);
     }
 
-    /// Tab on a bare `/effort` (`openCurrentEffortPicker`,
-    /// `input_completion_runtime.zig:1312-1328@481104fd`): the composer reads
+    /// Tab on a bare `/effort` (`openCurrentEffortPicker`): the composer reads
     /// `/effort `, and the column under it -- for a model in force with levels
-    /// -- has the mark on the level in use (`fx-p5-effort-fork-effort-column-
-    /// 40x120-tab-current`), where a space would have left it on the first
-    /// row (`-space-first`). Whatever `/model` had pending is let go.
+    /// -- starts on the level in use, as after a space. Whatever `/model` had
+    /// pending is let go.
     fn open_effort_column(&mut self) {
-        let row = self.catalog_row(&self.model).cloned();
-        let text = self.column.open_levels(row.as_ref(), &self.settings.effort);
+        let text = self.column.open_levels();
         self.write_column_text(&text);
     }
 
@@ -8062,6 +8059,8 @@ impl Shell {
         if !shaped && self.column_seen.is_empty() && self.column.at_rest() {
             return;
         }
+        self.column
+            .run_at(&self.settings.effort, self.settings.speed());
         let at_end = self.editor.caret_at_end();
         if self.editor.text() != self.column_seen {
             // Only a `/model` line is remembered: it is the only text a later
@@ -10019,7 +10018,10 @@ impl Shell {
         for held in std::mem::take(&mut self.late) {
             match held {
                 Late::Text(text) if presented => self.stream(&text),
-                Late::Operational(text) if presented => self.mark(Mark::Operational(text)),
+                Late::Operational(text) if presented => {
+                    self.mark(Mark::EndOfLine);
+                    self.mark(Mark::Operational(text));
+                }
                 Late::Tool(mark) => self.mark(mark),
                 Late::Text(_) | Late::Operational(_) => {}
             }
@@ -10927,8 +10929,7 @@ impl Shell {
         // Anything that is not the answer ends the answer's block. A notice
         // ends only the rows already written: the line the presenter is still
         // holding goes on under it ([`Self::write_notice`]). Operational text
-        // ends nothing: it is the answer's prose, and the held line follows it
-        // in the same block.
+        // ends nothing: it is the answer's prose.
         if !matches!(mark, Mark::Notice(_) | Mark::Operational(_)) {
             self.close_answer();
         }
@@ -11309,7 +11310,7 @@ impl Shell {
     /// terminal last reported -- upstream measures it against its own layout's
     /// columns (`resumeHandoffColumns`, `main.zig:918-920`).
     pub(crate) fn resume_handoff(&self, id: &crate::session::SessionId) -> String {
-        resume_handoff(id.as_str(), self.bash_only, self.screen.1, self.palette)
+        resume_handoff(id.as_str(), self.bash_only, self.palette)
     }
 
     /// Ends the session, keeping the first reason it was given.
@@ -14374,7 +14375,8 @@ impl Shell {
                     self.gestures.submitted();
                     self.request_change(change);
                 }
-                _ => self.write_notice(&notice::Notice::error("", MODEL_USAGE)),
+                Some(Err(why)) => self.write_notice(&notice::Notice::error("", why)),
+                None => {}
             },
             Submitted::Command {
                 command: interactive::Slash::Goal,
@@ -16688,6 +16690,15 @@ impl Shell {
         let after = match command {
             SpeedCommand::Fast => self.settings.after_fast(entry.as_ref()),
             SpeedCommand::Ultra(on) => self.settings.after_ultrafast(on, entry.as_ref()),
+            // A model known to have none says so, while nothing is requested
+            // (`writeUltrafastStatus`, `session_commands.zig` v0.0.21).
+            SpeedCommand::Status
+                if !self.settings.ultrafast
+                    && entry.as_ref().is_some_and(|entry| !entry.facts.ultrafast) =>
+            {
+                self.announce(notice::Notice::neutral("ultrafast", NO_ULTRA_MODE));
+                return;
+            }
             SpeedCommand::Status => {
                 let asked = if self.settings.ultrafast {
                     "requested: on"
@@ -16705,7 +16716,7 @@ impl Shell {
             match command {
                 SpeedCommand::Fast => self.note(notice::Notice::neutral("fast", NO_FAST_MODE)),
                 SpeedCommand::Ultra(_) | SpeedCommand::Status => {
-                    self.announce(notice::Notice::warning("ultrafast", NO_ULTRA_MODE));
+                    self.announce(notice::Notice::neutral("ultrafast", NO_ULTRA_MODE));
                 }
             }
             return;
@@ -16802,33 +16813,50 @@ impl Shell {
     /// `normal`: both switches off. A model with no row in hand has no levels
     /// and no speeds to choose from, as upstream's generic capabilities have
     /// none (`capabilitiesForModel`). What is refused is refused with
-    /// upstream's usage line and the composer kept.
-    fn explicit_model(&self, argument: &str) -> Option<Result<ModelChange, ()>> {
+    /// upstream's usage line, or with why the level is not the model's
+    /// (`chosenEffortRejection`), and the composer kept.
+    ///
+    /// **With no catalog in hand the level stands as typed** (`effortVerdict`
+    /// v0.0.21): nothing names the model's levels, so nothing here can refuse
+    /// one, and the provider answers.
+    fn explicit_model(&self, argument: &str) -> Option<Result<ModelChange, String>> {
+        let usage = || Some(Err(MODEL_USAGE.to_string()));
         let tokens: Vec<&str> = argument.split_whitespace().collect();
         // `parseExplicitModelSelection`'s order: a fifth word is refused
         // before anything is read, fewer than two is not this form, and a
         // second word that is no effort makes it the router form's.
         if tokens.len() > 4 {
-            return Some(Err(()));
+            return usage();
         }
         if tokens.len() < 2 {
             return None;
         }
         let effort = Effort::parse(tokens[1])?;
         if tokens.len() == 4 {
-            return Some(Err(()));
+            return usage();
         }
         let model = tokens[0];
         if model_id_problem(model).is_some() {
-            return Some(Err(()));
+            return usage();
         }
         let entry = known(self.catalog_known, &self.catalog).entry(model);
+        let read = self.catalog_known == CatalogKnown::Loaded;
         let supported = match &entry {
             Some(entry) => effort.supported_by(entry),
-            None => effort.is_default(),
+            None => effort.is_default() || !read,
         };
         if !supported {
-            return Some(Err(()));
+            let levels = entry.map_or(&[][..], |entry| entry.efforts.as_slice());
+            return Some(Err(if levels.is_empty() {
+                "Reasoning effort is unavailable for the active model".to_string()
+            } else {
+                format!(
+                    "Reasoning effort \"{}\" is not available for model \"{}\" (available: {})",
+                    effort.label(),
+                    effort_menu::one_line(model),
+                    super::bridge::inert(&levels.join(", ")),
+                )
+            }));
         }
         // The third word (`parseExplicitModelSelection`,
         // `validateExplicitModelSelection`): one of the three, and one the row
@@ -16837,22 +16865,25 @@ impl Shell {
             None => Speed::Normal,
             Some(word) => {
                 let Some(speed) = Speed::parse(word) else {
-                    return Some(Err(()));
+                    return usage();
                 };
                 let offered = entry.as_ref().is_some_and(|entry| {
                     Speed::chosen_for(entry) && Speed::options(entry).contains(&speed)
                 });
                 if !offered {
-                    return Some(Err(()));
+                    return usage();
                 }
                 speed
             }
         };
         // `selectModelFromPicker`: the effort goes with a model that lists
-        // levels, and a model with none leaves the session's as it is.
-        let effort = entry
-            .filter(|entry| !Effort::options(entry).is_empty())
-            .map(|_| effort);
+        // levels, or whose levels nothing has named yet, and a model with none
+        // leaves the session's as it is.
+        let effort = match entry {
+            Some(entry) => !Effort::options(entry).is_empty(),
+            None => !read,
+        }
+        .then_some(effort);
         Some(Ok(ModelChange {
             name: model.to_string(),
             effort,
@@ -29615,9 +29646,10 @@ mod tests {
     }
 
     #[test]
-    fn operational_text_is_answer_prose_ahead_of_the_line_the_presenter_holds() {
-        // `fx-fast-unconfirmed-40x120-turn`: the sentence about the tier, in
-        // the answer's gutter, then the answer's unfinished line, in one block.
+    fn operational_text_is_answer_prose_under_the_answers_last_line() {
+        // `fx-fast-unconfirmed-40x120-turn` v0.0.21: the answer's unfinished
+        // line, then the sentence about the tier in the answer's gutter, in one
+        // block.
         let mut shell = running("say something");
         shell.apply(UiEvent::Delta("MARKER-HELD".to_string()));
         shell.apply(UiEvent::Operational(
@@ -29640,7 +29672,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("{needle} not shown: {shown:?}"))
         };
         let (said, held) = (at("Ultrafast"), at("MARKER-HELD"));
-        assert_eq!(said + 1, held, "{shown:?}");
+        assert_eq!(held + 1, said, "{shown:?}");
         assert!(shown[said].starts_with("  Ultrafast"), "{shown:?}");
         assert!(shown[held].starts_with("  MARKER-HELD"), "{shown:?}");
         // Nothing of it is the model's: a turn that was cancelled says none of it.
@@ -34361,57 +34393,31 @@ mod tests {
     }
 
     #[test]
-    fn the_handoff_is_upstreams_dim_line_naming_the_xfx_command() {
-        // `fx-sessions-40x120-quit.ansi` row 10:
-        // `ESC[38;5;245mContinue session with: fx --resume PWuUVCd_N1-Z`, and
-        // upstream's own reset and line feed (`render.zig:806-809`).
+    fn the_handoff_gives_the_command_a_line_to_itself() {
+        // `fx-quit-40x120-quit` v0.0.21: `Resume this session with:` and,
+        // under it and not set in, `fx --resume mwTJ7A3tyRnN`.
         let id = "1759800000000-0123456789abcdef";
         assert_eq!(
-            resume_handoff(id, false, 120, PALETTE),
-            format!("\u{1b}[38;5;245mContinue session with: xfx --resume {id}\u{1b}[0m\n")
+            resume_handoff(id, false, PALETTE),
+            format!("\u{1b}[38;5;245mResume this session with:\nxfx --resume {id}\u{1b}[0m\n")
         );
-        // The light theme's dim grey (`theme.zig:128`).
+        // The light theme's dim grey (`theme.zig:128`), and the flag of a
+        // Bash-only session.
         let light = Palette {
             mode: super::super::theme::Mode::Light,
         };
         assert_eq!(
-            resume_handoff(id, false, 120, light),
-            format!("\u{1b}[38;5;247mContinue session with: xfx --resume {id}\u{1b}[0m\n")
+            resume_handoff(id, true, light),
+            format!(
+                "\u{1b}[38;5;247mResume this session with:\nxfx --bash-only --resume {id}\u{1b}[0m\n"
+            )
         );
-    }
-
-    #[test]
-    fn the_handoff_breaks_before_the_command_when_one_row_cannot_hold_it() {
-        // `render.zig:803-804`: one row when label, space and command fit the
-        // screen exactly, and otherwise the command on the next row, two in.
-        let id = "abc";
-        let whole = "Continue session with: xfx --resume abc".len();
-        let width = u16::try_from(whole).expect("short");
-        assert_eq!(
-            resume_handoff(id, false, width, PALETTE),
-            "\u{1b}[38;5;245mContinue session with: xfx --resume abc\u{1b}[0m\n"
-        );
-        assert_eq!(
-            resume_handoff(id, false, width - 1, PALETTE),
-            "\u{1b}[38;5;245mContinue session with:\n  xfx --resume abc\u{1b}[0m\n"
-        );
-        // The flag of a Bash-only session is part of what has to fit.
-        let whole = "Continue session with: xfx --bash-only --resume abc".len();
-        let width = u16::try_from(whole).expect("short");
-        assert_eq!(
-            resume_handoff(id, true, width, PALETTE),
-            "\u{1b}[38;5;245mContinue session with: xfx --bash-only --resume abc\u{1b}[0m\n"
-        );
-        assert_eq!(
-            resume_handoff(id, true, width - 1, PALETTE),
-            "\u{1b}[38;5;245mContinue session with:\n  xfx --bash-only --resume abc\u{1b}[0m\n"
-        );
-        // Measured against the screen the session is on.
+        // Whatever the width of the screen the session was on.
         let shell = shell(24, 40);
-        let id = crate::session::SessionId::parse("1759800000000-0123456789abcdef").expect("an id");
+        let id = crate::session::SessionId::parse(id).expect("an id");
         assert_eq!(
             shell.resume_handoff(&id),
-            format!("\u{1b}[38;5;245mContinue session with:\n  xfx --resume {id}\u{1b}[0m\n")
+            resume_handoff(id.as_str(), false, PALETTE)
         );
     }
 
@@ -37517,28 +37523,32 @@ mod tests {
 
     #[test]
     fn an_explicit_form_that_does_not_hold_is_upstreams_usage_line_and_the_composer_keeps_it() {
-        // `fx-model3-40x120-paste-*`: an effort the model does not list, a
-        // speed it cannot have, four words, and an id that is not literal are
-        // all `✗ usage: …`, no topic, the text kept for the user to fix, and
+        // `fx-model3-40x120-paste-*` v0.0.21: a speed it cannot have and four
+        // words are `✗ usage: …`, a level the model does not list is said to
+        // be that, all with no topic, the text kept for the user to fix, and
         // nothing sent.
-        for line in [
-            "/model fake/model-a high",
-            "/model anthropic/claude-opus-5 high ultrafast",
-            "/model openai/gpt-6-astra xhigh fast extra",
-            "/model claude-opus-5 low",
+        let usage = "usage: /model <id> <effort> [normal|fast|ultrafast]";
+        let none = "Reasoning effort is unavailable for the active model";
+        for (line, why) in [
+            ("/model fake/model-a high", none),
+            (
+                "/model openai/gpt-6-astra max",
+                "Reasoning effort \"max\" is not available for model \"openai/gpt-6-astra\" \
+                 (available: low, medium, high, xhigh)",
+            ),
+            ("/model anthropic/claude-opus-5 high ultrafast", usage),
+            ("/model openai/gpt-6-astra xhigh fast extra", usage),
+            ("/model claude-opus-5 low", none),
             // These rows offer no speed, so `fast` asks for one the row does
             // not offer ([`speed_shell`] is where astra offers it).
-            "/model openai/gpt-6-astra xhigh fast",
+            ("/model openai/gpt-6-astra xhigh fast", usage),
         ] {
             let mut shell = harness_shell();
             pasted(&mut shell, line);
             shell.route_bytes(b"\r");
             assert_eq!(
-                shell.document(),
-                said(notice::Notice::error(
-                    "",
-                    "usage: /model <id> <effort> [normal|fast|ultrafast]"
-                )),
+                shell.document().join(""),
+                said(notice::Notice::error("", why)).join(""),
                 "{line}"
             );
             assert_eq!(shell.editor.text(), line);
@@ -37548,6 +37558,29 @@ mod tests {
             );
             assert!(shell.model_menu.is_none());
         }
+    }
+
+    #[test]
+    fn with_no_catalog_in_hand_an_explicit_level_stands_as_typed() {
+        // `effortVerdict` v0.0.21: nothing names the model's levels, so the
+        // line is no usage error. A speed is still one a row has to offer.
+        for asked in [false, true] {
+            let mut shell = shell(40, 120);
+            if asked {
+                shell.catalog_known = CatalogKnown::Asked;
+            }
+            pasted(&mut shell, "/model openai/gpt-6-astra high");
+            shell.route_bytes(b"\r");
+            assert!(shell.editor.is_empty(), "{:?}", shell.document());
+            let change = change(&mut shell);
+            assert_eq!(change.name, "openai/gpt-6-astra");
+            assert_eq!(change.effort, Some(Effort::Named("high".to_string())));
+            assert_eq!(change.speed, Some(Speed::Normal));
+        }
+        let mut shell = shell(40, 120);
+        pasted(&mut shell, "/model openai/gpt-6-astra high fast");
+        shell.route_bytes(b"\r");
+        assert_eq!(shell.editor.text(), "/model openai/gpt-6-astra high fast");
     }
 
     #[test]
@@ -38398,23 +38431,18 @@ mod tests {
                 "Unknown command. Try /help."
             ))
         );
-        for line in ["/ultrafast\r", "/ultrafast status\r"] {
-            shell.route_bytes(line.as_bytes());
-            assert_eq!(
-                noted(&mut shell).as_deref(),
-                Some("ultrafast: requested: off"),
-                "{line:?}"
-            );
-            assert!(shell.document().is_empty(), "{line:?}");
-        }
+        // A model the catalog lists without it says so, to the status as well
+        // (`fx-fast-unsup-40x120-uf-forms` v0.0.21).
+        let none = || {
+            notice::Notice::neutral(
+                "ultrafast",
+                "This model does not come with an Ultrafast mode.",
+            )
+        };
         for (line, answer) in [
-            (
-                "/ultrafast on\r",
-                notice::Notice::warning(
-                    "ultrafast",
-                    "Ultra mode is unavailable for this model and may increase cost.",
-                ),
-            ),
+            ("/ultrafast\r", none()),
+            ("/ultrafast status\r", none()),
+            ("/ultrafast on\r", none()),
             (
                 "/ultrafast bogus\r",
                 notice::Notice::error("", "usage: /ultrafast [on|off|status]"),
@@ -45987,7 +46015,7 @@ mod tests {
         // one-row search (`routeComposerVertical`, `input_completion_runtime.
         // zig:272-288@481104fd`; `fx-p5-page-keys-settings-24x120-empty-up`);
         // a page leaves the text alone; `C-k` from the start kills the search
-        // and `C-j` is a newline in it.
+        // and `C-j` adds nothing to it.
         shell.route_bytes(b"zzz");
         assert_eq!(marked(&shell), None, "the search found a setting");
         let caret = |shell: &Fixture| shell.editor.point(shell.text_cols()).1;
@@ -46003,16 +46031,7 @@ mod tests {
         assert_eq!(marked(&shell), order.first().cloned().flatten());
         shell.route_bytes(b"zzz");
         shell.route_bytes(&[0x0a]);
-        assert_eq!(shell.editor.text(), "zzz\n");
-        // And a page is the caret's too: on a one-row search fx's leaves it
-        // where it is (`fx-p5-page-keys-settings-24x120-empty-pgup`), on a
-        // two-row one it moves it a row.
-        shell.route_bytes(b"zzz");
-        assert_eq!(caret_at(&shell), (1, 3));
-        shell.route_bytes(b"\x1b[5~");
-        assert_eq!(caret_at(&shell).0, 0, "PgUp was spent on an empty list");
-        shell.route_bytes(b"\x1b[6~");
-        assert_eq!(caret_at(&shell).0, 1, "PgDn was spent on an empty list");
+        assert_eq!(shell.editor.text(), "zzz", "C-j broke the search");
         assert!(shell.settings_menu.is_some(), "a key closed the menu");
     }
 
@@ -56269,7 +56288,8 @@ mod tests {
             ["  Model    xai/grok-4.7".to_string()]
         );
 
-        // Right opens it too; Tab closes it with the tab change.
+        // Right opens it too, and Tab is its provider tab's, as in `/model`
+        // (`fx-settings-model-list-40x120-tab` v0.0.21).
         let mut right = with_settings(root.path());
         right.apply(UiEvent::CatalogLoaded {
             due: CatalogDue::at(catalog_now() + crate::provider::model::REFRESH_INTERVAL),
@@ -56285,17 +56305,25 @@ mod tests {
         assert!(right.model_menu.is_none());
         assert_eq!(right.model, "openai/gpt-6-astra");
         right.route_bytes(RIGHT);
+        assert!(settings_text(&right)[0].ends_with("  [All]  models  < All >"));
         right.route_bytes(b"\t");
-        assert!(right.model_menu.is_none(), "Tab left the list open");
-        assert!(settings_text(&right)[0].contains("[Interface]"));
+        assert!(settings_text(&right)[0].ends_with("  [All]  models  < Anthropic >"));
+        assert_eq!(
+            right.band_rows().last().cloned(),
+            Some(format!(
+                "{}{}{}",
+                PALETTE.dim(),
+                settings::key_help(true, 120),
+                PALETTE.reset()
+            ))
+        );
+        right.route_bytes(b"\r");
+        assert_eq!(right.model, "anthropic/claude-opus-5");
     }
 
     #[test]
-    fn escape_over_the_model_list_closes_the_settings_menu_and_leaves_the_list_as_models_menu() {
-        // `fx-settings-model-40x120-esc`: upstream's Escape is the settings
-        // menu's alone (`cancelSettingsMenu` before `cancelModelMenu`,
-        // `app_input_runtime.zig:3146`), so the list it had open stays up as
-        // `/model`'s menu.
+    fn escape_over_the_model_list_closes_the_settings_menu_with_it() {
+        // `fx-settings-model-40x120-esc` v0.0.21.
         let root = tempfile::tempdir().expect("a root");
         let mut shell = with_settings(root.path());
         shell.apply(UiEvent::CatalogLoaded {
@@ -56307,8 +56335,7 @@ mod tests {
         shell.route_bytes(b"\r");
         escape(&mut shell);
         assert!(shell.settings_menu.is_none());
-        assert!(matches!(shell.slot(), Some(Slot::Models(_))));
-        assert_eq!(visible_text(&menu(&shell)[0]), "models   < All >");
+        assert!(shell.slot().is_none() && shell.model_menu.is_none());
     }
 
     #[test]

@@ -599,7 +599,7 @@ mod tests {
             key_help(35),
             "\u{2191}\u{2193} navigate  enter fork  esc close"
         );
-        assert_eq!(key_help(20), "\u{2191}\u{2193} move  enter  esc");
+        assert_eq!(key_help(24), "\u{2191}\u{2193} move  enter fork  esc");
         assert_eq!(key_help(5), "enter esc");
     }
 
