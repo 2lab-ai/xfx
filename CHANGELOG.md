@@ -31,6 +31,9 @@ upstream `fx`.** What is and is not implemented lives in
   file cannot. xfx reads it when nobody else can write to it, and never makes it.
 - `/status` and `xfx status` say how large the instructions are, and why your own
   file was left out when it was.
+- A crash leaves one private file, `~/.xfx/diagnostics/last-crash.jsonl`, and says
+  where it is. Attach it to a report. It holds the version, the place in the source
+  and the functions that were running, and nothing you, the model or a command wrote.
 
 ### Fixed
 
@@ -61,6 +64,8 @@ upstream `fx`.** What is and is not implemented lives in
 
 ### Changed
 
+- `/quit` does not wait for a `/trace` that is still being written. That report is
+  dropped; one that was written stays.
 - `xfx ask --json` writes `assistant_restarted` when an answer was cut and starts
   over. Its `discarded` is the text to drop. `final` holds only the whole answer.
 - A turn has no step limit unless `max_agent_steps` or `XFX_MAX_AGENT_STEPS`

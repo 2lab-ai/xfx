@@ -214,8 +214,8 @@ fn source(file: &str) -> &str {
 }
 
 /// The functions on a stack, the innermost first: each one's name, and how far
-/// it is from [`install`]. The published build has no names in it, and the
-/// distance is the same in one that has.
+/// it is from [`install`]. The published build has no names in it, so there
+/// the distance is all, and it is the same in a build that has them.
 ///
 /// Read from what the standard library prints, `<n>: <address> - <name>`,
 /// which is all it gives. Its `at <file>` lines are left: they hold paths of
@@ -228,11 +228,12 @@ fn frames(printed: &str) -> Vec<String> {
             let (address, name) = line.split_once(": ")?.1.trim_start().split_once(" - ")?;
             let address = usize::from_str_radix(address.strip_prefix("0x")?, 16).ok()?;
             let sign = if address < here { '-' } else { '+' };
-            let distance = address.abs_diff(here);
-            Some(format!(
-                "{} (install{sign}{distance:#x})",
-                clipped(name, MAX_NAME)
-            ))
+            let place = format!("install{sign}{:#x}", address.abs_diff(here));
+            // What stands for a name that is not there, on Linux and on macOS.
+            if matches!(name, "<unknown>" | "__mh_execute_header") {
+                return Some(place);
+            }
+            Some(format!("{} ({place})", clipped(name, MAX_NAME)))
         })
         .take(MAX_FRAMES)
         .collect()
@@ -347,10 +348,7 @@ mod tests {
         );
         assert_eq!(
             frames(&printed)[..2],
-            [
-                "xfx::one (install+0x20)",
-                "__mh_execute_header (install-0x10)"
-            ]
+            ["xfx::one (install+0x20)", "install-0x10"]
         );
         let many = format!("  9: {here:#x} - {}\n", "n".repeat(9000)).repeat(500);
         let many = frames(&many);
