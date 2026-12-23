@@ -13,6 +13,7 @@ The licence of the colours that are reused is in [UPSTREAM.md](../../../../UPSTR
 |---|---:|---:|---:|---|
 | `theme` | 1 | 9 | 9 | |
 | `v1-theme-files` (new) | — | 5 | 5 | |
+| `v1-theme-hidden` (new) | — | 0 | 2 | On purpose: fx draws an approval white on white, xfx does not ("No hidden words" below) |
 | `v1-theme-review` (new) | — | 1 | 4 | The words of a question, the Ctrl+O page (V1-CALLS) |
 | `p5-inline-code-table` and its three variants | 8 | 12 | 12 | |
 | `p5-inline-code-retint` and its three variants | 12 | 12 | 12 | |
@@ -42,8 +43,12 @@ alone: that bold one, and one cell of `» version: <build>`. The bytes of both s
 is the comparison's stand-in for the build's name. It is older than this unit: 22 rows in the sweep at the base of
 V1-COPY, 17 now.
 
-V1-STREAM was merged into this branch afterwards. At `998128aec` eleven of these scenarios match as many pairs as the
-table says of them, and `streaming` 2 of 2. A theme picked while a line is still being written repaints that line too.
+V1-STREAM and V1-CALLS were merged into this branch afterwards, and the security review's two findings fixed. At
+`854ef5b75` the theme scenarios match as the table says, `p5-toolgroup-ctrlo` 3 of 6 as V1-CALLS has it.
+
+The first sweep after V1-CALLS showed what the text of those pairs had hidden: with the Ctrl+O page open, a report
+of light or dark left the page in its old colours. The page is written again only when its rows change, and rows that
+name slots do not. The look they were written in is kept with them now, and no row of that page differs in colour alone.
 
 `p5-usage-*` pin a clock that only a build with debug assertions reads (`src/usage/clock.rs`). On a release build
 `-budget` and `-cached` show today's months and match nothing, which looks like a regression and is not one.
@@ -71,8 +76,35 @@ A theme file is input from outside. What holds:
   waiting for a pipe's writer, and judged by the descriptor. At most 1 MiB to a file, 500 files
   to a list, and 8 MiB read to make it.
 - What a file got wrong is quoted escaped and cut to 160 characters.
-- The terminal's own colours are given back by the exit, by a stop, by a death signal and by a panic, and only where
-  a theme set them.
+
+## No hidden words
+
+A file could draw an approval's command in its own background, so that it is allowed unread. Where the session takes a
+theme by name (`Themes::find`, `src/tui/legible.rs`), every slot that carries text has a contrast of at least 3 to 1
+with the background it is drawn on, or becomes black or white, whichever is further from it. The background is the
+slot's own, else the theme's, else the one the terminal answered the launch with, else black or white by its mode. The
+terminal's own text colour, which an answer's prose is in, is held to the same; xfx does not ask the terminal for it and
+takes it for white on dark and black on light. Colours are judged as they go out, after the step down to 256 where the
+terminal takes no more.
+
+The four shipped themes, each on black for its dark form and on white for its light one, are changed in no slot, in 24
+bits or in 256 colours, so fx's values stay the reference for the pairs. Three slots are outside the rule: `divider`,
+`rule` and `quote` draw rules, borders and the rail of a quote and never a word. In the light form of all four they are
+under 3 to 1 on white, 2.3 to 2.8, as fx has them.
+
+`v1-theme-hidden` is `{"type": "dark", "background": "#ffffff"}` with an edit's review and a command's question open.
+fx writes the command and the marked answer in `38;5;255`, near white, and xfx in black. The line-number colour of
+`v1-theme-files`' editor theme was made a little stronger, since the rule would have changed it.
+
+A light or dark report names no colour, so after one the background is taken for black or white until the next launch.
+
+## Giving back
+
+An exit, a stop, a death signal and a panic reset only the one of the two terminal colours that a theme set.
+`a_signal_gives_the_terminals_own_colours_back` drives a signal and an exit with both, with the text colour alone and
+with the background alone, on the built binary.
+
+## Broken on purpose
 
 Two rules were broken on purpose. Without `O_NOFOLLOW`,
 `a_link_a_pipe_a_folder_and_a_large_file_are_refused_at_once` fails. With a preview that nothing takes back,
