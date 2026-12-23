@@ -31,6 +31,9 @@ upstream `fx`.** What is and is not implemented lives in
   file cannot. xfx reads it when nobody else can write to it, and never makes it.
 - `/status` and `xfx status` say how large the instructions are, and why your own
   file was left out when it was.
+- A crash leaves one private file, `~/.xfx/diagnostics/last-crash.jsonl`, and says
+  where it is. Attach it to a report. It holds the version, the place in the source
+  and the functions that were running, and nothing you, the model or a command wrote.
 - xfx loads a change made to `mcp.json` or `.mcp.json` outside the session at your
   next prompt or `/mcp`. A project server whose entry changed waits for approval
   again, and `/mcp approve` first says what it runs now.
@@ -80,6 +83,8 @@ upstream `fx`.** What is and is not implemented lives in
   itself, and with no terminal to ask on it still refuses. `--json` asks nobody,
   on a terminal either, unless the run is in `ask` mode. Plain output on a
   terminal now waits for your answer; `< /dev/null` keeps the refusal.
+- `/quit` does not wait for a `/trace` that is still being written. That report is
+  dropped; one that was written stays.
 - `xfx ask --json` writes `assistant_restarted` when an answer was cut and starts
   over. Its `discarded` is the text to drop. `final` holds only the whole answer.
 - A turn has no step limit unless `max_agent_steps` or `XFX_MAX_AGENT_STEPS`

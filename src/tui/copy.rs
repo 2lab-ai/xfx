@@ -52,8 +52,7 @@ pub(crate) const GRACE: Duration = Duration::from_secs(1);
 /// Each piece of work is handed a [`Stop`] of its own. Dropping this waits up
 /// to [`GRACE`] for every thread still running, then stops what is left -- a
 /// tool still running is killed, one not started is never started -- and
-/// joins every thread. What a thread does besides waiting on a tool (a
-/// report's write, `super::trace`) is not stopped: it is joined whole.
+/// joins every thread. A `/trace` is not waited for: [`Self::leave`] ends it.
 #[derive(Debug, Default)]
 pub(crate) struct Errands {
     running: Mutex<Vec<(JoinHandle<()>, Stop)>>,
@@ -79,6 +78,20 @@ impl Errands {
 
     fn lock(&self) -> MutexGuard<'_, Vec<(JoinHandle<()>, Stop)>> {
         self.running.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The end of work a session does not wait for: all of it is given up at
+    /// once, has `wait` to put away what it began, and is left behind when it
+    /// has not -- a write that hangs cannot be stopped.
+    pub(crate) fn leave(&self, wait: Duration) {
+        let running = std::mem::take(&mut *self.lock());
+        for (_, stop) in &running {
+            stop.stop();
+        }
+        let began = Instant::now();
+        while running.iter().any(|(thread, _)| !thread.is_finished()) && began.elapsed() < wait {
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// The end of every thread started so far: each still running is waited
@@ -325,6 +338,23 @@ mod tests {
         assert!(!FakeTool::alive(pid), "the tool outlived the session");
         tool.open();
         assert_eq!(tool.copied(), None, "a copy given up landed");
+    }
+
+    #[test]
+    fn work_that_is_left_is_given_up_and_not_waited_for() {
+        // No clock decides this: the work goes on only once `leave` has
+        // returned, so an end that waited for it would never come back.
+        let errands = Errands::default();
+        let (go, gone) = mpsc::channel::<()>();
+        let (tell, told) = mpsc::channel();
+        assert!(errands.spawn("xfx-test", move |stop| {
+            let _ = gone.recv();
+            let _ = tell.send(stop.stopped());
+        }));
+        errands.leave(Duration::from_millis(20));
+        drop(errands);
+        go.send(()).expect("the work is still there");
+        assert_eq!(told.recv_timeout(LOADED), Ok(true));
     }
 
     #[test]

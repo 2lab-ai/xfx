@@ -27,6 +27,14 @@
 //! else's to report*, and the hook stays silent. Every other thread's panic is
 //! reported exactly as it always was -- including the deliberate one the
 //! restoration matrix takes on a thread that owns nothing.
+//!
+//! # And it **records** every one of them
+//!
+//! The hook it installs over is `crate::crash`'s, which prints the report,
+//! writes the record and says where that is. That is the order the terminal's
+//! owner needs, after the restore. On any other thread the record is written
+//! here, and the line that names it waits until the terminal has been given
+//! back (`super::run_blocking`).
 
 use std::cell::Cell;
 
@@ -87,8 +95,11 @@ pub(crate) fn install_hook() {
             // by definition not the planned exit.
             term::restore_pair();
             previous(info);
+            // The record may be another thread's, from before this.
+            crate::crash::say();
             return;
         }
+        crate::crash::record(info);
         // A thread that owns nothing restores nothing -- and writes nothing
         // either, when its panic is already on its way to the UI as data. The
         // terminal is still raw and its owner is still painting; a report

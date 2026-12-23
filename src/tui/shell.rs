@@ -16352,6 +16352,10 @@ impl CommandHandlers for Shell {
         // so records of one moment keep their order.
         network.extend(self.work.title_calls());
         network.sort_by_key(|entry| entry.at_ms);
+        #[cfg(feature = "fault-injection")]
+        if super::fault::injected(super::fault::Fault::QuotingPanic) {
+            panic!("the screen came apart over {timeline:?} {status:?}");
+        }
         let job = Job {
             status,
             facts,
