@@ -20,6 +20,7 @@ pub mod mcp;
 pub mod mutate;
 pub mod question;
 pub mod read;
+pub mod row;
 pub mod short_command;
 pub mod skill;
 pub mod spec;

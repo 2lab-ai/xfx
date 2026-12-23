@@ -967,7 +967,8 @@ impl Transcript {
         redraws: Vec<Option<Redraw>>,
         painted: Mode,
     ) -> bool {
-        if rows.is_empty() {
+        // One with nothing left in it gives back every row it has.
+        if rows.is_empty() && !self.block_open {
             return false;
         }
         if self.open && !self.block_open {
@@ -976,7 +977,7 @@ impl Transcript {
         // The document ends as the block's last row does: a tool group's is
         // the blank row it ends on, so a notice written under it does not
         // grow a second one ([`Self::ends_blank`]).
-        self.blank = rows.last().is_some_and(String::is_empty);
+        self.blank = rows.last().is_none_or(String::is_empty);
         // **The block it replaces, when that one has not landed yet.** A block
         // at the back of the queue is this same open block as it stood before
         // -- every other write closes the block first ([`Self::queue_end_line`])

@@ -413,6 +413,12 @@ impl Palette {
         self.paint(STATUSLINE)
     }
 
+    /// The mark of a call that did what it was asked, in the full transcript
+    /// (`system_notice_text_style`).
+    pub(crate) fn succeeded(&self) -> &'static str {
+        self.paint(NOTICE)
+    }
+
     /// Secondary text: the welcome line's version, a turn's summary.
     pub(crate) fn dim(&self) -> &'static str {
         self.paint(DIM)

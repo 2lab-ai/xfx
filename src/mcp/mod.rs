@@ -51,6 +51,7 @@ pub mod names;
 pub mod runtime;
 pub mod transport;
 pub mod wire;
+pub mod words;
 
 #[cfg(test)]
 mod tests;

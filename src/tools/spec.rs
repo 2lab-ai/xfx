@@ -221,6 +221,23 @@ impl ToolInput {
         }
     }
 
+    /// What the call's row says besides [`Self::target`].
+    pub fn about(&self) -> super::row::About {
+        use super::row::About;
+        let folder = |path: &Option<String>| path.clone().map_or(About::Nothing, About::Folder);
+        match self {
+            Self::ReadFile(input) => About::Lines {
+                first: Some(input.start_line as u64).filter(|first| *first > 1),
+                count: input.line_count.map(|count| count as u64),
+            },
+            Self::GlobFiles(input) => folder(&input.path),
+            Self::GrepFiles(input) => folder(&input.path),
+            Self::Terminal(input) => About::command(&input.command),
+            Self::McpSelectTool(input) => About::Mcp(crate::mcp::words::guessed(&input.name, None)),
+            _ => About::Nothing,
+        }
+    }
+
     /// The verbs this call's row is shown with, when they are not its tool's:
     /// a `skill` call that reads a resource other than `SKILL.md` is
     /// `Reading skill resource`, as upstream's per-call presentation says
@@ -298,6 +315,8 @@ pub struct Shown {
     /// The call's own argument ([`ToolInput::target`]), or `None` when it had
     /// none or did not decode.
     pub target: Option<String>,
+    /// What else its row says ([`ToolInput::about`]).
+    pub about: super::row::About,
 }
 
 /// How a call ended, for the person watching it -- beside [`ToolResult::ok`],
@@ -481,6 +500,10 @@ pub struct ToolResult {
     /// result travels by value through every refusal path, and almost none
     /// carries an image.
     pub image: Option<Box<crate::image::ToolImage>>,
+    /// The file it read or changed, as it was resolved: what the call's row
+    /// links to. Never the path the model named, which a symlink can make
+    /// another file. Boxed for the reason [`Self::change`] is.
+    pub file: Option<Box<std::path::Path>>,
 }
 
 /// What follows the tool's name in every refusal ([`ToolResult::refused`]).
@@ -510,6 +533,7 @@ impl ToolResult {
             change: None,
             presented: None,
             image: None,
+            file: None,
         }
     }
 
@@ -553,7 +577,14 @@ impl ToolResult {
             change: None,
             presented: None,
             image: None,
+            file: None,
         }
+    }
+
+    /// The same result, of a call that read or changed `file`.
+    pub fn of_file(mut self, file: &std::path::Path) -> Self {
+        self.file = Some(file.into());
+        self
     }
 
     /// The same result, showing the person watching `presented` instead of
@@ -1319,6 +1350,7 @@ impl ToolSpec {
                 .as_ref()
                 .and_then(ToolInput::presentation)
                 .unwrap_or(self.presentation),
+            about: decoded.as_ref().map(ToolInput::about).unwrap_or_default(),
             target: decoded.and_then(|decoded| decoded.target().map(str::to_string)),
         }
     }

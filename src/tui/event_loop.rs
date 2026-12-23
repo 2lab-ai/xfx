@@ -2423,6 +2423,21 @@ fn commit_document(
         }
     }
     shell.document_landed(document);
+    // A row above that has more to say now that its turn is over. After the
+    // appends, which may be what puts it on the screen; under the rules of the
+    // collapse above.
+    if let Some((from, to)) = shell.owes_reword() {
+        match band.reword_row(out, &from, &to, shell.palette().mode, &geometry) {
+            Ok(true) => shell.reworded(),
+            Ok(false) => {}
+            Err(emit) => {
+                return match disposed(emit, failures, now) {
+                    Some(fatal) => Err(fatal),
+                    None => Ok(false),
+                }
+            }
+        }
+    }
     // **A scroll is a reason for a frame.** The rows that just landed moved the
     // band's own out from under the coordinates the last frame put them at, so
     // the band is a row above where it belongs until one repaints it. Nothing
@@ -4498,6 +4513,7 @@ mod tests {
                 detail: String::new(),
                 outcome: crate::tools::Outcome::Finished,
                 changes: None,
+                file: None,
             },
         ]
     }
@@ -6520,6 +6536,7 @@ mod tests {
                         detail: String::new(),
                         outcome: crate::tools::Outcome::Finished,
                         changes: None,
+                        file: None,
                     },
                 ] {
                     shell.apply(event.made_inert());
@@ -6594,6 +6611,7 @@ mod tests {
                     detail: String::new(),
                     outcome: crate::tools::Outcome::Finished,
                     changes: None,
+                    file: None,
                 }
                 .made_inert(),
             );
@@ -6639,6 +6657,7 @@ mod tests {
             detail: String::new(),
             outcome: crate::tools::Outcome::Exited(0),
             changes: None,
+            file: None,
         });
         shell.apply(UiEvent::Delta("Done with it.\n".to_string()));
         shell.apply(UiEvent::TurnEnded { failure: None });
@@ -6780,6 +6799,7 @@ mod tests {
             detail: String::new(),
             outcome: crate::tools::Outcome::Exited(0),
             changes: None,
+            file: None,
         });
         let settled = tick(&mut shell, &mut band, &mut out, &mut failures, now);
         assert_eq!(fg_of(&settled, "\u{2514} Ran "), Some(245), "{settled:?}");
@@ -6984,6 +7004,7 @@ mod tests {
             detail: String::new(),
             outcome: crate::tools::Outcome::Exited(0),
             changes: None,
+            file: None,
         });
     }
 
@@ -12361,6 +12382,7 @@ mod tests {
                 detail: String::new(),
                 outcome: crate::tools::Outcome::Finished,
                 changes: None,
+                file: None,
             })
             .expect("the channel has room");
         events
@@ -15761,6 +15783,7 @@ mod tests {
             detail: "echo boom (exit 0)".into(),
             outcome: crate::tools::Outcome::Exited(0),
             changes: None,
+            file: None,
         });
         shell.apply(UiEvent::ToolDetail {
             call_id: "c".into(),
@@ -17770,6 +17793,7 @@ mod tests {
                     detail: String::new(),
                     outcome: crate::tools::Outcome::Finished,
                     changes: None,
+                    file: None,
                 },
             ] {
                 events.try_send(event).expect("room");
@@ -18391,6 +18415,7 @@ mod tests {
             detail: String::new(),
             outcome: crate::tools::Outcome::Exited(0),
             changes: None,
+            file: None,
         });
     }
 
@@ -19060,6 +19085,7 @@ mod tests {
                 detail: String::new(),
                 outcome: crate::tools::Outcome::Finished,
                 changes: None,
+                file: None,
             };
             tick(&mut shell, &mut band, &mut out, &mut failures, now);
             shell.route_bytes(b"go\r");

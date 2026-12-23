@@ -58,8 +58,11 @@ const MARKER: char = '\u{2022}';
 /// beside it does not step left and right twice a second.
 const DARK: char = ' ';
 
-/// What the row says before the model has written anything (`TurnPhase`,
-/// `activity_status.zig:105-111`).
+/// What the row says until the model does anything (`TurnPhase`,
+/// `activity_status.zig`, v0.0.21).
+const WORKING: &str = "Working";
+
+/// What it says once the model reasons.
 const THINKING: &str = "Thinking";
 
 /// What it says once the answer is streaming.
@@ -82,7 +85,9 @@ const RUNNING: &str = "Running";
 pub(crate) enum Work {
     /// Nothing. There is no row.
     Idle,
-    /// The model has the turn and has written nothing yet.
+    /// The model has the turn and has sent nothing yet.
+    Working,
+    /// The model reasons.
     Thinking,
     /// The model is writing its answer.
     Generating,
@@ -218,6 +223,7 @@ impl Activity {
     ) -> Option<String> {
         let label = match &self.work {
             Work::Idle => return None,
+            Work::Working => WORKING,
             Work::Thinking => THINKING,
             Work::Generating => GENERATING,
             Work::Tool { .. } => RUNNING,

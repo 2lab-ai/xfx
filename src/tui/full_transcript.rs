@@ -1716,21 +1716,14 @@ impl FullTranscript {
     }
 
     /// A call's row settled.
-    pub(crate) fn tool_finished(
-        &mut self,
-        id: &str,
-        ok: bool,
-        detail: &str,
-        outcome: Outcome,
-        changes: Option<LineChanges>,
-    ) {
+    pub(crate) fn tool_finished(&mut self, id: &str, finished: &super::toolgroup::Finished) {
         self.change_call(id, |call| {
             if call.state == State::Running {
                 call.state = State::Finished {
-                    ok,
-                    detail: detail.to_string(),
-                    outcome,
-                    changes,
+                    ok: finished.ok,
+                    detail: finished.reason.clone().unwrap_or_default(),
+                    outcome: finished.outcome,
+                    changes: finished.changes,
                 };
             }
         });
@@ -2239,7 +2232,16 @@ impl FullTranscript {
                 changes,
             } = &member.state
             {
-                built.finish(&member.id, *ok, detail, *outcome, *changes);
+                built.finish(
+                    &member.id,
+                    super::toolgroup::Finished {
+                        ok: *ok,
+                        outcome: *outcome,
+                        changes: *changes,
+                        reason: Some(detail.clone()).filter(|reason| !reason.is_empty()),
+                        file: None,
+                    },
+                );
             }
         }
         if members
@@ -2333,14 +2335,11 @@ impl FullTranscript {
         wrapped
     }
 
-    /// A call's rows: its group's header when it is the group's first, its own
-    /// row as the group draws it, then what it was called with, what it
+    /// A call's rows: its own line as the group words it, then what it was called with, what it
     /// returned and the change it made -- the change in place of its
     /// arguments, which only say what the change was asked to be.
     ///
-    /// Nothing at all for a call the group draws no row for -- a question,
-    /// and a file change still waiting on its approval -- as upstream draws
-    /// none (`toolgroup`'s `Call::visible`).
+    /// Nothing at all for a question, which the group draws no row for.
     fn tool_rows(&self, call: &Call, cols: u16, palette: Palette) -> Rows {
         let members: Vec<&Call> = self
             .entries
@@ -2356,15 +2355,11 @@ impl FullTranscript {
         };
         let block = self.group_block(call.group, &members, palette);
         let mut rows = Rows::default();
-        // Each row wrapped under its rail rather than cut at the edge
-        // (`materializeExpandedOverride`, `tool_group_projection.zig:
-        // 1061-1092@481104fd`).
-        if position == 0 {
-            if let Some(header) = block.first() {
-                rows.extend(tool_status::expanded_rows(header, cols));
-            }
-        }
-        let (heading, heading_fits) = self.heading(call, &block, 1 + position, cols);
+        // Wrapped rather than cut at the edge (`materializeExpandedOverride`,
+        // `tool_group_projection.zig:1061-1092@481104fd`). No header over the
+        // group's first: its calls are all here, and it would only repeat
+        // them (v0.0.21).
+        let (heading, heading_fits) = self.heading(call, &block, position, cols);
         rows.run(Run::Shared(heading));
         // An argument the heading already shows has no row of its own -- but
         // only one in the heading's first line, all the heading shows of a
@@ -2378,7 +2373,7 @@ impl FullTranscript {
             && call.change.is_none()
             && call.arguments.iter().any(|argument| argument.text))
         .then(|| {
-            let plain = unpainted(block.get(1 + position).map_or("", String::as_str));
+            let plain = unpainted(block.get(position).map_or("", String::as_str));
             plain
                 .split(['\n', '\r'])
                 .next()
@@ -2469,13 +2464,9 @@ impl Call {
 
     /// Whether the transcript's group draws a row for this call
     /// (`super::toolgroup`'s `ToolGroup::start` and `Call::visible`): not for
-    /// a question, which is never part of a group, and not for a file change
-    /// while it runs -- its row starts once the change is settled.
+    /// a question, which is never part of a group.
     fn visible(&self) -> bool {
-        let activity = self.shown.presentation.activity;
-        activity != Activity::Ask
-            && !(matches!(activity, Activity::Write | Activity::Edit)
-                && self.state == State::Running)
+        self.shown.presentation.activity != Activity::Ask
     }
 }
 
@@ -3327,6 +3318,21 @@ mod tests {
         FullTranscript::with_clock(fixed)
     }
 
+    fn finished(
+        ok: bool,
+        reason: &str,
+        outcome: Outcome,
+        changes: Option<LineChanges>,
+    ) -> super::super::toolgroup::Finished {
+        super::super::toolgroup::Finished {
+            ok,
+            outcome,
+            changes,
+            reason: Some(reason.to_string()).filter(|reason| !reason.is_empty()),
+            file: None,
+        }
+    }
+
     #[test]
     fn an_arguments_rows_are_held_at_their_count() {
         // GRID-ROW-COST, item 5: Ctrl-O keeps an argument's rows for as long
@@ -3533,7 +3539,7 @@ mod tests {
                 status: Some("exit code 3".into()),
             },
         });
-        record.tool_finished("c1", true, "", Outcome::Exited(3), None);
+        record.tool_finished("c1", &finished(true, "", Outcome::Exited(3), None));
         let rows = record.rows(120, 40, DARK, "");
         assert_eq!(
             rows[0],
@@ -3550,7 +3556,7 @@ mod tests {
         // screen's is the default foreground with the shell's words in 252.
         let mut record = record();
         record.tool_started("c", &command("echo boom; exit 3"));
-        record.tool_finished("c", true, "", Outcome::Exited(3), None);
+        record.tool_finished("c", &finished(true, "", Outcome::Exited(3), None));
         let rows = record.rows(120, 40, DARK, "");
         assert_eq!(
             rows[1],
@@ -3569,10 +3575,12 @@ mod tests {
         record.tool_started("c2", &read("missing.txt"));
         record.tool_finished(
             "c2",
-            false,
-            "Path not found: missing.txt",
-            Outcome::Finished,
-            None,
+            &finished(
+                false,
+                "Path not found: missing.txt",
+                Outcome::Finished,
+                None,
+            ),
         );
         record.observe(&UiEvent::ToolDetail {
             call_id: "c2".into(),
@@ -3586,7 +3594,7 @@ mod tests {
                 status: Some("exit code 3".into()),
             },
         });
-        record.tool_finished("c3", true, "", Outcome::Exited(3), None);
+        record.tool_finished("c3", &finished(true, "", Outcome::Exited(3), None));
         record.tool_started("c4", &read("a.txt"));
         record.observe(&UiEvent::ToolDetail {
             call_id: "c4".into(),
@@ -3595,7 +3603,7 @@ mod tests {
                 "<path>a.txt</path>\n<content>\n1\talpha line 1\n2\talpha line 2\n</content>",
             ),
         });
-        record.tool_finished("c4", true, "", Outcome::Finished, None);
+        record.tool_finished("c4", &finished(true, "", Outcome::Finished, None));
         let rows = screen(&record);
         assert_eq!(
             &rows[..17],
@@ -3636,7 +3644,7 @@ mod tests {
             detail: Detail::Arguments(arguments("edit_file", &input)),
         });
         record.tool_started("e1", &crate::tools::mutate::EDIT_FILE.shown(&input));
-        record.tool_finished("e1", false, "declined", Outcome::Denied, None);
+        record.tool_finished("e1", &finished(false, "declined", Outcome::Denied, None));
         let rows = screen(&record);
         assert_eq!(
             &rows[1..6],
@@ -3658,7 +3666,7 @@ mod tests {
             detail: Detail::Arguments(arguments("terminal", &input)),
         });
         record.tool_started("t", &command("ls"));
-        record.tool_finished("t", true, "", Outcome::Exited(0), None);
+        record.tool_finished("t", &finished(true, "", Outcome::Exited(0), None));
         let rows = screen(&record);
         assert_eq!(rows[2], "\u{2514} Ran ls");
         assert_eq!(rows[3], "");
@@ -3677,7 +3685,7 @@ mod tests {
             detail: Detail::Arguments(arguments("terminal", &input)),
         });
         record.tool_started("t", &command("ls"));
-        record.tool_finished("t", true, "", Outcome::Exited(0), None);
+        record.tool_finished("t", &finished(true, "", Outcome::Exited(0), None));
         let rows = screen(&record);
         assert_eq!(&rows[2..5], ["\u{2514} Ran ls", "\u{2502}  cwd: sub", ""]);
     }
@@ -3703,7 +3711,7 @@ mod tests {
             call_id: "r".into(),
             detail: result("read_file", &text),
         });
-        record.tool_finished("r", false, "", Outcome::Finished, None);
+        record.tool_finished("r", &finished(false, "", Outcome::Finished, None));
         let rows = screen(&record);
         let at = rows
             .iter()
@@ -3736,7 +3744,7 @@ mod tests {
             detail: Detail::Arguments(arguments("write_file", &input)),
         });
         record.tool_started("w", &crate::tools::mutate::WRITE_FILE.shown(&input));
-        record.tool_finished("w", false, "declined", Outcome::Denied, None);
+        record.tool_finished("w", &finished(false, "declined", Outcome::Denied, None));
         let pattern = json!({"pattern": "**/*.rs"});
         record.observe(&UiEvent::ToolDetail {
             call_id: "g".into(),
@@ -3750,7 +3758,7 @@ mod tests {
                 "[glob] 1 matches for **/*.rs\n\n - src/main.rs\n",
             ),
         });
-        record.tool_finished("g", true, "", Outcome::Finished, None);
+        record.tool_finished("g", &finished(true, "", Outcome::Finished, None));
         let rows = screen(&record);
         let denied = rows
             .iter()
@@ -3798,13 +3806,15 @@ mod tests {
         record.tool_started("w", &crate::tools::mutate::WRITE_FILE.shown(&input));
         record.tool_finished(
             "w",
-            true,
-            "",
-            Outcome::Finished,
-            Some(LineChanges {
-                added: 1,
-                removed: 0,
-            }),
+            &finished(
+                true,
+                "",
+                Outcome::Finished,
+                Some(LineChanges {
+                    added: 1,
+                    removed: 0,
+                }),
+            ),
         );
         record.observe(&UiEvent::ToolDetail {
             call_id: "w".into(),
@@ -4512,13 +4522,15 @@ mod tests {
         record.tool_started("e", &shown);
         record.tool_finished(
             "e",
-            true,
-            "",
-            Outcome::Finished,
-            Some(LineChanges {
-                added: 1,
-                removed: 1,
-            }),
+            &finished(
+                true,
+                "",
+                Outcome::Finished,
+                Some(LineChanges {
+                    added: 1,
+                    removed: 1,
+                }),
+            ),
         );
         let made = plain(&record.rows(120, 40, DARK, ""));
         assert!(
@@ -4533,7 +4545,7 @@ mod tests {
             detail: Detail::Arguments(arguments("edit_file", &input)),
         });
         refused.tool_started("e", &shown);
-        refused.tool_finished("e", false, "denied", Outcome::Denied, None);
+        refused.tool_finished("e", &finished(false, "denied", Outcome::Denied, None));
         let refused = plain(&refused.rows(120, 40, DARK, ""));
         assert!(
             refused.iter().any(|row| row.contains("new_string: b")),
@@ -4555,7 +4567,7 @@ mod tests {
                 call_id: "e".into(),
                 detail: Detail::Result("the tool's sentence".into()),
             });
-            record.tool_finished("e", ok, "the tool's sentence", outcome, None);
+            record.tool_finished("e", &finished(ok, "the tool's sentence", outcome, None));
             screen(&record)
                 .iter()
                 .any(|row| row == "\u{2502}  the tool's sentence")
@@ -4574,7 +4586,7 @@ mod tests {
         let mut record = record();
         record.tool_started("w", &crate::tools::mutate::WRITE_FILE.shown(&input));
         assert!(screen(&record)[..36].iter().all(String::is_empty));
-        record.tool_finished("w", false, "no", Outcome::Denied, None);
+        record.tool_finished("w", &finished(false, "no", Outcome::Denied, None));
         assert_eq!(screen(&record)[2], "\u{2514} Denied file");
     }
 
@@ -5427,13 +5439,15 @@ mod tests {
             record.tool_started("e", &crate::tools::mutate::EDIT_FILE.shown(&input));
             record.tool_finished(
                 "e",
-                true,
-                "",
-                Outcome::Finished,
-                Some(LineChanges {
-                    added: 1,
-                    removed: 1,
-                }),
+                &finished(
+                    true,
+                    "",
+                    Outcome::Finished,
+                    Some(LineChanges {
+                        added: 1,
+                        removed: 1,
+                    }),
+                ),
             );
             record.replay(false);
             plain(&record.rows(120, 40, DARK, ""))
@@ -5517,7 +5531,7 @@ mod tests {
         record.stamp_with(Some(1_790_899_200_000));
         record.prompt("read it");
         record.tool_started("c", &read("a.txt"));
-        record.tool_finished("c", true, "", Outcome::Finished, None);
+        record.tool_finished("c", &finished(true, "", Outcome::Finished, None));
         record.stamp_with(Some(1_790_899_201_000));
         record.answer("done\n");
         record.stamp_with(None);
@@ -5988,7 +6002,7 @@ mod tests {
             "<command>x</command>\n<cwd>.</cwd>\n<exit_code>0</exit_code>\n<stdout>\n{file}</stdout>\n<stderr>\n</stderr>\n"
         );
         detail(&mut record, "c", result("terminal", &framed));
-        record.tool_finished("c", true, "", Outcome::Exited(0), None);
+        record.tool_finished("c", &finished(true, "", Outcome::Exited(0), None));
         let input = json!({"path": "safe.txt"});
         record.tool_started("r", &read("safe.txt"));
         detail(
@@ -5998,7 +6012,7 @@ mod tests {
         );
         let read = "<path>safe.txt</path>\n<content>\n1\ta\u{202e}b\u{200b}c\u{feff}d\u{1b}[2Je\u{9b}f\tg\u{61c}h\u{2067}i\r\n2\tover\rX\n</content>";
         detail(&mut record, "r", result("read_file", read));
-        record.tool_finished("r", true, "", Outcome::Finished, None);
+        record.tool_finished("r", &finished(true, "", Outcome::Finished, None));
         record
     }
 
@@ -6381,7 +6395,7 @@ mod tests {
                 status: Some("exit code 1".into()),
             },
         });
-        record.tool_finished("c", true, "", Outcome::Exited(1), None);
+        record.tool_finished("c", &finished(true, "", Outcome::Exited(1), None));
         record.notice(&Notice::error("system", "z".repeat(200)));
         record.open();
         for cols in [10u16, 24, 80, 120] {
@@ -6454,7 +6468,7 @@ mod tests {
         let heading = |shown: Shown| -> String {
             let mut record = record();
             record.tool_started("c", &shown);
-            record.tool_finished("c", true, "", Outcome::Finished, None);
+            record.tool_finished("c", &finished(true, "", Outcome::Finished, None));
             let rows = plain(&record.rows(120, 20_000, DARK, ""));
             let at = rows
                 .iter()
@@ -6524,7 +6538,7 @@ mod tests {
         let mut record = record();
         for (id, text) in [("c1", first), ("c2", last)] {
             record.tool_started(id, &command(text));
-            record.tool_finished(id, true, "", Outcome::Exited(0), None);
+            record.tool_finished(id, &finished(true, "", Outcome::Exited(0), None));
         }
         let painted = record.rows(24, 40, DARK, "");
         let rows = record_at(&record, 24);
@@ -6607,9 +6621,9 @@ mod tests {
         // (`tool_group_projection.zig:2133-2162@481104fd`), at 16 columns.
         let mut record = record();
         record.tool_started("r", &read("a.zig"));
-        record.tool_finished("r", true, "", Outcome::Finished, None);
+        record.tool_finished("r", &finished(true, "", Outcome::Finished, None));
         record.tool_started("c", &command("zig build"));
-        record.tool_finished("c", true, "", Outcome::Exited(1), None);
+        record.tool_finished("c", &finished(true, "", Outcome::Exited(1), None));
         let rows = record_at(&record, 16);
         let header = rows
             .iter()
@@ -6637,7 +6651,7 @@ mod tests {
         let mut record = record();
         with_arguments(&mut record, "c", "terminal", &input);
         record.tool_started("c", &command(text));
-        record.tool_finished("c", true, "", Outcome::Exited(0), None);
+        record.tool_finished("c", &finished(true, "", Outcome::Exited(0), None));
         let rows = record_at(&record, 24).concat();
         assert!(rows.contains("FULL_ARGUMENT_TAIL"));
         assert!(!rows.contains('\u{2026}'));
@@ -6666,7 +6680,7 @@ mod tests {
         let mut record = record();
         with_arguments(&mut record, "c", "terminal", &input);
         record.tool_started("c", &command(launch));
-        record.tool_finished("c", true, "", Outcome::Exited(0), None);
+        record.tool_finished("c", &finished(true, "", Outcome::Exited(0), None));
         let rows = screen_at(&record, 80).concat();
         assert!(rows.contains("Ran cd . && python3"), "{rows}");
         assert!(rows.contains("chars: y"), "{rows}");
@@ -6675,7 +6689,7 @@ mod tests {
         let mut record = self::record();
         with_arguments(&mut record, "c", "terminal", &input);
         record.tool_started("c", &command("ls"));
-        record.tool_finished("c", true, "", Outcome::Exited(0), None);
+        record.tool_finished("c", &finished(true, "", Outcome::Exited(0), None));
         assert!(
             screen_at(&record, 80)
                 .iter()
@@ -6724,7 +6738,7 @@ mod tests {
                 call_id: id.clone(),
                 detail: Detail::Result(lines),
             });
-            record.tool_finished(&id, true, "", Outcome::Finished, None);
+            record.tool_finished(&id, &finished(true, "", Outcome::Finished, None));
         }
         let words: Vec<String> = (0..24).map(|n| format!("w{n:02}")).collect();
         let long = format!("sleep 9; echo  {} zz", words.join(" "));
@@ -6746,7 +6760,7 @@ mod tests {
             "network",
             "provider: gateway \u{b7} model: fake/model-a \u{b7} 14ms\nfinish: tool_calls\ntokens: 1200 in \u{b7} 40 out",
         ));
-        record.tool_finished("c", true, "", Outcome::Exited(0), None);
+        record.tool_finished("c", &finished(true, "", Outcome::Exited(0), None));
         record.answer("Done reading.");
         record.turn_over();
     }
@@ -6885,7 +6899,7 @@ mod tests {
         let before = page_now(&record);
         assert_eq!(before[0], "", "{before:#?}");
         assert!(before[1].ends_with("\u{b7} Usage"), "{before:#?}");
-        record.tool_finished("w", true, "", Outcome::Finished, None);
+        record.tool_finished("w", &finished(true, "", Outcome::Finished, None));
         let after = page_now(&record);
         let rows = plain(&record.all_rows(120, DARK));
         assert_eq!(after, rows[under..under + 36], "{after:#?}");
@@ -6960,7 +6974,7 @@ mod tests {
         });
         let before = page_now(&record);
         assert!(before[0].ends_with("\u{b7} Prompt"), "{before:#?}");
-        record.tool_finished("w", true, "", Outcome::Finished, None);
+        record.tool_finished("w", &finished(true, "", Outcome::Finished, None));
         let after = page_now(&record);
         let rows = plain(&record.all_rows(120, DARK));
         let prompt = rows
@@ -7017,7 +7031,7 @@ mod tests {
         let before = page_now(&record);
         assert_eq!(before, tail(&record));
         assert_eq!(before[35], "\u{2503} go", "{before:#?}");
-        record.tool_finished("w", true, "", Outcome::Finished, None);
+        record.tool_finished("w", &finished(true, "", Outcome::Finished, None));
         let after = page_now(&record);
         assert_eq!(after, tail(&record));
         assert_ne!(after, before);
@@ -7093,10 +7107,10 @@ mod tests {
                 detail: Detail::Arguments(arguments(tool, input)).made_inert(),
             });
         }
-        record.tool_finished("c", true, "", Outcome::Exited(0), None);
-        record.tool_finished("g", true, "", Outcome::Finished, None);
+        record.tool_finished("c", &finished(true, "", Outcome::Exited(0), None));
+        record.tool_finished("g", &finished(true, "", Outcome::Finished, None));
         let reason = format!("Path not found: {path}");
-        record.tool_finished("r", false, &reason, Outcome::Finished, None);
+        record.tool_finished("r", &finished(false, &reason, Outcome::Finished, None));
         record
     }
 
@@ -7190,7 +7204,7 @@ mod tests {
                 call_id: "c".into(),
                 detail: Detail::Arguments(arguments(tool, &input)).made_inert(),
             });
-            record.tool_finished("c", true, "", Outcome::Exited(0), None);
+            record.tool_finished("c", &finished(true, "", Outcome::Exited(0), None));
             let rows = screen_at(&record, 120);
             let arguments: Vec<&String> = rows
                 .iter()
@@ -7218,7 +7232,7 @@ mod tests {
                 "terminal",
                 &json!({"action": "exec", "command": text}),
             );
-            record.tool_finished("c", true, "", Outcome::Exited(0), None);
+            record.tool_finished("c", &finished(true, "", Outcome::Exited(0), None));
             let rows = screen_at(&record, 200);
             assert!(
                 rows.contains(&format!("\u{2514} Ran {text}")),
@@ -7243,7 +7257,7 @@ mod tests {
         let mut record = record();
         record.tool_started("c", &command(&text));
         with_arguments(&mut record, "c", "terminal", &input);
-        record.tool_finished("c", true, "", Outcome::Exited(0), None);
+        record.tool_finished("c", &finished(true, "", Outcome::Exited(0), None));
         // The whole record: the `command:` row is 14 400 rows of its own.
         let rows = plain(&record.rows(120, 20_000, DARK, ""));
         assert!(
@@ -7268,11 +7282,11 @@ mod tests {
             &read::GLOB_FILES.shown(&json!({ "pattern": "x".repeat(4000) })),
         );
         record.tool_started("ls", &command("ls -la src"));
-        record.tool_finished("ls", true, "", Outcome::Finished, None);
+        record.tool_finished("ls", &finished(true, "", Outcome::Finished, None));
         for index in 0..4 {
             let id = format!("r{index}");
             record.tool_started(&id, &read("a.txt"));
-            record.tool_finished(&id, true, "", Outcome::Finished, None);
+            record.tool_finished(&id, &finished(true, "", Outcome::Finished, None));
         }
         let _ = record.measure(120, DARK);
         assert_eq!(record.built.get(), (1, 6), "the first layout");
@@ -7313,11 +7327,11 @@ mod tests {
         let input = json!({ "pattern": pattern });
         record.tool_started("big", &read::GLOB_FILES.shown(&input));
         given(record, "big", "glob_files", &input);
-        record.tool_finished("big", true, "", Outcome::Finished, None);
+        record.tool_finished("big", &finished(true, "", Outcome::Finished, None));
         let input = json!({"action": "exec", "command": "ls -la src", "cwd": "sub"});
         record.tool_started("ls", &command("ls -la src"));
         given(record, "ls", "terminal", &input);
-        record.tool_finished("ls", true, "", Outcome::Exited(0), None);
+        record.tool_finished("ls", &finished(true, "", Outcome::Exited(0), None));
         for index in 0..4 {
             let id = format!("r{index}");
             let note = if index == 2 {
@@ -7328,7 +7342,7 @@ mod tests {
             let input = json!({"path": "a.txt", "note": note});
             record.tool_started(&id, &read("a.txt"));
             given(record, &id, "read_file", &input);
-            record.tool_finished(&id, true, "", Outcome::Finished, None);
+            record.tool_finished(&id, &finished(true, "", Outcome::Finished, None));
         }
         if late {
             let input = json!({"path": "b.txt", "note": "late"});

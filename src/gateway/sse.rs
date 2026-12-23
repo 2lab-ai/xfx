@@ -430,7 +430,7 @@ impl SseReader {
                 on_reasoning_delta(event, deltas);
                 Ok(())
             }
-            "tool-call" => self.on_tool_call(event),
+            "tool-call" => self.on_tool_call(event, deltas),
             "error" => {
                 self.on_failure(event);
                 Ok(())
@@ -494,11 +494,16 @@ impl SseReader {
         if let Some(record) = self.streamed.iter_mut().find(|record| record.id == id) {
             record.arguments.push_str(delta);
             deltas.tool_input_delta(delta);
+            deltas.tool_input(&record.id, &record.name, &record.arguments);
         }
         Ok(())
     }
 
-    fn on_tool_call(&mut self, event: &Map<String, Value>) -> Result<(), SseError> {
+    fn on_tool_call(
+        &mut self,
+        event: &Map<String, Value>,
+        deltas: &mut dyn DeltaSink,
+    ) -> Result<(), SseError> {
         let Some(call_id) = string_field(event, "toolCallId") else {
             return Err(SseError::InvalidToolCall {
                 detail: "the tool call has no `toolCallId`".to_string(),
@@ -547,6 +552,7 @@ impl SseReader {
             },
         };
 
+        deltas.tool_call(call_id, &name, &input);
         self.tool_calls.push(ToolCall {
             id: call_id.to_string(),
             name,

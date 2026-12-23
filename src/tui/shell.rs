@@ -130,8 +130,8 @@ use super::settings::{self, Setting, SettingsAction, SettingsMenu};
 use super::skills_menu::{self, Origin as SkillsOrigin, SkillsMenu};
 use super::sound::Sound;
 use super::statusline::{self, MenuAction as StatuslineAction};
-use super::theme::{DocumentRow, Mode, Palette, CANCELLED_MARK};
-use super::toolgroup::ToolGroup;
+use super::theme::{DocumentRow, Mode, Palette, Redraw, CANCELLED_MARK};
+use super::toolgroup::{Finished, Recap, ToolGroup};
 use super::trace::{Job, Traces};
 use super::transcript::{Append, Gutter, Landed, Role, Transcript};
 use super::usage_menu::{MenuAction as UsageAction, Screen as UsageScreen};
@@ -148,7 +148,7 @@ use crate::provider::model::model_id_problem;
 use crate::provider::model::{resolve_in_order, CatalogEntry, CatalogRetry};
 use crate::provider::ProviderId;
 use crate::session::store::title_of;
-use crate::tools::{LineChanges, Outcome as CallOutcome, Shown};
+use crate::tools::{Outcome as CallOutcome, Shown};
 use crate::workspace::access::{self as workspace_access, WorkspaceAccess};
 
 /// Upstream's line for a cancelled turn, in this product's name and in
@@ -777,6 +777,7 @@ pub(crate) struct StagedDocument {
     geometry: Geometry,
     retint_debt: bool,
     collapse_debt: bool,
+    reword_debt: Option<(Redraw, Redraw)>,
     /// What a resume's reset staged into the update moves ([`Shell::wiped`]).
     wipe: bool,
     handoff: Option<u16>,
@@ -1668,6 +1669,15 @@ pub(crate) struct Shell {
     trailer: Vec<Trailed>,
     /// What the summary under the turn's answer will say ([`Tally`]).
     tally: Tally,
+    /// And what it leads with: what the calls did since somebody last wrote.
+    recap: Recap,
+    /// The row of a closed group that will say why its last call failed if
+    /// the turn makes no other ([`ToolGroup::last_word`]).
+    last_word: Option<(Redraw, Redraw)>,
+    /// That row, owed to the screen now that the turn has ended. The same
+    /// rules as [`Self::retint_debt`]'s: the paint tick is the one writer,
+    /// and it is dropped wherever that one is.
+    reword_debt: Option<(Redraw, Redraw)>,
     /// Every prompt that was sent and whose turn has not started yet, oldest
     /// first ([`WaitingPrompt`]): a prompt may wait behind another turn, and the
     /// summary counts the prompt of the turn it is under.
@@ -2284,16 +2294,15 @@ enum Mark {
     /// markdown presenter still holds the unfinished line
     /// (`fx-fast-unconfirmed-40x120-turn`).
     Operational(String),
+    /// The model has written a tool call that has not begun: a row as
+    /// [`Self::ToolStart`]'s, which that call will start in.
+    ToolWritten { id: String, shown: Shown },
+    /// The answer that wrote the calls that have not begun is not to be used.
+    ToolsUnwritten,
     /// A tool call started: a row in the open group, or a group of its own.
     ToolStart { id: String, shown: Shown },
     /// A tool call finished: its row settled, and the header recounted.
-    ToolResult {
-        id: String,
-        ok: bool,
-        detail: String,
-        outcome: CallOutcome,
-        changes: Option<LineChanges>,
-    },
+    ToolResult { id: String, finished: Finished },
     /// The turn is over: whatever of its group is still running was stopped
     /// with it, and the group is closed.
     TurnOver,
@@ -2859,6 +2868,9 @@ impl Shell {
             abandoned: Vec::new(),
             trailer: Vec::new(),
             tally: Tally::default(),
+            recap: Recap::default(),
+            last_word: None,
+            reword_debt: None,
             prompts: VecDeque::new(),
             steers: Vec::new(),
             session_title: None,
@@ -4133,6 +4145,7 @@ impl Shell {
             // be erased, scrollback and all.
             self.retint_debt = false;
             self.collapse_debt = false;
+            self.reword_debt = None;
             self.handoff = None;
             self.departing = None;
             self.wipe = true;
@@ -4277,8 +4290,16 @@ impl Shell {
             .iter()
             .rposition(|step| !matches!(step, HydratedStep::Text(_)))
             .map_or(0, |last| last + 1);
+        // A stop that ended a call is said under that call's group, once.
+        let stop_said = turn.steps.iter().any(|step| {
+            matches!(step, HydratedStep::ToolResult { outcome, .. } if *outcome == CallOutcome::Cancelled)
+        });
         let links = badge_links(turn.images.iter().map(|(id, path)| (*id, path.as_path())));
         self.run_mark(Mark::Card(turn.sent.clone(), links, SkillRuns::new()));
+        let last_call = turn.steps.iter().rev().find_map(|step| match step {
+            HydratedStep::ToolStart { id, .. } => Some(id.clone()),
+            _ => None,
+        });
         let mut streamed = Estimator::default();
         for (index, step) in turn.steps.into_iter().enumerate() {
             if index == concluding {
@@ -4292,7 +4313,11 @@ impl Shell {
                 HydratedStep::ToolStart { id, shown } => {
                     self.files.edit_started(&id, &shown);
                     self.full.stamp_call(Some(committed));
+                    let last = last_call.as_ref() == Some(&id);
                     self.run_mark(Mark::ToolStart { id, shown });
+                    if last {
+                        self.group.ends_its_turn();
+                    }
                     self.full.stamp_call(None);
                 }
                 HydratedStep::ToolResult {
@@ -4300,16 +4325,18 @@ impl Shell {
                     ok,
                     outcome,
                     changes,
+                    end,
                 } => {
                     self.files
                         .edit_finished(&id, ok && outcome == CallOutcome::Finished);
-                    self.run_mark(Mark::ToolResult {
-                        id,
+                    let finished = Finished {
                         ok,
-                        detail: String::new(),
                         outcome,
                         changes,
-                    });
+                        reason: end.reason,
+                        file: end.file,
+                    };
+                    self.run_mark(Mark::ToolResult { id, finished });
                 }
                 // An answered batch: the record the panel left when it was
                 // answered ([`Self::answer`]), composed at this width, as
@@ -4358,6 +4385,7 @@ impl Shell {
             // ([`cancelled_line`]), as a block so the full transcript records
             // it as upstream's replay does, and recorded as a stopped row so a
             // theme report repaints its two greys.
+            Ending::Cancelled if stop_said => self.run_mark(Mark::EndOfLine),
             Ending::Cancelled => self.run_mark(Mark::Block(
                 vec![(cancelled_line(self.palette, true), DocumentRow::ToolStopped)],
                 self.palette.mode,
@@ -4665,7 +4693,7 @@ impl Shell {
                 self.compaction_ended_turn = false;
                 self.cancel_owed = None;
                 if !self.cancelling {
-                    self.activity.set(Work::Thinking);
+                    self.activity.set(Work::Working);
                 }
                 // The runtime takes its work in order, so a prompt numbered
                 // before this one started earlier or was dropped by a stop
@@ -4756,6 +4784,7 @@ impl Shell {
             } => {
                 if !self.cancelling {
                     self.mark(Mark::Answer(Edge::Cut));
+                    self.mark(Mark::ToolsUnwritten);
                     self.retry = Some(retry::Row::Waiting(retry::Waiting {
                         cause,
                         attempt,
@@ -4768,6 +4797,7 @@ impl Shell {
             UiEvent::Restarted => {
                 if !self.cancelling {
                     self.request_over = false;
+                    self.mark(Mark::ToolsUnwritten);
                     self.mark(Mark::Answer(Edge::Restarts));
                 }
             }
@@ -4782,6 +4812,7 @@ impl Shell {
             // the card closes (`fx-interrupt-steer-40x120-steer-stream`: the
             // cut answer's words, then `┃ what are you doing`).
             UiEvent::Steered { ids } => {
+                self.mark(Mark::ToolsUnwritten);
                 let mut delivered = Vec::new();
                 self.steers.retain(|(id, _, card)| {
                     let taken = ids.contains(id);
@@ -4804,6 +4835,20 @@ impl Shell {
                 }
                 self.refit();
                 self.render.request(Reason::Footer);
+            }
+            UiEvent::Reasoning => {
+                if !self.cancelling {
+                    self.activity.set(Work::Thinking);
+                }
+            }
+            // The call's row, before it begins.
+            UiEvent::ToolWritten { call_id, shown } => {
+                if !self.cancelling {
+                    self.answering();
+                    let name = shown.presentation.running.to_string();
+                    self.activity.set(Work::Tool { name });
+                    self.mark_tool(Mark::ToolWritten { id: call_id, shown });
+                }
             }
             // A row in the transcript's tool group (`super::toolgroup`),
             // behind whatever of the answer the pacer still holds -- the call
@@ -4833,25 +4878,25 @@ impl Shell {
                 detail,
                 outcome,
                 changes,
+                file,
                 ..
             } => {
-                // The tool is over, so the model has the turn again. The
-                // clock is not restarted with it: what the row measures is the
-                // turn, and a tool call is part of one.
-                if !self.cancelling {
-                    self.activity.set(Work::Thinking);
-                }
+                // The row goes on saying `Running` until the model reasons,
+                // writes or stops: that it has the turn again is no news.
                 self.files
                     .edit_finished(&call_id, ok && outcome == CallOutcome::Finished);
-                self.mark_tool(Mark::ToolResult {
-                    id: call_id,
+                let finished = Finished {
                     ok,
-                    // Spelled and bounded as the call's row has it, by the
-                    // channel (`super::toolgroup::flattened`: fx's
-                    // `encodeTerminalSafeInline` at 256 bytes).
-                    detail,
                     outcome,
                     changes,
+                    // Spelled and bounded as the call's row has it, by the
+                    // channel (`super::toolgroup::flattened`).
+                    reason: Some(detail).filter(|reason| !reason.is_empty()),
+                    file,
+                };
+                self.mark_tool(Mark::ToolResult {
+                    id: call_id,
+                    finished,
                 });
             }
             // What the user said about a decision, once the runtime has
@@ -5443,6 +5488,7 @@ impl Shell {
         // before anything is installed ([`approval::ApprovalSurface`]).
         let surface = approval::ApprovalSurface::for_request(&request);
         let reviewable = request.diff.is_some();
+        let changes_a_file = ["write_file", "edit_file"].contains(&request.tool);
         let on_the_plane = |request: ApprovalRequest| {
             let screen = ApprovalScreen::new(request);
             screen
@@ -5520,6 +5566,7 @@ impl Shell {
             }
         }
         self.asked_id = Some(id);
+        self.review_in_group(changes_a_file);
         // The band just grew by the panel's rows, so the divider, the composer
         // and the caret are all somewhere else.
         self.refit();
@@ -5817,14 +5864,9 @@ impl Shell {
                 // With each row's kind, for a theme report's recolouring.
                 self.full.block(rows, *drawn_in);
             }
+            Mark::ToolWritten { .. } | Mark::ToolsUnwritten => {}
             Mark::ToolStart { id, shown } => self.full.tool_started(id, shown),
-            Mark::ToolResult {
-                id,
-                ok,
-                detail,
-                outcome,
-                changes,
-            } => self.full.tool_finished(id, *ok, detail, *outcome, *changes),
+            Mark::ToolResult { id, finished } => self.full.tool_finished(id, finished),
             Mark::TurnOver => self.full.turn_over(),
             Mark::Notice(_)
             | Mark::Answer(_)
@@ -10637,6 +10679,7 @@ impl Shell {
         // owner released on the paths somebody remembered.
         self.panel = None;
         self.alternate = None;
+        self.review_in_group(false);
         // The identity the answer is addressed to, taken in the same statement
         // the surfaces are. `debug_assert`ed rather than defaulted: [`Self::ask`]
         // installs the two together and every exit clears them together, so a
@@ -11139,17 +11182,29 @@ impl Shell {
         // ([`Self::present`]) -- before the mark's own write.
         self.record(&mark);
         match mark {
-            Mark::Card(text, links, skills) => self.write_card(&text, &links, &skills),
+            Mark::Card(text, links, skills) => {
+                self.recap = Recap::default();
+                self.write_card(&text, &links, &skills);
+            }
             Mark::Summary(line) => {
+                // What the turn did, in front of how long it took, where the
+                // row has room for all of it.
+                let recapped = format!("  {}{}", self.recap.words(), line.trim_start());
+                let fits = super::wrap::width(&recapped) <= self.geometry.cols;
+                let line = if fits { recapped } else { line };
                 self.write_document_line(&line, Role::Dim);
                 self.end_transcript_line();
             }
             // An amendment rides under an open tool group rather than
             // closing it ([`Self::trail_group`]).
-            Mark::Amendment(text) if self.group.drawn() => {
-                self.trail_group(Trailed::Card(text));
+            Mark::Amendment(text) => {
+                self.recap = Recap::default();
+                if self.group.drawn() {
+                    self.trail_group(Trailed::Card(text));
+                } else {
+                    self.write_card(&text, &BadgeLinks::new(), &SkillRuns::new());
+                }
             }
-            Mark::Amendment(text) => self.write_card(&text, &BadgeLinks::new(), &SkillRuns::new()),
             Mark::Operational(text) => {
                 self.full.presented(&markdown::Event::Text(text.clone()));
                 self.write_prose(&full_transcript::drawn_wider_named(&text));
@@ -11158,20 +11213,27 @@ impl Shell {
             Mark::Block(rows, _) => self.write_block(&rows),
             Mark::Answer(edge) => self.answer_edge(edge),
             Mark::EndOfLine => self.finish_document_line(),
+            Mark::ToolWritten { id, shown } => {
+                self.make_room_for_a_call(&id);
+                self.group.prepare(id, shown);
+                self.redraw_group();
+            }
+            Mark::ToolsUnwritten => {
+                if self.group.drop_prepared() {
+                    self.redraw_group();
+                }
+            }
             Mark::ToolStart { id, shown } => {
+                self.make_room_for_a_call(&id);
                 self.group.start(id, shown);
                 self.redraw_group();
             }
-            Mark::ToolResult {
-                id,
-                ok,
-                detail,
-                outcome,
-                changes,
-            } => {
-                if !self.abandoned.contains(&id)
-                    && self.group.finish(&id, ok, &detail, outcome, changes)
-                {
+            Mark::ToolResult { id, finished } => {
+                if !self.abandoned.contains(&id) {
+                    let Some(shown) = self.group.finish(&id, finished.clone()) else {
+                        return;
+                    };
+                    self.recap.note(shown, finished);
                     self.redraw_group();
                 }
             }
@@ -11195,21 +11257,16 @@ impl Shell {
         self.keep_half();
         let trailer = self.trailer_rows();
         self.group.set_collapsed(self.collapse_tool_calls);
-        let Some(rows) = self.group.redraw(self.palette, &trailer) else {
+        self.group.set_cols(self.geometry.cols);
+        let Some(block) = self.group.redraw(self.palette, &trailer) else {
             return;
         };
-        // What each row is, recorded with it for a theme report: the group's
-        // own rows by the group, and the lines written under it plain. The
-        // group's header and call rows go with their drawings in both modes,
-        // which a report puts back on them -- as upstream projects the group
-        // again in the new theme -- rather than recolouring them.
-        let mut kinds = self.group.kinds();
-        kinds.resize(rows.len(), DocumentRow::Plain);
-        let mut redraws = self.group.redraws(self.palette, &rows);
-        redraws.resize(rows.len(), None);
+        // What each row is goes with it, for a theme report: the group's
+        // header and call rows with their drawings in both modes, which a
+        // report puts back on them rather than recolouring them.
         if self
             .transcript
-            .queue_block(rows, kinds, redraws, self.palette.mode)
+            .queue_block(block.rows, block.kinds, block.redraws, self.palette.mode)
         {
             self.owed();
         }
@@ -11230,9 +11287,19 @@ impl Shell {
     /// left it, and is drawn again -- under whatever closed it -- when its
     /// result arrives ([`ToolGroup::unsettled`]).
     fn close_group(&mut self) -> bool {
+        self.close_group_as(false)
+    }
+
+    /// [`Self::close_group`]. `turn_over`: the turn ended on the group's last
+    /// call, so its row says why that failed.
+    fn close_group_as(&mut self, turn_over: bool) -> bool {
         if !self.group.drawn() {
             return false;
         }
+        // The rows as they stay: no call joins them now.
+        self.group.close(turn_over);
+        self.redraw_group();
+        self.last_word = self.group.last_word(self.palette);
         self.group = std::mem::take(&mut self.group).unsettled();
         // What was written under it went with the block, which keeps it.
         self.trailer.clear();
@@ -11259,14 +11326,20 @@ impl Shell {
     /// `▪ Cancelled …` line is now in the document.
     fn settle_group(&mut self) -> bool {
         self.full.settle();
+        // What the model had written of a turn nobody stopped never began,
+        // and nothing cancelled it.
+        if !self.cancelling && self.group.drop_prepared() {
+            self.redraw_group();
+        }
         let stopped = self.group.cancel_running();
         let any = !stopped.is_empty();
         if any {
             self.redraw_group();
         }
         self.abandoned.extend(stopped);
-        self.close_group();
+        self.close_group_as(true);
         self.group = ToolGroup::default();
+        self.reword_debt = self.last_word.take();
         any
     }
 
@@ -11354,6 +11427,24 @@ impl Shell {
         }
     }
 
+    /// Closes the group call `id` does not go in: one with a line written
+    /// under it, which the call came after.
+    fn make_room_for_a_call(&mut self, id: &str) {
+        self.last_word = None;
+        if !self.trailer.is_empty() && !self.group.holds(id) {
+            self.close_group();
+        }
+    }
+
+    /// Tells the open group whether the review of a file change is up, which
+    /// says what the change is in its row's place.
+    fn review_in_group(&mut self, reviewing: bool) {
+        self.group.set_reviewing(reviewing);
+        if self.group.drawn() {
+            self.redraw_group();
+        }
+    }
+
     /// Puts one of xfx's own lines under the open tool group, as the group's
     /// last rows rather than as rows after it.
     ///
@@ -11369,6 +11460,8 @@ impl Shell {
     /// laid out exactly as it would have been written ([`Self::trailer_rows`])
     /// and rewritten with the block until it closes.
     fn trail_group(&mut self, line: Trailed) {
+        // The next call starts a group of its own, under the line.
+        self.group.close(false);
         self.trailer.push(line);
         self.redraw_group();
     }
@@ -13068,6 +13161,16 @@ impl Shell {
         u16::try_from(self.transcript.open_rows()).unwrap_or(u16::MAX)
     }
 
+    /// The row the turn's end gives more to say ([`Self::reword_debt`]), as
+    /// it is and as it will be, once everything above it has been written.
+    pub(crate) fn owes_reword(&self) -> Option<(Redraw, Redraw)> {
+        self.reword_debt.clone()
+    }
+
+    pub(crate) fn reworded(&mut self) {
+        self.reword_debt = None;
+    }
+
     /// Records a collapse that landed, or that had nothing knowable to do:
     /// the document is `rows` shorter, and the band floats up under it.
     pub(crate) fn document_collapsed(&mut self, rows: u16) {
@@ -13098,6 +13201,7 @@ impl Shell {
         self.render.request(Reason::ExternalDamage);
         self.retint_debt = false;
         self.collapse_debt = false;
+        self.reword_debt = None;
         self.damage_untold = true;
     }
 
@@ -14346,7 +14450,10 @@ impl Shell {
             // The waiting prompt's rows go with it.
             self.refit();
         }
-        let written = written || (self.group.running_command() && self.settle_group());
+        // And a call the model had written, when none runs: nothing begins now.
+        let stops =
+            self.group.running_command() || (!self.group.running() && self.group.prepares());
+        let written = written || (stops && self.settle_group());
         if !written && self.group.running() {
             self.cancel_owed = Some(waiting);
             return;
@@ -17404,6 +17511,8 @@ impl Shell {
             UiEvent::TurnStarted { .. }
             | UiEvent::Delta(_)
             | UiEvent::Operational(_)
+            | UiEvent::Reasoning
+            | UiEvent::ToolWritten { .. }
             | UiEvent::ToolStart { .. }
             | UiEvent::ToolResult { .. }
             | UiEvent::ToolDetail { .. }
@@ -17690,6 +17799,7 @@ impl Shell {
             geometry: self.geometry,
             retint_debt: self.retint_debt,
             collapse_debt: self.collapse_debt,
+            reword_debt: self.reword_debt.clone(),
             wipe: self.wipe,
             handoff: self.handoff,
             tail_unknown: self.tail_unknown,
@@ -17712,6 +17822,7 @@ impl Shell {
         self.geometry = staged.geometry;
         self.retint_debt = staged.retint_debt;
         self.collapse_debt = staged.collapse_debt;
+        self.reword_debt = staged.reword_debt;
         self.wipe = staged.wipe;
         self.handoff = staged.handoff;
         self.tail_unknown = staged.tail_unknown;
@@ -18497,6 +18608,7 @@ impl Shell {
         // which is where the band is told.
         self.retint_debt = false;
         self.collapse_debt = false;
+        self.reword_debt = None;
         self.damage_untold = true;
         Resize::Repaint(geometry)
     }
@@ -23981,6 +24093,7 @@ mod tests {
             detail: detail.to_string(),
             outcome,
             changes: None,
+            file: None,
         }
     }
 
@@ -35493,6 +35606,7 @@ mod tests {
                             ok: true,
                             outcome: CallOutcome::Exited(0),
                             changes: None,
+                            end: Default::default(),
                         },
                         HydratedStep::Feedback("use capitals".to_string()),
                         HydratedStep::ToolStart {
@@ -35504,6 +35618,7 @@ mod tests {
                             ok: true,
                             outcome: CallOutcome::Exited(0),
                             changes: None,
+                            end: Default::default(),
                         },
                         HydratedStep::Text("Done.".to_string()),
                     ],
@@ -35581,6 +35696,7 @@ mod tests {
                     ok: true,
                     outcome: CallOutcome::Finished,
                     changes: None,
+                    end: Default::default(),
                 },
                 HydratedStep::Text("Done.".to_string()),
             ],
@@ -35693,7 +35809,7 @@ mod tests {
             (
                 true,
                 CallOutcome::Finished,
-                Some(LineChanges {
+                Some(crate::tools::LineChanges {
                     added: 1,
                     removed: 1,
                 }),
@@ -35712,6 +35828,7 @@ mod tests {
                 detail: String::new(),
                 outcome,
                 changes,
+                file: None,
             });
         }
         live.apply(UiEvent::Delta("Done.".to_string()));
@@ -36485,6 +36602,7 @@ mod tests {
                 detail: reason.clone(),
                 outcome: CallOutcome::Finished,
                 changes: None,
+                file: None,
             }
             .made_inert(),
         );
@@ -36513,6 +36631,7 @@ mod tests {
                 detail: reason.clone(),
                 outcome: CallOutcome::Finished,
                 changes: None,
+                file: None,
             }
             .made_inert(),
         );
@@ -36622,6 +36741,7 @@ mod tests {
                     detail: reason.to_string(),
                     outcome: CallOutcome::Finished,
                     changes: None,
+                    file: None,
                 }
                 .made_inert(),
             );
@@ -40309,10 +40429,11 @@ mod tests {
             ok: true,
             detail: "Edited a.txt".to_string(),
             outcome: CallOutcome::Finished,
-            changes: Some(LineChanges {
+            changes: Some(crate::tools::LineChanges {
                 added: 1,
                 removed: 1,
             }),
+            file: None,
         });
         assert_eq!(
             shell.written(),

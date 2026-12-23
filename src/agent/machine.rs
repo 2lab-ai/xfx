@@ -1436,13 +1436,13 @@ impl TurnMachine {
 
             let shown = match spec {
                 Some(spec) => spec.shown(&call.input),
-                None => crate::tools::mcp::shown(&call.name),
+                None => crate::tools::mcp::shown_in(&self.request.tools, &call.name),
             };
             events
                 .emit(&Event::ToolStart {
                     call_id: call.id.clone(),
                     tool: call.name.clone(),
-                    shown,
+                    shown: shown.clone(),
                 })
                 .map_err(TurnError::Sink)?;
 
@@ -1466,6 +1466,15 @@ impl TurnMachine {
                     detail: result.detail.to_string(),
                     outcome: result.outcome,
                     changes: result.changes,
+                    end: crate::tools::row::End {
+                        reason: crate::tools::row::reason(
+                            &shown,
+                            result.ok,
+                            result.outcome,
+                            &result.output,
+                        ),
+                        file: result.file.as_ref().map(|file| file.display().to_string()),
+                    },
                 })
                 .map_err(TurnError::Sink)?;
 
@@ -1769,6 +1778,9 @@ impl TurnMachine {
                 text: String::new(),
                 error: None,
                 streamed: Streamed::default(),
+                tools: &self.request.tools,
+                named: Vec::new(),
+                reasoned: false,
             };
             // Raced against a steer, which cuts the answer where it has got
             // to: the stream is dropped -- and its connection with it -- and
@@ -2006,6 +2018,41 @@ struct StepDeltas<'a> {
     /// What this attempt has written, as the estimates its settlement falls
     /// back on ([`super::tokens::Streamed`]).
     streamed: Streamed,
+    /// What says what a call is shown as, before it begins.
+    tools: &'a crate::tools::ToolContext,
+    /// The file changes whose file the reader has been told.
+    named: Vec<String>,
+    /// Whether the reader knows that the model reasons.
+    reasoned: bool,
+}
+
+/// How much of a file change's arguments is looked at for its file while the
+/// model is still writing them. The path comes first where a model follows
+/// the schema, and what follows it can be megabytes.
+const PATH_WITHIN_BYTES: usize = 4 * 1024;
+
+/// The `path` of a file change, out of arguments that are not whole yet.
+fn path_so_far(so_far: &str) -> Option<String> {
+    let mut end = so_far.len().min(PATH_WITHIN_BYTES);
+    while !so_far.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut rest = so_far[..end].trim_start().strip_prefix('{')?;
+    loop {
+        let (key, after) = first_value(rest)?;
+        let (value, after) = first_value(after.trim_start().strip_prefix(':')?)?;
+        if key == "path" {
+            return value.as_str().map(str::to_string);
+        }
+        rest = after.trim_start().strip_prefix(',')?;
+    }
+}
+
+/// The JSON value `text` starts with, once it is whole, and what follows it.
+fn first_value(text: &str) -> Option<(serde_json::Value, &str)> {
+    let mut values = serde_json::Deserializer::from_str(text).into_iter();
+    let value = values.next()?.ok()?;
+    Some((value, &text[values.byte_offset()..]))
 }
 
 impl StepDeltas<'_> {
@@ -2051,6 +2098,30 @@ impl DeltaSink for StepDeltas<'_> {
         let before = self.streamed.unshown();
         self.streamed.reasoning(text);
         self.unshown_moved(before);
+        if !std::mem::replace(&mut self.reasoned, true) {
+            self.events.reasoning();
+        }
+    }
+
+    fn tool_input(&mut self, id: &str, name: &str, so_far: &str) {
+        // A change can be long in the writing, so its file is said before the
+        // rest of it has come. Any other call is short.
+        if !["write_file", "edit_file"].contains(&name) || self.named.iter().any(|it| it == id) {
+            return;
+        }
+        if let Some(path) = path_so_far(so_far) {
+            self.named.push(id.to_string());
+            self.tool_call(id, name, &serde_json::json!({ "path": path }));
+        }
+    }
+
+    fn tool_call(&mut self, id: &str, name: &str, input: &serde_json::Value) {
+        let shown = match Registry::builtin().spec(name) {
+            Some(spec) => spec.shown(input),
+            None if name.starts_with("mcp_") => crate::tools::mcp::shown_in(self.tools, name),
+            None => return,
+        };
+        self.events.tool_written(id, &shown);
     }
 
     fn tool_input_delta(&mut self, text: &str) {

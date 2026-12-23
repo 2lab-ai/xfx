@@ -87,12 +87,7 @@ pub const CAPABILITY_SEARCH: ToolSpec = ToolSpec::new(
     "capability_search",
     CAPABILITY_SEARCH_DESCRIPTION,
     PermissionKind::ReadOnly,
-    Presentation::new(
-        Activity::Read,
-        "Searching capabilities",
-        "Searched capabilities",
-        "capabilities",
-    ),
+    Presentation::new(Activity::Read, "Searching", "Searched", "skills and tools"),
     SEARCH_SCHEMA,
     decode_search,
     accept,
@@ -103,12 +98,7 @@ pub const MCP_SELECT_TOOL: ToolSpec = ToolSpec::new(
     "mcp_select_tool",
     MCP_SELECT_TOOL_DESCRIPTION,
     PermissionKind::ReadOnly,
-    Presentation::new(
-        Activity::Read,
-        "Selecting MCP tool",
-        "Selected MCP tool",
-        "dynamic tool",
-    ),
+    Presentation::new(Activity::Read, "Loading", "Loaded", "a tool"),
     SELECT_SCHEMA,
     decode_select,
     accept,
@@ -347,11 +337,41 @@ pub fn select_unselected(context: &ToolContext, name: &str) -> bool {
     }
 }
 
-/// What a person watching is shown before a dynamic call runs.
+/// What a person watching is shown before a dynamic call runs, by the names
+/// its server gives itself and the tool where there is one to ask.
+pub fn shown_in(context: &ToolContext, name: &str) -> Shown {
+    use crate::mcp::words;
+    let mut shown = shown(name);
+    let known = context
+        .mcp()
+        .and_then(|link| link.runtime.tool_by_alias(name));
+    let named = known.and_then(|(server, tool)| words::named(&server.config.name, &tool.name));
+    if let Some(named) = named {
+        shown.about = super::row::About::Mcp(named);
+    }
+    shown
+}
+
+/// [`shown_in`], for a call whose server is not there to ask.
 pub fn shown(name: &str) -> Shown {
     Shown {
         presentation: DYNAMIC,
         target: Some(format!("MCP {name}")),
+        about: super::row::About::Mcp(crate::mcp::words::guessed(name, None)),
+    }
+}
+
+/// [`shown_in`], for a call a session log gives back with its result, which
+/// says the server when one answered.
+pub fn shown_with(name: &str, output: &str) -> Shown {
+    let answer: Option<Value> = output
+        .starts_with("{\"server\":")
+        .then(|| serde_json::from_str(output).ok())
+        .flatten();
+    let server = answer.as_ref().and_then(|answer| answer["server"].as_str());
+    Shown {
+        about: super::row::About::Mcp(crate::mcp::words::guessed(name, server)),
+        ..shown(name)
     }
 }
 

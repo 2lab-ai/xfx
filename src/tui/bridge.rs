@@ -155,6 +155,11 @@ pub(crate) enum UiEvent {
         tool: String,
         shown: Shown,
     },
+    /// The model has begun to reason.
+    Reasoning,
+    /// The model has written a tool call, or enough of one to say what it is,
+    /// and it has not begun ([`EventSink::tool_written`]).
+    ToolWritten { call_id: String, shown: Shown },
     /// A tool call finished, correlated to its start by `call_id`, and how it
     /// ended for the person watching ([`Outcome`]) beside how it ended for the
     /// model (`ok`).
@@ -162,9 +167,12 @@ pub(crate) enum UiEvent {
         call_id: String,
         tool: String,
         ok: bool,
+        /// Why it failed, in the few words its row has room for, or nothing.
         detail: String,
         outcome: Outcome,
         changes: Option<LineChanges>,
+        /// The file it read or changed, which its row's name links to.
+        file: Option<String>,
     },
     /// Something the session wants said that is not part of an answer, as a
     /// notice whose tone and topic the side that knows what happened chose
@@ -550,6 +558,11 @@ impl UiEvent {
             // spells it ([`spelled_shown`]), not blanked, so an `ESC` is still
             // `\x1b` where the row names it. The verbs are this crate's
             // `'static` words and carry nothing to make inert.
+            Self::Reasoning => Self::Reasoning,
+            Self::ToolWritten { call_id, shown } => Self::ToolWritten {
+                call_id: inert_owned(call_id),
+                shown: spelled_shown(shown),
+            },
             Self::ToolStart {
                 call_id,
                 tool,
@@ -566,6 +579,7 @@ impl UiEvent {
                 detail,
                 outcome,
                 changes,
+                file,
             } => Self::ToolResult {
                 call_id: inert_owned(call_id),
                 tool: sanitize::terminal_safe(&tool),
@@ -574,11 +588,12 @@ impl UiEvent {
                 // argument and which can quote the argument back: spelled as
                 // that row spells it (`super::toolgroup::flattened`, fx's
                 // `encodeTerminalSafeInline`), not blanked.
-                detail: sanitize::terminal_safe(&super::toolgroup::flattened(&sanitize::mask(
-                    &detail,
-                ))),
+                detail: spelled_reason(&detail),
                 outcome,
                 changes,
+                // Only ever a link, which is made of it percent-encoded and
+                // not at all where a control is in it.
+                file,
             },
             // The topic is this crate's word and the body may quote a file, a
             // daemon or a settings layer; both are made inert, because a rule
@@ -1031,11 +1046,16 @@ fn inert_step(step: super::hydration::HydratedStep) -> super::hydration::Hydrate
             ok,
             outcome,
             changes,
+            end,
         } => HydratedStep::ToolResult {
             id: inert_owned(id),
             ok,
             outcome,
             changes,
+            end: crate::tools::row::End {
+                reason: end.reason.as_deref().map(spelled_reason),
+                ..end
+            },
         },
         // A saved document's questions and answers, as the panel's own
         // entries would have crossed: the rows that show them tame them again
@@ -1090,15 +1110,38 @@ fn display(text: String) -> String {
     sanitize::reply(&text)
 }
 
+/// Why a call failed, as its row quotes it after its argument, which it can
+/// quote back.
+fn spelled_reason(reason: &str) -> String {
+    sanitize::terminal_safe(&super::toolgroup::flattened(&sanitize::mask(reason)))
+}
+
 /// A call's argument as its own row spells it (`super::toolgroup::spelled`:
 /// fx's `encodeTerminalSafe`, a command's line breaks one space first): what
 /// that row and Ctrl-O's heading show, with nothing in it a terminal obeys or
 /// that reorders the row. Spelled here rather than blanked, because a blank
 /// is a space no row can name again; and spelled again by the row unchanged.
 fn spelled_shown(shown: Shown) -> Shown {
+    use crate::tools::row::About;
     let presentation = shown.presentation;
+    let spell = |text: &str| sanitize::terminal_safe(&sanitize::mask(text));
+    let about = match (shown.about, &shown.target) {
+        // Read again out of the masked command: a secret is told by the words
+        // around it, and a step has none of them.
+        (About::Command { .. }, Some(command)) => match About::command(&sanitize::mask(command)) {
+            About::Command { steps, key } => About::Command {
+                steps: steps.spelled(spell),
+                key,
+            },
+            other => other,
+        },
+        (About::Folder(folder), _) => About::Folder(spell(&folder)),
+        (About::Mcp(words), _) => About::Mcp(spell(&words)),
+        (about, _) => about,
+    };
     Shown {
         presentation,
+        about,
         target: shown.target.map(|target| {
             sanitize::terminal_safe(&super::toolgroup::spelled(
                 &sanitize::mask(&target),
@@ -1848,16 +1891,19 @@ fn translate(event: &Event) -> Option<UiEvent> {
             call_id,
             tool,
             ok,
-            detail,
             outcome,
             changes,
+            end,
+            // The one line of `ask`'s; a row says why in its own few words.
+            detail: _,
         } => Some(UiEvent::ToolResult {
             call_id: call_id.clone(),
             tool: tool.clone(),
             ok: *ok,
-            detail: detail.clone(),
+            detail: end.reason.clone().unwrap_or_default(),
             outcome: *outcome,
             changes: *changes,
+            file: end.file.clone(),
         }),
         // Carried through, unlike `Final` and `Error`: nothing else on this
         // channel says it, and the worker's `TurnEnded` is about the turn
@@ -1959,6 +2005,20 @@ impl EventSink for UiEventSink {
     fn steered(&mut self, steers: &[crate::agent::Steer]) {
         let _ = self.send(UiEvent::Steered {
             ids: steers.iter().map(|steer| steer.id).collect(),
+        });
+    }
+
+    fn reasoning(&mut self) {
+        let _ = self.send(UiEvent::Reasoning);
+    }
+
+    /// Behind any text of the answer still held, which came before it.
+    fn tool_written(&mut self, call_id: &str, shown: &Shown) {
+        let ready = self.reply.finish();
+        let _ = self.send_reply(&ready);
+        let _ = self.send(UiEvent::ToolWritten {
+            call_id: call_id.to_string(),
+            shown: shown.clone(),
         });
     }
 
@@ -2432,6 +2492,7 @@ mod tests {
                 detail: "done".into(),
                 outcome: Outcome::Finished,
                 changes: None,
+                file: None,
             },
             UiEvent::Notice(super::super::notice::Notice::neutral("", "n")),
             // A turn beginning is the *opposite* of one ending, and a drain
@@ -2574,6 +2635,7 @@ mod tests {
                 detail: "\x1b[2Jd".into(),
                 outcome: Outcome::Denied,
                 changes: None,
+                file: None,
             },
             UiEvent::Notice(super::super::notice::Notice::warning(
                 "\x1b[2Jtopic",
@@ -2620,8 +2682,9 @@ mod tests {
                 // The argument spelled as its row spells it, the `ESC`
                 // named rather than blanked.
                 shown: Shown {
-                    presentation: crate::tools::terminal::TERMINAL.presentation(),
-                    target: Some("\\x1b[2Jls".into()),
+                    about: crate::tools::row::About::command("\\x1b[2Jls"),
+                    ..crate::tools::terminal::TERMINAL
+                        .shown(&serde_json::json!({"action": "exec", "command": "\\x1b[2Jls"}))
                 },
             })
         );
@@ -2635,6 +2698,7 @@ mod tests {
                 detail: "\\x1b[2Jd".into(),
                 outcome: Outcome::Denied,
                 changes: None,
+                file: None,
             })
         );
         assert_eq!(
@@ -3241,6 +3305,7 @@ mod tests {
                 detail,
                 outcome: Outcome::Finished,
                 changes: None,
+                file: None,
             }
             .made_inert();
             assert_eq!(event.clone().made_inert(), event);

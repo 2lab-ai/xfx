@@ -400,7 +400,7 @@ impl AnthropicReader {
             }
             "content_block_start" => self.on_block_start(&event),
             "content_block_delta" => self.on_block_delta(&event, deltas),
-            "content_block_stop" => self.on_block_stop(&event),
+            "content_block_stop" => self.on_block_stop(&event, deltas),
             "message_delta" => self.on_message_delta(&event),
             "message_stop" => {
                 self.complete = true;
@@ -568,9 +568,16 @@ impl AnthropicReader {
                 // would invent a call the daemon never opened. What is kept is
                 // counted toward the turn's summary, as the Gateway's is
                 // (`crate::gateway::DeltaSink::tool_input_delta`).
-                if let Some(Block::ToolUse { arguments, .. }) = self.open_at(index) {
+                if let Some(Block::ToolUse {
+                    id,
+                    name,
+                    arguments,
+                    ..
+                }) = self.open_at(index)
+                {
                     arguments.push_str(fragment);
                     deltas.tool_input_delta(fragment);
+                    deltas.tool_input(id, name, arguments);
                 }
                 Ok(())
             }
@@ -601,7 +608,11 @@ impl AnthropicReader {
         }
     }
 
-    fn on_block_stop(&mut self, event: &Map<String, Value>) -> Result<(), SseError> {
+    fn on_block_stop(
+        &mut self,
+        event: &Map<String, Value>,
+        deltas: &mut dyn DeltaSink,
+    ) -> Result<(), SseError> {
         let Some(index) = event.get("index").and_then(Value::as_u64) else {
             // A stop frame xfx cannot correlate is harmless while nothing is
             // being assembled, and a silent lie while a tool call is: the block
@@ -654,6 +665,7 @@ impl AnthropicReader {
         if let Block::ToolUse { input, .. } = &mut self.blocks[position].block {
             *input = parsed.clone();
         }
+        deltas.tool_call(&id, &name, &parsed);
         self.tool_calls.push(ToolCall {
             id,
             name,
