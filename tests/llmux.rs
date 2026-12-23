@@ -2022,12 +2022,29 @@ fn setup_keeps_a_configured_model_the_catalog_actually_has() {
     sandbox.write_user_settings("{\"model\":\"vendor/not-here\"}");
     let run = sandbox.run(&["setup", "llmux", "--url", &daemon.url(), "--json"], &[]);
     assert_eq!(run.json()["model"], "a");
+    assert_eq!(
+        run.json()["model_reason"],
+        "`vendor/not-here` is not in this daemon's catalog, so xfx chose `a`, the first \
+         entry in this daemon's catalog; /model changes it"
+    );
+}
+
+#[test]
+fn setup_blames_no_model_nobody_chose() {
+    // A new profile names no model, and the one xfx is compiled with is the
+    // Gateway's.
+    let daemon =
+        FakeLlmux::start(Vec::new()).with_catalog(catalog(&[("a-id", &["a"]), ("b-id", &["b"])]));
+    let sandbox = Sandbox::new();
+    let run = sandbox.run(&["setup", "llmux", "--url", &daemon.url()], &[]);
+    assert_eq!(run.code, Some(0), "stderr={:?}", run.stderr);
     assert!(
-        run.json()["model_reason"]
-            .as_str()
-            .is_some_and(|reason| !reason.is_empty()),
-        "setup must say why it chose: {:?}",
-        run.json()
+        run.stdout.contains(
+            "[setup] model=a\n[setup] model_reason=no model was chosen before, so xfx chose `a`, \
+             the first entry in this daemon's catalog; /model changes it\n"
+        ),
+        "{}",
+        run.stdout
     );
 }
 

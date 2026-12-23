@@ -58,6 +58,8 @@ upstream `fx`.** What is and is not implemented lives in
   read about zero before.
 - A search for an MCP tool finds words that are not English.
 - `list_files`, `glob_files` and `grep_files` take an empty path as the workspace.
+- `xfx setup llmux` names the model it chose and how to change it, and no longer
+  says that a model you never chose is missing.
 - `xfx setup llmux` called a daemon that was restarting "not llmux". It says that
   the answer was cut, and to run it again in a moment.
 - A profile set up for llmux and turned back to the Gateway by hand sent it llmux's

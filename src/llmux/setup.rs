@@ -102,14 +102,14 @@ pub async fn prepare(
         })?;
 
     // Configured model follows the same precedence as the loader: models[llmux]
-    // when present, else the flat model, else the default.
+    // when present, else the flat model. Not the compiled default after them:
+    // it is the Gateway's, and nobody chose it.
     let configured = existing
         .get("models")
         .and_then(Value::as_object)
         .and_then(|models| models.get("llmux"))
         .and_then(Value::as_str)
-        .or_else(|| existing.get("model").and_then(Value::as_str))
-        .unwrap_or(crate::config::DEFAULT_MODEL);
+        .or_else(|| existing.get("model").and_then(Value::as_str));
     let no_usable_model = |detail: String| SetupError::NoUsableModel {
         provider: crate::provider::ProviderId::Llmux,
         detail,
@@ -327,29 +327,34 @@ async fn probe(base: &str) -> Result<Vec<model::CatalogEntry>, SetupError> {
 /// printed, and painted by every launch. An entry whose name breaks the rule
 /// is passed over, and a configured model that breaks it is neither kept nor
 /// quoted. `None` when the catalog has nothing that keeps it.
-fn select_model(configured: &str, catalog: &[model::CatalogEntry]) -> Option<(String, String)> {
+///
+/// The reason names the model taken and how to take another, because the first
+/// entry of a catalog is nobody's choice.
+fn select_model(
+    configured: Option<&str>,
+    catalog: &[model::CatalogEntry],
+) -> Option<(String, String)> {
     let usable = |name: &str| model::model_id_problem(name).is_none();
-    let configured_usable = usable(configured);
-    if configured_usable && catalog.iter().any(|entry| entry.matches(configured)) {
-        return Some((
-            configured.to_string(),
-            format!("kept `{configured}`, which this daemon offers"),
-        ));
+    if let Some(kept) = configured.filter(|name| usable(name)) {
+        if catalog.iter().any(|entry| entry.matches(kept)) {
+            let reason = format!("kept `{kept}`, which this daemon offers");
+            return Some((kept.to_string(), reason));
+        }
     }
     let position = catalog
         .iter()
         .position(|entry| usable(entry.preferred_name()))?;
     let chosen = catalog[position].preferred_name().to_string();
-    let which = if position == 0 {
-        "its first entry"
-    } else {
-        "the first entry xfx can use"
+    let why = match configured {
+        None => "no model was chosen before".to_string(),
+        Some(name) if usable(name) => format!("`{name}` is not in this daemon's catalog"),
+        Some(_) => "the configured model is not one xfx can use".to_string(),
     };
-    let reason = if configured_usable {
-        format!("`{configured}` is not in this daemon's catalog, so xfx chose {which}")
-    } else {
-        format!("the configured model is not one xfx can use, so xfx chose {which}")
+    let which = match position {
+        0 => "the first entry in this daemon's catalog",
+        _ => "the first entry in this daemon's catalog xfx can use",
     };
+    let reason = format!("{why}, so xfx chose `{chosen}`, {which}; /model changes it");
     Some((chosen, reason))
 }
 
@@ -469,7 +474,7 @@ mod tests {
     fn a_configured_model_the_daemon_has_is_kept_by_id_or_alias() {
         let catalog = entries(&[("a-id", &["a", "second"]), ("b-id", &[])]);
         for name in ["a-id", "a", "second", "b-id"] {
-            let (model, reason) = select_model(name, &catalog).expect("a model");
+            let (model, reason) = select_model(Some(name), &catalog).expect("a model");
             assert_eq!(model, name);
             assert!(reason.contains("kept"), "{reason}");
         }
@@ -478,12 +483,11 @@ mod tests {
     #[test]
     fn a_model_the_daemon_does_not_have_is_replaced_by_its_first_entry() {
         let catalog = entries(&[("a-id", &["a"]), ("b-id", &[])]);
-        let (model, reason) = select_model("vendor/absent", &catalog).expect("a model");
+        let (model, reason) = select_model(Some("vendor/absent"), &catalog).expect("a model");
         assert_eq!(model, "a", "the first entry, by its published short name");
         assert!(reason.contains("vendor/absent"), "{reason}");
 
-        let (model, _) =
-            select_model("vendor/absent", &entries(&[("only-an-id", &[])])).expect("a model");
+        let (model, _) = select_model(None, &entries(&[("only-an-id", &[])])).expect("a model");
         assert_eq!(model, "only-an-id", "an entry with no alias uses its id");
     }
 
