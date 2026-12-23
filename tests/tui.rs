@@ -7555,8 +7555,14 @@ fn status_counts_the_turn_the_live_conversation_just_held() {
     session.type_bytes(&[0x1b]);
     on_screen(&session, (40, 120), &["glm-5.2"], &["esc close"]);
     session.type_bytes(b"/stats\r");
-    let text = session.wait_for("stream_chunks=0");
-    assert!(text.contains("footer_updates=0"), "{text:?}");
+    // The answer was one piece, and the footer has been drawn.
+    let text = session.wait_for("stream_chunks=1");
+    let drawn = text
+        .split("footer_updates=")
+        .nth(1)
+        .and_then(|rest| rest.split(',').next())
+        .and_then(|count| count.parse::<u64>().ok());
+    assert!(drawn.is_some_and(|rows| rows > 3), "{text:?}");
 
     session.type_bytes(&[0x04]);
     assert_eq!(session.wait_exit().code(), Some(0));
@@ -11110,11 +11116,9 @@ fn settle_after_a_winch(session: &Session) {
 /// satisfies `ready`, and hands that screen back.
 ///
 /// **The whole capture is fed at the new size on purpose.** Every byte the band
-/// writes is an absolute `CUP`, and the frame after a resize opens with the
-/// Phase-1 erase from the band's top row -- so the rows this reads are the ones
-/// the resize really painted, whatever width the bytes before it were painted
-/// at. What it does not model is the terminal's *own* reflow of the document
-/// above the divider, which is exactly the thing xfx does not repaint either.
+/// writes is an absolute `CUP`, and the update after a resize erases every row
+/// of the screen first -- so the rows this reads are the ones the resize really
+/// painted, whatever width the bytes before it were painted at.
 fn band_on(
     session: &Session,
     rows: usize,
@@ -11129,7 +11133,7 @@ fn band_on(
 }
 
 #[test]
-fn a_resize_moves_the_band_to_the_foot_of_the_new_screen() {
+fn a_resize_leaves_the_band_under_a_document_that_does_not_fill_the_screen() {
     let sandbox = Sandbox::new();
     let pty = Pty::open();
     pty.resize(24, 80);
@@ -11154,29 +11158,25 @@ fn a_resize_moves_the_band_to_the_foot_of_the_new_screen() {
         &session,
         30,
         100,
-        "the band at the foot of the taller screen",
-        |screen| screen.row_text(28) == "\u{2503}",
+        "the band under the welcome on the taller screen",
+        |screen| screen.row_text(3) == "\u{2503}",
     );
-    assert_eq!(
-        after.row_text(29),
-        "",
-        "the rule under the composer is not blank"
-    );
+    // As fx's screen is, which writes its document again and its footer under
+    // it (`fx-h1-resize-40x120-large`).
+    assert!(after.row_text(1).contains("Run /help for commands"));
+    assert_eq!(after.row_text(2), "");
+    assert_eq!(after.row_text(4), "");
     assert!(
-        after.row_text(30).contains(HINT_WITHOUT_A_CREDENTIAL),
-        "the hint row is not on the last row of the new screen: {:?}",
-        after.row_text(30)
+        after.row_text(5).contains(HINT_WITHOUT_A_CREDENTIAL),
+        "the hint row is not under the composer: {:?}",
+        after.row_text(5)
     );
-    // **No stale rows.** The rows the band owned on the old screen are the
-    // document's now, and nothing in this phase ever repaints a document row --
-    // so a band that simply drew itself lower would leave a second divider and
-    // a second hint row on the screen for the rest of the session, and after
-    // the exit.
-    for row in 22..=24 {
+    // **No stale rows**, wherever the band was.
+    for row in 6..=30 {
         assert_eq!(
             after.row_text(row),
             "",
-            "row {row} still holds the band the resize left behind"
+            "row {row} still holds what the resize left behind"
         );
     }
 
@@ -11185,7 +11185,7 @@ fn a_resize_moves_the_band_to_the_foot_of_the_new_screen() {
 }
 
 #[test]
-fn every_size_puts_the_composer_over_the_rule_and_the_hint_on_its_last_row() {
+fn every_size_puts_the_composer_over_the_rule_and_the_hint_under_it() {
     // Several widths in a row, including back to the one it started at: a band
     // solved once and then merely moved would pass the first of these and fail
     // the second, and a shell that remembered only its geometry would report
@@ -11205,14 +11205,13 @@ fn every_size_puts_the_composer_over_the_rule_and_the_hint_on_its_last_row() {
             usize::from(cols),
             &format!("the band on a {rows}x{cols} screen"),
             |screen| {
-                screen.row_text(usize::from(rows) - 2) == "\u{2503}"
-                    && screen
-                        .row_text(usize::from(rows))
-                        .contains(HINT_WITHOUT_A_CREDENTIAL)
+                screen.row_text(3) == "\u{2503}"
+                    && screen.row_text(5).contains(HINT_WITHOUT_A_CREDENTIAL)
+                    && (6..=usize::from(rows)).all(|row| screen.row_text(row).is_empty())
             },
         );
         assert_eq!(
-            screen.row_text(usize::from(rows) - 1),
+            screen.row_text(4),
             "",
             "the rule between the composer and the hint row is not blank on {rows}x{cols}"
         );
@@ -11258,17 +11257,16 @@ fn a_wider_screen_unwraps_the_draft_and_gives_the_document_its_row_back() {
         24,
         100,
         "the draft back on one composer row",
-        |screen| screen.row_text(22) == format!("\u{2503} {draft}"),
+        |screen| screen.row_text(3) == format!("\u{2503} {draft}"),
     );
     assert_eq!(
-        wide.row_text(23),
+        wide.row_text(4),
         "",
         "the rule under the re-wrapped draft is not blank"
     );
-    assert_eq!(
-        wide.row_text(21),
-        "",
-        "the row the composer gave back still holds the band it left behind"
+    assert!(
+        (6..=24).all(|row| wide.row_text(row).is_empty()),
+        "a row the composer gave back still holds the band it left behind"
     );
 
     session.type_bytes(&[0x15, 0x04]);
@@ -11276,14 +11274,12 @@ fn a_wider_screen_unwraps_the_draft_and_gives_the_document_its_row_back() {
 }
 
 #[test]
-fn a_resize_mid_answer_keeps_what_the_document_already_holds() {
-    // The half a resize may **not** touch. Everything above the divider was
-    // written into the terminal's own document once and is in its native
-    // scrollback now; a session that repainted it would be overwriting rows the
-    // terminal re-wrapped by rules xfx does not model, and one that dropped it
-    // would lose the answer the user was reading.
+fn a_resize_writes_the_answer_again_at_the_new_width_and_once() {
+    // What is on the screen was laid out for the old one. It is written again,
+    // whole, and the rows it had are not there beside it.
     let gateway = FakeGateway::start(vec![support::fake_gateway::Reply::Sse(
-        support::fake_gateway::content_only(&["MARKER-BEFORE-THE-RESIZE"]),
+        support::fake_gateway::content_only(&["MARKER-FIRST some words that fill \
+         the row up to where a screen of eighty columns ends and go on MARKER-LAST"]),
     )]);
     let sandbox = Sandbox::new();
     let pty = Pty::open();
@@ -11292,30 +11288,21 @@ fn a_resize_mid_answer_keeps_what_the_document_already_holds() {
         Session::spawn_without_taking_the_terminal(&pty, tui_with(&sandbox, &gateway));
     session.wait_for(READY);
     session.type_bytes(b"say something\r");
-    session.wait_for_answer("MARKER-BEFORE-THE-RESIZE");
-    // Drawn while it was the open line, and written once it was whole.
-    let settled = wait_until_quiet(&session);
-    let written = session.text()[..settled]
-        .matches("MARKER-BEFORE-THE-RESIZE")
-        .count();
+    let narrow = band_on(&session, 24, 80, "the answer on two rows", |screen| {
+        screen.find("MARKER-FIRST").is_some() && screen.find("MARKER-LAST").is_some()
+    });
+    assert_ne!(narrow.find("MARKER-FIRST"), narrow.find("MARKER-LAST"));
+    wait_until_quiet(&session);
 
-    resize(&pty, &session, 30, 100);
-    let after = band_on(
-        &session,
-        30,
-        100,
-        "the band at the foot of the taller screen",
-        |screen| screen.row_text(28) == "\u{2503}",
-    );
-    assert!(
-        (1..=27).any(|row| after.row_text(row).contains("MARKER-BEFORE-THE-RESIZE")),
-        "the answer the user was reading is gone from the document"
-    );
-    assert_eq!(
-        session.text().matches("MARKER-BEFORE-THE-RESIZE").count(),
-        written,
-        "the resize wrote the answer into the document again"
-    );
+    resize(&pty, &session, 30, 130);
+    let wide = band_on(&session, 30, 130, "the answer on one row", |screen| {
+        screen.find("MARKER-FIRST").is_some()
+            && screen.find("MARKER-FIRST") == screen.find("MARKER-LAST")
+    });
+    for marker in ["say something", "MARKER-FIRST", "MARKER-LAST"] {
+        let rows = (1..=30).filter(|row| wide.row_text(*row).contains(marker));
+        assert_eq!(rows.count(), 1, "{marker} is not on the screen once");
+    }
 
     session.type_bytes(&[0x04]);
     assert_eq!(session.wait_exit().code(), Some(0));
@@ -11348,7 +11335,7 @@ fn a_resize_while_a_question_is_up_keeps_the_question_and_the_decision_still_lan
         30,
         100,
         "the question on the taller screen",
-        |screen| screen.row_text(29) == rule(100),
+        |screen| (1..=30).any(|row| screen.row_text(row) == rule(100)),
     );
     assert!(
         (1..=27).any(|row| after.row_text(row).contains(PERMISSION_TITLE)),
@@ -11397,8 +11384,10 @@ fn a_burst_of_winches_costs_one_frame() {
         &session,
         30,
         100,
-        "the band at the foot of the taller screen",
-        |screen| screen.row_text(28) == "\u{2503}",
+        "the band on the taller screen",
+        |screen| {
+            screen.row_text(3) == "\u{2503}" && (6..=30).all(|row| screen.row_text(row).is_empty())
+        },
     );
     // And it stays at one: the burst is resolved once, and the resolves the
     // rest of it would have asked for find a screen that is already the size it
@@ -11578,7 +11567,7 @@ fn a_screen_too_small_for_the_band_keeps_the_question_and_asks_it_again_after_it
         30,
         100,
         "the question asked again on a screen that can hold it",
-        |screen| screen.row_text(29) == rule(100),
+        |screen| (1..=30).any(|row| screen.row_text(row) == rule(100)),
     );
     assert!(
         (1..=27).any(|row| after.row_text(row).contains(PERMISSION_TITLE)),

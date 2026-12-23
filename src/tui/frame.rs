@@ -2197,14 +2197,16 @@ impl Band {
             .map_err(Emit::rejected)?;
         let mut script = check::Script::new(geometry);
         self.buffer.clear();
-        for _ in 0..foreign {
-            scroll_one(&mut self.buffer, geometry);
-            script.scroll();
-        }
-        for line in 1..=rows {
+        // Erased first, so that no other row goes with those.
+        for line in foreign.saturating_add(1)..=rows {
             cup(&mut self.buffer, line, 1);
             self.buffer.extend_from_slice(ERASE_LINE.as_bytes());
             script.erase(line);
+        }
+        cup(&mut self.buffer, rows, 1);
+        for _ in 0..foreign {
+            self.buffer.push(b'\n');
+            script.scroll();
         }
         #[cfg(test)]
         if let Some(tamper) = self.tamper {
@@ -2223,10 +2225,10 @@ impl Band {
                 check::Footprint::new(
                     check::PlaneKind::Primary,
                     vec![
+                        check::Seg::Erase(foreign.saturating_add(1)..=rows),
                         check::Seg::Scroll {
                             rows: u32::from(foreign),
                         },
-                        check::Seg::Erase(1..=rows),
                     ],
                 ),
             ),

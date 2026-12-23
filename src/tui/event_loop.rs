@@ -1068,8 +1068,8 @@ fn adopt_resize(shell: &mut Shell, band: &mut Band, size: impl FnOnce() -> (u16,
             shell.damage_told();
             shell.screen_left(left, primary);
         }
-        Resize::Unchanged => shell.screen_came_back(left, primary),
-        Resize::TooSmall => {}
+        Resize::Unchanged if rows > 0 && cols > 0 => shell.screen_came_back(left, primary),
+        Resize::Unchanged | Resize::TooSmall => {}
     }
 }
 
@@ -4654,9 +4654,9 @@ mod tests {
 
     #[test]
     fn a_resize_repaint_and_the_row_it_owes_are_one_update() {
-        // A screen that changed size gets a whole band, erased first; a row
+        // A screen that changed size is blanked and gets a whole band; a row
         // the document is owed in the same tick lands in that same update,
-        // ahead of the erase that the band's top row opens with.
+        // between the two.
         let mut shell = shell();
         let mut band = Band::new();
         let _ = vectors_of(&mut shell, &mut band);
@@ -4667,8 +4667,9 @@ mod tests {
         one_update(&vectors[0], "RESIZE-ROW", shell.geometry.band_top());
         let row = vectors[0].find("RESIZE-ROW").expect("the row");
         assert!(
-            vectors[0][row..].contains(&format!("\u{1b}[{};1H\u{1b}[J", shell.geometry.band_top())),
-            "the whole band was not repainted after the row: {vectors:?}"
+            vectors[0][..row].contains("\u{1b}[30;1H\u{1b}[K")
+                && vectors[0][row..].contains(&format!("\u{1b}[{};1H", shell.geometry.input_first)),
+            "the whole screen was not written again around the row: {vectors:?}"
         );
     }
 
@@ -7058,17 +7059,23 @@ mod tests {
         // Collapse switched on: the closed group's call rows are taken off the
         // screen where they stand, and every row under them moves up
         // (`Grid::remove_rows` on the shadow), with what it was laid from.
-        let before = shell.document_rows();
+        let calls = |band: &Band| {
+            (1..=30)
+                .filter(|&line| {
+                    band.shadow().kind(line) == crate::tui::theme::DocumentRow::ToolGroup
+                })
+                .count()
+        };
+        assert_eq!(calls(&band), 3, "the group's header and its two kinds");
         shell.route_bytes(b"/settings\r");
         tick(&mut shell, &mut band, &mut out, &mut failures, now);
         shell.route_bytes(b"\x1b[B\x1b[B\x1b[B\x1b[B\x1b[C");
         assert!(shell.owes_collapse(), "the switch owed the screen nothing");
         tick(&mut shell, &mut band, &mut out, &mut failures, now);
         assert!(!shell.owes_collapse(), "the collapse is still owed");
-        assert!(
-            shell.document_rows() < before,
-            "the collapse took no row off the screen"
-        );
+        // Of the screen's rows and not of the document's count, which the
+        // switch's own notice adds to.
+        assert_eq!(calls(&band), 1, "the collapse took no row off the screen");
         held(&shell, &band, &failures, "collapse switched on");
     }
 
@@ -8210,11 +8217,13 @@ mod tests {
     }
 
     #[test]
-    fn a_resize_and_a_report_in_one_tick_never_repaint_the_screen_that_was() {
+    fn a_resize_and_a_report_in_one_tick_write_the_document_once_in_the_new_colours() {
         // The same hazard on the other road. A terminal that changed size
         // re-wrapped its own document by rules this crate does not model, so
         // every cell the shadow describes is a claim about a screen that is
         // gone -- and a recolour is a claim made out of exactly those cells.
+        // The document is written again from its lines, in the palette the
+        // report set, and nothing recolours it after that.
         for report_first in [true, false] {
             let mut shell = shell();
             let mut band = Band::new();
@@ -8230,15 +8239,16 @@ mod tests {
                 adopt_resize(&mut shell, &mut band, || (30, 100));
                 shell.route_bytes(WENT_LIGHT);
             }
-            for tick_number in 0..2 {
-                let written = tick(&mut shell, &mut band, &mut out, &mut failures, now);
-                assert!(
-                    !written.contains("a streamed answer") && !written.contains("read_file ok"),
-                    "tick {tick_number} with the report {} the resize repainted \
-                     a screen that no longer exists: {written:?}",
-                    if report_first { "before" } else { "after" }
-                );
-            }
+            let first = report_first;
+            let written = tick(&mut shell, &mut band, &mut out, &mut failures, now);
+            assert_eq!(written.matches("a streamed answer").count(), 1, "{first}");
+            assert_eq!(
+                fg_spelt(&written, "read_file ok").as_deref(),
+                Some("38;5;241"),
+                "the report first, {first}: {written:?}"
+            );
+            let written = tick(&mut shell, &mut band, &mut out, &mut failures, now);
+            assert_eq!(written, "", "{first}");
         }
     }
 
@@ -9062,9 +9072,8 @@ mod tests {
         // The Task 1 seam, and the reason a resize may not be a difference: the
         // shadow is a claim about what is on the terminal's rows, and a
         // terminal that changed size re-wrapped its own document by rules xfx
-        // does not model. The frame after one is therefore the whole band --
-        // opened with the erase the Phase-1 painter wrote on every frame -- and
-        // exactly one of them.
+        // does not model. The update after one is therefore the whole screen,
+        // every row of it erased first, and exactly one of them.
         let mut shell = shell();
         let mut band = Band::new();
         let mut failures = FrameFailures::default();
@@ -9101,14 +9110,16 @@ mod tests {
         .expect("the frame after the resize");
 
         let text = String::from_utf8(out.written.clone()).expect("utf-8");
+        let blanked = |row: u16| text.contains(&format!("\u{1b}[{row};1H\u{1b}[K"));
         assert!(
-            text.contains(ERASE_BELOW),
+            (7..=30).all(blanked),
             "the frame after a resize was a difference from a screen that no \
              longer exists: {text:?}"
         );
+        let composer = shell.geometry.input_first;
         assert!(
-            text.contains("\u{1b}[28;1H\u{1b}[38;5;255m\u{2503}"),
-            "the composer was not repainted on the taller screen's composer row: {text:?}"
+            text.contains(&format!("\u{1b}[{composer};1H\u{1b}[38;5;255m\u{2503}")),
+            "the composer was not repainted: {text:?}"
         );
 
         // And exactly one of them: the damage is answered by the frame that
@@ -9438,11 +9449,10 @@ mod tests {
             .iter()
             .map(|call| String::from_utf8_lossy(call).into_owned())
             .collect();
-        assert_eq!(
-            whole.matches("LANDED").count(),
-            1,
-            "a write the terminal already took was offered again: {whole:?}"
-        );
+        // Once as the append that landed, and once with the document a screen
+        // of another size is given: never as an append offered again.
+        assert_eq!(whole.matches("LANDED").count(), 2, "{whole:?}");
+        assert!(whole.contains("\u{1b}[1;1HLANDED"), "{whole:?}");
         let retried: String = screen.0[1..]
             .iter()
             .map(|call| String::from_utf8_lossy(call).into_owned())
@@ -10543,6 +10553,14 @@ mod tests {
             self.cols = cols;
         }
 
+        /// Answers the question where the cursor is, if `written` ends on it.
+        fn say_where(&self, shell: &mut Fixture, written: &[u8]) {
+            if written.ends_with(b"\x1b[6n") {
+                let (row, col) = (self.row + 1, self.col + 1);
+                shell.route_bytes(format!("\x1b[{row};{col}R").as_bytes());
+            }
+        }
+
         /// The history and then the screen, each row as its text.
         fn everything(&self) -> Vec<String> {
             let mut rows = self.history.clone();
@@ -10607,16 +10625,6 @@ mod tests {
     /// behind the card's rail, in the history and on the screen together,
     /// and on no other row.
     fn card_once(terminal: &Terminal, words: &[String], what: &str) {
-        card_at_most_once(terminal, words, 0, what);
-    }
-
-    /// [`card_once`], with up to `lost` of the card's last rows gone: the rows
-    /// a resize's band repaint covers when tmux keeps its cursor's row as the
-    /// screen's last ([`Terminal::resize`]). Any document's last rows go the
-    /// same way under that resize, with no preview anywhere -- a one-row card
-    /// under a filled screen loses its row -- and that is the band's resize,
-    /// not the preview's.
-    fn card_at_most_once(terminal: &Terminal, words: &[String], lost: usize, what: &str) {
         let rows = terminal.everything();
         let carrying: Vec<(usize, &String)> = rows
             .iter()
@@ -10628,11 +10636,9 @@ mod tests {
             .map(|word| format!("\u{2503} {word}"))
             .collect();
         let found: Vec<String> = carrying.iter().map(|(_, row)| (*row).clone()).collect();
-        assert!(
-            found.len() + lost >= expected.len()
-                && found.len() <= expected.len()
-                && found[..] == expected[..found.len()],
-            "{what}: the card's rows, history and screen (up to {lost} of its last lost): {rows:#?}"
+        assert_eq!(
+            found, expected,
+            "{what}: the card's rows, history and screen: {rows:#?}"
         );
         let first = carrying[0].0;
         assert!(
@@ -11181,7 +11187,7 @@ mod tests {
         it.stream(
             "\n\nAnd what it comes to, in more words than one row of a narrow screen has \
                    room for.\n\n",
-            usize::MAX,
+            5,
         );
         match over {
             Over::Stream => it.stream("It goes on, and has not come to the end of this line", 5),
@@ -11228,10 +11234,8 @@ mod tests {
         fn answer(&mut self) {
             let asked = self.out.written.len();
             self.frame();
-            if self.out.written[asked..].ends_with(b"\x1b[6n") {
-                let (row, col) = (self.terminal.row + 1, self.terminal.col + 1);
-                self.shell
-                    .route_bytes(format!("\x1b[{row};{col}R").as_bytes());
+            if self.out.written.len() > asked {
+                self.terminal.say_where(&mut self.shell, &self.out.written);
             }
         }
     }
@@ -11239,7 +11243,15 @@ mod tests {
     #[test]
     fn a_screen_of_another_size_holds_what_one_of_that_size_from_the_start_does() {
         // Every row: none that was painted for the old width, and none short of
-        // what a document laid out for this one shows.
+        // what a document laid out for this one shows. The turn's dot blinks by
+        // the clock.
+        let still = |it: Streamed| -> Vec<String> {
+            let row = |row: String| match row.strip_prefix("\u{2022} ") {
+                Some(said) => format!("  {said}"),
+                None => row,
+            };
+            it.screen().into_iter().map(row).collect()
+        };
         for over in [
             Over::Nothing,
             Over::Stream,
@@ -11248,17 +11260,25 @@ mod tests {
             Over::Approval,
         ] {
             for (rows, cols) in [(24, 50), (24, 120), (14, 80), (45, 80), (16, 44), (60, 130)] {
-                let wanted = with_a_document(rows, cols, over).screen();
+                let wanted = still(with_a_document(rows, cols, over));
                 for says in [true, false] {
-                    let mut it = with_a_document(24, 80, over);
-                    it.shell.says_cursor = says;
-                    it.resize(rows, cols);
-                    assert_eq!(it.screen(), wanted, "{over:?} {rows}x{cols}, {says}");
-                    // And back: what the smaller screen had is not all it has.
-                    it.resize(24, 80);
+                    let sized = |sizes: &[(u16, u16)]| {
+                        let mut it = with_a_document(24, 80, over);
+                        it.shell.says_cursor = says;
+                        for (rows, cols) in sizes {
+                            it.resize(*rows, *cols);
+                        }
+                        still(it)
+                    };
                     assert_eq!(
-                        it.screen(),
-                        with_a_document(24, 80, over).screen(),
+                        sized(&[(rows, cols)]),
+                        wanted,
+                        "{over:?} {rows}x{cols}, {says}"
+                    );
+                    // And back: what the smaller screen had is not all it has.
+                    assert_eq!(
+                        sized(&[(rows, cols), (24, 80)]),
+                        still(with_a_document(24, 80, over)),
                         "{over:?} back from {rows}x{cols}, {says}"
                     );
                 }
@@ -11387,7 +11407,8 @@ mod tests {
         let asked = it.out.written.len();
         it.frame();
         assert_eq!(it.out.written[asked..], *b"\x1b[6n", "written blind");
-        it.now += Duration::from_secs(1);
+        // The question was written on the process's own clock.
+        it.now += Duration::from_secs(3600);
         it.frame();
         assert!(it.out.written.len() > asked + 100, "nothing after the wait");
         assert_eq!(it.screen()[29], "", "{:#?}", it.screen());
@@ -11522,6 +11543,7 @@ mod tests {
                 &mut out,
                 &mut terminal,
             );
+            shell.says_cursor = true;
             terminal.resize(rows, cols);
             adopt_resize(&mut shell, &mut band, || (rows, cols));
             for _ in 0..4 {
@@ -11532,11 +11554,9 @@ mod tests {
                     &mut out,
                     &mut terminal,
                 );
+                terminal.say_where(&mut shell, &out.written);
             }
-            // A shorter screen: the band repaint after the resize covers the
-            // card's last row, as it covers any document's.
-            let lost = usize::from(rows < 40);
-            card_at_most_once(&terminal, &words, lost, &format!("{rows}x{cols}"));
+            card_once(&terminal, &words, &format!("{rows}x{cols}"));
         }
     }
 
@@ -11882,13 +11902,8 @@ mod tests {
                 .filter(|row| carries(row))
                 .cloned()
                 .collect();
-            // The shrink's own rows first, in the order it took them; then
-            // the preview's rows it kept on the screen above the band xfx
-            // paints after it, which to xfx are the document's (a resize
-            // leaves the document's rows unknown, `Shell::resize`) and go up
-            // with it as the card is written. The band paints over the rest
-            // of what it kept. No other row: none that xfx wrote after the
-            // shrink.
+            // The shrink's own rows, in the order it took them, and no other:
+            // the ones of the preview it kept on the screen are blanked with it.
             assert!(
                 besides.len() >= took.len()
                     && besides[..took.len()] == took[..]
@@ -11896,11 +11911,10 @@ mod tests {
                 "{what}: rows of the card besides it {besides:#?}, against those the shrink \
                  took {took:#?} and kept {kept:#?}"
             );
-            // And how many, for this screen and this card: 10 rows into the
-            // history, and 2 of the preview's kept above the band.
+            // And how many, for this screen and this card.
             assert_eq!(
                 (took.len(), besides.len() - took.len()),
-                (10, 2),
+                (10, 0),
                 "{what}: the rows the shrink took, and those it kept above the band"
             );
         }

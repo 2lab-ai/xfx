@@ -714,6 +714,8 @@ impl<'a> Same<'a> {
     }
 
     fn joins(&self, row: &Row<'a>) -> bool {
+        #[cfg(test)]
+        ROWS_ASKED.with(|asked| asked.set(asked.get() + 1));
         match (self, &row.same) {
             (Self::Alone | Self::Commands, _) => false,
             (Self::Change { file, named }, Self::Change { file: other, .. }) => {
@@ -723,6 +725,43 @@ impl<'a> Same<'a> {
             (Self::Session(key), same) => *same == Self::Session(*key) || row.session == Some(*key),
             (one, other) => one == other,
         }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times a row was asked whether a call is one of its own.
+    static ROWS_ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The rows of changed files, by the file and by each path a change named it
+/// by, so that a call finds the row [`Same::joins`] would without asking every
+/// one: a turn can change hundreds of files, and each of its events lays the
+/// group out again.
+#[derive(Default)]
+struct Changed<'a> {
+    files: HashMap<Cow<'a, str>, usize>,
+    named: HashMap<Cow<'a, str>, usize>,
+}
+
+impl<'a> Changed<'a> {
+    fn row(&self, file: &str, named: &str) -> Option<usize> {
+        let (file, named) = (self.files.get(file), self.named.get(named));
+        file.into_iter().chain(named).min().copied()
+    }
+
+    /// The row a change of `file` that names it `named` is put on, if there is
+    /// one: `next` is the one it begins otherwise.
+    fn put(&mut self, file: &Cow<'a, str>, named: &Cow<'a, str>, next: usize) -> Option<usize> {
+        let at = self.row(file, named);
+        if at.is_none() {
+            self.files.insert(file.clone(), next);
+        }
+        // A path can name two rows' files, and the first of them has it.
+        let on = at.unwrap_or(next);
+        let first = self.named.entry(named.clone()).or_insert(on);
+        *first = on.min(*first);
+        at
     }
 }
 
@@ -883,6 +922,7 @@ impl<'a> Row<'a> {
 /// keeps the place of its first call and shows its latest.
 fn rows<'a>(calls: &'a [Call], retries: &Retries, open: bool, reviewing: bool) -> Vec<Row<'a>> {
     let mut rows: Vec<Row<'a>> = Vec::new();
+    let mut changed = Changed::default();
     for (index, call) in calls.iter().enumerate() {
         if retries.gone(index) || hidden(call, reviewing) {
             continue;
@@ -905,11 +945,15 @@ fn rows<'a>(calls: &'a [Call], retries: &Retries, open: bool, reviewing: bool) -
             }
         }
         let tries = retries.tries.get(&index).copied().unwrap_or(0);
-        let near = match same {
-            Same::Command(_) => rows.len().saturating_sub(1),
-            _ => 0,
+        let joined = match &same {
+            Same::Change { file, named } => changed.put(file, named, rows.len()),
+            Same::Command(_) => rows
+                .len()
+                .checked_sub(1)
+                .filter(|at| same.joins(&rows[*at])),
+            _ => rows.iter().position(|row| same.joins(row)),
         };
-        if let Some(at) = (near..rows.len()).find(|at| same.joins(&rows[*at])) {
+        if let Some(at) = joined {
             rows[at].add(call, index, tries);
             continue;
         }
@@ -5760,5 +5804,57 @@ mod tests {
             ]),
             ""
         );
+    }
+
+    #[test]
+    fn a_changed_file_is_found_by_its_name_and_not_by_asking_every_row() {
+        // The row `Same::joins` finds, whatever a file is named by, and for five
+        // hundred files no more questions than for one.
+        let names = ["a", "./a", "b", "link", "dir/../b", "c"];
+        let files = [None, Some("/real/a"), Some("/real/b")];
+        let mut seed = 7usize;
+        for _ in 0..300 {
+            let mut group = ToolGroup::default();
+            for id in 0..9 {
+                let mut next = |count: usize| {
+                    seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                    (seed >> 33) % count
+                };
+                group.start(id.to_string(), writes(names[next(names.len())]));
+                if next(4) > 0 {
+                    let finished = Finished {
+                        file: files[next(files.len())].map(str::to_string),
+                        ..changed(1, 0)
+                    };
+                    assert!(group.finish(&id.to_string(), finished).is_some());
+                }
+            }
+            let mut wanted: Vec<Row<'_>> = Vec::new();
+            for (index, call) in group.calls.iter().enumerate() {
+                let same = Same::of(call);
+                match wanted.iter().position(|row| same.joins(row)) {
+                    Some(at) => wanted[at].add(call, index, 0),
+                    None => {
+                        wanted.push(Row::new(call, index, same));
+                        wanted.last_mut().expect("it").add(call, index, 0);
+                    }
+                }
+            }
+            let shape = |rows: &[Row<'_>]| -> Vec<(usize, usize, usize)> {
+                let shape = |row: &Row<'_>| (row.began, row.index, row.calls);
+                rows.iter().map(shape).collect()
+            };
+            let got = rows(&group.calls, &Retries::default(), true, false);
+            assert_eq!(shape(&got), shape(&wanted));
+        }
+
+        let mut calls = Calls::default();
+        for n in 0..500 {
+            calls = calls.call(writes(&format!("made{n}.txt")), changed(1, 0));
+        }
+        ROWS_ASKED.with(|asked| asked.set(0));
+        let block = calls.group.block(DARK);
+        assert_eq!(block.rows.len(), 502);
+        assert_eq!(ROWS_ASKED.with(std::cell::Cell::get), 0);
     }
 }

@@ -1,0 +1,110 @@
+[
+ {
+  "chunks": [
+   "## What was done\n\n",
+   "P01 bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo.\n\n",
+   "P02 charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima.\n\n",
+   "P03 delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike.\n\n",
+   "P04 echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november.\n\n",
+   "P05 foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar.\n\n",
+   "P06 golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa.\n\n",
+   "- a first item that is long enough to wrap when the window is narrow, and lines up under its text\n- a second one with `code` and **bold words** in it\n\n",
+   "| name | what it is for | where |\n| --- | --- | --- |\n| one | the first of the rows, with some more words in it | here |\n| two | the second of the rows | there and everywhere |\n\n",
+   "```rust\nfn main() {\n    println!(\"{}\", \"a line of code that is longer than a narrow window has room for, so it wraps\");\n}\n```\n\n",
+   "---\n\n",
+   "P07 hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec.\n\n",
+   "P08 india juliet kilo lima mike november oscar papa quebec romeo sierra tango alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo.\n\n",
+   "P09 juliet kilo lima mike november oscar papa quebec romeo sierra tango alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra.\n\n",
+   "THE-ANSWER-ENDS"
+  ]
+ },
+ {
+  "holdAt": 34,
+  "delayMs": 20,
+  "chunks": [
+   "A second answer.\n\n",
+   "P10 kilo lima mike november oscar papa quebec romeo sierra tango alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango.\n\n",
+   "It is ",
+   "still ",
+   "being ",
+   "written ",
+   "when ",
+   "the ",
+   "window ",
+   "changes, ",
+   "and ",
+   "this ",
+   "is ",
+   "one ",
+   "line ",
+   "of ",
+   "it ",
+   "that ",
+   "goes ",
+   "on ",
+   "for ",
+   "more ",
+   "than ",
+   "a ",
+   "row ",
+   "word0 ",
+   "word1 ",
+   "word2 ",
+   "word3 ",
+   "word4 ",
+   "word5 ",
+   "word6 ",
+   "word7 ",
+   "word8 ",
+   "word9 ",
+   "word10 ",
+   "word11 ",
+   "word12 ",
+   "word13 ",
+   "word14 ",
+   "word15 ",
+   "word16 ",
+   "word17 ",
+   "word18 ",
+   "word19 ",
+   "word20 ",
+   "word21 ",
+   "word22 ",
+   "word23 ",
+   "word24 ",
+   "word25 ",
+   "word26 ",
+   "word27 ",
+   "word28 ",
+   "word29 ",
+   "THE-STREAM-ENDS"
+  ]
+ },
+ {
+  "tool": {
+   "name": "ask_user_question",
+   "input": {
+    "questions": [
+     {
+      "question": "Which of the two ways is it to be, the first one that is quick or the second one that is thorough?",
+      "options": [
+       {
+        "label": "The first",
+        "description": "Quick, and it leaves some of the work for later"
+       },
+       {
+        "label": "The second",
+        "description": "Thorough"
+       }
+      ]
+     }
+    ]
+   }
+  }
+ },
+ {
+  "chunks": [
+   "THE-CHOICE-IS-MADE"
+  ]
+ }
+]

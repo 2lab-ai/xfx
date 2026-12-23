@@ -510,10 +510,11 @@ mod tests {
         transcript.queue_end_line();
         transcript.queue_gutter(Gutter::None);
         transcript.queue_end_line();
+        // An answer's line is whole when it is given.
         transcript.queue_gutter(Gutter::Indent);
-        words(
-            transcript,
+        transcript.queue_push(
             "- an item with a tail that wraps under its text and goes on and on\n",
+            Role::Plain,
         );
         transcript.queue_end_line();
         let rule: Layout = Rc::new(|view| {
@@ -542,7 +543,7 @@ mod tests {
             transcript.queue_block(rows, Vec::new(), Vec::new(), Mode::Dark);
         }
         transcript.queue_end_line();
-        transcript.queue_gutter(Gutter::Indent);
+        transcript.queue_gutter(Gutter::Rail);
         words(transcript, "the last line has not ended and is not short");
     }
 
@@ -591,10 +592,8 @@ mod tests {
             give(&mut transcript, 500);
             land(&mut transcript, &mut rows);
             let letters = |rows: &[String]| -> String {
-                rows.concat()
-                    .chars()
-                    .filter(|c| c.is_alphabetic())
-                    .collect()
+                let bare = super::super::super::full_transcript::unpainted(&rows.concat());
+                bare.chars().filter(|c| c.is_alphabetic()).collect()
             };
             transcript.resize_unfinished(to);
             let whole = transcript.written.rows(view(to)).len();
