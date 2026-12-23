@@ -2028,7 +2028,7 @@ mod tests {
         // not a row of anybody's screen -- and the guard the disclosure feeds
         // (`Intent::capture`) is about the screen. Where the band really paints
         // it is the shell's case
-        // (`a_question_over_a_forks_plain_line_keeps_the_blank_row_and_names_its_controls_row`).
+        // (`a_question_over_a_last_line_keeps_the_blank_row_and_names_its_controls_row`).
         let panel = Panel::new(request("edit_file"));
         let rows = panel.rows(80, 24);
         let last_choice = rows

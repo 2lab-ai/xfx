@@ -219,11 +219,10 @@ pub const SLASH_REGISTRY: &[SlashSpec] = &[
         command: Slash::Fork,
         name: "/fork",
         aliases: &[],
-        // fx v0.0.16's row (`vercel-labs/fx@481104fd
-        // src/builtins/commands.zig:449`, commit `e4348723`): after `/rename`,
+        // fx v0.0.21's row (`src/builtins/commands.zig:1064`): after `/rename`,
         // and nothing after the name -- `/fork 2` is not the command
         // (`command_router.zig:253-256`).
-        summary: "fork the session before a prompt",
+        summary: "fork the session as it is, or before a prompt",
         category: "Session",
         has_args: false,
     },
@@ -643,16 +642,15 @@ pub const RESUME_ON_THE_LINE_SHELL: &str = "xfx: /resume picks a saved session i
 /// What `/fork` says on this surface.
 ///
 /// Upstream's `/fork` is a menu of the session's prompts in its footer, and
-/// what it forks to is a session it switches to with the chosen prompt back in
-/// its composer (`openForkMenu`, `forkBeforeSelectedPrompt`,
-/// `vercel-labs/fx@481104fd src/core/app/app_session_runtime.zig:2072-2127`).
-/// This shell has no footer for the menu and no draft to put a prompt back
-/// into: it reads a finished line at a time. It says where the menu is, as
+/// what it forks to is a session it switches to, with the chosen prompt back in
+/// its composer (`openForkMenu`, `forkAtSelection`, `app_session_runtime.zig`
+/// v0.0.21). This shell has no footer for the menu and no draft to put a prompt
+/// back into: it reads a finished line at a time. It says where the menu is, as
 /// `/resume` says where its picker is, rather than forking at a point the user
 /// did not pick; it writes nothing.
-pub const FORK_ON_THE_LINE_SHELL: &str = "xfx: /fork picks the prompt to fork the session \
-     before in the full-screen shell, and this line-oriented shell has no menu; without \
-     XFX_TUI=0, xfx opens the full-screen one";
+pub const FORK_ON_THE_LINE_SHELL: &str = "xfx: /fork picks where to fork the session in the \
+     full-screen shell, and this line-oriented shell has no menu; without XFX_TUI=0, xfx opens \
+     the full-screen one";
 
 /// What `/fast` and `/ultrafast` say on this surface.
 ///

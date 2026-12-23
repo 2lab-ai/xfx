@@ -17277,21 +17277,20 @@ fn a_rule_remembered_before_the_first_prompt_decides_that_prompts_call_without_a
 /// hand, as the one that just answered may still be.
 fn open_the_fork_menu(session: &Session) {
     let deadline = Instant::now() + WAIT;
-    let busy = "/fork is available once the current turn finishes";
-    let menu = |text: &str| {
-        Screen::painted(text, 40, 120).is_some_and(|screen| screen.find("enter fork").is_some())
+    let menu = || {
+        let text = session.text();
+        Screen::painted(&text, 40, 120).is_some_and(|screen| screen.find("enter fork").is_some())
     };
     loop {
-        let refusals = session.text().matches(busy).count();
         session.type_bytes(b"/fork\r");
-        let text = session.wait_until("the Fork menu, or `/fork` refused", |text| {
-            menu(text) || text.matches(busy).count() > refusals
-        });
-        if menu(&text) {
-            return;
+        let answered = Instant::now() + std::time::Duration::from_millis(500);
+        while Instant::now() < answered {
+            if menu() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert!(Instant::now() < deadline, "the turn never ended");
-        std::thread::sleep(std::time::Duration::from_millis(50));
     }
 }
 
@@ -17323,19 +17322,16 @@ fn forked_from(sandbox: &Sandbox, id: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Remembers a deny for one exact call before the first prompt, has the second
-/// turn's model make that call -- refused by the rule -- then forks before the
-/// second prompt and sends it again in the fork, whose model makes the same
-/// call. Answers the five requests the turns sent, oldest first: the fork's
-/// tool result is the last.
-///
-/// The fork keeps the first turn, so the rule was in force at the cut: fx
-/// v0.0.16's fork holds it (its `set permissions` line is among the lines
-/// 2..S `openFork` copies, `src/core/session_manager/session.zig:1744-1747`,
-/// `copyFolded`, `:1837-1868@481104fd`).
-fn a_denied_call_made_again_in_a_fork(
+/// Remembers `decision` for one exact call before the first prompt, has the
+/// second turn's model make that call -- which the rule answers -- then forks
+/// before the second prompt and sends it again in the fork, whose model makes
+/// the same call. Answers the five requests the turns sent, oldest first: the
+/// fork's tool result is the last. A call a person is asked about ends no turn,
+/// so none was.
+fn a_call_made_again_in_a_fork(
     sandbox: &Sandbox,
     mode: &str,
+    decision: &str,
     remember: &str,
     tool: &str,
     input: Value,
@@ -17360,6 +17356,7 @@ fn a_denied_call_made_again_in_a_fork(
     command.env("XFX_PERMISSION_MODE", mode);
     let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
     session.wait_for(READY);
+    let question = format!("Remember {decision} for this saved session?");
     session.type_bytes(format!("\x1b[200~{remember}\x1b[201~").as_bytes());
     // The paste is whole in the composer before Enter: a key that follows
     // its end marker in the same read is ignored, not pressed.
@@ -17370,28 +17367,23 @@ fn a_denied_call_made_again_in_a_fork(
         &[],
     );
     session.type_bytes(b"\r");
-    on_screen(
-        &session,
-        (40, 120),
-        &["Remember deny for this saved session?"],
-        &[],
-    );
+    on_screen(&session, (40, 120), &[&question], &[]);
     session.type_bytes(b"\r");
     on_screen(
         &session,
         (40, 120),
         &["saved-session permission rule updated"],
-        &["Remember deny for this saved session?"],
+        &[&question],
     );
     session.type_bytes(b"first prompt\r");
     session.wait_for("MARKER-ONE");
     session.type_bytes(b"second prompt\r");
     session.wait_for("MARKER-TWO");
 
-    // The menu opens on the newest prompt: Enter forks before it, keeping the
-    // first turn, and puts it back in the composer.
+    // The newest prompt is over the row the menu opens on: Enter forks before
+    // it, keeping the first turn, and puts it back in the composer.
     open_the_fork_menu(&session);
-    session.type_bytes(b"\r");
+    session.type_bytes(b"\x1b[A\r");
     on_screen(
         &session,
         (40, 120),
@@ -17440,12 +17432,13 @@ fn tool_result_of(request: &support::fake_gateway::CapturedRequest, id: &str) ->
 fn a_remembered_deny_still_refuses_its_write_in_a_fork_in_auto() {
     // `auto` admits a write inside the workspace on its own; a remembered deny
     // is what stops this one, in the source and -- because the fork carries
-    // the source's remembered denies -- in the fork. Red before: the fork's
+    // the source's rules -- in the fork. Red before: the fork's
     // directory had no `permissions.json`, so `auto` wrote `b.txt`.
     let sandbox = Sandbox::new();
-    let requests = a_denied_call_made_again_in_a_fork(
+    let requests = a_call_made_again_in_a_fork(
         &sandbox,
         "auto",
+        "deny",
         r#"/permissions remember deny write_file {"path":"b.txt","content":"y"}"#,
         "write_file",
         serde_json::json!({"path": "b.txt", "content": "y"}),
@@ -17477,9 +17470,10 @@ fn a_remembered_deny_still_refuses_its_read_in_a_fork_in_ask() {
     // to the model from the fork.
     let sandbox = Sandbox::new();
     std::fs::write(sandbox.workspace.join("secret.txt"), "hunter2\n").expect("the secret");
-    let requests = a_denied_call_made_again_in_a_fork(
+    let requests = a_call_made_again_in_a_fork(
         &sandbox,
         "ask",
+        "deny",
         r#"/permissions remember deny read_file {"path":"secret.txt"}"#,
         "read_file",
         serde_json::json!({"path": "secret.txt"}),
@@ -17502,6 +17496,30 @@ fn a_remembered_deny_still_refuses_its_read_in_a_fork_in_ask() {
             .iter()
             .all(|request| !request.body.contains("hunter2")),
         "the fork read what the source's remembered deny refused"
+    );
+}
+
+#[test]
+fn a_remembered_allow_runs_its_command_in_a_fork_without_a_question() {
+    // `ask` asks about every command, so only the source's rule can let this
+    // one by in the fork. Red before: the fork held no allow and asked.
+    let sandbox = Sandbox::new();
+    let requests = a_call_made_again_in_a_fork(
+        &sandbox,
+        "ask",
+        "allow",
+        r#"/permissions remember allow terminal {"action":"exec","command":"echo ran >> made.txt"}"#,
+        "terminal",
+        serde_json::json!({"action": "exec", "command": "echo ran >> made.txt"}),
+    );
+    for (request, id) in [(2, "in-source"), (4, "in-fork")] {
+        let result = tool_result_of(&requests[request], id);
+        assert_ne!(result["output"]["type"], "execution-denied", "{result}");
+    }
+    let made = std::fs::read_to_string(sandbox.workspace.join("made.txt")).expect("it ran");
+    assert_eq!(
+        made, "ran\nran\n",
+        "once in the source and once in the fork"
     );
 }
 
@@ -17563,7 +17581,7 @@ fn a_fork_of_a_fork_keeps_the_deny_and_a_revoke_there_spends_its_own_generation(
     let fork_from = |session: &Session, from: &str, marker: &str| -> String {
         let known = sandbox.session_ids();
         open_the_fork_menu(session);
-        session.type_bytes(b"\r");
+        session.type_bytes(b"\x1b[A\r");
         let deadline = Instant::now() + WAIT;
         let made = loop {
             let fresh: Vec<String> = sandbox
@@ -17582,7 +17600,8 @@ fn a_fork_of_a_fork_keeps_the_deny_and_a_revoke_there_spends_its_own_generation(
             session,
             (40, 120),
             &[
-                &format!("original session xfx --resume {from}"),
+                "Resume the original session with:",
+                &format!("xfx --resume {from}"),
                 "second prompt",
             ],
             &["enter fork"],

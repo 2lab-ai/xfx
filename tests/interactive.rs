@@ -829,9 +829,7 @@ fn slash_fork_says_where_the_menu_is_and_forks_nothing() {
     session.type_line("/fork");
     let text = session.wait_for("has no menu");
     assert!(
-        text.contains(
-            "xfx: /fork picks the prompt to fork the session before in the full-screen shell"
-        ),
+        text.contains("xfx: /fork picks where to fork the session in the full-screen shell"),
         "{text}"
     );
     assert!(sandbox.session_ids().is_empty(), "a session was opened");

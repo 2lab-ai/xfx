@@ -2660,20 +2660,15 @@ impl Runtime {
     }
 
     /// What a `/fork` can start before (`openForkMenu` and `forkPoints`,
-    /// `vercel-labs/fx@481104fd src/core/app/app_session_runtime.zig:2072-2096`,
-    /// `src/core/session/session_adapter.zig:2388-2416`): each turn of the
-    /// conversation that ended -- finished or stopped -- with what was typed
-    /// for it, oldest first, as upstream takes one point per `assistant` or
-    /// `interrupted` turn.
+    /// `app_session_runtime.zig`, `session_adapter.zig` v0.0.21): each turn of
+    /// the conversation with what was typed for it, oldest first. No turn runs
+    /// while this is asked, so one with no end is one its process left, which
+    /// is over as a stopped one is.
     ///
-    /// Only where the store would make the fork: before turn `n`, turn `n - 1`
-    /// has to have ended too (`SessionStore::fork`, which refuses a kept turn
-    /// that has not), so a turn after one whose conclusion never reached the
-    /// log is not offered -- the menu does not list a fork that would only
-    /// fail. No conversation is nothing asked yet: no point, which is
-    /// upstream's `nothing to fork yet` at launch. A log that stopped taking
-    /// what it was given is not what the screen shows, and is upstream's
-    /// `/fork needs a saved session` ([`ForkPoints::Unsaved`]).
+    /// No conversation is nothing asked yet: no point, which is upstream's
+    /// `nothing to fork yet` at launch. A log that stopped taking what it was
+    /// given is not what the screen shows, and is upstream's `/fork needs a
+    /// saved session` ([`ForkPoints::Unsaved`]).
     ///
     /// Read from the conversation's own state, which is its log as published:
     /// every commit publishes ([`crate::session::SessionRecorder::commit`]).
@@ -2691,12 +2686,10 @@ impl Runtime {
             return ForkPoints::Unsaved;
         }
         let turns = &conversation.recorder.state().turns;
-        let ended = |index: usize| turns.get(index).is_some_and(|turn| turn.outcome.is_some());
         ForkPoints::Points(
             turns
                 .iter()
                 .enumerate()
-                .filter(|(index, _)| ended(*index) && (*index == 0 || ended(index - 1)))
                 .map(|(index, turn)| ForkPoint {
                     turn: index + 1,
                     prompt: turn.user.clone(),
@@ -17694,10 +17687,10 @@ mod tests {
     }
 
     #[test]
-    fn a_fork_is_offered_before_each_prompt_whose_turn_and_the_one_before_it_ended() {
-        // `forkPoints` (`session_adapter.zig:2388-2416@481104fd`): one point
-        // per turn that ended, oldest first, with what was typed. Nothing asked
-        // yet is no point at all -- upstream's `nothing to fork yet`.
+    fn a_fork_is_offered_before_each_prompt_and_of_the_session_as_it_stands() {
+        // `forkPoints` (`session_adapter.zig` v0.0.21): one point per turn,
+        // oldest first, with what was typed. Nothing asked yet is no point at
+        // all -- upstream's `nothing to fork yet`.
         let home = tempfile::tempdir().expect("a home");
         let workspace = tempfile::tempdir().expect("a workspace");
         let config = config(home.path(), workspace.path());
@@ -17723,13 +17716,33 @@ mod tests {
             ]
         );
         // A turn whose conclusion never reached the log -- a crash mid-turn --
-        // is not offered, and neither is the one after it: the store refuses a
-        // fork that would keep it.
+        // is one too, and the session as it stands holds it, over.
         let conversation = state.conversation.as_mut().expect("open");
         conversation.recorder.commit(SessionEvent::UserMessage {
             text: "cut off".to_string(),
         });
-        assert_eq!(points(&state).len(), 2);
+        assert_eq!(points(&state)[2], (3, "cut off".to_string()));
+        let source = conversation_id(&state);
+        let before = log_of(&state, &source);
+        let (replay, _) = state
+            .fork(ForkAt::Now, &CancelToken::new())
+            .expect("forked");
+        let sent = |replay: &super::super::hydration::Hydration| -> Vec<String> {
+            replay.turns.iter().map(|turn| turn.sent.clone()).collect()
+        };
+        assert_eq!(sent(&replay), ["first\nprompt", "second prompt", "cut off"]);
+        assert_eq!(log_of(&state, &source), before, "the source was written");
+        let turns = &state
+            .conversation
+            .as_ref()
+            .expect("open")
+            .recorder
+            .state()
+            .turns;
+        assert_eq!(turns[2].outcome, Some(TurnConclusion::left()));
+        // It goes on from there.
+        assert!(matches!(one_turn_of(&mut state, "go on", "C"), Ended::Turn));
+        assert_eq!(points(&state).len(), 4);
     }
 
     #[test]

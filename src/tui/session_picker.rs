@@ -594,6 +594,12 @@ impl SessionPicker {
         self.pending = Some(id);
     }
 
+    /// Whether session `id`, or a fork of it, was chosen here and is on its way
+    /// in.
+    pub(crate) fn waits_for(&self, id: &str) -> bool {
+        self.pending.as_deref() == Some(id)
+    }
+
     /// Whether a session chosen here is on its way in.
     pub(crate) fn is_resuming(&self) -> bool {
         self.pending.is_some()
