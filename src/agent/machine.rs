@@ -1551,6 +1551,7 @@ impl TurnMachine {
                     .clipped(&call.name, self.request.tools.limits().max_output_bytes),
             };
 
+            let watched = result.watched.as_deref();
             events
                 .emit(&Event::ToolResult {
                     call_id: call.id.clone(),
@@ -1566,7 +1567,9 @@ impl TurnMachine {
                             result.outcome,
                             &result.output,
                         ),
-                        file: result.file.as_ref().map(|file| file.display().to_string()),
+                        file: watched
+                            .and_then(|watched| watched.file.as_ref())
+                            .map(|file| file.display().to_string()),
                     },
                 })
                 .map_err(TurnError::Sink)?;
@@ -1601,7 +1604,7 @@ impl TurnMachine {
             if let Some(change) = &result.change {
                 journal.change_made(&call.id, change);
             }
-            if let Some(presented) = &result.presented {
+            if let Some(presented) = watched.and_then(|watched| watched.presented.as_ref()) {
                 journal.presented(&call.id, &call.name, presented);
             }
             // A call that failed is said as one on the wire, and one that was

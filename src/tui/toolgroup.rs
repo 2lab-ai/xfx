@@ -295,6 +295,9 @@ impl Kind {
     }
 }
 
+/// Commands coloured once, by their text and whether the screen is dark.
+type Colours = RefCell<HashMap<(String, bool), String>>;
+
 /// The calls of one group, in the order they started.
 #[derive(Debug, Default)]
 pub(crate) struct ToolGroup {
@@ -319,7 +322,7 @@ pub(crate) struct ToolGroup {
     /// Each command as the highlighter coloured it, by its text and mode.
     /// The block is drawn again whole on every change, in both modes, and the
     /// colouring depends on nothing else.
-    colours: RefCell<HashMap<(String, bool), String>>,
+    colours: Colours,
 }
 
 /// Whether the model may still add a call to a group.
@@ -1090,7 +1093,7 @@ struct Paint<'a> {
     base: &'static str,
     failure: &'static str,
     reset: &'static str,
-    commands: Option<(&'a RefCell<HashMap<(String, bool), String>>, Palette)>,
+    commands: Option<(&'a Colours, Palette)>,
     /// Whether a file's name links to it.
     links: bool,
 }
@@ -1105,7 +1108,7 @@ impl<'a> Paint<'a> {
         links: false,
     };
 
-    fn block(palette: Palette, colours: &'a RefCell<HashMap<(String, bool), String>>) -> Self {
+    fn block(palette: Palette, colours: &'a Colours) -> Self {
         Self {
             base: palette.statusline(),
             failure: palette.dim(),

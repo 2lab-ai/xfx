@@ -49,7 +49,7 @@ impl About {
 pub struct End {
     /// Why it failed ([`reason`]).
     pub reason: Option<String>,
-    /// The file it read or changed ([`super::ToolResult::file`]).
+    /// The file it read or changed ([`super::Watched::file`]).
     pub file: Option<String>,
 }
 

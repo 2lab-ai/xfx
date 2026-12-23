@@ -39,7 +39,7 @@ pub use spec::is_refusal;
 pub use spec::{
     Activity, InputSchema, LineChanges, Outcome, PermissionKind, Presentation, Property,
     PropertyKind, RaceInterlude, Shown, ToolContext, ToolDecoder, ToolExecutor, ToolInput,
-    ToolLimits, ToolResult, ToolSession, ToolSpec, ToolValidator,
+    ToolLimits, ToolResult, ToolSession, ToolSpec, ToolValidator, Watched,
 };
 
 /// Every tool name this build advertises, in registry order.

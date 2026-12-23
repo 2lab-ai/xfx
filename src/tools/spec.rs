@@ -501,24 +501,31 @@ pub struct ToolResult {
     /// result is returned by value through every refusal path, and most
     /// carry no change.
     pub change: Option<Box<ApprovalDiff>>,
-    /// What the person watching is shown of the call where that is not what
-    /// the model is told: a command its turn stopped, whose model-facing
-    /// answer is only `aborted by user` while upstream's full transcript
-    /// shows the command's output and the signal it died of
-    /// (`fx-resume-tools-40x120-live-ctrl-o`: `│ signal 15`). Never part of
+    /// What only the person watching is told of the call. Never part of
     /// [`Self::output`] or of the session's log. Boxed for the reason
     /// [`Self::change`] is.
-    pub presented: Option<Box<String>>,
+    pub watched: Option<Box<Watched>>,
     /// The image the result carries for the model beside [`Self::output`]:
     /// `read_file` of an image file (`read_file.zig:228-278`), and none for
     /// any other call. Only a result that succeeded carries one. Boxed: a
     /// result travels by value through every refusal path, and almost none
     /// carries an image.
     pub image: Option<Box<crate::image::ToolImage>>,
+}
+
+/// What only the person watching is told of a call ([`ToolResult::watched`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Watched {
+    /// What they are shown where that is not what the model is told: a command
+    /// its turn stopped, whose model-facing answer is only `aborted by user`
+    /// while upstream's full transcript shows the command's output and the
+    /// signal it died of (`fx-resume-tools-40x120-live-ctrl-o`:
+    /// `│ signal 15`).
+    pub presented: Option<String>,
     /// The file it read or changed, as it was resolved: what the call's row
     /// links to. Never the path the model named, which a symlink can make
-    /// another file. Boxed for the reason [`Self::change`] is.
-    pub file: Option<Box<std::path::Path>>,
+    /// another file.
+    pub file: Option<std::path::PathBuf>,
 }
 
 /// What follows the tool's name in every refusal ([`ToolResult::refused`]).
@@ -546,9 +553,8 @@ impl ToolResult {
             outcome: Outcome::Finished,
             changes: None,
             change: None,
-            presented: None,
+            watched: None,
             image: None,
-            file: None,
         }
     }
 
@@ -590,22 +596,21 @@ impl ToolResult {
             outcome: Outcome::Finished,
             changes: None,
             change: None,
-            presented: None,
+            watched: None,
             image: None,
-            file: None,
         }
     }
 
     /// The same result, of a call that read or changed `file`.
     pub fn of_file(mut self, file: &std::path::Path) -> Self {
-        self.file = Some(file.into());
+        self.watched.get_or_insert_default().file = Some(file.to_path_buf());
         self
     }
 
     /// The same result, showing the person watching `presented` instead of
-    /// its output ([`Self::presented`]).
+    /// its output ([`Watched::presented`]).
     pub fn presenting(mut self, presented: String) -> Self {
-        self.presented = Some(Box::new(presented));
+        self.watched.get_or_insert_default().presented = Some(presented);
         self
     }
 
