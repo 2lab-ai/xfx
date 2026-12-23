@@ -13904,12 +13904,16 @@ fn a_compactions_number_goes_on_when_its_notes_break_off_and_another_model_write
     wait_for_conclusions(&sandbox, 2);
     session.type_bytes(b"/compact\r");
 
-    // The numbers the row has shown, in order.
+    // The numbers the row has shown, in order: what each frame left on the
+    // screen, since a frame writes only the cells that changed.
     let shown = |text: &str| -> Vec<usize> {
-        without_colour(text)
-            .split("Compacting ")
-            .skip(1)
-            .filter_map(|rest| rest.split_once("% (")?.0.parse().ok())
+        text.match_indices(FRAME_END)
+            .filter_map(|(at, end)| Screen::painted(&text[..at + end.len()], 40, 120))
+            .filter_map(|screen| {
+                let row = screen.row_text(screen.find("Compacting ")?);
+                let number = row.split_once("Compacting ")?.1.split_once("% (")?.0;
+                number.parse().ok()
+            })
             .collect()
     };
     // The second request waits, and the row is past what the first one wrote:
@@ -13922,6 +13926,7 @@ fn a_compactions_number_goes_on_when_its_notes_break_off_and_another_model_write
     on_screen(&session, (40, 120), &[COMPACTED], &["Compacting"]);
     let numbers = shown(&session.text());
     assert!(numbers.is_sorted(), "the number went back: {numbers:?}");
+    assert!(numbers.contains(&33), "{numbers:?}");
     assert_eq!(checkpoints(&sandbox).len(), 1);
     session.type_bytes(b"/quit\r");
     assert_eq!(session.wait_exit().code(), Some(0));

@@ -36,6 +36,9 @@ seconds. Same script on both.
 | 12 s | `• Compacting 99% (12s)` | `• Compacting 99% (12s)` |
 | end | `✓ Context compacted (26s)` | `✓ Context compacted (24s)` |
 
+On llmux, from a loopback daemon that waits 10 seconds and then writes the notes in pieces, xfx said 33 % at 1 s, 35 % at
+5 s, 37 % at 9 s, 69 % at 14 s, 99 % at 18 s and `✓ Context compacted (21s)`.
+
 ## Behaviour
 
 - The number is the share of the notes written, counted from the reply as it streams. While a request waits, it earns a
@@ -44,7 +47,3 @@ seconds. Same script on both.
 - An automatic compaction counts from 0 and holds its turn's clock. The turn's summary leaves the compaction out, live
   and on a resume.
 - `Check authentication` is said only where there is no provider to ask.
-
-## Not verified
-
-- The captures ran on the Gateway wire. On llmux the count comes from the same function, with no capture of its own.
