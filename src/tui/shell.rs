@@ -4139,7 +4139,7 @@ impl Shell {
         // holds its own prompt after this ([`Self::forked_into`]).
         self.fork_prompt_held = None;
         self.tally = Tally::default();
-        self.context_used = None;
+        self.context_used = replay.context_used;
         self.forget_session_title();
         // Past every image number the session's prompts already name, so a
         // new attachment's `[Image #N]` is never one of theirs.
@@ -35164,6 +35164,7 @@ mod tests {
             unauthenticated: None,
             model_replaced: false,
             moved: None,
+            context_used: None,
             next_image: 1,
         }
     }
@@ -35493,6 +35494,8 @@ mod tests {
             renamed: None,
             goal: None,
             checkpoint: None,
+            context_used: None,
+            calibration: None,
             turn_settings: None,
         };
         Hydration::of(&state, None)

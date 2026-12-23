@@ -246,6 +246,18 @@ impl TurnConclusion {
     }
 }
 
+/// A request as xfx measured it before it went, and the provider's count of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CountedRequest {
+    pub model: String,
+    pub input_tokens: u64,
+    pub bytes: u64,
+    pub text_tokens: u64,
+    /// The digest of its images, in order; absent when it carried none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub images: Option<String>,
+}
+
 /// Where a fork came from ([`SessionEvent::SessionStarted`]'s `forked_from`):
 /// upstream's `ForkOrigin { id, seq }` (`vercel-labs/fx@481104fd
 /// src/core/session_manager/schema.zig:113`).
@@ -542,6 +554,15 @@ pub enum SessionEvent {
         /// Absent on a frame written before it was.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         turn_output_tokens: Option<u64>,
+        /// The turn's last request the provider counted, beside xfx's own
+        /// measure of it, for the next process to go on estimating by
+        /// (`request_estimate` of a call's record,
+        /// `restoreRequestTokenCalibration`, `src/core/agent/runtime/agent.zig`,
+        /// `vercel-labs/fx` v0.0.21). An older build reads past it. Absent
+        /// where nothing measured the turn's requests, and when a compaction
+        /// has replaced what was measured.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        counted: Option<CountedRequest>,
     },
     /// The turn ended. Exactly one per opened turn.
     TurnConcluded { outcome: TurnConclusion },
@@ -1255,6 +1276,7 @@ mod tests {
                 input_tokens: None,
                 output_tokens: Some(1),
                 turn_output_tokens: None,
+                counted: None,
             },
             SessionEvent::TurnConcluded {
                 outcome: TurnConclusion::Interrupted {
@@ -1432,6 +1454,7 @@ mod tests {
                 input_tokens: Some(11),
                 output_tokens: Some(7),
                 turn_output_tokens: None,
+                counted: None,
             }
         );
         assert_eq!(frame.encode().expect("encodes").trim_end(), line);
@@ -1445,6 +1468,7 @@ mod tests {
                 input_tokens: Some(1300),
                 output_tokens: Some(40),
                 turn_output_tokens: Some(80),
+                counted: None,
             },
         );
         let encoded = frame.encode().expect("encodes");
@@ -1471,6 +1495,7 @@ mod tests {
                 input_tokens: Some(52000),
                 output_tokens: Some(3100),
                 turn_output_tokens: None,
+                counted: None,
             }
         );
         assert!(
@@ -1501,6 +1526,7 @@ mod tests {
                     input_tokens: None,
                     output_tokens: None,
                     turn_output_tokens: None,
+                    counted: None,
                 },
                 "{line}"
             );

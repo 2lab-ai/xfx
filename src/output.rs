@@ -2227,6 +2227,8 @@ mod tests {
             goal: None,
             turn_settings: None,
             checkpoint: None,
+            context_used: None,
+            calibration: None,
         }
     }
 

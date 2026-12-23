@@ -200,6 +200,7 @@ fn usage() -> SessionEvent {
         input_tokens: Some(6),
         output_tokens: Some(40),
         turn_output_tokens: Some(40),
+        counted: None,
     }
 }
 

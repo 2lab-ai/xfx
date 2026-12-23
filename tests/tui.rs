@@ -14583,6 +14583,7 @@ fn session_recorded_at_nought(sandbox: &Sandbox, reply: &str) -> String {
             input_tokens: Some(0),
             output_tokens: Some(5),
             turn_output_tokens: Some(5),
+            counted: None,
         },
         SessionEvent::TurnConcluded {
             outcome: TurnConclusion::Final {
@@ -14671,6 +14672,54 @@ fn llmuxs_count_of_a_gpt_turn_says_when_the_next_request_is_compacted() {
     assert!(sent[1].body.contains("<compacted_conversation>"));
     // And the answer is asked to stay in the quarter of it the prompt leaves.
     assert_eq!(sent[1].json()["max_tokens"], 4_000);
+    session.type_bytes(b"/quit\r");
+    assert_eq!(session.wait_exit().code(), Some(0));
+}
+
+#[test]
+fn a_resumed_session_has_its_last_count_on_the_meter_and_measures_its_next_request_by_it() {
+    // As above, in two processes: the second one has the first one's count
+    // before it has asked anything, on the meter and for its first request.
+    use support::fake_llmux::gpt_answer;
+    let sandbox = Sandbox::new();
+    let (daemon, mut first) = metered_llmux(
+        &sandbox,
+        vec![
+            gpt_answer("MARKER-COUNTED", (15_000, 0, 0)),
+            gpt_answer("MARKER-AFTER", (9_000, 0, 0)),
+        ],
+        16_000,
+    );
+    let id = session_recorded_at_nought(&sandbox, &lines_of_evidence(100));
+    first.arg("--resume").arg(&id);
+    let pty = Pty::open();
+    pty.resize(24, 120);
+    let mut session = Session::spawn_without_taking_the_terminal(&pty, first);
+    session.wait_for(READY);
+    session.type_bytes(b"count this\r");
+    session.wait_for("MARKER-COUNTED");
+    wait_for_conclusions(&sandbox, 2);
+    session.type_bytes(b"/quit\r");
+    assert_eq!(session.wait_exit().code(), Some(0));
+    assert!(checkpoints(&sandbox).is_empty(), "the estimate was past it");
+
+    let mut second = sandbox.command_with_llmux(&daemon);
+    second.env("XFX_TUI", "1").env_remove("TMUX");
+    second.arg("--resume").arg(&id);
+    let settings = std::fs::read_to_string(sandbox.settings_path()).expect("the profile");
+    let mut settings: Value = serde_json::from_str(&settings).expect("a document");
+    settings["statusLine"] = serde_json::json!({ "context": true });
+    std::fs::write(sandbox.settings_path(), settings.to_string()).expect("the profile");
+    let pty = Pty::open();
+    pty.resize(24, 120);
+    let mut session = Session::spawn_without_taking_the_terminal(&pty, second);
+    on_screen(&session, (24, 120), &["m-1 \u{b7} 15k/16k 93%"], &[]);
+    session.type_bytes(b"and go on\r");
+    session.wait_for("MARKER-AFTER");
+    wait_for_checkpoints(&sandbox, 1);
+    let sent = daemon.message_requests();
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert!(sent[1].body.contains("<compacted_conversation>"));
     session.type_bytes(b"/quit\r");
     assert_eq!(session.wait_exit().code(), Some(0));
 }

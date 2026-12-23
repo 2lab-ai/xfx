@@ -223,6 +223,7 @@ fn evidence_events() -> Vec<SessionEvent> {
             input_tokens: Some(11),
             output_tokens: Some(7),
             turn_output_tokens: None,
+            counted: None,
         },
         SessionEvent::PermissionGrantRecorded {
             tool: "edit_file".to_string(),

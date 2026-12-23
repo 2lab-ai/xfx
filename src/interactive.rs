@@ -1164,7 +1164,8 @@ pub(crate) struct Conversation {
     /// which the TUI's compaction scales its estimates by
     /// ([`crate::agent::compact::Calibration`]). Upstream keeps it on the
     /// conversation's agent (`agent.zig:14-19`), so it goes with this one:
-    /// `/new` and a resume start without it, and a provider switch keeps it
+    /// `/new` starts without it, a resume has the one the log kept
+    /// ([`crate::session::DurableState::calibration`]), and a provider switch keeps it
     /// with the conversation -- a count applies only to the model that made
     /// it ([`crate::agent::compact::Calibration::applies`]), as upstream's
     /// (`orchestrator.zig:7293-7299`).
@@ -1437,6 +1438,7 @@ pub(crate) fn bind_conversation(
     for grant in &session.state().grants {
         permissions.grant(grant.clone());
     }
+    let calibration = session.state().calibration.clone();
     let recorder = SessionRecorder::new(store.clone(), session);
     let mut tools = ToolContext::new(scope)
         .with_permissions(permissions)
@@ -1447,7 +1449,7 @@ pub(crate) fn bind_conversation(
     Conversation {
         recorder,
         tools,
-        calibration: std::sync::Arc::default(),
+        calibration: std::sync::Arc::new(std::sync::Mutex::new(calibration)),
     }
 }
 

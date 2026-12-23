@@ -72,8 +72,8 @@ use crate::goal::Status;
 use crate::output::{Event, EventSink, Resend};
 use crate::session::store::left;
 use crate::session::{
-    CancellationOrigin, LineCounts, RecordedChange, RecordedToolCall, SessionEvent, SteerSource,
-    TerminalReason, ToolEnding, TurnConclusion,
+    CancellationOrigin, CountedRequest, LineCounts, RecordedChange, RecordedToolCall, SessionEvent,
+    SteerSource, TerminalReason, ToolEnding, TurnConclusion,
 };
 use crate::tools::question::ASK_USER_QUESTION;
 use crate::tools::{Outcome, Registry};
@@ -430,6 +430,9 @@ pub struct TurnMachine {
     /// The request the next step sends, as the compactor was shown it, for
     /// the provider's count of it ([`StepCompactor::answered`]).
     measured: Option<crate::agent::compact::RequestCost>,
+    /// The last of those the provider counted, for the log to keep
+    /// ([`SessionEvent::UsageRecorded`]'s `counted`).
+    counted: Option<CountedRequest>,
     /// The sentence a stopped compaction stopped the turn with
     /// ([`StepCompactor::stopped`]).
     compaction_stop: Option<String>,
@@ -696,6 +699,7 @@ impl TurnMachine {
             suffix_start: 0,
             exchange_ends: Vec::new(),
             measured: None,
+            counted: None,
             compaction_stop: None,
             compacted_in_turn: false,
             output: String::new(),
@@ -984,6 +988,7 @@ impl TurnMachine {
                 input_tokens,
                 output_tokens,
                 turn_output_tokens: Some(self.written),
+                counted: self.counted.take(),
             });
         }
 
@@ -1134,6 +1139,13 @@ impl TurnMachine {
                         self.compactor.as_mut(),
                     ) {
                         compactor.answered(&request, input);
+                        self.counted = Some(CountedRequest {
+                            model: self.request.model.clone(),
+                            input_tokens: input,
+                            bytes: request.bytes as u64,
+                            text_tokens: request.text_tokens as u64,
+                            images: request.images.as_ref().map(super::compact::to_hex),
+                        });
                     }
                     *completion
                 }
@@ -1832,6 +1844,7 @@ impl TurnMachine {
     /// Takes a compaction's history, and its share of this turn's own steps.
     fn compacted(&mut self, compaction: StepCompaction) {
         self.compacted_in_turn = true;
+        self.counted = None;
         self.history = compaction.history;
         // The start of exchange `exchanges`, counted from the turn's first:
         // right after the results of the step before it, so the steers that
@@ -2523,6 +2536,7 @@ mod tests {
                 input_tokens: None,
                 output_tokens: None,
                 turn_output_tokens: Some(0),
+                counted: None,
             }]
         );
 

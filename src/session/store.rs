@@ -1002,6 +1002,15 @@ pub struct DurableState {
     /// it covers are still in [`Self::turns`] -- a resumed screen shows them
     /// -- and [`Self::history_messages`] sends its compacted form instead.
     pub checkpoint: Option<Checkpoint>,
+    /// How much of the model's window the conversation took when a provider
+    /// last said so: what the context meter shows, which moves on a turn's
+    /// count alone, as the live one does. A count of nought is none: a build
+    /// before 1.0 wrote it for a provider that gave no count.
+    pub context_used: Option<u64>,
+    /// The provider's count of the last measured request, for estimates to be
+    /// scaled by ([`crate::agent::compact::Calibration`]). Gone with a
+    /// compaction, as in the process that made it.
+    pub calibration: Option<crate::agent::compact::Calibration>,
 }
 
 impl DurableState {
@@ -1025,6 +1034,8 @@ impl DurableState {
             goal: None,
             turn_settings: None,
             checkpoint: None,
+            context_used: None,
+            calibration: None,
         }
     }
 
@@ -3947,7 +3958,16 @@ fn apply(state: &mut DurableState, envelope: &EventEnvelope) -> Result<(), Strin
             input_tokens,
             output_tokens,
             turn_output_tokens,
+            counted,
         } => {
+            state.context_used = input_tokens.filter(|used| *used > 0).or(state.context_used);
+            if let Some(counted) = counted {
+                let compactions = state
+                    .checkpoint
+                    .as_ref()
+                    .map_or(0, |past| past.count as u64);
+                state.calibration = crate::agent::compact::Calibration::kept(counted, compactions);
+            }
             state.total_input_tokens = state
                 .total_input_tokens
                 .saturating_add(input_tokens.unwrap_or(0));
@@ -4067,6 +4087,7 @@ fn apply(state: &mut DurableState, envelope: &EventEnvelope) -> Result<(), Strin
                 .as_ref()
                 .map_or(0, |checkpoint| checkpoint.count)
                 + 1;
+            state.calibration = None;
             state.checkpoint = Some(Checkpoint {
                 covers_through_seq: *covers_through_seq,
                 covered_turns: covered,
@@ -4865,11 +4886,13 @@ mod tests {
                 input_tokens: Some(3),
                 output_tokens: Some(4),
                 turn_output_tokens: None,
+                counted: None,
             },
             SessionEvent::UsageRecorded {
                 input_tokens: None,
                 output_tokens: Some(1),
                 turn_output_tokens: None,
+                counted: None,
             },
         ])
         .expect("reduces");
@@ -5314,6 +5337,7 @@ mod tests {
             input_tokens: None,
             output_tokens: None,
             turn_output_tokens: Some(tokens),
+            counted: None,
         };
         let steered = SessionEvent::Steered {
             text: "in French".to_string(),
@@ -5628,6 +5652,7 @@ mod tests {
                 input_tokens: Some(6),
                 output_tokens: Some(40),
                 turn_output_tokens: None,
+                counted: None,
             },
             SessionEvent::TurnConcluded {
                 outcome: TurnConclusion::Final {
@@ -5680,6 +5705,7 @@ mod tests {
             input_tokens: Some(1300),
             output_tokens: Some(output),
             turn_output_tokens: turn,
+            counted: None,
         };
         let concluded = || SessionEvent::TurnConcluded {
             outcome: TurnConclusion::Final {
@@ -7163,6 +7189,72 @@ mod tests {
             let mut manifest = good.clone();
             mutate(&mut manifest);
             assert!(manifest.validate(&id).is_err());
+        }
+    }
+
+    #[test]
+    fn a_log_keeps_the_last_count_of_a_provider_and_what_it_was_a_count_of() {
+        let counted = |input_tokens, bytes| crate::session::CountedRequest {
+            model: "m".to_string(),
+            input_tokens,
+            bytes,
+            text_tokens: 10,
+            images: Some("ab".repeat(32)),
+        };
+        let turn = |input_tokens, counted| {
+            let usage = SessionEvent::UsageRecorded {
+                input_tokens,
+                output_tokens: None,
+                turn_output_tokens: None,
+                counted,
+            };
+            [user("asked"), answer("said"), usage, concluded()]
+        };
+        let known = |state: &DurableState| {
+            let calibration = state.calibration.as_ref();
+            (state.context_used, calibration.map(|kept| kept.exact))
+        };
+        let mut events = vec![started()];
+        // What a build before 1.0 wrote for a provider that gave no count.
+        events.extend(turn(Some(0), None));
+        assert_eq!(
+            known(&reduce(events.clone()).expect("reduces")),
+            (None, None)
+        );
+        events.extend(turn(Some(90), Some(counted(90, 400))));
+        // Neither a turn nobody counted nor a count of nought is a newer one.
+        events.extend(turn(None, None));
+        events.extend(turn(Some(0), None));
+        let state = reduce(events.clone()).expect("reduces");
+        assert_eq!(known(&state), (Some(90), Some(90)));
+        let kept = state.calibration.expect("a count");
+        assert_eq!(kept.request.images, Some([0xab; 32]));
+        assert_eq!((kept.request.bytes, kept.compactions), (400, 0));
+        // A compaction replaces what was counted. The meter waits for a turn,
+        // as the live one does.
+        let through = events.len() as u64;
+        events.push(SessionEvent::ContextCheckpoint {
+            covers_through_seq: through,
+            compacted: compacted_first(),
+        });
+        let compacted = reduce(events.clone()).expect("reduces");
+        assert_eq!(known(&compacted), (Some(90), None));
+        events.extend(turn(Some(30), Some(counted(30, 100))));
+        let after = reduce(events.clone()).expect("reduces");
+        assert_eq!(known(&after), (Some(30), Some(30)));
+        assert_eq!(after.calibration.expect("a count").compactions, 1);
+        // What cannot have been one is none.
+        for broken in [
+            counted(0, 100),
+            counted(30, 0),
+            crate::session::CountedRequest {
+                images: Some("\u{e9}".repeat(32)),
+                ..counted(30, 100)
+            },
+        ] {
+            let mut events = vec![started()];
+            events.extend(turn(None, Some(broken)));
+            assert_eq!(known(&reduce(events).expect("reduces")), (None, None));
         }
     }
 

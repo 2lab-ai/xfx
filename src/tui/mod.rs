@@ -1359,6 +1359,7 @@ mod tests {
             unauthenticated: None,
             model_replaced: false,
             moved: None,
+            context_used: None,
             next_image: 1,
         };
         for replay in [None, Some(resumed)] {
@@ -1429,6 +1430,7 @@ mod tests {
             unauthenticated: None,
             model_replaced: false,
             moved: None,
+            context_used: None,
             next_image: 2,
         };
         for replay in [None, Some(resumed)] {

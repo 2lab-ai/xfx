@@ -418,6 +418,23 @@ impl Calibration {
         })
     }
 
+    /// The count a log kept, in a conversation compacted `compactions` times
+    /// by then. `None` for one of nothing, which is a provider that gave no
+    /// count.
+    pub(crate) fn kept(counted: &crate::session::CountedRequest, compactions: u64) -> Option<Self> {
+        let images = match counted.images.as_deref() {
+            None => None,
+            Some(digest) => Some(from_hex(digest)?),
+        };
+        let request = RequestCost {
+            bytes: usize::try_from(counted.bytes).ok()?,
+            text_tokens: usize::try_from(counted.text_tokens).ok()?,
+            images,
+        };
+        Self::new(&counted.model, request, counted.input_tokens, compactions)
+            .filter(|kept| kept.exact > 0 && kept.request.bytes > 0)
+    }
+
     /// Whether it may scale `cost`, a request to `model`: counted by that
     /// model, for a measured request with the same images (`applies`,
     /// `prompt_context.zig:24-27`; the model, `orchestrator.zig:7293-7299`).
@@ -456,6 +473,22 @@ impl Calibration {
             measured: self.exact,
         })
     }
+}
+
+/// [`RequestCost::images`] as a log writes it, and back.
+pub(crate) fn to_hex(digest: &[u8; 32]) -> String {
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn from_hex(text: &str) -> Option<[u8; 32]> {
+    let mut digest = [0; 32];
+    if text.len() != 64 || !text.is_ascii() {
+        return None;
+    }
+    for (at, byte) in digest.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&text[2 * at..2 * at + 2], 16).ok()?;
+    }
+    Some(digest)
 }
 
 /// `value * numerator / denominator`, rounded up, saturating

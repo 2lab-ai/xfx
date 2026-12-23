@@ -1004,6 +1004,7 @@ pub(crate) fn inert_hydration(
         unauthenticated: hydration.unauthenticated,
         model_replaced: hydration.model_replaced,
         moved: hydration.moved.map(inert_owned),
+        context_used: hydration.context_used,
     }
 }
 
@@ -2787,6 +2788,7 @@ mod tests {
             unauthenticated: None,
             model_replaced: false,
             moved: None,
+            context_used: None,
             next_image: 1,
         };
         assert_eq!(

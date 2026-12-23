@@ -74,6 +74,9 @@ pub(crate) struct Hydration {
     /// ([`super::worker::Resumption::replaces_model`]): said once, under the
     /// replay, quoting neither.
     pub(crate) model_replaced: bool,
+    /// What the context meter shows until the next turn is counted
+    /// ([`DurableState::context_used`]).
+    pub(crate) context_used: Option<u64>,
     /// That the session worked in another folder until now, said once under
     /// the replay ([`crate::session::Moved::sentence`]).
     pub(crate) moved: Option<String>,
@@ -190,6 +193,7 @@ impl Hydration {
             unauthenticated: None,
             model_replaced: false,
             moved: None,
+            context_used: state.context_used,
             next_image: state
                 .turns
                 .iter()
@@ -468,6 +472,8 @@ mod tests {
             goal: None,
             turn_settings: None,
             checkpoint: None,
+            context_used: None,
+            calibration: None,
         };
         let replay = Hydration::of(&state, None);
         // The card is made from the prompt as sent and the turn's images; `#9`
