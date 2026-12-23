@@ -132,7 +132,7 @@ view; `help` `all-up-wrap` shows both with fx's words.
 | Why | Where |
 |---|---|
 | The eight commands left out, and `/goal`: another count, another window, wider columns | `help`, `slash`, `popup-full`, `p5-panels-slash`, `p5-ctrlo-*`, `composer-keys`, `menu-leave` |
-| Two settings and `max`, proposed for leaving out | `settings*`, `sound`, `p5-page-keys-settings` |
+| Two settings and `max`, left out of 1.0 | `settings*`, `sound`, `p5-page-keys-settings` |
 | Sign-in is left out | `provider*` |
 | fx links an address inside a notice, with the quote after it in the link | `allowlist*` |
 | `/trace` answers in the footer in fx, in the transcript here | `trace`, `p5-panels-sweep-*` |

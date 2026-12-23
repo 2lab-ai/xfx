@@ -686,7 +686,7 @@ why = "Beside a long note fx cuts the model line where the room ends (`appendHin
 [[cause]]
 id = "left-out-settings"
 kind = "decision"
-owner = "proposed by V1-SLASH for leaving out of 1.0, not decided (.prd/09-v1-scope.md): `Message background`, `Rex session names` and the sound's `max`"
+owner = "left out of 1.0 (.prd/09-v1-scope.md): `Message background`, `Rex session names` and the sound's `max`"
 scenarios = ["*"]
 snaps = ["*"]
 fx_row = '^Settings \d+\b|^\s+(?:Message background|Rex session names)\s{2,}\S|^\s+Sound level\s+off  on  max$|^[*»] sound: max$|^✗ usage: /sound \[on\|off\|max\]$|^  (?:Model|Reasoning effort|Fast mode|Ultrafast mode|Permission mode|Session titles|Prompt history) {2,}\S'

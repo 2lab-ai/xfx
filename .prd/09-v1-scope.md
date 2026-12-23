@@ -89,7 +89,7 @@ None of the rows marked *new* was in the PRD. Real use and the audits found them
 | C8 `/shell reload`, K-jobctl, P1 held prompt, S1 usage words | (1) A new command shell reads the files again. The held prompt concerns a key that llmux does not use. |
 | Codex, Grok, Google and Vercel sign-in (`/login`, `/logout`), Token Pass, updater | (1) llmux holds the accounts and Homebrew updates xfx. |
 | `/feedback` | (1) It opens the form of fx's own project. xfx has its issue page. |
-| `/settings`: `Message background`, `Rex session names`, and `max` for the sound | **Proposed by V1-SLASH, not decided.** (3) The first is off until someone turns it on. The second names the tab of a terminal of Vercel's. `max` adds chimes, and xfx has the terminal's bell. |
+| `/settings`: `Message background`, `Rex session names`, and `max` for the sound | (3) The first is off until someone turns it on. The second names the tab of a terminal of Vercel's. `max` adds chimes, and xfx has the terminal's bell. |
 | v0.0.21: skills only from `.fx/skills` and `.agents/skills` | Not adopted. xfx keeps reading `.claude/skills`. |
 | v0.0.21: ACP, libfx, virtual models, allowance pages | No such surface in xfx. |
 
