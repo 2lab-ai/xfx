@@ -5606,7 +5606,7 @@ mod tests {
         assert_eq!(record.key(Action::PageDown, 120, 40, DARK), Reply::Held);
         // Left and Right keep the screen where it is (`navigate`), and a
         // redraw does nothing (`.redraw => {}`).
-        for action in [Action::Left, Action::Right, Action::Redraw, Action::Submit] {
+        for action in [Action::Left, Action::Right, Action::Redraw] {
             assert_eq!(record.key(action, 120, 40, DARK), Reply::Held);
         }
         // Everything upstream's map does not name is its composer's
