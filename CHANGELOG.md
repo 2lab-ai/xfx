@@ -71,6 +71,8 @@ upstream `fx`.** What is and is not implemented lives in
 - A reply with no text and no tool call ended the turn in silence. xfx says so and
   asks the model once to go on when the provider stopped it. A tool call the
   provider could not read is told to the model twice before the turn ends.
+- An image paste waits at most five seconds for the clipboard. A clipboard that
+  never answered left a process waiting for ever.
 - `xfx ask`, `xfx goal` and the line shell ran the answers of two steps together.
   One blank line stands between them now, in `--json` too.
 

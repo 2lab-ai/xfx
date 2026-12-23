@@ -12225,6 +12225,12 @@ impl Shell {
                         crate::image::NO_CLIPBOARD_IMAGE,
                     ));
                 }
+                Err(crate::clipboard::ImageReadError::TimedOut) => {
+                    self.announce(notice::Notice::error(
+                        crate::image::TOPIC,
+                        "clipboard read timed out",
+                    ));
+                }
                 Err(crate::clipboard::ImageReadError::Unsupported) => {}
                 Err(crate::clipboard::ImageReadError::Failed(name)) => {
                     self.announce(notice::Notice::error(
