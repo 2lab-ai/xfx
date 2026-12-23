@@ -984,9 +984,10 @@ pub(crate) struct Shell {
     /// Whether the Fast mode above was chosen for the model in force
     /// (`fast_mode_model_bound`, `resolveStartupFastMode`,
     /// `app_lifecycle.zig:827-844`): what the footer's `⚡︎` asks besides the
-    /// switch until the catalog answers. A profile's hand-written `fast_mode` is on and unmarked until
-    /// the first change made here, which binds it, as upstream's every write
-    /// does.
+    /// switch until a catalog has answered ([`Self::offers_fast`]). A
+    /// profile's hand-written `fast_mode` is on and unmarked until then or
+    /// until the first change made here, which binds it, as upstream's every
+    /// write does.
     fast_bound: bool,
     /// The model the environment chose for this run
     /// ([`RuntimeConfig::process_model`]).
