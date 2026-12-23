@@ -17841,6 +17841,47 @@ mod unsent_text {
     }
 
     #[test]
+    fn an_answer_to_a_question_left_in_a_goals_turn_goes_on_with_the_goal() {
+        use support::fake_gateway::{finish, sse_body, tool_call};
+        let question = serde_json::json!({ "questions": [{
+            "question": "Which report?",
+            "options": [{ "label": "Weekly" }, { "label": "Yearly" }],
+        }] });
+        let gateway = FakeGateway::start(vec![
+            Reply::Sse(sse_body(&[
+                tool_call("q1", "ask_user_question", question),
+                finish("tool-calls"),
+            ])),
+            Reply::Sse(content_only(&["MARKER-DONE\n[goal:complete]"])),
+        ]);
+        let sandbox = Sandbox::new();
+        let (_pty, first) = open(tui_with(&sandbox, &gateway));
+        first.type_bytes(b"/goal write the report\r");
+        on_screen(&first, SIZE, &["Which report?", "2) Yearly"], &[]);
+        killed(first);
+
+        let id = sandbox.session_ids().remove(0);
+        let mut command = tui_with(&sandbox, &gateway);
+        command.arg("--resume").arg(&id);
+        let (_pty, mut back) = open(command);
+        on_screen(&back, SIZE, &["Which report?", "2) Yearly"], &[]);
+        assert_eq!(gateway.request_count(), 1, "sent before the answer");
+        back.type_bytes(b"2");
+        back.wait_for("MARKER-DONE");
+        // The person's answer, and the goal the turn was working on.
+        let request = gateway.requests()[1].json();
+        assert!(request.to_string().contains("Yearly"), "{request}");
+        let said = user_messages(&request);
+        assert!(
+            said.iter().any(|said| said.contains("Active user goal")),
+            "{said:?}"
+        );
+        wait_for_conclusions(&sandbox, 1);
+        assert_eq!(back.quit().code(), Some(0));
+        assert_eq!(gateway.request_count(), 2);
+    }
+
+    #[test]
     fn each_session_keeps_its_own_unsent_text_and_a_new_one_starts_empty() {
         let gateway = FakeGateway::start(vec![
             Reply::Sse(content_only(&["MARKER-ONE"])),

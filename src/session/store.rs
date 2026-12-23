@@ -1225,7 +1225,7 @@ impl DurableState {
             if let Some(Checkpoint { covered_turns, .. }) = self
                 .checkpoint
                 .as_ref()
-                .filter(|past| past.covered_steps > 0)
+                .filter(|past| past.compacted.open.is_some())
             {
                 out.push(Message::user(self.turns[*covered_turns].user.as_str()));
             }

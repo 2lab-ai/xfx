@@ -2074,29 +2074,47 @@ fn a_session_too_large_to_load_is_its_newest_turns_and_every_other_fact_of_the_w
 
 #[test]
 fn a_turn_a_compaction_cut_inside_of_keeps_its_first_message_once_it_is_not_loaded() {
-    let mut bench = bench();
-    let (mut recorder, id) = bench.open(&bench.workspace);
-    for event in (1..=3).flat_map(read_in) {
-        let reads = matches!(&event, SessionEvent::ToolResult { call_id, .. } if call_id == "c1");
-        recorder.commit(event);
-        if reads {
-            // While the first turn ran, right behind its read.
-            let covers_through_seq = recorder.state().last_event_seq;
-            recorder.commit(SessionEvent::ContextCheckpoint {
-                covers_through_seq,
-                compacted: Default::default(),
-            });
+    // The compaction ran in the first turn, right behind its read, or once
+    // the third was over.
+    for in_the_turn in [true, false] {
+        let mut bench = bench();
+        let (mut recorder, id) = bench.open(&bench.workspace);
+        let checkpoint = |covers_through_seq| SessionEvent::ContextCheckpoint {
+            covers_through_seq,
+            compacted: crate::session::checkpoint::Compacted {
+                open: Some(Default::default()),
+                ..Default::default()
+            },
+        };
+        // The first turn read twice, so that it can be cut between the two.
+        let mut events: Vec<SessionEvent> = (1..=3).flat_map(read_in).collect();
+        let [_, call, result, ..] = read_in(9);
+        events.splice(3..3, [call, result]);
+        let mut read = 0;
+        for event in events {
+            let first =
+                matches!(&event, SessionEvent::ToolResult { call_id, .. } if call_id == "c1");
+            recorder.commit(event);
+            if first {
+                read = recorder.state().last_event_seq;
+                if in_the_turn {
+                    recorder.commit(checkpoint(read));
+                }
+            }
         }
+        if !in_the_turn {
+            recorder.commit(checkpoint(read));
+        }
+        assert_eq!(recorder.failure(), None);
+        drop(recorder);
+        bench.store.loaded_bytes = 6_000;
+        let resumed = bench.store.resume(&Selector::Id(id), &bench.workspace);
+        let session = resumed.expect("opens").session;
+        let state = session.state();
+        assert_eq!((state.in_log, state.left_out()), (2, 2));
+        let messages = state.history_messages(Wire::VercelGateway, "m").messages;
+        let said: Vec<String> = messages.iter().map(Message::text).collect();
+        assert!(said[0].starts_with("<compacted_conversation>"), "{said:?}");
+        assert_eq!(said[1..4], ["ask 1", super::super::NOT_LOADED, "ask 3"]);
     }
-    assert_eq!(recorder.failure(), None);
-    drop(recorder);
-    bench.store.loaded_bytes = 6_000;
-    let resumed = bench.store.resume(&Selector::Id(id), &bench.workspace);
-    let session = resumed.expect("opens").session;
-    let state = session.state();
-    assert_eq!((state.in_log, state.left_out()), (2, 2));
-    let messages = state.history_messages(Wire::VercelGateway, "m").messages;
-    let said: Vec<String> = messages.iter().map(Message::text).collect();
-    assert!(said[0].starts_with("<compacted_conversation>"), "{said:?}");
-    assert_eq!(said[1..4], ["ask 1", super::super::NOT_LOADED, "ask 3"]);
 }
