@@ -1683,6 +1683,32 @@ fn a_fork_carries_every_rule_its_source_holds_and_nothing_wider() {
 }
 
 #[test]
+fn a_rule_taken_back_while_the_log_is_copied_is_not_in_the_fork() {
+    // The rules were read before a long log was, so an allow the person had
+    // taken back by the time the fork stood was in it.
+    use crate::permission::session_rules::{self, Applied, Decision, Event};
+    let bench = bench();
+    let rules = remembered(&[("ls", Decision::Allow), ("rm", Decision::Allow)], None);
+    let source = with_rules(&bench, Some(&rules));
+    BEFORE_STAGE.with(|cell| {
+        cell.set(Some(|profile| {
+            let sessions = fs::read_dir(profile.join("sessions")).expect("the sessions");
+            for session in sessions {
+                let path = session_rules::path_in(&session.expect("a session").path());
+                let revoke = Event::Revoke { id: 1, expected: 1 };
+                let applied = session_rules::update(&path, &revoke).expect("the store");
+                assert!(matches!(applied, Applied::Applied(_)), "{applied:?}");
+            }
+        }))
+    });
+    let fork = bench.fork(&source, 2).expect("forked");
+    BEFORE_STAGE.with(|cell| cell.set(None));
+    let held = rules_of(&bench, fork.id());
+    assert_eq!(held, rules_of(&bench, &source));
+    assert_eq!(held.rules.len(), 1, "{held:?}");
+}
+
+#[test]
 fn a_command_a_fork_may_run_is_the_one_its_source_may_in_that_folder_and_shell() {
     use crate::permission::session_rules::{Applied, Decision, Event, RuleKey, State, Verdict};
     let bench = bench();
