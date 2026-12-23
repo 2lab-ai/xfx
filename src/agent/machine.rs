@@ -68,7 +68,7 @@ use crate::gateway::protocol::{
 };
 use crate::gateway::{DeltaSink, Provider, ProviderError};
 use crate::goal::Status;
-use crate::output::{Event, EventSink, Resend};
+use crate::output::{Answers, Event, EventSink, Resend};
 use crate::session::{
     CancellationOrigin, LineCounts, RecordedChange, RecordedToolCall, SessionEvent, SteerSource,
     TerminalReason, ToolEnding, TurnConclusion,
@@ -433,10 +433,9 @@ pub struct TurnMachine {
     compaction_stop: Option<String>,
     /// A compaction ran in this turn.
     compacted_in_turn: bool,
-    /// Every assistant fragment this turn delivered, concatenated. A turn that
-    /// spans several steps answers with all of them, because that is what the
-    /// user watched arrive.
-    output: String,
+    /// Every answer this turn delivered. A turn that spans several steps answers
+    /// with all of them, because that is what the user watched arrive.
+    output: Answers,
     /// The text a step delivered before it failed, when one did.
     ///
     /// Recorded as the turn's last assistant step when the turn ends on that
@@ -497,7 +496,7 @@ pub struct Left {
     user: Message,
     suffix: Vec<Message>,
     partial: String,
-    output: String,
+    output: Answers,
     spent: bool,
     written: u64,
 }
@@ -664,7 +663,7 @@ impl TurnMachine {
             measured: None,
             compaction_stop: None,
             compacted_in_turn: false,
-            output: String::new(),
+            output: Answers::default(),
             partial: String::new(),
             resends: Resends::default(),
             joined: false,
@@ -1110,7 +1109,7 @@ impl TurnMachine {
                         self.spent = true;
                     }
                     self.steps += 1;
-                    self.output.push_str(&partial);
+                    self.output.add(&partial);
                     self.tell_partial(partial, journal);
                     let steers = self.waiting_steers(false);
                     self.tell_steers(steers, events, journal);
@@ -1138,7 +1137,7 @@ impl TurnMachine {
             };
             rebuilt = false;
             self.steps += 1;
-            self.output.push_str(&completion.text);
+            self.output.add(&completion.text);
             cut_replies = match completion.finish_reason {
                 FinishReason::Length => cut_replies + 1,
                 _ => 0,
@@ -1197,11 +1196,7 @@ impl TurnMachine {
                             text: crate::goal::CONTINUE.into(),
                             source: SteerSource::Goal,
                         });
-                        let text = crate::goal::BETWEEN_ANSWERS;
-                        events
-                            .emit(&Event::AssistantDelta { text: text.into() })
-                            .map_err(TurnError::Sink)?;
-                        self.output.push_str(text);
+                        events.answer_follows().map_err(TurnError::Sink)?;
                         continue;
                     }
                     if let (Some(goal), Some(left)) = (&mut self.goal, left) {
@@ -1266,7 +1261,7 @@ impl TurnMachine {
     /// The turn as `completion`, its last step, ended it.
     fn outcome(&mut self, completion: Completion) -> TurnOutcome {
         TurnOutcome {
-            output: std::mem::take(&mut self.output),
+            output: self.output.take(),
             steps: self.steps,
             usage: completion.usage,
             finish_reason: completion.finish_reason,
@@ -1934,7 +1929,7 @@ impl TurnMachine {
             return;
         }
         let partial = std::mem::take(&mut self.partial);
-        self.output.push_str(&partial);
+        self.output.add_half(&partial);
         self.tell_partial(partial, journal);
         self.tell_steers(steers, events, journal);
         self.joined = true;
@@ -2926,25 +2921,56 @@ mod tests {
         json: String,
     }
 
-    /// Shows the answer to a reader and writes it as JSON.
-    #[derive(Default)]
+    /// Shows the answer to a reader and writes it as JSON, through the sinks
+    /// `ask` has for each.
     struct Both {
-        shown: String,
-        json: String,
+        shown: crate::output::TextSink<Vec<u8>, Vec<u8>>,
+        json: crate::output::JsonlSink<Vec<u8>>,
+    }
+
+    impl Default for Both {
+        fn default() -> Self {
+            Self {
+                shown: crate::output::TextSink::new(Vec::new(), Vec::new()),
+                json: crate::output::JsonlSink::new(Vec::new()),
+            }
+        }
+    }
+
+    impl Both {
+        /// The answer as each has it.
+        fn answer(self) -> (String, String) {
+            let (shown, _) = self.shown.into_inner();
+            let json = String::from_utf8(self.json.into_inner()).expect("text");
+            let said = json.lines().filter_map(|line| {
+                let line: serde_json::Value = serde_json::from_str(line).expect("an event");
+                (line["kind"] == "assistant_delta").then(|| line["text"].as_str().map(String::from))
+            });
+            (
+                String::from_utf8(shown).expect("text"),
+                said.flatten().collect(),
+            )
+        }
     }
 
     impl EventSink for Both {
         fn emit(&mut self, event: &Event) -> io::Result<()> {
-            if let Event::AssistantDelta { text } = event {
-                self.shown.push_str(text);
-                self.json.push_str(text);
+            self.json.emit(event)?;
+            // The last line of an answer is closed for the prompt under it.
+            match event {
+                Event::Final { .. } => Ok(()),
+                _ => self.shown.emit(event),
             }
-            Ok(())
+        }
+
+        fn answer_follows(&mut self) -> io::Result<()> {
+            self.shown.answer_follows()?;
+            self.json.answer_follows()
         }
 
         fn goal_marker(&mut self, text: &str) -> io::Result<()> {
-            self.json.push_str(text);
-            Ok(())
+            self.shown.goal_marker(text)?;
+            self.json.goal_marker(text)
         }
     }
 
@@ -2994,11 +3020,12 @@ mod tests {
             provider.does.borrow().is_empty(),
             "the turn ended before the script did"
         );
+        let (shown, json) = sink.answer();
         Ran {
             result,
             asked: provider.asked.into_inner(),
-            shown: sink.shown,
-            json: sink.json,
+            shown,
+            json,
         }
     }
 
@@ -3177,7 +3204,8 @@ mod tests {
         assert_eq!(
             ran.shown,
             format!(
-                "First the notes. [goal:complete] is what I write when it is done.{apart}Done.\n"
+                "First the notes. {apart}[goal:complete] is what I write when it is \
+                 done.{apart}Done.\n"
             )
         );
         // JSON and the log keep the answer as the model wrote it.
@@ -3196,6 +3224,23 @@ mod tests {
             crate::clipboard::last_reply(log.recorder.state()),
             Some("Done.\n")
         );
+    }
+
+    #[tokio::test]
+    async fn one_blank_line_stands_between_a_goals_answers_whatever_they_end_with() {
+        let mut log = left_at(Status::Active);
+        let does = vec![
+            Does::Reads("I will read it.", 1),
+            Does::Says("Half of it is written.\n"),
+            Does::Says("\n\nMore of it is."),
+            Does::Reads("", 2),
+            Does::Says("\nDone.\n[goal:complete]"),
+        ];
+        let ran = pursue(&mut log, "write the report", 0, vec![], does).await;
+        let said = "I will read it.\n\nHalf of it is written.\n\n\nMore of it is.\n\nDone.\n";
+        assert_eq!(ran.shown, said);
+        assert_eq!(ran.json, format!("{said}[goal:complete]"));
+        assert_eq!(ran.result.expect("finished").output, ran.json);
     }
 
     #[tokio::test]

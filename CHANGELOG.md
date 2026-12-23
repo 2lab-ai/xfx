@@ -58,6 +58,8 @@ upstream `fx`.** What is and is not implemented lives in
   read about zero before.
 - A search for an MCP tool finds words that are not English.
 - `list_files`, `glob_files` and `grep_files` take an empty path as the workspace.
+- `xfx ask`, `xfx goal` and the line shell ran the answers of two steps together.
+  One blank line stands between them now, in `--json` too.
 
 ### Changed
 

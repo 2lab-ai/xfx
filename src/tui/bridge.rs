@@ -1938,6 +1938,14 @@ impl EventSink for UiEventSink {
         Ok(())
     }
 
+    /// The two answers are one run of deltas here, with nothing drawn between
+    /// them, so their paragraphs are parted by one of its own.
+    fn answer_follows(&mut self) -> io::Result<()> {
+        self.emit(&Event::AssistantDelta {
+            text: crate::goal::BETWEEN_ANSWERS.to_string(),
+        })
+    }
+
     /// The row that counts down to the next try, told as the event it is drawn
     /// from, and the full transcript's record of the failure behind it.
     ///

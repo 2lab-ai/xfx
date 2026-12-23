@@ -878,6 +878,10 @@ impl EventSink for CopyErrorNamed<'_> {
         self.inner.output_tokens(progress);
     }
 
+    fn answer_follows(&mut self) -> io::Result<()> {
+        self.inner.answer_follows()
+    }
+
     fn goal_marker(&mut self, text: &str) -> io::Result<()> {
         self.inner.goal_marker(text)
     }
