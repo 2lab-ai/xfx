@@ -585,15 +585,6 @@ whole_snap = true
 why = "/theme opens a picker, repaints the whole screen in the marked theme at each move, goes back on Escape and saves on Enter. xfx has no /theme: the name is an unknown command and, with an argument, a prompt."
 
 [[cause]]
-id = "v21-partial-line"
-kind = "unit"
-owner = "V1-STREAM"
-scenarios = ["streaming"]
-snaps = ["mid"]
-whole_snap = true
-why = "fx draws the line being written with its formatting. xfx waits for the line's end, so the rows under it stand higher."
-
-[[cause]]
 id = "v21-fork-at-the-end"
 kind = "unit"
 owner = "V1-FORK"

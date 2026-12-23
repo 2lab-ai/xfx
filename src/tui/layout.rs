@@ -67,10 +67,10 @@ pub(crate) struct Geometry {
     /// composer's rows, when the document does not end on one of its own:
     /// one, or none ([`Geometry::gapped`]).
     pub(crate) gap: u16,
-    /// The rows at the band's top that show a submitted prompt's newest card
-    /// rows, the blank row under them included, for the one frame before the
-    /// card itself is written ([`Geometry::previewed`]): none at any other
-    /// time.
+    /// The rows at the band's top that stand where rows of the document will:
+    /// a submitted prompt's newest card rows, the blank row under them
+    /// included, for the one frame before the card itself is written, and the
+    /// line the model is still writing ([`Geometry::previewed`]).
     pub(crate) preview: u16,
     /// How many rows the menu or question occupies, and `0` when there is none.
     ///
@@ -157,6 +157,13 @@ impl Geometry {
             content_bottom: top.saturating_sub(gap + anchored.preview + 1).max(1),
             ..anchored
         }
+    }
+
+    /// The most rows [`Self::previewed`] has room for.
+    pub(crate) fn preview_room(&self) -> u16 {
+        let anchored = self.floated(u32::MAX);
+        let top = anchored.activity.unwrap_or(anchored.input_first);
+        top.saturating_sub(anchored.gap + 2)
     }
 
     /// The panel's first row, or the bottom rule when there is no panel.
@@ -395,6 +402,8 @@ mod tests {
         assert_eq!(previewed.previewed(1), band.previewed(1));
         assert_eq!(previewed.previewed(0), Some(band));
         // Never the screen's last document row.
+        assert_eq!(band.preview_room(), band.content_bottom - 1);
+        assert_eq!(previewed.preview_room(), band.preview_room());
         assert_eq!(band.previewed(band.content_bottom), None);
         assert!(band.previewed(band.content_bottom - 1).is_some());
     }

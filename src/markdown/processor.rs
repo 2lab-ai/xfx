@@ -75,6 +75,7 @@ impl Event {
 /// sequence.
 pub fn parse_table_payload(buf: &str, styles: &Styles, link_id: &mut u32) -> TablePayload {
     let mut cx = RenderContext {
+        open_end: false,
         styles,
         link_id,
         footnotes: None,
@@ -82,6 +83,7 @@ pub fn parse_table_payload(buf: &str, styles: &Styles, link_id: &mut u32) -> Tab
     block_render::parse_table_payload(&mut cx, buf.as_bytes())
 }
 
+#[derive(Clone)]
 struct Footnote {
     label: Vec<u8>,
     number: Option<usize>,
@@ -90,7 +92,7 @@ struct Footnote {
 }
 
 /// Footnotes seen so far, numbered in first-reference order.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Footnotes {
     notes: Vec<Footnote>,
     next_number: usize,
@@ -150,9 +152,12 @@ struct OpenOrderedItem {
 /// The render context over a processor's own colours, link counter, and
 /// footnotes. A macro rather than a method so the borrow stays on those
 /// three fields and the caller can keep mutating the rest.
+///
+/// `$whole` is whether the line it renders has ended.
 macro_rules! cx {
-    ($processor:ident) => {
+    ($processor:ident, $whole:expr) => {
         RenderContext {
+            open_end: $processor.previewing && !$whole,
             styles: &$processor.styles,
             link_id: &mut $processor.next_link_id,
             footnotes: Some(&mut $processor.footnotes),
@@ -161,6 +166,7 @@ macro_rules! cx {
 }
 
 /// The streaming markdown presenter (`assistant_presentation.zig:142-622`).
+#[derive(Clone)]
 pub struct MarkdownProcessor {
     line_buf: Vec<u8>,
     pending_top_level_line: Vec<u8>,
@@ -179,6 +185,12 @@ pub struct MarkdownProcessor {
     previous_line_was_blank: bool,
     /// The innermost last.
     open_ordered_items: Vec<OpenOrderedItem>,
+    /// Whether this is the copy a preview is rendered from
+    /// ([`Self::unfinished`]): its last line has not ended, and shows as open
+    /// text ([`RenderContext::open_end`]).
+    previewing: bool,
+    /// How often text went in or the state was let go ([`Self::revision`]).
+    revision: u64,
     styles: Styles,
     next_link_id: u32,
 }
@@ -212,6 +224,8 @@ impl MarkdownProcessor {
             active_footnote: None,
             previous_line_was_blank: true,
             open_ordered_items: Vec::new(),
+            previewing: false,
+            revision: 0,
             styles,
             next_link_id: 1,
         }
@@ -269,6 +283,7 @@ impl MarkdownProcessor {
     /// Forgets every partial line, held block, and footnote. The palette and
     /// the link id sequence carry on.
     pub fn reset(&mut self) {
+        self.revision += 1;
         self.line_buf.clear();
         self.pending_top_level_line.clear();
         self.pipe_buf.clear();
@@ -301,6 +316,62 @@ impl MarkdownProcessor {
         self.collect_events(|processor, out, completions| {
             processor.flush_with_completions(out, completions);
         })
+    }
+
+    /// A number that is another one whenever [`Self::unfinished`] may be.
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// How much source [`Self::unfinished`] renders.
+    pub(crate) fn unfinished_len(&self) -> usize {
+        self.line_buf.len() + self.pending_top_level_line.len() + self.pipe_buf.len()
+    }
+
+    /// What the text not finished yet shows: the prose [`Self::finish`] would
+    /// write now, up to the first table, panel or rule -- those show nothing
+    /// until they are whole -- with every mark the last line leaves open
+    /// closed at its end. Changes nothing of this presenter (upstream's
+    /// `renderProvisionalWithPolicy` under `.live`,
+    /// `assistant_presentation.zig:563-656@v0.0.21`).
+    pub fn unfinished(&self) -> String {
+        if self.in_code_block {
+            return String::new();
+        }
+        let mut preview = self.clone();
+        preview.previewing = true;
+        // The first half of a CRLF is no text.
+        if preview.line_buf.last() == Some(&b'\r') {
+            preview.line_buf.pop();
+        }
+        if bp::is_block_markers_only(&preview.line_buf) || preview.may_open_table() {
+            preview.line_buf.clear();
+        }
+        if preview.may_be_table_header() {
+            return String::new();
+        }
+        match preview.finish().into_iter().next() {
+            Some(Event::Text(text)) => text,
+            _ => String::new(),
+        }
+    }
+
+    /// Whether the line still arriving is a table's first row: a row that
+    /// starts with a pipe where no table has begun.
+    fn may_open_table(&self) -> bool {
+        !self.in_pipe_block && tu::left_trim(&self.line_buf).first() == Some(&b'|')
+    }
+
+    /// Whether the held rows are one that starts with a pipe, and the line
+    /// after it can still be the delimiter row that makes them a table.
+    fn may_be_table_header(&self) -> bool {
+        self.in_pipe_block
+            && tu::left_trim(&self.pipe_buf).first() == Some(&b'|')
+            && self.pipe_buf.iter().filter(|&&byte| byte == b'\n').count() == 1
+            && self
+                .line_buf
+                .iter()
+                .all(|byte| matches!(byte, b'|' | b'-' | b':' | b' ' | b'\t'))
     }
 
     fn collect_events(
@@ -348,6 +419,7 @@ impl MarkdownProcessor {
         out: &mut Vec<u8>,
         mut completions: MarkdownCompletions<'_>,
     ) {
+        self.revision += 1;
         for &byte in input.as_bytes() {
             if byte == b'\n' {
                 let mut line = std::mem::take(&mut self.line_buf);
@@ -370,6 +442,7 @@ impl MarkdownProcessor {
         out: &mut Vec<u8>,
         mut completions: MarkdownCompletions<'_>,
     ) {
+        self.revision += 1;
         let had_partial_line = !self.line_buf.is_empty();
         let len_before = out.len();
         if !self.line_buf.is_empty() {
@@ -478,7 +551,7 @@ impl MarkdownProcessor {
                 self.active_definition = false;
                 let mut pending = std::mem::take(&mut self.pending_top_level_line);
                 block_render::write_heading(
-                    &mut cx!(self),
+                    &mut cx!(self, true),
                     level,
                     tu::without_terminal_hard_break_marker(&pending, true),
                     out,
@@ -490,7 +563,12 @@ impl MarkdownProcessor {
             }
             if let Some(body) = bp::definition_marker_body(line) {
                 self.flush_pending_top_level_line(out);
-                block_render::write_definition_line(&mut cx!(self), body, line_has_lf, out);
+                block_render::write_definition_line(
+                    &mut cx!(self, line_has_lf),
+                    body,
+                    line_has_lf,
+                    out,
+                );
                 self.active_definition = true;
                 return;
             }
@@ -502,7 +580,7 @@ impl MarkdownProcessor {
             self.active_definition = false;
             if bp::is_lazy_blockquote_continuation(line) {
                 block_render::write_blockquote_line(
-                    &mut cx!(self),
+                    &mut cx!(self, line_has_lf),
                     blockquote,
                     line,
                     line_has_lf,
@@ -559,7 +637,12 @@ impl MarkdownProcessor {
 
         if self.active_definition {
             if let Some(body) = bp::definition_marker_body(line) {
-                block_render::write_definition_line(&mut cx!(self), body, line_has_lf, out);
+                block_render::write_definition_line(
+                    &mut cx!(self, line_has_lf),
+                    body,
+                    line_has_lf,
+                    out,
+                );
                 return;
             }
         }
@@ -625,7 +708,12 @@ impl MarkdownProcessor {
         if let Some(header) =
             bp::parse_header(tu::without_terminal_hard_break_marker(line, line_has_lf))
         {
-            block_render::write_heading(&mut cx!(self), header.level, header.content, out);
+            block_render::write_heading(
+                &mut cx!(self, line_has_lf),
+                header.level,
+                header.content,
+                out,
+            );
             return;
         }
 
@@ -637,7 +725,7 @@ impl MarkdownProcessor {
             self.active_blockquote =
                 bp::is_blockquote_paragraph(parsed.content).then_some(blockquote);
             block_render::write_blockquote_line(
-                &mut cx!(self),
+                &mut cx!(self, line_has_lf),
                 blockquote,
                 parsed.content,
                 line_has_lf,
@@ -648,7 +736,13 @@ impl MarkdownProcessor {
 
         out.resize(out.len() + shift, b' ');
         let markers = OrderedMarkers::RightAligned;
-        if block_render::write_list_line(&mut cx!(self), line, line_has_lf, markers, out) {
+        if block_render::write_list_line(
+            &mut cx!(self, line_has_lf),
+            line,
+            line_has_lf,
+            markers,
+            out,
+        ) {
             if let Some(item) = bp::parse_ordered_list(line) {
                 self.open_ordered_items.push(OpenOrderedItem {
                     content_column: item.indent.len() + item.marker.len() + 1,
@@ -659,7 +753,7 @@ impl MarkdownProcessor {
         }
 
         inline_render::write_inline(
-            &mut cx!(self),
+            &mut cx!(self, line_has_lf),
             tu::without_terminal_hard_break_marker(line, line_has_lf),
             out,
             false,
@@ -690,10 +784,10 @@ impl MarkdownProcessor {
         let mut buf = std::mem::take(&mut self.pipe_buf);
         if bp::is_valid_table(&buf) {
             if let Some(deliver) = completions.table.as_mut() {
-                let table = block_render::parse_table_payload(&mut cx!(self), &buf);
+                let table = block_render::parse_table_payload(&mut cx!(self, true), &buf);
                 deliver(table, out);
             } else {
-                block_render::render_table(&mut cx!(self), &buf, out);
+                block_render::render_table(&mut cx!(self, true), &buf, out);
             }
         } else {
             let mut start = 0;
@@ -777,8 +871,11 @@ impl MarkdownProcessor {
                         continue;
                     }
                     let body = note.body.clone();
+                    let whole = !self
+                        .active_footnote
+                        .is_some_and(|active| active.append_body && active.index == index);
                     block_render::write_footnote_definition_marker(out, number);
-                    block_render::write_footnote_body(&mut cx!(self), &body, out, number);
+                    block_render::write_footnote_body(&mut cx!(self, whole), &body, out, number);
                     break;
                 }
                 number += 1;

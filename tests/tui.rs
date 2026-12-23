@@ -6381,45 +6381,23 @@ fn the_interrupt_that_stopped_one_turn_does_not_end_the_session_on_the_next() {
     assert_eq!(session.wait_exit().code(), Some(0));
 }
 
-/// One answer, long enough that releasing it takes many frames.
-///
-/// `MIN_CPS` is 400 bytes a second, so this much text is about eight tenths of
-/// a second of stream whatever the backlog rule computes -- a margin the
-/// assertions below are made inside, rather than a race run against.
-///
-/// **Lines rather than one long run of text**, and that is a property of the
-/// instrument rather than decoration. The answer is presented as upstream
-/// presents it: a line reaches the screen once the presenter has seen what
-/// follows it (`Shell::write_answer`; a prose line may yet be a setext
-/// heading's text), so a single line would be shown whole at the answer's
-/// close and never mid-stream. Each marker is therefore a paragraph of its
-/// own -- one word, so it is on one row and its needle is on the wire whole --
-/// and the body between them is ten short lines released one after another.
+/// One answer of more rows than a small screen holds, from `head` to `tail`:
+/// each marker a paragraph of its own -- one word, so it is on one row and its
+/// needle is on the wire whole -- and ten short lines between them.
 fn long_answer(head: &str, tail: &str) -> String {
     let body = format!("{}xx\n", "xx ".repeat(9)).repeat(10);
     format!("{head}\n\n{body}\n{tail}\n\n")
 }
 
 #[test]
-fn a_streamed_answer_is_released_over_frames_rather_than_dumped_in_one() {
-    // The pacer, on a real terminal. A provider does not stream at a human
-    // rate: it sends a burst, then nothing, then a bigger burst. A UI that
-    // appended each burst the instant it arrived shows an answer as a series
-    // of jumps, and this one shows it as a stream.
-    //
-    // The claim is made in the one direction a terminal can prove it: the
-    // **head of a single delta is on the screen while its tail is not**. There
-    // is no arrangement of buffers in which that is true of text appended
-    // whole, and the gap it is asserted inside is three quarters of a second
-    // of pacing rather than a scheduling accident. The delta is several lines
-    // ([`long_answer`]), because a line is what the presenter releases.
-    //
-    // `SseThenHang` keeps the turn running, so the 200 ms drain deadline is not
-    // what is being measured here.
+fn a_line_is_on_the_screen_with_its_formatting_before_it_ends() {
+    // A paragraph is one line, and a line that waited for its end would show
+    // a paragraph at a time. `SseThenHang` keeps the turn running with half a
+    // line sent: no break, no closing mark, no end.
     let gateway = FakeGateway::start(vec![support::fake_gateway::Reply::SseThenHang(vec![
         support::fake_gateway::sse_body(&[support::fake_gateway::text_delta(
             "a",
-            &long_answer("MARKER-HEAD", "MARKER-TAIL"),
+            "MARKER-HEAD and **MARKER-BOLD ha",
         )]),
     ])]);
     let sandbox = Sandbox::new();
@@ -6429,23 +6407,22 @@ fn a_streamed_answer_is_released_over_frames_rather_than_dumped_in_one() {
         Session::spawn_without_taking_the_terminal(&pty, tui_with(&sandbox, &gateway));
     session.wait_for(READY);
     session.type_bytes(b"stream\r");
-
-    // Response-only, and the first eleven bytes of the delta.
-    session.wait_for("MARKER-HEAD");
+    session.wait_for("\u{1b}[1mMARKER-BOLD ha");
+    let screen = Screen::painted(&session.text(), 24, 80).expect("a painted screen");
     assert!(
-        !session.text().contains("MARKER-TAIL"),
-        "the whole delta was on the terminal the instant its first byte was: \
-         the answer was appended rather than released"
+        screen.holds("  MARKER-HEAD and MARKER-BOLD ha"),
+        "{screen:?}"
     );
-
-    // And the rest of it arrives -- pacing is a delay, not a filter.
-    session.wait_for("MARKER-TAIL");
 
     // `/quit` rather than Ctrl-D: Ctrl-D is not an exit while an answer is
     // streaming (upstream's `handleSemanticCtrlD`, `app_input_runtime.zig:1750`),
     // and this turn never stops streaming.
     session.type_bytes(b"/quit\r");
     assert_eq!(session.wait_exit().code(), Some(0));
+    // The band the line was drawn in is gone, and the line is not.
+    let left = Screen::of(24, 80, &session.settled_text());
+    assert!(left.holds("MARKER-HEAD and"), "{left:?}");
+    assert!(left.holds("MARKER-BOLD ha"), "{left:?}");
 }
 
 /// Every byte of `text` from `from` on, cut where synchronized output is
@@ -6619,16 +6596,18 @@ fn an_escape_sequence_in_an_answer_reaches_the_terminal_disarmed() {
 
 #[test]
 fn leaving_mid_stream_does_not_take_the_rest_of_the_answer_with_it() {
-    // The other half of pacing, and the one that would be silent. Text held
-    // back for a clock is text the band can come down on top of: Phase 1 never
-    // repaints a document row, so an answer still in the queue when the session
-    // exits is an answer the user never gets. Every way out flushes it whole --
-    // this is the way out that has *nothing to drain*, because the runtime had
-    // already handed everything over before the user typed `/quit`.
+    // The one that would be silent. What the session still holds when it
+    // exits -- text waiting for its frame, a table or a panel not whole yet --
+    // is an answer the user never gets unless the way out writes it: this is
+    // the way out that has *nothing to drain*, because the runtime had already
+    // handed everything over before the user typed `/quit`.
     let gateway = FakeGateway::start(vec![support::fake_gateway::Reply::SseThenHang(vec![
         support::fake_gateway::sse_body(&[support::fake_gateway::text_delta(
             "a",
-            &long_answer("MARKER-BEGAN", "MARKER-ENDED"),
+            &format!(
+                "{}```\nMARKER-ENDED",
+                long_answer("MARKER-BEGAN", "MARKER-BLOCK")
+            ),
         )]),
     ])]);
     let sandbox = Sandbox::new();
@@ -6639,7 +6618,11 @@ fn leaving_mid_stream_does_not_take_the_rest_of_the_answer_with_it() {
         Session::spawn_without_taking_the_terminal(&pty, tui_with(&sandbox, &gateway));
     session.wait_for(READY);
     session.type_bytes(b"stream\r");
-    session.wait_for("MARKER-BEGAN");
+    session.wait_for("MARKER-BLOCK");
+    assert!(
+        !session.text().contains("MARKER-ENDED"),
+        "a panel half sent"
+    );
 
     // `/quit` rather than Ctrl-D: Ctrl-D is not an exit while an answer is
     // streaming (upstream's `handleSemanticCtrlD`, `app_input_runtime.zig:1750`),
@@ -6706,16 +6689,15 @@ fn wait_for_the_turn_to_conclude(sandbox: &Sandbox) -> Value {
 }
 
 #[test]
-fn what_the_backpressure_held_back_is_drained_and_painted_on_the_way_out() {
-    // The drain's other half, end to end, and the bound is what makes it
-    // reachable on demand. An answer bigger than `event_loop::PACED_BACKLOG`
-    // stops being taken off the channel part-way through -- that is the whole
-    // point of the bound -- so at the moment the user leaves there are real
-    // `UiEvent`s still queued behind a UI that deliberately stopped listening.
-    // Those are the events the shutdown drain exists to collect, and collecting
-    // them is not enough: they have to be **shown** and **painted**, or an exit
-    // that looked clean drops the end of an answer the provider had already
-    // finished sending.
+fn an_answer_past_the_bound_is_whole_when_the_user_leaves_at_once() {
+    // An answer bigger than `event_loop::PACED_BACKLOG` is taken off the
+    // channel in parts, a frame each, and the user leaves the moment the
+    // provider has finished: what the frames have not reached yet is the
+    // shutdown drain's to show and paint, or an exit that looked clean drops
+    // the end of an answer that was sent. (How much that is, is the machine's
+    // to say since the pacer has no rate -- the drain itself is
+    // `event_loop`'s `an_exit_whose_drain_carried_an_event_writes_that_and_
+    // the_stream_with_it`.)
     //
     // **Few, large deltas on purpose.** The channel is `bridge::UI_EVENTS` deep,
     // so an answer split into thousands of small ones parks the producer -- and
@@ -6726,17 +6708,6 @@ fn what_the_backpressure_held_back_is_drained_and_painted_on_the_way_out() {
     // **Fitting is not finishing**, and the two are not the same premise:
     // `wait_for_the_turn_to_conclude` is where this case stopped arguing that
     // the provider was done and started waiting until it was.
-    //
-    // Deterministic rather than raced on the other side too: the queue drains
-    // at `pacer::MAX_CPS`, 5000 bytes a second, so an answer of this size needs
-    // half a minute to reach the terminal by painting and the keystroke below
-    // lands inside the first tenth of a second of that. The assertion that the
-    // tail is *not* on the terminal yet is that argument made into a check, so
-    // a UI that had somehow kept up would fail here rather than pass while
-    // asking the drain nothing.
-    // In lines, and the head marker a paragraph of its own, because a line is
-    // what the presenter releases: see [`long_answer`]. Each block is still
-    // eight kilobytes.
     let block = format!("{}answer\n", "answer ".repeat(9)).repeat(117);
     let mut deltas: Vec<Value> = vec![support::fake_gateway::text_delta(
         "a",
@@ -6758,8 +6729,8 @@ fn what_the_backpressure_held_back_is_drained_and_painted_on_the_way_out() {
     session.type_bytes(b"stream more than the bound\r");
     session.wait_for("MARKER-BEGAN");
 
-    // Half the premise: the provider finished, so every delta it produced is
-    // either on the channel or already taken, and none of it is still owed by a
+    // The premise: the provider finished, so every delta it produced is either
+    // on the channel or already taken, and none of it is still owed by a
     // socket that a cancellation is about to stop being read.
     let outcome = wait_for_the_turn_to_conclude(&sandbox);
     assert_eq!(
@@ -6767,13 +6738,6 @@ fn what_the_backpressure_held_back_is_drained_and_painted_on_the_way_out() {
         "the turn did not finish, so what follows is about a cancelled turn \
          rather than about the drain: {outcome}"
     );
-    // The other half: what the bound held back is still held back.
-    assert!(
-        !session.text().contains("MARKER-ENDED"),
-        "the UI had already painted the tail, so the drain is not what puts it \
-         on the terminal"
-    );
-
     // `/quit` rather than Ctrl-D: Ctrl-D is not an exit while an answer is
     // streaming (upstream's `handleSemanticCtrlD`, `app_input_runtime.zig:1750`),
     // and this turn never stops streaming.
@@ -14495,8 +14459,7 @@ fn slash_trace_writes_a_private_report_and_copies_the_file_rather_than_its_text(
 
     session.type_bytes(b"render the trace fixture\r");
     // The turn is over once the session is titled by its first prompt. Its
-    // reply is not on the screen yet: the pacer is still draining it (about a
-    // fifth of a second, `pacer::DRAIN_TARGET`), and the report holds what
+    // reply may not be on the screen yet, and the report holds what
     // the screen was given at the keystroke. Red before on Linux, whose
     // `/trace` was read inside that drain every time: no `] assistant` entry.
     session.wait_for("\u{1b}]0;render the trace fixture\u{1b}\\");

@@ -103,11 +103,10 @@ pub(crate) const BURST_BYTES: usize = 128;
 /// the queue growing is the channel filling, and only the loop decides whether
 /// to empty the channel.
 ///
-/// Sized against the ceiling rather than against a screen: `pacer::MAX_CPS` is
-/// 5000 bytes a second, so this is about thirteen seconds of reading already in
-/// hand. Past that the provider is producing faster than anybody can read it
-/// and the right thing is to stop taking it, not to buffer a megabyte for a
-/// band that shows one row at a time.
+/// What one frame may hold: the pacer lets all of it go every
+/// `pacer::REVEAL_FRAME`. Past that the provider is producing faster than
+/// anybody can read it and the right thing is to stop taking it, not to buffer
+/// a megabyte for one update.
 ///
 /// # What the bound really is
 ///
@@ -512,8 +511,8 @@ fn drain_ui_events(shell: &mut Shell, events: &mut Receiver<UiEvent>) -> bool {
         // the whole answer with nothing to stop it. Leaving them on the channel
         // instead fills it, parks the runtime in its `send().await`, and stops
         // the socket being read -- backpressure to the provider rather than
-        // memory here. It cannot wedge: the pacer always drains at
-        // `pacer::MIN_CPS` or better, so the door opens again on its own.
+        // memory here. It cannot wedge: the pacer lets everything go within a
+        // `pacer::REVEAL_FRAME`, so the door opens again on its own.
         //
         // **Inside the loop, and that is the whole of what makes it a bound.**
         // Asked once before the batch it was a bound on the depth *entered*
@@ -659,11 +658,12 @@ where
 
     // The exit's own frame, for the exit whose drain carried nothing at all.
     // Phase 1 never repaints a document row, so this is the last moment any of
-    // it can reach the terminal. It writes what the pacer still holds, a card
-    // the band is still previewing (`Shell::flush_paced`), and -- once a band
-    // of this screen is on it -- whatever the document still owes: rows a
-    // refused frame left, rows owed while the other plane was up, a card whose
-    // preview the exit's own resize dropped (`resolve_resize_on_exit`). Nothing
+    // it can reach the terminal. It writes what the pacer and the presenter
+    // still hold, a card the band is still previewing (`Shell::flush_paced`),
+    // and -- once a band of this screen is on it -- whatever the document still
+    // owes: rows a refused frame left, rows owed while the other plane was up,
+    // a card whose preview the exit's own resize dropped
+    // (`resolve_resize_on_exit`). Nothing
     // a stop or a reset threw away is owed (`Shell::abandon_answer`,
     // `reset_session`), and text after a stop waits in `Shell::late`, not in
     // the document. `painted_top` is `None` before the first band lands, and
@@ -672,7 +672,8 @@ where
     // of this screen to clear from, owes what is not under one -- its welcome,
     // the next document -- and paints nothing.
     let owed = band.painted_top().is_some() && shell.owes_document();
-    if painting && broken.is_none() && (shell.paced_backlog() > 0 || shell.previewing() || owed) {
+    let held = shell.paced_backlog() > 0 || shell.holds_answer() || shell.previewing();
+    if painting && broken.is_none() && (held || owed) {
         match reconcile(shell, band) {
             Ok(token) => {
                 if let Err(err) = flushed(shell, band, out, failures, Instant::now(), token) {
@@ -3323,10 +3324,6 @@ mod tests {
         // for). The peak is read after every take rather than at the end,
         // because the end is the one moment it is guaranteed to be low.
         //
-        // A coarse clock on purpose: a turn a second releases `pacer::MAX_CPS`
-        // and drains this in a few hundred turns. The bound is a property of
-        // the arithmetic and not of the tick length, and running it at the
-        // real 8 ms would spend seven minutes proving the same thing.
         // In lines: the presenter writes a line once it has its end, so an
         // answer with no break in it would reach the document only when the
         // turn closed, and "nothing was ever released" below would be true of
@@ -3348,8 +3345,9 @@ mod tests {
             let mut queued = shape;
             queued.reverse();
             let start = Instant::now();
-            let (mut peak, mut released, mut turn) = (0usize, 0usize, 0u64);
+            let (mut peak, mut released, mut turn) = (0usize, 0usize, 0u32);
 
+            // Two turns of the loop to a frame of the pacer, as the real tick is.
             while !queued.is_empty() || shell.paced_backlog() > 0 {
                 while let Some(piece) = queued.pop() {
                     if events.try_send(UiEvent::Delta(piece.clone())).is_err() {
@@ -3362,7 +3360,7 @@ mod tests {
                 take_ui_events(&mut shell, &mut receiver);
                 peak = peak.max(shell.paced_backlog());
                 turn += 1;
-                shell.settle_band(start + Duration::from_millis(turn * 1000));
+                shell.settle_band(start + TICK * turn);
                 released += shell
                     .take_pending()
                     .into_iter()
@@ -10753,6 +10751,198 @@ mod tests {
     ) {
         commit_counted(shell, band, out, failures, Instant::now(), Reconciled).expect("a tick");
         terminal.catch_up(&out.written);
+    }
+
+    /// A session, and the terminal its answer streams onto.
+    struct Streamed {
+        shell: Fixture,
+        band: Band,
+        failures: FrameFailures,
+        out: FlakyScreen,
+        terminal: Terminal,
+        now: Instant,
+    }
+
+    impl Streamed {
+        /// One whose turn has begun, on an empty screen.
+        fn new(rows: u16, cols: u16) -> Self {
+            let mut shell = shell_of(rows, cols);
+            shell.document_landed(0);
+            let mut streamed = Self {
+                shell,
+                band: Band::new(),
+                failures: FrameFailures::default(),
+                out: screen(),
+                terminal: Terminal::new(rows, cols),
+                now: Instant::now(),
+            };
+            streamed.shell.route_bytes(b"question\r");
+            streamed.frame();
+            streamed.shell.start_turn();
+            streamed.frame();
+            streamed
+        }
+
+        /// The next frame, all of it.
+        fn frame(&mut self) {
+            self.now += crate::tui::pacer::REVEAL_FRAME;
+            self.shell.settle_band(self.now);
+            settle(
+                &mut self.shell,
+                &mut self.band,
+                &mut self.failures,
+                &mut self.out,
+                &mut self.terminal,
+            );
+        }
+
+        /// `text`, `step` characters to a frame.
+        fn stream(&mut self, text: &str, step: usize) {
+            let characters: Vec<char> = text.chars().collect();
+            for piece in characters.chunks(step) {
+                self.shell.apply(UiEvent::Delta(piece.iter().collect()));
+                self.frame();
+            }
+        }
+
+        /// The rows of the screen, blank ones too.
+        fn screen(&self) -> Vec<String> {
+            let row = |line: &Vec<char>| line.iter().collect::<String>().trim_end().to_string();
+            self.terminal.lines.iter().map(row).collect()
+        }
+
+        /// Everything the user can scroll back to and the screen, down to the
+        /// turn's summary.
+        fn kept(&self) -> Vec<String> {
+            let mut rows: Vec<String> = self
+                .terminal
+                .history
+                .iter()
+                .map(|row| row.trim_end().to_string())
+                .chain(self.screen())
+                .collect();
+            let summary = rows.iter().position(|row| row.contains('\u{2193}'));
+            rows.truncate(summary.expect("the turn's summary"));
+            rows
+        }
+    }
+
+    const STREAMED: &str = "An opening line with **bold words that go on past the end of a row \
+        and close** after it, and a [link](https://example.com/a/long/address) in it.\n\n\
+        ## A heading\n\n1. first `item of code`\n2. second *item* with more words than a row \
+        has room for, so it wraps\n\n- a bullet\n  - and one inside it\n\n\
+        | Name | Value |\n| --- | --- |\n| one | **two** |\n\n```rust\nlet a = 1;\nlet b = 2;\n\
+        ```\n\n> a quoted **line** that is long enough to wrap onto a second row\n\n\
+        Use `a | b` for or.\nAnd \u{65e5}\u{672c}\u{8a9e}\u{306e}**\u{592a}\u{5b57}**\u{3067}\u{3059}.\n\n---\n\nThe end, \
+        without a break after it";
+
+    #[test]
+    fn what_a_stream_leaves_is_what_the_whole_answer_writes() {
+        // Every row that left the top of the screen, and every one still on
+        // it: a row that was still changing when it scrolled away, or stayed
+        // behind when its line was written, would be here twice. On a screen
+        // with room for the answer, on one it scrolls off, and on one a
+        // single line of it fills.
+        for (rows, cols) in [(60, 60), (16, 40), (10, 24)] {
+            let mut whole = Streamed::new(rows, cols);
+            whole.stream(STREAMED, usize::MAX);
+            whole.shell.apply(UiEvent::TurnEnded { failure: None });
+            whole.frame();
+            for step in [1, 3, 11] {
+                let mut streamed = Streamed::new(rows, cols);
+                streamed.stream(STREAMED, step);
+                streamed.shell.apply(UiEvent::TurnEnded { failure: None });
+                streamed.frame();
+                assert_eq!(
+                    streamed.kept(),
+                    whole.kept(),
+                    "{step} characters a frame on {rows}x{cols}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_answer_cut_inside_a_line_goes_whole_and_the_next_one_takes_its_place() {
+        for half in ["Only **half a li", "Whole line.\n\nThen **half a li"] {
+            let mut streamed = Streamed::new(24, 80);
+            streamed.stream(half, 4);
+            let drawn = streamed.screen();
+            let last = "half a li";
+            let at = |rows: &[String]| rows.iter().position(|row| row.ends_with(last));
+            assert!(at(&drawn).is_some(), "{drawn:#?}");
+            streamed
+                .shell
+                .apply(UiEvent::Output(crate::agent::tokens::Progress::Settled(9)));
+            streamed.shell.apply(UiEvent::Retrying {
+                cause: "Connection lost".to_string(),
+                attempt: 2,
+                wants_model: false,
+                delay: Duration::from_secs(1),
+            });
+            streamed.frame();
+            // It stays where it was, as it was drawn, while the turn waits.
+            let waiting = streamed.screen();
+            assert_eq!(at(&waiting), at(&drawn), "{waiting:#?}");
+            assert!(!waiting.iter().any(|row| row.contains("**")));
+            streamed.shell.apply(UiEvent::Restarted);
+            streamed.stream("The WHOLE answer", 4);
+            streamed.shell.apply(UiEvent::TurnEnded { failure: None });
+            streamed.frame();
+            let kept = streamed.kept();
+            let card = kept.iter().position(|row| row.contains("question"));
+            let card = card.expect("the card");
+            assert_eq!(
+                kept[card + 1..],
+                ["", "  The WHOLE answer", ""],
+                "{half:?}: {kept:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stop_keeps_the_line_as_it_was_drawn() {
+        let mut streamed = Streamed::new(24, 80);
+        streamed.stream("One.\n\nStop **here mi", 4);
+        streamed.shell.route_bytes(b"\x03");
+        streamed.frame();
+        let screen = streamed.screen();
+        let at = screen.iter().position(|row| row == "  Stop here mi");
+        let at = at.unwrap_or_else(|| panic!("the line went: {screen:#?}"));
+        assert!(screen[at + 2].contains("Cancelled"), "{screen:#?}");
+    }
+
+    #[test]
+    fn a_screen_resized_inside_a_line_gets_the_line_once() {
+        for (rows, cols) in [(12, 80), (24, 40), (30, 100)] {
+            let mut streamed = Streamed::new(24, 80);
+            streamed.stream(STREAMED, 9);
+            streamed.stream("\n\nThe last line, half of it", 9);
+            streamed.terminal.resize(rows.into(), cols.into());
+            streamed.shell.render.mark_resize(streamed.now);
+            streamed.now += Duration::from_secs(1);
+            let now = streamed.now;
+            resolve_resize(&mut streamed.shell, &mut streamed.band, now, || {
+                (rows, cols)
+            });
+            streamed.frame();
+            streamed.stream(" and then the rest", 9);
+            streamed.shell.apply(UiEvent::TurnEnded { failure: None });
+            streamed.frame();
+            let kept = streamed.kept();
+            let whole = "The last line, half of it and then the rest";
+            let joined = kept
+                .join(" ")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert_eq!(
+                joined.matches("The last line").count(),
+                1,
+                "{rows}x{cols}: {kept:#?}"
+            );
+            assert!(joined.contains(whole), "{rows}x{cols}: {kept:#?}");
+        }
     }
 
     #[test]
