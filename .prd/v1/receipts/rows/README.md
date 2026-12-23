@@ -6,7 +6,7 @@ Status: done. Measured 2026-12-23 on macOS 26.7.1 arm64, release builds, against
 | | xfx |
 |---|---|
 | Before | the 1.0 line at `d81995a88` (`5cb7e724d2cf`) |
-| After | this branch at `957db63e0` (`50c9bd6cf3c4`) |
+| After | this branch at `ae2fa2e80` (`be13eceae37a`) |
 
 The local set at `8b6292874` kept its scoreboards and not its screens, so the 29 scenarios that its two causes name
 were captured again at the base of this branch, and once more after it.
@@ -15,8 +15,8 @@ were captured again at the base of this branch, and once more after it.
 
 | | Before | After |
 |---|---:|---:|
-| **Pairs matched** | **16 of 178** | **80 of 178** |
-| Pairs a tool row holds back | 105 | 19 |
+| **Pairs matched** | **16 of 178** | **82 of 178** |
+| Pairs a tool row holds back | 105 | 17 |
 | Pairs the word in the activity row holds back | 5 | 0 |
 
 No pair that matched before differs now. Nothing failed or timed out.
@@ -32,7 +32,7 @@ No pair that matched before differs now. Nothing failed or timed out.
 | `question` | 9 | 9 | 9 | |
 | `toolrows` | 0 | 3 | 4 | The Ctrl+O page (V1-CALLS) |
 | `permissions-midturn` | 0 | 3 | 4 | The approval's words |
-| `interrupt-recovered` | 0 | 6 | 10 | A line still arriving (V1-STREAM), snaps within a second of a retry, the Ctrl+O page |
+| `interrupt-recovered` | 0 | 7 | 10 | A line still arriving (V1-STREAM), snaps within a second of a retry, the Ctrl+O page |
 | `toolgroup` | 0 | 4 | 13 | The approval's words |
 | `approvals` | 0 | 2 | 10 | The approval's words |
 | `cmd-wrap` | 0 | 2 | 4 | The approval's words |
@@ -53,10 +53,14 @@ No pair that matched before differs now. Nothing failed or timed out.
 | `p5-call-row-safe` | 0 | 0 | 2 | xfx spells every control character of a pattern and a path, fx drops some |
 | `p5-call-row-long` | 0 | 0 | 1 | xfx refuses a command over 8 KiB, fx runs it |
 
-The totals are the first run's. Eight scenarios ran again at `74dc9c78f` (`rows-after2`), and `toolgroup` is listed from
-there: 4, where the first run had 3, because the machine was so busy that fx did not see the Escape which stops a
-command. The same load moved the snaps of `settings-collapse-open` in the second run, 0 of 3, so it is listed from the
-first. The other six had the same count in both.
+The 17 are the Ctrl+O page (9), the MCP names in the script (7) and one screen of spelled rows, each under a cause of
+its own. One more row differs, in `p5-call-row-long`: xfx refuses that command, and its row says so.
+
+On a screen of 24 rows (`toolgroup`, 24x120) a review that has to scroll the document ends on the last row, as fx's
+does. The captures at 40 rows did not show that it left the rows its change had in the group blank under it. A smoke
+scenario did.
+
+Eight scenarios ran once more at `cca0f8b72`, with the 1.0 line merged again: the same counts, no pair lost.
 
 The [ledger](../../../../scripts/fxcap/parity-ledger.toml) has no cause left that excuses a tool row of the transcript.
 What was left of the old one is three narrow causes: the Ctrl+O page, the MCP names in the script, and the spelled rows.
@@ -121,12 +125,12 @@ after a notice). So a case inside a test that has more than its name says can st
 - On Ctrl+O only the header and the tree are gone. The rail and the time under a call are V1-CALLS'.
 - A failure that a tool wrote for the model as JSON gives its row no reason, as in fx.
 
+## Checks
+
+`scripts/smoke-tui.sh` waits for the new words in six scenarios. Those and `27-live-theme-retint` ran against the
+release build: 485 checks, 0 failures. The whole script and the whole suite run on the pull request.
+
 ## Not verified
 
-- The branch as it stands was not captured. After the second run three rows changed (a space after a command, a skill
-  that did not load, the link of a file whose name holds a control character), and the 1.0 line was merged twice. Tests
-  hold the rows. The machine was at a load of 800, where a capture shows the load.
-- `scripts/smoke-tui.sh` waits for the new words in scenarios 9, 10, 20, 25, 26 and 26b. It did not run here, and runs
-  on the pull request.
-- The rows on a terminal other than the capture's 40x120. Widths from 1 up are tested, not captured.
+- Widths other than 120 columns are tested, from 1 up, and not captured.
 - An MCP call in v0.0.21's own words on fx's side, until the script calls it as v0.0.21 does.
