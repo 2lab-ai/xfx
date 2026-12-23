@@ -42,6 +42,9 @@ alone: that bold one, and one cell of `» version: <build>`. The bytes of both s
 is the comparison's stand-in for the build's name. It is older than this unit: 22 rows in the sweep at the base of
 V1-COPY, 17 now.
 
+V1-STREAM was merged into this branch afterwards. At `998128aec` eleven of these scenarios match as many pairs as the
+table says of them, and `streaming` 2 of 2. A theme picked while a line is still being written repaints that line too.
+
 `p5-usage-*` pin a clock that only a build with debug assertions reads (`src/usage/clock.rs`). On a release build
 `-budget` and `-cached` show today's months and match nothing, which looks like a regression and is not one.
 
