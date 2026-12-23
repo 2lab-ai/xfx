@@ -12567,7 +12567,7 @@ mod tests {
         // only once a band has painted.
         let mut shell = shell_of(40, 120);
         shell.with_document_rows(2);
-        shell.route_bytes(b"\x1b[200~UNPAINTED-ONE\nUNPAINTED-TWO\x1b[201~\r");
+        shell.route_bytes(b"/unknown\r");
         let mut band = Band::new();
         let mut failures = FrameFailures::default();
         let mut out = screen();
@@ -12591,7 +12591,7 @@ mod tests {
         assert!(broken.is_none(), "the screen refused: {broken:?}");
         let written = String::from_utf8_lossy(&out.written).into_owned();
         assert!(
-            !written.contains("\u{1b}[?2026h") && !written.contains("UNPAINTED"),
+            !written.contains("\u{1b}[?2026h") && !written.contains("Unknown command"),
             "an exit before the band painted wrote a frame: {written:?}"
         );
     }
@@ -20434,15 +20434,9 @@ mod tests {
             shell._work.try_recv().is_err(),
             "the Enter more than 32 reads behind the end marker submitted the draft"
         );
-        let said = shell
-            .take_pending()
-            .into_iter()
-            .flat_map(|append| append.rows)
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(
-            said.contains("Input that arrived right after the paste was ignored."),
-            "{said:?}"
+        assert_eq!(
+            shell.status_noted(),
+            Some("Input that arrived right after the paste was ignored.")
         );
 
         // An Enter of its own, once the input has been quiet, sends the draft.
@@ -21477,18 +21471,11 @@ mod tests {
             "the bytes after the gap were typed"
         );
         // Said once, as the same bytes in one delivery are.
-        let said = shell
-            .take_pending()
-            .into_iter()
-            .flat_map(|append| append.rows)
-            .collect::<Vec<_>>();
         assert_eq!(
-            said.iter()
-                .filter(|row| row.contains("Input that arrived right after the paste was ignored."))
-                .count(),
-            1,
-            "{said:?}"
+            shell.status_noted(),
+            Some("Input that arrived right after the paste was ignored.")
         );
+        assert!(shell.take_pending().is_empty(), "said in the document too");
 
         // An idle turn finds nothing, and so does one a quiet period later:
         // the quarantine is over, and an Enter is a key again.
@@ -21628,15 +21615,9 @@ mod tests {
             at: std::cell::Cell::new(0),
         };
         assert_eq!(stream.turn(&mut shell), READ_BURSTS * BURST_BYTES);
-        let said = shell
-            .take_pending()
-            .into_iter()
-            .flat_map(|append| append.rows)
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(
-            said.contains("Input that arrived right after the paste was ignored."),
-            "the cap said nothing: {said:?}"
+        assert_eq!(
+            shell.status_noted(),
+            Some("Input that arrived right after the paste was ignored.")
         );
         assert_eq!(composer(&shell), format!("{COMPOSER_MARKER} priornew"));
         assert!(shell._work.try_recv().is_err(), "a turn was started");

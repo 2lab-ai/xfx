@@ -4270,7 +4270,7 @@ fn a_paste_whose_end_marker_shares_a_read_with_enter_is_kept_and_submits_nothing
         &session,
         (40, 120),
         &[
-            "! input: Input that arrived right after the paste was ignored.",
+            "Input that arrived right after the paste was ignored.",
             "\u{2503} priornew",
         ],
         &["Paste was not applied"],
@@ -5092,7 +5092,7 @@ fn hostile_paste_types_nothing(pause: std::time::Duration, before: &[usize]) {
             (40, 120),
             &[
                 "\u{2503} xz",
-                "! input: Input that arrived right after the paste was ignored.",
+                "Input that arrived right after the paste was ignored.",
             ],
             &["K0000"],
         );
@@ -5189,7 +5189,7 @@ fn an_enter_one_read_behind_a_paste_s_end_marker_is_behind_it_too() {
     on_screen(
         &session,
         (40, 120),
-        &["! input: Input that arrived right after the paste was ignored."],
+        &["Input that arrived right after the paste was ignored."],
         &[],
     );
     assert_eq!(
@@ -18151,7 +18151,7 @@ fn a_paste_with_enter_behind_its_marker_on_page_ten_of_twenty_is_kept_and_answer
         &session,
         (40, 120),
         &[
-            "! input: Input that arrived right after the paste was ignored.",
+            "Input that arrived right after the paste was ignored.",
             "3) keepnew",
             "Pick 10?",
             "Question 10 of 20",
