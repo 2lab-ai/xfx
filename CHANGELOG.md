@@ -101,6 +101,12 @@ upstream `fx`.** What is and is not implemented lives in
   name, and `<br>` starts a new line in a cell.
 - The numbers of a list line up from 1 to 999, what is nested in an item moves
   with its number, and a wrapped list item in a quote continues under its text.
+- A question of the model's keeps its line breaks and shows Markdown, and so does
+  each choice's description. A question taller than the screen is cut short and
+  its choices scroll, where it was refused before.
+- An empty custom answer to a question is no longer sent. The field stays open.
+- Ctrl+J, the composer's new line, no longer answers a question, a permission
+  question or a rule's confirmation. Only Enter does.
 
 ### Changed
 

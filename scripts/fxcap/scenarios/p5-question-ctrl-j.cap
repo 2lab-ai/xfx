@@ -1,14 +1,9 @@
-# Phase 5 QUESTION-CTRL-J: C-j at the model's question. fx v0.0.16 maps byte
-# 0x0a to a question's `.submit`, as it maps `\r` (`questionActionFromByte`,
-# src/ui/input/runtime.zig:141@481104fd; with the freeform slot marked the
-# focused-editor route keeps no newline, :199-209, shortcuts.zig:26, :31-41),
-# so C-j takes the marked choice, or the field as it stands, and moves to the
-# next unanswered question, cycling, or sends the batch once none is left
-# (question_prompt.zig:329, :657-667). A kitty or xterm report of Ctrl+J is
-# the byte replayed (escape_parser.zig:255-258, :740-752); a kitty release and
-# ESC LF are not C-j (:774-777, :515-519). One `key` line is one tmux
-# send-keys, one write: Down and C-j in one, and `3`, two letters and C-j in
-# another.
+# Phase 5 QUESTION-CTRL-J: C-j at the model's question, at a choice, in the
+# field and behind other keys of one write. Since fx v0.0.19 only Enter answers
+# (`questionActionFromByte`, src/ui/input/runtime.zig, c7bd101f67), so each C-j
+# here does nothing. A kitty or xterm report of Ctrl+J is the byte replayed; a
+# kitty release and ESC LF are not C-j. One `key` line is one tmux send-keys,
+# one write.
 fx: env FX_AUTO_UPGRADE=0
 gateway p5-question-ctrl-j-turns.json
 wait 4

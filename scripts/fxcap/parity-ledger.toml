@@ -758,15 +758,6 @@ xfx_row = '^(?:auto|ask|full access) · .* · ⚡︎$'
 why = "While a model is being chosen fx's footer names it without the speed mark. xfx adds the mark of the speed that model would run at. v0.0.20 drew the same footer as v0.0.21."
 
 [[cause]]
-id = "v21-enter-only"
-kind = "unit"
-owner = "V1-QUESTION"
-scenarios = ["p5-rule-confirm-keys", "p5-approval-ctrl-j"]
-snaps = ["ctrl-j-cancel", "ctrl-j", "kitty-ctrl-j", "edit-*-ctrl-j", "write-*", "cmd-ask", "cmd2-ask", "end"]
-whole_snap = true
-why = "Only Enter answers a question, an approval or a rule's confirmation (fx c7bd101f67): Ctrl+J does nothing there. xfx takes Ctrl+J as Enter, so the prompt is closed and the rows under it are other ones."
-
-[[cause]]
 id = "v21-skill-folders"
 kind = "decision"
 owner = "left out of 1.0 (.prd/09-v1-scope.md): xfx keeps its own skill folders"
@@ -1373,8 +1364,8 @@ why = "Every regional indicator is counted otherwise than the terminals draw it,
 id = "resize-document-repaint"
 kind = "defect"
 owner = "V1-LONGTURN"
-scenarios = ["p5-ctrlo-wider-inline-fam", "h1-resize"]
-snaps = ["resized", "small", "large"]
+scenarios = ["p5-ctrlo-wider-inline-fam", "h1-resize", "p5-transcript-question", "question-markdown", "question-tall"]
+snaps = ["resized", "small", "large", "narrow", "panel-60", "panel-120", "one-line", "answered", "short*", "back"]
 whole_snap = true
 xfx = ["src/tui/shell.rs:17680"]
 fx = ["src/ui/resize_runtime.zig:766-767@c1db9191"]

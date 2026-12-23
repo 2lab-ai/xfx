@@ -52,9 +52,9 @@ pub(crate) enum Reply {
     Ignored,
     /// The mark moved.
     Moved,
-    /// `1`, or Enter or C-j on it: make the change.
+    /// `1`, or Enter on it: make the change.
     Confirm,
-    /// `2`, Enter or C-j on it, or Ctrl-C: say it was cancelled.
+    /// `2`, Enter on it, or Ctrl-C: say it was cancelled.
     Cancel,
     /// Escape: close, saying nothing; the shell stops a running turn with it.
     Dismiss,

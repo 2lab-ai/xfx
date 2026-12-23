@@ -10491,7 +10491,7 @@ mod faults {
         let sandbox = Sandbox::new();
         let (_gateway, mut command) = quoting(&sandbox, false);
         // A reader that has stopped reading: the pipe is full before xfx runs.
-        let (reader, writer) = std::io::pipe().expect("a pipe");
+        let (reader, writer) = xfx::process::pipe().expect("a pipe");
         rustix::io::ioctl_fionbio(&writer, true).expect("not blocking");
         while rustix::io::write(&writer, &[b'.'; 512]).is_ok() {}
         while rustix::io::write(&writer, b".").is_ok() {}
