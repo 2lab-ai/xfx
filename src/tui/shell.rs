@@ -57495,7 +57495,10 @@ mod tests {
         // paste is not a typed space (`dismissMentionSkillsMenuForSpace`) --
         // and opens the `@` list under it: nothing is read for that list
         // until the menu goes.
-        let mut shell = skilled();
+        let root = tempfile::tempdir().expect("a root");
+        // A folder that is not there is asked of the index as well.
+        std::fs::create_dir_all(root.path().join("work/src")).expect("work/src");
+        let mut shell = skilled_in(root, 40, 120);
         shell.route_bytes(b"$");
         let base = shell.files_for_test().started_for_test();
         let walks = shell.files_for_test().walks_for_test();
