@@ -36876,6 +36876,32 @@ mod tests {
         assert!(shell.leaving());
         assert_eq!(shell.take_restart().as_deref(), Some("a"));
         assert!(shell.sent.try_recv().is_err(), "it was opened here too");
+
+        // Of a fork `f` made on that row: its folder is the row's, and the
+        // answer is about the fork.
+        let mut shell = asked();
+        escape(&mut shell);
+        shell.route_bytes(b"\r");
+        let _ = shell.picks_up();
+        shell.work.give_back();
+        shell.apply(UiEvent::ResumeFailed {
+            id: "a".to_string(),
+            failure: ResumeFailure::OpenElsewhere,
+        });
+        shell.route_bytes(b"f");
+        assert_eq!(shell.picks_up(), TurnWork::ForkSaved("a".to_string()));
+        shell.work.give_back();
+        shell.apply(UiEvent::ResumeFailed {
+            id: "the-fork".to_string(),
+            failure: ResumeFailure::OtherFolder,
+        });
+        assert!(shell
+            .band_rows()
+            .iter()
+            .any(|row| visible_text(row).contains("works in /x/other. Restart xfx there?")));
+        shell.route_bytes(b"y");
+        assert!(shell.leaving());
+        assert_eq!(shell.take_restart().as_deref(), Some("the-fork"));
     }
 
     #[test]
@@ -37108,7 +37134,7 @@ mod tests {
         // `fx-basic-40x120-rename-empty.txt` and `-rename-title.txt`.
         let mut shell = shell(24, 120);
         let _ = shell.take_title();
-        CommandHandlers::rename(&mut *shell, "\"\"");
+        shell.route_bytes(b"/rename \"\"\r");
         assert_eq!(
             shell.document(),
             said(notice::Notice::error("", "usage: /rename [title]"))
@@ -37165,6 +37191,19 @@ mod tests {
             visible_text(&shell.document()[0]),
             "» session: renamed to \"My Title\""
         );
+        // Every word of a title may be in the command's own name, whose row is
+        // then marked under it: Enter sends the line as it is typed.
+        shell.route_bytes(b"/rename name\r");
+        assert_eq!(
+            shell.controlled(),
+            Some(TurnControl::Rename {
+                title: "name".to_string(),
+                announced: false,
+            })
+        );
+        shell.route_bytes(b"/rename My Title\r");
+        let _ = shell.controlled();
+        let _ = shell.document();
         // The title it has: written again, so that it is the person's, and
         // said to be the one it had.
         shell.route_bytes(b"/rename 'My Title'\r");

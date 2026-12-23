@@ -149,6 +149,17 @@ fn names_exactly(registry: &[SlashSpec], prefix: &str) -> bool {
     names(prefix) || (prefix.ends_with([' ', '\t']) && names(prefix.trim_end_matches([' ', '\t'])))
 }
 
+/// Whether words follow a command that `prefix` names exactly
+/// (`namesCommandWithArguments`, `command_specs.zig` v0.0.21). They are that
+/// command's own, so a row that names a command alone never takes their place:
+/// `/rename name` is a title, though every word of it is in the command's name.
+fn names_with_words(registry: &[SlashSpec], prefix: &str) -> bool {
+    prefix.split_once(BLANKS).is_some_and(|(name, words)| {
+        let known = |spec: &SlashSpec| spec.name == name || spec.aliases.contains(&name);
+        !words.trim_matches(BLANKS).is_empty() && registry.iter().any(known)
+    })
+}
+
 /// The trigger whose menu the user closed, while it is still the trigger.
 ///
 /// Held by the shell across keystrokes. The whole of its job is that a menu
@@ -302,12 +313,12 @@ pub(crate) enum PickerOutcome {
     /// `app_input_runtime.zig:2895-2919`, from Tab at `:1519-1521` and Enter
     /// at `:2820-2839`; `fx-skills-slash-40x120-slash-dem-tab`, `-rel-enter`).
     Bind(Skill),
-    /// Enter on a skill row of a line that is a command's name with a blank
-    /// after it, which no command row answers (`/rename `): the keystroke goes
-    /// on and submits what was typed (`submitSlashPickerSelection`'s
-    /// `matchExact`, `app_input_runtime.zig:2366-2374@481104fd`, then
-    /// `resolveSlashSubmission` with no command to resolve to,
-    /// `input_submit_runtime.zig:1818-1823`).
+    /// Enter on a command's row with words after the command's name, or on a
+    /// skill row of a line that is a command's name with a blank after it,
+    /// which no command row answers (`/rename `): the keystroke goes on and
+    /// submits what was typed (`submitSlashPickerSelection`'s `matchExact`,
+    /// `app_input_runtime.zig:2366-2374@481104fd`, then
+    /// `resolveSlashSubmission`, `command_specs.zig` v0.0.21).
     Typed,
     /// The menu is gone and the draft is untouched. Escape.
     Dismiss,
@@ -332,6 +343,9 @@ pub(crate) struct Picker {
     /// Whether the line is a command's name ([`names_exactly`]): Enter then
     /// runs a command, not a skill.
     exact: bool,
+    /// Whether words follow it ([`names_with_words`]): Enter then sends the
+    /// line, and Tab leaves it.
+    words: bool,
     /// An index into [`Self::matches`].
     selected: usize,
     /// The first match in view, as the last move left it.
@@ -382,6 +396,7 @@ impl Picker {
             matches,
             commands: count,
             exact: names_exactly(registry, word),
+            words: names_with_words(registry, word),
             selected: 0,
             window_start: 0,
         })
@@ -494,6 +509,7 @@ impl Picker {
             }
             PickerAction::Complete => match &self.matches[self.selected] {
                 Entry::Skill(skill) => PickerOutcome::Bind(skill.clone()),
+                Entry::Command(_) if self.words => PickerOutcome::Changed,
                 Entry::Command(found) => PickerOutcome::Complete(found.label),
             },
             PickerAction::Submit => match &self.matches[self.selected] {
@@ -513,6 +529,7 @@ impl Picker {
                     },
                 },
                 Entry::Skill(skill) => PickerOutcome::Bind(skill.clone()),
+                Entry::Command(_) if self.words => PickerOutcome::Typed,
                 Entry::Command(found) => PickerOutcome::Run(found.label),
             },
             PickerAction::Escape => PickerOutcome::Dismiss,
@@ -1044,6 +1061,26 @@ mod tests {
             name.apply(PickerAction::Submit),
             PickerOutcome::Run("/rename")
         );
+    }
+
+    #[test]
+    fn words_typed_after_a_commands_name_are_kept_by_enter_and_tab() {
+        // `keepsTypedArguments`, `command_specs.zig` v0.0.21: every word of
+        // these is found in the name `/rename`, and is a title all the same.
+        for line in ["/rename name", "  /rename name re", "/rename \"\""] {
+            let mut open = Picker::open(line, &[]).expect("the row of /rename");
+            assert_eq!(labels(&open), ["/rename"], "{line:?}");
+            assert_eq!(open.apply(PickerAction::Submit), PickerOutcome::Typed);
+            assert_eq!(open.apply(PickerAction::Complete), PickerOutcome::Changed);
+        }
+        for line in ["/rename ", "/renam"] {
+            let mut open = Picker::open(line, &[]).expect("the row of /rename");
+            assert_eq!(
+                open.apply(PickerAction::Submit),
+                PickerOutcome::Run("/rename"),
+                "{line:?}"
+            );
+        }
     }
 
     #[test]

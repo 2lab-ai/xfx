@@ -59,6 +59,8 @@ upstream `fx`.** What is and is not implemented lives in
 ### Fixed
 
 - Forking a very large session no longer reads it whole into memory.
+- `/rename name` names the session `name`. Enter used to drop what followed a
+  command when every word of it was found in the command's name.
 - Closing a menu gives back what you had typed, with its pictures and pasted
   text. Escape and Ctrl+C close every menu, and so does Ctrl+D when nothing is
   typed in it. None of them quits xfx any more, and Ctrl+O no longer hides a menu.

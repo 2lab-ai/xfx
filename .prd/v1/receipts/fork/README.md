@@ -108,6 +108,11 @@ session, its lock and the turn it is running, which the fork leaves out:
 
 The request is fx's byte for byte (`003-title.json` of both captures).
 
+`rename-words` is new: a title in quotes, the title the session has, an open quote and an empty pair. It matched 3 of 4
+pairs at first. `/rename ""` ran the bare command in xfx, because Enter took the marked row of the `/` menu, whose
+search finds no word in `""` that the command's name lacks. `/rename name` lost its title the same way, before this unit too. Enter and Tab keep
+typed words now, as fx's `keepsTypedArguments` does, and the scenario matches @@WORDS@@ of 4.
+
 ## Titles on llmux
 
 fx has no llmux. Its connections to a server like it name a title model in the settings, and llmux names none, so xfx
