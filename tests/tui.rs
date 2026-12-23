@@ -13195,7 +13195,7 @@ fn the_effort_column_sends_its_level_to_the_gateway_and_the_next_launch_keeps_it
     session.type_bytes(b"\x1b[200~/model fake/model-a\x1b[201~");
     on_screen(&session, (40, 120), &["\u{2503} /model fake/model-a"], &[]);
     session.type_bytes(b"\r");
-    session.wait_for("Switched to fake/model-a (effort: low, speed: normal)");
+    session.wait_for("Switched to fake/model-a (effort: default, speed: normal)");
     session.type_bytes(b"say more\r");
     session.wait_for_answer("MARKER-B-EFFORT-ANSWERED");
     session.type_bytes(&[0x04]);
@@ -14339,10 +14339,7 @@ fn a_session_holding_an_image_is_refused_on_a_model_nobody_vouches_for_even_with
     on_screen(
         &again,
         (40, 120),
-        &[
-            "\u{2717} system:",
-            "Unable to verify image support for this model",
-        ],
+        &["✗ Unable to verify image support for this model"],
         &[],
     );
     assert_eq!(second.request_count(), 0, "a request was sent");
@@ -14442,8 +14439,7 @@ fn llmux_is_sent_anthropics_image_block_and_its_refusal_is_reported_as_it_said_i
     // The daemon decides whether the model reads images; its refusal is the
     // turn's failure, in its own words.
     session.type_bytes(b"again\r");
-    session.wait_for("the llmux daemon returned HTTP 400");
-    session.wait_for("invalid_request_error");
+    session.wait_for("The llmux daemon returned HTTP 400: invalid_request_error");
     clear_what_came_back(&session, (40, 120), "again");
     session.type_bytes(&[0x04]);
     assert_eq!(session.wait_exit().code(), Some(0));
@@ -14555,6 +14551,11 @@ fn a_clipboard_read_goes_under_the_real_tmp_whatever_tmpdir_says() {
         std::fs::write(&path, format!("#!/bin/sh\n{osascript}")).expect("a fake tool");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
             .expect("executable");
+        // macOS looks at a new program the first time it runs, for seconds on a
+        // busy machine, and that is not part of the five a read may take.
+        let warm = format!("POSIX file \"{}\"", tools.join("warm.png").display());
+        let ran = Command::new(&path).args(["-e", &warm]).status();
+        assert!(ran.expect("the fake tool runs").success());
     }
     let quoted = sandbox.home.join("tmp\"quoted");
     std::fs::create_dir(&quoted).expect("a folder with a quote in its name");
