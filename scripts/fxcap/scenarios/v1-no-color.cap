@@ -1,10 +1,10 @@
 # V1-COLOR: a session under NO_COLOR. fx v0.0.21 keeps the session and draws no
 # colour in it, and bold, italic, reverse and links stay (`colors_enabled`,
-# engine.zig:3804-3809@v0.0.21). A Markdown answer with a code block, the `@`
-# list, the terminal gone light and dark again, and the way out, whose resume
-# line is plain. `wire` is every byte the binary wrote, for the attributes a
-# screen capture cannot tell apart.
-gateway markdown-turn.json
+# engine.zig:3804-3809@v0.0.21; links, `writeRawStyles`, :3853-3856). A Markdown
+# answer with a link and a code block, the `@` list, the terminal gone light and
+# dark again, and the way out, whose resume line is plain. `wire` is every byte
+# the binary wrote, for the attributes a screen capture cannot tell apart.
+gateway v1-no-color-turns.json
 work filepicker-ws
 fx: env FX_AUTO_UPGRADE=0
 env NO_COLOR=1
