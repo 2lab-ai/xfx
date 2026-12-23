@@ -5727,7 +5727,7 @@ fn a_command_that_outlasts_its_turn_is_on_the_screen_and_ends_with_the_session()
             &session,
             (24, 100),
             &[
-                "\u{25cf} Still running sleep, echo, wait",
+                "\u{25cf} Still running sleep, echo",
                 "still running: sleep 60 & echo $! > it.pid; wait (",
                 "\u{b7} it ends with this session",
                 "running sleep 60 & echo",
@@ -5823,7 +5823,7 @@ fn escape_twice_stops_a_running_command_and_its_group_at_once_as_upstreams_does(
         );
         std::thread::sleep(std::time::Duration::from_millis(20));
     };
-    on_screen(&session, (24, 80), &["Running sleep 30"], &[]);
+    on_screen(&session, (24, 80), &["Running sleep, echo"], &[]);
 
     // Escape, and a second one inside upstream's one-second window.
     let stopped_at = std::time::Instant::now();
@@ -5845,7 +5845,7 @@ fn escape_twice_stops_a_running_command_and_its_group_at_once_as_upstreams_does(
         &session,
         (24, 80),
         &[
-            "\u{25cf} Cancelled sleep 30",
+            "\u{25cf} Cancelled sleep, echo",
             "\u{25aa} Cancelled \u{b7} What can",
         ],
         &["Running sleep"],
@@ -16565,7 +16565,7 @@ fn a_dollar_token_sends_upstreams_catalog_and_the_skills_whole_instructions() {
         &[
             "\u{2503} demo run it",
             "» 1 requested skill loaded",
-            "\u{25cf} Read skill demo",
+            "\u{2514} Loaded skill demo",
             "Used the skill.",
         ],
         &[],
