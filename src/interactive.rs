@@ -1994,6 +1994,10 @@ async fn one_turn(
     if carried {
         say_goal_stopped(conversation)?;
     }
+    let left = conversation.tools.commands().left_running();
+    if let Some(said) = crate::tui::running_commands::left_behind(&left) {
+        writeln!(io::stdout(), "[still running] {said}")?;
+    }
     Ok(())
 }
 

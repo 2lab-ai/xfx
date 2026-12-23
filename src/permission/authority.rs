@@ -327,6 +327,9 @@ impl MutationKind {
 pub enum TargetScope {
     PrimaryWorkspace,
     AdditionalRoot,
+    /// In no root: a path full access alone opens
+    /// ([`crate::workspace::Reach`]), which policy refuses in any other mode.
+    Outside,
 }
 
 /// The component runs auto will not write without the user, wherever they sit:
@@ -902,6 +905,10 @@ pub struct MutationPlan {
     /// ([`super::links`]). Set by the executor, which knows them; not part of
     /// the fingerprint, as it is a reading of the same target, for policy.
     link_check: Option<super::LinkCheck>,
+    /// Why the change is the person's to allow in every mode, when the target
+    /// is, or leads to, one of xfx's control files ([`super::links::ControlFiles`]).
+    /// Set by the executor, which looked; for policy, like the fields above.
+    control_file: Option<String>,
     fingerprint: ContentHash,
 }
 
@@ -926,6 +933,7 @@ impl MutationPlan {
         hasher.update([match scope {
             TargetScope::PrimaryWorkspace => 1u8,
             TargetScope::AdditionalRoot => 2,
+            TargetScope::Outside => 3,
         }]);
         preimage.absorb(&mut hasher);
         hasher.update((after.len() as u64).to_le_bytes());
@@ -943,15 +951,24 @@ impl MutationPlan {
             rule_targets: None,
             state_binding: None,
             link_check: None,
+            control_file: None,
             fingerprint,
         }
     }
 
     /// The same plan, checked for protected links below `bases`
-    /// ([`Self::sensitive_auto_write_target`]).
+    /// ([`Self::sensitive_auto_write_target`]), and for being one of xfx's
+    /// own control files ([`Self::control_file`]).
     pub fn with_link_check(mut self, check: super::LinkCheck) -> Self {
+        self.control_file = super::links::ControlFiles::of(&check).holding(&self.target);
         self.link_check = Some(check);
         self
+    }
+
+    /// Why only the person may allow this change, in every mode, as a clause:
+    /// the target holds xfx's permissions, approvals or MCP servers.
+    pub fn control_file(&self) -> Option<&str> {
+        self.control_file.as_deref()
     }
 
     /// The same plan, bound to `binding` for a saved-session rule's key

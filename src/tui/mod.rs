@@ -861,6 +861,7 @@ mod render_request;
 mod retry;
 mod router;
 mod rule_confirm;
+pub(crate) mod running_commands;
 pub(crate) mod sanitize;
 mod session_picker;
 mod settings;

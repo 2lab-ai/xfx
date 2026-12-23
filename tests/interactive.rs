@@ -245,8 +245,8 @@ fn the_shell_starts_with_a_profile_only_ask_refuses() {
 #[test]
 fn the_shell_opens_saying_what_the_configuration_could_not_use_and_what_it_means() {
     // `xfx ask`'s lines with the shell's prefix, and a table that did not read
-    // with the way back -- in full access, which consults no table, that it is
-    // not applied rather than that every tool is refused.
+    // with the way back -- in full access that it goes on without the table
+    // rather than that every tool is refused.
     let reason = "a permission table did not read (user config diagnostic: invalid_value \
                   key=permission `sure` is not a permission action; use allow, ask or deny); \
                   fix it, then /allowlist reads it again";
@@ -261,7 +261,7 @@ fn the_shell_opens_saying_what_the_configuration_could_not_use_and_what_it_means
         (
             r#"{"skill_symlink_authorities":5,"permission_mode":"yolo","permission":{"bash":"sure"}}"#,
             format!(
-                "xfx: permissions: full access consults no table, so it is not applied; \
+                "xfx: permissions: full access goes on without it; \
                  every other mode refuses every tool: {reason}"
             ),
         ),

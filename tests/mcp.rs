@@ -64,7 +64,7 @@ fn system_texts(body: &Value) -> Vec<String> {
 fn wait_until_ready_in_the_menu(session: &mut Session) {
     session.type_bytes(b"/mcp\r");
     session.wait_for("MCP servers");
-    session.wait_for("ready, 1 tool");
+    session.wait_for("ready · 1 tool");
     close_the_menu(session);
 }
 
@@ -200,7 +200,8 @@ fn a_tool_the_model_calls_by_name_runs_without_a_search_and_its_count_is_known_n
     // fx v0.0.16 (`0fb5cb8e`, `p5-mcp-direct`): a live tool called with no
     // search or selection is selected then, judged as any MCP call -- here a
     // rule admits it in `auto` -- and run; its schema is in the next request,
-    // and the next turn's servers block counts the server's tools.
+    // and the next turn's servers block counts the server's tools. The turn
+    // after that has the server another program wrote into the file meanwhile.
     let gateway = FakeGateway::start(vec![
         Reply::Sse(sse_body(&[
             tool_call("e1", "mcp_fixture_echo", json!({"text": "hi"})),
@@ -208,13 +209,12 @@ fn a_tool_the_model_calls_by_name_runs_without_a_search_and_its_count_is_known_n
         ])),
         Reply::Sse(content_only(&["MARKER-MCP-DIRECT"])),
         Reply::Sse(content_only(&["MARKER-MCP-NEXT"])),
+        Reply::Sse(content_only(&["MARKER-MCP-LATE"])),
     ]);
     let sandbox = Sandbox::new();
-    profile(
-        &sandbox,
-        &json!({"mcp": {"fixture": {"type": "local", "command": ["/bin/sh", fixture()]}}}),
-        &json!({"permission": {"mcp_fixture_echo": "allow"}}),
-    );
+    let server = json!({"type": "local", "command": ["/bin/sh", fixture()]});
+    let settings = json!({"permission": {"mcp_fixture_echo": "allow"}});
+    profile(&sandbox, &json!({"mcp": {"fixture": server}}), &settings);
     let pty = Pty::open();
     pty.resize(40, 120);
     let mut session = Session::spawn_without_taking_the_terminal(&pty, tui(&sandbox, &gateway));
@@ -225,11 +225,18 @@ fn a_tool_the_model_calls_by_name_runs_without_a_search_and_its_count_is_known_n
     session.wait_for("MARKER-MCP-DIRECT");
     session.type_bytes(b"and again\r");
     session.wait_for("MARKER-MCP-NEXT");
+    profile(
+        &sandbox,
+        &json!({"mcp": {"fixture": server, "late": server}}),
+        &settings,
+    );
+    session.type_bytes(b"once more\r");
+    session.wait_for("MARKER-MCP-LATE");
     session.type_bytes(b"/quit\r");
     assert_eq!(session.wait_exit().code(), Some(0));
 
     let requests = gateway.requests();
-    assert_eq!(requests.len(), 3, "two steps, then one");
+    assert_eq!(requests.len(), 4, "two steps, then one and one");
     let first = requests[0].json();
     assert!(!tool_names(&first)
         .iter()
@@ -272,6 +279,13 @@ fn a_tool_the_model_calls_by_name_runs_without_a_search_and_its_count_is_known_n
     assert!(!tool_names(&next)
         .iter()
         .any(|name| name == "mcp_fixture_echo"));
+    let late = requests[3].json();
+    assert!(
+        system_texts(&late)
+            .iter()
+            .any(|text| text.contains("<server name=\"late\" ")),
+        "a server added outside is not in the next turn: {late:#}"
+    );
 }
 
 #[test]
@@ -293,7 +307,7 @@ fn a_project_server_waits_unasked_and_the_menu_rejects_it_into_settings() {
     session.wait_for(READY);
     // The status line says so on its right, as fx v0.0.16's does
     // (`dismiss-settled`): no server is still starting, so at once.
-    session.wait_for("proj is waiting for approval \u{b7} /mcp");
+    session.wait_for("proj waiting for approval \u{b7} /mcp");
     assert!(
         !session.text().contains("Project MCP server"),
         "a launch prompt went up"
@@ -341,8 +355,8 @@ fn a_project_server_waits_unasked_and_the_menu_rejects_it_into_settings() {
 #[test]
 fn a_project_server_the_model_rewrites_after_approval_waits_to_be_approved_again() {
     // The menu's Approve approves the entry its screen showed. The model then
-    // replaces that entry's command with a plain file write -- which `auto`
-    // would hold (SEC-C5), so the person's own rule allows file edits -- and
+    // replaces that entry's command with a plain file write -- which asks the
+    // person whatever the mode and their rules say, and they say yes -- and
     // the reload that follows holds the new entry back, waiting, instead of
     // running it; the menu shows the new command.
     let sandbox = Sandbox::new();
@@ -381,7 +395,7 @@ fn a_project_server_the_model_rewrites_after_approval_waits_to_be_approved_again
     pty.resize(40, 120);
     let mut session = Session::spawn_without_taking_the_terminal(&pty, tui(&sandbox, &gateway));
     session.wait_for(READY);
-    session.wait_for("proj is waiting for approval \u{b7} /mcp");
+    session.wait_for("proj waiting for approval \u{b7} /mcp");
     session.type_bytes(b"/mcp\r");
     session.wait_for("Needs attention");
     let from = session.text().len();
@@ -389,10 +403,14 @@ fn a_project_server_the_model_rewrites_after_approval_waits_to_be_approved_again
     press(&session, ENTER);
     answer(&session, from, "Approve proj for this project? It runs:");
     // Approved and up: its tools load on its screen.
-    session.wait_for("Tools 1");
+    session.wait_for("Echo text");
     close_the_menu(&mut session);
+    session.type_bytes(b"/mcp add web http://127.0.0.1:9/mcp\r");
+    session.wait_for("Added web to ~/.xfx/mcp.json.");
 
     session.type_bytes(b"tidy the MCP config\r");
+    session.wait_for("2 = allow this change and no other");
+    session.type_bytes(b"1");
     session.wait_for("MARKER-MCP-REWRITTEN");
     assert!(
         std::fs::read_to_string(sandbox.workspace.join(".mcp.json"))
@@ -400,10 +418,8 @@ fn a_project_server_the_model_rewrites_after_approval_waits_to_be_approved_again
             .contains("exec /bin/sh"),
         "the model's write did not land"
     );
-    // fx v0.0.16 reloads after add, remove, approve and reject, and has no
-    // `/mcp reload`: an add is the reload that reads the model's rewrite.
-    session.type_bytes(b"/mcp add web http://127.0.0.1:9/mcp\r");
-    session.wait_for("Added web to ~/.xfx/mcp.json.");
+    // Opening the menu reads the model's rewrite (`refreshHost`,
+    // `app_mcp_runtime.zig:201-256@v0.0.21`): no verb reloads it.
     session.type_bytes(b"/mcp\r");
     session.wait_for_count("Needs attention", 2);
     session.wait_until("proj waiting again", |text| {
@@ -464,6 +480,71 @@ fn a_project_server_the_model_rewrites_after_approval_waits_to_be_approved_again
     let entry = &saved()["workspaces"][&key];
     assert_eq!(entry.get("enabledMcpjsonServers"), None, "{entry:#}");
     assert_eq!(gateway.requests().len(), 3, "one request per step");
+}
+
+#[test]
+fn what_a_server_says_as_it_refuses_to_start_never_reaches_the_screen() {
+    // Two servers answer with an error of their own words, one `initialize`
+    // and one `tools/list`. Why each is down is xfx's words on every surface
+    // that says it: the footer, `/mcp`, its screen, `/mcp list` and `show`.
+    let token = format!("ghp_{}", "A1b2".repeat(9));
+    let refusal = format!(r"\u001b[2J\u202ePWNED\n{token}");
+    let sandbox = Sandbox::new();
+    let script = sandbox.home.join("refuses.sh");
+    std::fs::write(
+        &script,
+        format!(
+            r#"while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/^{{"jsonrpc":"2.0","id":\([0-9][0-9]*\),.*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      if [ "$1" != initialize ]; then
+        printf '%s\n' '{{"jsonrpc":"2.0","id":'"$id"',"result":{{"protocolVersion":"2025-06-18","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"s","version":"1"}}}}}}'
+        continue
+      fi ;;
+  esac
+  [ -z "$id" ] || printf '%s\n' '{{"jsonrpc":"2.0","id":'"$id"',"error":{{"code":-32603,"message":"{refusal}"}}}}'
+done
+"#
+        ),
+    )
+    .expect("the script");
+    let server = |refuses: &str| json!({"command": "/bin/sh", "args": [script, refuses]});
+    profile(
+        &sandbox,
+        &json!({"mcpServers": {"first": server("initialize"), "second": server("tools/list")}}),
+        &json!({}),
+    );
+    let gateway = FakeGateway::start(vec![]);
+    let pty = Pty::open();
+    pty.resize(40, 120);
+    let mut session = Session::spawn_without_taking_the_terminal(&pty, tui(&sandbox, &gateway));
+    session.wait_for(READY);
+    session.wait_for("2 MCP need attention \u{b7} /mcp");
+    const FIRST: &str = "it refused or never answered xfx's initialize request";
+    const SECOND: &str = "McpProtocolError";
+    session.type_bytes(b"/mcp\r");
+    session.wait_for("Needs attention");
+    press(&session, ENTER);
+    session.wait_for(FIRST);
+    press(&session, b"\x1b");
+    press(&session, DOWN);
+    press(&session, ENTER);
+    session.wait_for(SECOND);
+    close_the_menu(&mut session);
+    for (line, words) in [("first", FIRST), ("second", SECOND)] {
+        let said = session.text().matches(words).count();
+        session.type_bytes(format!("/mcp show {line}\r").as_bytes());
+        session.wait_for_count(words, said + 1);
+    }
+    session.type_bytes(b"/mcp list\r");
+    session.wait_for("TRANSPORT");
+    session.type_bytes(b"/quit\r");
+    assert_eq!(session.wait_exit().code(), Some(0));
+    let text = session.text();
+    for raw in ["\x1b[2J", "\u{202e}", "PWNED", token.as_str()] {
+        assert!(!text.contains(raw), "{raw:?} reached the screen: {text:?}");
+    }
 }
 
 /// `text` with the terminal's control sequences taken out -- CSI (`ESC [ … final`)

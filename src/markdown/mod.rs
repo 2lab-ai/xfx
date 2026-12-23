@@ -49,4 +49,4 @@ pub use processor::{parse_table_payload, Event, MarkdownProcessor};
 pub use theme::Theme;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -606,7 +606,7 @@ fn schema_allows_value(node: &Value, value: &str) -> bool {
 }
 
 #[test]
-fn the_terminal_tool_offers_one_action_and_it_is_exec() {
+fn the_terminal_tool_offers_exec_wait_and_stop() {
     let advertisement = Registry::builtin().advertisement();
     let terminal = advertisement
         .iter()
@@ -615,7 +615,7 @@ fn the_terminal_tool_offers_one_action_and_it_is_exec() {
     let actions = terminal["inputSchema"]["properties"]["action"]["enum"]
         .as_array()
         .expect("the action property is a closed enum");
-    assert_eq!(actions, &vec![Value::from("exec")]);
+    assert_eq!(actions, &["exec", "wait", "stop"]);
 }
 
 // ---------------------------------------------------------------------------
