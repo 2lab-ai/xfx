@@ -324,11 +324,6 @@ impl MarkdownProcessor {
         self.revision
     }
 
-    /// How much source [`Self::unfinished`] renders.
-    pub(crate) fn unfinished_len(&self) -> usize {
-        self.line_buf.len() + self.pending_top_level_line.len() + self.pipe_buf.len()
-    }
-
     /// What the text not finished yet shows: the prose [`Self::finish`] would
     /// write now, up to the first table, panel or rule -- those show nothing
     /// until they are whole -- with every mark the last line leaves open
@@ -336,11 +331,32 @@ impl MarkdownProcessor {
     /// `renderProvisionalWithPolicy` under `.live`,
     /// `assistant_presentation.zig:563-656@v0.0.21`).
     pub fn unfinished(&self) -> String {
-        if self.in_code_block {
+        self.unfinished_within(usize::MAX)
+    }
+
+    /// [`Self::unfinished`] of the first `limit` bytes of the text held: what
+    /// runs on past them is one line, and shows as if it had come that far.
+    pub(crate) fn unfinished_within(&self, limit: usize) -> String {
+        // Rows with pipes that go on for so long are a table.
+        if self.in_code_block || self.pipe_buf.len() > limit {
             return String::new();
         }
         let mut preview = self.clone();
         preview.previewing = true;
+        if preview.pending_top_level_line.len() > limit {
+            preview.line_buf = std::mem::take(&mut preview.pending_top_level_line);
+        }
+        let mut room = limit
+            - preview
+                .pending_top_level_line
+                .len()
+                .max(preview.pipe_buf.len());
+        if preview.line_buf.len() > room {
+            while room > 0 && preview.line_buf[room] & 0xc0 == 0x80 {
+                room -= 1;
+            }
+            preview.line_buf.truncate(room);
+        }
         // The first half of a CRLF is no text.
         if preview.line_buf.last() == Some(&b'\r') {
             preview.line_buf.pop();

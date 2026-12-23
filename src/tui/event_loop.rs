@@ -10887,6 +10887,41 @@ mod tests {
     }
 
     #[test]
+    fn a_notice_behind_a_paragraph_leaves_one_blank_row_on_each_side() {
+        // Of one that ends inside a frame, after the answer's first line is
+        // the document's with the break behind it still held.
+        let mut streamed = Streamed::new(24, 80);
+        streamed.stream("so\n\n", usize::MAX);
+        streamed
+            .shell
+            .apply(UiEvent::Delta("the first half\n\n".to_string()));
+        streamed
+            .shell
+            .apply(UiEvent::Notice(super::super::notice::Notice::warning(
+                "tool",
+                "read_file ok",
+            )));
+        streamed.stream("and the second\n\n", usize::MAX);
+        let screen = streamed.screen();
+        let from = screen.iter().position(|row| row == "  so").expect("so");
+        assert_eq!(
+            screen[from - 1..from + 8],
+            [
+                "",
+                "  so",
+                "",
+                "  the first half",
+                "",
+                "! tool: read_file ok",
+                "",
+                "  and the second",
+                "",
+            ],
+            "{screen:#?}"
+        );
+    }
+
+    #[test]
     fn a_count_that_moved_with_text_waiting_for_its_frame_waits_with_it() {
         let mut streamed = Streamed::new(24, 80);
         streamed.stream("some words of an answer ", 5);

@@ -2390,7 +2390,7 @@ struct Answer {
     held: usize,
 }
 
-/// The longest text the presenter holds that is drawn before it is whole.
+/// How much of a line is drawn before it is whole.
 ///
 /// Every frame renders it and wraps it from its start, so this is what bounds
 /// a frame's work: 4096 characters of four bytes, which is more than a screen
@@ -10970,10 +10970,6 @@ impl Shell {
     /// their frame is bounded at 4096 (`pacer.zig:63`); here only the newest
     /// is ever kept.
     fn settle_partial(&mut self) {
-        // Rows it had are left as they are until the line ends.
-        if self.markdown.unfinished_len() > MAX_PARTIAL_BYTES {
-            return;
-        }
         let of = (
             self.markdown.revision(),
             self.answer.open,
@@ -10995,7 +10991,7 @@ impl Shell {
 
     /// The rows [`Self::write_prose`] would write of what the presenter holds.
     fn partial_rows(&self) -> Vec<String> {
-        let text = self.markdown.unfinished();
+        let text = self.markdown.unfinished_within(MAX_PARTIAL_BYTES);
         let text = full_transcript::drawn_wider_named(&text);
         let mut body = text.trim_end_matches('\n');
         if !self.answer.open {
@@ -39889,10 +39885,25 @@ mod tests {
         shell.apply(UiEvent::Delta("and more LAST".to_string()));
         shell.settle_band(start + frame);
         assert_eq!(partial(&shell), drawn);
+        // A screen of another size has the line too.
+        shell.resize(24, 60);
+        assert!(partial(&shell).len() > drawn.len());
+        shell.resize(24, 80);
+        assert_eq!(partial(&shell), drawn);
         shell.apply(UiEvent::Delta("\n\nnext".to_string()));
         shell.settle_band(start + frame * 2);
         assert!(shell.document().iter().any(|row| row.contains("LAST")));
         assert_eq!(partial(&shell), ["", "  next"]);
+        // And one that is past it at once takes the place of the line before.
+        shell.apply(UiEvent::Delta(format!(
+            " line\n\n{}",
+            "word ".repeat(MAX_PARTIAL_BYTES)
+        )));
+        shell.settle_band(start + frame * 3);
+        assert!(shell.document().iter().any(|row| row == "  next line"));
+        let shown = partial(&shell);
+        assert!(!shown.iter().any(|row| row.contains("next")), "{shown:?}");
+        assert_eq!(shown.len(), drawn.len() + 1, "a blank row and the line");
     }
 
     #[test]
