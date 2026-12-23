@@ -681,9 +681,9 @@ impl Column {
         })
     }
 
-    /// The column's rows, exactly `height` of them: the open column's items
-    /// from `anchor` cells in, the marked one in the bold hint grey and the
-    /// rest dim (`composePickerOptionRowAnnotated`,
+    /// The column's rows, exactly `height` of them ([`painted`]): the open
+    /// column's items from `anchor` cells in, the marked one in the bold hint
+    /// grey and the rest dim (`composePickerOptionRowAnnotated`,
     /// `picker_presentation.zig:785-830`), or the one dim line that says why
     /// there are none (`composePickerStatusRow`, `:850-891`), and blank rows to
     /// the height.
@@ -727,51 +727,59 @@ impl Column {
                 )
             }
         };
-        let indent = usize::from(anchor);
-        let room = usize::from(cols).saturating_sub(indent);
-        let mut rows = Vec::with_capacity(usize::from(height));
-        if room > 0 {
-            if labels.is_empty() {
-                let status = match (query.stage, catalog) {
-                    (Stage::Model, Known::Loading) => "loading models...",
-                    (Stage::Model, Known::Failed) => "unable to load models",
-                    (Stage::Model, Known::Rows(_)) => "no matching models",
-                    (Stage::Effort, _) => "no matching effort",
-                    (Stage::Speed, _) => "no matching mode",
-                };
-                rows.push(format!(
-                    "{}{}{}{}",
-                    " ".repeat(indent),
-                    palette.dim(),
-                    ellipsized(status, room),
-                    palette.reset()
-                ));
-            } else {
-                let marked = marked % labels.len();
-                let start = edge_start(window, labels.len(), marked, height);
-                for (offset, label) in labels
-                    .iter()
-                    .enumerate()
-                    .skip(start)
-                    .take(usize::from(height))
-                {
-                    rows.push(format!(
-                        "{}{}{}{}",
-                        " ".repeat(indent),
-                        if offset == marked {
-                            palette.subtitle()
-                        } else {
-                            palette.dim()
-                        },
-                        ellipsized(label, room),
-                        palette.reset()
-                    ));
-                }
-            }
-        }
-        rows.resize(usize::from(height), String::new());
-        rows
+        let empty = match (query.stage, catalog) {
+            (Stage::Model, Known::Loading) => "loading models...",
+            (Stage::Model, Known::Failed) => "unable to load models",
+            (Stage::Model, Known::Rows(_)) => "no matching models",
+            (Stage::Effort, _) => "no matching effort",
+            (Stage::Speed, _) => "no matching mode",
+        };
+        painted(
+            &labels,
+            (marked, window),
+            empty,
+            (anchor, cols),
+            height,
+            palette,
+        )
     }
+}
+
+/// The rows of a column of `labels`, exactly `height` of them, from the cell
+/// `anchor` on of a screen `cols` wide: the `marked` one bold and the rest dim,
+/// scrolled from `window` to show it -- or, with nothing listed, `empty`.
+pub(crate) fn painted(
+    labels: &[String],
+    (marked, window): (usize, usize),
+    empty: &str,
+    (anchor, cols): (u16, u16),
+    height: u16,
+    palette: Palette,
+) -> Vec<String> {
+    let indent = usize::from(anchor);
+    let room = usize::from(cols).saturating_sub(indent);
+    let row = |style: &str, text: &str| {
+        let text = ellipsized(text, room);
+        format!("{}{style}{text}{}", " ".repeat(indent), palette.reset())
+    };
+    let mut rows = Vec::with_capacity(usize::from(height));
+    if room > 0 && labels.is_empty() {
+        rows.push(row(palette.dim(), empty));
+    } else if room > 0 {
+        let marked = marked % labels.len();
+        let start = edge_start(window, labels.len(), marked, height);
+        let shown = labels.iter().enumerate().skip(start);
+        rows.extend(shown.take(usize::from(height)).map(|(at, label)| {
+            let style = if at == marked {
+                palette.subtitle()
+            } else {
+                palette.dim()
+            };
+            row(style, label)
+        }));
+    }
+    rows.resize(usize::from(height), String::new());
+    rows
 }
 
 /// How many rows the band gives the column on a screen `terminal_rows` tall:

@@ -89,7 +89,7 @@ use super::question::TuiQuestioner;
 use crate::agent::compact::{self, Caller, Failure, Size};
 use crate::agent::compaction_trace::{self, Context, Kind as TraceKind, Origin};
 use crate::agent::{Steer, Steering, TurnJournal, TurnMachine, TurnRequest};
-use crate::clipboard::last_reply;
+use crate::clipboard::replies;
 use crate::config::PermissionMode;
 use crate::config::{Environment, RuntimeConfig};
 use crate::gateway::CancelToken;
@@ -233,9 +233,9 @@ pub(crate) struct WorkHandle {
     /// user was interrupting from the work they typed after deciding to
     /// interrupt it ([`TurnControl::Cancel`]).
     accepted: Arc<AtomicUsize>,
-    /// What `/copy` copies: the conversation's last reply, as the runtime
-    /// last published it ([`LastReply`]).
-    reply: LastReply,
+    /// What `/copy` copies from: the conversation's newest replies, as the
+    /// runtime last published them ([`Replies`]).
+    replies: Replies,
     /// What `/status` reads, as the runtime last published it.
     status: StatusBoard,
     /// Where a change to the session's authority is **recorded**:
@@ -552,14 +552,14 @@ impl WorkHandle {
         let _ = self.control.send(message);
     }
 
-    /// The conversation's last reply, exactly as the model wrote it, or `None`
-    /// when it has none.
+    /// The conversation's newest replies, newest first and exactly as the
+    /// model wrote them ([`crate::clipboard::replies`]).
     ///
     /// Answered at once, whatever the runtime is doing: it is a copy the
-    /// runtime keeps current ([`LastReply`]), not a question put to a thread
+    /// runtime keeps current ([`Replies`]), not a question put to a thread
     /// that may be in the middle of a turn.
-    pub(crate) fn last_reply(&self) -> Option<Arc<str>> {
-        self.reply.get()
+    pub(crate) fn replies(&self) -> Arc<[Arc<str>]> {
+        self.replies.get()
     }
 
     /// Gives one place back, as the runtime does once a piece of work has said
@@ -569,11 +569,11 @@ impl WorkHandle {
         self.outstanding.fetch_sub(1, Ordering::Release);
     }
 
-    /// Makes `reply` the conversation's last reply, as the runtime would after
-    /// a turn that said it.
+    /// Makes `replies` the conversation's newest, as the runtime would after
+    /// the turns that said them.
     #[cfg(test)]
-    pub(crate) fn replied(&self, reply: &str) {
-        self.reply.publish(Some(reply));
+    pub(crate) fn replied(&self, replies: &[&str]) {
+        self.replies.publish(replies);
     }
 
     /// What `/status` reports: the runtime's last published snapshot
@@ -834,7 +834,7 @@ impl WorkHandle {
                 control,
                 outstanding: Arc::new(AtomicUsize::new(0)),
                 accepted: Arc::new(AtomicUsize::new(0)),
-                reply: LastReply::default(),
+                replies: Replies::default(),
                 status: StatusBoard::unpublished(),
                 permissions,
                 live: LiveAuthority::new(PermissionMode::Auto),
@@ -904,7 +904,7 @@ impl WorkHandle {
     }
 }
 
-/// The conversation's last reply, kept where the UI can read it without
+/// The conversation's newest replies, kept where the UI can read them without
 /// asking the runtime.
 ///
 /// Upstream's `/copy` reads the session's history on its UI thread
@@ -912,29 +912,37 @@ impl WorkHandle {
 /// runtime thread's, and asking that thread would mean waiting behind whatever
 /// turn it is running -- or spending a place in the queue ([`WORK_LIMIT`]) and
 /// being dropped with the queue by the next Ctrl-C. So the runtime **publishes**
-/// it instead: once just before a turn's conclusion is sent, and once after
-/// every piece of work (`turn_loop`). The UI reads the newest one.
+/// them instead: once just before a turn's conclusion is sent, and once after
+/// every piece of work (`turn_loop`). The UI reads the newest ones.
 ///
-/// An `Arc<str>` behind the lock, so a read is a reference count rather than a
-/// copy of the reply -- the copy that matters is the one the clipboard gets.
+/// Behind an `Arc` each, so a read is a reference count rather than a copy of a
+/// reply -- the copy that matters is the one the clipboard gets.
 #[derive(Debug, Clone, Default)]
-struct LastReply(Arc<Mutex<Option<Arc<str>>>>);
+struct Replies(Arc<Mutex<Arc<[Arc<str>]>>>);
 
-impl LastReply {
-    fn publish(&self, reply: Option<&str>) {
+impl Replies {
+    /// The same replies published again -- every `/model`, every catalog --
+    /// are not worth a second allocation, nor is one that is still held.
+    fn publish(&self, replies: &[&str]) {
         let mut held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        // The same reply published again -- every `/model`, every catalog --
-        // is not worth a second allocation of it.
-        if held.as_deref() != reply {
-            *held = reply.map(Arc::from);
+        if held
+            .iter()
+            .map(|reply| &**reply)
+            .eq(replies.iter().copied())
+        {
+            return;
         }
+        *held = replies
+            .iter()
+            .map(|reply| {
+                let same = held.iter().find(|held| ***held == **reply);
+                same.map_or_else(|| Arc::from(*reply), Arc::clone)
+            })
+            .collect();
     }
 
-    fn get(&self) -> Option<Arc<str>> {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+    fn get(&self) -> Arc<[Arc<str>]> {
+        Arc::clone(&self.0.lock().unwrap_or_else(PoisonError::into_inner))
     }
 }
 
@@ -1266,8 +1274,8 @@ pub(crate) fn spawn(
     let publishes = status.clone();
     let outstanding = Arc::new(AtomicUsize::new(0));
     let loops_outstanding = Arc::clone(&outstanding);
-    let reply = LastReply::default();
-    let loops_reply = reply.clone();
+    let replies = Replies::default();
+    let loops_replies = replies.clone();
     let grants = Grants::default();
     let publishes_grants = grants.clone();
     // Seeded here for the same reason: a `remember` typed before the runtime
@@ -1360,7 +1368,7 @@ pub(crate) fn spawn(
                 crate::permission::LinkBase::from_environment(),
             ));
         state.next_session = next_session;
-        state.reply = loops_reply;
+        state.replies = loops_replies;
         state.grants = publishes_grants;
         state.saved_rules = publishes_saved_rules;
         state.live = loops_live;
@@ -1375,7 +1383,7 @@ pub(crate) fn spawn(
             state.resume(resumed, &session_cancel.mirror());
             // A resumed conversation's last reply is `/copy`'s from the
             // start, as fx's hydrated history is (`session.zig:2067-2079`).
-            state.publish_reply();
+            state.publish_replies();
         }
         // `/status` reads the resumed conversation's counts from the start
         // too: `publishing_to` publishes what the runtime is now.
@@ -1406,7 +1414,7 @@ pub(crate) fn spawn(
                 control: control_tx,
                 outstanding,
                 accepted: Arc::new(AtomicUsize::new(0)),
-                reply,
+                replies,
                 status,
                 permissions: permissions_tx,
                 live,
@@ -1730,7 +1738,7 @@ struct Runtime {
     settings: crate::provider::effort::TurnSettings,
     /// Where the conversation's last reply is published for `/copy`
     /// ([`Runtime::publish_reply`]).
-    reply: LastReply,
+    replies: Replies,
     /// Where `/status` reads this runtime from ([`StatusBoard`]), written by
     /// [`Runtime::publish`] and by nothing else.
     board: StatusBoard,
@@ -1914,7 +1922,7 @@ impl Runtime {
             questioner,
             selector,
             settings,
-            reply: LastReply::default(),
+            replies: Replies::default(),
             board,
             grants: Grants::default(),
             saved_rules,
@@ -2364,16 +2372,16 @@ impl Runtime {
 
     /// Publishes what `/copy` would copy from the conversation as it stands.
     ///
-    /// Read out of the session log's own state ([`last_reply`]) rather than
+    /// Read out of the session log's own state ([`replies`]) rather than
     /// out of the stream the UI was shown, because that stream has been made
     /// inert on its way over (`bridge::inert`): a tab in a code block reached
     /// the screen as a space, and the clipboard is owed the tab.
-    fn publish_reply(&self) {
-        self.reply.publish(
-            self.conversation
-                .as_ref()
-                .and_then(|conversation| last_reply(conversation.recorder.state())),
-        );
+    fn publish_replies(&self) {
+        let said: Vec<&str> = match self.conversation.as_ref() {
+            Some(conversation) => replies(conversation.recorder.state()).collect(),
+            None => Vec::new(),
+        };
+        self.replies.publish(&said);
     }
 
     fn apply_goal(
@@ -2840,7 +2848,7 @@ impl Runtime {
         replay.model_replaced = resumption.replaces_model(&self.config);
         self.conversation = None;
         self.resume(resumption, mirror);
-        self.publish_reply();
+        self.publish_replies();
         self.publish();
         replay
     }
@@ -3831,7 +3839,7 @@ async fn turn_loop(
         // later that does either is covered without remembering to be.
         // A reset drops it outside these arms and republishes there
         // ([`drop_conversation`]).
-        state.publish_reply();
+        state.publish_replies();
         // **After the terminal event, not before it.** The place `submit`
         // claimed covers the whole of one piece of work, so the moment it is
         // given back is the moment the queue really has room -- and by then the
@@ -3932,7 +3940,7 @@ async fn drop_conversation(state: &mut Runtime, events: &Sender<UiEvent>, throug
     // conversation is cancelled already, and what was asked since is the next
     // one's.
     state.conversation_lineage = None;
-    state.publish_reply();
+    state.publish_replies();
     state.publish();
     bridge::send_terminal(events, UiEvent::Fresh { through }).await;
     // A title the conversation that starts now already has: asked by a prompt
@@ -4243,7 +4251,7 @@ async fn run_turn(
     // shown this turn ending copies this turn's reply. Published again after
     // the work is over ([`turn_loop`]), which is the copy that covers every
     // other kind of work; this is the one that is ordered against the event.
-    state.publish_reply();
+    state.publish_replies();
     match caught {
         Ok(failure) => {
             // The turn is in the conversation's count now, and so is any
@@ -7183,7 +7191,7 @@ mod tests {
                 control: control_tx,
                 outstanding: Arc::new(AtomicUsize::new(0)),
                 accepted: Arc::new(AtomicUsize::new(0)),
-                reply: LastReply::default(),
+                replies: Replies::default(),
                 status: StatusBoard::unpublished(),
                 permissions: mpsc::unbounded_channel().0,
                 live: LiveAuthority::new(PermissionMode::Auto),
@@ -7251,7 +7259,7 @@ mod tests {
                 control: control_tx,
                 outstanding: Arc::new(AtomicUsize::new(0)),
                 accepted: Arc::new(AtomicUsize::new(0)),
-                reply: LastReply::default(),
+                replies: Replies::default(),
                 status: StatusBoard::unpublished(),
                 permissions: mpsc::unbounded_channel().0,
                 live: LiveAuthority::new(PermissionMode::Auto),
@@ -7298,7 +7306,7 @@ mod tests {
                 control: control_tx,
                 outstanding: Arc::new(AtomicUsize::new(0)),
                 accepted: Arc::new(AtomicUsize::new(0)),
-                reply: LastReply::default(),
+                replies: Replies::default(),
                 status: StatusBoard::unpublished(),
                 permissions: mpsc::unbounded_channel().0,
                 live: LiveAuthority::new(PermissionMode::Auto),
@@ -7793,7 +7801,7 @@ mod tests {
             control,
             outstanding: Arc::new(AtomicUsize::new(0)),
             accepted: Arc::new(AtomicUsize::new(0)),
-            reply: LastReply::default(),
+            replies: Replies::default(),
             status: StatusBoard::unpublished(),
             permissions: mpsc::unbounded_channel().0,
             live: LiveAuthority::new(PermissionMode::Auto),
@@ -8858,6 +8866,11 @@ mod tests {
         assert_eq!(recorder.failure(), None, "the log refused the turn");
     }
 
+    /// What `/copy` alone would copy now.
+    fn newest(replies: &Replies) -> Option<Arc<str>> {
+        replies.get().first().cloned()
+    }
+
     #[test]
     fn a_turn_publishes_the_reply_before_its_conclusion_is_sent() {
         // A `/copy` typed the moment the UI shows a turn ending must copy that
@@ -8869,10 +8882,10 @@ mod tests {
             Bundle::select(&state.config, &CancelToken::new()).is_err(),
             "the fixture would reach a real endpoint"
         );
-        let reply = LastReply::default();
-        state.reply = reply.clone();
+        let replies = Replies::default();
+        state.replies = replies.clone();
         answered(&mut state, "the reply,\twith its tab");
-        assert_eq!(reply.get(), None, "published before any work ran");
+        assert_eq!(newest(&replies), None, "published before any work ran");
 
         let (events, mut seen) = mpsc::channel::<UiEvent>(2);
         let (_work_tx, mut work_rx) = mpsc::channel::<TurnWork>(1);
@@ -8905,7 +8918,7 @@ mod tests {
             }
             // `TurnStarted` and the word that the prompt never left hold both
             // permits: the conclusion is not sent.
-            let published = reply.get();
+            let published = newest(&replies);
             assert_eq!(
                 seen.recv().await,
                 Some(UiEvent::TurnStarted { submission: 1 })
@@ -8930,11 +8943,11 @@ mod tests {
         // piece of work ended.
         for between_turns in [true, false] {
             let (_home, _workspace, mut state) = recording();
-            let reply = LastReply::default();
-            state.reply = reply.clone();
+            let replies = Replies::default();
+            state.replies = replies.clone();
             answered(&mut state, "an answer");
-            state.publish_reply();
-            assert_eq!(reply.get().as_deref(), Some("an answer"));
+            state.publish_replies();
+            assert_eq!(newest(&replies).as_deref(), Some("an answer"));
 
             let (work_tx, mut work_rx) = mpsc::channel::<TurnWork>(WORK_LIMIT);
             let (events, mut seen) = mpsc::channel::<UiEvent>(bridge::UI_EVENTS);
@@ -8962,7 +8975,7 @@ mod tests {
             }
             drop(work_tx);
             assert_eq!(
-                reply.get(),
+                newest(&replies),
                 None,
                 "a reset left the old conversation's reply"
             );
@@ -9100,14 +9113,21 @@ mod tests {
     }
 
     #[test]
-    fn the_handle_reads_the_reply_the_runtime_published() {
+    fn the_handle_reads_the_replies_the_runtime_published() {
         let (handle, _work, _control) = WorkHandle::detached();
-        assert_eq!(handle.last_reply(), None);
-        handle.reply.publish(Some("first"));
-        handle.reply.publish(Some("second"));
-        assert_eq!(handle.last_reply().as_deref(), Some("second"));
-        handle.reply.publish(None);
-        assert_eq!(handle.last_reply(), None);
+        let read = |handle: &WorkHandle| -> Vec<Arc<str>> { handle.replies().to_vec() };
+        assert_eq!(read(&handle), []);
+        handle.replied(&["first"]);
+        handle.replied(&["second", "first"]);
+        let held = read(&handle);
+        assert_eq!(held, ["second".into(), "first".into()]);
+        // Published again, a reply is the one that is held, not a copy of it.
+        handle.replied(&["third", "second", "first"]);
+        let again = read(&handle);
+        assert_eq!(again, ["third".into(), "second".into(), "first".into()]);
+        assert!(Arc::ptr_eq(&held[0], &again[1]) && Arc::ptr_eq(&held[1], &again[2]));
+        handle.replied(&[]);
+        assert_eq!(read(&handle), []);
     }
 
     #[test]
@@ -10996,7 +11016,7 @@ mod tests {
                 control: control_tx,
                 outstanding: Arc::new(AtomicUsize::new(0)),
                 accepted: Arc::new(AtomicUsize::new(0)),
-                reply: LastReply::default(),
+                replies: Replies::default(),
                 status: StatusBoard::unpublished(),
                 permissions: mpsc::unbounded_channel().0,
                 live: LiveAuthority::new(PermissionMode::Auto),

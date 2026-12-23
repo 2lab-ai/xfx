@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::agent::{run_turn_with_skills, TurnRequest};
 use crate::app::{spawn_interrupt_thread, AppError, INTERRUPT_NOTICE};
-use crate::clipboard::{last_reply, Clipboard, COPIED, COPY_FAILED, NO_REPLY};
+use crate::clipboard::{self, Clipboard, NoCopy, COPIED, COPY_FAILED, NO_REPLY, NO_TARGET};
 use crate::config::{Environment, PermissionMode, RuntimeConfig, StatusLineItem};
 use crate::gateway::{CancelToken, Provider, UNWATCHED_RETRIES};
 use crate::output::{
@@ -368,7 +368,7 @@ pub const SLASH_REGISTRY: &[SlashSpec] = &[
         aliases: &[],
         summary: "copy the last assistant response",
         category: "Session",
-        has_args: false,
+        has_args: true,
     },
     SlashSpec {
         command: Slash::Trace,
@@ -1775,7 +1775,9 @@ pub async fn run(
                             "[shell] new session; the next prompt starts a fresh conversation"
                         )?;
                     }
-                    Slash::Copy => copy_last_reply(conversation.as_ref(), &Clipboard::system())?,
+                    Slash::Copy => {
+                        copy_reply(conversation.as_ref(), &argument, &Clipboard::system())?
+                    }
                     Slash::Undo => undo_on_the_line(conversation.as_ref())?,
                     Slash::Trace => trace_on_the_line(
                         &config,
@@ -2751,18 +2753,26 @@ fn allowlist_on_the_line(
     Ok(())
 }
 
-/// `/copy` on this shell: the conversation's last reply onto the clipboard,
-/// and one line saying how that went ([`crate::clipboard`]).
+/// `/copy` on this shell: the conversation's last reply, or the block `target`
+/// names, onto the clipboard, and one line saying how that went
+/// ([`crate::clipboard`]).
 ///
 /// The copy waits for the clipboard tool to exit, as upstream's does. This
 /// loop is waiting for the next line anyway; it is the TUI, whose thread holds
 /// a terminal that has to keep being painted, that hands the wait to a thread.
-fn copy_last_reply(conversation: Option<&Conversation>, clipboard: &Clipboard) -> io::Result<()> {
-    let reply = conversation.and_then(|conversation| last_reply(conversation.recorder.state()));
-    match reply {
-        None => writeln!(io::stdout(), "[shell] {NO_REPLY}"),
-        Some(reply) if clipboard.copy(reply) => writeln!(io::stdout(), "[shell] {COPIED}"),
-        Some(_) => writeln!(io::stderr(), "xfx: {COPY_FAILED}"),
+fn copy_reply(
+    conversation: Option<&Conversation>,
+    target: &str,
+    clipboard: &Clipboard,
+) -> io::Result<()> {
+    let replies: Vec<&str> = conversation
+        .map(|conversation| clipboard::replies(conversation.recorder.state()).collect())
+        .unwrap_or_default();
+    match clipboard::wanted(&replies, target) {
+        Err(NoCopy::NoReply) => writeln!(io::stdout(), "[shell] {NO_REPLY}"),
+        Err(NoCopy::NoTarget) => writeln!(io::stderr(), "xfx: {NO_TARGET}"),
+        Ok(text) if clipboard.copy(&text) => writeln!(io::stdout(), "[shell] {COPIED}"),
+        Ok(_) => writeln!(io::stderr(), "xfx: {COPY_FAILED}"),
     }
 }
 
@@ -3263,7 +3273,8 @@ mod tests {
         // declared to take one as upstream's row is (`commands.zig:489`), and
         // answers every form with the same sentence. `/effort [level]` takes
         // a level or opens the menu bare (`vercel-labs/fx@481104fd
-        // commands.zig:459`). Every other name is the whole command -- `/fast`
+        // commands.zig:459`), and `/copy [target]` a block of the newest
+        // replies. Every other name is the whole command -- `/fast`
         // among them, a toggle (`commands.zig:492`).
         for spec in SLASH_REGISTRY {
             let takes_one = matches!(
@@ -3284,6 +3295,7 @@ mod tests {
                     | "/workspace"
                     | "/mcp"
                     | "/skills"
+                    | "/copy"
                     | "/alias"
             );
             assert_eq!(spec.has_args, takes_one, "{}", spec.name);

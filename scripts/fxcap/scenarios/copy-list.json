@@ -1,0 +1,4 @@
+[
+ {"delayMs": 50, "chunks": ["# Part one\n- first\n  ```sh\n  ls -la\n  ```\n\n```bash\n$ npm test \\\n  --watch\n12 passed\n$ npm publish\n```\n***\nParts done.\n"]},
+ {"delayMs": 3500, "chunks": ["# Part two\nSecond done.\n"]}
+]

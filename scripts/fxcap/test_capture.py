@@ -2262,6 +2262,26 @@ class RepinVerbs(unittest.TestCase):
         for want in ("usr=0", "none=[] rc=0", "set=[clip-text] rc=0", "failed rc=1", "off=[] rc=0"):
             self.assertIn(want, rows)
 
+    def test_a_clipboard_with_text_holds_no_image_and_one_with_nothing_set_is_left_alone(self):
+        # The image read of `/paste` and Ctrl-V. The real osascript fails for a
+        # clipboard that holds text, which is what sends Ctrl-V on to the text;
+        # with no `cliptext` it says nothing and succeeds, as it always has here.
+        read = "osascript -e 'set f to POSIX file \"/nonexistent/x\"; the clipboard as class PNGf'"
+        r = capture(
+            "wait 0.5\n"
+            "type %s; printf 'unset rc=%%s\\n' $?; printf 'one-%%s\\n' done\nkey Enter\nuntil shown one-done\n"
+            "cliptext t.txt\n"
+            "type %s; printf 'text rc=%%s\\n' $?; printf 'two-%%s\\n' done\nkey Enter\nuntil shown two-done\n"
+            "clipimage i.png\n"
+            "type %s; printf 'both rc=%%s\\n' $?; printf 'three-%%s\\n' done\nkey Enter\nuntil shown three-done\nsnap a\n"
+            % (read, read, read),
+            {"t.txt": "clip-text\n", "i.png": "picture"},
+        )
+        self.assertEqual(r.code, 0, r.stdout + r.stderr)
+        rows = r.file("a").split("\n")
+        for want in ("unset rc=0", "text rc=1", "both rc=0"):
+            self.assertIn(want, rows)
+
     def test_expectrow_wants_the_row_whole(self):
         # ci-core's negative check: `/settings startup-scrollback maybe`
         # answers fx v0.0.20's bare usage line. `expect` finds its text inside
