@@ -226,8 +226,8 @@ pub(crate) enum MenuAction {
     Up,
     /// Scroll down a line. Down, and Ctrl-J.
     Down,
-    /// Close it. Escape, and Enter: the panel only shows, so Enter closes it
-    /// as Escape does (`submitCompactCommandMenuSelection`,
+    /// Close it. Enter: the panel only shows, so Enter closes it as Escape
+    /// does (`submitCompactCommandMenuSelection`,
     /// `app_input_runtime.zig:2121-2126`).
     Close,
 }
@@ -243,7 +243,7 @@ impl MenuAction {
         match action {
             Action::Up | Action::ControlK => Some(Self::Up),
             Action::Down | Action::ControlJ => Some(Self::Down),
-            Action::Escape | Action::Submit => Some(Self::Close),
+            Action::Submit => Some(Self::Close),
             _ => None,
         }
     }
@@ -1310,7 +1310,7 @@ mod tests {
             (Action::ControlK, Some(MenuAction::Up)),
             (Action::Down, Some(MenuAction::Down)),
             (Action::ControlJ, Some(MenuAction::Down)),
-            (Action::Escape, Some(MenuAction::Close)),
+            (Action::Escape, None),
             (Action::Submit, Some(MenuAction::Close)),
             (Action::Tab, None),
             (Action::BackTab, None),

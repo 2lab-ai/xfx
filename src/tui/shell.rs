@@ -110,8 +110,8 @@ use super::inline_completion;
 use super::input::{Action, Decoder, Delivery, FeatureAction, Input, Key, KeyReport};
 use super::layout::{self, Geometry};
 use super::mcp_args::{self, McpArgs};
-use super::model_column::{self, Chosen, Column, Edit as ColumnEdit, Known};
-use super::model_menu::{self, ModelAction, ModelMenu};
+use super::model_column::{self, Chosen, Column, InUse, Known};
+use super::model_menu::{ModelAction, ModelMenu};
 use super::notice::{self, unattributed};
 use super::pacer::Pacer;
 use super::paste::{self, Paste, Pasted, Refusal};
@@ -373,6 +373,11 @@ pub(crate) const ESCAPE_ARMED: &str = "esc again to clear";
 /// keystroke, and the next keystroke ends the session.
 pub(crate) const EXIT_ARMED: &str = "press ctrl+c again to exit";
 
+/// What Enter in `/help` says over a draft it was opened over
+/// (`submitHelpMenuSelection`, `app_input_runtime.zig` v0.0.21).
+const HELP_KEEPS_DRAFT: &str =
+    "nothing ran: help keeps your draft; run a command from help with an empty composer";
+
 /// What the hint row's right-hand slot says while a second Escape would stop
 /// the work in hand, widest first: the first that fits beside the row is the
 /// one shown (`input_presentation.zig:510-525`).
@@ -626,6 +631,10 @@ fn quarantine_sentence(hold: super::input::Hold) -> &'static str {
 /// case that proves it is a cargo test rather than a scenario.
 const PASTE_UNNUMBERED: &str = "this session has no paste numbers left; nothing was taken";
 
+/// What the status line says of a paste over a panel
+/// (`compact_menu_paste_notice`, `input_paste_runtime.zig:165` v0.0.21).
+const PASTE_OVER_A_PANEL: &str = "paste not added while a menu is open; paste again";
+
 /// The hint row's word for a recalled line whose blocks could not be renumbered.
 ///
 /// The same exhaustion seen from the other side: the summaries are still on the
@@ -669,10 +678,10 @@ const MODEL_ID_UNUSABLE: &str = "that catalog entry is not a usable model id";
 /// `fast`, and nothing changed.
 const NO_FAST_MODE: &str = "This model does not come with a fast mode.";
 
-/// `/ultrafast on` for a model whose row offers no Ultra mode
-/// (`applyUltrafastMode`, `session_commands.zig:802-815`): a **warning**, not
-/// an error, topic `ultrafast`, and nothing changed.
-const NO_ULTRA_MODE: &str = "Ultra mode is unavailable for this model and may increase cost.";
+/// What `/ultrafast` says of a model whose row offers none
+/// (`ultrafast_unavailable_notice`, `session_commands.zig:896` v0.0.21):
+/// neutral, topic `ultrafast`, and nothing changed.
+const NO_ULTRA_MODE: &str = "This model does not come with an Ultrafast mode.";
 
 /// `/ultrafast` with anything but `on`, `off` or `status`
 /// (`handleUltrafast`, `session_commands.zig:704-723`): an error with no topic.
@@ -972,18 +981,11 @@ pub(crate) struct Shell {
     /// upstream's truecolor answer until the launch says otherwise
     /// ([`Self::set_ultra_marker`]).
     ultra: &'static str,
-    /// `/model`'s inline column picker ([`super::model_column`]): which column
-    /// is open over the composer's `/model ` line, which model is pending and
-    /// which row is marked. A view of the composer like the completion menu,
-    /// reconciled with it on every change ([`Self::reconcile_column`]).
+    /// `/model`'s inline column picker ([`super::model_column`]): what is
+    /// marked in each column of the composer's `/model ` line. A view of the
+    /// composer like the completion menu, reconciled with it on every change
+    /// ([`Self::reconcile_column`]).
     column: Column,
-    /// The composer's text as the column last saw it, which is how it tells an
-    /// edit from a caret move.
-    column_seen: String,
-    /// What the change being reconciled was, as far as the column's later
-    /// stages care: set by the typing and the Backspace that may keep them, and
-    /// taken by the reconcile.
-    column_edit: ColumnEdit,
     /// What the last **completed** turn that was counted reported as its input
     /// tokens.
     ///
@@ -1336,12 +1338,13 @@ pub(crate) struct Shell {
     /// directory browsed, each read on a worker thread
     /// ([`super::file_index::Files`]). Nothing is read until a picker opens.
     files: Files,
-    /// The draft `C-p` lent out of the composer while the model catalog
-    /// borrows it for its search (`model_picker_draft`,
-    /// `app_input_runtime.zig:2356-2404`), given back verbatim when the
-    /// catalog closes -- by a choice, by Escape, by a second `C-p` or by
-    /// `C-c`.
-    model_draft: Option<Lent>,
+    /// The draft set aside while a menu searches with the composer: `C-p`'s
+    /// catalog and the column a choice in it goes on into, and every menu
+    /// opened over something the composer held, such as the pictures before a
+    /// typed command (`query_menu_draft`, `src/core/input/runtime.zig`,
+    /// `vercel-labs/fx` v0.0.21). It comes back verbatim once none searches
+    /// ([`Self::close_menus`], [`Self::settle_lent_draft`]).
+    lent_draft: Option<Lent>,
     /// Whether the draft is a slash line the history walk handed back, which
     /// opens no completion menu until it is edited
     /// (`history_slash_recall_until_edit`, `picker_state.zig:451-466`) -- so
@@ -2272,11 +2275,9 @@ enum Mark {
     /// The end of the answer's line, and nothing else. What a turn that ended
     /// without a failure owes: the next thing written starts on a new row.
     EndOfLine,
-    /// Operational text ([`UiEvent::Operational`]): answer prose written
-    /// beside the presenter, which keeps the line it is holding for after it,
-    /// as upstream's operational push reaches its presentation while the
-    /// markdown presenter still holds the unfinished line
-    /// (`fx-fast-unconfirmed-40x120-turn`).
+    /// Operational text ([`UiEvent::Operational`]): answer prose of xfx's own
+    /// under the answer's last line, which the presenter lets go of first
+    /// (`fx-fast-unconfirmed-40x120-turn` v0.0.21).
     Operational(String),
     /// A tool call started: a row in the open group, or a group of its own.
     ToolStart { id: String, shown: Shown },
@@ -2564,13 +2565,16 @@ enum CatalogKnown {
     Unread(Option<CatalogRetry>, CatalogDue),
 }
 
-/// The catalog as `/model`'s column is drawn from it.
+/// The catalog as `/model`'s column is drawn from it: a failure is a load
+/// again while it is `asked_again` for (`isLoading`,
+/// `src/core/app/model_cache_runtime.zig` v0.0.21).
 ///
-/// A function of two fields rather than a method, so a caller can hold it
-/// while it changes the column -- a third field of the same shell.
-fn known(state: CatalogKnown, catalog: &[CatalogEntry]) -> Known<'_> {
+/// A function of the fields rather than a method, so a caller can hold it
+/// while it changes the column -- another field of the same shell.
+fn known(state: CatalogKnown, asked_again: bool, catalog: &[CatalogEntry]) -> Known<'_> {
     match state {
         CatalogKnown::Loaded => Known::Rows(catalog),
+        CatalogKnown::Unread(..) if asked_again => Known::Loading,
         CatalogKnown::Unread(..) => Known::Failed,
         CatalogKnown::Unasked | CatalogKnown::Asked => Known::Loading,
     }
@@ -2707,8 +2711,6 @@ impl Shell {
             held_speed: Vec::new(),
             ultra: super::theme::ULTRA_TRUECOLOR,
             column: Column::default(),
-            column_seen: String::new(),
-            column_edit: ColumnEdit::Other,
             context_used: None,
             editor: Editor::new(),
             paste: Paste::default(),
@@ -2780,7 +2782,7 @@ impl Shell {
                 files
             },
             separator: None,
-            model_draft: None,
+            lent_draft: None,
             recalled_slash: false,
             draft_revision: 0,
             drafts: Drafts::new(None),
@@ -3084,9 +3086,12 @@ impl Shell {
                 }
                 // The same: one layout answers its height and its rows
                 // (`composeModelMenuRow` is handed `menuRowCount`'s answer).
-                Some(Slot::Models(menu)) => {
-                    menu.rows(self.geometry.cols, self.geometry.panel, self.palette)
-                }
+                Some(Slot::Models(menu)) => menu.rows(
+                    self.geometry.cols,
+                    self.geometry.panel,
+                    self.palette,
+                    self.ultra,
+                ),
                 // The same (`composeEffortMenuRow` is handed `menuRowCount`'s
                 // answer, `paint_plan.zig:800-811@481104fd`).
                 Some(Slot::Effort(menu)) => {
@@ -3224,96 +3229,38 @@ impl Shell {
             // `1–2 choose    enter confirm    esc cancel`
             // (`cap/fx-permissions3-40x120-remember-prompt`).
             Some(Slot::Rule(_)) => RuleConfirm::hint(self.geometry.cols, &self.palette),
-            // The catalog's own key help, in the same dim grey
-            // (`composeHelpMenuHintRow`, `input_presentation.zig:696-721`) --
-            // except while a Ctrl-C would leave, which the catalog says in the
-            // statusline grey instead of its keys (`:697-703`): the catalog
-            // stays up under a first Ctrl-C, and the row is the only place the
-            // second one is announced.
-            Some(Slot::Catalog(_)) if self.exit_armed => {
-                self.painted(self.palette.statusline(), EXIT_ARMED.to_string())
+            _ => {
+                // A first Ctrl-C that stopped work behind a menu says so where
+                // the menu's keys were (`composeVariantHintRow`).
+                if self.exit_armed && self.composer_searched() {
+                    return Some(self.painted(self.palette.statusline(), EXIT_ARMED.to_string()));
+                }
+                self.painted(self.palette.dim(), self.menu_keys()?)
             }
-            Some(Slot::Catalog(_)) => self.painted(
-                self.palette.dim(),
-                help_menu::key_help(self.geometry.cols).to_string(),
-            ),
-            // The settings menu's, `←→ change` where the catalog's says
-            // `enter open` (`composeSettingsMenuHintRow`,
-            // `input_presentation.zig:729-765`).
-            Some(Slot::Settings(_)) => self.painted(
-                self.palette.dim(),
-                settings::key_help(self.geometry.cols).to_string(),
-            ),
-            // The picker's, in the same grey (`input_presentation.zig:834-840`).
-            Some(Slot::Sessions(_)) => self.painted(
-                self.palette.dim(),
-                session_picker::key_help(self.geometry.cols).to_string(),
-            ),
-            // `/model`'s own, `tab provider` where the catalog's says
-            // `tab category` (`composeCatalogMenuHintRow`,
-            // `input_presentation.zig:810-857`).
-            Some(Slot::Models(_)) => self.painted(
-                self.palette.dim(),
-                model_menu::key_help(self.geometry.cols).to_string(),
-            ),
-            // `/fork`'s, in the same grey -- or, while a Ctrl-C would leave,
-            // that in the statusline grey instead (`composeForkMenuHintRow`,
-            // `input_presentation.zig:704-735@481104fd`).
-            Some(Slot::Fork(_)) if self.exit_armed => {
-                self.painted(self.palette.statusline(), EXIT_ARMED.to_string())
-            }
-            Some(Slot::Fork(_)) => self.painted(
-                self.palette.dim(),
-                fork_menu::key_help(self.geometry.cols).to_string(),
-            ),
-            // `/effort`'s, in the same grey -- or, while a Ctrl-C would leave,
-            // that in the statusline grey instead (`composeEffortMenuHintRow`,
-            // `input_presentation.zig:671-702@481104fd`).
-            Some(Slot::Effort(_)) if self.exit_armed => {
-                self.painted(self.palette.statusline(), EXIT_ARMED.to_string())
-            }
-            Some(Slot::Effort(_)) => self.painted(
-                self.palette.dim(),
-                effort_menu::key_help(self.geometry.cols).to_string(),
-            ),
-            // And the `/statusline` picker's, in the same grey
-            // (`composeCompactCommandMenuHintRow`, `input_presentation.zig:766-790`).
-            Some(Slot::Statusline(_)) => self.painted(
-                self.palette.dim(),
-                statusline::key_help(self.geometry.cols).to_string(),
-            ),
-            // And the panel's: `↑↓ scroll` only while its lines overflow the
-            // rows it was given (`composeCompactCommandMenuHintRow`, the
-            // `.info_panel` variants).
-            Some(Slot::Info(panel)) => self.painted(
-                self.palette.dim(),
-                panel
-                    .key_help(self.geometry.panel, self.geometry.cols)
-                    .to_string(),
-            ),
-            // And the dashboard's, for the screen it is on
-            // (`composeCompactCommandMenuHintRow`, the `.usage` variants).
-            Some(Slot::Usage(screen)) => self.painted(
-                self.palette.dim(),
-                screen.key_help(self.geometry.cols).to_string(),
-            ),
-            // And `/mcp`'s, for the screen it is on (`hintVariants`,
-            // `vercel-labs/fx@481104fd src/ui/footer/mcp_host_menu_presentation.zig:506-522`).
-            Some(Slot::Mcp(menu)) => {
-                self.painted(self.palette.dim(), menu.key_help(self.geometry.cols))
-            }
-            // And the `/workspace` picker's (`input_presentation.zig:782-786`).
-            Some(Slot::Workspace(_)) => self.painted(
-                self.palette.dim(),
-                workspace_menu::key_help(self.geometry.cols).to_string(),
-            ),
-            // And the skills menu's, `tab source` (`input_presentation.zig:820-826`).
-            Some(Slot::Skills(_)) => self.painted(
-                self.palette.dim(),
-                skills_menu::key_help(self.geometry.cols).to_string(),
-            ),
-            _ => return None,
         })
+    }
+
+    /// The keys of the menu in the slot, or `None` for a list under a word
+    /// being typed.
+    fn menu_keys(&self) -> Option<String> {
+        let cols = self.geometry.cols;
+        let keys = match self.slot()? {
+            Slot::Catalog(_) => help_menu::key_help(cols),
+            Slot::Settings(_) => settings::key_help(self.model_menu.is_some(), cols),
+            Slot::Sessions(_) => session_picker::key_help(cols),
+            Slot::Models(menu) => menu.key_help(cols),
+            Slot::Fork(_) => fork_menu::key_help(cols),
+            Slot::Effort(_) => effort_menu::key_help(cols),
+            Slot::Statusline(_) => statusline::key_help(cols),
+            // `↑↓ scroll` only while its lines overflow the rows it was given.
+            Slot::Info(panel) => panel.key_help(self.geometry.panel, cols),
+            Slot::Usage(screen) => screen.key_help(cols),
+            Slot::Mcp(menu) => return Some(menu.key_help(cols)),
+            Slot::Workspace(_) => workspace_menu::key_help(cols),
+            Slot::Skills(menu) => menu.key_help(cols),
+            _ => return None,
+        };
+        Some(keys.to_string())
     }
 
     /// A rule across the whole screen, in the divider's colour.
@@ -3542,11 +3489,11 @@ impl Shell {
     /// on: previewed where the row offers it, and in force when it is bound to
     /// the model ([`Self::fast_bound`]).
     fn hinted_model(&self) -> (String, Option<Effort>, Option<&'static str>) {
-        let catalog = known(self.catalog_known, &self.catalog);
+        let catalog = known(self.catalog_known, self.catalog_nudged, &self.catalog);
         let query = self
             .column
-            .active(self.editor.text(), &self.model)
-            .filter(|_| self.help_menu.is_none() && self.model_menu.is_none());
+            .active(self.editor.text(), self.in_use(), catalog)
+            .filter(|_| !self.composer_searched());
         if let Some(preview) = query.and_then(|query| self.column.preview(&query, catalog)) {
             let entry = catalog.entry(&preview.model);
             let offers =
@@ -3580,8 +3527,8 @@ impl Shell {
         // `:664-665@481104fd`; `fx-p5-effort-fork-effort-column-40x120-col-down`
         // and `-space-first`). The model and its speed are the ones in force.
         let previewed = query
-            .filter(model_column::Query::effort_command)
-            .and_then(|query| self.column.marked_level(&query, catalog));
+            .filter(|query| query.effort_command())
+            .and_then(|query| self.column.chosen_effort(&query, catalog));
         let effort = match previewed {
             Some(level) => (!level.is_default()).then_some(level),
             None => {
@@ -3742,13 +3689,11 @@ impl Shell {
         // `/effort ` column, for a model in force that has levels: one without
         // has none, and its line shows nothing here at all
         // (`app_render_runtime.zig:750@481104fd`).
+        let catalog = known(self.catalog_known, self.catalog_nudged, &self.catalog);
         if self
             .column
-            .active(self.editor.text(), &self.model)
-            .is_some_and(|query| {
-                self.column
-                    .shows(&query, known(self.catalog_known, &self.catalog))
-            })
+            .active(self.editor.text(), self.in_use(), catalog)
+            .is_some_and(|query| Column::shows(&query, catalog))
         {
             return Some(Slot::Column);
         }
@@ -3844,13 +3789,6 @@ impl Shell {
             // for the pickers beside it.
             if self.info_panel.is_some() {
                 return (self.geometry.panel_first(), 0);
-            }
-            // The dashboard has the focus the same way: the start of the
-            // selected model's row, which Enter and the arrows act on, or of
-            // the heading when no model is in view.
-            if let Some(screen) = self.usage_menu.as_ref() {
-                let row = screen.marked_row(self.geometry.panel);
-                return (self.geometry.panel_first().saturating_add(row), 0);
             }
             // The `/workspace` picker's the same way.
             if let Some(menu) = self.workspace_menu.as_ref() {
@@ -4615,7 +4553,7 @@ impl Shell {
             return;
         }
         self.column.reset();
-        self.column.dismiss();
+        self.column.dismiss(self.editor.text());
         self.refit();
         self.render.request(Reason::Modal);
         self.render.request(Reason::Footer);
@@ -4637,9 +4575,7 @@ impl Shell {
             .as_ref()
             .is_some_and(|menu| !menu.is_for(self.provider, &self.model))
         {
-            self.effort_menu = None;
-            self.refit();
-            self.render.request(Reason::Modal);
+            self.close_menus();
         }
     }
 
@@ -5392,7 +5328,9 @@ impl Shell {
             // The runtime is in the picked session now: the picker and its
             // search go, and the screen is reset and replayed.
             UiEvent::Resumed(replay) => {
-                self.close_sessions(true);
+                if self.sessions.is_some() {
+                    self.close_menus();
+                }
                 self.hydrate(replay, true);
             }
             // A `/workspace` change reached the runtime: the directories it
@@ -5732,13 +5670,9 @@ impl Shell {
     /// [`Self::open_full_transcript`]'s refusal while [`Self::modal`] is the
     /// same rule written where the next edit reads it, not the barrier.
     fn reconcile_full_transcript(&mut self) {
-        let menu = self.settings_menu.is_some()
-            || self.help_menu.is_some()
+        let menu = self.composer_searched()
             || self.skills_menu.as_ref().is_some_and(SkillsMenu::visible)
-            || self.model_menu.is_some()
-            || self.sessions.is_some()
-            || self.fork_menu.is_some()
-            || self.effort_menu.is_some();
+            || self.fork_menu.is_some();
         if menu {
             self.close_full_transcript();
         }
@@ -5760,42 +5694,13 @@ impl Shell {
         self.full.is_open() && matches!(action, Action::ControlJ | Action::ControlK)
     }
 
-    /// `C-j` the composer takes: fx's `insert_newline`
-    /// (`app_input_runtime.zig:513-521@481104fd`). Nothing while `/skills`'
-    /// menu, `/model`'s menu or the session picker is up (`:514`); otherwise
-    /// a line break, which closes `/fork`'s and `/effort`'s menus as any edit
-    /// does ([`Self::amended`]). It syncs no catalog menu, so the catalog and
-    /// the settings menu keep their marks over the search it changed.
-    ///
-    /// What reaches here with a menu up: under the full transcript, any
-    /// ([`Self::composer_control`]); with the screen closed, two -- the
-    /// settings menu over a search that lists nothing, whose move goes on
-    /// as fx's does when `Menu.move` answers `false` (`super::settings`,
-    /// PAGE-KEYS-SETTINGS-COLUMN), so its `keep` is for that too; and a `$`
-    /// menu that shows nothing, which fx's composer gives the same line
-    /// break. The help catalog, the settings menu over a list, `/model`'s
-    /// menu and its inline column, the session picker, `/fork`'s and
-    /// `/effort`'s menus and a shown skills menu take `C-j` themselves with
-    /// the screen closed. Alt-Enter's `InsertNewline` is
-    /// still `type_character('\n')` over them (INSERT-NEWLINE-MENUS).
+    /// `C-j` and Alt-Enter the composer takes: fx's `insert_newline`, a line
+    /// break in the draft -- and nothing while a menu searches with the
+    /// composer, whose search it would break (`activeNewlineGuardMenuName`,
+    /// `app_input_runtime.zig` v0.0.21).
     fn composer_newline(&mut self) {
-        let held = self
-            .skills_menu
-            .as_ref()
-            .is_some_and(|menu| !menu.origin().is_mention())
-            || self.model_menu.is_some()
-            || self.sessions.is_some();
-        if held {
-            return;
-        }
-        let catalog = self.help_menu.as_ref().map(HelpMenu::mark);
-        let settings = self.settings_menu.as_ref().map(SettingsMenu::mark);
-        self.type_character('\n');
-        if let (Some(menu), Some(mark)) = (self.help_menu.as_mut(), catalog) {
-            menu.keep(mark);
-        }
-        if let (Some(menu), Some(mark)) = (self.settings_menu.as_mut(), settings) {
-            menu.keep(mark);
+        if !self.composer_searched() {
+            self.type_character('\n');
         }
     }
 
@@ -6126,10 +6031,6 @@ impl Shell {
                 self.render.request(Reason::Modal);
                 true
             }
-            HelpAction::Close => {
-                self.close_catalog(true);
-                true
-            }
             HelpAction::Open => self.open_from_catalog(),
         }
     }
@@ -6153,14 +6054,21 @@ impl Shell {
     /// With nothing listed -- an empty tab, a search that found nothing -- the
     /// Return is spent and nothing happens.
     fn open_from_catalog(&mut self) -> bool {
+        // Over a draft set aside, such as a picture's badge, Enter runs nothing
+        // and gives it back: a command run from here would take its place.
+        if self.lent_draft.is_some() {
+            self.close_menus();
+            self.note(notice::Notice::warning("", HELP_KEEPS_DRAFT));
+            return true;
+        }
         if help_menu::names_exactly(self.editor.text()) {
-            self.close_catalog(false);
+            self.help_menu = None;
             return false;
         }
         let Some(spec) = self.help_menu.as_ref().and_then(HelpMenu::selected) else {
             return true;
         };
-        self.close_catalog(false);
+        self.help_menu = None;
         if spec.has_args {
             // Not a slash word any more once the space is in it, so no
             // completion menu opens for it.
@@ -6172,28 +6080,6 @@ impl Shell {
         self.dismissed.dismiss(Trigger::Slash);
         self.replace_word(spec.name);
         false
-    }
-
-    /// Takes the catalog down, and its search with it when `clear_query`
-    /// (`closeHelpMenu`, `app_input_runtime.zig:2314-2322`).
-    ///
-    /// Escape clears it: the search was the catalog's, and a composer left
-    /// holding `ses` after the catalog that used it is gone would be a draft
-    /// the user never meant to type. Enter does not, because what Enter does
-    /// next is put a command where the search was or submit it as it stands.
-    fn close_catalog(&mut self, clear_query: bool) {
-        if self.help_menu.take().is_none() {
-            return;
-        }
-        if clear_query && !self.editor.is_empty() {
-            // Through the one funnel every whole-draft disposal takes, which
-            // re-solves the band for the rows the catalog gave back.
-            self.take_draft();
-            self.amended(None);
-            return;
-        }
-        self.refit();
-        self.render.request(Reason::Modal);
     }
 
     /// Takes in a list of skills that has landed, as the loop's next tick
@@ -6308,21 +6194,22 @@ impl Shell {
         let cwd = std::env::current_dir().unwrap_or_else(|_| self.workspace.clone());
         match skill_command::execute(parsed, &found, &managed, &cwd) {
             Outcome::OpenMenu => {
-                let query = self.editor.text().to_string();
+                self.open_search();
                 self.open_skills(SkillsMenu::open(
                     found.skills,
                     SkillsOrigin::Command,
                     None,
-                    &query,
+                    "",
                 ));
             }
             Outcome::Focus(name) => {
                 if let Some(menu) = SkillsMenu::focused(found.skills, &name) {
+                    self.open_search();
                     self.open_skills(menu);
                 }
             }
             Outcome::Search(name) => {
-                self.take_draft();
+                self.open_search();
                 let _ = self.editor.insert(&name);
                 self.amended(None);
                 self.open_skills(SkillsMenu::open(
@@ -6354,14 +6241,10 @@ impl Shell {
         }
     }
 
-    /// Puts `menu` up, and takes down what shares its slot.
+    /// Puts `menu` up in place of the lists under a word being typed.
     fn open_skills(&mut self, menu: SkillsMenu) {
         self.picker = None;
         self.file_picker = None;
-        self.help_menu = None;
-        self.model_menu = None;
-        self.effort_menu = None;
-        self.sessions = None;
         self.provider_picker = None;
         self.close_fork_menu();
         self.skills_menu = Some(menu);
@@ -6407,15 +6290,6 @@ impl Shell {
                 return true;
             }
             Action::Submit => return self.use_skill(),
-            // A `$` menu closed by Escape takes the ghost of its word with it
-            // (`cancelSkillsMenu`'s `dismissInlinePicker(.skill)`).
-            Action::Escape => {
-                if menu.origin().is_mention() {
-                    self.dismissed.dismiss(Trigger::Skill);
-                }
-                self.close_skills(true);
-                return true;
-            }
             _ => return false,
         };
         if menu.step_by(delta, visible) {
@@ -6447,12 +6321,24 @@ impl Shell {
             return true;
         };
         let caret = self.editor.caret();
-        let target = if origin.is_mention() {
-            menu.target().unwrap_or(caret..caret)
-        } else {
-            0..self.editor.text().len()
-        };
+        let mention = menu.target().filter(|_| origin.is_mention());
         self.skills_menu = None;
+        let target = match mention {
+            Some(target) => target,
+            None if origin.is_mention() => caret..caret,
+            // A draft the menu set aside comes back first, and the skill goes
+            // after it (`submitSkillsMenuSelection`).
+            None if self.give_back_draft() => {
+                let end = self.editor.text().len();
+                if self.editor.text().ends_with([' ', '\n']) {
+                    end..end
+                } else {
+                    let _ = self.editor.replace(end, end, " ", end + 1);
+                    end + 1..end + 1
+                }
+            }
+            None => 0..self.editor.text().len(),
+        };
         self.bind_skill_token(target, &skill);
         true
     }
@@ -6497,27 +6383,11 @@ impl Shell {
         }
     }
 
-    /// Takes the menu down (`cancelSkillsMenu`, `app_input_runtime.zig:3230-3242`):
-    /// `/skills`' search goes with it when `clear_query`, as the catalog's
-    /// does; a `$` word stays the words it is.
-    fn close_skills(&mut self, clear_query: bool) {
-        let Some(menu) = self.skills_menu.take() else {
-            return;
-        };
-        if clear_query && !menu.origin().is_mention() && !self.editor.is_empty() {
-            self.take_draft();
-            self.amended(None);
-            return;
-        }
-        self.refit();
-        self.render.request(Reason::Modal);
-    }
-
     /// A `$word` that came in with a paste and names a skill opens the menu on
     /// it (`maybeOpenPastedSkillMenu`, `input_paste_runtime.zig:634-663`):
     /// the first such word in `range` of the draft, outside an `@` path.
     fn open_pasted_skills(&mut self, range: std::ops::Range<usize>) {
-        if self.skills_menu.is_some() {
+        if self.skills_menu.is_some() || self.composer_searched() {
             return;
         }
         let text = self.editor.text().to_string();
@@ -6615,19 +6485,14 @@ impl Shell {
     /// change the marked setting at once (`changeSettingsMenuSelection`,
     /// `app_input_runtime.zig:2489-2514`) -- on `Model`, Right opens the list
     /// of models under it and Left does nothing; Enter opens the list on
-    /// `Model` and is spent on every other row; Escape closes the menu and
-    /// empties its search.
+    /// `Model` and is spent on every other row. What closes it is
+    /// [`Self::leave_menu`]'s, here as in every menu.
     ///
     /// **With the list open** the keys are its (`:2489-2552`;
     /// `routeSettingsMenuMove`, `input_completion_runtime.zig:440-455@481104fd`):
     /// Up, Down, `C-j`, `C-k` and a page move its mark, Left and Enter use the
-    /// marked model and close
-    /// it, Right does nothing, Tab and Shift-Tab close it with the tab change
-    /// (`cycleSettingsMenuCategory`, `app_input_runtime.zig:3014-3018`).
-    /// Escape closes the settings menu and only that
-    /// (`cancelSettingsMenu` is asked first, `:3146`), so the list is left up
-    /// as `/model`'s menu -- upstream's own screen
-    /// (`fx-settings-model-40x120-esc`).
+    /// marked model and close it, Right does nothing, and Tab and Shift-Tab
+    /// walk its provider tabs (`fx-settings-model-list-40x120-tab` v0.0.21).
     fn offer_to_settings(&mut self, event: &Input) -> bool {
         let Input::Action(action) = event else {
             return false;
@@ -6658,7 +6523,7 @@ impl Shell {
         let mut models = false;
         let mut use_model = false;
         let mut step_models = None;
-        let mut close = false;
+        let mut cycle_models = None;
         let mut refit = false;
         let mut repaint = false;
         match request {
@@ -6674,8 +6539,13 @@ impl Shell {
                 repaint = menu.step_by(delta.unwrap_or_default(), visible, &snapshot);
             }
             SettingsAction::NextCategory | SettingsAction::PreviousCategory => {
-                menu.cycle(request == SettingsAction::NextCategory);
-                refit = true;
+                let forward = request == SettingsAction::NextCategory;
+                if listing {
+                    cycle_models = Some(forward);
+                } else {
+                    menu.cycle(forward);
+                    refit = true;
+                }
             }
             SettingsAction::Previous | SettingsAction::Next => {
                 let forward = request == SettingsAction::Next;
@@ -6691,13 +6561,8 @@ impl Shell {
             SettingsAction::Open => {
                 models = menu.selected(&snapshot) == Some(Setting::Model);
             }
-            SettingsAction::Close => close = true,
         }
         self.settings_menu = Some(menu);
-        if close {
-            self.close_settings();
-            return true;
-        }
         if let Some((delta, visible)) = step_models {
             // The list's move is spent whatever it did (`moveVisibleItems`'
             // answer is dropped, `:441-455`).
@@ -6714,11 +6579,16 @@ impl Shell {
         if delta.is_some() && !repaint {
             return false;
         }
-        if matches!(
-            request,
-            SettingsAction::NextCategory | SettingsAction::PreviousCategory
-        ) {
-            self.model_menu = None;
+        if let Some(forward) = cycle_models {
+            if self
+                .model_menu
+                .as_mut()
+                .is_some_and(|list| list.cycle(forward))
+            {
+                self.refit();
+                self.render.request(Reason::Modal);
+            }
+            return true;
         }
         if models {
             self.open_settings_models();
@@ -6897,24 +6767,6 @@ impl Shell {
         files.step(delta, self.file_rows_painted);
         self.render.request(Reason::Modal);
         true
-    }
-
-    /// Takes the settings menu down and empties its search
-    /// (`cancelSettingsMenu` -> `closeSettingsMenu(app, true)`,
-    /// `app_input_runtime.zig:2324-2333`, `:3292-3294`).
-    fn close_settings(&mut self) {
-        if self.settings_menu.take().is_none() {
-            return;
-        }
-        if !self.editor.is_empty() {
-            // Through the one funnel every whole-draft disposal takes, which
-            // re-solves the band for the rows the menu gave back.
-            self.take_draft();
-            self.amended(None);
-            return;
-        }
-        self.refit();
-        self.render.request(Reason::Modal);
     }
 
     /// The `Model` row's Enter or Right: `/model`'s menu, opened **under the
@@ -7264,9 +7116,8 @@ impl Shell {
     /// The keys [`SessionAction::of`] names: the arrows, `C-k`/`C-j` and the
     /// page keys move the mark and **stop** at the ends (`moveVisibleItems`,
     /// `app_session_runtime.zig:538-552`),
-    /// Tab and Shift-Tab change the scope, Escape closes the picker and empties
-    /// the search, and Enter asks the runtime for the marked session. Anything
-    /// else is an edit of the search.
+    /// Tab and Shift-Tab change the scope, and Enter asks the runtime for the
+    /// marked session. Anything else is an edit of the search.
     fn offer_to_sessions(&mut self, event: &Input) -> bool {
         let Input::Action(action) = event else {
             return false;
@@ -7300,7 +7151,6 @@ impl Shell {
                 self.refit();
                 self.render.request(Reason::Modal);
             }
-            SessionAction::Close => self.close_sessions(true),
             // On `↓ Load more`, Enter loads the page rather than resuming
             // (`loadMoreSessionPicker`, `app_input_runtime.zig:1792`).
             SessionAction::Resume if sessions.on_load_more() => {
@@ -7320,8 +7170,7 @@ impl Shell {
     /// catalog's: a letter, a Backspace or a C-u edits the search and goes on to
     /// the composer with the menu still up. Up and Down wrap; Tab and Shift-Tab
     /// change the vendor tab, and with it the menu's height, so the band is
-    /// re-solved; Enter uses the marked model and Escape closes the menu and
-    /// empties its search (`fx-model2-40x120-menu-esc`).
+    /// re-solved; Enter uses the marked model.
     fn offer_to_models(&mut self, event: &Input) -> bool {
         let Input::Action(action) = event else {
             return false;
@@ -7358,7 +7207,6 @@ impl Shell {
                     self.render.request(Reason::Modal);
                 }
             }
-            ModelAction::Close => self.close_models(),
             ModelAction::Use => self.use_marked_model(),
         }
         true
@@ -7370,33 +7218,9 @@ impl Shell {
     /// The keys [`EffortAction::of`] names, and nothing else: Up and Down
     /// wrap, a page moves by the composer's row cap and wraps the same way,
     /// Enter applies the marked level -- the menu closed first
-    /// (`submitEffortMenuSelection`, `app_input_runtime.zig:2876-2884@481104fd`)
-    /// -- and Escape closes it. Anything else goes on to the composer, where
-    /// an edit closes it too ([`Self::amended`]).
+    /// (`submitEffortMenuSelection`, `app_input_runtime.zig:2876-2884@481104fd`).
+    /// Anything else goes on to the composer, which is its search.
     fn offer_to_effort(&mut self, event: &Input) -> bool {
-        if let Some(menu) = self.effort_menu.as_mut() {
-            match event {
-                Input::Text(character) if !character.is_control() => {
-                    let mut query = menu.query().to_string();
-                    query.push(*character);
-                    if menu.set_query(&query) {
-                        self.refit();
-                        self.render.request(Reason::Modal);
-                    }
-                    return true;
-                }
-                Input::Action(Action::Backspace) => {
-                    let mut query = menu.query().to_string();
-                    if query.pop().is_some() {
-                        menu.set_query(&query);
-                        self.refit();
-                        self.render.request(Reason::Modal);
-                    }
-                    return true;
-                }
-                _ => {}
-            }
-        }
         let Input::Action(action) = event else {
             return false;
         };
@@ -7412,21 +7236,13 @@ impl Shell {
             EffortAction::Down => 1,
             EffortAction::Page(true) => page,
             EffortAction::Page(false) => -page,
-            EffortAction::Close => {
-                self.effort_menu = None;
-                self.refit();
-                self.render.request(Reason::Modal);
-                return true;
-            }
             EffortAction::Use => {
                 if menu.levels().is_empty() {
                     return true;
                 }
                 let effort = menu.selected().clone();
-                self.effort_menu = None;
-                self.refit();
+                self.close_menus();
                 self.select_effort(effort);
-                self.render.request(Reason::Modal);
                 return true;
             }
         };
@@ -7539,7 +7355,7 @@ impl Shell {
     /// at the oldest and the newest, a page moves by the composer's row cap
     /// and stops the same way, Enter forks before the selected prompt -- the
     /// menu closed first (`forkBeforeSelectedPrompt`'s `menu.* = .{}`,
-    /// `app_session_runtime.zig:2104`) -- and Escape closes it. Anything else
+    /// `app_session_runtime.zig:2104`). Anything else
     /// goes on to the composer, where an edit closes it too
     /// ([`Self::amended`]).
     fn offer_to_fork(&mut self, event: &Input) -> bool {
@@ -7558,12 +7374,6 @@ impl Shell {
             ForkAction::Down => 1,
             ForkAction::Page(true) => page,
             ForkAction::Page(false) => -page,
-            ForkAction::Close => {
-                self.fork_menu = None;
-                self.refit();
-                self.render.request(Reason::Modal);
-                return true;
-            }
             ForkAction::Fork => {
                 let point = menu.selected().clone();
                 self.fork_menu = None;
@@ -7639,17 +7449,7 @@ impl Shell {
             self.write_notice(&notice::Notice::neutral("session", NOTHING_TO_FORK));
             return;
         };
-        self.picker = None;
-        self.file_picker = None;
-        self.help_menu = None;
-        self.sessions = None;
-        self.model_menu = None;
-        self.skills_menu = None;
-        self.settings_menu = None;
-        self.provider_picker = None;
-        self.statusline_menu = None;
-        self.close_usage();
-        self.workspace_menu = None;
+        self.close_menus();
         self.fork_menu = Some(menu);
         self.refit();
         self.render.request(Reason::Modal);
@@ -7681,7 +7481,7 @@ impl Shell {
     /// Puts a landed fork's prompt into the composer once no search has it
     /// ([`Self::composer_searched`]), and only into an empty one: a composer
     /// that holds text holds the user's, and the prompt is left out. After
-    /// every input, as [`Self::settle_model_draft`] is, and when the fork
+    /// every input, as [`Self::settle_lent_draft`] is, and when the fork
     /// lands.
     fn settle_fork_prompt(&mut self) {
         if self.fork_prompt_held.is_none() || self.composer_searched() {
@@ -7701,35 +7501,175 @@ impl Shell {
         }
     }
 
-    /// Whether the composer is a surface's search rather than a draft: every
-    /// surface [`Self::reconcile_picker`] hands the draft to as its query.
+    /// Whether the composer is a menu's search rather than a draft.
     fn composer_searched(&self) -> bool {
         self.mcp_menu.is_some()
             || self.help_menu.is_some()
             || self.settings_menu.is_some()
             || self.model_menu.is_some()
             || self.sessions.is_some()
+            || self.effort_menu.is_some()
+            || self.usage_menu.is_some()
             || self
                 .skills_menu
                 .as_ref()
                 .is_some_and(|menu| !menu.origin().is_mention())
     }
 
-    /// Takes the picker down, and its search with it when `clear_query`.
-    ///
-    /// Escape clears it, as upstream's `cancelSessionMenu` does
-    /// (`app_input_runtime.zig:3300-3307`): the search was the picker's.
-    fn close_sessions(&mut self, clear_query: bool) {
-        if self.sessions.take().is_none() {
-            return;
+    /// Whether a menu, or the column one went on into, has the composer, so
+    /// nothing that would outlive its search belongs there
+    /// (`composerBorrowedAsQuery`, `input_paste_runtime.zig` v0.0.21).
+    fn composer_borrowed(&self) -> bool {
+        self.lent_draft.is_some() || self.composer_searched()
+    }
+
+    /// Closes whatever shares the slot under a question. **The one way a menu
+    /// goes**: one that searched with the composer takes its search with it,
+    /// and the draft it was opened over comes back.
+    fn close_menus(&mut self) {
+        let searched = self.composer_searched();
+        self.picker = None;
+        self.file_picker = None;
+        self.provider_picker = None;
+        self.help_menu = None;
+        self.settings_menu = None;
+        self.sessions = None;
+        self.model_menu = None;
+        self.effort_menu = None;
+        self.skills_menu = None;
+        self.mcp_menu = None;
+        self.close_usage();
+        self.close_fork_menu();
+        if searched && !self.give_back_draft() {
+            self.clear_composer();
         }
-        if clear_query && !self.editor.is_empty() {
-            self.take_draft();
-            self.amended(None);
-            return;
+        self.close_panels();
+    }
+
+    /// Closes the panel that stands in the composer's place, whose row comes
+    /// back with what it held (`cancelCompactCommandMenu`).
+    fn close_panels(&mut self) {
+        self.statusline_menu = None;
+        self.info_panel = None;
+        self.workspace_menu = None;
+        self.refit();
+        self.render.request(Reason::Modal);
+    }
+
+    /// Makes room for a menu that searches with the composer: the others
+    /// close, and what the composer holds is set aside until this one does
+    /// (`openQueryMenuOverDraft`, `src/core/app/app_commands.zig` v0.0.21).
+    fn open_search(&mut self) {
+        self.close_menus();
+        if self.lent_draft.is_none() && !self.editor.is_empty() {
+            self.set_draft_aside();
+        }
+    }
+
+    /// Lends the draft out, and leaves the composer empty.
+    fn set_draft_aside(&mut self) {
+        // The draft's deltas name offsets into a text that is about to leave
+        // the composer, so the history takes a boundary here as at every
+        // whole-draft replacement ([`Self::take_draft`]).
+        self.edit_history.boundary();
+        self.lent_draft = Some(self.editor.lend());
+        self.edited(None);
+    }
+
+    /// **What Escape, Ctrl-C and Ctrl-D do to the menu in the slot, for every
+    /// menu**, and whether the key was the menu's (`escapeComposerMenu`,
+    /// `ctrlCComposerMenu`, `ctrlDComposerMenu`, `app_input_runtime.zig`
+    /// v0.0.21).
+    ///
+    /// Each closes it ([`Self::close_menus`]). `/usage`'s details and an
+    /// `/mcp` server go back to their list first, `/usage` gives a typed
+    /// search up to the first Ctrl-C and keeps its selection, and over a
+    /// typed search Ctrl-D is the forward delete, but in `/effort`. A `$` list
+    /// takes only the Escape: its word is the draft's own.
+    ///
+    /// A key a menu takes is not the first of the two that leave xfx. fx lets
+    /// `/fork`'s list pass Ctrl-C and Ctrl-D on to its exit; here they close it
+    /// as they close every other menu.
+    fn leave_menu(&mut self, action: Action) -> bool {
+        let (escape, cancel) = match action {
+            Action::Escape => (true, false),
+            Action::Cancel => (false, true),
+            Action::Eof => (false, false),
+            _ => return false,
+        };
+        // Under the full transcript nobody sees a menu to leave.
+        if self.full.is_open() {
+            return false;
+        }
+        let typed = !self.editor.is_empty();
+        let deletes = action == Action::Eof && typed;
+        match self.slot() {
+            Some(Slot::Usage(_)) if cancel && typed => self.clear_composer(),
+            Some(Slot::Usage(screen)) if !cancel && !deletes && screen.on_detail() => {
+                if let Some(screen) = self.usage_menu.as_mut() {
+                    screen.close_detail();
+                }
+            }
+            Some(Slot::Mcp(menu)) if escape && menu.screen() != super::mcp_menu::Screen::List => {
+                self.mcp_key(super::mcp_menu::Key::Escape);
+            }
+            // The picked session is on its way in: the key stops that work.
+            Some(Slot::Sessions(sessions)) if cancel && sessions.is_resuming() => return false,
+            Some(Slot::Skills(menu)) if menu.origin().is_mention() => {
+                if !escape {
+                    return false;
+                }
+                // The ghost of its word goes with it (`dismissSkillMention`).
+                self.dismissed.dismiss(Trigger::Skill);
+                self.skills_menu = None;
+            }
+            Some(
+                Slot::Catalog(_)
+                | Slot::Settings(_)
+                | Slot::Sessions(_)
+                | Slot::Models(_)
+                | Slot::Skills(_)
+                | Slot::Usage(_)
+                | Slot::Mcp(_),
+            ) if deletes => return false,
+            Some(
+                Slot::Catalog(_)
+                | Slot::Settings(_)
+                | Slot::Sessions(_)
+                | Slot::Models(_)
+                | Slot::Skills(_)
+                | Slot::Usage(_)
+                | Slot::Mcp(_)
+                | Slot::Effort(_)
+                | Slot::Fork(_),
+            ) => self.close_menus(),
+            // The panels stand in the composer's place and take neither
+            // Ctrl-C nor Ctrl-D.
+            Some(Slot::Statusline(_) | Slot::Info(_) | Slot::Workspace(_)) => {
+                if escape {
+                    self.close_panels();
+                }
+            }
+            // Questions have keys of their own, and the lists under a word
+            // being typed are views of the draft.
+            Some(
+                Slot::Question(_)
+                | Slot::Ask(_)
+                | Slot::Rule(_)
+                | Slot::Column
+                | Slot::Provider(_)
+                | Slot::McpArgs(_)
+                | Slot::Files(_)
+                | Slot::Menu(_),
+            )
+            | None => return false,
+        }
+        if self.gestures.other_key() {
+            self.render.request(Reason::Footer);
         }
         self.refit();
         self.render.request(Reason::Modal);
+        true
     }
 
     /// Enter, while `/model`'s menu is up (`submitModelMenuSelection`,
@@ -7747,19 +7687,13 @@ impl Shell {
             return;
         };
         let id = id.to_string();
-        if self.model_draft.is_some() {
-            // A `C-p` draft stays lent while the column borrows the composer
-            // (`submitModelMenuSelection`, `app_input_runtime.zig:2775-2779`):
-            // the menu goes and its search with it, and
-            // [`Self::settle_model_draft`] gives the draft back when the flow
-            // ends.
-            self.model_menu = None;
-            self.take_draft();
-            self.refit();
-            self.render.request(Reason::Modal);
-        } else {
-            self.close_models();
-        }
+        // The menu goes and its search with it. A draft set aside for it stays
+        // lent while the column borrows the composer: the flow's end gives it
+        // back ([`Self::settle_lent_draft`]).
+        self.model_menu = None;
+        self.clear_composer();
+        self.refit();
+        self.render.request(Reason::Modal);
         let entry = self.catalog.iter().find(|entry| entry.id == id).cloned();
         match entry.map(|entry| self.column.choose(&entry)) {
             Some(Chosen::Efforts(text) | Chosen::Speeds(text)) => self.write_column_text(&text),
@@ -7770,17 +7704,29 @@ impl Shell {
         }
     }
 
+    /// What the session runs at, which the inline column starts on.
+    fn in_use(&self) -> InUse<'_> {
+        InUse {
+            model: &self.model,
+            effort: &self.settings.effort,
+            speed: self.settings.speed(),
+        }
+    }
+
     /// The inline column's rows, under the argument they are about, exactly as
     /// many as the band gave it ([`model_column::height`]).
     fn column_rows(&self) -> Vec<String> {
-        let text = self.editor.text();
-        let Some(query) = self.column.active(text, &self.model) else {
+        let catalog = known(self.catalog_known, self.catalog_nudged, &self.catalog);
+        let Some(query) = self
+            .column
+            .active(self.editor.text(), self.in_use(), catalog)
+        else {
             return Vec::new();
         };
         let anchor = self.anchor_at(query.token_start);
         self.column.rows(
             &query,
-            known(self.catalog_known, &self.catalog),
+            catalog,
             anchor,
             self.geometry.cols,
             self.geometry.panel,
@@ -7798,16 +7744,14 @@ impl Shell {
     /// end land on the other; Tab writes the marked row into the
     /// composer; Left steps back a column -- and is the caret's from the first;
     /// Escape puts the column away and leaves the text; Enter takes the marked
-    /// row, or falls through to the composer's own submit when the column has
-    /// nothing to give (the explicit form pasted whole, an id nothing lists).
-    /// **A space is the column's** whether or not it advances, as upstream's
-    /// is: it moves on from a model spelled exactly, and does nothing else.
-    /// Home, End, the word moves and Alt's and Super's held Up and Down throw
-    /// a later column away and move the caret.
+    /// row, or falls through to the composer's own submit when the model column
+    /// has nothing to give (an id nothing lists). A space moves on from a model
+    /// or a level spelled exactly, and is text anywhere else
+    /// ([`Self::advance_column`]).
     ///
     /// **An `/effort ` line is the column's too**, with or without levels to
     /// show (`hasModelQuery`, `input_completion_runtime.zig:629-631@481104fd`):
-    /// Up and Down walk the levels, a space goes nowhere, Left is the caret's,
+    /// Up and Down walk the levels, a space is text, Left is the caret's,
     /// Tab writes `/effort <level>`, and Enter applies the level -- or, with
     /// none to apply, goes on to the composer's submit, where `/effort` says
     /// why. And Tab on a bare `/effort` opens it on the level in use
@@ -7831,26 +7775,12 @@ impl Shell {
                         | Action::Left
                         | Action::Escape
                         | Action::Submit
-                        | Action::Home
-                        | Action::End
-                        | Action::WordLeft
-                        | Action::WordRight
-                        | Action::ParagraphUp
-                        | Action::ParagraphDown
-                        | Action::DraftStart { .. }
-                        | Action::DraftEnd { .. }
                 )
         );
-        // Nor while the settings menu is up: the draft is its search, and a
-        // `/model ` typed there names a setting, not a model. Nor under
-        // `/mcp`'s menu, whose filter the draft is and which is drawn in the
-        // slot over any column: a Tab or a space it passes on is the filter's.
-        if !bound
-            || self.help_menu.is_some()
-            || self.model_menu.is_some()
-            || self.settings_menu.is_some()
-            || self.mcp_menu.is_some()
-        {
+        // Nor while a menu searches with the draft, which is drawn in the slot
+        // over any column: a `/model ` typed there names no model, and a Tab
+        // or a space it passes on is the search's.
+        if !bound || self.composer_searched() {
             return false;
         }
         // Tab on a bare `/effort`, after the menus' Tabs and before the
@@ -7863,25 +7793,27 @@ impl Shell {
             self.open_effort_column();
             return true;
         }
-        if self
-            .column
-            .active(self.editor.text(), &self.model)
-            .is_none()
-        {
+        if !model_column::shaped_line(self.editor.text()) {
             return false;
         }
         // A `/model` line, so short in every real case; owned, because what
         // the column does next writes the composer it was read from.
         let text = self.editor.text().to_string();
-        let current = self.model.clone();
-        let Some(query) = self.column.active(&text, &current) else {
+        let (model, effort) = (self.model.clone(), self.settings.effort.clone());
+        let in_use = InUse {
+            model: &model,
+            effort: &effort,
+            speed: self.settings.speed(),
+        };
+        let Some(query) = self.column.active(
+            &text,
+            in_use,
+            known(self.catalog_known, self.catalog_nudged, &self.catalog),
+        ) else {
             return false;
         };
         match event {
-            Input::Text(' ') => {
-                self.advance_column(&query);
-                true
-            }
+            Input::Text(' ') => self.advance_column(&query),
             // No column before an `/effort ` line's to step back into.
             Input::Action(Action::Left) if query.effort_command() => false,
             // The arrows, `C-j`/`C-k` and a page -- the composer's row cap --
@@ -7905,28 +7837,29 @@ impl Shell {
                     Action::PageDown => page,
                     _ => 1,
                 };
-                if self
-                    .column
-                    .step_by(&query, known(self.catalog_known, &self.catalog), delta)
-                {
+                if self.column.step_by(
+                    &query,
+                    known(self.catalog_known, self.catalog_nudged, &self.catalog),
+                    delta,
+                ) {
                     self.render.request(Reason::Modal);
                     self.render.request(Reason::Footer);
                 }
                 true
             }
             Input::Action(Action::Tab) => {
-                if let Some(text) = self
-                    .column
-                    .complete(&query, known(self.catalog_known, &self.catalog))
-                {
+                if let Some(text) = self.column.complete(
+                    &query,
+                    known(self.catalog_known, self.catalog_nudged, &self.catalog),
+                ) {
                     self.write_column_text(&text);
                 }
                 true
             }
             Input::Action(Action::Left) => {
                 match self.column.step_back(
-                    known(self.catalog_known, &self.catalog),
-                    self.settings.speed(),
+                    &query,
+                    known(self.catalog_known, self.catalog_nudged, &self.catalog),
                 ) {
                     Some(text) => {
                         self.write_column_text(&text);
@@ -7936,72 +7869,47 @@ impl Shell {
                 }
             }
             Input::Action(Action::Escape) => {
-                self.column.dismiss();
+                self.column.dismiss(&text);
                 self.refit();
                 self.render.request(Reason::Modal);
                 self.render.request(Reason::Footer);
                 true
             }
             Input::Action(Action::Submit) => self.submit_column(&query),
-            // And Alt's and Super's held Up and Down, which fx routes through
-            // the same arm (`abandonModelPickerOptions`,
-            // `app_input_runtime.zig:298-308@481104fd`).
-            Input::Action(
-                Action::Home
-                | Action::End
-                | Action::WordLeft
-                | Action::WordRight
-                | Action::ParagraphUp
-                | Action::ParagraphDown
-                | Action::DraftStart { .. }
-                | Action::DraftEnd { .. },
-            ) => {
-                if self.column.pending().is_some() {
-                    self.column.reset();
-                }
-                false
-            }
             _ => false,
         }
     }
 
-    /// A space at the column (`advanceModelPickerOnSpace`,
-    /// `input_completion_runtime.zig:1123-1147`): from the model column, a
-    /// model spelled exactly is taken as Enter would take it -- which for a
-    /// model with no levels and no speed **makes the change**, so the rest of
-    /// a typed `/model <id> <more>` arrives in an emptied composer and is sent
-    /// as a prompt, exactly as upstream's is
-    /// (`fx-model2-40x120-explicit-bad-effort`). From the effort column, a
-    /// level spelled exactly opens the speed column for a model that offers
-    /// either speed ([`Column::advance_effort`]). Otherwise it does nothing --
-    /// and on an `/effort ` line it never does anything, there being no
-    /// column after its own (`:1221@481104fd`).
-    fn advance_column(&mut self, query: &model_column::Query<'_>) {
+    /// A space at the column (`advanceModelPickerOnSpace`), and whether it was
+    /// taken: after a model spelled exactly, the text that opens its next
+    /// column; after a level spelled exactly, the speed column of a model that
+    /// offers a speed. Anywhere else, after a model with nothing more to pick
+    /// included, it is text: a space never makes a change.
+    fn advance_column(&mut self, query: &model_column::Query<'_>) -> bool {
         if !self.editor.caret_at_end() || query.effort_command() {
-            return;
+            return false;
         }
-        let catalog = known(self.catalog_known, &self.catalog);
-        match query.stage {
+        let catalog = known(self.catalog_known, self.catalog_nudged, &self.catalog);
+        let text = match query.stage {
             model_column::Stage::Model => {
-                let Some(entry) = Column::exact_model(query.query, catalog).cloned() else {
-                    return;
-                };
-                self.chose_model(&entry);
+                Column::exact_model(query.query, catalog).and_then(|entry| {
+                    match self.column.choose(entry) {
+                        Chosen::Efforts(text) | Chosen::Speeds(text) => Some(text),
+                        Chosen::Commit(_) => None,
+                    }
+                })
             }
-            model_column::Stage::Effort => {
-                let Some(effort) = self.column.exact_effort(query, catalog) else {
-                    return;
-                };
-                let Some(entry) = self.column.pending().and_then(|id| catalog.entry(id)) else {
-                    return;
-                };
-                let entry = entry.clone();
-                if let Some(text) = self.column.advance_effort(&entry, &effort) {
-                    self.write_column_text(&text);
-                }
-            }
-            model_column::Stage::Speed => {}
-        }
+            model_column::Stage::Effort => query
+                .entry(catalog)
+                .zip(Column::exact_effort(query, catalog))
+                .and_then(|(entry, effort)| self.column.speeds_after(entry, &effort, false)),
+            model_column::Stage::Speed => None,
+        };
+        let Some(text) = text else {
+            return false;
+        };
+        self.write_column_text(&text);
+        true
     }
 
     /// Enter at the column (`submitModelPicker`,
@@ -8013,7 +7921,7 @@ impl Shell {
     /// levels) the Return is not taken, so the line runs as the command and
     /// it says why (`submitEffortPicker`, `:1301-1310@481104fd`).
     fn submit_column(&mut self, query: &model_column::Query<'_>) -> bool {
-        let catalog = known(self.catalog_known, &self.catalog);
+        let catalog = known(self.catalog_known, self.catalog_nudged, &self.catalog);
         if query.effort_command() {
             let Some(effort) = self.column.chosen_effort(query, catalog) else {
                 return false;
@@ -8037,34 +7945,25 @@ impl Shell {
                 true
             }
             model_column::Stage::Effort => {
-                let Some(entry) = self
-                    .column
-                    .pending()
-                    .and_then(|id| catalog.entry(id))
-                    .cloned()
-                else {
+                let Some(entry) = query.entry(catalog).cloned() else {
                     return false;
                 };
                 // Nothing that matches: the Return is spent, the column stays.
                 let Some(effort) = self.column.chosen_effort(query, catalog) else {
                     return true;
                 };
-                // On to the speeds for a model that offers Fast; the change,
+                // On to the speeds for a model that offers one; the change,
                 // with this level and the session's Fast as far as the model
                 // offers it, for one that does not.
-                match self.column.chose_effort(&entry, &effort) {
+                let own = self.column.passes_over(query);
+                match self.column.speeds_after(&entry, &effort, own) {
                     Some(text) => self.write_column_text(&text),
-                    None => self.commit_column(entry.id, Some(effort), None),
+                    None => self.commit_column(entry.id, (!own).then_some(effort), None),
                 }
                 true
             }
             model_column::Stage::Speed => {
-                let Some(entry) = self
-                    .column
-                    .pending()
-                    .and_then(|id| catalog.entry(id))
-                    .cloned()
-                else {
+                let Some(entry) = query.entry(catalog).cloned() else {
                     return false;
                 };
                 // Nothing that matches: the Return is spent, the column stays.
@@ -8074,8 +7973,10 @@ impl Shell {
                 // The level goes with a model that has levels; one with none
                 // leaves the session's as it is (`selectModelFromPicker`,
                 // `session_commands.zig:899-902`).
-                let effort = (!Effort::options(&entry).is_empty())
-                    .then(|| self.column.speed_effort(catalog));
+                let effort = self
+                    .column
+                    .speed_effort(query)
+                    .filter(|_| !Effort::options(&entry).is_empty());
                 self.commit_column(entry.id, effort, Some(speed));
                 true
             }
@@ -8120,20 +8021,15 @@ impl Shell {
         // Refused only by the byte budget, and a catalog id is bounded far
         // below it, into a composer this call has just emptied.
         let _ = self.editor.insert(text);
-        self.column_edit = ColumnEdit::Written;
         self.amended(None);
     }
 
-    /// Tab on a bare `/effort` (`openCurrentEffortPicker`,
-    /// `input_completion_runtime.zig:1312-1328@481104fd`): the composer reads
+    /// Tab on a bare `/effort` (`openCurrentEffortPicker`): the composer reads
     /// `/effort `, and the column under it -- for a model in force with levels
-    /// -- has the mark on the level in use (`fx-p5-effort-fork-effort-column-
-    /// 40x120-tab-current`), where a space would have left it on the first
-    /// row (`-space-first`). Whatever `/model` had pending is let go.
+    /// -- starts on the level in use, as after a space.
     fn open_effort_column(&mut self) {
-        let row = self.catalog_row(&self.model).cloned();
-        let text = self.column.open_levels(row.as_ref(), &self.settings.effort);
-        self.write_column_text(&text);
+        self.column.reset();
+        self.write_column_text(model_column::EFFORT_PREFIX);
     }
 
     /// Settles the inline column against what the composer now holds, and
@@ -8142,75 +8038,40 @@ impl Shell {
     /// Called from [`Self::moved`], beside the completion menu's reconcile, so
     /// every change to the draft is seen by both.
     fn reconcile_column(&mut self) {
-        let edit = std::mem::take(&mut self.column_edit);
-        // Nothing to settle for a draft that is no `/model` line, was none at
-        // the last look, and finds the column at rest -- which is every
-        // keystroke of an ordinary prompt, so it costs a prefix check and
-        // never a copy of the draft.
-        let shaped = model_column::shaped_line(self.editor.text());
-        if !shaped && self.column_seen.is_empty() && self.column.at_rest() {
+        // Nothing to settle for a draft that is no `/model` line and finds the
+        // column at rest -- which is every keystroke of an ordinary prompt, so
+        // it costs a prefix check and never a copy of the draft.
+        if !model_column::shaped_line(self.editor.text()) && self.column.at_rest() {
             return;
         }
-        let at_end = self.editor.caret_at_end();
-        if self.editor.text() != self.column_seen {
-            // Only a `/model` line is remembered: it is the only text a later
-            // column's edit rule is asked about.
-            let now = if shaped {
-                self.editor.text().to_string()
-            } else {
-                String::new()
-            };
-            let before = std::mem::replace(&mut self.column_seen, now);
-            self.column
-                .edited(&before, self.editor.text(), edit, at_end);
-        }
+        self.column.settle(self.editor.text());
         // Not for an `/effort ` line: its column lists what the catalog
         // already says, as the command does, and asks for nothing.
-        if self.help_menu.is_none()
-            && self.model_menu.is_none()
-            && self.settings_menu.is_none()
+        if !self.composer_searched()
             && self
                 .column
-                .active(self.editor.text(), &self.model)
+                .active(
+                    self.editor.text(),
+                    self.in_use(),
+                    known(self.catalog_known, self.catalog_nudged, &self.catalog),
+                )
                 .is_some_and(|query| !query.effort_command())
         {
             self.want_catalog(CatalogAsk::AWAITED);
         }
     }
 
-    /// Takes `/model`'s menu down and empties its search
-    /// (`closeModelMenu(app, true)`, `app_input_runtime.zig:2334-2344`).
-    fn close_models(&mut self) {
-        if self.model_menu.take().is_none() {
-            return;
-        }
-        // A catalog `C-p` opened gives the draft it borrowed the composer
-        // from back, whatever its search held.
-        if self.give_back_model_draft() {
-            return;
-        }
-        if !self.editor.is_empty() {
-            // Through the one funnel every whole-draft disposal takes, which
-            // re-solves the band for the rows the menu gave back.
-            self.take_draft();
-            self.amended(None);
-            return;
-        }
-        self.refit();
-        self.render.request(Reason::Modal);
-    }
-
-    /// The draft `C-p` lent out, back in the composer in place of whatever
-    /// the flow left there (`restoreModelPickerDraft`,
-    /// `app_input_runtime.zig:2377-2386`), and whether there was one.
+    /// The draft set aside, back in the composer in place of whatever the
+    /// menu left there (`giveBack`, `src/core/input/runtime.zig` v0.0.21), and
+    /// whether there was one.
     ///
     /// Giving it back is no edit of the user's, so a fork's prompt still on
     /// its way or held under the menu is kept through it: an edit in the
     /// menu's search has already dropped it ([`Self::amended`]), and a draft
     /// given back non-empty is the user's text, which
     /// [`Self::settle_fork_prompt`] leaves alone.
-    fn give_back_model_draft(&mut self) -> bool {
-        let Some(lent) = self.model_draft.take() else {
+    fn give_back_draft(&mut self) -> bool {
+        let Some(lent) = self.lent_draft.take() else {
             return false;
         };
         let prompt = self.fork_prompt.take();
@@ -8223,44 +8084,47 @@ impl Shell {
         true
     }
 
-    /// Backs out of the whole `C-p` flow -- the catalog, or the inline
-    /// effort column a choice in it went on into -- and gives the draft back
-    /// (`exitModelPickerShortcutIfActive`, `app_input_runtime.zig:1666-1673`):
-    /// a second `C-p`, a Ctrl-C, a Ctrl-D. `false` when no draft is lent.
+    /// Backs out of the inline column a choice in a menu went on into, and
+    /// gives the draft back (`exitModelPickerShortcutIfActive`,
+    /// `app_input_runtime.zig` v0.0.21): a second `C-p`, a Ctrl-C, a Ctrl-D.
+    /// `false` when no draft is lent to one.
     fn exit_model_shortcut(&mut self) -> bool {
-        if self.model_draft.is_none() {
+        if self.lent_draft.is_none() || self.composer_searched() {
             return false;
         }
-        self.model_menu = None;
         self.column.reset();
-        self.give_back_model_draft();
+        self.give_back_draft();
         self.refit();
         self.render.request(Reason::Modal);
         true
     }
 
-    /// Gives the lent draft back once neither the catalog nor the column has
-    /// the composer -- a model applied, an Escape that put the column away,
-    /// an edit that left the `/model` line (`settleModelPickerDraft`,
-    /// `app_input_runtime.zig:2388-2404`, after every input).
-    fn settle_model_draft(&mut self) {
-        if self.model_draft.is_none()
-            || self.model_menu.is_some()
+    /// Gives the lent draft back once neither a menu nor the column has the
+    /// composer -- a model applied, an Escape that put the column away, an
+    /// edit that left the `/model` line (`settleModelPickerDraft`,
+    /// `app_input_runtime.zig` v0.0.21, after every input).
+    fn settle_lent_draft(&mut self) {
+        if self.lent_draft.is_none()
+            || self.composer_searched()
             || self
                 .column
-                .active(self.editor.text(), &self.model)
+                .active(
+                    self.editor.text(),
+                    self.in_use(),
+                    known(self.catalog_known, self.catalog_nudged, &self.catalog),
+                )
                 .is_some()
         {
             return;
         }
-        self.give_back_model_draft();
+        self.give_back_draft();
     }
 
     /// `C-p` (`app_input_runtime.zig:1197-1210`): the catalog `/model` opens,
     /// with the composer only **lent** to it -- the draft goes into a stash
     /// and comes back verbatim when the flow ends, a model chosen or not,
     /// the effort column a choice goes on into included
-    /// (`openModelPickerShortcut`, `:2356-2375`; [`Self::settle_model_draft`]).
+    /// (`openModelPickerShortcut`, `:2356-2375`; [`Self::settle_lent_draft`]).
     /// A second `C-p` backs out, as does closing a catalog `/model` opened; a surface that owns the
     /// keyboard already makes it nothing (`modelPickerShortcutBlocked`,
     /// `:2406-2418`) -- here, the `/help` catalog, the `/settings` menu
@@ -8270,38 +8134,27 @@ impl Shell {
     /// gives the draft straight back.
     fn model_catalog_shortcut(&mut self) {
         // A second `C-p` backs out of the flow, from the catalog or the column
-        // a choice in it went on into (`app_input_runtime.zig:1199-1201`).
+        // a choice in it went on into.
         if self.exit_model_shortcut() {
             return;
         }
-        if self.model_menu.is_some() {
-            self.close_models();
+        if self.model_menu.is_some() && self.settings_menu.is_none() {
+            self.close_menus();
             return;
         }
-        // Nor over `/fork`'s menu, which owns the keyboard as the picker does
-        // (`modelPickerShortcutBlocked`, `app_input_runtime.zig:1965-1967@481104fd`).
-        if self.help_menu.is_some()
-            || self.settings_menu.is_some()
+        // Nothing over a surface that owns the keyboard
+        // (`modelPickerShortcutBlocked`).
+        if (self.composer_searched() && self.effort_menu.is_none())
             || self.statusline_menu.is_some()
             || self.workspace_menu.is_some()
-            || self.sessions.is_some()
             || self.fork_menu.is_some()
             || self.full.is_open()
         {
             return;
         }
-        // The draft's deltas name offsets into a text that is about to leave
-        // the composer, so the history takes a boundary here as at every
-        // whole-draft replacement ([`Self::take_draft`]).
-        self.edit_history.boundary();
-        self.model_draft = Some(self.editor.lend());
-        self.open_models();
-        if self.model_menu.is_none() {
-            if let Some(lent) = self.model_draft.take() {
-                self.editor.give_back(lent);
-            }
-        }
-        self.edited(None);
+        self.close_menus();
+        self.set_draft_aside();
+        self.open_models_with("");
     }
 
     /// One keystroke to a rule change waiting to be confirmed, read as a
@@ -8463,12 +8316,6 @@ impl Shell {
                 let item = menu.selected();
                 self.set_statusline(item, !self.statusline.get(item), false);
             }
-            StatuslineAction::Close => {
-                self.statusline_menu = None;
-                // The composer's row comes back with the picker's going.
-                self.refit();
-                self.render.request(Reason::Modal);
-            }
         }
     }
 
@@ -8512,22 +8359,14 @@ impl Shell {
                     self.render.request(Reason::Modal);
                 }
             }
-            InfoAction::Close => {
-                self.info_panel = None;
-                // The composer's row comes back with the panel's going.
-                self.refit();
-                self.render.request(Reason::Modal);
-            }
+            InfoAction::Close => self.close_panels(),
         }
         true
     }
 
     /// Opens `panel` in the band in place of the composer, with every other
     /// menu that shares the slot closed and one panel at a time
-    /// (`openInfoPanel`, `app_commands.zig:528-536@481104fd`, which closes the
-    /// skills and model menus, the catalog, the settings menu and the inline
-    /// command menus -- `/effort`'s among them,
-    /// `closeInlineCommandMenusIfPresent`, `:1174-1182`). `/fork`'s menu goes
+    /// (`openInfoPanel`, `app_commands.zig:528-536@481104fd`). `/fork`'s menu goes
     /// too, and one still on its way from the runtime ([`Self::close_fork_menu`]):
     /// upstream's is closed by the edit that typed the command, and a panel
     /// opened over it would leave two surfaces in the slot. Nothing is written
@@ -8540,20 +8379,7 @@ impl Shell {
     /// `/status` fills it ([`Self::status`]), and so does a bare
     /// `/permissions` ([`Self::permissions`]).
     fn open_info_panel(&mut self, panel: info_panel::Panel) {
-        self.picker = None;
-        self.file_picker = None;
-        self.help_menu = None;
-        self.sessions = None;
-        self.model_menu = None;
-        self.provider_picker = None;
-        self.skills_menu = None;
-        self.settings_menu = None;
-        self.statusline_menu = None;
-        self.close_usage();
-        self.workspace_menu = None;
-        self.mcp_menu = None;
-        self.effort_menu = None;
-        self.close_fork_menu();
+        self.close_menus();
         self.info_panel = Some(panel);
         self.refit();
         self.render.request(Reason::Modal);
@@ -8702,85 +8528,40 @@ impl Shell {
         self.render.request(Reason::Modal);
     }
 
-    /// One keystroke, while `/usage`'s dashboard has the focus
-    /// (`routeActiveModalInput` and `routeCompactCommandMenuEscapeAction`,
-    /// `app_input_runtime.zig:1186-1211`, `:2228-2244@481104fd`): Tab, Right,
-    /// Shift-Tab and Left walk the model table's period both ways, wrapping,
-    /// and do nothing on a detail screen; the arrows and Ctrl-J/Ctrl-K move the
-    /// selection, on the detail screen too; Enter opens the selected model's
-    /// details; `r` fetches unless a fetch is in flight; Escape goes back from
-    /// the details, then closes (`:2825-2832`). Everything else is swallowed.
-    fn offer_to_usage(&mut self, event: Input) {
-        if let Some(screen) = self.usage_menu.as_mut() {
-            match event {
-                Input::Text(character) if !character.is_control() => {
-                    let mut query = screen.query().to_string();
-                    query.push(character);
-                    if screen.set_query(&query) {
-                        self.refit();
-                        self.render.request(Reason::Modal);
-                    }
-                    return;
-                }
-                Input::Action(Action::Backspace) => {
-                    let mut query = screen.query().to_string();
-                    if query.pop().is_some() {
-                        if query.is_empty() {
-                            screen.clear_query();
-                        } else {
-                            screen.set_query(&query);
-                        }
-                        self.refit();
-                        self.render.request(Reason::Modal);
-                    }
-                    return;
-                }
-                _ => {}
-            }
-        }
-        let request = match event {
-            Input::Action(action) => UsageAction::of_action(action),
-            Input::Text(character) => UsageAction::of_text(character),
-            Input::PasteByte(_) | Input::Report(_) => None,
+    /// Offers one keystroke to `/usage`'s dashboard, and says whether it was
+    /// taken (`app_input_runtime.zig` v0.0.21): Tab and Shift-Tab walk the
+    /// model table's period, wrapping, and so do Right and Left while nothing
+    /// is typed; the arrows and Ctrl-J/Ctrl-K move the selection, on the
+    /// detail screen too; Enter opens the selected model's details, and never
+    /// sends the search. Everything else goes on to the composer, whose text
+    /// is the search; Ctrl-R fetches ([`Self::handle_key_report`]).
+    fn offer_to_usage(&mut self, event: &Input) -> bool {
+        let Input::Action(action) = event else {
+            return false;
         };
-        let Some(request) = request else {
-            return;
-        };
+        let typed = !self.editor.is_empty();
         let Some(screen) = self.usage_menu.as_mut() else {
-            return;
+            return false;
+        };
+        let Some(request) = UsageAction::of_action(*action, typed) else {
+            return false;
         };
         let visible = screen.visible_models(self.geometry.panel);
         let changed = match request {
             // Never fetches (`refreshUsageMenu`, `app_commands.zig:833-836`).
             UsageAction::Next => screen.set_period(screen.period().next()),
             UsageAction::Previous => screen.set_period(screen.period().previous()),
-            UsageAction::Move(down) => {
-                if screen.move_model(down, visible) {
-                    self.render.request(Reason::Modal);
-                }
-                return;
-            }
+            UsageAction::Move(down) => screen.move_model(down, visible),
+            UsageAction::Page(down) => (0..layout::input_row_limit(self.geometry.rows))
+                .fold(false, |moved, _| screen.move_model(down, visible) || moved),
             UsageAction::Detail => screen.open_detail(),
-            UsageAction::Close => {
-                if !screen.close_detail() {
-                    self.close_usage();
-                }
-                true
-            }
-            // `reloadUsageMenu` (`app_commands.zig:839-844`): fetches unless a
-            // fetch is in flight, then draws what is there now.
-            UsageAction::Reload => {
-                self.usage.refresh();
-                self.install_usage_snapshot();
-                return;
-            }
         };
         if changed {
-            // Another screen, or another period's list, is another height;
-            // and the composer's row comes back with the dashboard's going.
+            // Another screen, or another period's list, is another height.
             self.refit();
             self.render.request(Reason::Modal);
         }
+        true
     }
 
     /// One keystroke, while the `/workspace` picker has the focus.
@@ -8821,11 +8602,6 @@ impl Shell {
                 self.workspace_menu = None;
                 self.edit_history.boundary();
                 self.edited(None);
-                self.refit();
-                self.render.request(Reason::Modal);
-            }
-            WorkspaceAction::Close => {
-                self.workspace_menu = None;
                 self.refit();
                 self.render.request(Reason::Modal);
             }
@@ -8873,7 +8649,6 @@ impl Shell {
                 Action::Up | Action::ControlK | Action::PageUp => Key::Up,
                 Action::Down | Action::ControlJ | Action::PageDown => Key::Down,
                 Action::Submit => Key::Enter,
-                Action::Escape => Key::Escape,
                 Action::Backspace if confirming => Key::Escape,
                 Action::Left => {
                     if screen == Screen::List {
@@ -8895,13 +8670,6 @@ impl Shell {
                     } else {
                         Key::Enter
                     }
-                }
-                Action::Cancel => {
-                    self.mcp_menu = None;
-                    self.clear_composer();
-                    self.refit();
-                    self.render.request(Reason::Modal);
-                    return true;
                 }
                 Action::ControlP => return true,
                 _ => return false,
@@ -8942,10 +8710,7 @@ impl Shell {
         let was = menu.screen();
         match menu.press(key) {
             Effect::None => {}
-            Effect::Close => {
-                self.mcp_menu = None;
-                self.clear_composer();
-            }
+            Effect::Close => self.close_menus(),
             Effect::Run(run) => {
                 menu.read_soon();
                 let job = match run {
@@ -9721,81 +9486,47 @@ impl Shell {
     /// no path that changes the draft without coming through here, and none
     /// that changes the menu without the draft having changed.
     fn reconcile_picker(&mut self) {
-        // **While `/mcp`'s menu is up the draft is its filter** -- the list's,
-        // or the open server's tools' -- and no completion menu opens for it
-        // (`syncMcpHostMenu`, `vercel-labs/fx@481104fd
-        // src/core/app/app_input_runtime.zig:2487-2490`).
-        if let Some(menu) = self.mcp_menu.as_mut() {
-            menu.set_filter(self.editor.text());
-            self.picker = None;
-            self.file_picker = None;
-            self.provider_picker = None;
-            self.mcp_args = None;
-            self.skills_menu = None;
-            return;
-        }
         // The skills menu reads the draft again (`syncSkillsMenu`,
         // `app_input_runtime.zig:2940-2958`): a `$` word it followed that is
-        // gone ends it, and `/skills`' search is the whole draft -- no
-        // completion menu opens for it, as none does for the catalog's.
+        // gone ends it.
         if let Some(menu) = self.skills_menu.as_mut() {
             if !menu.sync(self.editor.text()) {
                 self.skills_menu = None;
-            } else if !menu.origin().is_mention() {
-                self.picker = None;
-                self.file_picker = None;
-                self.provider_picker = None;
-                self.mcp_args = None;
-                return;
             }
         }
-        // **While the catalog is up the draft is its search, not a command
-        // being typed**, so no completion menu opens for it -- `/version`
-        // typed into the catalog narrows the catalog to one row
-        // (`app_input_runtime.zig:2935-2938`, `syncHelpMenu`) -- and the
-        // dismissal is left exactly as it was for when the catalog closes.
-        if let Some(menu) = self.help_menu.as_mut() {
-            menu.set_query(self.editor.text());
-            self.picker = None;
-            self.file_picker = None;
-            self.provider_picker = None;
-            self.mcp_args = None;
-            return;
-        }
-        // The same for the settings menu (`syncSettingsMenu`,
-        // `app_input_runtime.zig:2930-2933`): `sou` typed into it is a search.
-        if let Some(menu) = self.settings_menu.as_mut() {
-            menu.set_query(self.editor.text());
-            // And the Model row's list, which searches the same text from its
-            // first edit on (`syncCatalogMenus`, `app_input_runtime.zig:2922-2928`).
-            if let Some(list) = self.model_menu.as_mut() {
-                list.set_query(self.editor.text());
+        // **While a menu searches with the composer the text is its search,
+        // not a command being typed**, so no completion opens for it --
+        // `/version` typed into the catalog narrows it to one row -- and the
+        // dismissal is left as it was for when the menu closes
+        // (`syncCatalogMenus`, `app_input_runtime.zig` v0.0.21).
+        if self.composer_searched() {
+            let text = self.editor.text();
+            if let Some(menu) = self.mcp_menu.as_mut() {
+                menu.set_filter(text);
+            }
+            if let Some(menu) = self.help_menu.as_mut() {
+                menu.set_query(text);
+            }
+            if let Some(menu) = self.settings_menu.as_mut() {
+                menu.set_query(text);
+            }
+            // `/model`'s, and the settings menu's Model row's.
+            if let Some(menu) = self.model_menu.as_mut() {
+                menu.set_query(text);
+            }
+            if let Some(sessions) = self.sessions.as_mut() {
+                sessions.set_query(text);
+            }
+            if let Some(menu) = self.effort_menu.as_mut() {
+                menu.set_query(text);
+            }
+            if let Some(screen) = self.usage_menu.as_mut() {
+                screen.set_query(text);
             }
             self.picker = None;
             self.file_picker = None;
             self.provider_picker = None;
             self.mcp_args = None;
-            return;
-        }
-        // The same for `/model`'s menu (`syncModelMenu`,
-        // `app_input_runtime.zig:2961-2965`): `gro` typed into it is a search
-        // -- and so is `/provider ll`, which opens no column under it.
-        if let Some(menu) = self.model_menu.as_mut() {
-            menu.set_query(self.editor.text());
-            self.picker = None;
-            self.provider_picker = None;
-            self.mcp_args = None;
-            self.file_picker = None;
-            return;
-        }
-        // The same for the session picker: the draft is the session search,
-        // and `/provider ll` typed into it opens no column under it.
-        if let Some(sessions) = self.sessions.as_mut() {
-            sessions.set_query(self.editor.text());
-            self.picker = None;
-            self.provider_picker = None;
-            self.mcp_args = None;
-            self.file_picker = None;
             return;
         }
         // The `/provider` column next: a draft that is its argument is its
@@ -10044,7 +9775,7 @@ impl Shell {
                     Action::PageDown => page,
                     _ => 1,
                 };
-                if args.step_by(delta) {
+                if args.step_by(delta, self.geometry.panel) {
                     self.render.request(Reason::Modal);
                 }
                 true
@@ -11155,8 +10886,7 @@ impl Shell {
         // Anything that is not the answer ends the answer's block. A notice
         // ends only the rows already written: the line the presenter is still
         // holding goes on under it ([`Self::write_notice`]). Operational text
-        // ends nothing: it is the answer's prose, and the held line follows it
-        // in the same block.
+        // ends nothing: it is the answer's prose.
         if !matches!(mark, Mark::Notice(_) | Mark::Operational(_)) {
             self.close_answer();
         }
@@ -11177,6 +10907,10 @@ impl Shell {
             }
             Mark::Amendment(text) => self.write_card(&text, &BadgeLinks::new(), &SkillRuns::new()),
             Mark::Operational(text) => {
+                self.finish_markdown();
+                if self.answer.open && self.answer.held == 0 {
+                    self.write_prose("\n");
+                }
                 self.full.presented(&markdown::Event::Text(text.clone()));
                 self.write_prose(&full_transcript::drawn_wider_named(&text));
             }
@@ -13294,6 +13028,7 @@ impl Shell {
             || self.offer_to_catalog(event)
             || self.offer_to_models(event)
             || self.offer_to_effort(event)
+            || self.offer_to_usage(event)
             || self.offer_to_skills(event)
             || self.offer_to_column(event)
             || self.offer_to_files(event)
@@ -13390,7 +13125,7 @@ impl Shell {
             // After every input, the one before this included: a `C-p` flow
             // that ended gives its draft back before the next key lands
             // (`settleModelPickerDraft`, `app_input_runtime.zig:617`).
-            self.settle_model_draft();
+            self.settle_lent_draft();
             // And a landed fork's prompt held while a search had the composer.
             self.settle_fork_prompt();
             // **Before the focus, and that is the point of putting it here.**
@@ -13420,14 +13155,8 @@ impl Shell {
                 | Input::Report(_) => false,
                 Input::Action(Action::Escape) => {
                     self.ask.is_some()
-                        || self.info_panel.is_some()
-                        || self.mcp_menu.is_some()
                         || self.asking()
-                        || self.help_menu.is_some()
-                        || self.settings_menu.is_some()
-                        || self.fork_menu.is_some()
                         || self.fork_asked
-                        || self.effort_menu.is_some()
                         || self.picker.is_some()
                         || self.full.is_open()
                         || self.ghost_dismissible()
@@ -13499,12 +13228,27 @@ impl Shell {
                 self.open_full_transcript();
                 continue;
             }
+            if matches!(event, Input::Action(action) if self.leave_menu(action)) {
+                continue;
+            }
             // Every spelling the decoder keeps apart means something apart
             // only to those three; to every surface below they are the keys
             // they always were -- but a held Up or Down, which the compact
             // menus below read as nothing, as fx's do (`else => return`,
             // `app_input_runtime.zig:2259-2263@481104fd`).
             let event = folded(event);
+            // A panel hides the composer, so a paste there would be a draft
+            // nobody sees (`dropCompactMenuPaste`, `input_paste_runtime.zig`
+            // v0.0.21).
+            if matches!(event, Input::Action(Action::PasteEnd))
+                && (self.statusline_menu.is_some()
+                    || self.info_panel.is_some()
+                    || self.workspace_menu.is_some())
+            {
+                self.paste.discard();
+                self.note(notice::Notice::neutral("", PASTE_OVER_A_PANEL));
+                continue;
+            }
             // The `/statusline` picker has the focus whenever no question
             // does: everything is its, and what it does not bind it swallows
             // -- a letter, a Ctrl-C, a Ctrl-D -- as upstream's compact menus
@@ -13514,14 +13258,8 @@ impl Shell {
                 self.offer_to_statusline(event);
                 continue;
             }
-            // The read-only panel the same way -- except that a paste is no
-            // key of its, and goes on to the composer hidden behind it.
+            // The read-only panel the same way.
             if self.info_panel.is_some() && self.offer_to_info_panel(&event) {
-                continue;
-            }
-            // `/usage`'s dashboard, the same way.
-            if self.usage_menu.is_some() {
-                self.offer_to_usage(event);
                 continue;
             }
             // The `/workspace` picker the same way.
@@ -13571,7 +13309,7 @@ impl Shell {
                 Input::Report(_) => {}
             }
         }
-        self.settle_model_draft();
+        self.settle_lent_draft();
         self.settle_fork_prompt();
     }
 
@@ -13599,15 +13337,7 @@ impl Shell {
             .map_or(self.editor.caret(), |range| range.start);
         let mention = character == '$'
             && !file_picker::contains_position(self.editor.text().as_bytes(), at)
-            && self.mcp_menu.is_none()
-            && self.help_menu.is_none()
-            && self.model_menu.is_none()
-            && self.settings_menu.is_none()
-            && self.sessions.is_none()
-            && !self
-                .skills_menu
-                .as_ref()
-                .is_some_and(|menu| !menu.origin().is_mention());
+            && !self.composer_searched();
         // The space a file completion just added, typed again: it is the same
         // space, so the draft keeps one (`tests/e2e/tui-file-picker.test.ts:2005`).
         if character == ' ' {
@@ -13647,7 +13377,6 @@ impl Shell {
             return;
         }
         if let Some(delta) = self.editor.insert(typed) {
-            self.column_edit = ColumnEdit::Typed;
             // Opened once the `$` is in, so the edit's own reconcile reads it.
             if mention {
                 // A new episode: a dismissed ghost is forgotten
@@ -13732,7 +13461,7 @@ impl Shell {
         // `/model`'s search is typed in the composer, and an image attached
         // there would outlive the query, so a path pasted into it is the words
         // it is (`modelPickerBorrowsComposer`, `input_paste_runtime.zig:355-364`, `:370-377`).
-        let borrowed = self.model_draft.is_some() || self.model_menu.is_some();
+        let borrowed = self.composer_borrowed();
         let after_space = self.editor.after_own_space();
         let pasted = self.paste.finish_with(
             self.editor.text().len(),
@@ -13842,11 +13571,6 @@ impl Shell {
             | Action::ControlK
             | Action::KillToStart => {
                 let delta = self.editor.apply(action, self.text_cols());
-                // The one deletion a later column survives
-                // (`shouldPreserveModelPickerBackspace`).
-                if action == Action::Backspace {
-                    self.column_edit = ColumnEdit::Backspace;
-                }
                 self.amended(delta);
             }
             // A page of composer rows, as far as the draft goes and no
@@ -13959,13 +13683,8 @@ impl Shell {
             }
             // **The one editing action that adds text**, so it goes the way a
             // typed character goes rather than the way the moves and the
-            // deletes do: through the budget. `C-j` is fx's `insert_newline`
-            // ([`Self::composer_newline`]): the same line break through the
-            // same budget, except that it adds nothing while `/skills`',
-            // `/model`'s or the session menu is up, and puts the catalog's
-            // and the settings menu's marks back after it.
-            Action::InsertNewline => self.type_character('\n'),
-            Action::ControlJ => self.composer_newline(),
+            // deletes do: through the budget.
+            Action::InsertNewline | Action::ControlJ => self.composer_newline(),
             // A backslash right before the caret is a line that goes on, not a
             // line to send (`app_input_runtime.zig:1612`): the Return turns it
             // into the line break, as one edit.
@@ -13980,9 +13699,7 @@ impl Shell {
             // While `C-p` has the composer lent to the catalog, the first
             // Ctrl-C backs out of that and gives the draft back
             // (`exitModelPickerShortcutIfActive`, `app_input_runtime.zig:1666-1676`).
-            Action::Cancel if self.model_draft.is_some() => {
-                self.exit_model_shortcut();
-            }
+            Action::Cancel if self.exit_model_shortcut() => {}
             Action::Cancel => self.interrupt(now),
             // A lone Escape does nothing here; the second one inside its window
             // clears the composer at an idle prompt and stops the turn over
@@ -14061,9 +13778,7 @@ impl Shell {
             // While `C-p` has the composer lent, Ctrl-D backs out of that
             // rather than leaving from the empty composer the flow is using
             // (`handleSemanticCtrlD`, `app_input_runtime.zig:1745-1746`).
-            Action::Eof if self.model_draft.is_some() => {
-                self.exit_model_shortcut();
-            }
+            Action::Eof if self.exit_model_shortcut() => {}
             Action::Eof => {
                 if self.editor.is_empty() {
                     if !self.activity.working() {
@@ -14147,9 +13862,9 @@ impl Shell {
             // own order: the menus that cycle a category or a scope take it,
             // and otherwise it is the permission mode
             // (`.toggle_permission_mode`, `app_input_runtime.zig:1048-1057@481104fd`).
-            // `/effort`'s menu does not bind it, there or here: the mode
-            // cycles with the menu up, and the menu stays
-            // (`p5-effort-fork-effort-backtab`).
+            // A menu that searches with the composer keeps both Tabs, whether
+            // or not it has tabs to change (`tabComposerMenu` v0.0.21).
+            Action::Tab | Action::BackTab if self.composer_searched() => {}
             Action::BackTab => self.cycle_mode(),
             // The full transcript (`input_full_transcript_runtime.zig:83-99`).
             Action::ToggleTranscript => self.open_full_transcript(),
@@ -14158,8 +13873,7 @@ impl Shell {
             // skips it while its model picker borrows the composer
             // (`app_input_runtime.zig:1561-1567`).
             Action::PasteImage => {
-                if self.model_menu.is_none() && self.help_menu.is_none() && self.sessions.is_none()
-                {
+                if !self.composer_borrowed() {
                     self.paste_image();
                 }
             }
@@ -14660,7 +14374,8 @@ impl Shell {
                     self.gestures.submitted();
                     self.request_change(change);
                 }
-                _ => self.write_notice(&notice::Notice::error("", MODEL_USAGE)),
+                Some(Err(why)) => self.write_notice(&notice::Notice::error("", why)),
+                None => {}
             },
             Submitted::Command {
                 command: interactive::Slash::Goal,
@@ -15284,11 +14999,16 @@ impl Shell {
 
     /// Whatever the presenter is still holding, and the answer's block closed.
     fn close_answer(&mut self) {
+        self.finish_markdown();
+        self.close_prose();
+    }
+
+    /// Whatever the presenter is still holding, written.
+    fn finish_markdown(&mut self) {
         for event in self.markdown.finish() {
             self.present(event);
         }
         self.markdown.reset();
-        self.close_prose();
     }
 
     /// `/goal`, and whether it was taken: one that was refused has said why,
@@ -15651,16 +15371,8 @@ impl CommandHandlers for Shell {
     /// it is in the band. The line-oriented shell keeps its page
     /// ([`crate::interactive::help_text`]); it has no band to put a catalog in.
     fn help(&mut self) {
-        // The completion menu goes first: the two share the slot, and the
-        // catalog is what the user asked for. So does the session picker.
-        self.picker = None;
-        self.file_picker = None;
-        self.sessions = None;
-        self.close_fork_menu();
-        self.effort_menu = None;
-        self.help_menu = Some(HelpMenu::open(self.editor.text()));
-        // [`Self::run_command`] re-solved the band before routing here, for
-        // a band with no catalog in it.
+        self.open_search();
+        self.help_menu = Some(HelpMenu::open(""));
         self.refit();
         self.render.request(Reason::Modal);
     }
@@ -15699,17 +15411,9 @@ impl CommandHandlers for Shell {
             self.refused(rejected);
             return;
         }
-        // Everything that shares the slot goes: the picker is what the user
-        // asked for.
-        self.picker = None;
-        self.help_menu = None;
-        self.model_menu = None;
-        self.effort_menu = None;
-        self.provider_picker = None;
-        self.file_picker = None;
-        self.close_fork_menu();
+        self.open_search();
         self.sessions = Some(SessionPicker::open(
-            self.editor.text(),
+            "",
             session_picker::page_for(self.geometry.rows),
         ));
         // No store to list: the picker says `Unable to load sessions.` when
@@ -15842,25 +15546,8 @@ impl CommandHandlers for Shell {
     /// usage cache holds is drawn at once, and a fetch starts when the floor
     /// allows. Nothing is written to the document.
     fn usage(&mut self) {
-        self.picker = None;
-        self.help_menu = None;
-        self.sessions = None;
-        self.model_menu = None;
-        self.effort_menu = None;
-        self.provider_picker = None;
-        self.statusline_menu = None;
-        self.workspace_menu = None;
-        self.info_panel = None;
-        // `/mcp`'s menu, as `/mcp` closes this screen ([`Self::mcp`]): one
-        // surface in the slot. Not reached by a typed line -- the menu takes
-        // Enter, and its filter is the composer -- so this holds the rule for
-        // any other way the handler is reached.
-        self.mcp_menu = None;
-        self.close_fork_menu();
-        self.close_usage();
+        self.open_search();
         self.open_usage_runtime();
-        // [`Self::run_command`] re-solved the band before routing here, for a
-        // band with a composer in it.
         self.install_usage_snapshot();
     }
 
@@ -15980,14 +15667,7 @@ impl CommandHandlers for Shell {
                 Managed::Confirm(confirmation) => {
                     // The slot's other occupants close, as a question's
                     // arrival closes them: one thing at a time has the focus.
-                    self.picker = None;
-                    self.help_menu = None;
-                    self.statusline_menu = None;
-                    self.settings_menu = None;
-                    self.close_usage();
-                    self.info_panel = None;
-                    self.close_fork_menu();
-                    self.effort_menu = None;
+                    self.close_menus();
                     self.rule_confirm = Some(RuleConfirm::new(confirmation));
                     self.refit();
                     self.render.request(Reason::Modal);
@@ -16050,13 +15730,7 @@ impl CommandHandlers for Shell {
     /// upstream's usage line as an error with no topic.
     fn statusline(&mut self, argument: &str) {
         if argument.is_empty() {
-            self.picker = None;
-            self.file_picker = None;
-            self.help_menu = None;
-            self.workspace_menu = None;
-            self.info_panel = None;
-            self.close_fork_menu();
-            self.effort_menu = None;
+            self.close_menus();
             self.statusline_menu = Some(statusline::Menu::open());
             // [`Self::run_command`] re-solved the band before routing here,
             // for a band with a composer in it.
@@ -16126,18 +15800,7 @@ impl CommandHandlers for Shell {
             if argument.is_empty() {
                 // Every menu that shares the slot goes, as upstream's
                 // command closes them (`app_commands.zig:2141-2146`).
-                self.picker = None;
-                self.file_picker = None;
-                self.help_menu = None;
-                self.sessions = None;
-                self.model_menu = None;
-                self.effort_menu = None;
-                self.provider_picker = None;
-                self.statusline_menu = None;
-                self.close_usage();
-                self.settings_menu = None;
-                self.info_panel = None;
-                self.close_fork_menu();
+                self.close_menus();
                 self.workspace_menu = Some(workspace_menu::Menu::open());
                 self.refit();
                 self.render.request(Reason::Modal);
@@ -16170,19 +15833,7 @@ impl CommandHandlers for Shell {
     fn mcp(&mut self, argument: &str) {
         let argument = argument.trim_matches([' ', '\t']);
         if argument.is_empty() {
-            self.picker = None;
-            self.file_picker = None;
-            self.help_menu = None;
-            self.sessions = None;
-            self.model_menu = None;
-            self.effort_menu = None;
-            self.provider_picker = None;
-            self.statusline_menu = None;
-            self.close_usage();
-            self.settings_menu = None;
-            self.workspace_menu = None;
-            self.info_panel = None;
-            self.close_fork_menu();
+            self.open_search();
             // A change made outside the session shows as the menu reads again.
             self.work.mcp().submit(crate::mcp::runtime::Job::Refresh);
             let (rows, notes) = super::mcp_menu::rows_of(self.work.mcp());
@@ -16246,19 +15897,8 @@ impl CommandHandlers for Shell {
             self.write_notice(&notice::Notice::error("", interactive::SETTINGS_USAGE));
             return;
         }
-        self.picker = None;
-        self.help_menu = None;
-        self.sessions = None;
-        self.model_menu = None;
-        self.effort_menu = None;
-        self.statusline_menu = None;
-        self.close_usage();
-        self.provider_picker = None;
-        self.file_picker = None;
-        self.workspace_menu = None;
-        self.info_panel = None;
-        self.close_fork_menu();
-        self.settings_menu = Some(SettingsMenu::open(self.editor.text()));
+        self.open_search();
+        self.settings_menu = Some(SettingsMenu::open(""));
         // The effort and speed rows are the catalog's answer for the model in
         // force, which upstream's menu reads from a cache filled at launch
         // (`settingsCatalogSnapshot`'s `resolvedModelCapabilities`,
@@ -16268,8 +15908,6 @@ impl CommandHandlers for Shell {
         // has made ([`CatalogAsk::TOLD`]): the rows show their choices once it
         // lands ([`UiEvent::CatalogLoaded`] re-solves the band).
         self.want_catalog(CatalogAsk::TOLD);
-        // [`Self::run_command`] re-solved the band before routing here, for a
-        // band with no menu in it.
         self.refit();
         self.render.request(Reason::Modal);
     }
@@ -16680,27 +16318,8 @@ impl Shell {
             return;
         };
         if argument.is_empty() {
-            self.picker = None;
-            self.file_picker = None;
-            self.help_menu = None;
-            self.sessions = None;
-            self.model_menu = None;
-            self.skills_menu = None;
-            self.settings_menu = None;
-            self.provider_picker = None;
-            self.statusline_menu = None;
-            self.close_usage();
-            self.workspace_menu = None;
-            // Upstream's bare `/effort` closes the inline command menus, the
-            // info panel among them (`closeInlineCommandMenusIfPresent`,
-            // `app_commands.zig:579`, `:1174-1182@481104fd`); and `/fork`'s
-            // menu, open or on its way, goes as it does under the panel
-            // ([`Self::close_fork_menu`]).
-            self.info_panel = None;
-            self.close_fork_menu();
+            self.open_search();
             self.effort_menu = Some(menu);
-            // [`Self::run_command`] re-solved the band before routing here,
-            // for a band with no menu in it.
             self.refit();
             self.render.request(Reason::Modal);
             return;
@@ -16723,8 +16342,8 @@ impl Shell {
 
     /// Opens `/model`'s menu over the rows in hand, or asks for them.
     fn open_models(&mut self) {
-        let query = self.editor.text().to_string();
-        self.open_models_with(&query);
+        self.open_search();
+        self.open_models_with("");
     }
 
     /// The same, searching for `query` rather than for the draft.
@@ -16735,11 +16354,6 @@ impl Shell {
     /// 1897-1902@481104fd`; `refreshMenuLocked`, `model_cache_runtime.zig:
     /// 1039-1054`).
     fn open_models_with(&mut self, query: &str) {
-        // The completion menu shares the slot, and the menu is what the user
-        // asked for.
-        self.picker = None;
-        self.file_picker = None;
-        self.effort_menu = None;
         let menu = match self.catalog_known {
             // The rows in hand, listed at once; the runtime is asked to read
             // them again, which it does five seconds after the last read
@@ -16791,7 +16405,6 @@ impl Shell {
                 ModelMenu::loading(query)
             }
         };
-        self.close_fork_menu();
         self.model_menu = Some(menu);
         self.refit();
         self.render.request(Reason::Modal);
@@ -16921,17 +16534,18 @@ impl Shell {
         if !(self.render.owed() || ticked) || !matches!(self.slot(), Some(Slot::Column)) {
             return;
         }
-        let Some(query) = self.column.active(self.editor.text(), &self.model) else {
+        let Some(query) = self.column.active(
+            self.editor.text(),
+            self.in_use(),
+            known(self.catalog_known, self.catalog_nudged, &self.catalog),
+        ) else {
             return;
         };
         if query.stage != model_column::Stage::Model {
             return;
         }
-        // Behind a failure the column goes on saying `unable to load models`
-        // while the read is on its way, as upstream's does: a retry leaves
-        // the cache's state `.failed` (`model_cache_runtime.zig:633-634`),
-        // and its column reads that state (`app_render_runtime.zig:752-753`,
-        // `picker_presentation.zig:914-921`).
+        // Behind a failure the column says `loading models...` while the read
+        // is on its way ([`known`]).
         let _ = self.note_catalog_activity(now);
     }
 
@@ -17080,6 +16694,15 @@ impl Shell {
         let after = match command {
             SpeedCommand::Fast => self.settings.after_fast(entry.as_ref()),
             SpeedCommand::Ultra(on) => self.settings.after_ultrafast(on, entry.as_ref()),
+            // A model known to have none says so, while nothing is requested
+            // (`writeUltrafastStatus`, `session_commands.zig` v0.0.21).
+            SpeedCommand::Status
+                if !self.settings.ultrafast
+                    && entry.as_ref().is_some_and(|entry| !entry.facts.ultrafast) =>
+            {
+                self.announce(notice::Notice::neutral("ultrafast", NO_ULTRA_MODE));
+                return;
+            }
             SpeedCommand::Status => {
                 let asked = if self.settings.ultrafast {
                     "requested: on"
@@ -17097,7 +16720,7 @@ impl Shell {
             match command {
                 SpeedCommand::Fast => self.note(notice::Notice::neutral("fast", NO_FAST_MODE)),
                 SpeedCommand::Ultra(_) | SpeedCommand::Status => {
-                    self.announce(notice::Notice::warning("ultrafast", NO_ULTRA_MODE));
+                    self.announce(notice::Notice::neutral("ultrafast", NO_ULTRA_MODE));
                 }
             }
             return;
@@ -17194,33 +16817,50 @@ impl Shell {
     /// `normal`: both switches off. A model with no row in hand has no levels
     /// and no speeds to choose from, as upstream's generic capabilities have
     /// none (`capabilitiesForModel`). What is refused is refused with
-    /// upstream's usage line and the composer kept.
-    fn explicit_model(&self, argument: &str) -> Option<Result<ModelChange, ()>> {
+    /// upstream's usage line, or with why the level is not the model's
+    /// (`chosenEffortRejection`), and the composer kept.
+    ///
+    /// **With no catalog in hand the level stands as typed** (`effortVerdict`
+    /// v0.0.21): nothing names the model's levels, so nothing here can refuse
+    /// one, and the provider answers.
+    fn explicit_model(&self, argument: &str) -> Option<Result<ModelChange, String>> {
+        let usage = || Some(Err(MODEL_USAGE.to_string()));
         let tokens: Vec<&str> = argument.split_whitespace().collect();
         // `parseExplicitModelSelection`'s order: a fifth word is refused
         // before anything is read, fewer than two is not this form, and a
         // second word that is no effort makes it the router form's.
         if tokens.len() > 4 {
-            return Some(Err(()));
+            return usage();
         }
         if tokens.len() < 2 {
             return None;
         }
         let effort = Effort::parse(tokens[1])?;
         if tokens.len() == 4 {
-            return Some(Err(()));
+            return usage();
         }
         let model = tokens[0];
         if model_id_problem(model).is_some() {
-            return Some(Err(()));
+            return usage();
         }
-        let entry = known(self.catalog_known, &self.catalog).entry(model);
+        let entry = known(self.catalog_known, self.catalog_nudged, &self.catalog).entry(model);
+        let read = self.catalog_known == CatalogKnown::Loaded;
         let supported = match &entry {
             Some(entry) => effort.supported_by(entry),
-            None => effort.is_default(),
+            None => effort.is_default() || !read,
         };
         if !supported {
-            return Some(Err(()));
+            let levels = entry.map_or(&[][..], |entry| entry.efforts.as_slice());
+            return Some(Err(if levels.is_empty() {
+                "Reasoning effort is unavailable for the active model".to_string()
+            } else {
+                format!(
+                    "Reasoning effort \"{}\" is not available for model \"{}\" (available: {})",
+                    effort.label(),
+                    effort_menu::one_line(model),
+                    super::bridge::inert(&levels.join(", ")),
+                )
+            }));
         }
         // The third word (`parseExplicitModelSelection`,
         // `validateExplicitModelSelection`): one of the three, and one the row
@@ -17229,22 +16869,25 @@ impl Shell {
             None => Speed::Normal,
             Some(word) => {
                 let Some(speed) = Speed::parse(word) else {
-                    return Some(Err(()));
+                    return usage();
                 };
                 let offered = entry.as_ref().is_some_and(|entry| {
                     Speed::chosen_for(entry) && Speed::options(entry).contains(&speed)
                 });
                 if !offered {
-                    return Some(Err(()));
+                    return usage();
                 }
                 speed
             }
         };
         // `selectModelFromPicker`: the effort goes with a model that lists
-        // levels, and a model with none leaves the session's as it is.
-        let effort = entry
-            .filter(|entry| !Effort::options(entry).is_empty())
-            .map(|_| effort);
+        // levels, or whose levels nothing has named yet, and a model with none
+        // leaves the session's as it is.
+        let effort = match entry {
+            Some(entry) => !Effort::options(entry).is_empty(),
+            None => !read,
+        }
+        .then_some(effort);
         Some(Ok(ModelChange {
             name: model.to_string(),
             effort,
@@ -17937,9 +17580,9 @@ impl Shell {
     /// a rule that ended the walk on every keystroke would make that
     /// impossible.
     fn amended(&mut self, delta: Option<Delta>) {
-        // `/effort`'s and `/fork`'s menus read nothing from the composer, so
-        // an edit closes them -- and a `/fork` on its way, before its menu
-        // opens -- and the edit stands ([`Self::dismiss_for_edit`]).
+        // `/fork`'s menu reads nothing from the composer, so an edit closes
+        // it -- and one on its way, before it opens -- and the edit stands
+        // ([`Self::dismiss_for_edit`]).
         self.dismiss_for_edit();
         // An edit went through: the next refusal is a new run, and is said.
         self.over_limit = false;
@@ -17953,22 +17596,21 @@ impl Shell {
         self.edited(delta);
     }
 
-    /// Closes the menus that read no query from the composer -- `/effort`'s,
-    /// and `/fork`'s with a `/fork` still on its way ([`Self::close_fork_menu`])
-    /// -- as the keys upstream counts as edits do, whether or not they change
+    /// Closes the menu that reads no query from the composer -- `/fork`'s, with
+    /// a `/fork` still on its way ([`Self::close_fork_menu`]) -- as the keys
+    /// upstream counts as edits do, whether or not they change
     /// the text: typing, a paste, an undo or a redo, a select-all, among
     /// others (`dismissActiveMenusForComposerEdit`,
     /// `app_input_runtime.zig:1984-1990@481104fd`, called at `:333`,
     /// `:380`, `:387` and with each deletion and insertion). `true` when one
     /// was up; the band is re-solved for the rows it gave back.
     fn dismiss_for_edit(&mut self) -> bool {
-        let effort = self.effort_menu.take().is_some();
         let fork = self.close_fork_menu();
-        if effort || fork {
+        if fork {
             self.refit();
             self.render.request(Reason::Modal);
         }
-        effort || fork
+        fork
     }
 
     /// Closes `/fork`'s menu, and drops a `/fork` still waiting for the
@@ -18035,7 +17677,7 @@ impl Shell {
     fn own_draft(&self) -> (Holder, &str) {
         if let Some(entry) = self.history.set_aside() {
             (Holder::SetAside, entry.text())
-        } else if let Some(lent) = &self.model_draft {
+        } else if let Some(lent) = &self.lent_draft {
             (Holder::Lent, lent.text())
         } else if let Some(prompt) = self.not_sent_prompt().filter(|_| self.editor.is_empty()) {
             (Holder::NotSent, prompt.text())
@@ -18048,11 +17690,7 @@ impl Shell {
 
     /// That text as its file keeps it ([`kept_text`]).
     fn own_draft_kept(&self) -> String {
-        match (
-            self.own_draft(),
-            self.history.set_aside(),
-            &self.model_draft,
-        ) {
+        match (self.own_draft(), self.history.set_aside(), &self.lent_draft) {
             ((Holder::SetAside, text), Some(entry), _) => {
                 kept_text(text, &Entities::recalled(entry.entities()))
             }
@@ -18261,7 +17899,6 @@ impl Shell {
                 workspace_menu::Menu::height(rows, self.workspace_access.entries())
             }
             Some(Slot::Rule(confirm)) => confirm.height(cols, rows),
-            Some(Slot::Usage(screen)) => screen.height(rows),
             Some(Slot::Info(panel)) => panel.height(rows, cols),
             Some(Slot::Menu(_))
             | Some(Slot::Catalog(_))
@@ -18271,6 +17908,7 @@ impl Shell {
             | Some(Slot::Fork(_))
             | Some(Slot::Models(_))
             | Some(Slot::Effort(_))
+            | Some(Slot::Usage(_))
             | Some(Slot::Skills(_))
             | Some(Slot::Provider(_))
             | Some(Slot::McpArgs(_))
@@ -18296,6 +17934,7 @@ impl Shell {
             Some(Slot::Fork(menu)) => menu.height(cols, rows, input_rows.saturating_sub(1)),
             Some(Slot::Models(menu)) => menu.height(rows, input_rows.saturating_sub(1)),
             Some(Slot::Effort(menu)) => menu.height(rows, input_rows.saturating_sub(1)),
+            Some(Slot::Usage(screen)) => screen.height(rows, input_rows.saturating_sub(1)),
             Some(Slot::Skills(menu)) => menu.height(rows, input_rows.saturating_sub(1)),
             Some(Slot::Provider(_)) => {
                 ProviderPicker::height(rows, input_rows.saturating_sub(1) + u16::from(activity))
@@ -18348,16 +17987,12 @@ impl Shell {
         // it shows the marked item and as much around it as fits
         // ([`statusline::Menu::rows`]), down to the one row every band has.
         //
-        // `/usage`'s dashboard, the `/workspace` picker and the read-only
-        // panel are the same kind of occupant, and give up rows the same way
-        // (`composeConstrainedUsageRow`, `composeWorkspaceRow`; the panel
-        // scrolls in what it is given).
+        // The `/workspace` picker and the read-only panel are the same kind of
+        // occupant, and give up rows the same way (`composeWorkspaceRow`; the
+        // panel scrolls in what it is given).
         if matches!(
             slot,
-            Some(Slot::Statusline(_))
-                | Some(Slot::Info(_))
-                | Some(Slot::Usage(_))
-                | Some(Slot::Workspace(_))
+            Some(Slot::Statusline(_)) | Some(Slot::Info(_)) | Some(Slot::Workspace(_))
         ) {
             return (1..=fixed)
                 .rev()
@@ -19516,11 +19151,15 @@ mod tests {
                 .join("\n")
         }
 
-        /// Opens `/mcp` the way a person does: typed and submitted.
+        /// Opens `/mcp` the way a person does: typed and submitted. Opening it
+        /// has the runtime look for a change to the files; that look is over
+        /// when this returns, so a file the case writes next is read by the
+        /// reload the case asks for and by nothing before it.
         fn open(&mut self) {
             self.typed("/mcp");
             self.keys([Input::Action(Action::Submit)]);
             assert!(self.shell.mcp_menu.is_some(), "/mcp opened no menu");
+            let _ = self.drained();
         }
 
         /// What the runtime said since the last call, once every job handed
@@ -27939,8 +27578,8 @@ mod tests {
         // `p5-paragraph-move-menus`: fx's `visual_*` walk the open picker as
         // the arrows do (`routeNonSlashPickerMove` and the slash completion,
         // `input_completion_runtime.zig:230-259@481104fd`); `paragraph_*` and
-        // `draft_*` never reach one, and drop a later `/model` column
-        // (`abandonModelPickerOptions`, `app_input_runtime.zig:298-309`).
+        // `draft_*` never reach one: they move the caret, and the text -- which is
+        // what names a `/model` column -- is as it was.
         let mut shell = shell(24, 80);
         shell.route_bytes(b"/st");
         let marked = |shell: &Fixture| shell.picker.as_ref().expect("a menu").marked().0;
@@ -27981,16 +27620,17 @@ mod tests {
         assert_eq!(files.band_rows(), home.band_rows());
         assert_eq!(files.editor.caret(), 0);
         // `/model`'s effort column: Shift walks the levels, Alt and Super
-        // put the column back to the models.
+        // leave them.
         let mut levels = harness_shell();
         levels.route_bytes(b"/model gpt\r\x1b[1;2B");
         assert!(levels.hint().ends_with("\u{b7} low"), "{}", levels.hint());
         for key in [&b"\x1b[1;3B"[..], b"\x1b[1;3A", b"\x1b[1;9B", b"\x1b[1;10A"] {
             let mut shell = harness_shell();
             shell.route_bytes(b"/model gpt\r");
-            assert!(shell.column.pending().is_some());
+            let before = column(&shell);
             shell.route_bytes(key);
-            assert_eq!(shell.column.pending(), None, "{key:?} kept the column");
+            assert_eq!(column(&shell), before, "{key:?} moved the column");
+            assert!(shell.hint().ends_with("gpt-6-astra"), "{}", shell.hint());
         }
     }
 
@@ -28082,11 +27722,11 @@ mod tests {
         for action in spellings {
             assert_eq!(StatuslineAction::of(action), None, "{action:?}");
             assert_eq!(InfoAction::of(action), None, "{action:?}");
-            assert_eq!(UsageAction::of_action(action), None, "{action:?}");
+            assert_eq!(UsageAction::of_action(action, false), None, "{action:?}");
             assert_eq!(WorkspaceAction::of(action), None, "{action:?}");
         }
         assert_eq!(
-            UsageAction::of_action(Action::Down),
+            UsageAction::of_action(Action::Down, false),
             Some(UsageAction::Move(true))
         );
         assert!(StatuslineAction::of(Action::Down).is_some());
@@ -28413,15 +28053,14 @@ mod tests {
     }
 
     #[test]
-    fn super_left_right_and_the_draft_edges_move_no_menu_and_drop_a_model_column() {
+    fn super_left_right_and_the_draft_edges_move_no_menu_and_no_column() {
         // To fx these are composer moves (`line_start`/`line_end`,
         // `draft_start`/`draft_end`, `modifiedArrowAction`,
         // `escape_parser.zig:73-108@481104fd`). A compact menu acts on the
         // plain arrows alone (`routeCompactCommandMenuEscapeAction`,
         // `app_input_runtime.zig:2228-2263`) and the settings menu on the
-        // plain Left and Right alone (`:984-992`); the composer's arm drops a
-        // later `/model` column and moves the caret (`abandonModelPickerOptions`,
-        // `:298-309`), as Home does (`shortcuts.zig:51-52`).
+        // plain Left and Right alone (`:984-992`); the composer's arm moves the
+        // caret, and a `/model` column stays the one the text names.
         let keys: [&[u8]; 8] = [
             b"\x1b[1;9D",
             b"\x1b[1;9C",
@@ -28455,9 +28094,9 @@ mod tests {
         for key in keys {
             let mut shell = harness_shell();
             shell.route_bytes(b"/model gpt\r");
-            assert!(shell.column.pending().is_some());
+            let before = column(&shell);
             shell.route_bytes(key);
-            assert_eq!(shell.column.pending(), None, "{key:?} kept the column");
+            assert_eq!(column(&shell), before, "{key:?} moved the column");
         }
         // What the menus are handed, once folded: Home, End or a move to the
         // draft's edge, none of them a key of a compact menu's or the
@@ -28472,7 +28111,7 @@ mod tests {
             let Input::Action(folded) = folded(Input::Action(action)) else {
                 unreachable!("an action folds to an action");
             };
-            assert_eq!(UsageAction::of_action(folded), None, "{action:?}");
+            assert_eq!(UsageAction::of_action(folded, false), None, "{action:?}");
             assert_eq!(StatuslineAction::of(folded), None, "{action:?}");
             assert_eq!(SettingsAction::of(folded), None, "{action:?}");
             assert_eq!(WorkspaceAction::of(folded), None, "{action:?}");
@@ -29534,42 +29173,6 @@ mod tests {
     }
 
     #[test]
-    fn the_catalog_says_the_next_ctrl_c_leaves_in_place_of_its_keys() {
-        // `composeHelpMenuHintRow` (`input_presentation.zig:696-703`) and
-        // `receipts/c1/fx-help-40x120-ctrl-c`: the catalog stays up, and its
-        // key help gives way to the warning in the statusline grey.
-        let mut shell = shell(40, 120);
-        shell.route_bytes(b"/help\r");
-        assert!(shell.help_menu.is_some(), "the catalog did not open");
-        let now = Instant::now();
-        shell.consume(vec![Input::Action(Action::Cancel)], now);
-        shell.settle_band(now);
-        assert!(
-            shell.help_menu.is_some(),
-            "a first Ctrl-C closed the catalog"
-        );
-        assert_eq!(
-            shell.band_rows().last().cloned(),
-            Some(format!(
-                "{}{EXIT_ARMED}{}",
-                PALETTE.statusline(),
-                PALETTE.reset()
-            ))
-        );
-        shell.settle_band(now + EXIT_WINDOW);
-        assert_eq!(
-            shell.band_rows().last().cloned(),
-            Some(format!(
-                "{}{}{}",
-                PALETTE.dim(),
-                help_menu::key_help(120),
-                PALETTE.reset()
-            )),
-            "the catalog's keys did not come back with the window"
-        );
-    }
-
-    #[test]
     fn ctrl_d_is_not_an_exit_while_a_turn_is_running() {
         // `handleSemanticCtrlD`, `app_input_runtime.zig:1750`: ignored while
         // an answer streams -- and a turn the user has stopped is not one.
@@ -29623,9 +29226,10 @@ mod tests {
     }
 
     #[test]
-    fn operational_text_is_answer_prose_ahead_of_the_line_the_presenter_holds() {
-        // `fx-fast-unconfirmed-40x120-turn`: the sentence about the tier, in
-        // the answer's gutter, then the answer's unfinished line, in one block.
+    fn operational_text_is_answer_prose_under_the_answers_last_line() {
+        // `fx-fast-unconfirmed-40x120-turn` v0.0.21: the answer's unfinished
+        // line, then the sentence about the tier in the answer's gutter, in one
+        // block.
         let mut shell = running("say something");
         shell.apply(UiEvent::Delta("MARKER-HELD".to_string()));
         shell.apply(UiEvent::Operational(
@@ -29648,7 +29252,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("{needle} not shown: {shown:?}"))
         };
         let (said, held) = (at("Ultrafast"), at("MARKER-HELD"));
-        assert_eq!(said + 1, held, "{shown:?}");
+        assert_eq!(held + 1, said, "{shown:?}");
         assert!(shown[said].starts_with("  Ultrafast"), "{shown:?}");
         assert!(shown[held].starts_with("  MARKER-HELD"), "{shown:?}");
         // Nothing of it is the model's: a turn that was cancelled says none of it.
@@ -36381,6 +35985,12 @@ mod tests {
             shell.sent.try_recv().is_err(),
             "a second resume was asked for"
         );
+        // A Ctrl-C is about the work, not the menu: the picker stays, and the
+        // row says what the next one does ([`Shell::leave_menu`]).
+        shell.route_bytes(&[0x03]);
+        assert!(shell.sessions.is_some(), "the picker went under the work");
+        let row = shell.band_rows().last().map(|row| visible_text(row));
+        assert_eq!(row.as_deref(), Some(EXIT_ARMED));
         shell.work.give_back();
         shell.apply(UiEvent::ResumeFailed {
             id: "a".to_string(),
@@ -37459,28 +37069,35 @@ mod tests {
 
     #[test]
     fn an_explicit_form_that_does_not_hold_is_upstreams_usage_line_and_the_composer_keeps_it() {
-        // `fx-model3-40x120-paste-*`: an effort the model does not list, a
-        // speed it cannot have, four words, and an id that is not literal are
-        // all `✗ usage: …`, no topic, the text kept for the user to fix, and
+        // `fx-model3-40x120-paste-*` v0.0.21: a speed it cannot have and four
+        // words are `✗ usage: …`, a level the model does not list is said to
+        // be that, all with no topic, the text kept for the user to fix, and
         // nothing sent.
-        for line in [
-            "/model fake/model-a high",
-            "/model anthropic/claude-opus-5 high ultrafast",
-            "/model openai/gpt-6-astra xhigh fast extra",
-            "/model claude-opus-5 low",
+        let usage = "usage: /model <id> <effort> [normal|fast|ultrafast]";
+        let none = "Reasoning effort is unavailable for the active model";
+        for (line, why) in [
+            ("/model fake/model-a high", none),
+            (
+                "/model openai/gpt-6-astra max",
+                "Reasoning effort \"max\" is not available for model \"openai/gpt-6-astra\" \
+                 (available: low, medium, high, xhigh)",
+            ),
+            ("/model anthropic/claude-opus-5 high ultrafast", usage),
+            ("/model openai/gpt-6-astra xhigh fast extra", usage),
+            ("/model claude-opus-5 low", none),
             // These rows offer no speed, so `fast` asks for one the row does
             // not offer ([`speed_shell`] is where astra offers it).
-            "/model openai/gpt-6-astra xhigh fast",
+            ("/model openai/gpt-6-astra xhigh fast", usage),
         ] {
             let mut shell = harness_shell();
             pasted(&mut shell, line);
+            // The column put away, which would take the Return itself where the
+            // text names a level or a speed.
+            escape(&mut shell);
             shell.route_bytes(b"\r");
             assert_eq!(
-                shell.document(),
-                said(notice::Notice::error(
-                    "",
-                    "usage: /model <id> <effort> [normal|fast|ultrafast]"
-                )),
+                shell.document().join(""),
+                said(notice::Notice::error("", why)).join(""),
                 "{line}"
             );
             assert_eq!(shell.editor.text(), line);
@@ -37490,6 +37107,34 @@ mod tests {
             );
             assert!(shell.model_menu.is_none());
         }
+    }
+
+    #[test]
+    fn with_no_catalog_in_hand_an_explicit_level_stands_as_typed() {
+        // `effortVerdict` v0.0.21: nothing names the model's levels, so the
+        // line is no usage error. A speed is still one a row has to offer.
+        for asked in [false, true] {
+            let mut shell = shell(40, 120);
+            if asked {
+                shell.catalog_known = CatalogKnown::Asked;
+            }
+            pasted(&mut shell, "/model openai/gpt-6-astra high");
+            shell.route_bytes(b"\r");
+            assert!(shell.editor.is_empty(), "{:?}", shell.document());
+            let change = std::iter::from_fn(|| shell.controlled())
+                .find_map(|sent| match sent {
+                    TurnControl::Model(change) => Some(change),
+                    _ => None,
+                })
+                .expect("a model change");
+            assert_eq!(change.name, "openai/gpt-6-astra");
+            assert_eq!(change.effort, Some(Effort::Named("high".to_string())));
+            assert_eq!(change.speed, Some(Speed::Normal));
+        }
+        let mut shell = shell(40, 120);
+        pasted(&mut shell, "/model openai/gpt-6-astra high fast");
+        shell.route_bytes(b"\r");
+        assert_eq!(shell.editor.text(), "/model openai/gpt-6-astra high fast");
     }
 
     #[test]
@@ -37537,14 +37182,27 @@ mod tests {
         ] {
             let _ = shell.document();
             pasted(&mut shell, refused);
+            // The column spends the Return with nothing to take; put away, the
+            // line itself is refused.
             shell.route_bytes(b"\r");
+            assert!(shell.controlled().is_none() && shell.document().is_empty());
+            escape(&mut shell);
+            shell.route_bytes(b"\r");
+            assert!(!shell.document().is_empty(), "{refused}");
             assert!(shell.controlled().is_none(), "{refused}");
             assert_eq!(shell.editor.text(), refused);
             shell.shell.clear_composer();
         }
-        // Two words are `normal`: both switches off, on a model that had one.
+        // Two words go on to the speeds, on the one in use. With the column
+        // put away they are `normal`: both switches off.
         let _ = shell.document();
         pasted(&mut shell, "/model openai/gpt-6-astra high");
+        shell.route_bytes(b"\r");
+        assert_eq!(shell.editor.text(), "/model openai/gpt-6-astra high ");
+        assert!(shell.settings.ultrafast && shell.controlled().is_none());
+        shell.shell.clear_composer();
+        pasted(&mut shell, "/model openai/gpt-6-astra high");
+        escape(&mut shell);
         shell.route_bytes(b"\r");
         assert_eq!(change(&mut shell).speed, Some(Speed::Normal));
         assert!(!shell.settings.ultrafast && !shell.settings.fast);
@@ -37564,7 +37222,8 @@ mod tests {
 
     #[test]
     fn an_explicit_form_that_holds_is_applied_with_its_effort_and_announced() {
-        // `fx-model3-40x120-paste-ok`'s two-word half: the speed is `normal`.
+        // `fx-model-effort-40x120-explicit-ok` v0.0.21: the level's column
+        // takes it, and a model that offers no speed keeps none.
         let mut shell = harness_shell();
         pasted(&mut shell, "/model openai/gpt-6-astra xhigh");
         shell.route_bytes(b"\r");
@@ -37576,7 +37235,7 @@ mod tests {
                 picker: true,
                 announced: true,
                 next_turn: false,
-                speed: Some(Speed::Normal),
+                speed: None,
                 provider: ProviderId::Gateway,
                 effort_only: false,
             }
@@ -37939,10 +37598,7 @@ mod tests {
         // And `/model` with no space is a command name, with no column.
         let mut bare = harness_shell();
         bare.route_bytes(b"/model");
-        assert!(bare
-            .column
-            .active(bare.editor.text(), &bare.model)
-            .is_none());
+        assert!(!matches!(bare.slot(), Some(Slot::Column)));
     }
 
     #[test]
@@ -37976,9 +37632,9 @@ mod tests {
         // every frame that draws it (`footerContext`,
         // `app_render_runtime.zig:559-568@481104fd`), which loads again once
         // the failure's backoff is over (`beginLoad`,
-        // `model_cache_runtime.zig:617`, `:621`) behind the failure, which the
-        // column goes on saying (`:633-634`, `app_render_runtime.zig:752-753`);
-        // a tick that owes no frame draws nothing and asks nothing.
+        // `model_cache_runtime.zig:617`, `:621`), and says so while it loads
+        // (`isLoading` v0.0.21); a tick that owes no frame draws nothing and
+        // asks nothing.
         let mut shell = shell(40, 120);
         shell.apply(UiEvent::CatalogUnread {
             provider: ProviderId::Gateway,
@@ -38001,8 +37657,9 @@ mod tests {
         assert!(shell.controlled().is_none(), "an idle tick asked");
         // The activity row's tick turning over while a turn works -- a frame
         // upstream draws every 50 ms, though no row of this band changed and
-        // none is owed -- asks, once; and the column goes on saying the
-        // failure while the read is on its way.
+        // none is owed -- asks, once; and the column says it is loading
+        // while the read is on its way (`fx-model-column-hold-40x120-
+        // col-retry` v0.0.21).
         shell.shell.animation_turned = true;
         assert!(!shell.render.owed());
         shell.settle_column(catalog_now());
@@ -38010,7 +37667,7 @@ mod tests {
             shell.controlled(),
             Some(TurnControl::Catalog(CatalogAsk::ACTIVITY))
         );
-        assert_eq!(column(&shell)[0], "         unable to load models");
+        assert_eq!(column(&shell)[0], "         loading models...");
         shell.shell.animation_turned = true;
         shell.settle_column(catalog_now());
         assert!(shell.controlled().is_none(), "asked twice for one read");
@@ -38137,8 +37794,7 @@ mod tests {
         shell.route_bytes(b"xh");
         assert_eq!(column(&shell)[0], format!("{}xhigh", " ".repeat(28)));
         shell.route_bytes(b"\x7f\x7f");
-        assert_eq!(column(&shell).len(), 6);
-        assert_eq!(shell.column.pending(), Some("openai/gpt-6-astra"));
+        assert_eq!(column(&shell)[0], format!("{}default", " ".repeat(28)));
         shell.route_bytes(b"max");
         assert_eq!(
             column(&shell)[0],
@@ -38190,29 +37846,24 @@ mod tests {
 
     #[test]
     fn a_level_on_a_model_with_fast_opens_the_speeds_and_the_footer_previews_the_mark() {
-        // `fx-model-column-40x120-gpt-enter`, `effort-down`: Fast is marked
-        // for a model that offers it the moment its levels open, and the
-        // footer says so before anything is chosen.
+        // `fx-model-column-40x120-gpt-enter`, `effort-down` v0.0.21: the
+        // footer shows no speed before one is chosen.
         let mut shell = speed_shell();
         shell.route_bytes(b"/model gpt\r");
         assert_eq!(shell.editor.text(), "/model openai/gpt-6-astra ");
         assert!(
-            shell
-                .hint()
-                .ends_with("auto \u{b7} gpt-6-astra \u{b7} \u{26a1}\u{fe0e}"),
+            shell.hint().ends_with("auto \u{b7} gpt-6-astra"),
             "{}",
             shell.hint()
         );
         shell.route_bytes(b"\x1b[B");
         assert!(
-            shell
-                .hint()
-                .ends_with("auto \u{b7} gpt-6-astra \u{b7} low \u{b7} \u{26a1}\u{fe0e}"),
+            shell.hint().ends_with("auto \u{b7} gpt-6-astra \u{b7} low"),
             "{}",
             shell.hint()
         );
-        // Enter on the level opens the speeds under the next token, `fast`
-        // marked (`submitModelPicker`, `:1183`), and changes nothing yet.
+        // Enter on the level opens the speeds under the next token, the one in
+        // use marked, and changes nothing yet.
         shell.route_bytes(b"\r");
         assert_eq!(shell.editor.text(), "/model openai/gpt-6-astra low ");
         assert!(shell.controlled().is_none(), "the level made the change");
@@ -38227,8 +37878,13 @@ mod tests {
                 String::new()
             ]
         );
-        // Down to `ultrafast`: previewed in Ultra's yellow.
-        shell.route_bytes(b"\x1b[B");
+        assert!(
+            shell.hint().ends_with("auto \u{b7} gpt-6-astra \u{b7} low"),
+            "{}",
+            shell.hint()
+        );
+        // Down past `fast` to `ultrafast`: previewed in Ultra's yellow.
+        shell.route_bytes(b"\x1b[B\x1b[B");
         assert!(
             shell.hint().ends_with(&format!(
                 "auto \u{b7} gpt-6-astra \u{b7} low \u{b7} {}",
@@ -38279,16 +37935,25 @@ mod tests {
     }
 
     #[test]
-    fn the_speeds_step_back_complete_and_open_on_a_space_as_upstreams_do() {
+    fn the_speeds_step_back_complete_and_open_on_a_space() {
         let mut shell = speed_shell();
         shell.route_bytes(b"/model gpt\r\r");
-        assert_eq!(shell.editor.text(), "/model openai/gpt-6-astra auto ");
-        // Tab writes all three tokens and keeps the column.
-        shell.route_bytes(b"\t");
-        assert_eq!(shell.editor.text(), "/model openai/gpt-6-astra auto fast");
-        assert_eq!(shell.column.pending(), Some("openai/gpt-6-astra"));
-        // Left goes back to the levels, the session's speed -- Normal --
-        // marked now, so the footer previews none.
+        assert_eq!(shell.editor.text(), "/model openai/gpt-6-astra default ");
+        // Down to `fast`, and Tab writes all three tokens and keeps the column
+        // (`fx-model-speed-40x120-speed-tab` v0.0.21).
+        shell.route_bytes(b"\x1b[B\t");
+        assert_eq!(
+            shell.editor.text(),
+            "/model openai/gpt-6-astra default fast"
+        );
+        assert!(
+            shell
+                .hint()
+                .ends_with("auto \u{b7} gpt-6-astra \u{b7} \u{26a1}\u{fe0e}"),
+            "{}",
+            shell.hint()
+        );
+        // Left goes back to the levels, whose footer previews the speed in use.
         shell.route_bytes(b"\x1b[D");
         assert_eq!(shell.editor.text(), "/model openai/gpt-6-astra ");
         assert!(
@@ -38307,11 +37972,11 @@ mod tests {
             (made.effort, made.speed),
             (Some(Effort::Named("high".to_string())), Some(Speed::Normal))
         );
-        // A model with levels and no speed: the space after its level does
+        // A model with levels and no speed: the space after its level opens
         // nothing, and Enter on it commits (`zai/glm-5.2`, `models-effort.json`).
         let _ = shell.document();
         shell.route_bytes(b"/model glm\rlow ");
-        assert_eq!(shell.editor.text(), "/model zai/glm-5.2 low");
+        assert_eq!(shell.editor.text(), "/model zai/glm-5.2 low ");
         shell.route_bytes(b"\r");
         let made = change(&mut shell);
         assert_eq!((made.name.as_str(), made.speed), ("zai/glm-5.2", None));
@@ -38340,23 +38005,18 @@ mod tests {
                 "Unknown command. Try /help."
             ))
         );
-        for line in ["/ultrafast\r", "/ultrafast status\r"] {
-            shell.route_bytes(line.as_bytes());
-            assert_eq!(
-                noted(&mut shell).as_deref(),
-                Some("ultrafast: requested: off"),
-                "{line:?}"
-            );
-            assert!(shell.document().is_empty(), "{line:?}");
-        }
+        // A model the catalog lists without it says so, to the status as well
+        // (`fx-fast-unsup-40x120-uf-forms` v0.0.21).
+        let none = || {
+            notice::Notice::neutral(
+                "ultrafast",
+                "This model does not come with an Ultrafast mode.",
+            )
+        };
         for (line, answer) in [
-            (
-                "/ultrafast on\r",
-                notice::Notice::warning(
-                    "ultrafast",
-                    "Ultra mode is unavailable for this model and may increase cost.",
-                ),
-            ),
+            ("/ultrafast\r", none()),
+            ("/ultrafast status\r", none()),
+            ("/ultrafast on\r", none()),
             (
                 "/ultrafast bogus\r",
                 notice::Notice::error("", "usage: /ultrafast [on|off|status]"),
@@ -38498,6 +38158,10 @@ mod tests {
         shell.shell.speed_saves.deliver(1, Some(shadow.clone()));
         shell.settle_band(Instant::now());
         let mut expected = said(shadow);
+        expected.extend(said(notice::Notice::neutral(
+            "ultrafast",
+            "This model does not come with an Ultrafast mode.",
+        )));
         expected.extend(said(notice::Notice::error(
             "",
             "usage: /ultrafast [on|off|status]",
@@ -38724,28 +38388,32 @@ mod tests {
     }
 
     #[test]
-    fn a_typed_exact_id_and_a_space_commits_a_model_with_no_levels_and_the_rest_is_a_prompt() {
-        // Trap 1 (`fx-model2-40x120-explicit-bad-effort`): typed key by key,
-        // the space after an exact id is the column's, and for a model with no
-        // levels it makes the change -- so `high` arrives in an empty composer
-        // and goes as a prompt.
+    fn a_space_after_an_exact_id_makes_no_change() {
+        // `fx-model-effort-40x120-trap` v0.0.21: typed key by key, a space
+        // after a model with nothing more to pick is text, so the level after
+        // it is refused as a pasted one is and is never sent as a prompt.
         let mut shell = harness_shell();
         shell.route_bytes(b"/model fake/model-a high\r");
-        let made = change(&mut shell);
-        assert_eq!((made.name.as_str(), made.picker), ("fake/model-a", true));
-        assert_eq!(shell.picks_up(), TurnWork::Submit("high".to_string()));
-        // A space that names nothing exactly is swallowed, as upstream's is.
+        assert!(shell.controlled().is_none(), "the space made the change");
+        assert_eq!(shell.editor.text(), "/model fake/model-a high");
+        assert_eq!(
+            shell.document(),
+            said(notice::Notice::error(
+                "",
+                "Reasoning effort is unavailable for the active model"
+            ))
+        );
+        // A space inside a search is text too (`fx-p5-input-model-rank-
+        // 40x120-c-anthropic-opus`).
         let mut other = harness_shell();
-        other.route_bytes(b"/model fake ");
-        assert_eq!(other.editor.text(), "/model fake");
-        // A model with levels moves on to them.
-        other.take_draft();
-        other.amended(None);
-        other.route_bytes(b"/model xai/grok-4.7 ");
-        assert!(other.controlled().is_some());
-        other.route_bytes(b"/model openai/gpt-6-astra ");
+        other.route_bytes(b"/model xai grok");
+        assert_eq!(other.editor.text(), "/model xai grok");
+        assert_eq!(column(&other)[0], "         xai/grok-4.7");
+        // An id in another case moves on spelled as the catalog spells it.
+        other.route_bytes(&[0x15]);
+        other.route_bytes(b"/model OPENAI/gpt-6-astra ");
         assert_eq!(other.editor.text(), "/model openai/gpt-6-astra ");
-        assert_eq!(other.column.pending(), Some("openai/gpt-6-astra"));
+        assert_eq!(column(&other)[0], format!("{}default", " ".repeat(28)));
     }
 
     #[test]
@@ -38783,16 +38451,36 @@ mod tests {
         let mut efforts = harness_shell();
         efforts.route_bytes(b"/model gpt\r\x1b[B\x1b[B\t");
         assert_eq!(efforts.editor.text(), "/model openai/gpt-6-astra medium");
-        assert_eq!(efforts.column.pending(), Some("openai/gpt-6-astra"));
+        assert_eq!(column(&efforts)[0], format!("{}medium", " ".repeat(28)));
     }
 
     #[test]
-    fn a_paste_puts_the_column_back_to_the_models() {
-        let mut shell = harness_shell();
-        shell.route_bytes(b"/model gpt\r");
-        assert!(shell.column.pending().is_some());
-        pasted(&mut shell, "low");
-        assert_eq!(shell.column.pending(), None, "a paste was taken for typing");
+    fn a_pasted_model_line_opens_the_column_its_text_names() {
+        // `fx-model-speed-40x120-explicit-bad` v0.0.21: the text is the only
+        // record of what was picked, however it was put there.
+        let mut shell = speed_shell();
+        pasted(&mut shell, "/model openai/gpt-6-astra high ultra");
+        assert_eq!(column(&shell)[0], format!("{}ultrafast", " ".repeat(33)));
+        assert!(
+            shell.hint().ends_with(&format!(
+                "auto \u{b7} gpt-6-astra \u{b7} high \u{b7} {}",
+                ultra_marker()
+            )),
+            "{}",
+            shell.hint()
+        );
+        shell.route_bytes(&[0x15]);
+        pasted(&mut shell, "/model anthropic/claude-opus-5 high ultrafast");
+        assert_eq!(
+            column(&shell)[0],
+            format!("{}no matching mode", " ".repeat(38))
+        );
+        shell.route_bytes(b"\r");
+        assert!(shell.controlled().is_none() && shell.document().is_empty());
+        assert_eq!(
+            shell.editor.text(),
+            "/model anthropic/claude-opus-5 high ultrafast"
+        );
     }
 
     #[test]
@@ -41033,10 +40721,7 @@ mod tests {
             "the menu outlived the word it was completing"
         );
         assert!(
-            with_argument
-                .column
-                .active(with_argument.editor.text(), &with_argument.model)
-                .is_some(),
+            matches!(with_argument.slot(), Some(Slot::Column)),
             "the completed /model opened no column"
         );
         assert_eq!(
@@ -44552,7 +44237,9 @@ mod tests {
                 .and_then(HelpMenu::selected)
                 .map(|spec| spec.name)
         };
-        for (key, text) in [(0x0b, ""), (0x0a, "\n")] {
+        // Neither changes the search: a line break would break it
+        // (`activeNewlineGuardMenuName` v0.0.21).
+        for (key, text) in [(0x0b, ""), (0x0a, "")] {
             let mut shell = with_catalog(40, 120);
             shell.route_bytes(b"\x1b[B");
             assert_eq!(marked(&shell), Some("/clear"));
@@ -44561,10 +44248,21 @@ mod tests {
             assert_eq!(marked(&shell), Some("/clear"), "{key:#x} moved the mark");
             assert!(!shell.full.is_open(), "{key:#x}: the frame left it up");
         }
-        // The settings menu the same way: a catalog menu fx's line break
-        // leaves unsynced (it owns the byte, `app_input_runtime.zig:1610`,
-        // and is not one `:514` holds), so its mark stays where Down put it.
-        for (key, text) in [(0x0b, ""), (0x0a, "\n")] {
+        // The settings menu and `/effort`'s the same way.
+        for key in [0x0b, 0x0a] {
+            let root = tempfile::tempdir().expect("a root");
+            let mut effort = effort_shell(root.path());
+            effort.route_bytes(b"/effort\r\x1b[B");
+            let mark = effort.effort_menu.clone();
+            one_burst_with_ctrl_o(&mut effort, key);
+            assert_eq!(effort.effort_menu, mark, "/effort, {key:#x} moved the mark");
+            assert_eq!(effort.editor.text(), "", "/effort, {key:#x}");
+            assert!(
+                !effort.full.is_open(),
+                "/effort, {key:#x}: the screen stayed"
+            );
+        }
+        for (key, text) in [(0x0b, ""), (0x0a, "")] {
             let mut shell = shell(40, 120);
             shell.route_bytes(b"/settings\r\x1b[B\x1b[B");
             let mark = shell.settings_menu.as_ref().map(SettingsMenu::mark);
@@ -44714,52 +44412,12 @@ mod tests {
         }
     }
 
-    #[test]
-    fn c_j_and_c_k_in_ctrl_os_burst_over_effort_close_the_menu_and_the_screen_stays() {
-        // `/effort`'s menu the same way as `/fork`'s, on its own so that a
-        // break of `/effort`'s alone is seen failing here (CTRLO-OTHER-PICKERS
-        // round 3, opus NIT 2).
-        for (key, text) in [(0x0b, ""), (0x0a, "\n")] {
-            let root = tempfile::tempdir().expect("a root");
-            let mut effort = effort_shell(root.path());
-            effort.route_bytes(b"/effort\r\x1b[B");
-            assert!(effort.effort_menu.is_some());
-            one_burst_with_ctrl_o(&mut effort, key);
-            assert!(
-                effort.effort_menu.is_none(),
-                "/effort, {key:#x}: the menu stayed"
-            );
-            assert_eq!(effort.editor.text(), text, "/effort, {key:#x}");
-            assert!(
-                effort.full.is_open(),
-                "/effort, {key:#x}: the screen closed"
-            );
-        }
-    }
-
     // CTRLO-OTHER-PICKERS round 3. A catalog menu's mark across `C-j` in
     // Ctrl-O's burst with its window scrolled and the line break inside a
     // search word (gpt6 SHOULD 1), and `C-k` in the burst with text after the
     // caret (opus NIT 6): fx's kill syncs every catalog menu
     // (`app_input_runtime.zig:479-488@481104fd`, `syncCatalogMenus` at
     // `:485`), as a Backspace does.
-
-    /// The band's item rows of a catalog menu -- the catalog's or the
-    /// settings menu's, two cells in -- top first, each with whether it is
-    /// the marked one (painted in the subtitle colour where the rest are
-    /// dim).
-    fn menu_item_rows(shell: &Fixture) -> Vec<(String, bool)> {
-        let indent = "  ";
-        shell
-            .band_rows()
-            .iter()
-            .filter_map(|row| {
-                let marked = row.starts_with(&format!("{indent}{}", PALETTE.subtitle()));
-                let dim = row.starts_with(&format!("{indent}{}", PALETTE.dim()));
-                (marked || dim).then(|| (visible_text(row).trim().to_string(), marked))
-            })
-            .collect()
-    }
 
     /// Down until the window has scrolled, then Up until the mark is the
     /// window's first row: a mark and a window a reset would not give back.
@@ -44790,10 +44448,8 @@ mod tests {
     #[test]
     fn c_j_in_ctrl_os_burst_inside_a_search_word_keeps_a_scrolled_catalogs_mark_and_window() {
         // `e`, Home, `s`: the search `se` with the caret between the two
-        // letters, so C-j splits the word into `s` and `e` -- a different
-        // search (`helpCatalogSpecMatches`, `command_specs.zig:460`), which fx's
-        // line break syncs no menu to (`app_input_runtime.zig:513-521`): the
-        // mark and the window stay where they were, over what is listed now.
+        // letters, where a line break would make another search of it: the
+        // key does nothing there (`activeNewlineGuardMenuName` v0.0.21).
         let mut shell = with_catalog(16, 80);
         shell.route_bytes(b"e\x01s");
         assert_eq!(shell.editor.text(), "se");
@@ -44806,31 +44462,14 @@ mod tests {
         };
         let kept = scrolled_mark_at_the_windows_top(&mut shell, mark);
         one_burst_with_ctrl_o(&mut shell, 0x0a);
-        assert_eq!(shell.editor.text(), "s\ne");
+        assert_eq!(shell.editor.text(), "se");
         assert!(!shell.full.is_open(), "the frame left the transcript up");
         assert_eq!(mark(&shell), kept, "the mark or the window moved");
-        // Drawn from there: the marked command is the one at the kept index
-        // of what `s` and `e` list, and it is the window's first row.
-        let mut probe = HelpMenu::open("s\ne");
-        probe.keep((kept.0, 0));
-        let name = probe.selected().expect("a command").name;
-        let rows = menu_item_rows(&shell);
-        assert!(!rows.is_empty(), "no catalog rows in the band");
-        assert!(
-            rows[0].1,
-            "the window's first row is not the marked one: {rows:?}"
-        );
-        assert!(
-            rows[0].0.starts_with(name),
-            "the marked row is not {name}: {rows:?}"
-        );
     }
 
     #[test]
     fn c_j_in_ctrl_os_burst_inside_a_search_word_keeps_a_scrolled_settings_mark_and_window() {
-        // The settings menu the same way: its search's words are split at
-        // spaces, tabs and line breaks too (`super::settings`), and fx's line
-        // break leaves its mark and window where they were.
+        // The settings menu the same way.
         let mut shell = shell(16, 80);
         shell.route_bytes(b"/settings\r");
         assert!(shell.settings_menu.is_some(), "/settings opened no menu");
@@ -44845,15 +44484,9 @@ mod tests {
         };
         let kept = scrolled_mark_at_the_windows_top(&mut shell, mark);
         one_burst_with_ctrl_o(&mut shell, 0x0a);
-        assert_eq!(shell.editor.text(), "s\ne");
+        assert_eq!(shell.editor.text(), "se");
         assert!(!shell.full.is_open(), "the frame left the transcript up");
         assert_eq!(mark(&shell), kept, "the mark or the window moved");
-        let rows = menu_item_rows(&shell);
-        assert!(!rows.is_empty(), "no settings rows in the band");
-        assert!(
-            rows[0].1,
-            "the window's first row is not the marked one: {rows:?}"
-        );
     }
 
     #[test]
@@ -45326,13 +44959,15 @@ mod tests {
         // fx trusts the list, and takes its painted rows, only from a frame
         // whose receipt shows the file picker (`picker_kind == .file`,
         // `app_render_runtime.zig:1854-1857@481104fd`). The read-only panel
-        // outranks a list a paste opens under it (`Self::slot`; the paste
-        // reaches the composer, `Self::pasted`), so a frame lands showing the
-        // panel while the list exists: it leaves the count at six, and the
-        // Down after the panel closes is spent.
+        // outranks a list an unsent prompt opens under it as it comes back
+        // (`Self::slot`, `Self::put_unsent_back`), so a frame lands showing
+        // the panel while the list exists: it leaves the count at six, and
+        // the Down after the panel closes is spent.
         let (_workspace, mut shell) = in_ws2(40, 120);
         shell.open_info_panel(fx_status_panel());
-        pasted(&mut shell, "@");
+        shell
+            .shell
+            .put_unsent_back(&HistoryEntry::new("@".to_string(), Vec::new()));
         listed(&mut shell);
         assert!(
             matches!(shell.slot(), Some(Slot::Info(_))),
@@ -45967,7 +45602,7 @@ mod tests {
         // one-row search (`routeComposerVertical`, `input_completion_runtime.
         // zig:272-288@481104fd`; `fx-p5-page-keys-settings-24x120-empty-up`);
         // a page leaves the text alone; `C-k` from the start kills the search
-        // and `C-j` is a newline in it.
+        // and `C-j` adds nothing to it.
         shell.route_bytes(b"zzz");
         assert_eq!(marked(&shell), None, "the search found a setting");
         let caret = |shell: &Fixture| shell.editor.point(shell.text_cols()).1;
@@ -45983,16 +45618,7 @@ mod tests {
         assert_eq!(marked(&shell), order.first().cloned().flatten());
         shell.route_bytes(b"zzz");
         shell.route_bytes(&[0x0a]);
-        assert_eq!(shell.editor.text(), "zzz\n");
-        // And a page is the caret's too: on a one-row search fx's leaves it
-        // where it is (`fx-p5-page-keys-settings-24x120-empty-pgup`), on a
-        // two-row one it moves it a row.
-        shell.route_bytes(b"zzz");
-        assert_eq!(caret_at(&shell), (1, 3));
-        shell.route_bytes(b"\x1b[5~");
-        assert_eq!(caret_at(&shell).0, 0, "PgUp was spent on an empty list");
-        shell.route_bytes(b"\x1b[6~");
-        assert_eq!(caret_at(&shell).0, 1, "PgDn was spent on an empty list");
+        assert_eq!(shell.editor.text(), "zzz", "C-j broke the search");
         assert!(shell.settings_menu.is_some(), "a key closed the menu");
     }
 
@@ -46309,7 +45935,7 @@ mod tests {
                     .and_then(|menu| menu.selected(&shell.settings_snapshot()))
             },
             false,
-            false,
+            true,
         );
         assert!(shell.settings_menu.is_some());
     }
@@ -46392,7 +46018,7 @@ mod tests {
                     .map(|spec| spec.name)
             },
             false,
-            false,
+            true,
         );
         let mut provider = shell(24, 120);
         provider.route_bytes(b"/provider ");
@@ -46418,8 +46044,8 @@ mod tests {
                     .as_ref()
                     .map(|menu| menu.selected().clone())
             },
-            true,
             false,
+            true,
         );
         // `/mcp`'s menu, the first list the check must come before: its own
         // handler takes every key while the full transcript covers it
@@ -46435,7 +46061,7 @@ mod tests {
             &mut mcp,
             &|shell: &Fixture| shell.mcp_menu.as_ref().map(|menu| menu.screen()),
             false,
-            false,
+            true,
         );
         runtime.shutdown();
         let mut fork = shell(24, 120);
@@ -47193,7 +46819,8 @@ mod tests {
     #[test]
     fn a_mcp_line_opens_its_completions_under_the_argument_and_keeps_the_hint() {
         // `fx-p5-mcp-verbs-40x120-complete-args`, `-complete-show`: at column
-        // 7, no header, six rows, the status line under them.
+        // 7, no header, six rows, the last of an overflowing list its count,
+        // the status line under them.
         let (mut shell, runtime, _home) = mcp_args_shell();
         let hint = shell.hint();
         shell.route_bytes(b"/mcp ");
@@ -47206,7 +46833,7 @@ mod tests {
                 mcp_arg_row("add", 6, "add a server", false),
                 mcp_arg_row("remove", 6, "remove a server and its login", false),
                 mcp_arg_row("login", 6, "sign in to an HTTP server", false),
-                mcp_arg_row("logout", 6, "sign out of an HTTP server", false),
+                format!("       {}\u{2193} 3 more{}", PALETTE.dim(), PALETTE.reset()),
             ]
         );
         assert_eq!(shell.hint(), hint, "the hint row was taken over");
@@ -47555,20 +47182,26 @@ mod tests {
         );
         shell.route_bytes(b"t\t");
         assert_eq!(shell.editor.text(), "/allowlist add tool ");
-        assert_eq!(
-            menu(&shell),
-            table(
-                22,
-                &[
-                    "read_file",
-                    "write_file",
-                    "edit_file",
-                    "glob_files",
-                    "grep_files",
-                    "skill"
-                ]
-            )
+        // Eight tools in six rows: the last says how many follow
+        // (`slashCompletionVisibleRows` v0.0.21).
+        let mut tools = table(
+            22,
+            &[
+                "read_file",
+                "write_file",
+                "edit_file",
+                "glob_files",
+                "grep_files",
+            ],
         );
+        tools.pop();
+        tools.push(format!(
+            "{}{}\u{2193} 3 more{}",
+            " ".repeat(22),
+            PALETTE.dim(),
+            PALETTE.reset()
+        ));
+        assert_eq!(menu(&shell), tools);
         shell.route_bytes(b"sk\t");
         assert_eq!(shell.editor.text(), "/allowlist add tool skill");
         assert!(menu(&shell)[0].contains("skill"));
@@ -54258,11 +53891,12 @@ mod tests {
     // `/usage` and `/credits`
     // -----------------------------------------------------------------------
 
-    /// The band's rows with every colour taken off.
+    /// The band's rows under the composer, with every colour taken off.
     fn usage_band(shell: &Fixture) -> Vec<String> {
         shell
             .band_rows()
             .iter()
+            .skip(1)
             .map(|row| colourless(row))
             .collect()
     }
@@ -54404,19 +54038,19 @@ mod tests {
     }
 
     #[test]
-    fn usage_opens_the_dashboard_in_place_of_the_composer_and_writes_nothing() {
-        // `new/nokey-40x120-open@481104fd`: no composer row, the dashboard
-        // between two rules, its key help on the hint row -- with xfx's own
-        // no-sign-in text.
+    fn usage_opens_the_dashboard_under_the_composer_and_writes_nothing() {
+        // `fx-p5-usage-nokey-40x120-open` v0.0.21: the composer, which is the
+        // search, the dashboard between two rules, its key help on the hint
+        // row -- with xfx's own no-sign-in text.
         let mut shell = shell(40, 120);
         shell.route_bytes(b"/usage\r");
         assert!(shell.document().is_empty(), "/usage wrote to the document");
         assert!(shell.usage_menu.is_some());
-        assert_eq!(shell.geometry.input_rows(), 0, "the composer kept its row");
+        assert_eq!(shell.geometry.input_rows(), 1, "the composer lost its row");
         assert_eq!(
             usage_band(&shell)[1..4],
             [
-                "usage: not signed in to AI Gateway",
+                "Usage: not signed in to AI Gateway",
                 "",
                 "  (set AI_GATEWAY_API_KEY)"
             ]
@@ -54521,7 +54155,7 @@ mod tests {
         shell.route_bytes(b"/usage\r");
         assert_eq!(
             usage_band(&shell)[1],
-            "usage: this provider's usage isn't shown yet"
+            "Usage: this provider's usage isn't shown yet"
         );
         assert_eq!(rig.started(), 1);
 
@@ -54538,7 +54172,7 @@ mod tests {
         });
         assert!(shell.usage_menu.is_some());
         assert_eq!(rig.started(), 2);
-        assert!(usage_band(&shell)[1].starts_with("usage: API key (AI_GATEWAY_API_KEY)"));
+        assert!(usage_band(&shell)[1].starts_with("Usage: API key (AI_GATEWAY_API_KEY)"));
     }
 
     /// S1, the resume: a session resumed onto another provider -- the replay's
@@ -54571,7 +54205,7 @@ mod tests {
         shell.route_bytes(b"/usage\r");
         assert_eq!(
             usage_band(&shell)[1],
-            "usage: this provider's usage isn't shown yet"
+            "Usage: this provider's usage isn't shown yet"
         );
         assert_eq!(rig.started(), 1);
     }
@@ -54592,41 +54226,48 @@ mod tests {
         shell.route_bytes(b"/usage\r");
         let band = usage_band(&shell);
         assert!(
-            band[1].starts_with("usage: API key (AI_GATEWAY_API_KEY)"),
+            band[1].starts_with("Usage 2  today  7d  [month]  "),
             "{band:?}"
         );
-        assert!(band[1].ends_with("updating\u{2026}"), "{band:?}");
+        assert!(
+            band[1].ends_with("  API key (AI_GATEWAY_API_KEY) \u{b7} updating\u{2026}"),
+            "{band:?}"
+        );
         assert_eq!(band[3], "period        spent  requests  tokens");
         assert_eq!(
             band[8],
-            "  model (month)                spent   share  requests  tokens"
+            "  model                        spent   share  requests  tokens"
         );
-        assert!(
-            band[9].starts_with("\u{276f} anthropic/claude-opus-5"),
-            "{band:?}"
-        );
+        assert!(band[9].starts_with("  anthropic/claude-opus-5"), "{band:?}");
         assert_eq!(
             band.last().map(String::as_str),
-            Some("\u{2191}\u{2193} model     enter detail     tab period     r refresh     esc close")
+            Some("\u{2191}\u{2193} navigate     tab period     enter detail     ctrl+r refresh     esc close")
         );
-        // The caret on the selected row.
-        assert_eq!(shell.cursor(), (shell.geometry.panel_first() + 8, 0));
+        // The selected row is the bright one, and the caret is the search's.
+        let bright = |shell: &Fixture, model: &str| {
+            shell
+                .band_rows()
+                .iter()
+                .any(|row| row.starts_with(&format!("  {}{model}", PALETTE.subtitle())))
+        };
+        assert!(bright(&shell, "anthropic/claude-opus-5"), "{band:?}");
+        assert_eq!(shell.cursor(), (shell.geometry.input_first, PROMPT_CELLS));
 
         shell.route_bytes(b"\x1b[B");
-        assert!(usage_band(&shell)[10].starts_with("\u{276f} openai/gpt-5.6"));
+        assert!(bright(&shell, "openai/gpt-5.6"));
         shell.route_bytes(b"\r");
         let detail = usage_band(&shell);
         assert!(
-            detail[1].starts_with("usage: openai/gpt-5.6, model 2 of 2"),
+            detail[1].starts_with("Usage: openai/gpt-5.6, model 2 of 2"),
             "{detail:?}"
         );
         assert_eq!(shell.geometry.panel, 16);
         assert_eq!(
             detail.last().map(String::as_str),
-            Some("\u{2191}\u{2193} next model     esc back     r refresh")
+            Some("\u{2191}\u{2193} next model     esc back     ctrl+r refresh")
         );
         shell.route_bytes(b"\x1b[A");
-        assert!(usage_band(&shell)[1].starts_with("usage: anthropic/claude-opus-5, model 1 of 2"));
+        assert!(usage_band(&shell)[1].starts_with("Usage: anthropic/claude-opus-5, model 1 of 2"));
         shell.route_bytes(b"\t");
         assert!(
             usage_band(&shell)[1].contains("model 1 of 2"),
@@ -54637,7 +54278,7 @@ mod tests {
             shell.usage_menu.is_some(),
             "Escape on the details closed it"
         );
-        assert!(usage_band(&shell)[9].starts_with("\u{276f} anthropic"));
+        assert!(bright(&shell, "anthropic"));
 
         for (keys, period) in [
             (&b"\t"[..], "today"),
@@ -54649,22 +54290,23 @@ mod tests {
         ] {
             shell.route_bytes(keys);
             assert!(
-                usage_band(&shell)[8].starts_with(&format!("  model ({period})")),
+                usage_band(&shell)[1].contains(&format!("  [{period}]")),
                 "{keys:?}: {:?}",
                 usage_band(&shell)
             );
         }
         shell.route_bytes(b"\n");
-        assert!(usage_band(&shell)[10].starts_with("\u{276f} openai"), "C-j");
+        assert!(bright(&shell, "openai"), "C-j");
         shell.route_bytes(&[0x0b]);
-        assert!(
-            usage_band(&shell)[9].starts_with("\u{276f} anthropic"),
-            "C-k"
-        );
+        assert!(bright(&shell, "anthropic"), "C-k");
 
-        // Everything else is swallowed: no letter reaches the hidden
-        // composer, Ctrl-D does not leave, Ctrl-C does not reach the runtime.
-        shell.route_bytes(b"abc\x7f\x04\x03");
+        // Everything else is the search's: a letter filters, Ctrl-D over it
+        // does not leave, and Ctrl-C clears it and does not reach the runtime.
+        shell.route_bytes(b"gpt\x04");
+        assert!(usage_band(&shell)[1].starts_with("Usage 1  "));
+        assert!(bright(&shell, "openai/gpt-5.6"));
+        shell.route_bytes(b"\x03");
+        assert!(shell.usage_menu.is_some());
         assert!(shell.editor.is_empty(), "{:?}", shell.editor.text());
         assert!(!shell.leaving(), "Ctrl-D left from behind the dashboard");
         assert_eq!(shell.controlled(), None);
@@ -54675,7 +54317,7 @@ mod tests {
         escape(&mut shell);
         assert!(shell.usage_menu.is_none());
         shell.route_bytes(b"/usage\r");
-        assert!(usage_band(&shell)[8].starts_with("  model (today)"));
+        assert!(usage_band(&shell)[1].contains("  [today]"));
         assert_eq!(rig.started(), 1, "reopened within the floor");
     }
 
@@ -54692,7 +54334,7 @@ mod tests {
         assert_eq!(
             band[1],
             format!(
-                "usage: API key (AI_GATEWAY_API_KEY){}couldn't reach AI Gateway",
+                "Usage: API key (AI_GATEWAY_API_KEY){}couldn't reach AI Gateway",
                 " ".repeat(120 - 35 - 25)
             )
         );
@@ -54872,7 +54514,7 @@ mod tests {
         format!(
             "{}{}{}",
             PALETTE.dim(),
-            settings::key_help(120),
+            settings::key_help(false, 120),
             PALETTE.reset()
         )
     }
@@ -54932,7 +54574,7 @@ mod tests {
                 model.as_str(),
                 "  Reasoning effort         default",
                 "  Fast mode                off",
-                "  Ultra mode               off",
+                "  Ultrafast mode           off",
                 "  Permission mode          ask  auto  full access",
                 "  Session titles           off  on",
                 "  Sound level              off  on",
@@ -55025,10 +54667,6 @@ mod tests {
         );
         shell.route_bytes(&[0x15]);
         shell.route_bytes(b"/model ");
-        assert!(shell
-            .column
-            .active(shell.editor.text(), &shell.model)
-            .is_some());
         assert!(
             !matches!(shell.slot(), Some(Slot::Column)),
             "the model column took the slot"
@@ -55063,7 +54701,7 @@ mod tests {
                 format!("  Model               {}", shell.model),
                 "  Reasoning effort    default".to_string(),
                 "  Fast mode           off".to_string(),
-                "  Ultra mode          off".to_string(),
+                "  Ultrafast mode      off".to_string(),
                 "  Permission mode     ask  auto  full access".to_string(),
                 "  Session titles      off  on".to_string(),
             ]
@@ -55329,59 +54967,24 @@ mod tests {
     }
 
     #[test]
-    fn the_effort_menu_stays_under_a_first_ctrl_c_and_says_the_next_one_leaves() {
-        // `fx-p5-effort-fork-effort-ctrlc-40x120-ctrlc`: the menu stays up,
-        // and its key help gives way to the warning in the statusline grey
-        // until the window closes (`composeEffortMenuHintRow`,
-        // `input_presentation.zig:671-679@481104fd`).
-        let root = tempfile::tempdir().expect("a root");
-        let mut shell = effort_shell(root.path());
-        shell.route_bytes(b"/effort\r");
-        let now = Instant::now();
-        shell.consume(vec![Input::Action(Action::Cancel)], now);
-        shell.settle_band(now);
-        assert!(
-            shell.effort_menu.is_some(),
-            "a first Ctrl-C closed the menu"
-        );
-        assert_eq!(
-            shell.band_rows().last().cloned(),
-            Some(format!(
-                "{}{EXIT_ARMED}{}",
-                PALETTE.statusline(),
-                PALETTE.reset()
-            ))
-        );
-        shell.settle_band(now + EXIT_WINDOW);
-        assert_eq!(
-            shell.band_rows().last().cloned(),
-            Some(format!(
-                "{}{}{}",
-                PALETTE.dim(),
-                effort_menu::key_help(120),
-                PALETTE.reset()
-            ))
-        );
-        assert!(!shell.leaving());
-    }
-
-    #[test]
     fn an_edit_filters_the_effort_menu_and_keeps_the_editable_query() {
         // M2-4 keeps typed effort text as the menu's shared Filter query.
         let root = tempfile::tempdir().expect("a root");
         let mut shell = effort_shell(root.path());
         shell.route_bytes(b"/effort\r");
         shell.route_bytes(b"x");
+        assert_eq!(shell.editor.text(), "x");
         assert_eq!(
-            shell.effort_menu.as_ref().map(|menu| menu.query()),
-            Some("x")
+            effort_text(&shell),
+            ["Effort 1  openai/gpt-6-astra", "", "  xhigh"]
         );
-        assert!(!menu(&shell).is_empty(), "effort filter stayed closed");
-        // A paste is an edit too.
-        shell.route_bytes(b"\x15/effort\r");
-        pasted(&mut shell, "y");
-        assert!(shell.effort_menu.is_none());
-        assert_eq!(shell.editor.text(), "y");
+        // A paste is part of the search too, and none of it is sent.
+        shell.route_bytes(b"\x15");
+        pasted(&mut shell, "low");
+        assert_eq!(
+            effort_text(&shell),
+            ["Effort 1  openai/gpt-6-astra", "", "  low"]
+        );
         assert_eq!(shell.controlled(), None);
     }
 
@@ -55791,21 +55394,22 @@ mod tests {
             "{}",
             shell.hint()
         );
-        // A space opens it on its first row, whatever is in use
-        // (`-space-first`), and the footer shows the default as no level.
+        // A space opens it on the level in use (`-space-first` v0.0.21), and
+        // the footer shows the default as no level.
         shell.route_bytes(b"/effort ");
         assert!(matches!(shell.slot(), Some(Slot::Column)));
         assert_eq!(
             column(&shell),
             levels_at_ten(&["default", "low", "medium", "high", "xhigh"])
         );
-        assert!(shell.hint().ends_with("gpt-6-astra"), "{}", shell.hint());
-        down(&mut shell, 1);
         assert!(
             shell.hint().ends_with("gpt-6-astra \u{b7} low"),
             "{}",
             shell.hint()
         );
+        shell.route_bytes(b"\x1b[A");
+        assert!(shell.hint().ends_with("gpt-6-astra"), "{}", shell.hint());
+        down(&mut shell, 1);
         shell.route_bytes(b"zz");
         assert_eq!(column(&shell)[0], "          no matching effort");
         // Nothing marked: the level in force.
@@ -55847,12 +55451,13 @@ mod tests {
         );
         assert_eq!(profile_at(root.path()), "{\n  \"effort\": \"high\"\n}\n");
         assert!(change(&mut shell).effort_only);
-        // A space typed in the column goes nowhere; Left is the caret's.
+        // A space typed in the column is text; Left is the caret's.
         shell.route_bytes(b"/effort hi ");
-        assert_eq!(shell.editor.text(), "/effort hi");
+        assert_eq!(shell.editor.text(), "/effort hi ");
+        assert_eq!(column(&shell), levels_at_ten(&["high", "xhigh"]));
         let caret = shell.cursor().1;
         shell.route_bytes(b"\x1b[D");
-        assert_eq!(shell.editor.text(), "/effort hi");
+        assert_eq!(shell.editor.text(), "/effort hi ");
         assert_eq!(shell.cursor().1, caret - 1);
         shell.route_bytes(b"\x1b[C");
         // Enter takes the marked row of a filter that keeps two.
@@ -56272,7 +55877,8 @@ mod tests {
             ["  Model    xai/grok-4.7".to_string()]
         );
 
-        // Right opens it too; Tab closes it with the tab change.
+        // Right opens it too, and Tab is its provider tab's, as in `/model`
+        // (`fx-settings-model-list-40x120-tab` v0.0.21).
         let mut right = with_settings(root.path());
         right.apply(UiEvent::CatalogLoaded {
             due: CatalogDue::at(catalog_now() + crate::provider::model::REFRESH_INTERVAL),
@@ -56288,17 +55894,25 @@ mod tests {
         assert!(right.model_menu.is_none());
         assert_eq!(right.model, "openai/gpt-6-astra");
         right.route_bytes(RIGHT);
+        assert!(settings_text(&right)[0].ends_with("  [All]  models  < All >"));
         right.route_bytes(b"\t");
-        assert!(right.model_menu.is_none(), "Tab left the list open");
-        assert!(settings_text(&right)[0].contains("[Interface]"));
+        assert!(settings_text(&right)[0].ends_with("  [All]  models  < Anthropic >"));
+        assert_eq!(
+            right.band_rows().last().cloned(),
+            Some(format!(
+                "{}{}{}",
+                PALETTE.dim(),
+                settings::key_help(true, 120),
+                PALETTE.reset()
+            ))
+        );
+        right.route_bytes(b"\r");
+        assert_eq!(right.model, "anthropic/claude-opus-5");
     }
 
     #[test]
-    fn escape_over_the_model_list_closes_the_settings_menu_and_leaves_the_list_as_models_menu() {
-        // `fx-settings-model-40x120-esc`: upstream's Escape is the settings
-        // menu's alone (`cancelSettingsMenu` before `cancelModelMenu`,
-        // `app_input_runtime.zig:3146`), so the list it had open stays up as
-        // `/model`'s menu.
+    fn escape_over_the_model_list_closes_the_settings_menu_with_it() {
+        // `fx-settings-model-40x120-esc` v0.0.21.
         let root = tempfile::tempdir().expect("a root");
         let mut shell = with_settings(root.path());
         shell.apply(UiEvent::CatalogLoaded {
@@ -56310,8 +55924,7 @@ mod tests {
         shell.route_bytes(b"\r");
         escape(&mut shell);
         assert!(shell.settings_menu.is_none());
-        assert!(matches!(shell.slot(), Some(Slot::Models(_))));
-        assert_eq!(visible_text(&menu(&shell)[0]), "models   < All >");
+        assert!(shell.slot().is_none() && shell.model_menu.is_none());
     }
 
     #[test]
@@ -56338,7 +55951,7 @@ mod tests {
                 "                      fake/model-a".to_string(),
                 "  Reasoning effort    default".to_string(),
                 "  Fast mode           off".to_string(),
-                "  Ultra mode          off".to_string(),
+                "  Ultrafast mode      off".to_string(),
             ]
         );
 
@@ -56407,7 +56020,7 @@ mod tests {
         down(&mut shell, 1);
         assert_eq!(
             settings_text(&shell)[10],
-            "  Ultra mode               off  on"
+            "  Ultrafast mode           off  on"
         );
         shell.route_bytes(RIGHT);
         typed.route_bytes(b"/ultrafast on\r");
@@ -58801,14 +58414,15 @@ mod tests {
     }
 
     #[test]
-    fn the_panel_swallows_every_key_it_does_not_bind_and_a_paste_reaches_the_composer() {
+    fn the_panel_swallows_every_key_it_does_not_bind_and_refuses_a_paste() {
         // `cap/panels/new/fx-p5-panels-keys-40x120-{btab,tab-pgdn,paste,
-        // ctrl-c,after-ctrl-c-esc}`: Shift-Tab changes no mode, Tab and Page
-        // Down change nothing, a paste leaves the panel as it was and lands in
-        // the hidden composer, a Ctrl-C neither arms the exit nor clears that
-        // draft, and Escape shows it.
+        // ctrl-c,after-ctrl-c-esc}` v0.0.21: Shift-Tab changes no mode, Tab and
+        // Page Down change nothing, a paste leaves the panel as it was and is
+        // refused in the status line, a Ctrl-C neither arms the exit nor clears
+        // the draft behind it, and Escape shows that.
         let mut shell = shell(40, 120);
         let mode = shell.mode;
+        shell.route_bytes(b"typed words");
         shell.open_info_panel(fx_status_panel());
         let open = shell.band_rows();
         assert_eq!(open.len(), 1 + 13 + 1 + 1);
@@ -58818,12 +58432,20 @@ mod tests {
         assert_eq!(shell.mode, mode, "Shift-Tab moved the mode under the panel");
         shell.route_bytes(b"\t\x1b[6~\x1b[5~x/");
         assert_eq!(shell.band_rows(), open, "a key it does not bind moved it");
-        assert!(shell.editor.is_empty(), "a typed key reached the composer");
+        assert_eq!(
+            shell.editor.text(),
+            "typed words",
+            "a typed key reached the composer"
+        );
 
         pasted(&mut shell, "pasted words");
+        assert_eq!(
+            noted(&mut shell).as_deref(),
+            Some("paste not added while a menu is open; paste again")
+        );
         assert_eq!(shell.band_rows(), open, "the paste moved the panel");
         assert!(shell.info_panel.is_some());
-        assert_eq!(shell.editor.text(), "pasted words");
+        assert_eq!(shell.editor.text(), "typed words");
 
         shell.route_bytes(&[0x03]);
         assert!(
@@ -58833,13 +58455,13 @@ mod tests {
         assert_eq!(shell.band_rows(), open);
         assert_eq!(
             shell.editor.text(),
-            "pasted words",
+            "typed words",
             "a Ctrl-C cleared the draft"
         );
 
         escape(&mut shell);
         assert!(shell.info_panel.is_none());
-        assert_eq!(shell.band_rows()[0], composer_row("pasted words"));
+        assert_eq!(shell.band_rows()[0], composer_row("typed words"));
         assert!(shell.document().is_empty());
         assert!(shell.sent.try_recv().is_err());
     }
@@ -59527,7 +59149,7 @@ mod tests {
     }
 
     #[test]
-    fn an_undo_a_redo_or_a_select_all_closes_the_fork_and_effort_menus_as_an_edit_does() {
+    fn an_undo_a_redo_or_a_select_all_closes_the_fork_menu_as_an_edit_does() {
         // Upstream runs `dismissActiveMenusThenRedraw` first for each, whether
         // or not it moves anything (`.select_all`, `.undo`, `.redo`,
         // `app_input_runtime.zig:332-391@481104fd`); here an undo with nothing
@@ -59542,10 +59164,12 @@ mod tests {
             forked_menu(&mut shell, three_points());
             shell.route_bytes(key);
             assert!(shell.fork_menu.is_none(), "{name} left the fork menu up");
+            // `/effort`'s reads the composer, so none of them closes it.
             shell.route_bytes(b"/effort\r");
             assert!(shell.effort_menu.is_some());
             shell.route_bytes(key);
-            assert!(shell.effort_menu.is_none(), "{name} left /effort's menu up");
+            assert!(shell.effort_menu.is_some(), "{name} closed /effort's menu");
+            escape(&mut shell);
             fork_asked(&mut shell);
             shell.route_bytes(key);
             shell.apply(UiEvent::ForkPoints(ForkPoints::Points(three_points())));
@@ -60371,27 +59995,6 @@ mod tests {
         assert!(shell
             .take_title()
             .is_some_and(|title| !title.contains(['\u{1b}', '\u{7}', '\u{9b}'])));
-    }
-
-    #[test]
-    fn the_fork_menu_stays_under_a_first_ctrl_c_and_says_the_next_one_leaves() {
-        // `composeForkMenuHintRow`'s `ctrl_c_pending`
-        // (`input_presentation.zig:704-712@481104fd`).
-        let mut shell = shell(40, 120);
-        forked_menu(&mut shell, three_points());
-        let now = Instant::now();
-        shell.consume(vec![Input::Action(Action::Cancel)], now);
-        shell.settle_band(now);
-        assert!(shell.fork_menu.is_some(), "a first Ctrl-C closed the menu");
-        assert_eq!(
-            shell.band_rows().last().cloned(),
-            Some(format!(
-                "{}{EXIT_ARMED}{}",
-                PALETTE.statusline(),
-                PALETTE.reset()
-            ))
-        );
-        assert!(!shell.leaving());
     }
 
     #[test]
@@ -63111,14 +62714,11 @@ mod tests {
         shell.settle_column(catalog_now());
         assert_eq!(catalog_asks(&mut shell), [], "asked inside the backoff");
         assert_eq!(column(&shell)[0], "         unable to load models");
-        // Past it, the frame asks -- and the column goes on saying the
-        // failure while the read is on its way: upstream's retry leaves the
-        // cache `.failed` (`model_cache_runtime.zig:633-634`), which its
-        // column reads (`app_render_runtime.zig:752-753`).
+        // Past it, the frame asks, and the column says it is loading.
         shell.shell.animation_turned = true;
         shell.settle_column(catalog_now() + Duration::from_secs(4));
         assert_eq!(catalog_asks(&mut shell), [("activity", false)]);
-        assert_eq!(column(&shell)[0], "         unable to load models");
+        assert_eq!(column(&shell)[0], "         loading models...");
     }
 
     // -----------------------------------------------------------------------
@@ -63969,7 +63569,7 @@ mod tests {
         assert!(
             effort_text(&f)
                 .iter()
-                .any(|line| line.contains("no matching levels")),
+                .any(|line| line.contains("No levels found.")),
             "{:?}",
             effort_text(&f)
         );
@@ -64024,26 +63624,31 @@ mod tests {
     #[test]
     fn sh_m2_wire_usage_filter_selects_the_shown_name_and_keeps_it_on_clear() {
         let (mut f, rig) = wire_usage();
+        let bright = |f: &Fixture, model: &str| {
+            let marked = format!("  {}{model}", PALETTE.subtitle());
+            f.band_rows().iter().any(|row| row.starts_with(&marked))
+        };
         f.route_read(b"gpt\x1b[B");
-        let shown = usage_band(&f);
-        assert!(!shown.iter().any(|line| line.contains("anthropic/opus")));
-        assert!(
-            shown.iter().any(|line| line.starts_with("❯ openai/gpt-6")),
-            "{shown:?}"
-        );
-        f.route_read(b"\x7f\x7f\x7f");
-        assert!(f.usage_menu.as_ref().unwrap().query().is_empty());
-        // The table marks the selected row. Only the detail header reports
-        // its position in the unfiltered list.
-        assert!(usage_band(&f)
+        assert!(!usage_band(&f)
             .iter()
-            .any(|row| row.starts_with("❯ openai/gpt-6")));
+            .any(|line| line.contains("anthropic/opus")));
+        assert!(bright(&f, "openai/gpt-6"), "{:?}", f.band_rows());
+        f.route_read(b"\x7f\x7f\x7f");
+        assert!(f.editor.is_empty());
+        assert!(bright(&f, "openai/gpt-6"));
         f.route_read(b"\r");
         assert!(
             usage_band(&f)[1].contains("openai/gpt-6, model 3 of 3"),
             "{:?}",
             usage_band(&f)
         );
+        // Over a detail screen a search is given up the same way, and the
+        // screen stays on its model (`preserveSelectionAfterQueryClear`).
+        f.route_read(b"gpt");
+        assert!(usage_band(&f)[1].contains("openai/gpt-6, model 2 of 2"));
+        f.route_read(b"\x03");
+        assert!(f.editor.is_empty());
+        assert!(usage_band(&f)[1].contains("openai/gpt-6, model 3 of 3"));
         assert_eq!(rig.started(), 0);
         assert!(!f.leaving());
     }
@@ -64196,21 +63801,6 @@ mod tests {
         fixture.usage_menu = None;
         fixture.handle_key_report(ctrl_r());
         assert!(fixture.usage_menu.is_none());
-    }
-
-    #[test]
-    fn sh_m2_usage_text_and_backspace_update_query_without_touching_composer() {
-        let mut fixture = shell(24, 80);
-        fixture.usage_menu = Some(UsageScreen::open(
-            fixture.usage_period,
-            fixture.usage.snapshot(),
-        ));
-        fixture.offer_to_usage(Input::Text('g'));
-        fixture.offer_to_usage(Input::Text('p'));
-        assert_eq!(fixture.usage_menu.as_ref().unwrap().query(), "gp");
-        fixture.offer_to_usage(Input::Action(Action::Backspace));
-        assert_eq!(fixture.usage_menu.as_ref().unwrap().query(), "g");
-        assert_eq!(fixture.editor.text(), "");
     }
 
     // -- the text not sent --------------------------------------------------
@@ -64868,6 +64458,173 @@ mod tests {
             });
             shell.settle_band(Instant::now());
             assert_eq!(shell.editor.text(), back, "{delta:?} {stop}");
+        }
+    }
+
+    // -- leaving a menu -----------------------------------------------------
+
+    /// Every menu a command opens, whether it is up, and whether what is
+    /// typed over it is its search -- which is `None` for a panel, which
+    /// stands in the composer's place.
+    const LEFT_MENUS: [(&str, IsOpen, Option<bool>); 13] = [
+        ("/help", |shell| shell.help_menu.is_some(), Some(true)),
+        (
+            "/settings",
+            |shell| shell.settings_menu.is_some(),
+            Some(true),
+        ),
+        ("/model", |shell| shell.model_menu.is_some(), Some(true)),
+        ("/resume", |shell| shell.sessions.is_some(), Some(true)),
+        ("/skills", |shell| shell.skills_menu.is_some(), Some(true)),
+        ("/effort", |shell| shell.effort_menu.is_some(), Some(true)),
+        ("/usage", |shell| shell.usage_menu.is_some(), Some(true)),
+        ("/mcp", |shell| shell.mcp_menu.is_some(), Some(true)),
+        ("/fork", |shell| shell.fork_menu.is_some(), Some(false)),
+        ("/status", |shell| shell.info_panel.is_some(), None),
+        ("/permissions", |shell| shell.info_panel.is_some(), None),
+        ("/statusline", |shell| shell.statusline_menu.is_some(), None),
+        ("/workspace", |shell| shell.workspace_menu.is_some(), None),
+    ];
+
+    /// `command` typed after a picture's badge, and its menu open.
+    fn over_a_picture(command: &str, open: IsOpen) -> Skilled {
+        let mut skilled = skilled();
+        let shell: &mut Fixture = &mut skilled;
+        std::fs::write(
+            shell.workspace.join("shot.png"),
+            crate::image::fixture::SHOT_PNG,
+        )
+        .expect("shot");
+        shell.apply(UiEvent::CatalogLoaded {
+            due: CatalogDue::at(catalog_now() + crate::provider::model::REFRESH_INTERVAL),
+            provider: ProviderId::Gateway,
+            entries: harness_rows(),
+        });
+        shell.model = "openai/gpt-6-astra".to_string();
+        shell.route_bytes(b"/image shot.png\r");
+        assert_eq!(attached_ids(shell), [1]);
+        shell.route_bytes(format!("{command}\r").as_bytes());
+        match command {
+            "/skills" => skills_landed(shell),
+            "/fork" => shell.apply(UiEvent::ForkPoints(ForkPoints::Points(three_points()))),
+            _ => {}
+        }
+        taken_up(shell);
+        assert!(open(shell), "{command} opened nothing");
+        shell.settle_band(Instant::now());
+        skilled
+    }
+
+    /// The composer holds the picture again, and nothing was sent or left.
+    fn picture_is_back(shell: &mut Fixture, what: &str) {
+        shell.settle_band(Instant::now());
+        assert_eq!(shell.editor.text(), "[Image 1] ", "{what}");
+        assert_eq!(attached_ids(shell), [1], "{what}");
+        assert!(!shell.leaving(), "{what}: xfx left");
+        assert!(!shell.exit_armed, "{what}: the next Ctrl-C leaves");
+        assert!(shell.sent.try_recv().is_err(), "{what}: something was sent");
+    }
+
+    #[test]
+    fn a_key_that_closes_a_menu_gives_the_pictures_back_and_never_leaves() {
+        for (command, open, searches) in LEFT_MENUS {
+            for (key, name) in [(0x1b, "Escape"), (0x03, "Ctrl-C"), (0x04, "Ctrl-D")] {
+                let what = format!("{name} over {command}");
+                let mut skilled = over_a_picture(command, open);
+                if key != 0x1b {
+                    skilled.route_bytes(&[key]);
+                }
+                // A panel takes neither control key (`p5-panels-keys`).
+                if key == 0x1b || searches.is_none() {
+                    assert!(open(&skilled), "{what}: the panel went");
+                    escape(&mut skilled);
+                }
+                assert!(!open(&skilled), "{what}: the menu stayed");
+                picture_is_back(&mut skilled, &what);
+            }
+        }
+    }
+
+    #[test]
+    fn tab_and_shift_tab_stay_with_the_menu_that_searches() {
+        // `tabComposerMenu` v0.0.21: a menu with no tabs to change ignores
+        // both (`fx-p5-effort-fork-effort-backtab-40x120-backtab-esc`), so
+        // neither reaches the permission mode or the draft behind it.
+        for (command, open, searches) in LEFT_MENUS {
+            if searches != Some(true) {
+                continue;
+            }
+            let mut skilled = over_a_picture(command, open);
+            let mode = skilled.mode;
+            for key in [&b"\x1b[Z"[..], b"\t"] {
+                skilled.route_bytes(key);
+                assert_eq!(skilled.mode, mode, "{command}: {key:?}");
+                assert!(open(&skilled), "{command}: {key:?} closed it");
+                assert_eq!(skilled.editor.text(), "", "{command}: {key:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_paste_over_a_panel_is_refused_and_says_so() {
+        // `dropCompactMenuPaste` v0.0.21: a panel hides the composer, so what
+        // a paste put there would be a draft nobody saw
+        // (`fx-p5-panels-keys-40x120-paste`, `-after-ctrl-c-esc`).
+        for (command, open, searches) in LEFT_MENUS {
+            if searches.is_some() {
+                continue;
+            }
+            let mut skilled = over_a_picture(command, open);
+            pasted(&mut skilled, "pasted words");
+            assert!(open(&skilled), "{command}: the paste closed it");
+            assert_eq!(
+                noted(&mut skilled).as_deref(),
+                Some("paste not added while a menu is open; paste again"),
+                "{command}"
+            );
+            escape(&mut skilled);
+            picture_is_back(&mut skilled, command);
+        }
+    }
+
+    #[test]
+    fn a_menus_search_starts_empty_and_goes_with_the_menu() {
+        for (command, open, searches) in LEFT_MENUS {
+            if searches != Some(true) {
+                continue;
+            }
+            for (key, name) in [(0x1b, "Escape"), (0x03, "Ctrl-C"), (0x04, "Ctrl-D")] {
+                let what = format!("{name} over a search in {command}");
+                let mut skilled = over_a_picture(command, open);
+                assert_eq!(skilled.editor.text(), "", "{what}: it starts empty");
+                skilled.route_bytes(b"zz");
+                assert_eq!(skilled.editor.text(), "zz", "{what}: the composer is it");
+                if key == 0x1b {
+                    escape(&mut skilled);
+                } else {
+                    skilled.route_bytes(&[key]);
+                }
+                match (name, command) {
+                    // `/usage` gives its search up first (`exitUsageMenuIfActive`).
+                    ("Ctrl-C", "/usage") => {
+                        assert!(open(&skilled), "{what}");
+                        assert_eq!(skilled.editor.text(), "", "{what}");
+                        skilled.route_bytes(&[key]);
+                    }
+                    // Over a typed search Ctrl-D is the forward delete, but in
+                    // `/effort` (`ctrlDComposerMenu`).
+                    ("Ctrl-D", command) if command != "/effort" => {
+                        assert!(open(&skilled), "{what}");
+                        assert_eq!(skilled.editor.text(), "zz", "{what}");
+                        skilled.route_bytes(b"\x01\x04");
+                        assert_eq!(skilled.editor.text(), "z", "{what}");
+                        skilled.route_bytes(b"\x04\x04");
+                    }
+                    _ => {}
+                }
+                assert!(!open(&skilled), "{what}: the menu stayed");
+                picture_is_back(&mut skilled, &what);
+            }
         }
     }
 }

@@ -42,6 +42,15 @@ upstream `fx`.** What is and is not implemented lives in
 
 ### Fixed
 
+- Closing a menu gives back what you had typed, with its pictures and pasted
+  text. Escape and Ctrl+C close every menu, and so does Ctrl+D when nothing is
+  typed in it. None of them quits xfx any more, and Ctrl+O no longer hides a menu.
+- `/model <id> <level>` works before the model list has loaded, and a refused level
+  says which ones the model has. The columns under `/model ` follow the text
+  however it got there, so a pasted line works too. They start on the level and
+  speed in use, and the footer shows no speed before you choose one.
+- `/usage` and `/effort` search as you type. `Ctrl+R` reads `/usage` again.
+- On exit the command that resumes the session has a line to itself.
 - A busy provider, a lost connection or a cut answer no longer ends the turn. The
   request goes again after 1, 2, 4, 8, 16 and then 30 seconds, and the row says
   why and which try it is. A cut answer is replaced by the whole one. Escape

@@ -18,7 +18,7 @@
 //! way** (`applySettingsCatalogChange`, `app_commands.zig:4110-4210`): a status
 //! line row is `/statusline <item>` with both of its notices, the permission
 //! row is `/permissions <mode>`, the sound row is `/sound <level>`, and
-//! `Fast mode` and `Ultra mode` are `/fast` and `/ultrafast on|off` when they
+//! `Fast mode` and `Ultrafast mode` are `/fast` and `/ultrafast on|off` when they
 //! differ from the session. The four
 //! preferences that have no command of their own are written to the profile
 //! and announce the write (`persistUserPreferences`, `app_commands.zig:167-192`).
@@ -36,8 +36,8 @@
 //! `composeModelRow`, `settings_menu_presentation.zig:15-19`, `:277-310`): up to
 //! six model ids at the value column, the marked one bold, or one dim line
 //! four columns in while there is nothing to list. The arrows move its mark,
-//! Left and Enter use the marked model and close it, Tab closes it with the
-//! tab change. It is `/model`'s menu, held by the shell
+//! Left and Enter use the marked model and close it, Tab walks its provider
+//! tabs. It is `/model`'s menu, held by the shell
 //! ([`super::model_menu::ModelMenu::inline`]); this module only lays it out.
 //!
 //! # What it lists
@@ -128,6 +128,14 @@ const KEY_HELP: [&str; 5] = [
     "\u{2191}\u{2193} navigate  tab category  \u{2190}\u{2192} change  esc close",
     "\u{2191}\u{2193} move  tab category  \u{2190}\u{2192} change  esc",
     "tab category  \u{2190}\u{2192} change  esc",
+    "tab \u{2190}\u{2192} esc",
+];
+/// The same while the list of models is open: Tab is its provider tab's.
+const MODELS_HELP: [&str; 5] = [
+    "\u{2191}\u{2193} navigate     tab provider     \u{2190}\u{2192} change     esc close",
+    "\u{2191}\u{2193} navigate  tab provider  \u{2190}\u{2192} change  esc close",
+    "\u{2191}\u{2193} move  tab provider  \u{2190}\u{2192} change  esc",
+    "tab provider  \u{2190}\u{2192} change  esc",
     "tab \u{2190}\u{2192} esc",
 ];
 
@@ -314,7 +322,7 @@ const SPECS: [Spec; 13] = [
     Spec {
         id: Setting::UltraMode,
         category: Category::Agent,
-        label: "Ultra mode",
+        label: "Ultrafast mode",
         description: "Request the highest-speed mode when the model supports it",
     },
     Spec {
@@ -505,9 +513,6 @@ pub(crate) enum SettingsAction {
     /// Enter: the list under the `Model` row -- or, with it open, the marked
     /// model -- and nothing on any other row.
     Open,
-    /// Close it and empty the search (`cancelSettingsMenu`, `:3292-3294`).
-    /// Escape.
-    Close,
 }
 
 impl SettingsAction {
@@ -526,7 +531,6 @@ impl SettingsAction {
             Action::Left => Some(Self::Previous),
             Action::Right => Some(Self::Next),
             Action::Submit => Some(Self::Open),
-            Action::Escape => Some(Self::Close),
             _ => None,
         }
     }
@@ -602,18 +606,10 @@ impl SettingsMenu {
         }
     }
 
-    /// Where the mark and the window are, for [`Self::keep`].
+    /// Where the mark and the window are.
+    #[cfg(test)]
     pub(crate) fn mark(&self) -> (usize, usize) {
         (self.selected, self.window_start)
-    }
-
-    /// Puts them back where [`Self::mark`] read them: a line break
-    /// fx's `insert_newline` puts in the search syncs no catalog menu
-    /// (`app_input_runtime.zig:513-521@481104fd`). The mark is read modulo
-    /// what is listed, as fx's is.
-    pub(crate) fn keep(&mut self, (selected, window_start): (usize, usize)) {
-        self.selected = selected;
-        self.window_start = window_start;
     }
 
     fn reset(&mut self) {
@@ -853,7 +849,10 @@ impl SettingsMenu {
             return rows;
         }
         if layout.header {
-            rows.push(self.header(items.len(), cols, palette));
+            rows.push(match snapshot.models {
+                Some(menu) => self.models_header(items.len(), menu, cols, palette),
+                None => self.header(items.len(), cols, palette),
+            });
             rows.push(String::new());
         }
         if items.is_empty() {
@@ -911,6 +910,24 @@ impl SettingsMenu {
             super::frame::clip(&format!("[{}]", self.category.label()), cols),
             palette.reset()
         )
+    }
+
+    /// The header while the list of models is open: Tab changes its provider
+    /// tab, so that tab stands where the categories were
+    /// (`composeModelListHeader`, `settings_menu_presentation.zig` v0.0.21).
+    fn models_header(&self, count: usize, menu: &ModelMenu, cols: u16, palette: Palette) -> String {
+        let row = format!(
+            "{bright}Settings {count}{reset}{GAP}{tab}{GAP}{dim}models{GAP}{reset}{bright}< {provider} >{reset}",
+            bright = palette.subtitle(),
+            dim = palette.dim(),
+            reset = palette.reset(),
+            tab = painted_tab(self.category, true, palette),
+            provider = menu.tab_label(),
+        );
+        if cells(&row) <= usize::from(cols) {
+            return row;
+        }
+        format!("{}{}", super::frame::clip(&row, cols), palette.reset())
     }
 }
 
@@ -1088,15 +1105,11 @@ fn row_budget(terminal_rows: u16, input_extra: u16) -> u16 {
         .clamp(1, MOST_ROWS)
 }
 
-/// What the hint row says while the menu is up, on a screen `cols` wide.
-///
-/// The widest of [`KEY_HELP`] that fits, and the narrowest when none does.
-pub(crate) fn key_help(cols: u16) -> &'static str {
-    KEY_HELP
-        .iter()
-        .copied()
-        .find(|candidate| cells(candidate) <= usize::from(cols))
-        .unwrap_or(KEY_HELP[KEY_HELP.len() - 1])
+/// What the hint row says while the menu is up, on a screen `cols` wide, and
+/// with the Model row's list open or not.
+pub(crate) fn key_help(models_open: bool, cols: u16) -> &'static str {
+    let variants = if models_open { &MODELS_HELP } else { &KEY_HELP };
+    super::picker::keys_that_fit(variants, cols)
 }
 
 #[cfg(test)]
@@ -1220,8 +1233,8 @@ mod tests {
             " ".repeat(16)
         ));
         expected.push(format!(
-            "  {DIM}Ultra mode{RESET}{}{BRIGHT}off{RESET}",
-            " ".repeat(15)
+            "  {DIM}Ultrafast mode{RESET}{}{BRIGHT}off{RESET}",
+            " ".repeat(11)
         ));
         expected.push(choice_row(
             "Permission mode",
@@ -1332,7 +1345,7 @@ mod tests {
                     ..snapshot
                 }
             ),
-            ["Ultra mode"]
+            ["Ultrafast mode"]
         );
         assert_eq!(
             labels(
@@ -1368,7 +1381,7 @@ mod tests {
                 "Model",
                 "Reasoning effort",
                 "Fast mode",
-                "Ultra mode",
+                "Ultrafast mode",
                 "Permission mode",
                 "Session titles"
             ]
@@ -1731,15 +1744,23 @@ mod tests {
     #[test]
     fn the_hint_row_is_upstreams_widest_key_help_that_fits() {
         assert_eq!(
-            key_help(120),
+            key_help(false, 120),
             "\u{2191}\u{2193} navigate     tab category     \u{2190}\u{2192} change     esc close"
         );
         assert_eq!(
-            key_help(50),
+            key_help(false, 50),
             "\u{2191}\u{2193} navigate  tab category  \u{2190}\u{2192} change  esc close"
         );
-        assert_eq!(key_help(30), "tab category  \u{2190}\u{2192} change  esc");
-        assert_eq!(key_help(5), "tab \u{2190}\u{2192} esc");
+        assert_eq!(
+            key_help(false, 30),
+            "tab category  \u{2190}\u{2192} change  esc"
+        );
+        assert_eq!(key_help(false, 5), "tab \u{2190}\u{2192} esc");
+        // With the list of models open, Tab is its provider tab's.
+        assert_eq!(
+            key_help(true, 120),
+            "\u{2191}\u{2193} navigate     tab provider     \u{2190}\u{2192} change     esc close"
+        );
     }
 
     #[test]
