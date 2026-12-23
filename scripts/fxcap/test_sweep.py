@@ -309,6 +309,15 @@ class Normalize(unittest.TestCase):
             with self.subTest(fx=fx):
                 self.assertNotEqual(compare(fx, xfx, self.led), [])
 
+    def test_a_version_is_compared_as_it_is_painted(self):
+        """The value is one colour in both, and xfx's has a blank in it."""
+        row = "\x1b[38;5;255mversion:\x1b[38;5;%sm %s\x1b[39m"
+        fx, xfx = "\u00bb " + row % (250, "0.0.21"), "\u00bb " + row
+        for value in ("1.0.0", "1.0.0 (release)", "0.3.0 (debug 2026-12-23-1146-fb2e41f3e025)"):
+            with self.subTest(value=value):
+                self.assertEqual(compare(fx, xfx % (250, value), self.led), [])
+                self.assertEqual(len(compare(fx, xfx % (245, value), self.led)), 1)
+
     def test_v20_only_run_clocks_and_trace_randomness_move(self):
         for fx, xfx in (
             ("fx-trace-2026-12-19-123456-012345abcdef.jsonl", "xfx-trace-2026-12-20-020301-abcdef123456.jsonl"),

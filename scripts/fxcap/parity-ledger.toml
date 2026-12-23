@@ -77,8 +77,8 @@ source = [".prd/tui-phase4/receipts/m1/README.md:78-79", "scripts/fxcap/cells.py
 id = "product-version"
 fx = '^([*»] version: )\d+\.\d+\.\d+$|^(  build_(?:channel|revision)=)\S+$'
 xfx = '^([*»] version: )\d+\.\d+\.\d+(?:-\S+| \([a-z]+(?: \S+)?\))?$|^(  build_(?:channel|revision)=)\S+$'
-replace = '\1\2<build>'
-why = "The product's own version, build channel and revision, as `/version` and `/status` print them: upstream's shape (`* version: <semver>`, `» version:` since fx v0.0.21, `build_channel=`, `build_revision=`), each product's values (fx 0.0.13 stable c1db919112c5, xfx `0.2.0 (debug 2026-11-10-0019-<rev>)` since the user's llmux format of 2026-11-10, bare `0.1.0` before it). The banner's version is the banner rule's."
+replace = '\1\2<ver>'
+why = "The product's own version, build channel and revision, as `/version` and `/status` print them: upstream's shape (`* version: <semver>`, `» version:` since fx v0.0.21, `build_channel=`, `build_revision=`), each product's values (fx 0.0.13 stable c1db919112c5, xfx `0.2.0 (debug 2026-11-10-0019-<rev>)` since the user's llmux format of 2026-11-10, bare `0.1.0` before it). The banner's version is the banner rule's. The word in its place is no longer than the shortest version, so each of its cells stands on one of the value's own and is compared in its colour: a longer one ran on to the blank in `1.0.0 (release)`, which has none, and 39 pairs differed in that cell alone."
 source = ["docs/parity.md:118"]
 
 [[normalization]]
