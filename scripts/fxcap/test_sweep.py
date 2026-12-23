@@ -674,7 +674,7 @@ class Ledger(unittest.TestCase):
             ("not-sent", "asked", "! Not sent: invalid e2e gateway url", "V1-RETRY"),
             ("p5-panels-sweep-a", "provider", "            google", "left out of 1.0 (.prd/09-v1-scope.md): sign-in"),
             ("settings", "open", "  Message background    off  on",
-             "proposed by V1-SLASH for leaving out of 1.0, not decided (.prd/09-v1-scope.md): `Message background`, `Rex session names` and the sound's `max`"),
+             "left out of 1.0 (.prd/09-v1-scope.md): `Message background`, `Rex session names` and the sound's `max`"),
             ("p5-mcp-verbs", "list", "  fixture  ~/.xfx/mcp.json  stdio      connecting",
              "decided for 1.0 (docs/parity.md, MCP client runtime): servers start at launch"),
             ("p5-mcp-verbs", "list", "» This repo contains .mcp.json – it's ignored until you trust this folder. Run /trust.",
