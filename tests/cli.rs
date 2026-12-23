@@ -16,7 +16,8 @@ use std::process::{Command, Output};
 use serde_json::Value;
 use tempfile::TempDir;
 use xfx::config::{
-    CredentialSource, DiagnosticCause, Environment, PermissionMode, RuntimeConfig, SettingSource,
+    ConfigLayer, CredentialSource, DiagnosticCause, Environment, PermissionMode, RuntimeConfig,
+    SettingSource,
 };
 use xfx::provider::{resolve_credential_for, ProviderCredential, ProviderId};
 
@@ -1676,6 +1677,57 @@ fn a_provider_key_outranks_a_legacy_backend_key_and_the_disagreement_is_reported
         .unwrap_or_else(|| panic!("no conflict reported: {details:?}"));
     assert!(conflict.contains("provider=llmux"), "{conflict}");
     assert!(conflict.contains("backend=gateway"), "{conflict}");
+}
+
+#[test]
+fn only_the_users_own_file_can_set_the_two_keys_that_disagree() {
+    // What the diagnostic's layer says: `user` is `~/.xfx/settings.json` with
+    // its `workspaces` entries, and no other layer has a say in either key.
+    let here = |sandbox: &Sandbox| {
+        serde_json::to_string(&sandbox.workspace.display().to_string()).unwrap()
+    };
+    for (global, entry) in [
+        (r#""provider":"llmux","backend":"gateway""#, ""),
+        (r#""provider":"llmux""#, r#""backend":"gateway""#),
+        (r#""backend":"llmux""#, r#""provider":"gateway""#),
+        ("", r#""provider":"llmux","backend":"gateway""#),
+    ] {
+        let sandbox = Sandbox::new();
+        let global = global
+            .is_empty()
+            .then(String::new)
+            .unwrap_or(format!("{global},"));
+        sandbox.write_user_settings(&format!(
+            "{{{global}\"workspaces\":{{{}:{{{entry}}}}}}}",
+            here(&sandbox)
+        ));
+        let config =
+            RuntimeConfig::load_with(&environment(&sandbox.home, &[]), &sandbox.workspace).unwrap();
+        let layers: Vec<_> = config
+            .diagnostics
+            .iter()
+            .filter(|d| d.cause == DiagnosticCause::ConflictingProviderSelection)
+            .map(|d| d.layer)
+            .collect();
+        assert_eq!(layers, [ConfigLayer::User], "{global} then {entry}");
+    }
+
+    // The project's file names both, and the environment tries to.
+    let sandbox = Sandbox::new();
+    sandbox.write_user_settings(r#"{"provider":"gateway"}"#);
+    sandbox.write_project_settings(r#"{"provider":"llmux","backend":"llmux"}"#);
+    let tries = [("XFX_PROVIDER", "llmux"), ("XFX_BACKEND", "llmux")];
+    let config =
+        RuntimeConfig::load_with(&environment(&sandbox.home, &tries), &sandbox.workspace).unwrap();
+    assert_eq!(config.provider, ProviderId::Gateway);
+    assert!(
+        config
+            .diagnostics
+            .iter()
+            .all(|d| d.cause == DiagnosticCause::IgnoredProjectProfileSetting),
+        "{:?}",
+        config.diagnostics
+    );
 }
 
 #[test]
