@@ -863,10 +863,21 @@ impl EventSink for CopyErrorNamed<'_> {
     /// what the turn produced, and a wait is not.
     fn resending(&mut self, resend: &crate::output::Resend<'_>) {
         if self.json {
-            let line = crate::output::resend_line(&resend.cause(), resend.delay, resend.attempt);
-            let _ = writeln!(io::stderr(), "[notice] {line}");
+            self.remark(&crate::output::resend_line(
+                &resend.cause(),
+                resend.delay,
+                resend.attempt,
+            ));
         } else {
             self.inner.resending(resend);
+        }
+    }
+
+    fn remark(&mut self, sentence: &str) {
+        if self.json {
+            let _ = writeln!(io::stderr(), "[notice] {sentence}");
+        } else {
+            self.inner.remark(sentence);
         }
     }
 

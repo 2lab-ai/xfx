@@ -1418,6 +1418,12 @@ pub trait EventSink {
         let _ = progress;
     }
 
+    /// A sentence of xfx's about how the turn is going, beside the answer and
+    /// no part of it. A hook for the reason [`Self::resending`] is.
+    fn remark(&mut self, sentence: &str) {
+        let _ = sentence;
+    }
+
     /// The answer is whole and the turn goes on to another with no tool call
     /// between them, as a goal does: the next text is a paragraph of its own.
     /// A [`Event::ToolStart`] says the same by itself.
@@ -1900,9 +1906,12 @@ impl<W: Write, D: Write> EventSink for TextSink<W, D> {
     }
 
     fn resending(&mut self, resend: &Resend<'_>) {
-        let line = resend_line(&resend.cause(), resend.delay, resend.attempt);
+        self.remark(&resend_line(&resend.cause(), resend.delay, resend.attempt));
+    }
+
+    fn remark(&mut self, sentence: &str) {
         // Nothing waits on it: a diagnostic stream that has gone costs a line.
-        let _ = self.notice(&format!("[notice] {line}"));
+        let _ = self.notice(&format!("[notice] {sentence}"));
     }
 }
 
