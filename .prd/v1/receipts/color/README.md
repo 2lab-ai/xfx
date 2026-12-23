@@ -19,7 +19,7 @@ link, an approval amended and given, the `@` list, `/help`, Ctrl+O, the terminal
 | `xfx --no-color` | 1 | 0 | refused | refused, as in fx |
 
 Every code that still goes out under `NO_COLOR=1`: `0` reset, `1` bold, `2` dim, `3` italic, `4` underline, `7` reverse,
-`9` strike, and their ends `22` `23` `24` `29`. The answer's link stays a link. fx writes the same kinds.
+`9` strike, and their ends `22` `23` `24` `29`. The answer's link stays a link.
 
 | `ask` | On a terminal | In a pipe |
 |---|---|---|
@@ -31,13 +31,16 @@ one `0` undoes what another program left on the terminal before a person is aske
 
 ## Against fx
 
-`v1-no-color`, new: welcome, answer, `@` list, light, dark and exit are the same in **6 of 6** screens, at 40x120.
-fx writes 9,369 bytes and the kinds `0 1 2 22`; xfx writes 4,570 and the same kinds.
+`v1-no-color`, new, at 40x120: welcome, answer, `@` list, light, dark and exit are the same in **6 of 6** screens, and in
+0 of 6 before. fx writes the kinds `0 1 2 4 22 24`, xfx the same six, and both wires open the answer's link with `OSC 8`.
 
 ```text
 $ TERM=dumb xfx
 xfx: TERM=dumb can't show the interactive session; use xfx ask, or run xfx in a terminal that supports cursor movement
 ```
+
+`p5-inline-code-table` (2 of 3, V1-THEME) and `p5-toolgroup-retint` (0 of 3, V1-ROWS) match as often as the base binary
+does. `filepicker`, `p5-inline-code-retint`, its `-light` and `quit` match in full.
 
 ## What a command gets in `COLORFGBG`
 
