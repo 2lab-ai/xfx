@@ -2550,6 +2550,11 @@ mod tests {
             &"  • Safe waits for the soak run to end and for a second reading of every screen"
                 .to_string()
         ));
+        // In its own styles, as an answer is, and not in the heading's bold.
+        assert_eq!(
+            panel.painted(60, 40, &DARK)[0],
+            "  Pick a \u{1b}[1mplan\u{1b}[22m:"
+        );
     }
 
     #[test]
