@@ -289,6 +289,7 @@ class Normalize(unittest.TestCase):
             ("• Working (5s)", "  Working (1s)"),
             ("» version: 0.0.21", "» version: 1.0.0 (release)"),
             ("⚠ Gateway error · retrying in 2s (try 3)", "⚠ Gateway error · retrying in 1s (try 3)"),
+            ("✓ Context compacted (3s)", "✓ Context compacted (1h2m10s)"),
             ("Pane is dead (signal term, Tue Dec 22 19:28:30 2026)", "Pane is dead (signal term, Tue Dec 22 19:28:58 2026)"),
         ):
             with self.subTest(fx=fx):
@@ -300,6 +301,9 @@ class Normalize(unittest.TestCase):
             ("⚠ Gateway error · retrying in 2s (try 3)", "⚠ Gateway error · retrying in 2s (try 2)"),
             ("⚠ Gateway error · retrying in 2s (try 3)", "⚠ Connection lost · retrying in 2s (try 3)"),
             ("  a line · retrying in 2s (try 3)", "  a line · retrying in 1s (try 3)"),
+            ("✓ Context compacted (3s)", "» Context compacted (3s)"),
+            ("✓ Context compacted (3s)", "✓ Context compacted ()"),
+            ("  Context compacted (3s)", "  Context compacted (2s)"),
             ("Pane is dead (signal term, Tue Dec 22 19:28:30 2026)", "Pane is dead (signal hup, Tue Dec 22 19:28:30 2026)"),
         ):
             with self.subTest(fx=fx):
