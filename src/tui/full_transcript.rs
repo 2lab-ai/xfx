@@ -1406,6 +1406,11 @@ impl FullTranscript {
         self.replaying = replaying;
     }
 
+    /// Whether what is recorded now is a session's replay ([`Self::replay`]).
+    pub(crate) fn replaying(&self) -> bool {
+        self.replaying
+    }
+
     /// A notice shown here and nowhere else (`visibility = .full_only`).
     pub(crate) fn full_detail(&mut self, notice: Notice) {
         self.push(Body::Record(notice));

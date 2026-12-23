@@ -281,6 +281,8 @@
 
 use std::time::{Duration, Instant};
 
+use super::resized::Said;
+
 /// What a keystroke means to the composer and the session.
 ///
 /// One flat vocabulary rather than a key plus modifiers: the decoder is the
@@ -613,6 +615,9 @@ pub(crate) enum Input {
     /// everything they do not bind, which is precisely where a live theme
     /// change would stop working.
     Report(super::theme::Mode),
+    /// The terminal saying where its cursor is, once it was asked
+    /// ([`Decoder::expect_cursor`]).
+    Cursor(super::resized::Said),
 }
 
 /// A terminal key before its built-in binding is applied. A printable key is
@@ -934,6 +939,30 @@ pub(crate) struct Decoder {
     /// paste only its end marker is looked for, as [`Self::pasted`] looks.
     dropping_paste: bool,
     following: usize,
+    /// How many times the terminal was asked where its cursor is and has not
+    /// said ([`Self::expect_cursor`]).
+    cursor_asked: usize,
+    /// The rows and columns it says its screen has, which it says first.
+    screen: Option<(u16, u16)>,
+}
+
+/// `<row> ; <column>`, both from one, and nothing else.
+fn cursor_report(params: &[u8]) -> Option<(u16, u16)> {
+    pair(std::str::from_utf8(params).ok()?)
+}
+
+/// `8 ; <rows> ; <columns>`, what `CSI 18 t` is answered with.
+fn screen_report(params: &[u8]) -> Option<(u16, u16)> {
+    pair(std::str::from_utf8(params).ok()?.strip_prefix("8;")?)
+}
+
+fn pair(params: &str) -> Option<(u16, u16)> {
+    let (row, column) = params.split_once(';')?;
+    let place = |digits: &str| {
+        let plain = digits.bytes().all(|byte| byte.is_ascii_digit());
+        digits.parse().ok().filter(|at: &u16| plain && *at > 0)
+    };
+    Some((place(row)?, place(column)?))
 }
 
 // Task 9's editor is the first caller of these.
@@ -992,7 +1021,25 @@ impl Decoder {
             owed: 0,
             dropping_paste: false,
             following: 0,
+            cursor_asked: 0,
+            screen: None,
         }
+    }
+
+    /// The terminal has been asked where its cursor is, and will say it in an
+    /// [`Input::Cursor`]. Whether one is still to come is
+    /// [`Self::expects_cursor`].
+    pub(crate) fn expect_cursor(&mut self) {
+        self.cursor_asked += 1;
+    }
+
+    pub(crate) fn expects_cursor(&self) -> bool {
+        self.cursor_asked > 0
+    }
+
+    /// The question did not reach the terminal.
+    pub(crate) fn unexpect_cursor(&mut self) {
+        self.cursor_asked = self.cursor_asked.saturating_sub(1);
     }
 
     /// Whether a paste owns the input: between its markers, and behind its
@@ -1594,6 +1641,28 @@ impl Decoder {
                         }
                         out.push(Input::Report(mode));
                         return;
+                    }
+                }
+                // Only once it was asked: the same bytes are F3 with a
+                // modifier, on the first row.
+                if byte == b'R' && self.cursor_asked > 0 {
+                    if let Some(cursor) = cursor_report(&self.params) {
+                        if meta {
+                            out.push(Input::Action(Action::Escape));
+                        }
+                        self.cursor_asked -= 1;
+                        let screen = self.screen.take();
+                        out.push(Input::Cursor(Said {
+                            cursor,
+                            screen,
+                            since: self.cursor_asked,
+                        }));
+                        return;
+                    }
+                }
+                if byte == b't' && self.cursor_asked > 0 {
+                    if let Some(screen) = screen_report(&self.params) {
+                        self.screen = Some(screen);
                     }
                 }
                 let input = csi(&self.params, byte, meta, &mut self.chord);
@@ -6761,6 +6830,77 @@ mod tests {
                 "{malformed:?}"
             );
         }
+    }
+
+    #[test]
+    fn where_the_cursor_is_is_an_answer_only_to_who_asked() {
+        // The same bytes are F3 with a modifier, on the first row.
+        let key = decode(b"\x1b[1;2R");
+        let mut decoder = Decoder::new();
+        let now = Instant::now();
+        let read = |decoder: &mut Decoder, bytes: &[u8]| {
+            let mut out = Vec::new();
+            for byte in bytes {
+                decoder.feed(*byte, now, &mut out);
+            }
+            out
+        };
+        let said = |row, column, screen, since| {
+            Input::Cursor(Said {
+                cursor: (row, column),
+                screen,
+                since,
+            })
+        };
+        decoder.expect_cursor();
+        assert_eq!(
+            read(&mut decoder, b"a\x1b[12;40Rb"),
+            [Input::Text('a'), said(12, 40, None, 0), Input::Text('b')]
+        );
+        assert!(!decoder.expects_cursor());
+        assert_eq!(read(&mut decoder, b"\x1b[1;2R"), key);
+        // Two questions, and which of them an answer is to.
+        decoder.expect_cursor();
+        decoder.expect_cursor();
+        assert_eq!(
+            read(&mut decoder, b"\x1b[3;1R\x1b[4;1R"),
+            [said(3, 1, None, 1), said(4, 1, None, 0)]
+        );
+        // A terminal that says how large it is says it first, of its own
+        // question.
+        decoder.expect_cursor();
+        decoder.expect_cursor();
+        let sized = read(
+            &mut decoder,
+            b"\x1b[8;20;80t\x1b[3;1R\x1b[8;30;100t\x1b[4;1R",
+        );
+        let ignored = Input::Action(Action::Ignore);
+        assert_eq!(
+            sized,
+            [
+                ignored.clone(),
+                said(3, 1, Some((20, 80)), 1),
+                ignored,
+                said(4, 1, Some((30, 100)), 0)
+            ]
+        );
+        decoder.expect_cursor();
+        decoder.expect_cursor();
+        assert_eq!(
+            read(&mut decoder, b"\x1b[8;20;80t\x1b[3;1R\x1b[4;1R").last(),
+            Some(&said(4, 1, None, 0))
+        );
+        // What is no place on a screen is no answer.
+        decoder.expect_cursor();
+        for odd in [&b"\x1b[R"[..], b"\x1b[0;1R", b"\x1b[1;1;1R", b"\x1b[?1;1R"] {
+            assert!(
+                !read(&mut decoder, odd)
+                    .iter()
+                    .any(|event| matches!(event, Input::Cursor(..))),
+                "{odd:?}"
+            );
+        }
+        assert!(decoder.expects_cursor());
     }
 
     /// Whatever `bytes` put in the composer.

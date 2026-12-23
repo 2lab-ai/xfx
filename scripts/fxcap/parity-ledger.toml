@@ -1105,15 +1105,28 @@ why = "fx v0.0.16 hands each replayed `ask_user_question` call its saved detail 
 # 40x120 with no cause (.prd/tui-phase5/receipts/train-14/README.md, "The ledger").
 
 [[cause]]
-id = "at-resize-band-at-the-bottom"
+id = "at-list-window-after-a-shrink"
 kind = "defect"
-owner = "V1-LONGTURN"
+owner = "unowned"
 scenarios = ["p5-input-at-resize"]
-snaps = ["short", "short-up1", "short-up7", "tall", "tall-down1"]
+snaps = ["short-up1"]
+fx_row = '^  items/f-\d\d\.txt$'
+xfx_row = '^  items/f-\d\d\.txt$'
+xfx = ["src/tui/file_picker.rs:776"]
+fx = ["src/core/shared/list_window.zig:60@1790ba8e6"]
+why = "The rows of the @ list on a screen that became shorter, and then Up: fx's window stays on the rows it shows and the mark goes up in it, xfx's slides one row, for it keeps where its last move left the window and not where the shorter list was painted from. No resize paints it wrong: `short` and every snap after the next Up are the same."
+
+[[cause]]
+id = "menu-closed-rows"
+kind = "defect"
+owner = "unowned"
+scenarios = ["resize-document"]
+snaps = ["no-menu"]
 whole_snap = true
-xfx = ["src/tui/shell.rs:17680"]
-fx = ["src/ui/resize_runtime.zig:766-767@c1db9191"]
-why = "The resize answer `resize-document-repaint` names: fx clears the screen and writes the document again from the top, so its band stands under the banner; xfx keeps its rows and solves the band at the bottom of the screen. The band itself, from the composer row to the hint row, the @ list's rows and bar included, is the same cell for cell in every snap after the resize since AT-HEIGHT (.prd/tui-phase5/receipts/at-height/band.txt)."
+xfx = ["src/tui/layout.rs:192"]
+fx = ["src/ui/render_engine/frame_layout.zig:276-343@1790ba8e6"]
+why = "A menu that closes over a document taller than the screen: fx draws the document's rows down into the ones it gives back; xfx's went into the scrollback when it opened and are not taken out, so the band stands higher with blank rows under it, until the next rows of the document or the next resize. The same with no resize before it."
+
 # (a) awaiting a user decision: what the approved rows push.
 
 [[cause]]
@@ -1169,7 +1182,7 @@ id = "composer-drawn-wider"
 kind = "decision"
 owner = "COMPOSER-WIDER"
 scenarios = ["p5-ctrlo-wider-inline-fam"]
-snaps = ["composer", "margin"]
+snaps = ["composer", "margin", "resized"]
 fx_row = '^┃ '
 xfx_row = '^┃ '
 why = "The dispatcher's decision (2026-11-08, reversible): the composer writes the draft as fx v0.0.16 does, the scalars a terminal draws wider than the count (`src/tui/drawn_wider.rs`) raw, because the draft is the user's own text -- a precondition the user makes, not the model or a file. Both lose glyphs there alike (.prd/tui-phase5/receipts/ctrlo-wider/measure.txt, the composer's forms, measured and not checked): the short line typed reads `fam ☝ ⸺ 🖐 x` U+E0002 `b  c  d  e` on tmux 3.7b, the anchor after `a` U+FE0F putting the cursor back over `y a`, and loses its `a` on libghostty-vt 1.3.2; four U+261D in front cost the row `w T A I` on tmux, and a U+261D at the margin is not drawn there. xfx's composer is fx's cell for cell (`composer`, `margin`), so this covers no row a sweep leaves unresolved; it records the decision and its owner. COMPOSER-WIDER owns naming them in the composer for display only, with a map from the draft's characters to the caret's cells, so the draft sent stays as typed. A file name an `@` completion puts in the draft is the way a file's text could reach the composer (PLAUSIBLE, not traced); that route is COMPOSER-WIDER's too."
@@ -1316,17 +1329,6 @@ xfx_row = '^  ri \U0001f1ff\U0001f1fa\U0001f1f8 end$|^  w{110}\U0001f1ff\U0001f1
 xfx = ["src/tui/wrap.rs:673-693", "src/tui/grid.rs:1088"]
 fx = ["src/core/shared/display_width.zig:234-263@c1db9191"]
 why = "Every regional indicator is counted otherwise than the terminals draw it, and the painter, the composer, the cut (`frame::clip`) and the status line share the one count (`cluster_cells`). fx v0.0.16 counts an RGI flag two cells and else one indicator at a time, two cells each, along the line (`displayUnitAt`); xfx counts the same a grapheme cluster at a time (part 1 of CTRLO-WIDER, `FX_COUNTED`). The terminals draw an RGI flag two cells, a pair that is no flag two cells (counted four by fx and xfx: the 417 such pairs between letters, .prd/tui-phase5/receipts/ctrlo-wider/README.md, `review/pairs-head.txt`), and a lone indicator two cells on libghostty-vt 1.3.2 and one on tmux 3.7b (counted two; `sweeps.txt.xz`). Main before part 1 counted a lone indicator one, which tmux draws exactly: part 1 brought the over-count against tmux with fx's count. And a run is paired otherwise: fx pairs it along the line, xfx and the terminals a cluster at a time from its start, so Z U S (U+1F1FF U+1F1FA U+1F1F8, U S the flag of the United States, Z U none) is fx's Z 2 and U S 2, four, xfx's [Z U] 4 and [S] 2, six, libghostty-vt's four and tmux's three (`src/tui/wrap.rs`'s `an_odd_run_of_regional_indicators_counts_no_fewer_cells_than_fx`: never fewer than fx). In `p5-ctrlo-wider-ri` `answer`, 110 `w`, Z U S and `TAIL5678`: fx's row ends `TAIL` and the next is `5678`, xfx's ends `TA` and the next is `IL5678`. A count above what is drawn loses no text in a document row, written as it stands, but it does where the grid writes only the cells that changed, at the columns it counted (`Grid::diff`): `typed` and `erased` -- U+1F1E6 twice and `abcd` typed in the composer, the four letters erased and `Q` typed -- read `┃ 🇦🇦abcd` and then `┃ 🇦🇦abQ` on both terminals, on fx and xfx alike: the pair drawn in two cells, the letters at cells 5-8 where the count put them at 7-10, and the erase written at 8-10, so `ab` stays on the screen though the draft is `🇦🇦Q` (`fx/` and `red3/p5-ctrlo-wider-ri-40x120/*-erased.txt`; the same on libghostty-vt replaying `*-erased.wire`). fx's own over-count leaves the same kind of cell in its document: when its first frame of the answer lands on the activity row `• Thinking (0s)` (15 cells), it writes `  ri 🇿🇺🇸 end  ` to cover 15 by its count, tmux draws 14, and the old row's `)` stays after `end` (four of five fx runs here; a frame that lands before `(0s)` is drawn leaves none). Both sides' composer rows are the same bytes, so `typed` and `erased` sweep identical and this covers no row of them; it records the defect. Not copied and not changed here: counting a pair as drawn, or as fx counts it, is RI-COUNT's decision, for the count every consumer shares (opus's review of CTRLO-WIDER round 2, item 4); RI-COUNT's scope is the sequences a terminal draws wider than they are counted (regional-indicator runs and modifier sequences on bases outside the 43: `answer-modifier-sequence-wider`)."
-
-[[cause]]
-id = "resize-document-repaint"
-kind = "defect"
-owner = "V1-LONGTURN"
-scenarios = ["p5-ctrlo-wider-inline-fam", "h1-resize", "p5-transcript-question", "question-markdown", "question-tall"]
-snaps = ["resized", "small", "large", "narrow", "panel-60", "panel-120", "one-line", "answered", "short*", "back"]
-whole_snap = true
-xfx = ["src/tui/shell.rs:17680"]
-fx = ["src/ui/resize_runtime.zig:766-767@c1db9191"]
-why = "fx v0.0.16 answers a resize that changes the screen's size by clearing the screen and its scrollback and writing the document again at the new width (`requestTerminalResetAfterResize`): the wire after `resize 40x140` opens `ESC[0m ESC[2J ESC[3J ESC[H` and writes every row again (`fx/p5-ctrlo-wider-inline-fam-40x120/fx-p5-ctrlo-wider-inline-fam-40x120-resized.wire`, .prd/tui-phase5/receipts/ctrlo-wider/). xfx solves the band and the unfinished line again and leaves every finished row to the terminal (`Shell::resize`: the band and the unfinished line, and nothing above them). So after the widening fx's answer stands at 140 columns -- 117 `w`, U+261D and `TAIL5678` on one row -- and xfx's at the 120 it was written at, and every row under it stands apart. Not the naming: a plain answer does the same, and `h1-resize`'s `small` and `large` are this too (xfx leaves the draft's old first row behind at row 2, fx repaints the band under the banner; .prd/tui-phase4/receipts/h1/README.md). RESIZE-REPAINT owns a decision, not only a defect: fx's repaint erases the user's scrollback (`ESC[3J`) on every resize, which xfx's terminal-owned scrollback keeps -- copy it, or keep the rows and diverge, with the reason (opus's review of CTRLO-WIDER round 2, item 4)."
 
 [[cause]]
 id = "answer-modifier-sequence-wider"

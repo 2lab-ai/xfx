@@ -1,0 +1,63 @@
+# A window that changes size under a document that is taller than it: every row
+# on the screen is laid out for the new width -- prose, a list, a table, a code
+# panel and a rule -- and none that was painted for the old one stays. Narrower,
+# shorter, wider and back, idle; then under the slash menu, inside an answer
+# that is still being written (its stream held, so both sides have read the
+# same words), and under a question. `h1-resize` is the same for a document of
+# one row, `question-markdown` and `question-tall` for the question's own rows.
+gateway resize-document.json
+wait 3
+type write it
+key Enter
+until shown THE-ANSWER-ENDS
+until gone Generating (
+wait 1
+snap wide
+resize 40x70
+wait 1.5
+snap narrow
+resize 22x70
+wait 1.5
+snap short
+resize 44x150
+wait 1.5
+snap wider
+resize 40x120
+wait 1.5
+snap back
+type /stat
+wait 1
+resize 30x80
+wait 1.5
+snap menu
+key C-u
+wait 0.5
+snap no-menu
+resize 40x120
+wait 1.5
+type stream it
+key Enter
+held
+wait 1
+snap mid
+resize 32x76
+wait 1.5
+snap mid-narrow
+release
+until shown THE-STREAM-ENDS
+until gone Generating (
+wait 1
+snap streamed
+type ask it
+key Enter
+until shown enter answer
+wait 1
+resize 40x110
+wait 1.5
+snap question
+key 2
+until shown THE-CHOICE-IS-MADE
+until gone Generating (
+wait 1
+snap answered
+gwlog

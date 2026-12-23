@@ -1044,15 +1044,16 @@ fn resolve_resize(
 /// is a scroll, and what it pushes into native scrollback at coordinates that
 /// mean nothing can never be taken back.
 fn resolve_resize_on_exit(shell: &mut Shell, band: &mut Band, size: impl FnOnce() -> (u16, u16)) {
-    if !shell.render.force_resize() {
-        return;
+    if shell.render.force_resize() {
+        adopt_resize(shell, band, size);
     }
-    adopt_resize(shell, band, size);
+    shell.waits_for_no_cursor();
 }
 
 /// Measures the screen and re-solves the band from it.
 fn adopt_resize(shell: &mut Shell, band: &mut Band, size: impl FnOnce() -> (u16, u16)) {
     let (rows, cols) = size();
+    let (left, primary) = (band.left(), !band.on_alternate());
     let resized = shell.resize(rows, cols);
     // `/stats`'s `debounced_resizes`: one burst, answered once, at a size that
     // is really new -- whether or not a band fits on it, because the screen
@@ -1060,12 +1061,17 @@ fn adopt_resize(shell: &mut Shell, band: &mut Band, size: impl FnOnce() -> (u16,
     if !matches!(resized, Resize::Unchanged) {
         shell.metrics.debounced_resizes += 1;
     }
-    if let Resize::Repaint(geometry) = resized {
+    match resized {
         // A terminal that changed size re-wrapped its own document by rules xfx
         // does not model, so every cell the shadow describes is a claim about a
         // screen that no longer exists.
-        band.invalidate(geometry.rows, geometry.cols);
-        shell.damage_told();
+        Resize::Repaint(geometry) => {
+            band.invalidate(geometry.rows, geometry.cols);
+            shell.damage_told();
+            shell.screen_left(left, primary);
+        }
+        Resize::Unchanged if rows > 0 && cols > 0 => shell.screen_came_back(left, primary),
+        Resize::Unchanged | Resize::TooSmall => {}
     }
 }
 
@@ -1154,6 +1160,15 @@ fn commit_frame_led(
                 s.restore_theme_query();
             });
         }
+    }
+    // Where the cursor is, for the document of a screen that changed size
+    // ([`super::resized`]): above the exits for the reason the theme query is,
+    // and disposed of as it is, but for a prefix, which is asked again.
+    if !band.on_alternate()
+        && shell.asks_where_the_cursor_is(now)
+        && !ask_the_terminal(shell, out, failures, now)?
+    {
+        return Ok(());
     }
     // The terminal's own text and background, where the theme sets them, for
     // the same reasons in the same place: ahead of the frame that is painted
@@ -1801,6 +1816,45 @@ fn aside_refused(
     }
 }
 
+/// Writes the question the shell has just said is asked
+/// ([`super::resized::QUERY`]). `Ok(false)` when it did not reach the terminal
+/// whole.
+fn ask_the_terminal(
+    shell: &mut Shell,
+    out: &mut impl Sink,
+    failures: &mut FrameFailures,
+    now: Instant,
+) -> io::Result<bool> {
+    let query = super::resized::QUERY.as_bytes();
+    let asked = check_cursor_query(query).map_err(Emit::rejected);
+    let Err(emit) = asked.and_then(|()| out.emit(query)) else {
+        return Ok(true);
+    };
+    shell.cursor_query_refused();
+    if matches!(emit, Emit::Partial { .. }) {
+        let cleaned = recover_tear(emit, failures, now, "cursor query", || write_cleanup(out));
+        return cleaned.map(|()| false);
+    }
+    disposed(emit, failures, now).map_or(Ok(false), Err)
+}
+
+/// [`check_theme_query`], for the question where the cursor is.
+fn check_cursor_query(bytes: &[u8]) -> io::Result<()> {
+    let plane = super::check::PlaneKind::Primary;
+    super::check::preflight(
+        &super::check::TerminalModel::seed_modes(1, 1, super::check::ModeSet::fresh(), 0, plane),
+        bytes,
+        &super::check::Declared::new(
+            super::check::Intent::Queries(&[
+                super::check::QueryId::ScreenSize,
+                super::check::QueryId::CursorPosition,
+            ]),
+            super::check::Footprint::none(plane),
+        ),
+    )?;
+    Ok(())
+}
+
 /// The band's own frame on the **primary** plane: the rows the session wants
 /// under the document, and nothing else.
 ///
@@ -1846,6 +1900,8 @@ struct BandAttempt {
     /// attempt could be handed back, because the tick that lands it is the one
     /// `/stats` counts.
     damaged: bool,
+    /// How many rows of the footer it writes ([`Band::footer_rows`]).
+    footer: u64,
     /// The rows and caret it was built from, which are what a recovery from a
     /// tear rebuilds ([`Band::recover_primary`]).
     rows: Vec<String>,
@@ -1925,6 +1981,7 @@ fn prepare_band(
         Ok(built) => Ok(Prepared::Ready(BandAttempt {
             attempt,
             damaged,
+            footer: band.footer_rows(),
             rows,
             cursor,
             built,
@@ -1969,7 +2026,7 @@ fn landed_band(shell: &mut Shell, failures: &mut FrameFailures, ready: &BandAtte
         shell.metrics.redraws += 1;
     }
     if ready.built == Built::Frame {
-        shell.metrics.footer_updates += 1;
+        shell.metrics.footer_updates += ready.footer;
     }
     // Only a frame that actually went out re-verifies the screen. An unchanged
     // frame wrote nothing -- on an ordinary tick that is fine, the screen
@@ -2058,12 +2115,13 @@ fn write_cleanup(out: &mut impl Sink) -> Result<(), Emit> {
 }
 
 /// Whether this tick owes the document anything that writes: a resume's
-/// reset, a recolour, a collapse, rows a grown band must carry off, or an
+/// reset, the rows a screen of another size had, a recolour, a collapse, rows a grown band must carry off, or an
 /// operation the transcript has queued. Asked before an update is assembled,
 /// so a tick that owes none of them -- most ticks -- saves nothing and writes
 /// the band alone.
 fn owes_document_write(shell: &Shell, band: &Band) -> bool {
     shell.owes_wipe()
+        || shell.owes_again()
         || shell.owes_retint()
         || shell.owes_collapse()
         || shell.owes_document()
@@ -2149,6 +2207,7 @@ fn commit_primary(
     }
     let staged = shell.stage_document();
     band.save_document();
+    let again = shell.owes_again();
     let mut assembly = Assembly(Vec::new());
     assembly.0.extend_from_slice(BEGIN_FRAME.as_bytes());
     // A resume's terminal reset, first in the update and ahead of the replay,
@@ -2168,6 +2227,18 @@ fn commit_primary(
             };
         }
         shell.wiped();
+    }
+    // The document on a screen that changed size, which is blanked for it: what
+    // was on the old one, at this width, so that no row of that one stays.
+    if shell.owes_again() {
+        if let Err(emit) = lay_document_again(shell, band, &mut assembly) {
+            shell.unstage_document(staged);
+            band.restore_document();
+            return match disposed(emit, failures, now) {
+                Some(fatal) => Err(fatal),
+                None => Ok(false),
+            };
+        }
     }
     let wiped = assembly.0.len() > BEGIN_FRAME.len();
     let mut recoloured = assembly.0.len();
@@ -2290,13 +2361,15 @@ fn commit_primary(
         Ok(()) => {
             shell.settle_document();
             band.forget_saved();
-            let Some(ready) = ready else {
-                return Ok(settled);
-            };
-            if framed {
-                band.frame_landed_primary(&shell.geometry, ready.cursor);
+            if let Some(ready) = ready {
+                if framed {
+                    band.frame_landed_primary(&shell.geometry, ready.cursor);
+                }
+                landed_band(shell, failures, &ready);
             }
-            landed_band(shell, failures, &ready);
+            if again && shell.asks_what_it_was_on() {
+                ask_the_terminal(shell, out, failures, now)?;
+            }
             Ok(settled)
         }
         // The document landed whole and the band did not.
@@ -2512,6 +2585,19 @@ fn write_append(
     Ok(reached.saturating_sub(u32::from(released)))
 }
 
+/// The rows [`Shell::lay_again`] gives, on a screen blanked for them. The ones
+/// that have no room go into the scrollback, as an append's do.
+fn lay_document_again(shell: &mut Shell, band: &mut Band, out: &mut impl Sink) -> Result<(), Emit> {
+    let Some((foreign, append)) = shell.lay_again() else {
+        return Ok(());
+    };
+    let geometry = shell.geometry;
+    band.start_again(out, foreign, &geometry)?;
+    let rows = write_append(band, out, &append, &geometry, 0)?;
+    shell.document_landed(rows);
+    Ok(())
+}
+
 /// Writes the open block's next rewrite when it only gives rows back and the
 /// band is about to grow over the document: under a band of the smallest size,
 /// since the one on the screen still sits right below those rows. Anything
@@ -2600,10 +2686,9 @@ fn commit_document(
             }
         }
     }
-    // The band under what is queued now: a line of the answer that lands under
-    // a turn's card opens the band's blank row, and nothing has solved the band
-    // for it. Left to [`Shell::document_carried`], the carry missed that row
-    // and the line was written over the blank row under the card.
+    // The band as it stands under the rows this is about to write: an answer
+    // that begins takes a blank row at its top, and the document makes room for
+    // that before it grows.
     shell.refloat();
     // Rows the open block gives back go before the carry: a review that opens
     // takes the row its change had in the tool group, and only then scrolls
@@ -2764,6 +2849,7 @@ fn paint_alternate(
             match out.emit(frame.bytes()) {
                 Ok(()) => {
                     band.frame_landed(&frame, &shell.geometry, cursor);
+                    shell.metrics.footer_updates += shell.geometry.footer().count() as u64;
                     debug_assert!(!band.on_alternate());
                     // The band on the primary plane is now exactly what this
                     // frame painted, so whatever asked for a frame has had one
@@ -4638,9 +4724,9 @@ mod tests {
 
     #[test]
     fn a_resize_repaint_and_the_row_it_owes_are_one_update() {
-        // A screen that changed size gets a whole band, erased first; a row
+        // A screen that changed size is blanked and gets a whole band; a row
         // the document is owed in the same tick lands in that same update,
-        // ahead of the erase that the band's top row opens with.
+        // between the two.
         let mut shell = shell();
         let mut band = Band::new();
         let _ = vectors_of(&mut shell, &mut band);
@@ -4651,8 +4737,9 @@ mod tests {
         one_update(&vectors[0], "RESIZE-ROW", shell.geometry.band_top());
         let row = vectors[0].find("RESIZE-ROW").expect("the row");
         assert!(
-            vectors[0][row..].contains(&format!("\u{1b}[{};1H\u{1b}[J", shell.geometry.band_top())),
-            "the whole band was not repainted after the row: {vectors:?}"
+            vectors[0][..row].contains("\u{1b}[30;1H\u{1b}[K")
+                && vectors[0][row..].contains(&format!("\u{1b}[{};1H", shell.geometry.input_first)),
+            "the whole screen was not written again around the row: {vectors:?}"
         );
     }
 
@@ -7257,17 +7344,23 @@ mod tests {
         // Collapse switched on: the closed group's call rows are taken off the
         // screen where they stand, and every row under them moves up
         // (`Grid::remove_rows` on the shadow), with what it was laid from.
-        let before = shell.document_rows();
+        let calls = |band: &Band| {
+            (1..=30)
+                .filter(|&line| {
+                    band.shadow().kind(line) == crate::tui::theme::DocumentRow::ToolGroup
+                })
+                .count()
+        };
+        assert_eq!(calls(&band), 3, "the group's header and its two kinds");
         shell.route_bytes(b"/settings\r");
         tick(&mut shell, &mut band, &mut out, &mut failures, now);
         shell.route_bytes(b"\x1b[B\x1b[B\x1b[B\x1b[B\x1b[C");
         assert!(shell.owes_collapse(), "the switch owed the screen nothing");
         tick(&mut shell, &mut band, &mut out, &mut failures, now);
         assert!(!shell.owes_collapse(), "the collapse is still owed");
-        assert!(
-            shell.document_rows() < before,
-            "the collapse took no row off the screen"
-        );
+        // Of the screen's rows and not of the document's count, which the
+        // switch's own notice adds to.
+        assert_eq!(calls(&band), 1, "the collapse took no row off the screen");
         held(&shell, &band, &failures, "collapse switched on");
     }
 
@@ -8462,11 +8555,13 @@ mod tests {
     }
 
     #[test]
-    fn a_resize_and_a_report_in_one_tick_never_repaint_the_screen_that_was() {
+    fn a_resize_and_a_report_in_one_tick_write_the_document_once_in_the_new_colours() {
         // The same hazard on the other road. A terminal that changed size
         // re-wrapped its own document by rules this crate does not model, so
         // every cell the shadow describes is a claim about a screen that is
         // gone -- and a recolour is a claim made out of exactly those cells.
+        // The document is written again from its lines, in the palette the
+        // report set, and nothing recolours it after that.
         for report_first in [true, false] {
             let mut shell = shell();
             let mut band = Band::new();
@@ -8482,15 +8577,16 @@ mod tests {
                 adopt_resize(&mut shell, &mut band, || (30, 100));
                 shell.route_bytes(WENT_LIGHT);
             }
-            for tick_number in 0..2 {
-                let written = tick(&mut shell, &mut band, &mut out, &mut failures, now);
-                assert!(
-                    !written.contains("a streamed answer") && !written.contains("read_file ok"),
-                    "tick {tick_number} with the report {} the resize repainted \
-                     a screen that no longer exists: {written:?}",
-                    if report_first { "before" } else { "after" }
-                );
-            }
+            let first = report_first;
+            let written = tick(&mut shell, &mut band, &mut out, &mut failures, now);
+            assert_eq!(written.matches("a streamed answer").count(), 1, "{first}");
+            assert_eq!(
+                fg_spelt(&written, "read_file ok").as_deref(),
+                Some("38;5;241"),
+                "the report first, {first}: {written:?}"
+            );
+            let written = tick(&mut shell, &mut band, &mut out, &mut failures, now);
+            assert_eq!(written, "", "{first}");
         }
     }
 
@@ -8782,13 +8878,6 @@ mod tests {
     // -----------------------------------------------------------------------
     // the screen changing size under the loop
     // -----------------------------------------------------------------------
-
-    /// Erase from the cursor to the end of the screen: the one sequence that
-    /// tells a whole frame from a difference.
-    ///
-    /// Pinned as a literal rather than imported from `super::super::frame`, for
-    /// the reason every needle in this crate's tests is.
-    const ERASE_BELOW: &str = "\u{1b}[J";
 
     /// A window size a test hands the loop, and a count of how often it was
     /// asked for one.
@@ -9088,7 +9177,6 @@ mod tests {
             "the first frame wrote nothing, so this proves nothing"
         );
         assert_eq!(shell.metrics.ansi_bytes, first);
-        assert_eq!(shell.metrics.footer_updates, 1);
 
         // A frame the terminal refuses: owed again, and nothing counted.
         shell.route_bytes(b"x");
@@ -9101,8 +9189,7 @@ mod tests {
             "the refusal wrote something"
         );
         assert_eq!(
-            (shell.metrics.ansi_bytes, shell.metrics.footer_updates),
-            (first, 1),
+            shell.metrics.ansi_bytes, first,
             "a refused frame was counted"
         );
 
@@ -9113,15 +9200,6 @@ mod tests {
             "the owed frame never landed"
         );
         assert_eq!(shell.metrics.ansi_bytes, out.written.len() as u64);
-        assert_eq!(shell.metrics.footer_updates, 2);
-        // A tick with nothing to change writes no frame, and counts none.
-        counted_tick(&mut shell, &mut band, &mut out, &mut failures).expect("a quiet tick");
-        assert_eq!(shell.metrics.footer_updates, 2);
-        shell.start_turn();
-        for piece in ["one ", "two"] {
-            shell.apply(UiEvent::Delta(piece.to_string()));
-        }
-        assert_eq!(shell.metrics.stream_chunks, 2);
     }
 
     #[test]
@@ -9165,6 +9243,42 @@ mod tests {
             shell.metrics.redraws, 1,
             "a difference was counted as a repaint"
         );
+    }
+
+    #[test]
+    fn stats_counts_the_footers_rows_a_frame_wrote_and_the_pieces_of_a_reply() {
+        let mut shell = shell();
+        let mut band = Band::new();
+        let mut failures = FrameFailures::default();
+        let mut out = screen();
+        counted_tick(&mut shell, &mut band, &mut out, &mut failures).expect("the first frame");
+        let footer = shell.geometry.footer().count() as u64;
+        assert_eq!(shell.metrics.footer_updates, footer, "a whole repaint");
+        // One row changed: the composer's.
+        shell.route_bytes(b"x");
+        counted_tick(&mut shell, &mut band, &mut out, &mut failures).expect("a key's frame");
+        assert_eq!(shell.metrics.footer_updates, footer + 1);
+        // A frame the terminal refused wrote none, and one with nothing to say
+        // is no frame.
+        shell.route_bytes(b"y");
+        out.refusals = 1;
+        for _ in 0..3 {
+            counted_tick(&mut shell, &mut band, &mut out, &mut failures).expect("the frame owed");
+        }
+        assert_eq!(shell.metrics.footer_updates, footer + 2);
+
+        assert_eq!(shell.metrics.stream_chunks, 0);
+        shell.start_turn();
+        shell.apply(UiEvent::Delta(
+            "One.\n\n```\ncode\n```\n\n| a |\n| --- |\n| b |\n\n---\n\n".to_string(),
+        ));
+        shell.flush_paced();
+        let live = shell.metrics.stream_chunks;
+        assert!(live >= 4, "text, a panel, a table and a rule: {live}");
+        // A session read back is not a reply that came.
+        shell.hydrate(one_saved_turn(), true);
+        shell.flush_paced();
+        assert_eq!(shell.metrics.stream_chunks, live);
     }
 
     #[test]
@@ -9289,9 +9403,8 @@ mod tests {
         // The Task 1 seam, and the reason a resize may not be a difference: the
         // shadow is a claim about what is on the terminal's rows, and a
         // terminal that changed size re-wrapped its own document by rules xfx
-        // does not model. The frame after one is therefore the whole band --
-        // opened with the erase the Phase-1 painter wrote on every frame -- and
-        // exactly one of them.
+        // does not model. The update after one is therefore the whole screen,
+        // every row of it erased first, and exactly one of them.
         let mut shell = shell();
         let mut band = Band::new();
         let mut failures = FrameFailures::default();
@@ -9328,14 +9441,16 @@ mod tests {
         .expect("the frame after the resize");
 
         let text = String::from_utf8(out.written.clone()).expect("utf-8");
+        let blanked = |row: u16| text.contains(&format!("\u{1b}[{row};1H\u{1b}[K"));
         assert!(
-            text.contains(ERASE_BELOW),
+            (7..=30).all(blanked),
             "the frame after a resize was a difference from a screen that no \
              longer exists: {text:?}"
         );
+        let composer = shell.geometry.input_first;
         assert!(
-            text.contains("\u{1b}[28;1H\u{1b}[38;5;255m\u{2503}"),
-            "the composer was not repainted on the taller screen's composer row: {text:?}"
+            text.contains(&format!("\u{1b}[{composer};1H\u{1b}[38;5;255m\u{2503}")),
+            "the composer was not repainted: {text:?}"
         );
 
         // And exactly one of them: the damage is answered by the frame that
@@ -9665,11 +9780,10 @@ mod tests {
             .iter()
             .map(|call| String::from_utf8_lossy(call).into_owned())
             .collect();
-        assert_eq!(
-            whole.matches("LANDED").count(),
-            1,
-            "a write the terminal already took was offered again: {whole:?}"
-        );
+        // Once as the append that landed, and once with the document a screen
+        // of another size is given: never as an append offered again.
+        assert_eq!(whole.matches("LANDED").count(), 2, "{whole:?}");
+        assert!(whole.contains("\u{1b}[1;1HLANDED"), "{whole:?}");
         let retried: String = screen.0[1..]
             .iter()
             .map(|call| String::from_utf8_lossy(call).into_owned())
@@ -10726,6 +10840,16 @@ mod tests {
         }
 
         fn resize(&mut self, rows: u16, cols: u16) {
+            // The screen under the other buffer is the one with a history.
+            if let Some((screen, row, col)) = self.saved.take() {
+                self.lines = screen;
+                (self.row, self.col) = (row, col);
+                self.resize(rows, cols);
+                let screen = std::mem::replace(&mut self.lines, vec![Vec::new(); self.rows]);
+                self.saved = Some((screen, self.row, self.col));
+                (self.row, self.col) = (0, 0);
+                return;
+            }
             let (rows, cols) = (usize::from(rows), usize::from(cols));
             if rows < self.rows {
                 let mut cut = self.rows - rows;
@@ -10747,12 +10871,40 @@ mod tests {
                     }
                 }
             }
-            for line in &mut self.lines {
-                line.truncate(cols);
+            // A row that is too long runs on over the next, as in every
+            // terminal that keeps what it cannot show, and pushes what is over
+            // it off the top.
+            let mut lines = Vec::new();
+            for (row, line) in self.lines.drain(..).enumerate() {
+                if row == self.row {
+                    self.row = lines.len() + self.col / cols;
+                    self.col %= cols;
+                }
+                match line.len() {
+                    0 => lines.push(line),
+                    _ => lines.extend(line.chunks(cols).map(<[char]>::to_vec)),
+                }
             }
+            for line in lines.drain(..lines.len() - rows) {
+                self.history.push(line.into_iter().collect());
+                self.row = self.row.saturating_sub(1);
+            }
+            self.lines = lines;
             self.rows = rows;
             self.cols = cols;
-            self.col = self.col.min(cols - 1);
+        }
+
+        /// How large it is and where its cursor is, as it says it.
+        fn says(&self) -> String {
+            let (rows, cols, row, col) = (self.rows, self.cols, self.row + 1, self.col + 1);
+            format!("\x1b[8;{rows};{cols}t\x1b[{row};{col}R")
+        }
+
+        /// Answers that, if `written` ends on the question.
+        fn say_where(&self, shell: &mut Fixture, written: &[u8]) {
+            if written.ends_with(super::super::resized::QUERY.as_bytes()) {
+                shell.route_bytes(self.says().as_bytes());
+            }
         }
 
         /// The history and then the screen, each row as its text.
@@ -10819,16 +10971,6 @@ mod tests {
     /// behind the card's rail, in the history and on the screen together,
     /// and on no other row.
     fn card_once(terminal: &Terminal, words: &[String], what: &str) {
-        card_at_most_once(terminal, words, 0, what);
-    }
-
-    /// [`card_once`], with up to `lost` of the card's last rows gone: the rows
-    /// a resize's band repaint covers when tmux keeps its cursor's row as the
-    /// screen's last ([`Terminal::resize`]). Any document's last rows go the
-    /// same way under that resize, with no preview anywhere -- a one-row card
-    /// under a filled screen loses its row -- and that is the band's resize,
-    /// not the preview's.
-    fn card_at_most_once(terminal: &Terminal, words: &[String], lost: usize, what: &str) {
         let rows = terminal.everything();
         let carrying: Vec<(usize, &String)> = rows
             .iter()
@@ -10840,11 +10982,9 @@ mod tests {
             .map(|word| format!("\u{2503} {word}"))
             .collect();
         let found: Vec<String> = carrying.iter().map(|(_, row)| (*row).clone()).collect();
-        assert!(
-            found.len() + lost >= expected.len()
-                && found.len() <= expected.len()
-                && found[..] == expected[..found.len()],
-            "{what}: the card's rows, history and screen (up to {lost} of its last lost): {rows:#?}"
+        assert_eq!(
+            found, expected,
+            "{what}: the card's rows, history and screen: {rows:#?}"
         );
         let first = carrying[0].0;
         assert!(
@@ -11146,6 +11286,24 @@ mod tests {
             self.terminal.lines.iter().map(row).collect()
         }
 
+        /// [`Self::screen`] without what the clock says: how many seconds the
+        /// turn took, and the dot that blinks while it runs. To hold one
+        /// session's to another's.
+        fn still(&self) -> Vec<String> {
+            let timeless = |row: String| {
+                let row = match row.strip_prefix("\u{2022} ") {
+                    Some(said) => format!("  {said}"),
+                    None => row,
+                };
+                let Some(at) = row.find("s (\u{2191}") else {
+                    return row;
+                };
+                let head = row[..at].trim_end_matches(|c: char| c.is_ascii_digit());
+                format!("{head}0{}", &row[at..])
+            };
+            self.screen().into_iter().map(timeless).collect()
+        }
+
         /// Everything the user can scroll back to and the screen, down to the
         /// turn's summary.
         fn kept(&self) -> Vec<String> {
@@ -11408,6 +11566,526 @@ mod tests {
         assert!(screen[at + 2].contains("Cancelled"), "{screen:#?}");
     }
 
+    /// What is on the screen while its size changes.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Over {
+        Nothing,
+        /// An answer that has stopped inside a line.
+        Stream,
+        Menu,
+        Question,
+        Approval,
+    }
+
+    /// A session on a screen of this size with everything a document is made
+    /// of in it, and `over`.
+    fn with_a_document(rows: u16, cols: u16, over: Over) -> Streamed {
+        let mut it = Streamed::new(rows, cols);
+        it.stream(STREAMED, usize::MAX);
+        for id in ["1", "2"] {
+            it.shell.apply(UiEvent::ToolStart {
+                call_id: id.to_string(),
+                tool: "terminal".to_string(),
+                shown: crate::tools::terminal::TERMINAL.shown(&serde_json::json!({
+                    "action": "exec",
+                    "command": format!("printf '{}' | wc -c", id.repeat(70)),
+                })),
+            });
+            it.shell.apply(UiEvent::ToolResult {
+                call_id: id.to_string(),
+                tool: "terminal".to_string(),
+                ok: id == "1",
+                detail: String::new(),
+                outcome: crate::tools::Outcome::Exited(i32::from(id != "1")),
+                changes: None,
+                file: None,
+            });
+        }
+        it.frame();
+        it.stream(
+            "\n\nAnd what it comes to, in more words than one row of a narrow screen has \
+                   room for.\n\n",
+            5,
+        );
+        match over {
+            Over::Stream => it.stream("It goes on, and has not come to the end of this line", 5),
+            Over::Question => {
+                it.shell
+                    .apply(UiEvent::Question(super::super::question::QuestionRequest {
+                        id: super::super::question::QuestionId(1),
+                        entries: vec![crate::tools::question::QuestionEntry {
+                            question: "Which of the two is it to be, the first or the second one?"
+                                .to_string(),
+                            options: ["The first", "The second"]
+                                .map(|label| crate::tools::question::QuestionOption {
+                                    label: label.to_string(),
+                                    description: None,
+                                })
+                                .to_vec(),
+                        }],
+                    }))
+            }
+            Over::Approval => it.shell.apply(asked_inline()),
+            Over::Nothing | Over::Menu => {
+                it.shell.apply(UiEvent::TurnEnded { failure: None });
+                if over == Over::Menu {
+                    it.shell.route_bytes(b"/");
+                }
+            }
+        }
+        for _ in 0..3 {
+            it.frame();
+        }
+        it
+    }
+
+    impl Streamed {
+        /// Its window becomes this one. The terminal says where its cursor is
+        /// when it is asked.
+        fn resize(&mut self, rows: u16, cols: u16) {
+            self.terminal.resize(rows, cols);
+            self.is_told(rows, cols);
+        }
+
+        /// The session's half of [`Self::resize`].
+        fn is_told(&mut self, rows: u16, cols: u16) {
+            adopt_resize(&mut self.shell, &mut self.band, || (rows, cols));
+            self.answer();
+            self.answer();
+        }
+
+        fn answer(&mut self) {
+            let asked = self.out.written.len();
+            self.frame();
+            if self.out.written.len() > asked {
+                self.terminal.say_where(&mut self.shell, &self.out.written);
+            }
+        }
+    }
+
+    #[test]
+    fn a_screen_of_another_size_holds_what_one_of_that_size_from_the_start_does() {
+        // Every row: none that was painted for the old width, and none short of
+        // what a document laid out for this one shows.
+        for over in [
+            Over::Nothing,
+            Over::Stream,
+            Over::Menu,
+            Over::Question,
+            Over::Approval,
+        ] {
+            for (rows, cols) in [(24, 50), (24, 120), (14, 80), (45, 80), (16, 44), (60, 130)] {
+                let wanted = with_a_document(rows, cols, over).still();
+                for says in [true, false] {
+                    let sized = |sizes: &[(u16, u16)]| {
+                        let mut it = with_a_document(24, 80, over);
+                        it.shell.says_cursor = says;
+                        for (rows, cols) in sizes {
+                            it.resize(*rows, *cols);
+                        }
+                        it.still()
+                    };
+                    assert_eq!(
+                        sized(&[(rows, cols)]),
+                        wanted,
+                        "{over:?} {rows}x{cols}, {says}"
+                    );
+                    // And back: what the smaller screen had is not all it has.
+                    assert_eq!(
+                        sized(&[(rows, cols), (24, 80)]),
+                        with_a_document(24, 80, over).still(),
+                        "{over:?} back from {rows}x{cols}, {says}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// `count` numbered paragraphs, each of two rows at eighty columns.
+    fn numbered(count: usize) -> String {
+        (1..=count)
+            .map(|n| format!("L{n:02} {}\n\n", "of the words of this line ".repeat(4)))
+            .collect()
+    }
+
+    /// The numbers of the paragraphs that are not on `terminal` or over it, and
+    /// of the ones that are there more than once.
+    fn lost_and_twice(terminal: &Terminal, count: usize) -> (Vec<usize>, Vec<usize>) {
+        let all = terminal.everything();
+        let times = |n: usize| {
+            let head = format!("  L{n:02} ");
+            all.iter().filter(|row| row.starts_with(&head)).count()
+        };
+        (
+            (1..=count).filter(|n| times(*n) == 0).collect(),
+            (1..=count).filter(|n| times(*n) > 1).collect(),
+        )
+    }
+
+    #[test]
+    fn no_size_a_window_goes_through_loses_a_line_of_the_document() {
+        let down_and_up: Vec<(u16, u16)> = (14..24).rev().chain(15..=24).map(|r| (r, 80)).collect();
+        for (what, sizes) in [
+            ("a row at a time", down_and_up),
+            ("shorter", vec![(12, 80), (24, 80), (18, 80)]),
+            ("taller", vec![(40, 80), (24, 80), (50, 80), (24, 80)]),
+            ("narrower", vec![(24, 60), (24, 40), (24, 80)]),
+            ("wider", vec![(24, 120), (24, 80), (30, 100)]),
+        ] {
+            for says in [true, false] {
+                let mut it = Streamed::new(24, 80);
+                it.shell.says_cursor = says;
+                it.stream(&numbered(20), usize::MAX);
+                it.shell.apply(UiEvent::TurnEnded { failure: None });
+                it.frame();
+                for (rows, cols) in &sizes {
+                    it.resize(*rows, *cols);
+                    let (lost, twice) = lost_and_twice(&it.terminal, 20);
+                    assert_eq!(lost, [0; 0], "{what}, {rows}x{cols}, {says}");
+                    // A height moves whole rows, and a terminal that says where
+                    // its cursor is says how many.
+                    if says && *cols == 80 && !what.ends_with("er") {
+                        assert_eq!(twice, [0; 0], "{what}, {rows}x{cols}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn what_a_taller_window_gives_back_from_before_the_session_goes_back() {
+        // Rows the shell printed before xfx ran are in the scrollback, and a
+        // window that grows shows them over the document. They are not the
+        // document's to write over.
+        for says in [true, false] {
+            let mut it = Streamed::new(14, 80);
+            it.shell.says_cursor = says;
+            it.terminal
+                .history
+                .extend((0..30).map(|n| format!("shell {n}")));
+            it.stream("A short answer.", usize::MAX);
+            it.shell.apply(UiEvent::TurnEnded { failure: None });
+            it.frame();
+            for rows in [30, 14, 20] {
+                it.resize(rows, 80);
+                let all = it.terminal.everything();
+                for n in 0..30 {
+                    let row = format!("shell {n}");
+                    assert_eq!(
+                        all.iter().filter(|r| **r == row).count(),
+                        1,
+                        "{row}, {says}"
+                    );
+                }
+                assert!(
+                    it.screen().iter().all(|row| !row.starts_with("shell")),
+                    "{rows}, {says}: {:#?}",
+                    it.screen()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_window_that_went_to_another_size_and_back_is_written_again() {
+        // The signal is all there is to say so: its size is the one it was.
+        let mut it = Streamed::new(24, 80);
+        it.shell.says_cursor = true;
+        it.stream(&numbered(20), usize::MAX);
+        it.shell.apply(UiEvent::TurnEnded { failure: None });
+        it.frame();
+        let before = it.screen();
+        it.terminal.resize(12, 80);
+        it.terminal.resize(24, 80);
+        assert_ne!(it.screen(), before, "the terminal moved nothing");
+        adopt_resize(&mut it.shell, &mut it.band, || (24, 80));
+        it.answer();
+        it.frame();
+        assert_eq!(it.screen(), before);
+        assert_eq!(lost_and_twice(&it.terminal, 20), (vec![], vec![]));
+
+        // And one that never left, a font that changed, costs the question.
+        let quiet = it.out.written.len();
+        adopt_resize(&mut it.shell, &mut it.band, || (24, 80));
+        it.answer();
+        it.frame();
+        assert_eq!(it.out.written[quiet..], *b"\x1b[18t\x1b[6n");
+    }
+
+    #[test]
+    fn a_size_the_terminal_has_left_already_is_not_written_for() {
+        // tmux takes a second size at once and says so a quarter of a second
+        // later: the session is told of the first with the screen on the next.
+        for (rows, cols) in [(14, 80), (20, 80), (30, 80), (24, 60)] {
+            let mut it = Streamed::new(24, 80);
+            it.shell.says_cursor = true;
+            it.stream(&numbered(20), usize::MAX);
+            it.shell.apply(UiEvent::TurnEnded { failure: None });
+            it.frame();
+            let before = it.screen();
+            it.terminal.resize(rows, cols);
+            it.terminal.resize(24, 80);
+            let quiet = it.out.written.len();
+            it.is_told(rows, cols);
+            assert_eq!(
+                it.out.written[quiet..],
+                *b"\x1b[18t\x1b[6n",
+                "{rows}x{cols}"
+            );
+            it.is_told(24, 80);
+            assert_eq!(it.screen(), before, "{rows}x{cols}");
+            let (lost, _) = lost_and_twice(&it.terminal, 20);
+            assert_eq!(lost, [0; 0], "{rows}x{cols}");
+        }
+        // And one it goes to after it has answered, with the rows for the
+        // other on their way.
+        for ((rows, cols), then) in [
+            ((14, 80), (24, 80)),
+            ((18, 80), (30, 80)),
+            ((30, 80), (18, 80)),
+            ((24, 60), (24, 80)),
+            ((24, 100), (20, 70)),
+        ] {
+            let mut it = Streamed::new(24, 80);
+            it.shell.says_cursor = true;
+            it.stream(&numbered(20), usize::MAX);
+            it.shell.apply(UiEvent::TurnEnded { failure: None });
+            it.frame();
+            it.terminal.resize(rows, cols);
+            adopt_resize(&mut it.shell, &mut it.band, || (rows, cols));
+            it.answer();
+            it.terminal.resize(then.0, then.1);
+            it.answer();
+            it.is_told(then.0, then.1);
+            let (lost, _) = lost_and_twice(&it.terminal, 20);
+            assert_eq!(lost, [0; 0], "{rows}x{cols} and then {then:?}");
+        }
+        // One that is never told of it is held no longer than a while.
+        let mut it = Streamed::new(24, 80);
+        it.shell.says_cursor = true;
+        it.stream(&numbered(20), usize::MAX);
+        it.terminal.resize(30, 80);
+        it.is_told(20, 80);
+        let quiet = it.out.written.len();
+        it.now += Duration::from_secs(3600);
+        it.frame();
+        assert!(it.out.written.len() > quiet + 100);
+    }
+
+    #[test]
+    fn a_first_paragraph_that_comes_whole_leaves_the_blank_row_over_it() {
+        // On a screen the document fills: under a prompt, and under a group of
+        // calls.
+        for calls in [false, true] {
+            let mut it = Streamed::new(24, 80);
+            it.stream(&numbered(20), usize::MAX);
+            it.shell.apply(UiEvent::TurnEnded { failure: None });
+            it.frame();
+            it.shell.route_bytes(b"next\r");
+            it.frame();
+            it.shell.start_turn();
+            it.frame();
+            if calls {
+                it.shell.apply(UiEvent::ToolStart {
+                    call_id: "1".to_string(),
+                    tool: "read_file".to_string(),
+                    shown: crate::tools::read::READ_FILE
+                        .shown(&serde_json::json!({ "path": "a.txt" })),
+                });
+                it.frame();
+                it.shell.apply(UiEvent::ToolResult {
+                    call_id: "1".to_string(),
+                    tool: "read_file".to_string(),
+                    ok: true,
+                    detail: String::new(),
+                    outcome: crate::tools::Outcome::Finished,
+                    changes: None,
+                    file: None,
+                });
+                it.frame();
+            }
+            it.shell.apply(UiEvent::Delta("Whole.\n\n".to_string()));
+            it.frame();
+            it.frame();
+            let screen = it.screen();
+            let at = screen.iter().position(|row| row == "  Whole.").expect("it");
+            assert_eq!(screen[at - 1], "", "{calls}: {screen:#?}");
+            assert_ne!(screen[at - 2], "", "{calls}: {screen:#?}");
+            assert_eq!(
+                lost_and_twice(&it.terminal, 20),
+                (vec![], vec![]),
+                "{calls}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_late_answer_is_not_taken_for_a_later_questions() {
+        // The one to the question behind the rows, withheld until after the next
+        // size: before that one's question, before its answer, once that has
+        // been waited for in vain, and once another size has come after it.
+        let turn = |rows, cols| {
+            let mut it = Streamed::new(rows, cols);
+            it.shell.says_cursor = true;
+            it.stream(&numbered(20), usize::MAX);
+            it.shell.apply(UiEvent::TurnEnded { failure: None });
+            it.frame();
+            it
+        };
+        let asks = |it: &Streamed, from: usize| {
+            let query = super::super::resized::QUERY.as_bytes();
+            it.out.written[from..].ends_with(query)
+        };
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Comes {
+            BeforeTheQuestion,
+            BeforeTheAnswer,
+            AfterTheWait,
+            AfterTheNextSize,
+        }
+        for comes in [
+            Comes::BeforeTheQuestion,
+            Comes::BeforeTheAnswer,
+            Comes::AfterTheWait,
+            Comes::AfterTheNextSize,
+        ] {
+            // And whether the rows met another size, which that answer says.
+            for met in [(18, 80), (24, 80)] {
+                let what = format!("{comes:?}, met {met:?}");
+                let whole = |it: &Streamed, rows, cols, step: &str| {
+                    assert_eq!(it.still(), turn(rows, cols).still(), "{what}: {step}");
+                    let (lost, _) = lost_and_twice(&it.terminal, 20);
+                    assert_eq!(lost, [0; 0], "{what}: {step}");
+                };
+                let mut it = turn(24, 80);
+                it.terminal.resize(18, 80);
+                adopt_resize(&mut it.shell, &mut it.band, || (18, 80));
+                it.answer();
+                it.terminal.resize(met.0, met.1);
+                it.frame();
+                let from = it.out.written.len();
+                assert!(asks(&it, 0), "{what}: not asked behind the rows");
+                let late = it.terminal.says();
+                let deliver = |it: &mut Streamed, late: &str| {
+                    it.shell.route_bytes(late.as_bytes());
+                };
+
+                it.terminal.resize(30, 80);
+                adopt_resize(&mut it.shell, &mut it.band, || (30, 80));
+                if comes == Comes::BeforeTheQuestion {
+                    deliver(&mut it, &late);
+                }
+                it.frame();
+                assert!(asks(&it, from), "{what}: not asked of the next size");
+                let next = it.terminal.says();
+                match comes {
+                    Comes::BeforeTheQuestion => deliver(&mut it, &next),
+                    Comes::BeforeTheAnswer => {
+                        deliver(&mut it, &late);
+                        deliver(&mut it, &next);
+                    }
+                    Comes::AfterTheWait | Comes::AfterTheNextSize => {
+                        it.now += Duration::from_secs(3600);
+                    }
+                }
+                it.answer();
+                whole(&it, 30, 80, "the next size");
+                if comes == Comes::AfterTheNextSize {
+                    it.terminal.resize(20, 80);
+                    adopt_resize(&mut it.shell, &mut it.band, || (20, 80));
+                    deliver(&mut it, &late);
+                    it.answer();
+                    deliver(&mut it, &next);
+                    it.answer();
+                    it.answer();
+                    whole(&it, 20, 80, "a size before the late ones");
+                } else if comes == Comes::AfterTheWait {
+                    deliver(&mut it, &late);
+                    deliver(&mut it, &next);
+                    it.frame();
+                    whole(&it, 30, 80, "the late ones");
+                }
+
+                // And from then on it is asked as ever, before and behind.
+                let from = it.out.written.len();
+                it.terminal.resize(26, 80);
+                adopt_resize(&mut it.shell, &mut it.band, || (26, 80));
+                it.answer();
+                assert!(asks(&it, from), "{what}: not asked again");
+                let from = it.out.written.len();
+                it.answer();
+                assert!(asks(&it, from), "{what}: not asked behind the rows again");
+                whole(&it, 26, 80, "the last size");
+            }
+        }
+    }
+
+    #[test]
+    fn a_late_answer_does_not_take_a_size_that_is_still_owed_to_the_screen() {
+        // The size changes while the full transcript has the other buffer, and
+        // the answer to an earlier question comes before it is given back.
+        let turn = |rows, cols| {
+            let mut it = Streamed::new(rows, cols);
+            it.shell.says_cursor = true;
+            it.stream(&numbered(20), usize::MAX);
+            it.shell.apply(UiEvent::TurnEnded { failure: None });
+            it.frame();
+            it
+        };
+        let mut it = turn(24, 80);
+        it.terminal.resize(20, 80);
+        adopt_resize(&mut it.shell, &mut it.band, || (20, 80));
+        it.frame();
+        let late = it.terminal.says();
+        it.now += Duration::from_secs(3600);
+        it.frame();
+        it.shell.route_bytes(b"\x0f");
+        it.frame();
+        assert!(it.band.on_alternate(), "no other buffer, no case");
+        it.terminal.resize(24, 60);
+        adopt_resize(&mut it.shell, &mut it.band, || (24, 60));
+        it.shell.route_bytes(late.as_bytes());
+        it.frame();
+        it.shell.route_bytes(b"\x0f");
+        it.answer();
+        it.answer();
+        it.answer();
+        assert!(!it.band.on_alternate(), "the buffer was not given back");
+        assert_eq!(it.still(), turn(24, 60).still());
+        assert_eq!(lost_and_twice(&it.terminal, 20).0, [0; 0]);
+    }
+
+    #[test]
+    fn an_answer_that_never_comes_holds_the_screen_no_longer_than_its_time() {
+        let mut it = Streamed::new(24, 80);
+        it.shell.says_cursor = true;
+        it.frame();
+        it.terminal.resize(30, 60);
+        adopt_resize(&mut it.shell, &mut it.band, || (30, 60));
+        let asked = it.out.written.len();
+        it.frame();
+        assert_eq!(
+            it.out.written[asked..],
+            *b"\x1b[18t\x1b[6n",
+            "written blind"
+        );
+        // The question was written on the process's own clock.
+        it.now += Duration::from_secs(3600);
+        it.frame();
+        assert!(it.out.written.len() > asked + 100, "nothing after the wait");
+        assert_eq!(it.screen()[29], "", "{:#?}", it.screen());
+        // It is not asked again until it has answered.
+        let quiet = it.out.written.len();
+        it.resize(24, 80);
+        assert!(!it.out.written[quiet..].ends_with(b"\x1b[6n"));
+        it.shell.route_bytes(b"\x1b[3;3R");
+        let quiet = it.out.written.len();
+        it.terminal.resize(30, 60);
+        adopt_resize(&mut it.shell, &mut it.band, || (30, 60));
+        it.frame();
+        assert_eq!(it.out.written[quiet..], *b"\x1b[18t\x1b[6n");
+    }
+
     #[test]
     fn a_screen_resized_inside_a_line_gets_the_line_once() {
         for (rows, cols) in [(12, 80), (24, 40), (30, 100)] {
@@ -11527,6 +12205,7 @@ mod tests {
                 &mut out,
                 &mut terminal,
             );
+            shell.says_cursor = true;
             terminal.resize(rows, cols);
             adopt_resize(&mut shell, &mut band, || (rows, cols));
             for _ in 0..4 {
@@ -11537,11 +12216,9 @@ mod tests {
                     &mut out,
                     &mut terminal,
                 );
+                terminal.say_where(&mut shell, &out.written);
             }
-            // A shorter screen: the band repaint after the resize covers the
-            // card's last row, as it covers any document's.
-            let lost = usize::from(rows < 40);
-            card_at_most_once(&terminal, &words, lost, &format!("{rows}x{cols}"));
+            card_once(&terminal, &words, &format!("{rows}x{cols}"));
         }
     }
 
@@ -11887,13 +12564,8 @@ mod tests {
                 .filter(|row| carries(row))
                 .cloned()
                 .collect();
-            // The shrink's own rows first, in the order it took them; then
-            // the preview's rows it kept on the screen above the band xfx
-            // paints after it, which to xfx are the document's (a resize
-            // leaves the document's rows unknown, `Shell::resize`) and go up
-            // with it as the card is written. The band paints over the rest
-            // of what it kept. No other row: none that xfx wrote after the
-            // shrink.
+            // The shrink's own rows, in the order it took them, and no other:
+            // the ones of the preview it kept on the screen are blanked with it.
             assert!(
                 besides.len() >= took.len()
                     && besides[..took.len()] == took[..]
@@ -11901,11 +12573,10 @@ mod tests {
                 "{what}: rows of the card besides it {besides:#?}, against those the shrink \
                  took {took:#?} and kept {kept:#?}"
             );
-            // And how many, for this screen and this card: 10 rows into the
-            // history, and 2 of the preview's kept above the band.
+            // And how many, for this screen and this card.
             assert_eq!(
                 (took.len(), besides.len() - took.len()),
-                (10, 2),
+                (10, 0),
                 "{what}: the rows the shrink took, and those it kept above the band"
             );
         }

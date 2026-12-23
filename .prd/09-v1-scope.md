@@ -90,7 +90,7 @@ None of the rows marked *new* was in the PRD. Real use and the audits found them
 | Codex, Grok, Google and Vercel sign-in (`/login`, `/logout`), Token Pass, updater | (1) llmux holds the accounts and Homebrew updates xfx. |
 | `/feedback` | (1) It opens the form of fx's own project. xfx has its issue page. |
 | `/settings`: `Message background`, `Rex session names`, and `max` for the sound | (3) The first is off until someone turns it on. The second names the tab of a terminal of Vercel's. `max` adds chimes, and xfx has the terminal's bell. |
-| v0.0.21: skills only from `.fx/skills` and `.agents/skills` | Not adopted. xfx keeps reading `.claude/skills`. |
+| v0.0.21: skills only from `.fx/skills` and `.agents/skills` | Not adopted, for the same end by another way: xfx reads `.xfx/skills`, `skills/` and `~/.xfx/skills`, and no other agent's folder. |
 | v0.0.21: ACP, libfx, virtual models, allowance pages | No such surface in xfx. |
 
 Leaving an item out costs nothing to undo. Its contract stays in the Phase 6 tables and git history.
