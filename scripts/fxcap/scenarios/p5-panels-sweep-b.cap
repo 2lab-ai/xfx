@@ -16,6 +16,7 @@ key Enter
 wait 1
 snap copy
 clip copy
+until gone Copied to clipboard
 type /stats
 key Enter
 wait 1
@@ -26,7 +27,7 @@ wait 1
 snap undo
 type /trace
 key Enter
-wait 2
+until shown Trace copied to clipboard.
 snap trace
 type /rename Renamed here
 key Enter

@@ -161,6 +161,15 @@ why = "The activity row's marker blinks (`•`, then a blank between pulses); a 
 source = [".prd/tui-phase4/receipts/d1/README.md:259", ".prd/tui-phase4/receipts/d2c/README.md:146", ".prd/tui-phase4/receipts/f4/README.md:8", ".prd/tui-phase6/research/transcript-tables-and-questions.md:98"]
 
 [[normalization]]
+id = "mcp-pulse"
+fx = '(?<=  )[• ](?= (?:connecting|retrying) {2,}(?:profile|project)$)|(?<=^  status    )[• ](?= (?:connecting|retrying)$)|(?<=^  )[• ](?= loading tools…$)'
+xfx = '(?<=  )[• ](?= (?:connecting|retrying) {2,}(?:profile|project)$)|(?<=^  status    )[• ](?= (?:connecting|retrying)$)|(?<=^  )[• ](?= loading tools…$)'
+replace = "~"
+attrs = "none"
+why = "The mark of an MCP server that is coming up blinks in /mcp's menu (`•`, then a blank), and a snap catches whichever phase its moment falls on, as with the activity row's. The marker cell only: the server, its state and the row are compared."
+source = [".prd/tui-phase5/receipts/flake-hint4/README.md:236"]
+
+[[normalization]]
 id = "activity-clock"
 fx = '^(~ (?:Generating|Running|Thinking|Working|Compacting(?: (?:100|[1-9]?\d)%)?) \()\d+s(\))'
 xfx = '^(~ (?:Generating|Running|Thinking|Working|Compacting(?: (?:100|[1-9]?\d)%)?) \()\d+s(\))'
@@ -175,6 +184,15 @@ xfx = '^(✓ Context compacted \()(?:\d+h)?(?:\d+m)?\d+s(?=\)$)'
 replace = '\1<wall>'
 why = "The time in the line a compaction leaves is the wall time of that run's notes request, as a turn's summary row holds its turn's: `2s` on one run and `3s` on the next. That there is a time, and the words before it, are compared (activity_status.zig:46-58@1790ba8e6)."
 source = [".prd/tui-phase6/ssot.md:149"]
+
+[[normalization]]
+id = "session-age-young"
+fx = '(?<= · )(?:now| 1m)(?= · \d+ turns?$)'
+xfx = '(?<= · )(?:now| 1m)(?= · \d+ turns?$)'
+replace = '<m>'
+attrs = "none"
+why = "How long ago a session made in the same run was used, in the list of /resume: about a minute, so one run says ` 1m` where the other says `now`. An older age is compared."
+source = [".prd/tui-phase5/receipts/history-notices-copy-fx/README.md:191"]
 
 [[normalization]]
 id = "retry-countdown"
@@ -594,7 +612,7 @@ pins = ["v0.0.21"]
 scenarios = ["*"]
 snaps = ["*"]
 fx_row = '^ {2}(?:  |❯ )2  Apply \+ allow workspace file access for this session$'
-xfx_row = '^ {2}(?:  |❯ )2  Apply \+ allow future (?:edits|writes) to this file for this session$|^  2 = allow every future (?:edit|write)_file to `[^`]+` for the rest of this session, whatever its contents, and in every(?: later)?$|^  2 = allow every future read_file of `[^`]+` for the rest of this session, and in every later `xfx ask --resume-id$|^  2 = allow every future grep_files below `[^`]+` for the rest of this session, whatever it searches for, and in every later$|^  2 = allow every future run of exactly `.+`(?: with /bin/bash)? in \. for the rest of this(?: session, and in(?: every later(?: `xfx ask)?)?)?$|^  (?:(?:(?:session, and in )?every )?later )?`xfx ask --resume-id <session-id>` of this saved session$|^  (?:--resume-id )?<session-id>` of this saved session$'
+xfx_row = '^ {2}(?:  |❯ )2  Apply \+ allow future (?:edits|writes) to this file for this session$|^  2 = allow every future (?:edit|write)_file to `(?:[a-d]|big|ctl|second)\.txt` for the rest of this session, whatever its contents, and in every(?: later)?$|^  2 = allow every future read_file of `secret\.txt` for the rest of this session, and in every later `xfx ask --resume-id$|^  2 = allow every future grep_files below `\.` for the rest of this session, whatever it searches for, and in every later$|^  2 = allow every future run of exactly `(?:echo (?:hi|again|keys)|echo boom; echo err >&2; exit 3|echo hi > out\.txt && cat out\.txt|sleep 3; echo hello from shell; ls|sleep 4(?:; echo hi)?)`(?: with /bin/bash)? in \. for the rest of this(?: session, and in(?: every later(?: `xfx ask)?)?)?$|^  (?:(?:(?:session, and in )?every )?later )?`xfx ask --resume-id <session-id>` of this saved session$|^  (?:--resume-id )?<session-id>` of this saved session$'
 reason = "Allow for this session: fx opens every file of the workspace to edits, xfx this one file to this one tool, and says so under the choices with how long it lasts. A person is asked again for the next file, and never gives more than the row says. The patterns hold the whole sentence, wherever the screen wraps it."
 owner = "user decision 1.0 scope"
 resolution = "the owner takes the wider grant of fx, or keeps this one for good"
@@ -621,8 +639,8 @@ class = "user-decision"
 pins = ["v0.0.21"]
 scenarios = ["*"]
 snaps = ["*"]
-fx_row = '^Commands (?:42  \[All\]|11  All  General  \[Session\]|6  All .*\[Account\]|3  All .*\[Extensions\]|2  All .*\[(?:Product|Workspace)\])|^  ↓ 37 more$'
-xfx_row = '^Commands (?:35  \[All\]|9  All  General  \[Session\]|4  All .*\[Account\]|2  All .*\[Extensions\]|1  All .*\[(?:Product|Workspace)\])|^  ↓ 30 more$'
+fx_row = '^(?:Commands 42  \[All\]  General  Session  Account  Model  Appearance  Security  Workspace  Media  Agents  Extensions  …|Commands 11  All  General  \[Session\]  Account  Model  Appearance  Security  Workspace  Media  Agents  Extensions  …|Commands 6  All  General  Session  \[Account\]  Model  Appearance  Security  Workspace  Media  Agents  Extensions  Product|Commands 3  All  General  Session  Account  Model  Appearance  Security  Workspace  Media  Agents  \[Extensions\]  Product|Commands 2  All  General  Session  Account  Model  Appearance  Security  Workspace  Media  Agents  Extensions  \[Product\]|Commands 2  All  General  Session  Account  Model  Appearance  Security  \[Workspace\]  Media  Agents  Extensions  Product)$|^  ↓ 37 more$'
+xfx_row = '^(?:Commands 35  \[All\]  General  Session  Account  Model  Appearance  Security  Workspace  Media  Agents  Extensions  …|Commands 9  All  General  \[Session\]  Account  Model  Appearance  Security  Workspace  Media  Agents  Extensions  Product|Commands 4  All  General  Session  \[Account\]  Model  Appearance  Security  Workspace  Media  Agents  Extensions  Product|Commands 2  All  General  Session  Account  Model  Appearance  Security  Workspace  Media  Agents  \[Extensions\]  Product|Commands 1  All  General  Session  Account  Model  Appearance  Security  Workspace  Media  Agents  Extensions  \[Product\]|Commands 1  All  General  Session  Account  Model  Appearance  Security  \[Workspace\]  Media  Agents  Extensions  Product)$|^  ↓ 30 more$'
 reason = "The number of commands in /help and under the first six rows of the slash list, less the eight that are left out and with /goal. Each number is held to the tab it stands with, so one command more or less is a defect."
 owner = "user decision 1.0 scope"
 resolution = "the owner keeps the item left out for good, or it is built"
@@ -635,8 +653,8 @@ class = "user-decision"
 pins = ["v0.0.21"]
 scenarios = ["alias", "help", "p5-panels-help", "p5-ctrlo-burst-help"]
 snaps = ["help-query-command", "query-*", "typed", "burst-*"]
-fx_row = '^Commands (?:3|14|15|26|40)  \[All\]'
-xfx_row = '^Commands (?:2|4|11|12|21|34)  \[All\]'
+fx_row = '^(?:Commands 3  \[All\]  General  Session  Account  Model  Appearance  Security  Workspace  Media  Agents  Extensions  Product|Commands 14  \[All\]  General  Session  Account  Model  Appearance  Security  Workspace  Media  Agents  Extensions  …|Commands 15  \[All\]  General  Session  Account  Model  Appearance  Security  Workspace  Media  Agents  Extensions  …|Commands 26  \[All\]  General  Session  Account  Model  Appearance  Security  Workspace  Media  Agents  Extensions  …|Commands 40  \[All\]  General  Session  Account  Model  Appearance  Security  Workspace  Media  Agents  Extensions  …)$'
+xfx_row = '^(?:Commands 2  \[All\]  General  Session  Account  Model  Appearance  Security  Workspace  Media  Agents  Extensions  Product|Commands 4  \[All\]  General  Session  Account  Model  Appearance  Security  Workspace  Media  Agents  Extensions  Product|Commands 11  \[All\]  General  Session  Account  Model  Appearance  Security  Workspace  Media  Agents  Extensions  …|Commands 12  \[All\]  General  Session  Account  Model  Appearance  Security  Workspace  Media  Agents  Extensions  …|Commands 21  \[All\]  General  Session  Account  Model  Appearance  Security  Workspace  Media  Agents  Extensions  …|Commands 34  \[All\]  General  Session  Account  Model  Appearance  Security  Workspace  Media  Agents  Extensions  …)$'
 reason = "The same count when a word filters /help."
 owner = "user decision 1.0 scope"
 resolution = "the owner keeps the item left out for good, or it is built"
@@ -649,8 +667,8 @@ class = "user-decision"
 pins = ["v0.0.21"]
 scenarios = ["p5-panels-slash", "p5-paragraph-move-menus", "p5-effort-fork-slash-rank", "p5-slash-mixed-skills", "skills-slash", "p5-input-row-limit*", "slash"]
 snaps = ["filter-*", "slash*", "e", "down*"]
-fx_row = '^  ↓ \d+ more$'
-xfx_row = '^  ↓ \d+ more$'
+fx_row = '^  ↓ (?:1|3|4|5|9|1[137]|2[1-59]|3[3-579]|42) more$'
+xfx_row = '^  ↓ (?:2|3|4|6|1[04-8]|2[26-9]|30|32|35) more$'
 reason = "The count under the slash list when a word filters it, when skills stand in it too, and when it has been scrolled."
 owner = "user decision 1.0 scope"
 resolution = "the owner keeps the item left out for good, or it is built"
@@ -661,8 +679,8 @@ source = [".prd/09-v1-scope.md:75", "docs/parity.md:104"]
 id = "left-out-commands-window"
 class = "user-decision"
 pins = ["v0.0.21"]
-scenarios = ["composer-keys", "help", "alias", "slash", "skills-slash", "p5-ctrlo-burst-help", "p5-panels-help", "p5-panels-slash", "p5-input-row-limit*", "p5-cancel-double-escape", "p5-effort-fork-slash-rank", "p5-slash-leading-ws"]
-snaps = ["help*", "open", "all-*", "query-*", "tab-*", "ctrl-u", "popup-*", "slash-*", "typed", "burst-*", "down*", "filter-*", "c-menu", "se", "e", "spaces-*"]
+scenarios = ["composer-keys", "help", "alias", "slash", "skills-slash", "p5-ctrlo-burst-help", "p5-panels-help", "p5-panels-slash", "p5-input-row-limit*", "p5-cancel-double-escape", "p5-effort-fork-slash-rank", "p5-slash-leading-ws*", "menu-leave", "p5-ctrlo-help", "interrupt-help"]
+snaps = ["help*", "open", "held", "down", "ck", "cj", "spaces", "newline", "all-*", "query-*", "tab-*", "ctrl-u", "popup-*", "slash-*", "typed", "burst-*", "down*", "filter-*", "c-menu", "se", "e", "spaces-*"]
 fx_row = '''^  /(?:allowlist +manage trusted commands, tools, and URLs(?: {2,}Security)?|balance +show gateway credits balance(?: {2,}Account)?|clear +start a fresh conversation while keeping managed processes(?: {2,}General)?|compact +summarize context into a fresh window(?: {2,}Session)?|copy +copy the latest reply or a named target from recent replies(?: {2,}Session)?|credits +show gateway credits balance(?: {2,}Account)?|effort +choose the reasoning effort for the current model(?: {2,}Model)?|fast +toggle Fast mode when supported(?: {2,}Model)?|fork +fork the session as it is, or before a prompt(?: {2,}Session)?|help +show available slash commands(?: {2,}General)?|image +attach an image by path(?: {2,}Media)?|images +manage pending image attachments(?: {2,}Media)?|mcp +manage MCP servers and their logins(?: {2,}Extensions)?|model +choose what model and reasoning effort to use(?: {2,}Model)?|new +start a fresh session(?: {2,}Session)?|paste +attach an image from the clipboard when supported(?: {2,}Media)?|permissions +choose what xfx is allowed to do(?: {2,}Security)?|provider +choose the model provider and how it signs in(?: {2,}Account)?|quit +exit the interactive shell(?: {2,}General)?|rename +rename the session, or name it again from recent messages(?: {2,}Session)?|reset +reset the current session context(?: {2,}Session)?|resume +resume a saved session(?: {2,}Session)?|settings +browse and update settings(?: {2,}Appearance)?|skills +browse and manage skills(?: {2,}Extensions)?|sound +toggle sounds and terminal bells(?: {2,}Appearance)?|stats +show terminal rendering counters(?: {2,}Account)?|status +show runtime configuration and the session ID(?: {2,}General)?|statusline +toggle status line segments(?: {2,}Appearance)?|theme +choose the color theme(?: {2,}Appearance)?|ultrafast +request Ultrafast mode when supported(?: {2,}Model)?|undo +undo the latest tracked file operation(?: {2,}Session)?|usage +show your provider's usage and spend(?: {2,}Account)?|version +show the xfx version(?: {2,}General)?|workspace +manage additional workspace directories(?: {2,}Workspace)?)$'''
 xfx_row = '''^  /(?:allowlist +manage trusted commands, tools, and URLs(?: {2,}Security)?|balance +show gateway credits balance(?: {2,}Account)?|clear +start a fresh conversation while keeping managed processes(?: {2,}General)?|compact +summarize context into a fresh window(?: {2,}Session)?|copy +copy the latest reply or a named target from recent replies(?: {2,}Session)?|credits +show gateway credits balance(?: {2,}Account)?|effort +choose the reasoning effort for the current model(?: {2,}Model)?|fast +toggle Fast mode when supported(?: {2,}Model)?|fork +fork the session as it is, or before a prompt(?: {2,}Session)?|help +show available slash commands(?: {2,}General)?|image +attach an image by path(?: {2,}Media)?|images +manage pending image attachments(?: {2,}Media)?|mcp +manage MCP servers and their logins(?: {2,}Extensions)?|model +choose what model and reasoning effort to use(?: {2,}Model)?|new +start a fresh session(?: {2,}Session)?|paste +attach an image from the clipboard when supported(?: {2,}Media)?|permissions +choose what xfx is allowed to do(?: {2,}Security)?|provider +choose the model provider and how it signs in(?: {2,}Account)?|quit +exit the interactive shell(?: {2,}General)?|rename +rename the session, or name it again from recent messages(?: {2,}Session)?|reset +reset the current session context(?: {2,}Session)?|resume +resume a saved session(?: {2,}Session)?|settings +browse and update settings(?: {2,}Appearance)?|skills +browse and manage skills(?: {2,}Extensions)?|sound +toggle sounds and terminal bells(?: {2,}Appearance)?|stats +show terminal rendering counters(?: {2,}Account)?|status +show runtime configuration and the session ID(?: {2,}General)?|statusline +toggle status line segments(?: {2,}Appearance)?|theme +choose the color theme(?: {2,}Appearance)?|ultrafast +request Ultrafast mode when supported(?: {2,}Model)?|undo +undo the latest tracked file operation(?: {2,}Session)?|usage +show your provider's usage and spend(?: {2,}Account)?|version +show the xfx version(?: {2,}General)?|workspace +manage additional workspace directories(?: {2,}Workspace)?)$'''
 reason = "A list with other commands in it has its window on other rows of the same table, and its columns as wide as its own widest name and words. The pattern holds every row of the table word for word, so a changed word, a new row or a mark on a row is a defect. The order of the rows is held by the_commands_fx_has_too_stand_in_its_order_with_its_words_and_categories in src/interactive.rs. A row marked at another place of the window is not told apart here."
@@ -691,8 +709,8 @@ class = "user-decision"
 pins = ["v0.0.21"]
 scenarios = ["*"]
 snaps = ["*"]
-fx_row = '^  (?:Message background|Rex session names) +off  on$|^  Sound level +off  on  max$|^Settings (?:15  \[All\]|6  All  \[Interface\]|2  All .*\[Advanced\])|^✗ usage: /sound \[on\|off\|max\]$'
-xfx_row = '^  Sound level +off  on$|^Settings (?:13  \[All\]|5  All  \[Interface\]|1  All .*\[Advanced\])|^✗ usage: /sound \[on\|off\]$'
+fx_row = '^  (?:Message background|Rex session names) +off  on$|^  Sound level +off  on  max$|^Settings (?:15  \[All\]  (?:Interface  Agent  Notifications  Advanced|models  < (?:All|Anthropic|OpenAI) >)|6  All  \[Interface\]  Agent  Notifications  Advanced|2  All  Interface  Agent  Notifications  \[Advanced\])$|^✗ usage: /sound \[on\|off\|max\]$'
+xfx_row = '^  Sound level +off  on$|^Settings (?:13  \[All\]  (?:Interface  Agent  Notifications  Advanced|models  < (?:All|Anthropic|OpenAI) >)|5  All  \[Interface\]  Agent  Notifications  Advanced|1  All  Interface  Agent  Notifications  \[Advanced\])$|^✗ usage: /sound \[on\|off\]$'
 reason = "Two settings of fx and one value are left out: the background of messages is off until somebody turns it on, the names of tabs are for a terminal of Vercel's, and `max` adds chimes where xfx has the terminal's bell. The two counts are held to their tabs, so one row more or less is a defect."
 owner = "user decision 1.0 scope"
 resolution = "the owner keeps the item left out for good, or it is built"
@@ -705,8 +723,8 @@ class = "user-decision"
 pins = ["v0.0.21"]
 scenarios = ["p5-ctrlo-burst-settings", "p5-page-keys-settings", "settings2", "settings-effort"]
 snaps = ["typed", "burst-*", "menu-*", "list*", "tab*", "no-levels*"]
-fx_row = '^Settings 10  \[All\]|^  Prompt history +off  on$|^  Model +fake/model-a$|^  Reasoning effort +default$'
-xfx_row = '^Settings 8  \[All\]|^  Prompt history +off  on$|^  Model +fake/model-a$|^  Reasoning effort +default$'
+fx_row = '^Settings 10  \[All\]  Interface  Agent  Notifications  Advanced$|^  Prompt history +off  on$|^  Model +fake/model-a$|^  Reasoning effort +default$'
+xfx_row = '^Settings 8  \[All\]  Interface  Agent  Notifications  Advanced$|^  Prompt history +off  on$|^  Model +fake/model-a$|^  Reasoning effort +default$'
 reason = "The same list filtered or scrolled: its count, its columns and the rows its window shows. Each row is held word for word."
 owner = "user decision 1.0 scope"
 resolution = "the owner keeps the item left out for good, or it is built"
@@ -734,7 +752,7 @@ pins = ["v0.0.21"]
 scenarios = ["*"]
 snaps = ["*"]
 fx_row = '^    action: run$|^  \$ # runs in your shell \(/bin/zsh\)$|^ +• bash → @xfx-terminal-env:user:8:/bin/zsh::echo hi$'
-xfx_row = '^  \$ # runs (?:in /bin/bash|without a shell)$|^ +• terminal → echo hi in <work:real_*>$'
+xfx_row = '^  \$ # runs (?:in /bin/bash|without a shell)$|^ +• terminal → echo hi in <work(?::real)?_*>$'
 reason = "fx's tool for commands is `shell` with the action `run`, and Ctrl+O writes the action under every command. xfx's is `terminal`, whose usual action goes without saying. The question of a command says where it runs: fx runs it in the person's shell with their profile, xfx in the shell the row names, without one. A grant names each tool the same way."
 owner = "user decision xfx 1.0 differences"
 resolution = "the owner keeps the difference for good, or takes the form of fx"
@@ -747,9 +765,9 @@ class = "user-decision"
 pins = ["v0.0.21"]
 scenarios = ["p5-panels-sweep-*", "status-version-stats", "recall-edge", "p5-usage-turns"]
 snaps = ["*"]
-fx_row = '^» stats: ansi_bytes=\d+, redraws=0, debounced_resizes=0, footer_updates=\d+, stream_chunks=[048]$'
-xfx_row = '^» stats: ansi_bytes=\d+, redraws=0, debounced_resizes=0, footer_updates=[1-9]\d*, stream_chunks=[048]$'
-reason = "/stats counts what the program itself wrote to the terminal, so its first and fourth numbers are each program's own: xfx writes about a third less. The other three are compared, by what the pattern holds them to."
+fx_row = '^» stats: ansi_bytes=\d+, redraws=0, debounced_resizes=0, footer_updates=\d+, stream_chunks=\d+$'
+xfx_row = '^» stats: ansi_bytes=\d+, redraws=0, debounced_resizes=0, footer_updates=[1-9]\d*, stream_chunks=\d+$'
+reason = "/stats counts what the program itself wrote to the terminal, so its first and fourth numbers are each program's own: xfx writes about a third less. The pieces of an answer are the provider's in fx and the document's in xfx. The other two are compared, by what the pattern holds them to."
 owner = "user decision xfx 1.0 differences"
 resolution = "the owner keeps the difference for good, or takes the form of fx"
 expires = "date:2027-06-23"
@@ -816,8 +834,8 @@ class = "user-decision"
 pins = ["v0.0.21"]
 scenarios = ["*"]
 snaps = ["*"]
-fx_row = '^» mcp: NAME +SOURCE {10}TRANSPORT  STATUS$|^  \S+ +\.mcp\.json {7}stdio      (?:waiting for approval|ready · 1 tool)$'
-xfx_row = '^» mcp: NAME +SOURCE {11}TRANSPORT  STATUS$|^  \S+ +\.mcp\.json {8}stdio      (?:waiting for approval|ready · 1 tool)$'
+fx_row = '^» mcp: NAME +SOURCE {10}TRANSPORT  STATUS$|^  (?:proj|p2) +\.mcp\.json {7}stdio      (?:waiting for approval|ready · 1 tool)$'
+xfx_row = '^» mcp: NAME +SOURCE {11}TRANSPORT  STATUS$|^  (?:proj|p2) +\.mcp\.json {8}stdio      (?:waiting for approval|ready · 1 tool)$'
 reason = "/mcp list makes its SOURCE column as wide as its widest path, and ~/.xfx/mcp.json is one letter longer than ~/.fx/mcp.json. A row that holds the path is compared as it is; the heading and a .mcp.json row have one blank more."
 owner = "user decision xfx 1.0 differences"
 resolution = "the owner keeps the difference for good, or takes the form of fx"
@@ -866,6 +884,742 @@ resolution = "the owner keeps the item left out for good, or it is built"
 expires = "date:2027-06-23"
 source = [".prd/09-v1-scope.md:74", ".prd/09-v1-scope.md:92", "docs/parity.md:116", "docs/parity.md:119", "docs/parity.md:134"]
 
+[[divergence]]
+id = "named-marks"
+class = "unsafe-to-copy"
+pins = ["v0.0.21"]
+scenarios = ["p5-transcript-safe"]
+snaps = ["full*"]
+fx_row = '^    a‮b​c﻿de\\u\{009b\}f {6}g؜h⁧i$'
+xfx_row = '^    a\\u\{202e\}b\\u\{200b\}c\\u\{feff\}de\\u\{009b\}f {6}g\\u\{061c\}h\\u\{2067\}i$'
+reason = "The marks that turn the direction of a line or take no room, in what a command wrote. fx hands them to the terminal, where they reorder or hide the text around them. xfx writes each as its number. Approved for v0.0.16 as ctrl-o-command-marks, and measured again on v0.0.21."
+owner = "user decision xfx 1.0 differences"
+resolution = "fx names them in what a command wrote"
+expires = "date:2027-06-23"
+source = ["docs/parity.md:264"]
+
+[[divergence]]
+id = "named-in-a-call"
+class = "unsafe-to-copy"
+pins = ["v0.0.21"]
+scenarios = ["p5-call-row-safe"]
+snaps = ["*"]
+fx_row = '^[●├] Matched n\\u\{202e\}o\\u\{2066\}p\\u\{061c\}q7rs\\u\{009b\}t$|^[●└] Couldn.t read m\\u\{202e\}n\\u\{2066\}o\\u\{061c\}p\[2Jqr\\u\{009b\}s(?: · Path not found: m\\u\{202e\}n\\u\{2066\}o\\u\{061c\}p\\x1b\[2Jq\\x09r\\…)?$|^    Path not found: m\\u\{202e\}n\\u\{2066\}o\\u\{061c\}p\\x1b\[2Jq\\x09r\\u\{009b\}s\\x0dt\.txt$'
+xfx_row = '^[●├] Matched n\\u\{202e\}o\\u\{2066\}p\\u\{061c\}q\\x1b7r\\x09s\\u\{009b\}t\\x0du\*\.md$|^[●└] Couldn.t read m\\u\{202e\}n\\u\{2066\}o\\u\{061c\}p\\x1b\[2Jq\\x09r\\u\{009b\}s\\x0dt\.txt(?: · Path not found: m\\u\{202e\}n\\u\{2066\}o\\u\{061…|: Path not found:)$|^    m\\u\{202e\}n\\u\{2066\}o\\u\{061c\}pq r\\u\{009b\}s t\.txt$|^    Path not found: m\\u\{202e\}n\\u\{2066\}o\\u\{061c\}p\\x1b\[2Jq {4}r\\u\{009b\}s\\x0dt\.txt$'
+reason = "The row of a call whose pattern or path holds control characters. fx drops an escape and a tab there without a word and ends the row at a carriage return, so a path can hide its own end. xfx names every one, as both do in a command's row. Approved for v0.0.16 as call-row-raw-argument."
+owner = "user decision xfx 1.0 differences"
+resolution = "fx names them in every call's row"
+expires = "date:2027-06-23"
+source = ["docs/parity.md:264"]
+
+[[divergence]]
+id = "skin-tone-without-emoji"
+class = "unsafe-to-copy"
+pins = ["v0.0.21"]
+scenarios = ["p5-transcript-diffwide2"]
+snaps = ["full"]
+fx_row = '^(?:    5    w{104}🏽🏽🏽I|    L5678|  │ 5   w{104}🏽🏽🏽 L|  │     5678)$'
+xfx_row = '^(?:    5    w{104}🏽🏽|    🏽🏽TAIL5678|  │ 5   w{104}🏽🏽|  │     🏽🏽TAIL5678)$'
+reason = "A skin tone that follows no emoji. A terminal draws it two cells wide and fx counts none, so fx's row runs past the edge and letters of the file are lost there. xfx counts what is drawn. Approved for v0.0.16 as filler-modifier-count."
+owner = "user decision xfx 1.0 differences"
+resolution = "fx counts it as a terminal draws it"
+expires = "date:2027-06-23"
+source = ["src/tui/wrap.rs:726"]
+
+[[divergence]]
+id = "named-drawn-wider"
+class = "unsafe-to-copy"
+pins = ["v0.0.21"]
+scenarios = ["p5-ctrlo-wider-inline", "p5-ctrlo-wider-inline-fam", "p5-ctrlo-wider-diff", "p5-ctrlo-wider-diff-fam", "p5-ctrlo-wider-fence", "p5-ctrlo-wider-mod"]
+snaps = ["*"]
+fx_row = '.'
+xfx_row = '^(?:    2    fam \\u\{261d\} \\u\{2e3a\} \\u\{1f590\} x\\u\{e0002\}y a\\u\{fe0f\}b ­\\u\{fe0f\}c ﾠ\\u\{fe0f\}d ￰\\u\{fe0f\}e \\u\{2065\}f end|    2    p1 ؅١ কা a〮 ｶﾞ 🇦 🇰🇷 🇦🇦 x\\u\{e0000\}y end|    4    w+|    5    \\u\{261d\}\\u\{261d\}\\u\{261d\}\\u\{261d\}w+|    \\u\{261d\}TAIL5678|    a\\u\{fe0f\}TAIL5678|    w+TAILw+END|    কাTAIL5678|    🇦TAIL5678|  TAIL5678w+END|  \\u\{261d\}\\u\{261d\}\\u\{261d\}\\u\{261d\}w+|  \\u\{fe0f\}TAIL5678|  code \\u\{261d\}🏻 \\u\{26f9\}🏼 \\u\{270c\}🏽 \\u\{270d\}🏾 \\u\{1f3cb\}🏿 \\u\{1f3cc\}🏻 \\u\{1f574\}🏼 \\u\{1f575\}🏽 \\u\{1f590\}🏾 end|  fam \\u\{261d\} \\u\{2e3a\} \\u\{1f590\} x\\u\{e0002\}y a\\u\{fe0f\}b ­\\u\{fe0f\}c ﾠ\\u\{fe0f\}d ￰\\u\{fe0f\}e \\u\{2065\}f end|  mod \\u\{261d\}🏻 \\u\{26f9\}🏼 \\u\{270c\}🏽 \\u\{270d\}🏾 \\u\{1f3cb\}🏿 \\u\{1f3cc\}🏻 \\u\{1f574\}🏼 \\u\{1f575\}🏽 \\u\{1f590\}🏾 end|  p1 ؅١ কা a〮 ｶﾞ 🇦 🇰🇷 🇦🇦 x\\u\{e0000\}y end|  u\{261d\}TAIL5678|  u\{2e3a\}TAIL5678|  u\{e0000\}TAIL5678|  u\{e0002\}zTAIL5678|  w+TAILw+END|  w+\\|  w+\\u\{1f3cb\}🏿|  w+\\u\{1f3cc\}🏻|  w+\\u\{1f574\}🏼|  w+\\u\{1f575\}🏽|  w+\\u\{1f590\}🏾|  w+\\u\{261d\}TAIL5678|  w+\\u\{261d\}🏻|  w+\\u\{26f9\}🏼|  w+\\u\{270c\}🏽|  w+\\u\{270d\}🏾|  w+\\u\{2e3a\}TAIL5678|  w+\\u\{e0002\}zTAIL5678|  w+a|  w+a\\u\{fe0f\}TAIL5678|  ─ \\u\{261d\}\\u\{261d\}\\u\{261d\}\\u\{261d\}TAIL ─+|  ─ fam\\u\{261d\}\\u\{2e3a\}\\u\{1f590\}x\\u\{e0002\}ya\\u\{fe0f\}b­\\u\{fe0f\}c ─|  ─+|  │     TAIL5678|  │     \\u\{fe0f\}TAIL5678|  │     u\{261d\}TAIL5678|  │     w+TAILw+END|  │ 2   fam \\u\{261d\} \\u\{2e3a\} \\u\{1f590\} x\\u\{e0002\}y a\\u\{fe0f\}b ­\\u\{fe0f\}c ﾠ\\u\{fe0f\}d ￰\\u\{fe0f\}e \\u\{2065\}f end|  │ 2 \+ P1 ؅١ কা a〮 ｶﾞ 🇦 🇰🇷 🇦🇦 x󠀀y end|  │ 2 - p1 ؅١ কা a〮 ｶﾞ 🇦 🇰🇷 🇦🇦 x󠀀y end|  │ 3   w+\\|  │ 4   w+a|  │ 5   \\u\{261d\}\\u\{261d\}\\u\{261d\}\\u\{261d\}w+|  │ 5   w+󠀀|  │ cell +│|  │ cell \\u\{261d\}🏻 \\u\{26f9\}🏼 \\u\{270c\}🏽 \\u\{270d\}🏾 \\u\{1f3cb\}🏿 \\u\{1f3cc\}🏻 \\u\{1f574\}🏼 \\u\{1f575\}🏽 \\u\{1f590\}🏾 end │|  ┌─+┐|  └─+┘|  ├─+┤|┃ fam \\u\{261d\} \\u\{2e3a\} \\u\{1f590\} x\\u\{e0002\}y a\\u\{fe0f\}b ­\\u\{fe0f\}c ﾠ\\u\{fe0f\}d ￰\\u\{fe0f\}e \\u\{2065\}f end ZZ|┃ fam ☝ ⸺ 🖐 x󠀂y a️b ­️c ﾠ️d ￰️e ⁥f end ZZ|┃ p1 ؅١ কা a〮 ｶﾞ 🇦 🇰🇷 🇦🇦 x󠀀y end)$'
+reason = "Forty-three characters that a terminal draws wider than both programs count. fx writes them, and the letters after them are drawn over or lost at the edge. xfx writes each as its number, so every letter of an answer, a prompt and a file is on the screen. Approved for v0.0.16 as ctrl-o-drawn-wider-named, answer-drawn-wider-named and answer-label-and-modifier-named. xfx's rows are held letter for letter."
+owner = "user decision xfx 1.0 differences"
+resolution = "fx names them, or counts them as a terminal draws them"
+expires = "date:2027-06-23"
+source = ["docs/parity.md:264", "docs/parity.md:263"]
+
+[[divergence]]
+id = "own-review-keys"
+class = "user-decision"
+pins = ["v0.0.21"]
+scenarios = ["approvals-big"]
+snaps = ["*"]
+fx_row = '^  1–3 choose now    ↑↓ options    tab amend    wheel scroll    enter confirm    esc cancel$|^     \d+ \+ generated line \d+$'
+xfx_row = '^  1–3 choose now    ↑↓ options    tab amend    ctrl\+p/n scroll    enter confirm    esc cancel$|^     \d+ \+ generated line \d+$'
+reason = "A long change is walked with the wheel in fx and with Ctrl+P and Ctrl+N in xfx. xfx asks the terminal for no mouse reports, so that selecting text with the mouse goes on working. A walk of one step is a row shorter."
+owner = "user decision xfx 1.0 differences"
+resolution = "the owner keeps the difference for good, or takes the form of fx"
+expires = "date:2027-06-23"
+source = ["docs/parity.md:263"]
+
+[[divergence]]
+id = "own-long-amendment"
+class = "user-decision"
+pins = ["v0.0.21"]
+scenarios = ["p5-approval-paste-spaces"]
+snaps = ["deny-*"]
+fx_row = '''^  ❯ 3  Don't apply, x+(?: ?a b ?)?$'''
+xfx_row = '''^  ❯ 3  Don't apply, x+$|^ {20}x+(?: ?a b)? ?$'''
+reason = "A note to the model that is longer than its row. fx shows one row of it and moves it sideways, xfx shows up to three, so a person sees more of what they wrote."
+owner = "user decision xfx 1.0 differences"
+resolution = "the owner keeps the difference for good, or takes the form of fx"
+expires = "date:2027-06-23"
+source = ["docs/parity.md:263"]
+
+[[divergence]]
+id = "own-command-bound"
+class = "user-decision"
+pins = ["v0.0.21"]
+scenarios = ["p5-call-row-long"]
+snaps = ["end"]
+fx_row = '^● Ran echo ✓$|^  Ran 1 command · <wall> \(↑2 ↓80\)$'
+xfx_row = '''^● Couldn't run echo · terminal exec refuses a command of 14421 bytes; the bound is 8192$|^  <wall> \(↑2 ↓80\)$'''
+reason = "xfx runs no command longer than 8 KiB and says so in its row, where fx takes 64 KiB: a person who is asked about a command can read all of it. The model is told, and writes a file instead."
+owner = "user decision xfx 1.0 differences"
+resolution = "the owner keeps the difference for good, or takes the form of fx"
+expires = "date:2027-06-23"
+source = ["docs/parity.md:179"]
+
+[[divergence]]
+id = "own-status-line-cut"
+class = "user-decision"
+pins = ["v0.0.21"]
+scenarios = ["p5-effort-fork-effort-menu"]
+snaps = ["level-bogus"]
+fx_row = '^auto · gpt-6-astra · h… effort: bogus is not available for openai/gpt-6-astra; levels: default, low, medium, high, xhigh$'
+xfx_row = '^auto · gpt-6-astra {6}effort: bogus is not available for openai/gpt-6-astra; levels: default, low, medium, high, xhigh$'
+reason = "Beside a long note fx cuts the status line in the middle of a word. xfx leaves out the whole part that does not fit."
+owner = "user decision xfx 1.0 differences"
+resolution = "the owner keeps the difference for good, or takes the form of fx"
+expires = "date:2027-06-23"
+source = ["docs/parity.md:266"]
+
+[[divergence]]
+id = "own-refusal-named"
+class = "user-decision"
+pins = ["v0.0.21"]
+scenarios = ["p5-lifecycle-retry"]
+snaps = ["r0*"]
+fx_row = '^⚠ Gateway error · retrying in <s> \(try [45]\)$'
+xfx_row = '^⚠ fake/model-a refused: HTTP 502 · Synthetic bad gateway · retrying in \d+s \(try [45]\) · /model to use another$'
+reason = "A model that refused three times is named with the server's own words and a way to another model. fx goes on saying `Gateway error`."
+owner = "user decision xfx 1.0 differences"
+resolution = "the owner keeps the difference for good, or takes the form of fx"
+expires = "date:2027-06-23"
+source = [".prd/08-v1.md:112-113", "docs/parity.md:212"]
+
+[[divergence]]
+id = "saved-deny-applied"
+class = "unsafe-to-copy"
+pins = ["v0.0.21"]
+scenarios = ["p5-permissions-early-probe-ask-after"]
+snaps = ["after-call"]
+fx_row = '.'
+xfx_row = '^● Denied b\.txt$|^  Not written\.$|^  <wall> \(↑3 ↓80\)$|^┃$|^ask · model-a$'
+reason = "A person told both programs to refuse this very write from now on. fx asks about it all the same, xfx refuses it. Approved for v0.0.16 as saved-write-rule-applied, and the same in v0.0.21."
+owner = "user decision xfx 1.0 differences"
+resolution = "fx applies a saved rule to a change of a file"
+expires = "date:2027-06-23"
+source = ["docs/parity.md:115", "docs/parity.md:238"]
+
+[[divergence]]
+id = "own-prompt-comes-back"
+class = "user-decision"
+pins = ["v0.0.21"]
+scenarios = ["compact-toolarge", "image-nonnative", "image-unknown", "p5-lifecycle-osc"]
+snaps = ["refused", "sent", "end.full", "s04-error"]
+fx_row = '^┃$'
+xfx_row = '^┃ (?:\[Pasted text #2, 1 line\]|\[Image 2\] what is in this image\?|third question)$'
+reason = "A prompt the provider or xfx refused stands in the composer again, to be changed and sent. fx leaves the composer empty."
+owner = "user decision xfx 1.0 differences"
+resolution = "the owner keeps the difference for good, or takes the form of fx"
+expires = "date:2027-06-23"
+source = ["docs/parity.md:212"]
+
+[[divergence]]
+id = "own-image-refusal"
+class = "user-decision"
+pins = ["v0.0.21"]
+scenarios = ["image-nonnative"]
+snaps = ["sent", "end.full"]
+fx_row = '^  It is a small red square\.$|^✗ Request failed: required vision tool call missing$'
+xfx_row = '^✗ (?:Request failed: )?This model takes no images, so the image was not sent\. Choose another model, or remove the image\.$'
+reason = "A picture for a model that takes none. fx asks a second model of its own choice what is on it; here that failed. xfx sends a person's picture to no model they did not choose, and says what to do."
+owner = "user decision xfx 1.0 differences"
+resolution = "the owner keeps the difference for good, or takes the form of fx"
+expires = "date:2027-06-23"
+source = ["docs/parity.md:123"]
+
+[[divergence]]
+id = "own-resumed-compaction"
+class = "user-decision"
+pins = ["v0.0.21"]
+scenarios = ["compact"]
+snaps = ["resumed"]
+xfx_row = '^┃ (?:first|second) question$|^● Read notes\.txt$|^  ANSWER-ONE: the notes are read\.$|^  ANSWER-TWO: noted\.$|^  (?:Explored 1 file · )?<wall> \(↑4 ↓(?:40|80)\)$'
+reason = "A conversation that was compacted is shown whole after a resume. fx shows only what came after the compaction, so what a person read before is gone from the screen."
+owner = "user decision xfx 1.0 differences"
+resolution = "the owner keeps the difference for good, or takes the form of fx"
+expires = "date:2027-06-23"
+source = ["docs/parity.md:127"]
+
+[[divergence]]
+id = "own-running-commands"
+class = "user-decision"
+pins = ["v0.0.21"]
+scenarios = ["interrupt-steer*"]
+snaps = ["*"]
+fx_row = '^full access · model-a$'
+xfx_row = '^full access · model-a +running sleep 4; echo done \(\d+s\)$|^» still running: sleep 4; echo done \(\d+s\) · it ends with this session$'
+reason = "A command that outlived the turn which started it is named, in the status line while it runs and when the turn ends. fx says nothing of it."
+owner = "user decision xfx 1.0 differences"
+resolution = "the owner keeps the difference for good, or takes the form of fx"
+expires = "date:2027-06-23"
+source = ["docs/parity.md:179", "docs/parity.md:266"]
+
+[[divergence]]
+id = "own-failed-mark"
+class = "user-decision"
+pins = ["v0.0.21"]
+scenarios = ["p5-question-resume", "p5-mcp-rpcerror"]
+snaps = ["resumed*", "failed"]
+fx_row = '''^● Couldn't read (?:gone\.txt|lost\.txt · Path not found: lost\.txt) ✗$|^● Couldn't use Web to echo · MCP protocol error -32603: fixture refuses ✗$'''
+xfx_row = '''^● Couldn't read (?:gone\.txt|lost\.txt · Path not found: lost\.txt)$|^● Couldn't use Web to echo · MCP protocol error -32603: fixture refuses$'''
+reason = "A cross after `Couldn't`, which says it already: fx puts one on a failed read after a resume, where the live session has none, and on a failed MCP call."
+owner = "user decision xfx 1.0 differences"
+resolution = "the owner keeps the difference for good, or takes the form of fx"
+expires = "date:2027-06-23"
+source = ["docs/parity.md:264"]
+
+[[divergence]]
+id = "own-first-count"
+class = "user-decision"
+pins = ["v0.0.21"]
+scenarios = ["model-parked"]
+snaps = ["menu-loading"]
+fx_row = '^~ Working \(<s>\)$'
+xfx_row = '^~ Working \(<s>\) \(↑4 ↓0\)$'
+reason = "The activity row counts the prompt as soon as it is sent, before the first request is made."
+owner = "user decision xfx 1.0 differences"
+resolution = "the owner keeps the difference for good, or takes the form of fx"
+expires = "date:2027-06-23"
+source = ["docs/parity.md:266"]
+
+[[divergence]]
+id = "own-crlf-lines"
+class = "user-decision"
+pins = ["v0.0.21"]
+scenarios = ["p5-transcript-safe", "p5-transcript-diffodd"]
+snaps = ["full*"]
+fx_row = '^    \d    (?:crlf line|a\\u\{202e\}b\\u\{200b\}c\\u\{feff\}d\\x1b\[2Je\\u\{009b\}f {4}g\\u\{061c\}h\\u\{2067\}i)\\x0d$'
+xfx_row = '^    \d    (?:crlf line|a\\u\{202e\}b\\u\{200b\}c\\u\{feff\}d\\x1b\[2Je\\u\{009b\}f {4}g\\u\{061c\}h\\u\{2067\}i)$'
+reason = "A line that ends in a carriage return and a line feed is read as a line. fx's tool keeps the carriage return in what the model reads, and its page shows it."
+owner = "user decision xfx 1.0 differences"
+resolution = "the owner keeps the difference for good, or takes the form of fx"
+expires = "date:2027-06-23"
+source = ["docs/parity.md:264"]
+
+[[divergence]]
+id = "own-failed-edit-page"
+class = "user-decision"
+pins = ["v0.0.21"]
+scenarios = ["toolrows"]
+snaps = ["ctrlo"]
+fx_row = '''^● Couldn't edit b\.txt: old_string not found in file\. Re-read the file to see its current contents; if the change is$|^    already applied, do not retry this edit\.$|^    edit_file failed: old_string not found in file\. Re-read the file to see its current contents; if the change is alrea$|^    dy applied, do not retry this edit\.$'''
+xfx_row = '''^● Couldn't edit b\.txt: text not found$|^    old_string: not in the file$|^    new_string: x$|^    edit_file made no change: old_string was not found in `b\.txt`$'''
+reason = "An edit whose text is not in the file. The line of the call says so in three words, as the transcript does, then what was to be replaced by what, then the whole answer. fx writes the whole answer twice and not what the edit was for."
+owner = "user decision xfx 1.0 differences"
+resolution = "the owner keeps the difference for good, or takes the form of fx"
+expires = "date:2027-06-23"
+source = ["docs/parity.md:264"]
+
+[[divergence]]
+id = "own-unsent-reason"
+class = "user-decision"
+pins = ["v0.0.21"]
+scenarios = ["not-sent"]
+snaps = ["*"]
+fx_row = '^[!⚠] Not sent: invalid e2e gateway url(?: · Enter to send again, ↑ to edit, Esc to stop)?$'
+xfx_row = '^[!⚠] Not sent: XFX_GATEWAY_URL=\[redacted\] is ignored because it is not a valid URL\. Fix or unset the override before$|^  sending a request(?: · Enter to send again, ↑ to edit, Esc to stop)?$'
+reason = "The reason a prompt could not leave. fx has a word of its tests, xfx names the setting that is wrong and what to do. The question, its keys and what they do are the same."
+owner = "user decision xfx 1.0 differences"
+resolution = "the owner keeps the difference for good, or takes the form of fx"
+expires = "date:2027-06-23"
+source = ["docs/parity.md:212"]
+
+[[divergence]]
+id = "left-out-providers"
+class = "user-decision"
+pins = ["v0.0.21"]
+scenarios = ["help", "p5-panels-sweep-a", "provider", "provider-carry", "provider-carry-back", "provider-carry-back-stop", "provider-ctrlo", "provider-switch"]
+snaps = ["*"]
+fx_row = '^ +(?:vercel|google|codex|grok)(?: · current)?$'
+xfx_row = '^ +(?:gateway|llmux)(?: · current)?$'
+reason = "The list of providers. fx names Vercel, Google, Codex and Grok, each with a sign-in of its own; llmux holds those accounts, so xfx names itself the Gateway and llmux."
+owner = "user decision 1.0 scope"
+resolution = "the owner keeps the item left out for good, or it is built"
+expires = "date:2027-06-23"
+source = [".prd/09-v1-scope.md:80", ".prd/09-v1-scope.md:90", "docs/parity.md:114"]
+
+[[divergence]]
+id = "left-out-sign-in-switch"
+class = "user-decision"
+pins = ["v0.0.21"]
+scenarios = ["provider", "provider-carry", "provider-carry-back", "provider-carry-back-stop", "provider-resume", "provider-resume-missing", "provider-switch"]
+snaps = ["*"]
+fx_row = '^┃ /provider (?:co(?:dex)?|vercel)$|^» auth: Switched credential to AI_GATEWAY_API_KEY\.$|^» provider: (?:Switched to Codex subscription with gpt-5\.6-sol|Provider preparation cancelled\. Still using Codex subscription)\.$|^auto · (?:gpt-5\.6-sol|gemini-4-neon)(?: · .*)?$|^! auth: Codex needs a subscription login\. Run /login, open Connections, then choose Codex subscription\.$|^● Read notes\.txt$|^  Explored 1 file · <wall> \(↑10 ↓80\)$|^ +(?:oauth|api-key · current)$|^─+$|^✗ command: Unknown command\. Try /help\.$'
+xfx_row = '^┃ /provider ll(?:mux)?$|^» provider: (?:Already using Vercel AI Gateway|Preparing llmux|Preparing Vercel AI Gateway|Switched to llmux with fake/model-a|Switched to Vercel AI Gateway with fake/model-a)\.$|^(?:run `xfx setup` · )?auto · model-a(?: · read the notes and tell me what {2}(?:· \d+k(?:/200k 0%)?)?)?$|^! auth: xfx is configured to use the llmux backend but no valid `llmux_url` is set; run `xfx setup llmux` to point xfx$|^  at the local llmux daemon$|^[!⚠] Not sent: xfx is configured to use the llmux backend but no valid `llmux_url` is set; run `xfx setup llmux` to point$|^  xfx at the local llmux daemon(?: · Enter to send again, ↑ to edit, Esc to stop)?$|^▪ Cancelled · What can xfx do differently\?$|^  <wall> \(↑10 ↓40\)$|^┃$'
+reason = "These scenarios go from one provider to another. fx's other one is Codex, which xfx reaches through llmux, so each side has its own names, model and window. xfx's rows are held word for word."
+owner = "user decision 1.0 scope"
+resolution = "the owner keeps the item left out for good, or it is built"
+expires = "date:2027-06-23"
+source = [".prd/09-v1-scope.md:90", "docs/parity.md:114"]
+
+[[divergence]]
+id = "left-out-sign-in"
+class = "user-decision"
+pins = ["v0.0.21"]
+scenarios = ["p5-lifecycle-login", "p5-lifecycle-login2", "p5-panels-sweep-a", "help"]
+snaps = ["l0*", "m0*", "feedback", "logout", "login*", "shell", "quit", "enter-args"]
+fx_row = '.'
+xfx_row = '^✗ command: Unknown command\. Try /help\.$|^┃(?: /login (?:codex|grok)| /shell reload| /provider)?$|^⚠ Gateway error · retrying in <s> \(try \d+\)$|^⚠ fake/model-a refused: HTTP 500: unexpected request · retrying in \d+s \(try \d+\) · /model to use another$|^auto · model-a$|^▪ Cancelled(?: · What can xfx do differently\?)?$|^─+$|^Resume this session with:$|^xfx --resume <session-id>$'
+reason = "What fx answers to /login, /logout, /feedback and /shell. xfx has none of the four and says that it does not know the command; one with a word after it is a prompt. xfx's rows are held word for word."
+owner = "user decision 1.0 scope"
+resolution = "the owner keeps the item left out for good, or it is built"
+expires = "date:2027-06-23"
+source = [".prd/09-v1-scope.md:89-91"]
+
+[[divergence]]
+id = "left-out-account-usage"
+class = "user-decision"
+pins = ["v0.0.21"]
+scenarios = ["p5-usage-codex", "h1-usage-codex", "h1-usage-grok", "p5-usage-budget", "p5-usage-cached"]
+snaps = ["*"]
+fx_row = '.'
+xfx_row = '''^auto · glm-5\.2$|^Usage: API key \(AI_GATEWAY_API_KEY\) +usage reports aren't available for this team$|^Usage 0  today  7d  \[month\] +API key \(AI_GATEWAY_API_KEY\) · updated just now$|^period        spent  requests  tokens$|^(?:today|7d|month) +\$0\.0000 +0 +0$|^  model      spent   share  requests  tokens$|^  no usage this month$|^↑↓ navigate     tab period     enter detail     ctrl\+r refresh     esc close$'''
+reason = "/usage for a Codex or a Grok account, and Token Pass. xfx signs in to neither, so the same scenario shows the Gateway's page of a team without reports."
+owner = "user decision 1.0 scope"
+resolution = "the owner keeps the item left out for good, or it is built"
+expires = "date:2027-06-23"
+source = [".prd/09-v1-scope.md:90", "docs/parity.md:131"]
+
+[[divergence]]
+id = "left-out-updater"
+class = "user-decision"
+pins = ["v0.0.21"]
+scenarios = ["p5-lifecycle-update", "p5-cli-ledger-update-help"]
+snaps = ["u00*", "u01*", "u02*", "h0*"]
+fx_row = '.'
+xfx_row = '''^error: unrecognized subcommand '(?:update|upgrade)'$|^Usage: xfx \[OPTIONS\] \[COMMAND\]$|^For more information, try '--help'\.$|^Pane is dead \(status 1, <tmux clock>\)$'''
+reason = "`fx update` and `fx upgrade`. Homebrew updates xfx, so xfx says that it knows neither."
+owner = "user decision 1.0 scope"
+resolution = "the owner keeps the item left out for good, or it is built"
+expires = "date:2027-06-23"
+source = [".prd/09-v1-scope.md:90"]
+
+[[divergence]]
+id = "own-command-line-help"
+class = "user-decision"
+pins = ["v0.0.21"]
+scenarios = ["p5-lifecycle-update"]
+snaps = ["u03-help.full"]
+whole_snap = true
+reason = "`--help` of each program lists its own commands and flags. The whole screen is approved: tests/cli.rs holds xfx's."
+owner = "user decision 1.0 scope"
+resolution = "the owner keeps the item left out for good, or it is built"
+expires = "date:2027-06-23"
+source = [".prd/09-v1-scope.md:84"]
+
+[[divergence]]
+id = "left-out-doctor-areas"
+class = "user-decision"
+pins = ["v0.0.21"]
+scenarios = ["p5-effort-fork-oldread-src"]
+snaps = ["doctor.full"]
+whole_snap = true
+reason = "`doctor` of fx asks what to check and starts servers for it. xfx's checks what it can by itself and prints it. The whole screen is approved: tests/cli.rs holds xfx's page."
+owner = "user decision 1.0 scope"
+resolution = "the owner keeps the item left out for good, or it is built"
+expires = "date:2027-06-23"
+source = [".prd/09-v1-scope.md:85"]
+
+[[divergence]]
+id = "other-program-sessions"
+class = "user-decision"
+pins = ["v0.0.21"]
+scenarios = ["p5-effort-fork-oldread-*", "p5-lifecycle-v1bad", "p5-lifecycle-v1resume"]
+snaps = ["picker*", "resume*", "b0*", "v0*"]
+fx_row = '.'
+xfx_row = '^Sessions 0  Current workspace  \[All workspaces\]$|^  No sessions found\.$|^Pane is dead \(status 1, <tmux clock>\)$|^xfx: there is no session `(?:cb1PK0RGxCmY|HU7p6L-En72Q|kH1xJ5Cm-oRk)`$'
+reason = "Sessions that older versions of fx wrote. xfx reads its own old ones and none of fx's, so it says there is no session."
+owner = "user decision xfx 1.0 differences"
+resolution = "the owner keeps the difference for good, or takes the form of fx"
+expires = "date:2027-06-23"
+source = ["docs/parity.md:237"]
+
+[[divergence]]
+id = "own-mcp-at-launch"
+class = "user-decision"
+pins = ["v0.0.21"]
+scenarios = ["p5-mcp-verbs", "p5-mcp-fail", "p5-mcp-failed", "p5-mcp-unavailable", "p5-mcp-menu-new", "p5-mcp-menu-old", "h1-mcphttp-fail", "h1-mcphttp-methodnotfound", "p5-mcp-discover-stdio-*"]
+snaps = ["startup", "dismissed", "list", "end.full", "retrying", "still-retrying", "failed", "after-prompt", "turn", "rpcerror", "ready"]
+fx_row = '^  (?:fixture|remote|d126|d2582|d2583|d4000|doubled|escaped) +~/\.xfx/mcp\.json  (?:stdio|http ) {6}connecting$|^(?:auto|full access|ask) · model-a(?: +(?:proj waiting for approval|bad keeps failing) · /mcp)?$'
+xfx_row = '^  (?:fixture|remote|d126|d2582|d2583|d4000|doubled|escaped) +~/\.xfx/mcp\.json  (?:stdio|http ) {6}(?:ready · 1 tool|retrying)$|^(?:auto|full access|ask) · model-a(?: +(?:bad|escaped) (?:keeps failing|failed) · /mcp)?$'
+reason = "xfx starts the servers at launch, so that their tools are there for the first prompt. fx starts one when a turn, a verb or the menu needs it. So at the same second a server of xfx has come up, or has failed and is named in the footer, where fx's is still connecting; and xfx waits ten seconds before the footer names one that waits for an answer, and says a failure until the next prompt."
+owner = "user decision xfx 1.0 differences"
+resolution = "the owner keeps the difference for good, or takes the form of fx"
+expires = "date:2027-06-23"
+source = ["docs/parity.md:244"]
+
+[[divergence]]
+id = "left-out-mcp-login"
+class = "user-decision"
+pins = ["v0.0.21"]
+scenarios = ["p5-mcp-verbs"]
+snaps = ["login-remote", "end.full"]
+fx_row = '''^! mcp: Couldn't sign in to remote: xfx couldn't find how to sign in to it\.$'''
+xfx_row = '^! mcp: Interactive MCP authentication is unavailable here\.$'
+reason = "/mcp login. fx looks for a way to sign in and fails here; xfx starts no sign-in from its screen and says so."
+owner = "user decision 1.0 scope"
+resolution = "the owner keeps the item left out for good, or it is built"
+expires = "date:2027-06-23"
+source = [".prd/09-v1-scope.md:90", "docs/parity.md:118"]
+
+[[divergence]]
+id = "own-mcp-ignored-fields"
+class = "user-decision"
+pins = ["v0.0.21"]
+scenarios = ["p5-mcp-config-ignored"]
+snaps = ["*"]
+fx_row = '''^auto · model-a +MCP config has 2 problems · /mcp list$|^  2 config notes: /mcp list shows them$|^(?:! mcp:| ) note: ~/\.xfx/mcp\.json server 'fixture' sets "(?:required|restart_limit)", which xfx ignores; remove it\.$'''
+xfx_row = '^auto · model-a$'
+reason = "Two fields of fx's own MCP settings, `required` and `restart_limit`. fx, which dropped them, asks for their removal at every launch. xfx never had them, reads past a field it does not know, and says nothing."
+owner = "user decision xfx 1.0 differences"
+resolution = "the owner keeps the difference for good, or takes the form of fx"
+expires = "date:2027-06-23"
+source = ["docs/parity.md:244"]
+
+[[divergence]]
+id = "own-grants-list"
+class = "user-decision"
+pins = ["v0.0.21"]
+scenarios = ["rules-read"]
+snaps = ["listed"]
+fx_row = '^  Session grants      4$|^ {22}• (?:edit|read|glob|grep) → \*\*$'
+xfx_row = '^  Session grants      1$|^ {22}• read_file → secret\.txt$|^┃ again$'
+reason = "What an `always` left behind, in /permissions. fx opened every file to four tools, xfx this one file to one tool. The three rows more that fx needs move three rows off the top."
+owner = "user decision xfx 1.0 differences"
+resolution = "the owner takes the wider grant of fx, or keeps this one for good"
+expires = "date:2027-06-23"
+source = [".prd/09-v1-scope.md:102", "docs/parity.md:115"]
+
+[[divergence]]
+id = "own-refusal-words"
+class = "user-decision"
+pins = ["v0.0.21"]
+scenarios = ["p5-lifecycle-osc"]
+snaps = ["s0*"]
+fx_row = '^! Synthetic bad request$|^⚠ The provider rejected this request · press Esc$'
+xfx_row = '^✗ The Gateway returned HTTP 400: Synthetic bad request$'
+reason = "A request the provider refused for good. fx shows the provider's words alone and waits for Esc. xfx puts who said it and the status in front of them, and the prompt back in the composer."
+owner = "user decision xfx 1.0 differences"
+resolution = "the owner keeps the difference for good, or takes the form of fx"
+expires = "date:2027-06-23"
+source = ["docs/parity.md:212"]
+
+[[divergence]]
+id = "own-note-at-a-question"
+class = "user-decision"
+pins = ["v0.0.21"]
+scenarios = ["approvals-amend-limit", "p5-approval-paste-spaces", "p5-input-paste-amend"]
+snaps = ["refused*", "deny-*", "choice-*", "amend-*", "answered"]
+fx_row = '^ {0,2}1–3 choose now    ↑↓ options    tab amend    enter confirm    esc cancel$'
+xfx_row = '^ {0,2}1–3 choose now    ↑↓ options    tab amend    enter confirm    esc cancel    (?:That edit exceeds the input limit and was…|Input that arrived right after the paste …)$'
+reason = "A note that comes up while a question or a menu has the last row. xfx shows it beside the keys, fx beside the keys of a menu only."
+owner = "user decision xfx 1.0 differences"
+resolution = "the owner keeps the difference for good, or takes the form of fx"
+expires = "date:2027-06-23"
+source = ["docs/parity.md:266"]
+
+[[divergence]]
+id = "own-unsent-session"
+class = "user-decision"
+pins = ["v0.0.21"]
+scenarios = ["not-sent"]
+snaps = ["quit", "relaunched"]
+fx_row = '^Resume this session with:$|^xfx --resume <session-id>$|^» session resumed: keep this prompt$|^┃(?: keep this prompt| a second prompt)?$|^▪ Cancelled$|^! xfx stopped before this turn finished$|^» session: Resuming the interrupted request$'
+xfx_row = '^<banner>$|^┃ a second prompt$'
+reason = "A prompt that never left, over a quit. fx saves a session for it, says how to resume it and asks its question again there. xfx has the prompt in the composer of the next launch, and makes no session of a conversation nobody answered."
+owner = "user decision xfx 1.0 differences"
+resolution = "the owner keeps the difference for good, or takes the form of fx"
+expires = "date:2027-06-23"
+source = ["docs/parity.md:247"]
+
+[[divergence]]
+id = "own-named-session"
+class = "user-decision"
+pins = ["v0.0.21"]
+scenarios = ["p5-panels-sweep-a"]
+snaps = ["resume"]
+fx_row = '^Sessions 0  \[Current workspace\]  All workspaces$|^  No sessions found\.$'
+xfx_row = '^Sessions 1  \[Current workspace\]  All workspaces$|^  My title    work · <m> · 1 turn$'
+reason = "A session somebody named and then left without a prompt. xfx keeps the name in the list of /resume, fx does not."
+owner = "user decision xfx 1.0 differences"
+resolution = "the owner keeps the difference for good, or takes the form of fx"
+expires = "date:2027-06-23"
+source = ["docs/parity.md:237"]
+
+[[divergence]]
+id = "own-steer-waits"
+class = "user-decision"
+pins = ["v0.0.21"]
+scenarios = ["interrupt-steer"]
+snaps = ["steer-tool", "steer-done", "end.full"]
+fx_row = '^● Still running sleep, echo$|^  after steer\.$|^  <wall> \(↑2 ↓80\)$'
+xfx_row = '^● Ran sleep, echo ✓$|^  after steer\.$|^  Ran 1 command · <wall> \(↑2 ↓80\)$|^  spare\.$|^  <wall> \(↑3 ↓40\)$'
+reason = "Words sent while the model waits for a command. fx ends the wait, so they reach the model at once and the command goes on beside it. In xfx they go with the command's result, when it ends or its wait is over."
+owner = "user decision xfx 1.0 differences"
+resolution = "the owner keeps the difference for good, or takes the form of fx"
+expires = "date:2027-06-23"
+source = ["docs/parity.md:179"]
+
+[[divergence]]
+id = "own-tool-search"
+class = "user-decision"
+pins = ["v0.0.21"]
+scenarios = ["p5-mcp-live", "p5-mcp-turn", "p5-mcp-direct", "p5-mcp-known", "p5-mcp-errdata", "p5-mcp-rpcerror", "p5-mcp-unavailable", "p5-mcp-wire-*", "p5-mcp-discover-*"]
+snaps = ["full*"]
+fx_row = '^    MCP servers: web \(idle, 0 tools\)$|^    e\)","usage":\["mcp","web","echo"\],"arguments":\{"type":"object","properties":\{"text":\{"type":"string"\}\},"required":\["t$|^    ext"\]\}\}\],"counts":\{"skills":0,"mcp_tools":1\},"total_matches":\{"skills":0,"mcp_tools":1\}\}$'
+xfx_row = '^    MCP servers: web \(ready, 1 tools\)$|^    e\)","purpose":"Echo the text back \(fxcap HTTP fixture\)","usage":\["mcp","web","echo"\]\}\],"counts":\{"skills":0,"mcp_too$|^    ls":1\},"total_matches":\{"skills":0,"mcp_tools":1\}\}$'
+reason = "Ctrl+O shows what each tool returned. xfx's search says what a tool is for, fx's how it is called, and each says how a server stood when the turn began."
+owner = "user decision xfx 1.0 differences"
+resolution = "the owner keeps the difference for good, or takes the form of fx"
+expires = "date:2027-06-23"
+source = ["docs/parity.md:195", "docs/parity.md:264"]
+
+[[divergence]]
+id = "own-page-start"
+class = "user-decision"
+pins = ["v0.0.21"]
+scenarios = ["fulltranscript", "p5-transcript-resize", "p5-transcript-anchor", "p5-transcript-anchormid", "p5-transcript-tools", "p5-transcript-safe", "p5-transcript-safetab", "p5-toolgroup-ctrlo", "p5-toolgroup-ctrlo-tc", "resume-tools", "timeout", "p5-transcript-cancel", "interrupt-recovered"]
+snaps = ["full*", "live-ctrl-o*", "ctrl-o*", "rec-transcript"]
+fx_row = '^(?:    12    c line 12 of the c file|    9     c line 9 of the c file|    2     d line 2 of the d file|● Read d\.txt|    X|    11    c line 11 of the c file|  XXXXXXXX · model-a · <ms> · in 1,200 · out 40)$'
+xfx_row = '^(?:  Reading first\.|  │ 2 \+ ALPHA LINE TWO|    12    c line 12 of the c file|    4     a line 4 of the a file|    1     a line 1 of the a file|    2     d line 2 of the d file|    9     a line 9 of the a file|    6     a line 6 of the a file|    X|    11    c line 11 of the c file|    3     a line 3 of the a file|    5     c line 5 of the c file|  XXXXXXXX · model-a · <ms> · in 1,200 · out 40|    \[glob\] 1 matches for \*\*/\*\.rs|     - src/main\.rs)$'
+reason = "fx's Ctrl+O page has a row more under each command, `action: run`. The page is as high as the screen, so its first and last rows are a row or two further on. These rows stand at its two ends in the captures, word for word; every row between them is compared."
+owner = "user decision xfx 1.0 differences"
+resolution = "the owner keeps the difference for good, or takes the form of fx"
+expires = "date:2027-06-23"
+source = ["docs/parity.md:264"]
+
+[[divergence]]
+id = "own-taller-question"
+class = "user-decision"
+pins = ["v0.0.21"]
+scenarios = ["cmd-wrap", "toolgroup", "resume-tools", "sound"]
+snaps = ["cmd-*", "long-*"]
+fx_row = '^(?:  I will look at the files first\.)$'
+xfx_row = '''^(?:  2 = allow every future run of exactly `echo A-C1 echo the quick brown fox jumps over the lazy dog and the command|  keeps going past the margin eeeeeeeeeeeee goes down|  A-C2:x+\\x1b|  \[31mred\\x1b\[0m|  printf '\\x1b\]8;;https://example\.com/A\\x1b\\link\\x1b\]8;;\\x1b\' \&\& echo 漢字かな \&\&\\x09tab|  A-C5:no-space-token-no-space-token-no-space-token-no-space-token-no-space-token-no-space-token-no-space-token-no-space|  -token-no-space-token-no-space-token-|  echo A-C6 echo the quick brown fox jumps over the lazy dog and the command keeps going past the margin echo zzzzzz|  after three spaces` with /bin/bash in \. for the rest of this session, and in every later `xfx ask --resume-id|  2 = allow every future run of exactly `echo B-C1 echo the quick brown fox jumps over the lazy dog and eeeeeeeeeeeee|  goes down|  B-C2:x+\\x1b\[31mred\\x1b\[0m` with /bin/bash in \. for|  the rest of this session, and in every later `xfx ask --resume-id <session-id>` of this saved|  session)$'''
+reason = "The question of a command names the whole command again in what `always` would allow, so it is taller than fx's and moves the rows above it off the screen."
+owner = "user decision xfx 1.0 differences"
+resolution = "the owner takes the wider grant of fx, or keeps this one for good"
+expires = "date:2027-06-23"
+source = [".prd/09-v1-scope.md:102", "docs/parity.md:263"]
+
+[[divergence]]
+id = "own-skill-ghost"
+class = "user-decision"
+pins = ["v0.0.21"]
+scenarios = ["skills-ghost"]
+snaps = ["*"]
+fx_row = '^(?:┃ explain \$dem|─+|skills   < All >|  demo      xfx · Workspace|↑↓ navigate     tab source     enter use     esc close|┃ explain \$de|┃ use \$rel|  release-notes      xfx · Workspace|skills   < xfx >)$'
+xfx_row = '^(?:┃ explain \$demo|auto · model-a|┃ explain demo|┃ use \$release-notes|┃ use release-notes)$'
+reason = "The rest of a skill's name after a `$` word. With no list on the screen xfx writes it dim after the caret, and Tab takes it. fx opens its list again at any change of the word. The same skill is one key away in both."
+owner = "user decision xfx 1.0 differences"
+resolution = "the owner keeps the difference for good, or takes the form of fx"
+expires = "date:2027-06-23"
+source = ["docs/parity.md:119"]
+
+[[divergence]]
+id = "own-mcp-first-use"
+class = "user-decision"
+pins = ["v0.0.21"]
+scenarios = ["p5-mcp-live"]
+snaps = ["live"]
+fx_row = '^(?:● Searching skills and tools for echo text through the web server|\~ Running \(<s>\) \(↑5 ↓40\))$'
+xfx_row = '^(?:● Used an MCP tool, searched skills and tools|├ Searched skills and tools for echo text through the web server|└ Using Web to echo|\~ Running \(<s>\) \(↑5 ↓80\))$'
+reason = "The same difference while the server hangs: fx connects to it for the first search and waits there, xfx has the tools since the launch and waits at the call."
+owner = "user decision xfx 1.0 differences"
+resolution = "the owner keeps the difference for good, or takes the form of fx"
+expires = "date:2027-06-23"
+source = ["docs/parity.md:244"]
+
+[[divergence]]
+id = "own-cancelled-colour"
+class = "user-decision"
+pins = ["v0.0.21"]
+scenarios = ["p5-mcp-live"]
+snaps = ["cancel", "end", "failed"]
+fx_row = '^(?:▪ Cancelled using Web to echo · What can xfx do differently\?)$'
+xfx_row = '^(?:▪ Cancelled using Web to echo · What can xfx do differently\?)$'
+reason = "The words after `Cancelled` are dim in xfx, as what a call was about is in every row of a call. fx draws them bright for an MCP tool. The text is the same."
+owner = "user decision xfx 1.0 differences"
+resolution = "the owner keeps the difference for good, or takes the form of fx"
+expires = "date:2027-06-23"
+source = ["docs/parity.md:195"]
+
+[[divergence]]
+id = "own-trace-file"
+class = "user-decision"
+pins = ["v0.0.21"]
+scenarios = ["trace"]
+snaps = ["copy-fail"]
+fx_row = '^(?:» Trace saved at <scratch______________________________________>/xfxtmp/xfx-trace-XXXXXXXXXXXXXXXXXXXXXXXXXXXXXX\.jsonl\.)$'
+xfx_row = '^(?:» Trace saved at <scratch______________________________________>/xfxtmp/xfx-trace-XXXXXXXXXXXXXXXXXXXXXXXXXXXXXX\.md\.)$'
+reason = "The file /trace writes, when there is no clipboard: a report for a person to read in xfx, records for fx's own tools in fx."
+owner = "user decision xfx 1.0 differences"
+resolution = "the owner keeps the difference for good, or takes the form of fx"
+expires = "date:2027-06-23"
+source = [".prd/09-v1-scope.md:87", "docs/parity.md:126"]
+
+[[divergence]]
+id = "own-refusal-in-full"
+class = "user-decision"
+pins = ["v0.0.21"]
+scenarios = ["v1-theme-review"]
+snaps = ["ctrlo"]
+xfx_row = '^(?:    terminal was not permitted: you declined `terminal` for `echo hi > out\.txt \&\& cat out\.txt // in <work_______________|    _______________________________> // /bin/bash --noprofile --norc`)$'
+reason = "What the model was told of a command the person declined. xfx names the folder and the shell it would have run in."
+owner = "user decision xfx 1.0 differences"
+resolution = "the owner keeps the difference for good, or takes the form of fx"
+expires = "date:2027-06-23"
+source = ["docs/parity.md:179"]
+
+[[divergence]]
+id = "named-in-a-review"
+class = "unsafe-to-copy"
+pins = ["v0.0.21"]
+scenarios = ["p5-transcript-diffask"]
+snaps = ["ask"]
+fx_row = '^(?:      1   before\\x1b\[2Jcleared|      2   second \\u\{009b\}line)$'
+xfx_row = '^(?:      1   before\\u\{001B\}\[2Jcleared|      2   second \\u\{009B\}line)$'
+reason = "A control character in a change that waits for an answer. xfx writes its number as a code point, a tab and a carriage return by name and a backslash twice, so that no two files read alike on the screen where a person decides. Approved for v0.0.16 as review-diff-spelling."
+owner = "user decision xfx 1.0 differences"
+resolution = "fx writes a change so that no two read alike"
+expires = "date:2027-06-23"
+source = ["docs/parity.md:263"]
+
+[[divergence]]
+id = "own-caret-at-the-end"
+class = "user-decision"
+pins = ["v0.0.21"]
+scenarios = ["p5-super-arrows-approval"]
+snaps = ["amend-super-right"]
+fx_row = '^(?:  ❯ 1  Apply once, zab cd efy)$'
+xfx_row = '^(?:  ❯ 1  Apply once, zab cd efy )$'
+reason = "Where the caret stands behind the last letter of a note: a cell of its own in xfx, and none of the row in fx."
+owner = "user decision xfx 1.0 differences"
+resolution = "the owner keeps the difference for good, or takes the form of fx"
+expires = "date:2027-06-23"
+source = ["docs/parity.md:263"]
+
+[[divergence]]
+id = "own-no-home-words"
+class = "user-decision"
+pins = ["v0.0.21"]
+scenarios = ["p5-lifecycle-relhome-resume"]
+snaps = ["*"]
+fx_row = '^(?:xfx: home not set)$'
+xfx_row = '^(?:xfx: HOME is not set to an absolute path)$'
+reason = "Why a session cannot be resumed without a home folder. xfx says what is wrong with the setting."
+owner = "user decision xfx 1.0 differences"
+resolution = "the owner keeps the difference for good, or takes the form of fx"
+expires = "date:2027-06-23"
+source = ["docs/parity.md:237"]
+
+[[divergence]]
+id = "readable-in-any-theme"
+class = "user-decision"
+pins = ["v0.0.21"]
+scenarios = ["v1-theme-hidden"]
+snaps = ["*"]
+fx_row = '^(?:┃ edit the files|● Read a\.txt|      2 - alpha line 2|      2 \+ ALPHA LINE TWO|  Permission needed · Review change +Edit · \+1  -1|  ❯ 1  Apply once|● Edited a file, running a command, read a file · 1 denied|└ Running echo, cat|    echo hi > out\.txt \&\& cat out\.txt|  ❯ 1\. Yes)$'
+xfx_row = '^(?:┃ edit the files|● Read a\.txt|      2 - alpha line 2|      2 \+ ALPHA LINE TWO|  Permission needed · Review change +Edit · \+1  -1|  ❯ 1  Apply once|● Edited a file, running a command, read a file · 1 denied|└ Running echo, cat|    echo hi > out\.txt \&\& cat out\.txt|  ❯ 1\. Yes)$'
+reason = "A theme file whose words have nearly the colour of the background. fx draws them, so an approval asks about a command nobody can read. xfx gives every word a contrast of 3 to 1, or black or white. The text is the same."
+owner = "user decision xfx 1.0 differences"
+resolution = "the owner keeps the difference for good, or takes the form of fx"
+expires = "date:2027-06-23"
+source = [".prd/09-v1-scope.md:63", "docs/parity.md:103"]
+
+[[divergence]]
+id = "chosen-row-without-colours"
+class = "user-decision"
+pins = ["v0.0.21"]
+scenarios = ["v1-no-color"]
+snaps = ["*"]
+fx_row = '^(?:  README\.md)$'
+xfx_row = '^(?:  README\.md)$'
+reason = "Without colours fx leaves nothing on the chosen row of the list of files, so nobody sees what Enter takes. xfx draws it bold, as in every other list. The text is the same."
+owner = "user decision xfx 1.0 differences"
+resolution = "the owner keeps the difference for good, or takes the form of fx"
+expires = "date:2027-06-23"
+source = [".prd/09-v1-scope.md:62", "docs/parity.md:263"]
+
+[[divergence]]
+id = "own-approval-waits"
+class = "unsafe-to-copy"
+pins = ["v0.0.21"]
+scenarios = ["p5-approval-readiness-settled"]
+snaps = ["cmd2-down-enter"]
+fx_row = '.'
+reason = "An answer that arrives with the question itself, before the question was on the screen. fx takes it for a command, xfx for nothing: a person cannot have read what they would allow."
+owner = "user decision xfx 1.0 differences"
+resolution = "fx waits at every question"
+expires = "date:2027-06-23"
+source = ["docs/parity.md:263"]
+
+[[divergence]]
+id = "own-rows-after-a-menu"
+class = "user-decision"
+pins = ["v0.0.21"]
+scenarios = ["resize-document", "p5-question-resume", "p5-input-at-resize"]
+snaps = ["no-menu", "live", "short-up1"]
+fx_row = '^(?:  items/f-13\.txt|  Four done\.|  <wall> \(↑2 ↓80\))$'
+xfx_row = '^(?:  items/f-07\.txt)$'
+reason = "The rows a closed menu or question gives back, and a list on a screen that became shorter. fx draws rows of the document down into the room; xfx's went into the terminal's own scrollback, are not written twice, and the room stays empty until the next row. In the list of files the window goes one row with the mark. Nothing is lost, and the next key or row ends it."
+owner = "user decision xfx 1.0 differences"
+resolution = "the owner keeps the difference for good, or takes the form of fx"
+expires = "date:2027-06-23"
+source = ["docs/parity.md:263"]
+
+[[divergence]]
+id = "own-flag-pairs"
+class = "user-decision"
+pins = ["v0.0.21"]
+scenarios = ["p5-ctrlo-wider-ri"]
+snaps = ["*"]
+fx_row = '^(?:  ri 🇿 🇺🇸 end|  w+🇿 🇺🇸TAIL|  5678|┃ 🇦 🇦abcd|┃ 🇦 🇦Q)$'
+xfx_row = '^(?:  ri 🇿🇺🇸 end|  w+🇿🇺🇸TA|  IL5678|┃ 🇦🇦abcd|┃ 🇦🇦abQ)$'
+reason = "Three letters of flags in a row. xfx reads them two by two from the left, as a terminal draws them; fx reads the last two as the flag."
+owner = "user decision xfx 1.0 differences"
+resolution = "the owner keeps the difference for good, or takes the form of fx"
+expires = "date:2027-06-23"
+source = ["docs/parity.md:263"]
+
+[[divergence]]
+id = "own-suspend-row"
+class = "user-decision"
+pins = ["v0.0.21"]
+scenarios = ["h1-signal"]
+snaps = ["ctrlz"]
+xfx_row = '^(?:┃|auto · model-a)$'
+reason = "Ctrl+Z. fx clears its last rows before it stops, xfx leaves the composer above the shell's prompt. Both draw the screen again when they go on."
+owner = "user decision xfx 1.0 differences"
+resolution = "the owner keeps the difference for good, or takes the form of fx"
+expires = "date:2027-06-23"
+source = ["docs/parity.md:263"]
+
 # --- causes -----------------------------------------------------------------
 #
 # Why each row that stays unresolved is unresolved, and whose fix it is. These
@@ -878,119 +1632,8 @@ source = [".prd/09-v1-scope.md:74", ".prd/09-v1-scope.md:92", "docs/parity.md:11
 # the notice's mark, the tool rows, the Ctrl+O records -- stand after the older
 # causes, so a row an older cause explains keeps it.
 
-[[cause]]
-id = "no-theme-hides-a-word"
-kind = "decision"
-owner = "V1-THEME: xfx's own on purpose (docs/parity.md, the `/theme` row); a user decision would make it a divergence"
-scenarios = ["v1-theme-hidden"]
-snaps = ["*"]
-whole_snap = true
-why = "The theme file draws fx's near-white text on a white background. fx v0.0.21 writes what the file says, so an approval asks about a command nobody can read. xfx gives each word a contrast of 3 to 1 with its background, or black or white."
-
-[[cause]]
-id = "chosen-row-without-colours"
-kind = "decision"
-owner = "V1-THEME: xfx's own on purpose (docs/parity.md, the colour row); a user decision would make it a divergence"
-scenarios = ["v1-no-color"]
-snaps = ["at"]
-fx_row = '^  \S+$'
-xfx_row = '^  \S+$'
-why = "Under NO_COLOR fx v0.0.21 leaves nothing on the chosen row of the `@` list, which it marks by two colours alone, so nobody can see what Enter takes. xfx draws it bold there, as every other list's is."
-
-[[cause]]
-id = "v21-resend"
-kind = "unit"
-owner = "V1-RETRY"
-scenarios = ["retry-resend", "not-sent"]
-snaps = ["*"]
-whole_snap = true
-why = "A cut answer is sent again and replaced, a wait names its cause and its try and takes text sent meanwhile, and a prompt that never left asks what to do with it (recovery.zig:1022,1118@1790ba8e6). xfx ends the turn at the cut, retries a refused request three times without the try number, and drops an unsent prompt, so every later row of these screens moves."
-
-[[cause]]
-id = "v21-draft-kept"
-kind = "unit"
-owner = "V1-DRAFT"
-scenarios = ["draft-relaunch"]
-snaps = ["resumed", "sent", "fresh"]
-whole_snap = true
-why = "Unsent text is saved with the session and is in the composer again after a relaunch, with a session or before one. xfx starts with an empty composer, so Enter sends nothing and the rows under it move."
-
-[[cause]]
-id = "v21-plain-note"
-kind = "unit"
-owner = "unowned (V1-NOTICE moved the changed settings and V1-SLASH the images; these answers are left)"
-scenarios = ["*"]
-snaps = ["*"]
-fx_row = ' {4}(?:That edit exceeds the .* limit and was not applied\.|Input that arrived right after the paste was ignored\.)$| {4}(?:Trace copied to clipboard|Clipboard copy failed\. Trace saved)\. Review and redact it before sharing\.$|^» Trace saved at '
-xfx_row = '^[*»!✗] input: |^» Trace copied to clipboard\. |^✗ Clipboard copy failed\. Trace saved at '
-why = "fx says two answers about the draft, and how a `/trace` went, at the right of the status line too, without a topic (`showOn`, src/core/output/status_note.zig:89@1790ba8e6; `write_trace_notice`, src/core/app/app_commands.zig:106@1790ba8e6). xfx writes a notice into the transcript, so every row under it stands lower."
-
-[[cause]]
-id = "notice-url-link"
-kind = "defect"
-owner = "unowned"
-scenarios = ["allowlist*"]
-snaps = ["*"]
-fx_row = 'https://example\.com/\*'
-xfx_row = 'https://example\.com/\*'
-xfx = ["src/tui/notice.rs:142"]
-fx = ["src/ui/render_engine/transcript_blocks.zig:3133@1790ba8e6"]
-why = "The words are the same. fx underlines an address inside a notice and links it (with the quote after it, in `/allowlist`'s answers), and xfx draws a notice's body as plain text."
-
-[[cause]]
-id = "settings-model-search"
-kind = "defect"
-owner = "unowned"
-scenarios = ["p5-page-keys-settings"]
-snaps = ["empty*"]
-fx_row = '^Settings \d+ .* models |^\s+No models found$|^  [A-Z][a-z ]+ {2,}\S'
-xfx_row = '^Settings 0 .* models |No settings found\.'
-xfx = ["src/tui/settings.rs:601"]
-fx = ["src/core/app/app_input_runtime.zig:4760@1790ba8e6"]
-why = "With the models open under the row in /settings, typing searches the models in fx and the settings in xfx, whose head still says `models` over an empty list. Seen since the scenario takes fx to the Model row."
-
-[[cause]]
-id = "v21-hint-cut"
-kind = "unit"
-owner = "unowned (the status line's own segments)"
-scenarios = ["p5-effort-fork-effort-menu"]
-snaps = ["level-bogus"]
-fx_row = '… effort: '
-xfx_row = ' effort: '
-why = "Beside a long note fx cuts the model line where the room ends (`appendHintCut`, src/ui/footer/input_presentation.zig:861@1790ba8e6). xfx leaves out the whole segment that does not fit."
-
-[[cause]]
-id = "mcp-starts-at-launch"
-kind = "decision"
-owner = "decided for 1.0 (docs/parity.md, MCP client runtime): servers start at launch"
-scenarios = ["p5-mcp-verbs", "p5-mcp-fail", "p5-mcp-failed", "p5-mcp-menu-new", "h1-mcphttp-fail"]
-snaps = ["*"]
-fx_row = '^  \S+ +~/\.xfx/mcp\.json +(?:stdio|http) +connecting$|^auto · model-a +\S+ (?:waiting for approval|keeps failing) · /mcp$'
-xfx_row = '^  \S+ +~/\.xfx/mcp\.json +(?:stdio|http) +(?:ready · \d+ tools?|retrying|failed)$|^auto · model-a +\S+ (?:keeps failing|failed) · /mcp$'
-why = "fx v0.0.21 starts a server when a turn, a verb or the menu needs it; xfx starts every server at launch. So at the same second xfx's has come up, or failed and is named in the footer, where fx's is still to be tried, and xfx waits up to 10 s for a server coming up before the footer names one that waits."
-
-[[cause]]
-id = "v21-mcp-marker-phase"
-kind = "nondeterminism"
-scenarios = ["p5-mcp-*"]
-snaps = ["*"]
-owner = "V1-MCP"
-fx_row = '^  \S+ +(?:• )?(?:connecting|retrying)|^  (?:• |  )loading tools'
-xfx_row = '^  \S+ +(?:• )?(?:connecting|retrying)|^  (?:• |  )loading tools'
-fix = "read the marker's column as one glyph, or snap when it is lit"
-why = "The marker of a server that loads blinks on both sides, and a snap finds it lit on one and dark on the other."
-
 # Phase 6 evidence precedes historical causes, including K-recover's
 # whole-snap rule. Owners here identify work. None grants a divergence.
-
-[[cause]]
-id = "p6-google-provider"
-kind = "decision"
-owner = "left out of 1.0 (.prd/09-v1-scope.md): sign-in"
-scenarios = ["provider", "provider-carry*", "provider-ctrlo", "provider-resume*", "provider-switch", "p5-page-keys-anchor", "p5-panels-sweep-a", "p5-lifecycle-login*"]
-snaps = ["*"]
-fx_row = '^ +google(?: · current)?$'
-why = "The picker inserts Google between Vercel and Codex (src/core/auth/provider_catalog.zig:17-45@1da8221ca). D4 covers sign-in. The extra row remains a difference even in the capture that subsequently selects the fake Codex account."
 
 [[cause]]
 id = "p6-retry-wait"
@@ -1012,45 +1655,6 @@ whole_snap = true
 fix = "build the frame that clears the composer against the band a running turn has, the activity row in it, whether or not the turn's start has been read -- fx draws `• Thinking` with the prompt -- so the preview and the document sit where fx's do whichever comes first"
 why = "The frame that clears the composer (the card's preview) is built in the tick after the Enter is read, whatever the worker has said by then. When the turn's start reaches the shell a tick late, that frame's band has no activity row: the preview sits one row lower and the document does not scroll as fx's does, so frame 1, frame 2 and the card's frame are one row off fx's and the base's; the frame after the card's is the base's again. Seen once in seven captures of p5-transcript-submit-multi from one build, and in neither of two instrumented runs of the same commit (.prd/tui-phase5/receipts/submit-card-preview/round3/race.txt; round4/preview-room-log.txt:2 records the second's win, and the first, round 3's probe, has no file in the receipt); any previewed card can meet it. These are check.py's frame claims, not sweep snaps."
 
-[[cause]]
-id = "approval-settled-every-approval"
-kind = "decision"
-owner = "user decision approval readiness scope (the dispatcher's interim choice, 2026-11-10)"
-scenarios = ["p5-approval-readiness-settled"]
-snaps = ["cmd2-down-enter"]
-whole_snap = true
-why = "fx v0.0.16 holds an affirmative back while a modal frame is pending only at a file approval (`input_approval_runtime.zig:191-192@481104fd`; a run-command request has no `file`, `permission_request.zig:39-40`), so its Down and Enter in one read at the second command answer `Always` at once and the turn ends; xfx holds it back at every approval (`Shell::approval_changed`, `src/tui/approval_readiness.rs`'s `Readiness::changed`), so its question stays up with choice 2 marked. A grant widened past what the frame showed is a safety matter on any approval: the dispatcher's decision for APPROVAL-READINESS-SETTLED (reversible, kept for the user's veto), not the user's, so it approves nothing. Resolved when the user keeps it (written down as a lasting difference) or asks for fx's file-only check (`Shell::approval_changed` calling `changed` only for a path). Its scope includes the `/permissions` rule confirmation (RULE-CONFIRM-KEYS): a `remember allow` Confirm is a persisted grant, and a mark moved by Tab, Left, Right, Alt-b or Alt-f and answered by C-j or Enter in the same write confirms with no frame showing the move and no readiness check, as fx's does (a rule change is submitted before the file approval's check, `input_approval_runtime.zig:185-188@481104fd`); xfx keeps fx's behaviour there until the user decides."
-
-[[cause]]
-id = "diffctl-xfx-reads-first"
-kind = "scenario"
-owner = "T-U6"
-scenarios = ["p5-transcript-diffctl"]
-snaps = ["*"]
-fx_row = '^● Edited ctl\.txt \+1/-1$|(?:^|· )<wall> \(↑3 ↓80\)$|^  1 file changed \+1 -1 · <wall> \(↑3 ↓80\)$|^$'
-xfx_row = '^● Edited a file, read a file$|^├ Read ctl\.txt$|^└ Edited ctl\.txt \+1/-1$|^● Read ctl\.txt$|^    [1-3] {4}|^    X{8}$|^  X{8} · model-a · <ms> · in 1,200 · out 40$|(?:^|· )<wall> \(↑3 ↓120\)$|^  1 file changed \+1 -1 · <wall> \(↑3 ↓120\)$|^$'
-fix = "fx's turns read `ctl.txt` first as xfx's do (`p5-transcript-diffctl-xfx.json`'s first step), so the two binaries are given the same turns"
-why = "xfx's `edit_file` refuses a file it has not read in full (docs/parity.md:158), so T-U6 gave xfx its own turns, which read `ctl.txt` before the edit, and left fx's as they were (the .cap's header): xfx's group counts a read fx's has not, shows its `Read ctl.txt` row and, on Ctrl-O, its entry and its three read rows, and its turn's summary counts the longer answer (`↓120` against fx's `↓80`). The summary row was covered by the wildcard `stream-position` until #75 deleted it, which is not where a stream stands but a different turn, so no hold makes it the same; the rows a scenario compares (the diff rows, Ctrl-O's spelling) are T-U6's `check.py` claims (.prd/tui-phase5/receipts/transcript-receipts/README.md)."
-
-[[cause]]
-id = "status-panel-scroll-window"
-kind = "decision"
-owner = "user decision /status Sandbox row"
-scenarios = ["p5-panels-status-short"]
-snaps = ["up1", "ctrl-k", "down-end"]
-whole_snap = true
-why = "A scrolled 14x120 window shows two lines; xfx's Sandbox row stands four lines above where fx's Updates row stood, so a window between them shows the line before fx's. The windows that see neither differ in nothing (open, down1)."
-
-[[cause]]
-id = "R1-amendment-card"
-kind = "unit"
-owner = "R1 r2 feat/tui-phase4-rules, merged into plan/tui-phase4 at b6392eae after the swept build"
-scenarios = ["approvals*"]
-snaps = ["*"]
-fx_row = '^┃ use capitals$'
-xfx_row = '^\[you\] use capitals$'
-why = "An amended approval's words read back as `[you] …`; fx shows them as its prompt card `┃ …`. R1's 30d97731 ports the card; the sweep's xfx predates it."
-
 # (b) units in flight, the specific rows first.
 
 # (The launch with a profile fx v0.0.16 refuses was the cause
@@ -1069,27 +1673,6 @@ snaps = ["*"]
 whole_snap = true
 why = "Stream-failure recovery: fx's `⚠ Provider unavailable · … retrying request in 1s` row, its attempt numbers out of 10 and its `✓ recovered` timing, where xfx retries three times at 250/500 ms and reports. K-recover ports the recovery; the retry budget (ssot.md:149, `gateway::DEFAULT_MAX_ATTEMPTS`, src/gateway/mod.rs:59) is its to settle against fx's ten (model_response_recovery.zig:3)."
 
-[[cause]]
-id = "retry-budget-lifecycle"
-kind = "unit"
-owner = "V1-RETRY"
-scenarios = ["p5-lifecycle-retry"]
-snaps = ["r0[1-5]*"]
-fx_row = '^⚠ Provider unavailable · HTTP 502 · |^▪ Cancelled · What can xfx do differently\?$|^auto · model-a +esc again to interrupt$'
-xfx_row = '^✗ system: the Gateway returned HTTP 502: |^auto · model-a$'
-why = "Every request of the turn answers 502. fx backs off and is still retrying when Escape stops the turn (`⚠ Provider unavailable · HTTP 502 · … retrying request in Ns`), so its stop leaves `▪ Cancelled · What can fx do differently?`; xfx gives up after three attempts (`gateway::DEFAULT_MAX_ATTEMPTS`, src/gateway/mod.rs:59) before `r01` (2.1 s) and writes the failure, so its row 5 is `✗ system: the Gateway returned HTTP 502: …` from `r01` on, where fx's is the retry row and then the cancelled line, and the Escape that arms fx's `esc again to interrupt` finds no turn on xfx's (`r04a-esc-armed`). The retry budget K-recover owns for `interrupt-retry`. Named by T-U4: the deleted `cancelled-marker` took fx's `▪ Cancelled` row in `r04-after-esc` and `r05-after-esc-4.5s`, and these rows were otherwise uncaused (.prd/tui-phase5/receipts/cancel-marker/README.md)."
-
-[[cause]]
-id = "question-resume-ctrlo-detail"
-kind = "unit"
-owner = "QUESTION-RESUME-CTRLO a resumed ask's saved detail in Ctrl-O (docs/parity.md:162), not yet a branch"
-scenarios = ["p5-question-resume-ctrlo"]
-snaps = ["resumed-ctrlo"]
-rows = ["1-40"]
-fx_row = '^│  (?:questions: |\[\{"question"|1","description"|\(ask_user_question: )|^  X+ UTC · Tool$|^$'
-xfx_row = '^$'
-why = "fx v0.0.16 hands each replayed `ask_user_question` call its saved detail (`attachHistoricalToolDetail`, `app_session_runtime.zig:4337`, `:4607@481104fd`), so its Ctrl-O shows the call's arguments and its result under the batch's resolutions (`│  questions: [...]`, `│  [{\"question\":...}]`) and under `● Asked`, which it heads `<ts> UTC · Tool`. xfx's replay writes both rows as blocks that carry no call (QUESTION-RESUME, .prd/tui-phase5/receipts/question-resume/), so its Ctrl-O shows the resolution and `● Asked` alone, and the rows after them stand higher. The rows themselves, on the screen and in Ctrl-O, match; the inline `resumed` pairs are identical."
-
 # at-ranking (I-U2) was closed by AT-RANK: xfx ranked `@` queries with c1db919's eight facts where fx v0.0.16
 # ranks by its placement score (`scoreBetter`, `choosePlacement`, `file_index.zig@481104fd`); AT-RANK's copy made
 # the four `p5-input-at` snaps it covered identical (.prd/tui-phase5/receipts/at-rank/pairs.txt). Its fifth,
@@ -1104,256 +1687,11 @@ why = "fx v0.0.16 hands each replayed `ask_user_question` call its saved detail 
 # train 14: AT-RANK closed its owner, I-U2, and the snap is normalized-identical at train 14's head at 24x60 and
 # 40x120 with no cause (.prd/tui-phase5/receipts/train-14/README.md, "The ledger").
 
-[[cause]]
-id = "at-list-window-after-a-shrink"
-kind = "defect"
-owner = "unowned"
-scenarios = ["p5-input-at-resize"]
-snaps = ["short-up1"]
-fx_row = '^  items/f-\d\d\.txt$'
-xfx_row = '^  items/f-\d\d\.txt$'
-xfx = ["src/tui/file_picker.rs:776"]
-fx = ["src/core/shared/list_window.zig:60@1790ba8e6"]
-why = "The rows of the @ list on a screen that became shorter, and then Up: fx's window stays on the rows it shows and the mark goes up in it, xfx's slides one row, for it keeps where its last move left the window and not where the shorter list was painted from. No resize paints it wrong: `short` and every snap after the next Up are the same."
-
-[[cause]]
-id = "menu-closed-rows"
-kind = "defect"
-owner = "unowned"
-scenarios = ["resize-document"]
-snaps = ["no-menu"]
-whole_snap = true
-xfx = ["src/tui/layout.rs:192"]
-fx = ["src/ui/render_engine/frame_layout.zig:276-343@1790ba8e6"]
-why = "A menu that closes over a document taller than the screen: fx draws the document's rows down into the ones it gives back; xfx's went into the scrollback when it opened and are not taken out, so the band stands higher with blank rows under it, until the next rows of the document or the next resize. The same with no resize before it."
-
 # (a) awaiting a user decision: what the approved rows push.
-
-[[cause]]
-id = "left-out-answers"
-kind = "decision"
-owner = "left out of 1.0 (.prd/09-v1-scope.md): /shell, /login, /logout and /feedback"
-scenarios = ["p5-panels-sweep-a"]
-snaps = ["*"]
-fx_row = '^» shell: The next command reloads your shell startup files\.|^» auth: No xfx login session found\.$|^┃ /login$'
-xfx_row = '^┃ /shell reload$|^▪ Cancelled$|^⚠ Gateway error · retrying in |^✗ command: Unknown command\. Try /help\.$'
-why = "The scenario sends commands that xfx left out. `/shell reload` has a word after a name xfx does not know, so it is a prompt, and the bare names are unknown commands. Their answers stay on the screen for the rest of the run."
-
-[[cause]]
-id = "help-login-args"
-kind = "decision"
-owner = "left out of 1.0 (.prd/09-v1-scope.md): sign-in"
-scenarios = ["help"]
-snaps = ["enter-args"]
-fx_row = '^┃ /login$|^\s+(?:codex|grok)$'
-xfx_row = '^┃ /provider$|^\s+llmux$'
-why = "Enter on the Account tab's first row opens fx's /login picker; xfx's first row there is /provider."
-
-[[cause]]
-id = "provider-credential-column"
-kind = "decision"
-owner = "user decision Codex/Grok sign-in (#88)"
-scenarios = ["provider-switch"]
-snaps = ["commit", "again"]
-whole_snap = true
-why = "`/provider vercel` opens fx's credential column (OAuth or API key, the gated sign-in) and leaves the command in the composer, so its next Return is an unknown command; xfx has no such column and switches."
-
-[[cause]]
-id = "grant-scope-push"
-kind = "decision"
-owner = "user decision approval grant scope (not yet on the program's decision list)"
-scenarios = ["cmd-wrap", "settings-collapse-open", "sound", "toolgroup", "resume-tools"]
-snaps = ["cmd-*", "after", "running", "ask", "answered", "off2", "long-*"]
-whole_snap = true
-why = "The scope rows make xfx's approval two or more rows taller (a long command is repeated in its `2 = allow …` row and wraps), so the document stands higher and rows leave the top of the screen."
-
-[[cause]]
-id = "vision-route"
-kind = "decision"
-owner = "user decision second-model image route (not yet on the program's decision list)"
-scenarios = ["image*"]
-snaps = ["*"]
-fx_row = 'RequiredVisionToolCallMissing|^  It is a small red square\.$'
-xfx_row = 'request failed: SubscriptionNativeImageUnavailable'
-why = "For a model without native image input fx forces a `vision` call answered by a second model (google/gemini-2.5-flash, orchestrator.zig:5970); xfx refuses (src/image.rs:101). Routing a user's image to a model they did not pick is theirs to decide; docs/parity.md:177 records it deferred, the ledger may not approve it until asked."
-
-[[cause]]
-id = "composer-drawn-wider"
-kind = "decision"
-owner = "COMPOSER-WIDER"
-scenarios = ["p5-ctrlo-wider-inline-fam"]
-snaps = ["composer", "margin", "resized"]
-fx_row = '^┃ '
-xfx_row = '^┃ '
-why = "The dispatcher's decision (2026-11-08, reversible): the composer writes the draft as fx v0.0.16 does, the scalars a terminal draws wider than the count (`src/tui/drawn_wider.rs`) raw, because the draft is the user's own text -- a precondition the user makes, not the model or a file. Both lose glyphs there alike (.prd/tui-phase5/receipts/ctrlo-wider/measure.txt, the composer's forms, measured and not checked): the short line typed reads `fam ☝ ⸺ 🖐 x` U+E0002 `b  c  d  e` on tmux 3.7b, the anchor after `a` U+FE0F putting the cursor back over `y a`, and loses its `a` on libghostty-vt 1.3.2; four U+261D in front cost the row `w T A I` on tmux, and a U+261D at the margin is not drawn there. xfx's composer is fx's cell for cell (`composer`, `margin`), so this covers no row a sweep leaves unresolved; it records the decision and its owner. COMPOSER-WIDER owns naming them in the composer for display only, with a map from the draft's characters to the caret's cells, so the draft sent stays as typed. A file name an `@` completion puts in the draft is the way a file's text could reach the composer (PLAUSIBLE, not traced); that route is COMPOSER-WIDER's too."
 
 # (d) defects with no owner yet.
 
-[[cause]]
-id = "provider-label"
-kind = "defect"
-owner = "unowned (P1's picker)"
-scenarios = ["*"]
-snaps = ["*"]
-fx_row = '^\s+vercel(?: · current)?$'
-xfx_row = '^\s+gateway(?: · current)?$'
-xfx = ["src/provider/mod.rs:117"]
-fx = ["src/core/auth/provider_catalog.zig:19@c1db9191"]
-why = "The picker names the Gateway `gateway`; fx's row is `vercel`."
-
-[[cause]]
-id = "amendment-card-after-stop"
-kind = ["unit", "defect"]
-owner = "AMEND-CARD-ROW the blank row xfx keeps under an approval's amendment card that ends the document"
-scenarios = ["approvals"]
-snaps = ["after-esc", "after-esc.full"]
-rows = [15, 16]
-xfx_row = '^$'
-xfx = ["src/tui/shell.rs:11127"]
-fx = ["src/core/app/app_worker_runtime.zig:1026@c1db9191"]
-why = "A user-visible row. An amendment typed at an approval is a prompt card on both: fx writes it as a user prompt (`write_user_prompt`, the cited line), xfx rides it under the open group (`trailer_rows`, src/tui/shell.rs:11127, each card through `queue_card`, :1938, which ends it on a blank row). After Escape stops the turn the group's cancelled line is drawn above the card on both, and fx's document then ends on the card with the composer right under it -- `fx-approvals-40x120-after-esc` rows 14-15, `┃ use capitals` (bold) then the composer's `┃` -- where xfx's keeps the card's blank row (row 15) and its composer and hint row stand one row lower (rows 16, 18 against fx's 15, 17). fx's card carries no row under it: wherever fx's document ends on a cancelled line or an answer, one blank row stands before the composer (`p5-transcript-cancel` `esc` rows 5-7, `interrupt2` `esc2` rows 36-38), and the card here is the one entry after that blank, with none of its own. Already so at the base (e6cde019's sweep: xfx row 15 `(blank)` uncaused; the pair was counted under the deleted `cancelled-marker`). AMEND-CARD-ROW: end such a card as fx does when nothing follows it in the document (.prd/tui-phase5/receipts/cancel-marker/README.md)."
-
-[[cause]]
-id = "rule-confirm-card-after-stop"
-kind = ["unit", "defect"]
-owner = "AMEND-CARD-ROW the blank row xfx keeps under a card that ends the document"
-scenarios = ["p5-rule-confirm-keys-turn"]
-snaps = ["esc", "end"]
-rows = ["4-7"]
-fx_row = '^(┃|auto · model-a)?$'
-xfx_row = '^(┃|auto · model-a)?$'
-xfx = ["src/tui/shell.rs:1938"]
-fx = ["src/core/app/app_worker_runtime.zig:1026@c1db9191"]
-why = "A user-visible row, `amendment-card-after-stop`'s class. Escape at a rule confirmation over a running turn stops the turn on both and writes nothing after the prompt's card (RULE-CONFIRM-KEYS: fx's `cancelApprovalOperation` writes no cancellation row). fx's document then ends on the card with the composer right under it (row 3 `┃ say something`, row 4 the composer's `┃`); xfx's card keeps the blank row `queue_card` ends it on (src/tui/shell.rs:1938), so its composer and status row stand one row lower (rows 5 and 7 against fx's 4 and 6). Only those rows: the composer's `┃`, the status row and the blank rows between them, so a row of the turn left running (an activity row, the answer's text) stays uncaused. Already so wherever xfx's document ends on a card, and not this unit's to change: every card is queued that way. AMEND-CARD-ROW: end a card as fx does when nothing follows it (.prd/tui-phase5/receipts/rule-confirm-keys/README.md)."
-
-[[cause]]
-id = "amend-draft-window"
-kind = ["unit", "defect"]
-owner = "AMEND-DRAFT-WINDOW the rows an amendment draft longer than its row takes"
-scenarios = ["p5-approval-paste-spaces"]
-snaps = ["deny-held"]
-fx_row = '^  ❯ 3  Don.t apply, x+$'
-xfx_row = '^(?:  ❯ 3  Don.t apply, | {20})x+\s*$'
-xfx = ["src/tui/approval_amendment.rs:81", "src/tui/approval_amendment.rs:166"]
-fx = ["src/ui/footer/approval_ui.zig:1601@c1db9191"]
-why = "A draft longer than its row, the 4093 bytes of `x` pasted into choice 3's draft. fx paints one row, scrolled sideways to keep the caret in view (`approvalDraftWindow`, the cited line; the same function at 481104fd, `approval_ui.zig:1601-1650`), so the row ends at the caret, in `x`; xfx paints up to `MAX_DRAFT_ROWS`, three (src/tui/approval_amendment.rs:81), windowed on the caret's row (`Draft::viewport`, src/tui/approval_amendment.rs:166), so the same draft is three rows of `x` and every row under it is two lower. The draft's text is the same on both (.prd/tui-phase5/receipts/approval-paste-spaces/README.md, GREEN and Found). The rows pushed down are the scope's (`approval-grant-scope`), the divider and the hint. AMEND-DRAFT-WINDOW: paint the draft as fx does (proposed)."
-
-[[cause]]
-id = "amend-draft-window-tail"
-kind = ["unit", "defect"]
-owner = "AMEND-DRAFT-WINDOW the rows an amendment draft longer than its row takes"
-scenarios = ["p5-approval-paste-spaces"]
-snaps = ["deny-fits", "deny-letter-refused", "deny-paste-refused"]
-fx_row = '^  ❯ 3  Don.t apply, x+a b$'
-xfx_row = '^(?:  ❯ 3  Don.t apply, x{100}| {20}x{100}| {20}x+a b)\s*$'
-xfx = ["src/tui/approval_amendment.rs:81", "src/tui/approval_amendment.rs:166"]
-fx = ["src/ui/footer/approval_ui.zig:1601@c1db9191"]
-why = "`amend-draft-window` for the 4096-byte draft, `x` then the pasted `a b`, which every later deny-* snap holds: fx's one row ends at the caret in `...xa b`; xfx's three rows are two full rows of `x` (100 cells each at 120 columns) and a last row ending `a b`. The patterns ask for the tail on both sides, so a draft that lost its `a b` is a row no cause covers. Same sources and owner as `amend-draft-window`."
-
-[[cause]]
-id = "call-row-page-edge"
-kind = "defect"
-owner = "unowned (follows tool-schema)"
-scenarios = ["p5-call-row-safe"]
-snaps = ["full"]
-rows = ["1-3"]
-xfx = ["src/tui/approval_view.rs:685", "src/tui/toolgroup.rs:940"]
-fx = ["src/core/execution/command_environment.zig:128@c1db9191"]
-why = "`transcript-page-offset` for `p5-call-row-safe`'s tail page: fx's command entry has two argument rows xfx's has not (`tool-schema`), and xfx's spelled rows (`call-row-raw-argument`) take one more row than fx's at 40x120 and fewer at 40x60, so the page starts a row or three apart and the rows at its top (the `* network:` record's last line, the prompt's header and card, the blank between) are on one side only. Every other row of the page is compared."
-
-[[cause]]
-id = "command-size-bound"
-kind = "unit"
-owner = "CMD-SIZE (after train 2; raising the bound is an S change)"
-scenarios = ["p5-call-row-long"]
-snaps = ["end"]
-fx_row = '^● 1 tool call · 1 command$|^└ Ran echo shown$|^● Ran echo ✓$|^  Ran 1 command · '
-xfx_row = ' · 1 failed$|^└ Failed echo shown\.\.\.$|^● Couldn.t run echo · terminal exec refuses a command of |^  <wall> \(↑'
-xfx = ["src/permission/authority.rs:38-41", "src/permission/authority.rs:1145-1149"]
-fx = ["src/core/terminal/contracts.zig:8@c1db9191", "src/core/shell_command/command_effect.zig:4@c1db9191"]
-why = "xfx refuses a command whose text, once trimmed, passes 8 KiB (`terminal exec refuses a command of N bytes; the bound is 8192`, `authority.rs:1145-1149`) -- a deliberate choice of fx's planning bound for the tool's (`authority.rs:38-40`; `command_effect.zig`'s, past which fx asks rather than classifies) -- where fx runs one up to 64 KiB. `p5-call-row-long`'s command, 14 421 bytes with no white space at either end, ran on fx (`Ran`, `1 tool call · 1 command`) and was refused on xfx (`Failed`, `· 1 failed`), and xfx's row names no reason for it. The row's target is the raw command (`src/tools/spec.rs:214`), not the trimmed one, so a command that is read only in part can still be admitted: with at least 6 208 bytes of white space at its ends (14 400 - 8 192, more by its tail's length) it passes the bound and runs, its row ending `...` (`call-row-source-cut`). Raising the bound is an S change (unit CMD-SIZE)."
-
-[[cause]]
-id = "subagent-tool"
-kind = "defect"
-owner = "unowned (the subagent tool, deferred: docs/parity.md `subagent`)"
-scenarios = ["p5-transcript-tools"]
-snaps = ["end*", "full-pgup-after", "full-tail*"]
-whole_snap = true
-xfx = ["docs/parity.md:172"]
-fx = ["src/core/tooling/tools.zig:1370@c1db9191"]
-why = "The scenario's second step calls fx's `subagent` tool twice; xfx has none, so its turns leave the step out. Every snap after that step has fx's two subagent rows, their results and the header's `2 subagents` count, and stands rows apart; what else differs there is read once xfx has the tool. The snaps before the step are not covered (`full-running`, `full-pgup`, `running`)."
-
-[[cause]]
-id = "upgrade-update-alias"
-kind = "defect"
-owner = "unowned (the upgrade command, deferred: docs/parity.md `upgrade`)"
-scenarios = ["p5-cli-ledger-update-help"]
-snaps = ["*"]
-whole_snap = true
-xfx = ["docs/parity.md:63"]
-fx = ["src/builtins/commands.zig:257-260@c1db9191"]
-why = "The scenario records what fx v0.0.16 prints for `fx update --help`, `fx upgrade --help` and `fx help update` -- `update` is the alias 0.0.16 gave `upgrade` (`src/builtins/commands.zig:242@481104fd`) -- so that the deferred `upgrade` row can say it (L-U4, .prd/tui-phase5/receipts/cli-ledger/README.md, whose captures are fx's alone). xfx has no `upgrade` and refuses both names as it refuses any name it has never heard of (`error: unrecognized subcommand`, exit 1; `tests/parity.rs` `every_deferred_command_and_alias_is_refused_like_an_unknown_name`), so every snap is that refusal against fx's help."
-
-[[cause]]
-id = "approval-scroll"
-kind = "defect"
-owner = "unowned"
-scenarios = ["*"]
-snaps = ["*"]
-fx_row = 'wheel scroll|^\s+\d+ \+ generated line \d+$'
-xfx_row = 'ctrl\+p/n scroll|^\s+\d+ \+ generated line \d+$'
-xfx = ["src/tui/approval_view.rs:106"]
-fx = ["src/ui/approval_screen.zig:564@c1db9191"]
-why = "A long review scrolls with the mouse wheel in fx and Ctrl-P/Ctrl-N in xfx, which asks for no mouse reports (ssot.md:133): the hint row and where a walked review stands differ."
-
-[[cause]]
-id = "allowlist-band"
-kind = "defect"
-owner = "unowned (not traced to the line)"
-scenarios = ["allowlist2"]
-snaps = ["after-reset", "final"]
-whole_snap = true
-xfx = ["src/tui/layout.rs:98"]
-fx = ["src/ui/render_engine/footer_layout.zig:39-60@c1db9191"]
-why = "Once /allowlist's notices fill the screen fx's band stands three rows above the bottom and xfx's on it, so the document above differs by those rows. The two placement functions are named; which input differs is not yet traced."
-
-[[cause]]
-id = "ri-run-pairing"
-kind = "defect"
-owner = "RI-COUNT"
-scenarios = ["p5-ctrlo-wider-ri"]
-snaps = ["answer", "typed", "erased"]
-fx_row = '^  ri \U0001f1ff\U0001f1fa\U0001f1f8 end +\)$|^  w{110}\U0001f1ff\U0001f1fa\U0001f1f8TAIL$|^  5678$'
-xfx_row = '^  ri \U0001f1ff\U0001f1fa\U0001f1f8 end$|^  w{110}\U0001f1ff\U0001f1fa\U0001f1f8TA$|^  IL5678$'
-xfx = ["src/tui/wrap.rs:673-693", "src/tui/grid.rs:1088"]
-fx = ["src/core/shared/display_width.zig:234-263@c1db9191"]
-why = "Every regional indicator is counted otherwise than the terminals draw it, and the painter, the composer, the cut (`frame::clip`) and the status line share the one count (`cluster_cells`). fx v0.0.16 counts an RGI flag two cells and else one indicator at a time, two cells each, along the line (`displayUnitAt`); xfx counts the same a grapheme cluster at a time (part 1 of CTRLO-WIDER, `FX_COUNTED`). The terminals draw an RGI flag two cells, a pair that is no flag two cells (counted four by fx and xfx: the 417 such pairs between letters, .prd/tui-phase5/receipts/ctrlo-wider/README.md, `review/pairs-head.txt`), and a lone indicator two cells on libghostty-vt 1.3.2 and one on tmux 3.7b (counted two; `sweeps.txt.xz`). Main before part 1 counted a lone indicator one, which tmux draws exactly: part 1 brought the over-count against tmux with fx's count. And a run is paired otherwise: fx pairs it along the line, xfx and the terminals a cluster at a time from its start, so Z U S (U+1F1FF U+1F1FA U+1F1F8, U S the flag of the United States, Z U none) is fx's Z 2 and U S 2, four, xfx's [Z U] 4 and [S] 2, six, libghostty-vt's four and tmux's three (`src/tui/wrap.rs`'s `an_odd_run_of_regional_indicators_counts_no_fewer_cells_than_fx`: never fewer than fx). In `p5-ctrlo-wider-ri` `answer`, 110 `w`, Z U S and `TAIL5678`: fx's row ends `TAIL` and the next is `5678`, xfx's ends `TA` and the next is `IL5678`. A count above what is drawn loses no text in a document row, written as it stands, but it does where the grid writes only the cells that changed, at the columns it counted (`Grid::diff`): `typed` and `erased` -- U+1F1E6 twice and `abcd` typed in the composer, the four letters erased and `Q` typed -- read `┃ 🇦🇦abcd` and then `┃ 🇦🇦abQ` on both terminals, on fx and xfx alike: the pair drawn in two cells, the letters at cells 5-8 where the count put them at 7-10, and the erase written at 8-10, so `ab` stays on the screen though the draft is `🇦🇦Q` (`fx/` and `red3/p5-ctrlo-wider-ri-40x120/*-erased.txt`; the same on libghostty-vt replaying `*-erased.wire`). fx's own over-count leaves the same kind of cell in its document: when its first frame of the answer lands on the activity row `• Thinking (0s)` (15 cells), it writes `  ri 🇿🇺🇸 end  ` to cover 15 by its count, tmux draws 14, and the old row's `)` stays after `end` (four of five fx runs here; a frame that lands before `(0s)` is drawn leaves none). Both sides' composer rows are the same bytes, so `typed` and `erased` sweep identical and this covers no row of them; it records the defect. Not copied and not changed here: counting a pair as drawn, or as fx counts it, is RI-COUNT's decision, for the count every consumer shares (opus's review of CTRLO-WIDER round 2, item 4); RI-COUNT's scope is the sequences a terminal draws wider than they are counted (regional-indicator runs and modifier sequences on bases outside the 43: `answer-modifier-sequence-wider`)."
-
-[[cause]]
-id = "answer-modifier-sequence-wider"
-kind = "defect"
-owner = "RI-COUNT"
-scenarios = ["p5-ctrlo-wider-mod"]
-snaps = ["more"]
-fx_row = '(?<![\u261d\u26f9\u270c\u270d\U0001f3cb\U0001f3cc\U0001f574\U0001f575\U0001f590])(?<=[\u261d-\u270d\U0001f385-\U0001faf8])[\U0001f3fb-\U0001f3ff]'
-xfx_row = '(?<![\u261d\u26f9\u270c\u270d\U0001f3cb\U0001f3cc\U0001f574\U0001f575\U0001f590])(?<=[\u261d-\u270d\U0001f385-\U0001faf8])[\U0001f3fb-\U0001f3ff]'
-xfx = ["src/tui/full_transcript.rs:3074", "src/tui/approval_view.rs:1224"]
-fx = ["src/core/shared/display_width.zig:246-247@c1db9191"]
-why = "An RGI emoji modifier sequence -- a base and a skin-tone modifier, U+1F3FB-1F3FF -- is two cells to fx v0.0.16 and xfx (an RGI sequence, `displayUnitAt`), and tmux 3.7b draws 545 of the 2,030 that xfx's table holds as four or six, the modifier on a cell pair of its own, for bases old and new alike (measured for the review, `approval_view`'s `agreed_emoji`, which names a modifier past its base there). In an answer neither side names one whose base is outside the 43 (`drawn_wider_named` names those alone): `p5-ctrlo-wider-mod` `more`, 110 `w`, U+1F46F U+1F3FB (or U+1F93C U+1F3FB) and `TAIL5678`, loses `L` and `5` on tmux on fx and xfx alike, and reads whole on libghostty-vt (.prd/tui-phase5/receipts/ctrlo-wider/measure.txt, not checked). The two sides' rows are the same, so this covers no row a sweep leaves unresolved; it records the defect, which predates CTRLO-WIDER and is outside its surfaces (opus's review of round 2, new item 2). RI-COUNT owns it with `ri-run-pairing`: its scope is the sequences a terminal draws wider than they are counted (regional-indicator runs and modifier sequences on bases outside the 43), the count every consumer shares (the dispatcher's assignment, 2026-11-08, reversible). The nine bases of the family with a modifier are named past the base, `\\u{261d}` and the modifier, and read whole on both terminals in prose, at the margin, in a code panel and in a table's cell (the same file)."
-
 # (c) the capture.
-
-[[cause]]
-id = "activity-row-gap"
-kind = "defect"
-owner = "unowned (not traced past the band's top)"
-scenarios = ["interrupt2"]
-snaps = ["mid", "esc1"]
-whole_snap = true
-xfx = ["src/tui/layout.rs:98"]
-fx = ["src/ui/render_engine/footer_layout.zig:50@c1db9191"]
-why = "With the whole answer delivered and the turn held open, fx leaves a blank row between the answer's last line and the activity row and xfx does not (the same in two retakes with the fixed turns file, xfx at plan de6618de); in this sweep it is mixed with the stream's timing."
 
 # No cause for where a stream stands. A snap or a keystroke at a fixed second
 # into a paced stream landed at a different chunk on each binary (`streaming`
@@ -1363,17 +1701,6 @@ why = "With the whole answer delivered and the turn held open, fx leaves a blank
 # `holdAt`, fakegw.ts; capture.sh's `held` and `release`); interrupt and
 # interrupt2 deliver at once and hold the finish (`hangMs`). A count that
 # differs is a difference, on its first run (test_ci_sweep.py `TokenCounts`).
-
-[[cause]]
-id = "session-age"
-kind = "nondeterminism"
-owner = "scenario"
-scenarios = ["resume-paging"]
-snaps = ["*"]
-fx_row = 'work · (?: 1m|now) · 1 turn$'
-xfx_row = 'work · (?: 1m|now) · 1 turn$'
-fix = "seed the saved sessions with fixed timestamps (homefile), or take the picker snaps well clear of a minute after the first prompts"
-why = "The picker's age column reads the run's clock; the snaps fall about a minute after the sessions were made, so one run says ` 1m` and the other `now`."
 
 # `scenario`, not `nondeterminism`, while every pair it reaches is unresolved
 # for other rows too (.prd/tui-phase5/receipts/train-12/ci-mcp-timing/
@@ -1395,17 +1722,6 @@ why = "remote, web and web2 sit at a refused loopback port. Each try is a 10 s d
 # A `nondeterminism` cause where verbs-refused-port-word's is `scenario`: this
 # pair passes on a run that lands off the try (the base passed it in PR #90's
 # CI sweep), so the retries it buys can pass it.
-[[cause]]
-id = "mcp-fail-list-on-a-try"
-kind = "nondeterminism"
-owner = "scenario"
-scenarios = ["p5-mcp-fail"]
-snaps = ["list"]
-fx_row = '^\W*bad\b.*\b(?:connecting|retrying)\b'
-xfx_row = '^\W*bad\b.*\b(?:connecting|retrying)\b'
-fix = "draw the list between two tries, not on one: the first `wait` before `/mcp` shortened so the list is drawn near 11 s, between the tries near 7 and 15 s, and the `wait` after it lengthened by as much, so the screen's Enter still lands near the try at 15 s as server-1 needs"
-why = "The failing stdio server `bad` is `connecting` while a try runs and `retrying` between tries (xfx's src/mcp/runtime.rs:1347 and :1361; fx's two words read from the captures), and it is tried near 1, 3, 7, 15 and 31 s (1 s backoff doubling, src/mcp/runtime.rs:90). The list is drawn about 15 s in (`wait 13`, `/mcp`, `wait 2`), on the try at 15 s, so which word a run draws turns on how fast it got there: PR #90's CI sweep read `connecting` on fx and the base's xfx and `retrying` on the head's, one run each, and counted a regression; re-run locally, the head's and the base's xfx read `retrying` 3 of 3 each (.prd/tui-phase5/receipts/train-13/join-main/mcp-fail-ci-sweep.md, mcp-fail-reruns.txt)."
-
 # No cause for the catalog outage's window. `modelsdown <ms>` counted from the
 # fake gateway's start, and each binary launches a different time after it
 # (its first catalog read 1 to 17 s after the gateway started in train 11's
@@ -1415,26 +1731,6 @@ why = "The failing stdio server `bad` is `connecting` while a try runs and `retr
 # read before the line fails and every read after it is answered, on every
 # run (.prd/tui-phase5/receipts/sweep-wallclock/README.md). A pair of those
 # scenarios that differs is a difference, on its first run.
-
-[[cause]]
-id = "model-column-clip"
-kind = "unit"
-owner = "MODEL-COLUMN-CLIP (a new queue unit): the /model column cuts a row too long for its room at the screen's edge, as fx does, with no ellipsis"
-scenarios = ["p5-page-keys-anchor"]
-snaps = ["model-wrapped"]
-fx_row = '^\s+fake/a-model-id-long-enough-to-wrap-the-composer-row-at-\S*$'
-xfx_row = '^\s+fake/a-model-id-long-enough-to-wrap-the-composer-row-at-\S*…$'
-why = "fx v0.0.16 paints the column's rows -- the kinds it marks by brightness, `.model_stage`, `.provider_stage`, `.models` and `.effort` (`src/ui/footer/picker_presentation.zig:834-836@481104fd`) -- in the band's last list branch (`src/ui/footer/paint_plan.zig:943-953`) with `composePickerOptionRowAnnotated`, which writes the label with `row_text.appendClipped` (`picker_presentation.zig:849`): it stops at the screen's edge and adds nothing (`src/ui/footer/row_text.zig:23-53`). xfx's `/model` column (its model, effort and speed stages, and the `/effort ` column) cuts a row with `picker::ellipsized` (src/tui/model_column.rs, `Column::rows`), which ends it with `…`. So `model-wrapped`'s id, 69 cells in a room of 58 (from the third column of 60 to the edge), ends `-at-si` in fx and `-at-s…` in xfx. The column only: fx's slash menu (`paint_plan.zig:851-924`; `composeSlashMenuRow` cuts with `appendSingleLineEllipsized`, `picker_presentation.zig:1408`) and its `@` list (`paint_plan.zig:925-942`; `appendFilePickerLabel`, `picker_presentation.zig:988-990`) write `…` themselves -- this scenario's fx `file-wrapped` and `slash-wrapped-up` end rows with it -- so the fix leaves theirs alone. Found by PAGE-KEYS-SETTINGS-COLUMN round 3 (.prd/tui-phase5/receipts/page-keys-settings-column/README.md); the column's anchor is fx's in that pair."
-
-[[cause]]
-id = "activity-tokens-before-request"
-kind = "unit"
-owner = "ACTIVITY-TOKENS (a new queue unit): the activity row's token suffix appears with the turn's first request"
-scenarios = ["model-parked"]
-snaps = ["menu-loading"]
-fx_row = '^~ Thinking \(<s>\)$'
-xfx_row = '^~ Thinking \(<s>\) \(↑\d+ ↓\d+\)$'
-why = "fx v0.0.16 publishes a turn's first token progress when its first request is prepared (`pushTokenProgressUpdate`, `src/core/agent/runtime/orchestrator.zig:7938-7941@481104fd`), after its wait of up to 2 s for the retry behind a failed catalog (`resolveForRequest`, `src/core/app/model_cache_runtime.zig:843-866`, from `orchestrator.zig:5885-5893`); xfx's band shows the prompt's own estimate from `TurnStarted` (`tally.begin`, src/tui/shell.rs:4570). Both turns wait out the retry since MODELS-REASK -- `Thinking` on both rows, where `main` said `Generating` -- and only the suffix differs, inside the wait (.prd/tui-phase5/receipts/models-reask/README.md)."
 
 [[cause]]
 id = "idle-connection"
@@ -1447,136 +1743,9 @@ xfx_row = '^auto · model-a · Fix the renderer loop$'
 fix = "the fake gateway keeps an unused connection open for fx's 30 s pool TTL (fakegw.ts idleTimeout), not a scenario file"
 why = "fx's title call goes out on the connection it warmed at launch, which the fake reset after 10 s idle, so fx keeps the derived title (receipts/w9/README.md:81-131): a property of the capture harness."
 
-[[cause]]
-id = "U5-transcript-local-time"
-kind = "unit"
-owner = "U5 Ctrl-O local time (transcript cluster T9), not yet a branch"
-scenarios = ["p5-mcp-live"]
-snaps = ["full"]
-fx_row = '^  \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3} [A-Z]+ · '
-xfx_row = '^  X{27} · '
-why = "fx v0.0.16 heads each Ctrl-O entry with the machine's local time (`KST`, c9bc4876), which the `transcript-timestamp` normalization (UTC only) does not mask; xfx still writes UTC. The timestamp rows only: every row of the MCP group is the same."
-
-[[cause]]
-id = "mcp-call-error-text"
-kind = "unit"
-owner = "MCP-W model-facing MCP feat/p5-mcp-wire (src/tools/mcp.rs), a row its spec does not list"
-scenarios = ["p5-mcp-live"]
-snaps = ["failed"]
-fx_row = '^└ Failed mcp_web_echo: MCP protocol error '
-xfx_row = '^└ Failed mcp_web_echo: \{"server":'
-why = "A failed MCP call's row ends with the tool's result, what the model is told: fx v0.0.16 sends `MCP protocol error -32603: fixture refuses`, xfx its `{server, tool, error: {kind, message}}` envelope (src/tools/mcp.rs:422-428). The row's words before the reason are the same."
-
-[[cause]]
-id = "launch-refusal-row"
-kind = "decision"
-owner = "user decision launch refusals before or after the terminal"
-scenarios = ["p5-lifecycle-relhome-resume"]
-snaps = ["r00-resume.full"]
-rows = ["2-3", 41]
-why = "fx takes the terminal before it opens the session `--resume` names and refuses after its restore, which ends `ESC[1;1H ESC[J ... \\r\\n` and leaves a blank row above `fx: HomeNotSet` (the wire, .prd/tui-phase5/receipts/tui-unsaved/README.md); xfx opens the session before the terminal is touched and refuses on the shell row it was given (src/tui/mod.rs:134-140). The same row for any refused resume, a missing id on an ordinary HOME too, so not this unit's: the words match. Row 41 is the same shift at the other end: aligned, xfx's capture keeps one blank row more under its refusal (rows added at train 2, whose sweep found it; L-U3's own harness classifies the pair the same way)."
-
 # LAUNCH-SETTLE r2: the differences its conversions wait out, kept on snaps of
 # their own (receipts/launch-settle/README.md, "Differences kept").
 
-[[cause]]
-id = "esc-clear-armed-through-an-edit"
-kind = "unit"
-owner = "ESC-HINT-KEY"
-scenarios = ["p5-esc-clear"]
-snaps = ["b-edit-escape"]
-fx_row = '^┃ beta twoxzz9\s*$'
-xfx_row = '^┃ zz9\s*$'
-xfx = ["src/tui/gesture.rs:176-188"]
-fx = ["src/core/app/app_input_runtime.zig:855-859@481104fd"]
-why = "Escape, an edit, Escape inside the 500 ms window, at a prompt with a draft. fx disarms the clear on any byte that is not Escape (`disarmEscapeClear`), so its second Escape arms it again and the draft `beta twox` stays; xfx's `other_key` leaves the clear armed through the edit, so its second Escape clears the draft. The marker `zz9` typed after shows each draft. ESC-HINT-KEY owns the clear gesture's keys and its window's boundary (xfx `armed` is `<`, gesture.rs:241-243; fx `<=`, gesture_state.zig:79,139@481104fd)."
-
-[[cause]]
-id = "esc-clear-hint-over-empty-composer"
-kind = "unit"
-owner = "ESC-HINT-KEY"
-scenarios = ["p5-esc-clear"]
-snaps = ["c-deleted"]
-fx_row = '^auto · model-a\s*$'
-xfx_row = 'esc again to clear\s*$'
-xfx = ["src/tui/gesture.rs:162-164", "src/tui/gesture.rs:176-188"]
-fx = ["src/core/app/app_input_runtime.zig:855-859@481104fd"]
-why = "Escape, then the two-character draft deleted, inside the window. fx's Backspace disarms the clear and takes the hint down at once; xfx keeps the clear armed and its row says `esc again to clear` over the empty composer until the 500 ms run out -- what its own rule at gesture.rs:162-164 says a row should not advertise. Same owner and scope as esc-clear-armed-through-an-edit."
-
 # What every screen of fx v0.0.21 shares. Last, so an older cause that names a
 # row keeps it.
-
-[[cause]]
-id = "v21-page-edge"
-kind = "defect"
-owner = "unowned (follows tool-schema: the two argument rows of fx's `shell`)"
-scenarios = ["fulltranscript", "p5-call-row-safe", "p5-toolgroup-ctrlo", "p5-toolgroup-ctrlo-tc", "p5-transcript-anchor", "p5-transcript-anchormid", "p5-transcript-resize", "p5-transcript-safe", "p5-transcript-safetab", "p5-transcript-tools", "resume-tools", "timeout"]
-snaps = ["full*", "*ctrl-o*"]
-rows = ["1-6", "35-39"]
-xfx = ["src/tools/terminal.rs:4"]
-fx = ["src/tools/shell/shell.zig:94@1790ba8e6"]
-why = "A Ctrl+O page holds two rows more of the record on xfx for each command on it: fx's `shell` lists `action: run` and `yield_time_ms` under its line, which xfx's `terminal` has not (`tool-schema`). So the page starts or ends that many rows elsewhere, and a record shorter than the screen leaves blank rows there. The rows at its edges only: every other row is compared."
-
-[[cause]]
-id = "v21-page-marks"
-kind = "decision"
-owner = "V1-QA: renew or drop the approvals of v0.0.16 (T-U1-SAFE, WIDTH-DISPUTED), which lapsed on 2026-12-04"
-scenarios = ["p5-transcript-safe", "p5-transcript-diffwide2"]
-snaps = ["full*"]
-fx_row = '^    a\u202e?b|^    X$|[\U0001f3fb-\U0001f3ff]|^    L5678$|^  │     5678$'
-xfx_row = '^    a\\u\{202e\}b|^    X$|[\U0001f3fb-\U0001f3ff]'
-why = "On Ctrl+O xfx names the direction marks and the zero-width characters of a command's output, which fx hands to the terminal, and counts a skin tone after no emoji as the cells a terminal draws, where fx counts none and its row runs past the margin. Both were approved for v0.0.16 (`ctrl-o-command-marks`, `filler-modifier-count`), and an approval does not carry to a new pin."
-
-[[cause]]
-id = "v21-read-carriage-return"
-kind = "defect"
-owner = "unowned (xfx's `read_file` ends a line at its CRLF, fx's keeps the carriage return in the result)"
-scenarios = ["p5-transcript-safe", "p5-transcript-diffodd"]
-snaps = ["full*"]
-fx_row = '^    \d+    .*\\x0d$'
-xfx_row = '^    \d+    (?:crlf line|a\\u\{202e\}b.*\\u\{2067\}i)$'
-xfx = ["src/tools/read.rs:1"]
-fx = ["src/ui/full_transcript_screen.zig:10440@1790ba8e6"]
-why = "What a read returned of a line that ends in CRLF: the page shows each tool's own result."
-
-[[cause]]
-id = "v21-failed-edit-page"
-kind = "decision"
-owner = "decided for 1.0 (docs/parity.md, the full transcript): the line says the row's few words and the whole answer stands under it"
-scenarios = ["toolrows"]
-snaps = ["ctrlo"]
-fx_row = "^● Couldn't edit b\\.txt: old_string not found in file\\. |^    already applied, do not retry this edit\\.$|^    edit_file failed: |^    dy applied, do not retry this edit\\.$|^    one$"
-xfx_row = "^● Couldn't edit b\\.txt: text not found$|^    old_string: not in the file$|^    new_string: x$|^    edit_file made no change: |^  X{8} · model-a · <ms> · |^● Ran sleep 4; echo one$|^    one$|^$"
-why = "An edit whose text is not in the file. fx writes the tool's whole answer on the call's line and again under it, and not what the edit was asked to do, which it had not recorded when the edit was refused; after a resume it has it. xfx says `text not found` on the line, as the transcript's row does, then what was to be replaced by what, then the answer. That page and the two argument rows of fx's `shell` (`tool-schema`) make it start at another row."
-
-[[cause]]
-id = "v21-call-row-spelled"
-kind = "decision"
-owner = "V1-QA: renew or drop the approvals of v0.0.16 (CALLROW-SAFE), which lapsed on 2026-12-04"
-scenarios = ["p5-call-row-safe"]
-snaps = ["*"]
-fx_row = '^[●├└] (?:Matched|Couldn.t read) |^    Path not found: m'
-xfx_row = '^[●├└] (?:Matched|Couldn.t read) |^    Path not found: m'
-why = "xfx names every control character of a pattern or a path in its row (`p\\x1b[2Jq\\x09r`), as both products do in a command's. fx drops an escape and a tab there without a word and ends the row at a carriage return. It was approved for v0.0.16 (`call-row-raw-argument`), and an approval does not carry to a new pin."
-
-[[cause]]
-id = "v21-mcp-tool-names"
-kind = "scenario"
-owner = "V1-QA: a script that calls MCP tools as v0.0.21 names them"
-scenarios = ["p5-mcp-live", "p5-mcp-turn"]
-snaps = ["*"]
-fx_row = '^[●├└] .*(?:calls? failed|Couldn.t (?:run capability_search|use (?:Web|Fixture) to echo))|^  it failed\.$|^  <wall> \(↑|^    MCP servers: web \(idle, 0 tools\)$|^    query: echo text through the web server$|^    Unsupported tool: capability_search$|^    Web to echo wasn.t in this request.s tools'
-xfx_row = '^[●├└] .*(?:[Uu]s(?:ed|ing) (?:an )?MCP tools?|[Ss]earched skills and tools|(?:Us(?:ed|ing)|Cancelled using|Couldn.t use) (?:Web|Fixture) to echo)|^▪ Cancelled using Web to echo · |^  <wall> \(↑|^    MCP servers: web \(connecting\)$|^    \{"(?:skills|server)":|^    e\)","purpose":|^    ls":1\}|^    e\}\}$'
-why = "The scripted model calls `capability_search` and then `mcp_web_echo`, which xfx has. fx v0.0.21 reaches both through `toolbox`, so on fx every one of these calls fails and the turn it would have waited on ends. Ctrl+O shows what each call returned, and that fx connects to a server when it is first used, where xfx connects at launch (decided for 1.0, docs/parity.md, the MCP client)."
-fix = "give fx a script of its own, with `toolbox` calls for the same server and tool"
-
-[[cause]]
-id = "v21-drawn-wider"
-kind = "decision"
-owner = "V1-QA: renew or drop the approvals of v0.0.16 (CTRLO-WIDER), which lapsed on 2026-12-04"
-scenarios = ["p5-ctrlo-wider-*"]
-snaps = ["*"]
-fx_row = '[\u261d\u2e3a\U0001f590\ufe0f\U000e0002]|TAIL|END$'
-xfx_row = '\\u\{|TAIL|END$|^  ─ fam'
-why = "xfx names a character a terminal draws wider than its count (`\\u{261d}`), so its rows wrap elsewhere. It was approved for v0.0.16 as behaviour that cannot be copied safely, and an approval does not carry to a new pin."
 

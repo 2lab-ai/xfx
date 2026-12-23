@@ -84,6 +84,13 @@ key Enter
 until shown Trace copied to clipboard.
 snap trace
 expect trace Trace copied to clipboard.
+until gone Trace copied to clipboard.
+# fx's /settings is two rows taller and moves two rows more off the screen, where
+# they stay: from here on the screen starts empty.
+type /clear
+wait 0.3
+key Enter
+wait 1
 type /settings
 wait 0.3
 key Enter

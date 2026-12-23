@@ -25,6 +25,10 @@ wait 8
 # second count 2 s past the 10 (FLAKE-HINT4).
 until shown proj waiting for approval · /mcp
 snap startup-settled
+# fx's line about /trust, which xfx has not, goes: the menu has the same room.
+type /clear
+key Enter
+wait 1
 type /mcp
 key Enter
 wait 2

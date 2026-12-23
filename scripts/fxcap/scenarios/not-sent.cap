@@ -30,7 +30,10 @@ type /quit
 key Enter
 until shown Pane is dead
 snap quit
-relaunch --resume last
+# fx saved a session for the prompt; xfx keeps the prompt itself, and the next
+# launch has it in the composer.
+fx: relaunch --resume last
+xfx: relaunch
 wait 3
 snap relaunched
 gwlog

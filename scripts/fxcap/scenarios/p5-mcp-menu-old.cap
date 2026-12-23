@@ -15,6 +15,10 @@ snap startup
 key Escape
 wait 1
 snap dismissed
+# fx's line about /trust, which xfx has not, goes: the menu has the same room.
+type /clear
+key Enter
+wait 1
 type /mcp
 key Enter
 wait 2
