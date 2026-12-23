@@ -650,7 +650,7 @@ impl<'a> Layout<'a> {
     /// Whether a space at `col` is part of the line's marker -- a break there
     /// would leave the marker alone on its row, and the marker is no word in
     /// front of the line's first one (fx v0.0.21, `lineTextStart`,
-    /// `assistant_wrap.zig:2082@1790ba8e6`).
+    /// `assistant_wrap.zig:2089@1790ba8e6`).
     fn separates_marker(&self, col: usize) -> bool {
         self.continuation
             .is_some_and(|continuation| col <= continuation.width())

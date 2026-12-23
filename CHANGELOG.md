@@ -71,6 +71,12 @@ upstream `fx`.** What is and is not implemented lives in
 - An MCP server whose command is not there says so at once instead of being tried
   for a minute and a half.
 - `list_files`, `glob_files` and `grep_files` take an empty path as the workspace.
+- A table on a narrow screen keeps its words whole. It drops its frame when that
+  is enough and else shows each row as labelled lines. It cut words into columns
+  of three cells before. A path breaks after a `/` or `-` rather than inside a
+  name, and `<br>` starts a new line in a cell.
+- The numbers of a list line up from 1 to 999, what is nested in an item moves
+  with its number, and a wrapped list item in a quote continues under its text.
 
 ### Changed
 

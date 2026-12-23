@@ -1,6 +1,7 @@
 //! The assistant blocks the transcript lays out whole: a finished table, a
 //! fenced code block, and a thematic rule (`transcript_blocks.zig` and
-//! `assistant_wrap.zig` at vercel-labs/fx `c1db9191`).
+//! `assistant_wrap.zig` at vercel-labs/fx `c1db9191`; a table is laid out as
+//! v0.0.21 does, `1790ba8e6`).
 //!
 //! The markdown presenter holds these three back until they are complete and
 //! hands them over as payloads ([`crate::markdown::Event`]); this module is
@@ -11,10 +12,9 @@
 //! A thematic rule draws its own gutter ([`render_thematic_rule`]).
 //!
 //! The bytes are upstream's, byte for byte. Where Zig would trip a safety
-//! check on a malformed payload (a ragged alignment list, an empty table
-//! handed to the vertical layout) this port reads past it instead, because a
-//! paint path must not panic; a payload the presenter produces never reaches
-//! those branches.
+//! check on a malformed payload (a ragged alignment list) this port reads past
+//! it instead, because a paint path must not panic; a payload the presenter
+//! produces never reaches those branches.
 //!
 //! Two carriers of SGR state live here, and neither is
 //! [`super::pacer::SgrState`]. A code row carries only a foreground
@@ -2539,9 +2539,9 @@ mod tests {
 
     /// From 24 columns on, a word with no break in it is on one line when it
     /// is no wider than [`WHOLE_WORD_CELLS`]. The one exception is fx's too: a
-    /// blank after a `<br>` belongs to the line it starts and is not counted
-    /// when the column is measured, so [`BREAK_SRC`]'s ` three` can lose its
-    /// last letter to the next line.
+    /// blank after a `<br>` stands on the line it starts, but no column makes
+    /// room for it, so [`BREAK_SRC`]'s ` three` can lose its last letter to
+    /// the next line.
     #[test]
     fn a_short_word_is_never_split() {
         let tables = FX_TABLES.iter().zip(fixture_tables());

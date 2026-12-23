@@ -2,8 +2,10 @@
 //!
 //! A behavioral port of upstream's `src/core/agent/assistant_presentation.zig`
 //! and its `presentation/` helpers, plus `src/core/shared/display_width.zig`,
-//! at vercel-labs/fx `c1db9191`. Upstream's tests are ported beside the code
-//! with their inputs and expected bytes unchanged.
+//! at vercel-labs/fx `c1db9191`. The numbers of a list end in one column and a
+//! `<br>` starts a line in a table's cell, as in v0.0.21 (`1790ba8e6`).
+//! Upstream's tests are ported beside the code with their inputs and expected
+//! bytes unchanged.
 //!
 //! [`MarkdownProcessor`] takes model text in whatever chunks it arrives and
 //! turns it into terminal bytes: ANSI styling for emphasis, headings, lists,
