@@ -1147,6 +1147,34 @@ mod tests {
     }
 
     #[test]
+    fn a_status_line_item_is_written_under_the_name_the_file_has() {
+        // The newer name wins on reading, so an item written under the older
+        // one beside it would be saved and never seen.
+        let dir = crate::profile_home::temp_home();
+        let path = dir.path().join("settings.json");
+        for (seed, wanted) in [
+            (
+                json!({"status_line": {"context": false}}),
+                json!({"status_line": {"context": false, "session": true}}),
+            ),
+            (
+                json!({"statusLine": {"context": false}}),
+                json!({"statusLine": {"context": false, "session": true}}),
+            ),
+            (
+                json!({"status_line": {}, "statusLine": {"context": false}}),
+                json!({"status_line": {"session": true}, "statusLine": {"context": false}}),
+            ),
+        ] {
+            fs::write(&path, seed.to_string()).expect("seed");
+            write_preference(&path, &["statusLine", "session"], json!(true)).expect("write");
+            let written = fs::read_to_string(&path).expect("read");
+            let written: Value = serde_json::from_str(&written).expect("json");
+            assert_eq!(written, wanted);
+        }
+    }
+
+    #[test]
     fn a_preference_write_keeps_every_key_in_the_order_the_file_had_it() {
         // A permission table is read last-match-wins in document order
         // (`crate::permission::rules::RuleSet::decide`), so a write of any
