@@ -6316,7 +6316,7 @@ def scenario_7(run):
     )
     run.require("y" * 900 not in trial.text(), "1800 codepoints were not painted into the band")
     trial.send(b"\x0d")
-    trial.wait_for(big)
+    trial.wait_for_answer(big)
     sent = user_messages(fixture.requests()[1])[-1]
     run.require(sent == block, "the collapsed block expanded verbatim on submit")
     run.require("Pasted text #1" not in sent, "the summary was not sent instead of the text")
@@ -6356,7 +6356,7 @@ def scenario_7(run):
         grid.text().count(PASTE_IGNORED) == 1, "the ignored input is said once, in fx's words"
     )
     trial.send(b"\x0d")
-    trial.wait_for(suffix)
+    trial.wait_for_answer(suffix)
     run.require(
         fixture.request_count() == asked + 1
         and user_messages(fixture.requests()[asked])[-1] == draft + " clipboard words",
@@ -7136,10 +7136,7 @@ def scenario_10b(run):
     fixture.stop()
 
     # A prompt typed over a streaming answer steers it at once: no refusal,
-    # nothing queued, and the answer is cut where it stood. A paragraph ended by
-    # a blank line, so the presenter writes it while the stream is still held
-    # open (`3efe232`: a prose line is shown once the presenter has seen what
-    # follows it).
+    # nothing queued, and the answer is cut where it stood.
     steered_marker = run.marker("steered")
     running = start_fixture(
         run,
@@ -7199,9 +7196,7 @@ QUEUE_REJECTED = "one prompt is already queued"
 def scenario_11(run):
     """`0x03` is a keystroke here, and no signal is delivered by it."""
     marker = run.marker("interrupt")
-    # Ended by a blank line, so the presenter writes it while the stream is
-    # still held open (`3efe232`: a prose line is shown once the presenter has
-    # seen what follows it) and the turn is still running when Ctrl-C lands.
+    # Held open, so the turn is still running when Ctrl-C lands.
     fixture = start_fixture(run, [fixtures.hang(fixtures.text_delta("a", marker + "\n\n"))])
     trial = run.trial("ctrl-c", gateway=fixture).settled()
 
@@ -8818,7 +8813,7 @@ def scenario_17(run):
     )
     newest = "recall " + run.nonce
     trial.send(newest + "\r")
-    trial.wait_for(second)
+    trial.wait_for_answer(second)
     trial.wait_until(
         "the composer to be empty after the second prompt",
         lambda _t: composer_text(trial.peek()) == "",
@@ -9565,7 +9560,7 @@ def scenario_21(run):
     )
 
     trial.send(b"\x0d")
-    trial.wait_for(atomic)
+    trial.wait_for_answer(atomic)
     sent = user_messages(fixture.requests()[0])[-1]
     run.require(run.nonce in sent, "the nonce this run minted is in the request xfx sent")
     run.require(
@@ -9593,7 +9588,7 @@ def scenario_21(run):
         % composer_text(renumbered),
     )
     trial.send(b"\x0d")
-    trial.wait_for(recalled)
+    trial.wait_for_answer(recalled)
     resent = user_messages(fixture.requests()[1])[-1]
     run.require(
         resent == "see " + second,

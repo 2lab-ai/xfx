@@ -10990,7 +10990,7 @@ mod tests {
             let mut streamed = Streamed::new(24, 80);
             streamed.stream(STREAMED, 9);
             streamed.stream("\n\nThe last line, half of it", 9);
-            streamed.terminal.resize(rows.into(), cols.into());
+            streamed.terminal.resize(rows, cols);
             streamed.shell.render.mark_resize(streamed.now);
             streamed.now += Duration::from_secs(1);
             let now = streamed.now;
