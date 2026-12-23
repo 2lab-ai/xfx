@@ -12395,7 +12395,7 @@ def scenario_27(run):
     head, tail = run.marker("head"), run.marker("tail")
     pending_fixture = start_fixture(
         run,
-        [fixtures.hang(fixtures.text_delta("a", head + "\n\n" + tail + " and `half of a co"))],
+        [fixtures.hang(fixtures.text_delta("a", head + "\n\n" + tail + " and `half of a li"))],
         name="pending",
     )
     pending = run.trial("pending-stream", gateway=pending_fixture, answer_probes=False)
@@ -12404,7 +12404,7 @@ def scenario_27(run):
     pending.settled()
     from_a_known_composer(run, pending, "pending-stream")
     pending.send("stream " + run.nonce + "\r")
-    on_the_grid(pending, tail + " and half of a co", "the line that has not ended")
+    on_the_grid(pending, tail + " and half of a li", "the line that has not ended")
     holding = pending.grid("stream-dark")
     run.require(
         plain_marker(holding, head) and plain_marker(holding, tail),
@@ -12413,16 +12413,16 @@ def scenario_27(run):
     )
     run.require(
         set(rail_attributes(holding)) == {RETINT_DARK_BODY}
-        and cell_attribute(holding, "half of a co") == RETINT_DARK_BODY,
+        and cell_attribute(holding, "half of a li") == RETINT_DARK_BODY,
         "and the card above it and the code in it are in the dark body grey (%r / %r)"
-        % (rail_attributes(holding), cell_attribute(holding, "half of a co")),
+        % (rail_attributes(holding), cell_attribute(holding, "half of a li")),
     )
 
     pending.send(WENT_LIGHT)
     pending.wait_until(
         "what is on the screen to be recoloured mid-stream",
         lambda _t: set(rail_attributes(pending.peek())) == {RETINT_LIGHT_BODY}
-        and cell_attribute(pending.peek(), "half of a co") == RETINT_LIGHT_BODY,
+        and cell_attribute(pending.peek(), "half of a li") == RETINT_LIGHT_BODY,
     )
     final = pending.grid("stream-light")
     run.require(

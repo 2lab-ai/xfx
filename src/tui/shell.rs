@@ -2393,9 +2393,9 @@ struct Answer {
 /// The longest text the presenter holds that is drawn before it is whole.
 ///
 /// Every frame renders it and wraps it from its start, so this is what bounds
-/// a frame's work: 4096 cells of the widest characters there are, which is
-/// more than a screen shows of one line. What runs on past it without a break
-/// is not prose; it is written once it ends.
+/// a frame's work: 4096 characters of four bytes, which is more than a screen
+/// shows of one line. What runs on past it without a break is not prose; it is
+/// written once it ends.
 const MAX_PARTIAL_BYTES: usize = 4096 * 4;
 
 /// What the presenter still holds of the answer, as rows of the band.

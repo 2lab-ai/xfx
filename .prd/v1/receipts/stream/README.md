@@ -1,0 +1,102 @@
+# A line shows while it is being written
+
+Status: done. Measured 2026-12-23 on macOS 26.7.1 arm64, release builds, 40x120, against the pinned fx v0.0.21
+(`1e1110a90e22`).
+
+| | xfx |
+|---|---|
+| Before | the 1.0 line at `c4c564e27`, where this branch starts |
+| After | this branch at `f7237ba32`. The commits after it change tests, scripts, comments and documents only |
+
+## The screens
+
+The local set at `8b6292874` kept its scoreboards and not its screens, and there `v21-partial-line`, the one cause that
+named this unit, covered one pair. So every scenario that takes a screen while a turn runs, 49 of them, was captured at
+the base of this branch and once more after it.
+
+| | Before | After |
+|---|---:|---:|
+| **Pairs matched** | **106 of 218** | **168 of 218** |
+
+No pair that matched before differs now. The cause is out of the
+[ledger](../../../../scripts/fxcap/parity-ledger.toml).
+
+| Scenario | Before | After | Pairs | What still differs |
+|---|---:|---:|---:|---|
+| `streaming` | 1 | 2 | 2 | |
+| `interrupt2` | 0 | 9 | 9 | |
+| `p5-cancel-double-escape-turn` | 0 | 5 | 5 | |
+| `model-column-reask` | 1 | 4 | 4 | |
+| `p5-rule-confirm-keys-turn` | 0 | 3 | 3 | |
+| `p5-submit-preview-full` | 5 | 8 | 8 | |
+| `p5-submit-preview-fresh` | 3 | 5 | 5 | |
+| `model-reask` | 2 | 4 | 4 | |
+| `p5-submit-preview-first`, `-notice`, `-oneread` | 6 | 9 | 9 | |
+| `p5-transcript-submit`, `-submit-multi` | 7 | 9 | 9 | |
+| `model-busy`, `model-busy-known` | 2 | 4 | 4 | |
+| `rename-midturn` | 2 | 3 | 3 | |
+| `interrupt` | 2 | 9 | 12 | fx had not taken its second Escape in time; all 12 matched on an earlier build of this branch |
+| `p5-transcript-cancel` | 0 | 6 | 7 | The Ctrl+O page |
+| `interrupt-recovered` | 5 | 9 | 10 | The Ctrl+O page |
+| `interrupt-retry` | 3 | 7 | 8 | A snap 0.55 s into a retry: try 2 or try 3 |
+| `p5-lifecycle-retry` | 1 | 4 | 7 | The words of a refused request |
+| `p5-effort-fork-effort-menu` | 16 | 17 | 18 | The hint row beside a long message |
+| `notice-midstream` | 0 | 1 | 4 | The grey of a notice's version |
+| 21 more with pairs | 50 | 50 | 87 | The notices of `/fork`, `/resume`, `/credits`, `/statusline`, `/trace` and a steer, the grey of a version, the approval's words, the Ctrl+O page |
+
+Three xfx captures of the after side (`retry-resend`, `p5-submit-preview-fresh`, `p5-transcript-md`) did not start on a
+loaded machine (`the fake gateway never listened`) and were taken again once. fx's inventory timed out in that run; the
+one of an earlier run of the same fx was used, and it counts surfaces, not pairs.
+
+## The cost
+
+One answer of 20,000 tokens (131,140 bytes: headings, prose with bold and code, lists, tables, code) from a loopback
+provider, 200 tokens a second for 100 seconds. Both builds ran at the same time, at a load of about 270.
+
+| | Before | After |
+|---|---:|---:|
+| First word on the screen | 39 ms | 30 ms |
+| A word of prose, sent to shown: median | 1,659 ms | 21 ms |
+| The same, 95th percentile | 1,944 ms | 81 ms |
+| The same, longest | 2,055 ms | 236 ms |
+| A cell of a table: median | 1,623 ms | 153 ms |
+| A word of a code block: median | 1,616 ms | 216 ms |
+| Last word, after the stream ended | 889 ms | 44 ms |
+| Bytes to the terminal | 369,572 | 685,645 |
+| Frames | 1,019 | 3,088 |
+| Bytes a frame | 363 | 222 |
+| CPU, all threads | 3.78 s | 4.87 s |
+| CPU a frame | 3.7 ms | 1.6 ms |
+
+The delay before was not the wait for the end of a line alone: the pacer let 400 to 5,000 bytes a second out. fx
+v0.0.21 has no such rate any more.
+
+One line with no break, 200 tokens a second: 2,300 words cost 0.82 s of CPU over 11.5 s. Past 16 KiB nothing more of
+the line is drawn until it ends, so 6,000 words cost 1.88 s over 30 s.
+
+## How it works
+
+- `MarkdownProcessor::unfinished` renders what the presenter still holds, with every open mark closed. It changes
+  nothing that is committed: the same calls with and without it write the same bytes.
+- The band draws those rows on top, in place, by what changed. They are never rows of the document, so nothing of them
+  can reach the scrollback, and a retry takes a half answer back as it did.
+- The update that writes the finished line into the document takes it off the band.
+
+`what_a_stream_leaves_is_what_the_whole_answer_writes` streams one answer 1, 3 and 11 characters at a time on
+three screens and compares the screen and the scrollback with the answer written whole.
+`a_stream_never_moves_the_composer_up_nor_shows_a_mark` looks at every one of its screens, a character at a time.
+
+## Decisions
+
+- A table, a code panel and a rule stay hidden until they are whole, as the brief says. fx draws the first two row by row.
+- A line of digits alone is hidden. fx shows the `1`, takes it away at `1.` and puts it back with the text.
+- 4096 in fx is a queue of tails that wait for their frame, not a number of cells. xfx keeps the newest tail only, and
+  its bound is 16 KiB of one line.
+- A stop and a cut keep the line as it was drawn, as fx does.
+- A blank row stands over the turn's row while a line is unfinished, as in fx.
+
+## Left as it is
+
+- The filter for secrets holds back letters that may begin the name of one (`a`, `s`, `t`, `co`) until the next piece
+  of text. A stream that stops there shows its last word without them.
+- The Ctrl+O page does not show the unfinished line.

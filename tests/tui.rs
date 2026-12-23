@@ -6397,7 +6397,7 @@ fn a_line_is_on_the_screen_with_its_formatting_before_it_ends() {
     let gateway = FakeGateway::start(vec![support::fake_gateway::Reply::SseThenHang(vec![
         support::fake_gateway::sse_body(&[support::fake_gateway::text_delta(
             "a",
-            "MARKER-HEAD and **MARKER-BOLD ha",
+            "MARKER-HEAD and **MARKER-BOLD li",
         )]),
     ])]);
     let sandbox = Sandbox::new();
@@ -6407,11 +6407,12 @@ fn a_line_is_on_the_screen_with_its_formatting_before_it_ends() {
         Session::spawn_without_taking_the_terminal(&pty, tui_with(&sandbox, &gateway));
     session.wait_for(READY);
     session.type_bytes(b"stream\r");
-    session.wait_for("\u{1b}[1mMARKER-BOLD ha");
+    session.wait_for("\u{1b}[1mMARKER-BOLD li");
     let screen = Screen::painted(&session.text(), 24, 80).expect("a painted screen");
     assert!(
-        screen.holds("  MARKER-HEAD and MARKER-BOLD ha"),
-        "{screen:?}"
+        screen.holds("  MARKER-HEAD and MARKER-BOLD li"),
+        "{:?}",
+        screen.lines
     );
 
     // `/quit` rather than Ctrl-D: Ctrl-D is not an exit while an answer is
@@ -6421,8 +6422,8 @@ fn a_line_is_on_the_screen_with_its_formatting_before_it_ends() {
     assert_eq!(session.wait_exit().code(), Some(0));
     // The band the line was drawn in is gone, and the line is not.
     let left = Screen::of(24, 80, &session.settled_text());
-    assert!(left.holds("MARKER-HEAD and"), "{left:?}");
-    assert!(left.holds("MARKER-BOLD ha"), "{left:?}");
+    assert!(left.holds("MARKER-HEAD and"), "{:?}", left.lines);
+    assert!(left.holds("MARKER-BOLD li"), "{:?}", left.lines);
 }
 
 /// Every byte of `text` from `from` on, cut where synchronized output is
@@ -6505,6 +6506,7 @@ fn a_streamed_answer_grows_the_document_only_inside_the_update_that_paints_the_b
         text.find("MARKER-END")
             .is_some_and(|end| text.rfind(FRAME_END).is_some_and(|frame| frame > end))
     });
+    at_rest(&session);
     session.type_bytes(&[0x04]);
     assert_eq!(session.wait_exit().code(), Some(0));
 
@@ -8169,6 +8171,7 @@ fn a_goal_in_the_default_mode_asks_about_the_tests_it_runs_and_ends_complete() {
     assert_eq!(runs().as_deref(), Some("ran\nran\n"));
     assert!(sandbox.workspace.join("second.txt").exists());
     assert_eq!(gateway.requests().len(), 3);
+    at_rest(&session);
     session.type_bytes(&[0x04]);
     assert_eq!(session.wait_exit().code(), Some(0));
 }
@@ -8263,6 +8266,7 @@ fn a_rule_that_asks_before_a_read_puts_the_read_band_up_in_auto_and_a_no_is_deni
         "{reason}"
     );
     assert!(!requests[1].body.contains("hunter2"), "the file was read");
+    at_rest(&session);
     session.type_bytes(&[0x04]);
     assert_eq!(session.wait_exit().code(), Some(0));
 }
@@ -10881,6 +10885,7 @@ mod faults {
         session.wait_for(READY);
         session.type_line(PROMPT);
         on_screen(&session, (40, 120), &[ANSWER], &[]);
+        at_rest(&session);
         session.type_bytes(b"/trace\r");
         assert_eq!(session.wait_exit().code(), Some(101));
 
@@ -11288,6 +11293,11 @@ fn a_resize_mid_answer_keeps_what_the_document_already_holds() {
     session.wait_for(READY);
     session.type_bytes(b"say something\r");
     session.wait_for_answer("MARKER-BEFORE-THE-RESIZE");
+    // Drawn while it was the open line, and written once it was whole.
+    let settled = wait_until_quiet(&session);
+    let written = session.text()[..settled]
+        .matches("MARKER-BEFORE-THE-RESIZE")
+        .count();
 
     resize(&pty, &session, 30, 100);
     let after = band_on(
@@ -11303,8 +11313,8 @@ fn a_resize_mid_answer_keeps_what_the_document_already_holds() {
     );
     assert_eq!(
         session.text().matches("MARKER-BEFORE-THE-RESIZE").count(),
-        1,
-        "the resize wrote the answer into the document a second time"
+        written,
+        "the resize wrote the answer into the document again"
     );
 
     session.type_bytes(&[0x04]);
@@ -13460,6 +13470,7 @@ fn a_reply_a_terminal_draws_wider_is_named_on_the_screen_and_kept_as_written_eve
     assert_eq!(logged, vec![reply.to_string()], "{log}");
 
     // `/copy`: the model's bytes.
+    at_rest(&first);
     first.type_bytes(b"/copy\r");
     first.wait_for("Copied to clipboard.");
     assert_eq!(
@@ -14458,21 +14469,34 @@ fn slash_trace_writes_a_private_report_and_copies_the_file_rather_than_its_text(
     session.wait_for(READY);
 
     session.type_bytes(b"render the trace fixture\r");
-    // The turn is over once the session is titled by its first prompt. Its
-    // reply may not be on the screen yet, and the report holds what
-    // the screen was given at the keystroke. Red before on Linux, whose
-    // `/trace` was read inside that drain every time: no `] assistant` entry.
-    session.wait_for("\u{1b}]0;render the trace fixture\u{1b}\\");
+    // Its reply is on the screen, which is what the report holds of it.
     session.wait_for_answer("TRACE_RENDER_DONE");
-    session.type_bytes(b"/trace\r");
-    session.wait_for(if cfg!(target_os = "macos") {
+    session.wait_for("\u{1b}]0;render the trace fixture\u{1b}\\");
+    // A title is asked for once the turn is over, and one that comes back empty
+    // changes nothing on the screen. The report says that it has, so a report
+    // is asked for until it does.
+    let said = if cfg!(target_os = "macos") {
         "Trace copied to clipboard. Review and redact it before sharing."
     } else {
         "Trace saved at"
-    });
-    let reports = clipboard.reports();
-    assert_eq!(reports.len(), 1, "{reports:?}");
-    let path = &reports[0];
+    };
+    let deadline = Instant::now() + WAIT;
+    let mut asked = 0;
+    let (path, report) = loop {
+        let before = clipboard.reports();
+        session.type_bytes(b"/trace\r");
+        asked += 1;
+        session.wait_for_count(said, asked);
+        let mut reports = clipboard.reports();
+        assert_eq!(reports.len(), asked, "{reports:?}");
+        reports.retain(|path| !before.contains(path));
+        let path = reports.remove(0);
+        let report = std::fs::read_to_string(&path).expect("the report");
+        if report.contains("generation: status=failed") {
+            break (path, report);
+        }
+        assert!(Instant::now() < deadline, "no title came back:\n{report}");
+    };
     let name = path.file_name().and_then(|name| name.to_str()).unwrap();
     assert!(
         name.starts_with("xfx-trace-") && name.ends_with(".md"),
@@ -14480,7 +14504,7 @@ fn slash_trace_writes_a_private_report_and_copies_the_file_rather_than_its_text(
     );
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(path).unwrap().permissions().mode();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(
             mode & 0o077,
             0,
@@ -14493,7 +14517,6 @@ fn slash_trace_writes_a_private_report_and_copies_the_file_rather_than_its_text(
         assert_eq!(clipboard.copied_file(), None, "a file copy was tried");
     }
     assert_eq!(clipboard.copied(), None, "the report was copied as text");
-    let report = std::fs::read_to_string(path).expect("the report");
     for needle in [
         "# xfx trace\n".to_string(),
         "\n## Summary\n".to_string(),
@@ -14531,9 +14554,9 @@ fn slash_trace_writes_a_private_report_and_copies_the_file_rather_than_its_text(
     if cfg!(target_os = "macos") {
         session.wait_for("Clipboard copy failed.");
     } else {
-        session.wait_for_count("Trace saved at", 2);
+        session.wait_for_count(said, asked + 1);
     }
-    assert_eq!(clipboard.reports().len(), 2);
+    assert_eq!(clipboard.reports().len(), asked + 1);
 
     session.type_bytes(&[0x04]);
     assert_eq!(session.wait_exit().code(), Some(0));
@@ -15927,6 +15950,7 @@ F1 (T3): MARKER-HANDOFF-77 the files are evidence\n";
 
     // The next turn carries the compacted form, then the first turn's
     // message and its answer -- and still none of its reads.
+    at_rest(&session);
     session.type_bytes(b"and now\r");
     session.wait_for_answer("MARKER-NEXT");
     let after = gateway.requests().pop().expect("the next request").json();
