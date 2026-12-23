@@ -632,6 +632,10 @@ fn quarantine_sentence(hold: super::input::Hold) -> &'static str {
 /// case that proves it is a cargo test rather than a scenario.
 const PASTE_UNNUMBERED: &str = "this session has no paste numbers left; nothing was taken";
 
+/// What the status line says of a paste over a panel
+/// (`compact_menu_paste_notice`, `input_paste_runtime.zig:165` v0.0.21).
+const PASTE_OVER_A_PANEL: &str = "paste not added while a menu is open; paste again";
+
 /// The hint row's word for a recalled line whose blocks could not be renumbered.
 ///
 /// The same exhaustion seen from the other side: the summaries are still on the
@@ -13220,6 +13224,18 @@ impl Shell {
             // menus below read as nothing, as fx's do (`else => return`,
             // `app_input_runtime.zig:2259-2263@481104fd`).
             let event = folded(event);
+            // A panel hides the composer, so a paste there would be a draft
+            // nobody sees (`dropCompactMenuPaste`, `input_paste_runtime.zig`
+            // v0.0.21).
+            if matches!(event, Input::Action(Action::PasteEnd))
+                && (self.statusline_menu.is_some()
+                    || self.info_panel.is_some()
+                    || self.workspace_menu.is_some())
+            {
+                self.paste.discard();
+                self.note(notice::Notice::neutral("", PASTE_OVER_A_PANEL));
+                continue;
+            }
             // The `/statusline` picker has the focus whenever no question
             // does: everything is its, and what it does not bind it swallows
             // -- a letter, a Ctrl-C, a Ctrl-D -- as upstream's compact menus
@@ -13229,8 +13245,7 @@ impl Shell {
                 self.offer_to_statusline(event);
                 continue;
             }
-            // The read-only panel the same way -- except that a paste is no
-            // key of its, and goes on to the composer hidden behind it.
+            // The read-only panel the same way.
             if self.info_panel.is_some() && self.offer_to_info_panel(&event) {
                 continue;
             }
@@ -13834,9 +13849,9 @@ impl Shell {
             // own order: the menus that cycle a category or a scope take it,
             // and otherwise it is the permission mode
             // (`.toggle_permission_mode`, `app_input_runtime.zig:1048-1057@481104fd`).
-            // `/effort`'s menu does not bind it, there or here: the mode
-            // cycles with the menu up, and the menu stays
-            // (`p5-effort-fork-effort-backtab`).
+            // A menu that searches with the composer keeps both Tabs, whether
+            // or not it has tabs to change (`tabComposerMenu` v0.0.21).
+            Action::Tab | Action::BackTab if self.composer_searched() => {}
             Action::BackTab => self.cycle_mode(),
             // The full transcript (`input_full_transcript_runtime.zig:83-99`).
             Action::ToggleTranscript => self.open_full_transcript(),
@@ -64962,6 +64977,48 @@ mod tests {
                 assert!(!open(&skilled), "{what}: the menu stayed");
                 picture_is_back(&mut skilled, &what);
             }
+        }
+    }
+
+    #[test]
+    fn tab_and_shift_tab_stay_with_the_menu_that_searches() {
+        // `tabComposerMenu` v0.0.21: a menu with no tabs to change ignores
+        // both (`fx-p5-effort-fork-effort-backtab-40x120-backtab-esc`), so
+        // neither reaches the permission mode or the draft behind it.
+        for (command, open, searches) in LEFT_MENUS {
+            if searches != Some(true) {
+                continue;
+            }
+            let mut skilled = over_a_picture(command, open);
+            let mode = skilled.mode;
+            for key in [&b"\x1b[Z"[..], b"\t"] {
+                skilled.route_bytes(key);
+                assert_eq!(skilled.mode, mode, "{command}: {key:?}");
+                assert!(open(&skilled), "{command}: {key:?} closed it");
+                assert_eq!(skilled.editor.text(), "", "{command}: {key:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_paste_over_a_panel_is_refused_and_says_so() {
+        // `dropCompactMenuPaste` v0.0.21: a panel hides the composer, so what
+        // a paste put there would be a draft nobody saw
+        // (`fx-p5-panels-keys-40x120-paste`, `-after-ctrl-c-esc`).
+        for (command, open, searches) in LEFT_MENUS {
+            if searches.is_some() {
+                continue;
+            }
+            let mut skilled = over_a_picture(command, open);
+            pasted(&mut skilled, "pasted words");
+            assert!(open(&skilled), "{command}: the paste closed it");
+            assert_eq!(
+                noted(&mut skilled).as_deref(),
+                Some("paste not added while a menu is open; paste again"),
+                "{command}"
+            );
+            escape(&mut skilled);
+            picture_is_back(&mut skilled, command);
         }
     }
 
