@@ -229,9 +229,11 @@ pub(crate) fn of_compaction(feedback: super::compaction::Feedback) -> Option<Out
     match feedback {
         Feedback::Succeeded => Some(Outcome::Completed),
         Feedback::Cancelled => Some(Outcome::Interrupted),
-        Feedback::NotStarted | Feedback::Failed | Feedback::TooLarge | Feedback::Unconfirmed => {
-            Some(Outcome::Failed)
-        }
+        Feedback::NoCredential
+        | Feedback::NotStarted
+        | Feedback::Failed
+        | Feedback::TooLarge
+        | Feedback::Unconfirmed => Some(Outcome::Failed),
         Feedback::NoOp | Feedback::Busy => None,
     }
 }
@@ -624,6 +626,7 @@ mod tests {
             Some(Outcome::Interrupted)
         );
         for failed in [
+            Feedback::NoCredential,
             Feedback::NotStarted,
             Feedback::Failed,
             Feedback::TooLarge,
