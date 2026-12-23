@@ -684,9 +684,7 @@ class Ledger(unittest.TestCase):
             ("copy", "copy-empty", "auto · model-a                 No assistant reply to copy.", "V1-COPY"),
             ("statusline-turn", "all-on", "» statusline: saved to global settings (scope=global)", "V1-SLASH"),
             ("streaming", "mid", "  MARKER-HEAD word0", "V1-STREAM"),
-            ("toolrows", "pending", "● Preparing to read a.txt, b.txt, missing.txt", "V1-ROWS"),
-            ("toolgroup", "end", "● Edited files, ran commands, read files ✗", "V1-ROWS"),
-            ("toolgroup", "end", "  2 files changed +3 -1 · ran 2 commands · <wall> (↑5 ↓160)", "V1-ROWS"),
+            ("toolrows", "ctrlo", "● Couldn't edit b.txt: old_string not found in file. Re-read the file", "V1-CALLS"),
             ("image", "images-empty", "auto · model-a                 no pending images",
              "unowned (V1-NOTICE moved the changed settings; these answers are left)"),
             ("fulltranscript", "open", "  XXXXXXXX · model-a · <ms> · in 1,200 · out 40", "V1-CALLS"),
@@ -707,6 +705,20 @@ class Ledger(unittest.TestCase):
                 if not cause["whole_snap"]:
                     self.assertFalse(ledgermod.covering([cause], name, label, 5, "fx", "unrelated answer"))
                 self.assertEqual(ledgermod.classify(False, [(4, text, "")], name, label, approved)[0], "unresolved-defect")
+
+    def test_no_cause_excuses_a_tool_row_of_the_transcript(self):
+        """V1-ROWS built these, so a pair they differ in is a defect again."""
+        causes = ledgermod.live_causes(ledgermod.load(LEDGER, REPO))
+        for name, label, text in (
+            ("toolrows", "pending", "● Preparing to read a.txt, b.txt, missing.txt"),
+            ("toolgroup", "end", "● Edited files, ran commands, read files ✗"),
+            ("toolgroup", "end", "└ Couldn't edit b.txt · text not found"),
+            ("toolgroup", "end", "  2 files changed +3 -1 · ran 2 commands · <wall> (↑5 ↓160)"),
+            ("permissions-midturn", "first-done", "~ Running (<wall>) (↑1 ↓40)"),
+        ):
+            for side in ("fx", "xfx"):
+                with self.subTest(name=name, label=label, text=text, side=side):
+                    self.assertEqual(ledgermod.covering(causes, name, label, 5, side, text), [])
 
     def test_the_repos_ledger_loads_and_every_source_it_cites_exists(self):
         led = ledgermod.load(LEDGER, REPO)

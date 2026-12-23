@@ -287,7 +287,7 @@ async fn run_streams(
                 return refuse_without_home(stderr, "goal");
             };
             let selector = selector.unwrap_or(Selector::Last);
-            let result = local_goal(dir, &config.workspace_root, &selector, &action);
+            let result = local_goal(dir, &config.workspace_root, &selector, &action, stderr);
             let (id, goal) = match result {
                 Ok(value) => value,
                 Err(err) => return fail_command(stderr, &err),
@@ -388,6 +388,7 @@ fn local_goal(
     workspace: &Path,
     selector: &Selector,
     action: &crate::goal::Action,
+    stderr: &mut dyn Write,
 ) -> Result<(Option<String>, Option<crate::goal::Goal>), String> {
     let store = SessionStore::read_only(profile);
     if *action == crate::goal::Action::Show {
@@ -408,6 +409,9 @@ fn local_goal(
     let resumed = store
         .resume(selector, workspace)
         .map_err(|error| error.to_string())?;
+    if let Some(moved) = &resumed.moved {
+        let _ = writeln!(stderr, "xfx goal: {}", moved.sentence());
+    }
     let mut recorder = SessionRecorder::new(store, resumed.session);
     action.apply(&mut recorder)?;
     Ok((
@@ -574,6 +578,17 @@ async fn run_ask(
             return quiet(fail_turn(sink.as_mut(), message));
         }
     };
+
+    if let Some(moved) = &opened.moved {
+        writeln!(stderr, "xfx ask: {}", moved.sentence())?;
+    }
+    if opened
+        .recorder
+        .as_ref()
+        .is_some_and(|open| open.state().left_out() > 0)
+    {
+        writeln!(stderr, "xfx ask: {}", crate::session::store::NOT_ALL_READ)?;
+    }
 
     // On a terminal the answer arrives inert: the approval question is asked
     // on the same one, after it, and must not find a state the model left
@@ -928,6 +943,9 @@ struct OpenedSession {
     copies: Vec<crate::session::store::SavedCopy>,
     restored_grants: Vec<Grant>,
     restored_model: Option<String>,
+    /// The folder the session worked in, when it has gone and the session
+    /// works in this one now.
+    moved: Option<crate::session::Moved>,
 }
 
 /// Creates or resumes the session this invocation writes to.
@@ -946,6 +964,7 @@ fn open_session(
         copies: Vec::new(),
         restored_grants: Vec::new(),
         restored_model: None,
+        moved: None,
     };
     if request.no_save {
         return Ok(empty);
@@ -962,18 +981,22 @@ fn open_session(
     match &request.resume {
         Some(selector) => {
             let resumed = store.resume(selector, &config.workspace_root)?;
-            let state = resumed.session.state();
+            let mut recorder = SessionRecorder::new(store, resumed.session);
+            // Nobody is here to answer what its last turn may have asked.
+            recorder.conclude_left_turn();
+            let state = recorder.state();
             // The model the turn will be sent to.
             let model = resumed_model(config, state);
             let replay = state.history_messages(config.provider.wire(), model);
             let restored_grants = state.grants.clone();
             let restored_model = Some(model.to_string());
             Ok(OpenedSession {
-                recorder: Some(SessionRecorder::new(store, resumed.session)),
+                recorder: Some(recorder),
                 history: replay.messages,
                 copies: replay.copies,
                 restored_grants,
                 restored_model,
+                moved: resumed.moved,
             })
         }
         None => {

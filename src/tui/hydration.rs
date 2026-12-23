@@ -21,14 +21,18 @@
 //! and all, and a call that never came back has no row: upstream's history
 //! keeps only the calls with a result, and only the steps with one
 //! (`buildNormalExecutionMemory`, `execution_memory.zig:449-452`,
-//! `dupeCompletedPersistedToolCalls`). A call the turn's stop cancelled is one
-//! of those -- upstream records no result for it, xfx's log does, marked.
+//! `dupeCompletedPersistedToolCalls`). A call the turn's stop cancelled has one
+//! that says so, and its row is replayed as fx v0.0.21's is
+//! (`fx-resume-tools-40x120-resumed`).
+
+use std::collections::HashMap;
 
 use crate::agent::TurnError;
 use crate::session::{
     DurableState, HistoryTurn, LineCounts, SteerSource, TerminalReason, ToolEnding, TurnStep,
 };
 use crate::tools::question::{decode_answers, SavedAnswer, ASK_USER_QUESTION};
+use crate::tools::row::{reason, End};
 use crate::tools::{terminal, LineChanges, Outcome, Registry, Shown};
 
 /// A resumed session, ready to be written.
@@ -74,6 +78,15 @@ pub(crate) struct Hydration {
     /// ([`super::worker::Resumption::replaces_model`]): said once, under the
     /// replay, quoting neither.
     pub(crate) model_replaced: bool,
+    /// Whether older turns stay in the log, unread: said above the first one
+    /// shown ([`crate::session::store::TOO_LARGE_TO_LOAD`]).
+    pub(crate) cut: bool,
+    /// What the context meter shows until the next turn is counted
+    /// ([`DurableState::context_used`]).
+    pub(crate) context_used: Option<u64>,
+    /// That the session worked in another folder until now, said once under
+    /// the replay ([`crate::session::Moved::sentence`]).
+    pub(crate) moved: Option<String>,
     /// The number the next attached image takes: one past the highest the
     /// session's prompts already name, so `[Image #N]` never means two images
     /// in one conversation (upstream rebases a resumed session's ids the same
@@ -120,15 +133,14 @@ pub(crate) enum HydratedStep {
     /// A log written before they were recorded settles every call as done or
     /// failed.
     ///
-    /// No failure's reason: upstream's replayed row is `Failed missing.txt`
-    /// where the live one said why (`subagentFailureLabel`, the label only,
-    /// `app_session_runtime.zig:5036-5042`; capture
-    /// `fx-resume-tools-40x120-resumed`).
+    /// With the reason the live row gave, made from the result the log kept
+    /// ([`crate::tools::row::reason`]).
     ToolResult {
         id: String,
         ok: bool,
         outcome: Outcome,
         changes: Option<LineChanges>,
+        end: End,
     },
     /// An `ask_user_question` call that came back with an answered batch: its
     /// saved document decoded ([`crate::tools::question::decode_answers`]),
@@ -170,22 +182,33 @@ pub(crate) enum Ending {
     /// `session.zig:45-50`, written at `:4801-4803`), whatever the live turn's
     /// sentence was.
     Failed,
-    /// Its conclusion never reached the log: a process that died mid-turn.
+    /// Its process left it: it wrote no conclusion of its own.
     Unconcluded,
+    /// The same at a question, which is asked again under it: the turn goes
+    /// on, so nothing ends it (`interruptedTurnEnd`'s `.none`,
+    /// `app_session_runtime.zig`, `vercel-labs/fx` v0.0.21).
+    GoesOn,
 }
 
 impl Hydration {
     /// What `state` replays as.
     pub(crate) fn of(state: &DurableState, model: Option<String>) -> Self {
+        let mut turns: Vec<_> = state.loaded_turns().iter().map(turn).collect();
+        if let Some(last) = turns.last_mut().filter(|_| state.stopped_question()) {
+            last.ending = Ending::GoesOn;
+        }
         Self {
             title: state.title(),
-            turns: state.turns.iter().map(turn).collect(),
+            turns,
+            cut: state.in_log > 0,
             model,
             settings: None,
             keeps_fast_binding: true,
             provider: None,
             unauthenticated: None,
             model_replaced: false,
+            moved: None,
+            context_used: state.context_used,
             next_image: state
                 .turns
                 .iter()
@@ -199,18 +222,27 @@ impl Hydration {
 
 fn turn(turn: &HistoryTurn) -> HydratedTurn {
     let registry = Registry::builtin();
-    // The calls that came back, and with what: a result the turn's stop
-    // cancelled is not one of them.
-    let answered: Vec<&str> = turn
+    // The calls that came back, and with what: one the turn's stop ended too,
+    // whose row says that it was stopped. Not a question, which has no row to
+    // say it: the turn's own line does.
+    let answered: HashMap<&str, &str> = turn
         .steps
         .iter()
         .filter_map(|step| match step {
             TurnStep::ToolResult {
-                call_id, ending, ..
-            } if *ending != Some(ToolEnding::Cancelled) => Some(call_id.as_str()),
+                call_id,
+                tool,
+                output,
+                ending,
+                ..
+            } if *ending != Some(ToolEnding::Cancelled) || *tool != ASK_USER_QUESTION.name() => {
+                Some((call_id.as_str(), output.as_str()))
+            }
             _ => None,
         })
         .collect();
+    // What each was shown as, which its reason is made with.
+    let mut shown_as: HashMap<&str, Shown> = HashMap::new();
     let mut steps = Vec::new();
     // The starts of a step that asked a question, each held until its own
     // result. Upstream's replay writes each call of a step and then its
@@ -232,7 +264,7 @@ fn turn(turn: &HistoryTurn) -> HydratedTurn {
                 steps.append(&mut held);
                 let came_back: Vec<_> = tool_calls
                     .iter()
-                    .filter(|call| answered.contains(&call.id.as_str()))
+                    .filter(|call| answered.contains_key(call.id.as_str()))
                     .collect();
                 if !tool_calls.is_empty() && came_back.is_empty() {
                     continue;
@@ -248,30 +280,33 @@ fn turn(turn: &HistoryTurn) -> HydratedTurn {
                 // a live screen either: the turn ended on it before any row
                 // (`agent::machine`'s `ToolCallUnsupported`). A question
                 // never starts a row at all (`super::toolgroup`'s `start`).
-                let starts = came_back.into_iter().filter_map(|call| {
-                    registry
-                        .spec(&call.name)
-                        .filter(|spec| spec.name() != ASK_USER_QUESTION.name())
-                        .map(|spec| {
-                            let mut shown = spec.shown(&call.input);
+                let starts: Vec<HydratedStep> = came_back
+                    .into_iter()
+                    .filter(|call| call.name != ASK_USER_QUESTION.name())
+                    .filter_map(|call| {
+                        let output = answered.get(call.id.as_str()).copied().unwrap_or("");
+                        let shown = match registry.spec(&call.name) {
                             // A call about a running command was shown by
                             // that command's name, which only its result has.
-                            if let Some(id) = terminal::asked_about(spec, &call.input) {
-                                let named = turn.steps.iter().find_map(|step| match step {
-                                    TurnStep::ToolResult {
-                                        call_id, output, ..
-                                    } if *call_id == call.id => terminal::command_in(output),
-                                    _ => None,
-                                });
-                                let named = named.unwrap_or_else(|| terminal::unnamed(&id));
-                                shown.target = Some(named);
+                            Some(spec) => match terminal::asked_about(spec, &call.input) {
+                                Some(id) => spec.shown(&call.input).of_command(
+                                    terminal::command_in(output)
+                                        .unwrap_or_else(|| terminal::unnamed(&id)),
+                                ),
+                                None => spec.shown(&call.input),
+                            },
+                            None if call.name.starts_with("mcp_") => {
+                                crate::tools::mcp::shown_with(&call.name, output)
                             }
-                            HydratedStep::ToolStart {
-                                id: call.id.clone(),
-                                shown,
-                            }
+                            None => return None,
+                        };
+                        shown_as.insert(&call.id, shown.clone());
+                        Some(HydratedStep::ToolStart {
+                            id: call.id.clone(),
+                            shown,
                         })
-                });
+                    })
+                    .collect();
                 if asks {
                     held.extend(starts);
                 } else {
@@ -287,7 +322,8 @@ fn turn(turn: &HistoryTurn) -> HydratedTurn {
                 lines,
                 ..
             } => {
-                if *ending == Some(ToolEnding::Cancelled) {
+                // The turn's own line says that a question was cut off.
+                if !answered.contains_key(call_id.as_str()) {
                     continue;
                 }
                 if let Some(at) = held.iter().position(
@@ -317,11 +353,18 @@ fn turn(turn: &HistoryTurn) -> HydratedTurn {
                     });
                     continue;
                 }
+                let outcome = outcome(*ending);
                 steps.push(HydratedStep::ToolResult {
                     id: call_id.clone(),
                     ok: *ok,
-                    outcome: outcome(*ending),
+                    outcome,
                     changes: lines.map(changes),
+                    end: End {
+                        reason: shown_as
+                            .get(call_id.as_str())
+                            .and_then(|shown| reason(shown, *ok, outcome, output)),
+                        file: None,
+                    },
                 });
             }
             TurnStep::ToolFeedback { text, .. } => {
@@ -339,6 +382,7 @@ fn turn(turn: &HistoryTurn) -> HydratedTurn {
     // a step without a question writes it, rather than dropped.
     steps.append(&mut held);
     let ending = match &turn.outcome {
+        Some(outcome) if outcome.is_left() => Ending::Unconcluded,
         Some(crate::session::TurnConclusion::Final { .. }) => {
             let timing = turn.timing;
             let elapsed = timing
@@ -472,6 +516,7 @@ mod tests {
             provider: None,
             permission_mode: crate::config::PermissionMode::Auto,
             turns: vec![turn],
+            in_log: 0,
             grants: Vec::new(),
             total_input_tokens: 0,
             total_output_tokens: 0,
@@ -481,6 +526,8 @@ mod tests {
             goal: None,
             turn_settings: None,
             checkpoint: None,
+            context_used: None,
+            calibration: None,
         };
         let replay = Hydration::of(&state, None);
         // The card is made from the prompt as sent and the turn's images; `#9`
@@ -577,6 +624,10 @@ mod tests {
                 ok: false,
                 outcome: Outcome::Finished,
                 changes: None,
+                end: End {
+                    reason: Some("no such path: `a.txt`".to_string()),
+                    file: None,
+                },
             }
         );
         assert_eq!(
@@ -1014,10 +1065,10 @@ mod tests {
 
     /// Upstream's history keeps only the calls that came back, and only the
     /// steps with one (`execution_memory.zig:449-452`): a call the stop
-    /// cancelled has no row, and a step all of whose calls were cancelled is
-    /// not replayed, its text included.
+    /// cancelled has the row that says so, and a step none of whose calls came
+    /// back is not replayed.
     #[test]
-    fn a_call_the_stop_cancelled_and_a_step_with_nothing_back_are_not_replayed() {
+    fn a_call_the_stop_cancelled_is_replayed_and_a_step_with_nothing_back_is_not() {
         let mut turn = concluded(
             "go",
             vec![
@@ -1055,7 +1106,17 @@ mod tests {
                 HydratedStep::Feedback(text) | HydratedStep::Steer(text) => text.clone(),
             })
             .collect();
-        assert_eq!(ids, ["First.", "start r", "result r"]);
+        assert_eq!(
+            ids,
+            ["First.", "start r", "result r", "Then.", "start w", "result w"]
+        );
+        assert!(matches!(
+            replayed.steps.last(),
+            Some(HydratedStep::ToolResult {
+                outcome: Outcome::Cancelled,
+                ..
+            })
+        ));
         assert_eq!(replayed.ending, Ending::Cancelled);
     }
 

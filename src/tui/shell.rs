@@ -125,13 +125,13 @@ use super::render_request::{Reason, RenderRequest};
 use super::retry;
 use super::router::{self, CommandHandlers};
 use super::rule_confirm::RuleConfirm;
-use super::session_picker::{self, SessionAction, SessionPicker};
+use super::session_picker::{self, FolderAnswer, SessionAction, SessionPicker};
 use super::settings::{self, Setting, SettingsAction, SettingsMenu};
 use super::skills_menu::{self, Origin as SkillsOrigin, SkillsMenu};
 use super::sound::Sound;
 use super::statusline::{self, MenuAction as StatuslineAction};
-use super::theme::{DocumentRow, Mode, Palette, CANCELLED_MARK};
-use super::toolgroup::ToolGroup;
+use super::theme::{DocumentRow, Mode, Palette, Redraw, CANCELLED_MARK};
+use super::toolgroup::{Finished, Recap, ToolGroup};
 use super::trace::{Job, Traces};
 use super::transcript::{Append, Gutter, Landed, Role, Transcript};
 use super::usage_menu::{MenuAction as UsageAction, Screen as UsageScreen};
@@ -149,7 +149,7 @@ use crate::provider::model::{resolve_in_order, CatalogEntry, CatalogRetry};
 use crate::provider::ProviderId;
 use crate::session::store::title_of;
 use crate::tools::question::SavedAnswer;
-use crate::tools::{LineChanges, Outcome as CallOutcome, Shown};
+use crate::tools::{Outcome as CallOutcome, Shown};
 use crate::workspace::access::{self as workspace_access, WorkspaceAccess};
 
 /// Upstream's line for a cancelled turn, in this product's name and in
@@ -209,11 +209,16 @@ fn welcome_line_of(build: crate::BuildInfo, palette: Palette) -> String {
 /// because the command has to be one this binary answers: a bare
 /// `xfx --resume <id>` is the TUI on that session (`crate::cli`).
 pub(crate) fn resume_handoff(id: &str, bash_only: bool, palette: Palette) -> String {
+    // Plain text without colours (`exitLineStyle`, `render.zig:956-960@v0.0.21`):
+    // it goes out after the last frame, past the row every painter writes.
+    let (open, close) = if super::theme::colours_on() {
+        (palette.dim(), palette.reset())
+    } else {
+        ("", "")
+    };
     format!(
-        "{}{RESUME_LABEL}\n{}{}\n",
-        palette.dim(),
-        resume_command(id, bash_only),
-        palette.reset()
+        "{open}{RESUME_LABEL}\n{}{close}\n",
+        resume_command(id, bash_only)
     )
 }
 
@@ -284,6 +289,9 @@ const RESUME_COMMAND: &str = "xfx --resume";
 /// What a resumed session with no title of its own is called
 /// (`session_display_metadata.zig:14`).
 const UNTITLED_SESSION: &str = session_picker::UNTITLED;
+
+/// What stands under a turn whose process left it.
+const LEFT_TURN: &str = "xfx stopped before this turn finished";
 
 /// What `/resume` says while a turn is in hand, rather than opening a picker
 /// (`openSessionPickerWithScope`, `app_session_runtime.zig:2588-2595`): a
@@ -776,6 +784,7 @@ pub(crate) struct StagedDocument {
     geometry: Geometry,
     retint_debt: bool,
     collapse_debt: bool,
+    reword_debt: Vec<(Redraw, Redraw)>,
     /// What a resume's reset staged into the update moves ([`Shell::wiped`]).
     wipe: bool,
     handoff: Option<u16>,
@@ -1360,6 +1369,9 @@ pub(crate) struct Shell {
     given_back: VecDeque<HistoryEntry>,
     /// The prompt of the turn in hand, as the composer held it.
     turn_prompt: Option<HistoryEntry>,
+    /// The same, until the log has it ([`UiEvent::Recorded`]): a compaction or
+    /// a catalog the turn waits for comes first ([`Self::unrecorded_text`]).
+    unrecorded: Option<HistoryEntry>,
     /// A Super+X whose clipboard write has not answered yet: its number and
     /// the draft and selection it was made against. The text leaves the draft
     /// only once the clipboard has it, and only if the draft is still what it
@@ -1385,6 +1397,9 @@ pub(crate) struct Shell {
     /// catalog is back when it has been answered, as upstream's is
     /// (`surface_frame.zig:401`, `!modal_active`).
     help_menu: Option<HelpMenu>,
+    /// The session the picker's question was answered with a restart for
+    /// ([`Self::take_restart`]).
+    restart: Option<String>,
     /// The `/resume` picker, while it is up ([`super::session_picker`]).
     ///
     /// The fourth occupant of the band's elastic slot, and like the catalog a
@@ -1667,6 +1682,15 @@ pub(crate) struct Shell {
     trailer: Vec<Trailed>,
     /// What the summary under the turn's answer will say ([`Tally`]).
     tally: Tally,
+    /// And what it leads with: what the calls did since somebody last wrote.
+    recap: Recap,
+    /// The rows of a closed group that will say why its last call failed if
+    /// the turn makes no other ([`ToolGroup::last_word`]).
+    last_word: Vec<(Redraw, Redraw)>,
+    /// Those rows, owed to the screen now that the turn has ended. The same
+    /// rules as [`Self::retint_debt`]'s: the paint tick is the one writer,
+    /// and it is dropped wherever that one is.
+    reword_debt: Vec<(Redraw, Redraw)>,
     /// Every prompt that was sent and whose turn has not started yet, oldest
     /// first ([`WaitingPrompt`]): a prompt may wait behind another turn, and the
     /// summary counts the prompt of the turn it is under.
@@ -2150,6 +2174,14 @@ struct WaitingPrompt {
     sent: Option<HistoryEntry>,
 }
 
+impl WaitingPrompt {
+    /// Whether it was sent while a turn was in hand, so it waits for longer
+    /// than its own turn takes to begin.
+    fn waited(&self) -> bool {
+        self.shown || self.queued_at_once
+    }
+}
+
 /// [`BadgeLinks`] for these images.
 fn badge_links<'a>(images: impl IntoIterator<Item = (u32, &'a std::path::Path)>) -> BadgeLinks {
     images
@@ -2285,16 +2317,15 @@ enum Mark {
     /// under the answer's last line, which the presenter lets go of first
     /// (`fx-fast-unconfirmed-40x120-turn` v0.0.21).
     Operational(String),
+    /// The model has written a tool call that has not begun: a row as
+    /// [`Self::ToolStart`]'s, which that call will start in.
+    ToolWritten { id: String, shown: Shown },
+    /// The answer that wrote the calls that have not begun is not to be used.
+    ToolsUnwritten,
     /// A tool call started: a row in the open group, or a group of its own.
     ToolStart { id: String, shown: Shown },
     /// A tool call finished: its row settled, and the header recounted.
-    ToolResult {
-        id: String,
-        ok: bool,
-        detail: String,
-        outcome: CallOutcome,
-        changes: Option<LineChanges>,
-    },
+    ToolResult { id: String, finished: Finished },
     /// The turn is over: whatever of its group is still running was stopped
     /// with it, and the group is closed.
     TurnOver,
@@ -2822,9 +2853,11 @@ impl Shell {
             drafts: Drafts::new(None),
             given_back: VecDeque::new(),
             turn_prompt: None,
+            unrecorded: None,
             pending_cut: None,
             cuts: 0,
             help_menu: None,
+            restart: None,
             sessions: None,
             wipe: false,
             model_menu: None,
@@ -2896,6 +2929,9 @@ impl Shell {
             abandoned: Vec::new(),
             trailer: Vec::new(),
             tally: Tally::default(),
+            recap: Recap::default(),
+            last_word: Vec::new(),
+            reword_debt: Vec::new(),
             prompts: VecDeque::new(),
             steers: Vec::new(),
             session_title: None,
@@ -3289,7 +3325,7 @@ impl Shell {
         let keys = match self.slot()? {
             Slot::Catalog(_) => help_menu::key_help(cols),
             Slot::Settings(_) => settings::key_help(self.model_menu.is_some(), cols),
-            Slot::Sessions(_) => session_picker::key_help(cols),
+            Slot::Sessions(sessions) => sessions.key_help(cols),
             Slot::Models(menu) => menu.key_help(cols),
             Slot::Fork(_) => fork_menu::key_help(cols),
             Slot::Effort(_) => effort_menu::key_help(cols),
@@ -4144,7 +4180,7 @@ impl Shell {
         // holds its own prompt after this ([`Self::forked_into`]).
         self.fork_prompt_held = None;
         self.tally = Tally::default();
-        self.context_used = None;
+        self.context_used = replay.context_used;
         self.forget_session_title();
         // Past every image number the session's prompts already name, so a
         // new attachment's `[Image #N]` is never one of theirs.
@@ -4157,6 +4193,7 @@ impl Shell {
             // be erased, scrollback and all.
             self.retint_debt = false;
             self.collapse_debt = false;
+            self.reword_debt.clear();
             self.handoff = None;
             self.departing = None;
             self.wipe = true;
@@ -4208,6 +4245,13 @@ impl Shell {
             Reopened::Resumed => self.resumed(replay.title),
             Reopened::Forked { source } => self.forked(replay.title, &source),
         }
+        if replay.cut {
+            self.announce(notice::Notice::new(
+                notice::Tone::Information,
+                "session",
+                crate::session::store::TOO_LARGE_TO_LOAD,
+            ));
+        }
         for turn in replay.turns {
             stamp = self.replay_turn(turn, stamp);
         }
@@ -4231,6 +4275,9 @@ impl Shell {
         // `docs/parity.md`).
         if replay.model_replaced {
             self.announce(notice::Notice::warning("model", MODEL_NOT_RESTORED));
+        }
+        if let Some(moved) = replay.moved {
+            self.announce(notice::Notice::neutral("session", moved));
         }
         // **A resume or a fork is activity**, as upstream's is
         // (`startResumedSessionWarmup` -> `startModelCacheWarmup`,
@@ -4301,8 +4348,16 @@ impl Shell {
             .iter()
             .rposition(|step| !matches!(step, HydratedStep::Text(_)))
             .map_or(0, |last| last + 1);
+        // A stop that ended a call is said under that call's group, once.
+        let stop_said = turn.steps.iter().any(|step| {
+            matches!(step, HydratedStep::ToolResult { outcome, .. } if *outcome == CallOutcome::Cancelled)
+        });
         let links = badge_links(turn.images.iter().map(|(id, path)| (*id, path.as_path())));
         self.run_mark(Mark::Card(turn.sent.clone(), links, SkillRuns::new()));
+        let last_call = turn.steps.iter().rev().find_map(|step| match step {
+            HydratedStep::ToolStart { id, .. } => Some(id.clone()),
+            _ => None,
+        });
         let mut streamed = Estimator::default();
         for (index, step) in turn.steps.into_iter().enumerate() {
             if index == concluding {
@@ -4316,7 +4371,11 @@ impl Shell {
                 HydratedStep::ToolStart { id, shown } => {
                     self.files.edit_started(&id, &shown);
                     self.full.stamp_call(Some(committed));
+                    let last = last_call.as_ref() == Some(&id);
                     self.run_mark(Mark::ToolStart { id, shown });
+                    if last {
+                        self.group.ends_its_turn();
+                    }
                     self.full.stamp_call(None);
                 }
                 HydratedStep::ToolResult {
@@ -4324,16 +4383,18 @@ impl Shell {
                     ok,
                     outcome,
                     changes,
+                    end,
                 } => {
                     self.files
                         .edit_finished(&id, ok && outcome == CallOutcome::Finished);
-                    self.run_mark(Mark::ToolResult {
-                        id,
+                    let finished = Finished {
                         ok,
-                        detail: String::new(),
                         outcome,
                         changes,
-                    });
+                        reason: end.reason,
+                        file: end.file,
+                    };
+                    self.run_mark(Mark::ToolResult { id, finished });
                 }
                 // An answered batch: the record the panel left when it was
                 // answered ([`Self::answer`]), composed at this width, as
@@ -4378,6 +4439,7 @@ impl Shell {
             // ([`cancelled_line`]), as a block so the full transcript records
             // it as upstream's replay does, and recorded as a stopped row so a
             // theme report repaints its two greys.
+            Ending::Cancelled if stop_said => self.run_mark(Mark::EndOfLine),
             Ending::Cancelled => self.run_mark(Mark::Block(
                 vec![(cancelled_line(self.palette, true), DocumentRow::ToolStopped)],
                 self.palette.mode,
@@ -4386,9 +4448,14 @@ impl Shell {
             Ending::Failed => {
                 self.run_mark(Mark::Notice(notice::Notice::error("system", "failed")));
             }
-            // The card alone: nothing after a stop the compaction took, as
-            // nothing reached the log of a turn that never concluded.
-            Ending::CompactionCancelled | Ending::Unconcluded => self.run_mark(Mark::EndOfLine),
+            // The card alone, after a stop the compaction took and for a turn
+            // that goes on.
+            Ending::CompactionCancelled | Ending::GoesOn => self.run_mark(Mark::EndOfLine),
+            // fx's line for a turn it was itself the end of
+            // (`stopped_turn_notice`, `session.zig` v0.0.21).
+            Ending::Unconcluded => {
+                self.run_mark(Mark::Notice(notice::Notice::warning("", LEFT_TURN)));
+            }
         }
         self.full.replay(false);
         concluded
@@ -4683,7 +4750,7 @@ impl Shell {
                 self.compaction_ended_turn = false;
                 self.cancel_owed = None;
                 if !self.cancelling {
-                    self.activity.set(Work::Thinking);
+                    self.activity.set(Work::Working);
                 }
                 // The runtime takes its work in order, so a prompt numbered
                 // before this one started earlier or was dropped by a stop
@@ -4696,13 +4763,7 @@ impl Shell {
                 {
                     self.prompts.pop_front();
                 }
-                let WaitingPrompt {
-                    estimate,
-                    title,
-                    card,
-                    sent,
-                    ..
-                } = if self
+                let next = if self
                     .prompts
                     .front()
                     .is_some_and(|prompt| prompt.submission == submission)
@@ -4711,6 +4772,14 @@ impl Shell {
                 } else {
                     WaitingPrompt::default()
                 };
+                self.unrecorded.clone_from(&next.sent);
+                let WaitingPrompt {
+                    estimate,
+                    title,
+                    card,
+                    sent,
+                    ..
+                } = next;
                 self.tally.begin(Instant::now(), estimate);
                 self.turn_title = title;
                 self.turn_prompt = sent;
@@ -4774,6 +4843,7 @@ impl Shell {
             } => {
                 if !self.cancelling {
                     self.mark(Mark::Answer(Edge::Cut));
+                    self.mark(Mark::ToolsUnwritten);
                     self.retry = Some(retry::Row::Waiting(retry::Waiting {
                         cause,
                         attempt,
@@ -4786,6 +4856,7 @@ impl Shell {
             UiEvent::Restarted => {
                 if !self.cancelling {
                     self.request_over = false;
+                    self.mark(Mark::ToolsUnwritten);
                     self.mark(Mark::Answer(Edge::Restarts));
                 }
             }
@@ -4800,6 +4871,7 @@ impl Shell {
             // the card closes (`fx-interrupt-steer-40x120-steer-stream`: the
             // cut answer's words, then `┃ what are you doing`).
             UiEvent::Steered { ids } => {
+                self.mark(Mark::ToolsUnwritten);
                 let mut delivered = Vec::new();
                 self.steers.retain(|(id, _, card)| {
                     let taken = ids.contains(id);
@@ -4822,6 +4894,20 @@ impl Shell {
                 }
                 self.refit();
                 self.render.request(Reason::Footer);
+            }
+            UiEvent::Reasoning => {
+                if !self.cancelling {
+                    self.activity.set(Work::Thinking);
+                }
+            }
+            // The call's row, before it begins.
+            UiEvent::ToolWritten { call_id, shown } => {
+                if !self.cancelling {
+                    self.answering();
+                    let name = shown.presentation.running.to_string();
+                    self.activity.set(Work::Tool { name });
+                    self.mark_tool(Mark::ToolWritten { id: call_id, shown });
+                }
             }
             // A row in the transcript's tool group (`super::toolgroup`),
             // behind whatever of the answer the pacer still holds -- the call
@@ -4851,25 +4937,25 @@ impl Shell {
                 detail,
                 outcome,
                 changes,
+                file,
                 ..
             } => {
-                // The tool is over, so the model has the turn again. The
-                // clock is not restarted with it: what the row measures is the
-                // turn, and a tool call is part of one.
-                if !self.cancelling {
-                    self.activity.set(Work::Thinking);
-                }
+                // The row goes on saying `Running` until the model reasons,
+                // writes or stops: that it has the turn again is no news.
                 self.files
                     .edit_finished(&call_id, ok && outcome == CallOutcome::Finished);
-                self.mark_tool(Mark::ToolResult {
-                    id: call_id,
+                let finished = Finished {
                     ok,
-                    // Spelled and bounded as the call's row has it, by the
-                    // channel (`super::toolgroup::flattened`: fx's
-                    // `encodeTerminalSafeInline` at 256 bytes).
-                    detail,
                     outcome,
                     changes,
+                    // Spelled and bounded as the call's row has it, by the
+                    // channel (`super::toolgroup::flattened`).
+                    reason: Some(detail).filter(|reason| !reason.is_empty()),
+                    file,
+                };
+                self.mark_tool(Mark::ToolResult {
+                    id: call_id,
+                    finished,
                 });
             }
             // What the user said about a decision, once the runtime has
@@ -5129,7 +5215,9 @@ impl Shell {
 
                 self.ask_question(request);
             }
+            UiEvent::Recorded => self.unrecorded = None,
             UiEvent::TurnEnded { failure } => {
+                self.unrecorded = None;
                 self.files.end_edits();
                 // What the terminal is told the turn came to, read before the
                 // cancel is taken below: a turn the user stopped is idle, as
@@ -5464,6 +5552,7 @@ impl Shell {
         // before anything is installed ([`approval::ApprovalSurface`]).
         let surface = approval::ApprovalSurface::for_request(&request);
         let reviewable = request.diff.is_some();
+        let changes_a_file = ["write_file", "edit_file"].contains(&request.tool);
         let on_the_plane = |request: ApprovalRequest| {
             let screen = ApprovalScreen::new(request);
             screen
@@ -5541,6 +5630,7 @@ impl Shell {
             }
         }
         self.asked_id = Some(id);
+        self.review_in_group(changes_a_file);
         // The band just grew by the panel's rows, so the divider, the composer
         // and the caret are all somewhere else.
         self.refit();
@@ -5805,15 +5895,10 @@ impl Shell {
                 // With each row's kind, for a theme report's recolouring.
                 self.full.block(rows, *drawn_in);
             }
+            Mark::ToolWritten { .. } | Mark::ToolsUnwritten => {}
             Mark::Answered(answers) => self.full.answered(answers),
             Mark::ToolStart { id, shown } => self.full.tool_started(id, shown),
-            Mark::ToolResult {
-                id,
-                ok,
-                detail,
-                outcome,
-                changes,
-            } => self.full.tool_finished(id, *ok, detail, *outcome, *changes),
+            Mark::ToolResult { id, finished } => self.full.tool_finished(id, finished),
             Mark::TurnOver => self.full.turn_over(),
             Mark::Notice(_)
             | Mark::Answer(_)
@@ -7164,6 +7249,10 @@ impl Shell {
     /// Tab and Shift-Tab change the scope, and Enter asks the runtime for the
     /// marked session. Anything else is an edit of the search.
     fn offer_to_sessions(&mut self, event: &Input) -> bool {
+        if let Some((id, answer)) = self.sessions.as_ref().and_then(|open| open.answers(event)) {
+            self.answer_folder(id, answer);
+            return true;
+        }
         let Input::Action(action) = event else {
             return false;
         };
@@ -7373,11 +7462,69 @@ impl Shell {
         let Some(id) = self.sessions.as_ref().and_then(SessionPicker::selected) else {
             return;
         };
+        self.ask_for_session(id.clone(), TurnWork::Resume(id));
+    }
+
+    /// The answer to the picker's question where to open session `id`.
+    fn answer_folder(&mut self, id: String, answer: FolderAnswer) {
+        match answer {
+            FolderAnswer::Restart => {
+                self.restart = Some(id);
+                self.leave();
+            }
+            FolderAnswer::Here => self.ask_for_session(id.clone(), TurnWork::ResumeHere(id)),
+            FolderAnswer::None => {}
+        }
+    }
+
+    /// The session xfx is to start again with in the session's own folder,
+    /// once this one has given the terminal back.
+    pub(crate) fn take_restart(&mut self) -> Option<String> {
+        self.restart.take()
+    }
+
+    /// The launch's: `session`, which works in another folder, is asked about
+    /// in the picker before anything is opened.
+    pub(crate) fn ask_folder(&mut self, session: session_picker::ListedSession) {
+        let page = session_picker::page_for(self.geometry.rows);
+        self.open_sessions(SessionPicker::asking(session, page));
+    }
+
+    fn open_sessions(&mut self, picker: SessionPicker) {
+        if self.provider_work_busy() {
+            self.write_notice(&notice::Notice::neutral("session", RESUME_BUSY));
+            return;
+        }
+        if let Err(rejected) = self.work.submit(TurnWork::Sessions) {
+            self.refused(rejected);
+            return;
+        }
+        self.open_search();
+        self.sessions = Some(picker);
+        // No store to list: the picker says `Unable to load sessions.` when
+        // the runtime answers, and the transcript says why, as upstream's
+        // load failure does (`writeSessionPickerError`,
+        // `app_session_runtime.zig:2436-2447@481104fd`).
+        if self.unsaved {
+            self.write_notice(&notice::Notice::error(
+                "session",
+                format!(
+                    "unable to list saved sessions: {}",
+                    crate::session::store::NO_STORE
+                ),
+            ));
+        }
+        self.refit();
+        self.render.request(Reason::Modal);
+    }
+
+    /// Asks the runtime for session `id`, the picker waiting for its answer.
+    fn ask_for_session(&mut self, id: String, work: TurnWork) {
         // A switch, as a provider switch is: Escape can take the picker down
         // before the runtime has resumed, and a prompt typed then waits for
         // the resume before it asks about its title
         // ([`super::worker::WorkHandle::submit_switch`]).
-        match self.work.submit_switch(TurnWork::Resume(id.clone())) {
+        match self.work.submit_switch(work) {
             Ok(()) => {
                 // Another session is on its way in: a fork's prompt, held
                 // under this picker or still on its way with the fork, is the
@@ -7626,8 +7773,8 @@ impl Shell {
     /// `ctrlCComposerMenu`, `ctrlDComposerMenu`, `app_input_runtime.zig`
     /// v0.0.21).
     ///
-    /// Each closes it ([`Self::close_menus`]). `/usage`'s details and an
-    /// `/mcp` server go back to their list first, `/usage` gives a typed
+    /// Each closes it ([`Self::close_menus`]). `/usage`'s details, an
+    /// `/mcp` server and `/resume`'s question go back to their list first, `/usage` gives a typed
     /// search up to the first Ctrl-C and keeps its selection, and over a
     /// typed search Ctrl-D is the forward delete, but in `/effort`. A `$` list
     /// takes only the Escape: its word is the draft's own.
@@ -7657,6 +7804,12 @@ impl Shell {
             }
             Some(Slot::Mcp(menu)) if escape && menu.screen() != super::mcp_menu::Screen::List => {
                 self.mcp_key(super::mcp_menu::Key::Escape);
+            }
+            // The question where to open a session goes back to its list.
+            Some(Slot::Sessions(sessions)) if escape && sessions.asks_folder() => {
+                if let Some(sessions) = self.sessions.as_mut() {
+                    sessions.drop_question();
+                }
             }
             // The picked session is on its way in: the key stops that work.
             Some(Slot::Sessions(sessions)) if cancel && sessions.is_resuming() => return false,
@@ -10528,6 +10681,7 @@ impl Shell {
         // owner released on the paths somebody remembered.
         self.panel = None;
         self.alternate = None;
+        self.review_in_group(false);
         // The identity the answer is addressed to, taken in the same statement
         // the surfaces are. `debug_assert`ed rather than defaulted: [`Self::ask`]
         // installs the two together and every exit clears them together, so a
@@ -11028,17 +11182,29 @@ impl Shell {
         // ([`Self::present`]) -- before the mark's own write.
         self.record(&mark);
         match mark {
-            Mark::Card(text, links, skills) => self.write_card(&text, &links, &skills),
+            Mark::Card(text, links, skills) => {
+                self.recap = Recap::default();
+                self.write_card(&text, &links, &skills);
+            }
             Mark::Summary(line) => {
+                // What the turn did, in front of how long it took, where the
+                // row has room for all of it.
+                let recapped = format!("  {}{}", self.recap.words(), line.trim_start());
+                let fits = super::wrap::width(&recapped) <= self.geometry.cols;
+                let line = if fits { recapped } else { line };
                 self.write_document_line(&line, Role::Dim);
                 self.end_transcript_line();
             }
             // An amendment rides under an open tool group rather than
             // closing it ([`Self::trail_group`]).
-            Mark::Amendment(text) if self.group.drawn() => {
-                self.trail_group(Trailed::Card(text));
+            Mark::Amendment(text) => {
+                self.recap = Recap::default();
+                if self.group.drawn() {
+                    self.trail_group(Trailed::Card(text));
+                } else {
+                    self.write_card(&text, &BadgeLinks::new(), &SkillRuns::new());
+                }
             }
-            Mark::Amendment(text) => self.write_card(&text, &BadgeLinks::new(), &SkillRuns::new()),
             Mark::Operational(text) => {
                 self.finish_markdown();
                 if self.answer.open && self.answer.held == 0 {
@@ -11056,20 +11222,27 @@ impl Shell {
             }
             Mark::Answer(edge) => self.answer_edge(edge),
             Mark::EndOfLine => self.finish_document_line(),
+            Mark::ToolWritten { id, shown } => {
+                self.make_room_for_a_call(&id);
+                self.group.prepare(id, shown);
+                self.redraw_group();
+            }
+            Mark::ToolsUnwritten => {
+                if self.group.drop_prepared() {
+                    self.redraw_group();
+                }
+            }
             Mark::ToolStart { id, shown } => {
+                self.make_room_for_a_call(&id);
                 self.group.start(id, shown);
                 self.redraw_group();
             }
-            Mark::ToolResult {
-                id,
-                ok,
-                detail,
-                outcome,
-                changes,
-            } => {
-                if !self.abandoned.contains(&id)
-                    && self.group.finish(&id, ok, &detail, outcome, changes)
-                {
+            Mark::ToolResult { id, finished } => {
+                if !self.abandoned.contains(&id) {
+                    let Some(shown) = self.group.finish(&id, finished.clone()) else {
+                        return;
+                    };
+                    self.recap.note(shown, finished);
                     self.redraw_group();
                 }
             }
@@ -11093,21 +11266,16 @@ impl Shell {
         self.keep_half();
         let trailer = self.trailer_rows();
         self.group.set_collapsed(self.collapse_tool_calls);
-        let Some(rows) = self.group.redraw(self.palette, &trailer) else {
+        self.group.set_cols(self.geometry.cols);
+        let Some(block) = self.group.redraw(self.palette, &trailer) else {
             return;
         };
-        // What each row is, recorded with it for a theme report: the group's
-        // own rows by the group, and the lines written under it plain. The
-        // group's header and call rows go with their drawings in both modes,
-        // which a report puts back on them -- as upstream projects the group
-        // again in the new theme -- rather than recolouring them.
-        let mut kinds = self.group.kinds();
-        kinds.resize(rows.len(), DocumentRow::Plain);
-        let mut redraws = self.group.redraws(self.palette, &rows);
-        redraws.resize(rows.len(), None);
+        // What each row is goes with it, for a theme report: the group's
+        // header and call rows with their drawings in both modes, which a
+        // report puts back on them rather than recolouring them.
         if self
             .transcript
-            .queue_block(rows, kinds, redraws, self.palette.mode)
+            .queue_block(block.rows, block.kinds, block.redraws, self.palette.mode)
         {
             self.owed();
         }
@@ -11128,9 +11296,19 @@ impl Shell {
     /// left it, and is drawn again -- under whatever closed it -- when its
     /// result arrives ([`ToolGroup::unsettled`]).
     fn close_group(&mut self) -> bool {
+        self.close_group_as(false)
+    }
+
+    /// [`Self::close_group`]. `turn_over`: the turn ended on the group's last
+    /// call, so its row says why that failed.
+    fn close_group_as(&mut self, turn_over: bool) -> bool {
         if !self.group.drawn() {
             return false;
         }
+        // The rows as they stay: no call joins them now.
+        self.group.close(turn_over);
+        self.redraw_group();
+        self.last_word = self.group.last_word(self.palette);
         self.group = std::mem::take(&mut self.group).unsettled();
         // What was written under it went with the block, which keeps it.
         self.trailer.clear();
@@ -11157,14 +11335,20 @@ impl Shell {
     /// `▪ Cancelled …` line is now in the document.
     fn settle_group(&mut self) -> bool {
         self.full.settle();
+        // What the model had written of a turn nobody stopped never began,
+        // and nothing cancelled it.
+        if !self.cancelling && self.group.drop_prepared() {
+            self.redraw_group();
+        }
         let stopped = self.group.cancel_running();
         let any = !stopped.is_empty();
         if any {
             self.redraw_group();
         }
         self.abandoned.extend(stopped);
-        self.close_group();
+        self.close_group_as(true);
         self.group = ToolGroup::default();
+        self.reword_debt = std::mem::take(&mut self.last_word);
         any
     }
 
@@ -11252,21 +11436,39 @@ impl Shell {
         }
     }
 
+    /// Closes the group call `id` does not go in: one with a line written
+    /// under it, which the call came after.
+    fn make_room_for_a_call(&mut self, id: &str) {
+        self.last_word.clear();
+        if !self.trailer.is_empty() && !self.group.holds(id) {
+            self.close_group();
+        }
+    }
+
+    /// Tells the open group whether the review of a file change is up, which
+    /// says what the change is in its row's place.
+    fn review_in_group(&mut self, reviewing: bool) {
+        self.group.set_reviewing(reviewing);
+        if self.group.drawn() {
+            self.redraw_group();
+        }
+    }
+
     /// Puts one of xfx's own lines under the open tool group, as the group's
     /// last rows rather than as rows after it.
     ///
-    /// **One group per turn, broken by text and by nothing else**: upstream
-    /// gives every call of a turn's active group one presentation id
-    /// (`tool_presentation.zig:667-708`) and draws them all at the group's
-    /// anchor (`tool_group_projection.zig:1294-1319`), so a line written while
-    /// the group is open -- what the user said at an approval, a notice, the
-    /// interrupt's sentence -- lands under the group while the group's later
-    /// calls are still added above it (`fx-approvals-40x120-cmd2`: the fourth
-    /// call is counted and drawn over `┃ use capitals`). The document here is
-    /// append-only past its open block, so the line is made part of the block:
+    /// A line written while the group is open -- what the user said at an
+    /// approval, a notice, the interrupt's sentence -- lands under it, and the
+    /// calls after it start a group of their own under the line
+    /// ([`Self::make_room_for_a_call`]), as in fx v0.0.21. A call that was
+    /// already in the group still settles its row above the line, and the
+    /// document here is append-only past its open block, so the line is made
+    /// part of the block:
     /// laid out exactly as it would have been written ([`Self::trailer_rows`])
     /// and rewritten with the block until it closes.
     fn trail_group(&mut self, line: Trailed) {
+        // The next call starts a group of its own, under the line.
+        self.group.close(false);
         self.trailer.push(line);
         self.redraw_group();
     }
@@ -13027,7 +13229,12 @@ impl Shell {
     /// still owed ([`Self::handoff`]) is the same: the rows are on their way
     /// into scrollback, which is never recoloured.
     fn retint(&mut self, mode: Mode) {
-        if self.theme_locked || self.palette.mode == mode {
+        if self.theme_locked {
+            return;
+        }
+        // The terminal's own word, even when it says what was only assumed.
+        crate::process::terminal_background(mode == Mode::Light);
+        if self.palette.mode == mode {
             return;
         }
         self.palette.mode = mode;
@@ -13078,6 +13285,16 @@ impl Shell {
         u16::try_from(self.transcript.open_rows()).unwrap_or(u16::MAX)
     }
 
+    /// The rows the turn's end gives more to say ([`Self::reword_debt`]), each
+    /// as it is and as it will be.
+    pub(crate) fn owes_reword(&self) -> &[(Redraw, Redraw)] {
+        &self.reword_debt
+    }
+
+    pub(crate) fn reworded(&mut self) {
+        self.reword_debt.clear();
+    }
+
     /// Records a collapse that landed, or that had nothing knowable to do:
     /// the document is `rows` shorter, and the band floats up under it.
     pub(crate) fn document_collapsed(&mut self, rows: u16) {
@@ -13108,6 +13325,7 @@ impl Shell {
         self.render.request(Reason::ExternalDamage);
         self.retint_debt = false;
         self.collapse_debt = false;
+        self.reword_debt.clear();
         self.damage_untold = true;
     }
 
@@ -14338,7 +14556,10 @@ impl Shell {
             // The waiting prompt's rows go with it.
             self.refit();
         }
-        let written = written || (self.group.running_command() && self.settle_group());
+        // And a call the model had written, when none runs: nothing begins now.
+        let stops =
+            self.group.running_command() || (!self.group.running() && self.group.prepares());
+        let written = written || (stops && self.settle_group());
         if !written && self.group.running() {
             self.cancel_owed = Some(waiting);
             return;
@@ -15426,6 +15647,14 @@ fn kept_text(text: &str, entities: &Entities) -> String {
     out
 }
 
+/// One number for `value`: two looks at it that differ are told apart.
+fn hash_of(value: &impl std::hash::Hash) -> u64 {
+    use std::hash::{DefaultHasher, Hasher};
+    let mut hasher = DefaultHasher::new();
+    value.hash(&mut hasher);
+    hasher.finish()
+}
+
 /// Whether the line gives a goal its task, which goes out as a prompt -- or
 /// would, were it not one that is refused.
 fn starts_goal(submitted: &Submitted) -> bool {
@@ -15622,34 +15851,8 @@ impl CommandHandlers for Shell {
     /// -- a `/model` being answered, a catalog loading -- is no response; the
     /// picker's listing simply runs after it.
     fn resume(&mut self) {
-        if self.provider_work_busy() {
-            self.write_notice(&notice::Notice::neutral("session", RESUME_BUSY));
-            return;
-        }
-        if let Err(rejected) = self.work.submit(TurnWork::Sessions) {
-            self.refused(rejected);
-            return;
-        }
-        self.open_search();
-        self.sessions = Some(SessionPicker::open(
-            "",
-            session_picker::page_for(self.geometry.rows),
-        ));
-        // No store to list: the picker says `Unable to load sessions.` when
-        // the runtime answers, and the transcript says why, as upstream's
-        // load failure does (`writeSessionPickerError`,
-        // `app_session_runtime.zig:2436-2447@481104fd`).
-        if self.unsaved {
-            self.write_notice(&notice::Notice::error(
-                "session",
-                format!(
-                    "unable to list saved sessions: {}",
-                    crate::session::store::NO_STORE
-                ),
-            ));
-        }
-        self.refit();
-        self.render.request(Reason::Modal);
+        let page = session_picker::page_for(self.geometry.rows);
+        self.open_sessions(SessionPicker::open("", page));
     }
 
     /// `/fork` (`commandForkSession` -> `openForkMenu`, `vercel-labs/fx@481104fd
@@ -17230,6 +17433,7 @@ impl Shell {
         // title nothing: none of them belongs to the session that starts now.
         // Nor will a steer sent into that turn.
         self.prompts.clear();
+        self.unrecorded = None;
         self.work.drop_steers();
         self.steers.clear();
         // A `/fork` about the conversation being dropped: its menu, the
@@ -17331,6 +17535,8 @@ impl Shell {
             UiEvent::TurnStarted { .. }
             | UiEvent::Delta(_)
             | UiEvent::Operational(_)
+            | UiEvent::Reasoning
+            | UiEvent::ToolWritten { .. }
             | UiEvent::ToolStart { .. }
             | UiEvent::ToolResult { .. }
             | UiEvent::ToolDetail { .. }
@@ -17339,6 +17545,7 @@ impl Shell {
             | UiEvent::Notice(_)
             | UiEvent::Retrying { .. }
             | UiEvent::Restarted
+            | UiEvent::Recorded
             | UiEvent::NotSent { .. }
             | UiEvent::Steered { .. }
             | UiEvent::CutShort
@@ -17617,6 +17824,7 @@ impl Shell {
             geometry: self.geometry,
             retint_debt: self.retint_debt,
             collapse_debt: self.collapse_debt,
+            reword_debt: self.reword_debt.clone(),
             wipe: self.wipe,
             handoff: self.handoff,
             tail_unknown: self.tail_unknown,
@@ -17639,6 +17847,7 @@ impl Shell {
         self.geometry = staged.geometry;
         self.retint_debt = staged.retint_debt;
         self.collapse_debt = staged.collapse_debt;
+        self.reword_debt = staged.reword_debt;
         self.wipe = staged.wipe;
         self.handoff = staged.handoff;
         self.tail_unknown = staged.tail_unknown;
@@ -17937,6 +18146,30 @@ impl Shell {
         }
     }
 
+    /// The prompts that were sent and are not in the log yet, oldest first:
+    /// the one whose turn has just begun, those sent into the running turn
+    /// that it has not taken, and those that wait behind it. A crash would
+    /// take them, so the draft holds them until the log does, and a session
+    /// opened again has them in its composer (`input_accepted`,
+    /// `src/core/session/session_adapter.zig`, `vercel-labs/fx` v0.0.21, which
+    /// keeps them in its log). `last` is the exit's: the turn it stops writes
+    /// its own prompt down.
+    fn unrecorded_text(&self, last: bool) -> String {
+        let kept =
+            |entry: &HistoryEntry| kept_text(entry.text(), &Entities::recalled(entry.entities()));
+        let waiting = self
+            .waiting_prompts()
+            .filter(|prompt| prompt.waited())
+            .filter_map(|prompt| prompt.sent.as_ref());
+        self.unrecorded
+            .iter()
+            .filter(|_| !last)
+            .map(kept)
+            .chain(self.steers.iter().map(|(_, prompt, _)| prompt.clone()))
+            .chain(waiting.map(kept))
+            .fold(String::new(), |held, next| crate::draft::join(&held, &next))
+    }
+
     /// Hands the unsent text to the thread that keeps it, when it is due, and
     /// says whether it did. `last` is the exit's.
     fn hand_draft(&mut self, now: Instant, last: bool) -> bool {
@@ -17948,14 +18181,23 @@ impl Shell {
             .then(|| self.work.saved_session())
             .flatten();
         let (holder, text) = self.own_draft();
+        // By their numbers, so a pasted prompt is not read once a tick.
+        let begun = self.unrecorded.is_some() && !last;
+        let steers: Vec<u64> = self.steers.iter().map(|(id, _, _)| *id).collect();
+        let waiting: Vec<usize> = self
+            .waiting_prompts()
+            .filter(|prompt| prompt.waited())
+            .map(|prompt| prompt.submission)
+            .collect();
         let look = Look {
             holder,
             revision: self.draft_revision,
-            empty: text.is_empty(),
+            sent: hash_of(&(begun, &steers, &waiting)),
+            empty: text.is_empty() && !begun && steers.is_empty() && waiting.is_empty(),
         };
         let due = self.drafts.due(session.as_ref(), look, now, last);
         if due {
-            let text = self.own_draft_kept();
+            let text = crate::draft::join(&self.unrecorded_text(last), &self.own_draft_kept());
             self.drafts.hand(session.as_ref(), text);
         }
         due
@@ -18422,6 +18664,7 @@ impl Shell {
         // which is where the band is told.
         self.retint_debt = false;
         self.collapse_debt = false;
+        self.reword_debt.clear();
         self.damage_untold = true;
         Resize::Repaint(geometry)
     }
@@ -19469,6 +19712,8 @@ mod tests {
             finished
                 .recv_timeout(Duration::from_secs(60))
                 .expect("the reload did not finish within a minute");
+            // One asked for while another still ran is that one's next pass.
+            self.runtime.wait_reloaded(Duration::from_secs(60));
         }
 
         /// Every row the shell has written into the transcript since the
@@ -23387,7 +23632,7 @@ mod tests {
             usize::from(geometry.band_rows()),
             "the band's rows and its geometry disagree: {rows:?}"
         );
-        assert!(rows[0].contains("Thinking"), "{rows:?}");
+        assert!(rows[0].contains("Working"), "{rows:?}");
         // The clock is the turn's own, from the settle that first measured it,
         // so this is two seconds exactly however long the rest of the test
         // takes.
@@ -23400,7 +23645,7 @@ mod tests {
         // rather than of the row's first cell, which is a bare blank while the
         // marker is dark.
         assert!(
-            rows[0].contains("\u{1b}[38;5;252m Thinking (2s)"),
+            rows[0].contains("\u{1b}[38;5;252m Working (2s)"),
             "the activity row is not painted in the dark palette's literal \
              foreground: {rows:?}"
         );
@@ -23432,11 +23677,11 @@ mod tests {
 
         let rows = shell.band_rows();
         assert!(
-            rows[0].contains("Thinking") && rows[0].contains("(2s)"),
+            rows[0].contains("Working") && rows[0].contains("(2s)"),
             "{rows:?}"
         );
         assert!(
-            rows[0].contains("\u{1b}[38;5;238m Thinking (2s)"),
+            rows[0].contains("\u{1b}[38;5;238m Working (2s)"),
             "the activity row is not painted in the light palette's literal \
              foreground: {rows:?}"
         );
@@ -23671,7 +23916,9 @@ mod tests {
         // A turn that has gone quiet because a tool is taking a minute looks
         // exactly like a turn that has gone quiet, unless the band says which:
         // `Running` while the tool runs (`activity_status.zig:105-111`); which
-        // tool it is, the tool group's `└ Running ...` row says.
+        // tool it is, the tool group's own row says. It goes on saying it once
+        // the tool is over: that the model has the turn again is no news until
+        // it reasons, writes or calls another.
         let mut shell = shell(24, 80);
         let started = turn_running(&mut shell, b"ask something\r");
 
@@ -23688,8 +23935,11 @@ mod tests {
         shell.apply(tool_result("1", "read_file", true, ""));
         shell.settle_band(started + Duration::from_millis(100));
         let rows = shell.band_rows();
+        assert!(rows[0].contains("Running"), "{rows:?}");
+        shell.apply(UiEvent::Reasoning);
+        shell.settle_band(started + Duration::from_millis(150));
+        let rows = shell.band_rows();
         assert!(rows[0].contains("Thinking"), "{rows:?}");
-        assert!(!rows[0].contains("Running"), "{rows:?}");
         // The tool was part of the turn, so the turn's clock ran through it.
         shell.settle_band(started + Duration::from_secs(4));
         assert!(
@@ -23713,7 +23963,7 @@ mod tests {
         assert_eq!(shell.geometry.activity, working.activity);
         assert_eq!(shell.geometry.content_bottom, working.content_bottom);
         shell.settle_band(started + Duration::from_millis(50));
-        assert!(shell.band_rows()[0].contains("Thinking"));
+        assert!(shell.band_rows()[0].contains("Working"));
     }
 
     #[test]
@@ -23914,6 +24164,7 @@ mod tests {
             detail: detail.to_string(),
             outcome,
             changes: None,
+            file: None,
         }
     }
 
@@ -34108,13 +34359,7 @@ mod tests {
         shell.apply(UiEvent::Notice(notice::Notice::neutral("tool", "said")));
         assert_eq!(
             shell.written(),
-            [
-                "\u{25cf} 1 tool call \u{b7} 1 read",
-                "\u{2514} Read a.txt",
-                "",
-                "» tool: said",
-                "",
-            ]
+            ["\u{25cf} Read a.txt", "", "» tool: said", "",]
         );
     }
 
@@ -34635,6 +34880,9 @@ mod tests {
             provider: None,
             unauthenticated: None,
             model_replaced: false,
+            moved: None,
+            cut: false,
+            context_used: None,
             next_image: 1,
         }
     }
@@ -34956,6 +35204,7 @@ mod tests {
             provider: None,
             permission_mode: PermissionMode::Ask,
             turns,
+            in_log: 0,
             grants: Vec::new(),
             total_input_tokens: 0,
             total_output_tokens: 0,
@@ -34964,6 +35213,8 @@ mod tests {
             renamed: None,
             goal: None,
             checkpoint: None,
+            context_used: None,
+            calibration: None,
             turn_settings: None,
         };
         Hydration::of(&state, None)
@@ -35006,9 +35257,9 @@ mod tests {
     #[test]
     fn an_amendment_is_the_same_card_live_and_resumed_and_a_prompt_in_the_full_transcript() {
         // Upstream writes it as a user prompt card (`write_user_prompt`,
-        // `app_worker_runtime.zig:1020-1026`) under the open group, which
-        // keeps growing above it (`fx-approvals-40x120-cmd2-ask`); a resumed
-        // session draws it where the log keeps it, as the live one did.
+        // `app_worker_runtime.zig:1020-1026`), which closes the group: the
+        // next call starts one of its own under it. A resumed session draws it
+        // where the log keeps it, as the live one did.
         let echo = |command: &str| serde_json::json!({"action": "exec", "command": command});
         let mut live = shell(40, 120);
         live.route_bytes(b"run them\r");
@@ -35048,16 +35299,16 @@ mod tests {
             [
                 "\u{2503} run them",
                 "",
-                "\u{25cf} 2 tool calls \u{b7} 2 commands",
-                "\u{251c} Ran echo hi",
-                "\u{2514} Ran echo again",
+                "\u{25cf} Ran echo hi \u{2713}",
                 "",
                 "\u{2503} use capitals",
+                "",
+                "\u{25cf} Ran echo again \u{2713}",
                 "",
             ]
         );
         // The card's row is the one a submitted prompt is drawn with.
-        assert_eq!(live_rows[6], card_row("use capitals"));
+        assert_eq!(live_rows[4], card_row("use capitals"));
 
         let shown = |command: &str| {
             crate::tools::Registry::builtin()
@@ -35081,6 +35332,7 @@ mod tests {
                             ok: true,
                             outcome: CallOutcome::Exited(0),
                             changes: None,
+                            end: Default::default(),
                         },
                         HydratedStep::Feedback("use capitals".to_string()),
                         HydratedStep::ToolStart {
@@ -35092,6 +35344,7 @@ mod tests {
                             ok: true,
                             outcome: CallOutcome::Exited(0),
                             changes: None,
+                            end: Default::default(),
                         },
                         HydratedStep::Text("Done.".to_string()),
                     ],
@@ -35169,6 +35422,7 @@ mod tests {
                     ok: true,
                     outcome: CallOutcome::Finished,
                     changes: None,
+                    end: Default::default(),
                 },
                 HydratedStep::Text("Done.".to_string()),
             ],
@@ -35268,10 +35522,8 @@ mod tests {
             ),
             ("r", "read_file", serde_json::json!({"path": "gone.txt"})),
         ];
-        // Live: each outcome form a row can take. The failure's reason is
-        // left out here because upstream's replay leaves it out
-        // (`Failed missing.txt`, capture `fx-resume-tools-40x120-resumed`),
-        // so the live group to hold the replay to is the one without it.
+        // Live: each outcome form a row can take, and why the last failed,
+        // which the turn ended on.
         let mut live = shell(40, 120);
         live.route_bytes(b"fix\r");
         let _ = live.picks_up();
@@ -35281,7 +35533,7 @@ mod tests {
             (
                 true,
                 CallOutcome::Finished,
-                Some(LineChanges {
+                Some(crate::tools::LineChanges {
                     added: 1,
                     removed: 1,
                 }),
@@ -35297,15 +35549,29 @@ mod tests {
                 call_id: id.to_string(),
                 tool: tool.to_string(),
                 ok,
-                detail: String::new(),
+                detail: match *id {
+                    "r" => "no such path: `gone.txt`".to_string(),
+                    _ => String::new(),
+                },
                 outcome,
                 changes,
+                file: None,
             });
         }
         live.apply(UiEvent::Delta("Done.".to_string()));
         live.apply(UiEvent::TurnEnded { failure: None });
         live.shell.flush_paced();
-        let live_rows = live.painted_document();
+        // The live rows were written before the turn was known to end on the
+        // failure, which the screen is told apart from them.
+        let mut live_rows = live.painted_document();
+        assert!(!live.owes_reword().is_empty(), "the failed read's reason");
+        for (from, to) in live.owes_reword() {
+            let row = live_rows
+                .iter_mut()
+                .find(|row| row.as_str() == from.drawn(Mode::Dark))
+                .expect("a row of the group");
+            *row = to.drawn(Mode::Dark).to_string();
+        }
 
         // Replayed: the same turn as the log keeps it.
         let mut steps = vec![TurnStep::Assistant {
@@ -35366,12 +35632,12 @@ mod tests {
         assert_eq!(
             words[6..12],
             [
-                "\u{25cf} 5 tool calls \u{b7} 2 edit \u{b7} 1 read \u{b7} 1 write \u{b7} 1 command \u{b7} 2 failed \u{b7} 1 denied",
-                "\u{251c} Edited a.txt +1 / -1",
-                "\u{251c} Denied file",
+                "\u{25cf} Edited files, ran a command \u{2717} \u{b7} 1 denied",
+                "\u{251c} Edited a.txt +1/-1",
+                "\u{251c} Denied c.txt",
                 "\u{251c} Exited 3 exit 3",
                 "\u{251c} No changes to b.txt; it already contains the requested content",
-                "\u{2514} Failed gone.txt",
+                "\u{2514} Couldn't read gone.txt \u{b7} no such path: `gone.txt`",
             ],
             "{words:?}"
         );
@@ -35677,16 +35943,14 @@ mod tests {
             .position(|row| row == "┃ ask mixed")
             .expect("the card");
         assert_eq!(
-            rows[card + 1..].iter().take(8).collect::<Vec<_>>(),
+            rows[card + 1..].iter().take(6).collect::<Vec<_>>(),
             [
                 "",
-                "● 1 tool call · 1 read · 1 failed",
-                "└ Failed gone.txt",
+                "● Couldn't read gone.txt",
                 "",
                 "● Asked",
                 "",
-                "● 1 tool call · 1 read · 1 failed",
-                "└ Failed lost.txt",
+                "● Couldn't read lost.txt · Path not found: lost.txt",
             ],
             "{rows:#?}"
         );
@@ -35768,9 +36032,9 @@ mod tests {
                 &["r1", "r2", "q"][..],
                 &[
                     "",
-                    "● 2 tool calls · 2 read · 2 failed",
-                    "├ Failed r1.txt",
-                    "└ Failed r2.txt",
+                    "● 2 calls failed",
+                    "├ Couldn't read r1.txt",
+                    "└ Couldn't read r2.txt · Path not found: r2.txt",
                     "",
                     "● Asked",
                 ][..],
@@ -35781,8 +36045,7 @@ mod tests {
                     "",
                     "● Asked",
                     "",
-                    "● 1 tool call · 1 read · 1 failed",
-                    "└ Failed r1.txt",
+                    "● Couldn't read r1.txt · Path not found: r1.txt",
                 ][..],
             ),
         ] {
@@ -35958,8 +36221,12 @@ mod tests {
         let painted = resumed.painted_document().join("\n");
         resumed.route_bytes(b"\x0f");
         let full = resumed.screen_rows().join("\n");
-        let spelled = r"printf 'A\u{202e}B\u{2066}C\u{061c}D\x1b[2JE F\x09G\u{009b}H'";
-        for (surface, bytes) in [("document", &painted), ("full transcript", &full)] {
+        // The document names the command's one step, and Ctrl-O all of it.
+        let whole = r"printf 'A\u{202e}B\u{2066}C\u{061c}D\x1b[2JE F\x09G\u{009b}H'";
+        for (surface, bytes, spelled) in [
+            ("document", &painted, "Ran printf"),
+            ("full transcript", &full, whole),
+        ] {
             // Every colour off, whoever painted it (the shell highlighter's
             // too): what is left is the row's text.
             let mut plain = String::new();
@@ -36025,7 +36292,7 @@ mod tests {
         resumed.hydrate(bridge::inert_hydration(state), false);
         resumed.route_bytes(b"\x0f");
         let rows = uncoloured_rows(&resumed.screen_rows());
-        let heading = format!("\u{2514} Ran {}\\u{{202e}}z", "a".repeat(116));
+        let heading = format!("\u{25cf} Ran {}\\u{{202e}}z", "a".repeat(116));
         assert!(rows.contains(&heading), "{rows:#?}");
         assert!(
             rows.iter().any(|row| row == "\u{2502}  cwd: a\\"),
@@ -36040,9 +36307,10 @@ mod tests {
         // the first and an escape at the second: the channel flattens and
         // spells it (`encodeTerminalSafeInline`, `text_utils.zig:397-417
         // @481104fd`), and the document's row and Ctrl-O's heading carry the
-        // same text. A resumed failure has no reason, as fx's replay has none
-        // (`app_session_runtime.zig:4296-4312@481104fd`; capture
-        // `fx-resume-tools-40x120-resumed`, `Failed missing.txt`).
+        // same text. What crosses it in a turn is what the result says in one
+        // line (`tools::row::reason`), and a resumed failure's row says that
+        // too; its line on Ctrl-O does not, with the whole result under it
+        // (`fx-resume-tools-40x120-ctrl-o`).
         let reason = format!(
             "Path not found: {}\t \r\n{}\u{1b}[2J{}\u{202e}{}",
             "a".repeat(100),
@@ -36057,7 +36325,8 @@ mod tests {
             "c".repeat(29)
         );
         assert_eq!(spelled.len(), 256);
-        let row = format!("\u{2514} Failed gone.txt: {spelled}");
+        let row = format!("\u{25cf} Couldn't read gone.txt \u{b7} {spelled}");
+        let heading = format!("\u{25cf} Couldn't read gone.txt: {spelled}");
         let mut live = shell(40, 300);
         live.route_bytes(b"read\r");
         let _ = live.picks_up();
@@ -36073,17 +36342,17 @@ mod tests {
                 detail: reason.clone(),
                 outcome: CallOutcome::Finished,
                 changes: None,
+                file: None,
             }
             .made_inert(),
         );
-        live.apply(UiEvent::Delta("Done.".to_string()));
         live.apply(UiEvent::TurnEnded { failure: None });
         live.shell.flush_paced();
         let document = uncoloured_rows(&live.painted_document());
         assert!(document.contains(&row), "{document:#?}");
         live.route_bytes(b"\x0f");
         let full = uncoloured_rows(&live.screen_rows());
-        assert!(full.contains(&row), "{full:#?}");
+        assert!(full.contains(&heading), "{full:#?}");
         // At 120 columns the document's row is cut at the edge; it is the
         // same row.
         let mut narrow = shell(40, 120);
@@ -36101,6 +36370,7 @@ mod tests {
                 detail: reason.clone(),
                 outcome: CallOutcome::Finished,
                 changes: None,
+                file: None,
             }
             .made_inert(),
         );
@@ -36120,13 +36390,20 @@ mod tests {
         }
 
         use crate::session::{RecordedToolCall, TurnConclusion, TurnStep};
+        let gone = serde_json::json!({"path": "gone.txt"});
+        let said_live = crate::tools::row::reason(
+            &crate::tools::read::READ_FILE.shown(&gone),
+            false,
+            CallOutcome::Finished,
+            &reason,
+        );
         let steps = vec![
             TurnStep::Assistant {
                 text: String::new(),
                 tool_calls: vec![RecordedToolCall {
                     id: "r".to_string(),
                     name: "read_file".to_string(),
-                    input: serde_json::json!({"path": "gone.txt"}),
+                    input: gone,
                 }],
                 raw_content: Vec::new(),
                 responses_state: Vec::new(),
@@ -36152,17 +36429,18 @@ mod tests {
                 steps: 1,
             },
         )]);
+        let in_one_line = format!("Path not found: {}", "a".repeat(100));
+        assert_eq!(said_live.as_deref(), Some(in_one_line.as_str()));
         let mut resumed = shell(40, 300);
         resumed.hydrate(bridge::inert_hydration(state), false);
         let document = uncoloured_rows(&resumed.painted_document());
-        assert!(
-            document.iter().any(|row| row == "\u{2514} Failed gone.txt"),
-            "{document:#?}"
-        );
+        let row = format!("\u{25cf} Couldn't read gone.txt \u{b7} {in_one_line}");
+        assert!(document.contains(&row), "{document:#?}");
         resumed.route_bytes(b"\x0f");
         let full = uncoloured_rows(&resumed.screen_rows());
         assert!(
-            full.iter().any(|row| row == "\u{2514} Failed gone.txt"),
+            full.iter()
+                .any(|row| row == "\u{25cf} Couldn't read gone.txt"),
             "{full:#?}"
         );
     }
@@ -36180,8 +36458,8 @@ mod tests {
         // them, white space made one space), inline and on Ctrl-O. A reason
         // that is white space alone is no reason, as fx's is none
         // (`failureStatusDetail`, `src/core/agent/runtime/
-        // tool_presentation.zig:1490-1493@481104fd`, and `:1283`): `Failed
-        // mcp_web_echo`, no `: `.
+        // tool_presentation.zig:1490-1493@481104fd`, and `:1283`): no
+        // ` · ` and no `: `.
         fn one_pass(reason: &str) -> String {
             let words: Vec<&str> = reason
                 .split([' ', '\t', '\n', '\r', '\x0b', '\x0c'])
@@ -36210,10 +36488,10 @@ mod tests {
                     detail: reason.to_string(),
                     outcome: CallOutcome::Finished,
                     changes: None,
+                    file: None,
                 }
                 .made_inert(),
             );
-            live.apply(UiEvent::Delta("Done.".to_string()));
             live.apply(UiEvent::TurnEnded { failure: None });
             live.shell.flush_paced();
             let document = uncoloured_rows(&live.painted_document());
@@ -36233,20 +36511,19 @@ mod tests {
         let spelled = one_pass(&reason);
         assert!(spelled.ends_with("\\x1b..."), "{spelled}");
         assert!(spelled.len() <= crate::mcp::TERMINAL_SAFE_MAX_BYTES);
-        let row = format!("\u{2514} Failed mcp_web_echo: {spelled}");
+        let row = format!("\u{25cf} Couldn't use Web to echo \u{b7} {spelled}");
+        let heading = format!("\u{25cf} Couldn't use Web to echo: {spelled}");
         let (document, full) = failed_mcp_rows(&reason);
         assert!(document.contains(&row), "{row}\n{document:#?}");
-        assert!(full.contains(&row), "{row}\n{full:#?}");
+        assert!(full.contains(&heading), "{heading}\n{full:#?}");
         for blank in ["   ", " \t\r\n ", "\u{b}\u{c}"] {
             let (document, full) = failed_mcp_rows(blank);
             for rows in [&document, &full] {
                 assert!(
-                    rows.iter().any(|row| row == "\u{2514} Failed mcp_web_echo"),
+                    rows.iter()
+                        .any(|row| row == "\u{25cf} Couldn't use Web to echo"),
                     "{blank:?}: {rows:#?}"
                 );
-                assert!(!rows
-                    .iter()
-                    .any(|row| row.starts_with("\u{2514} Failed mcp_web_echo:")));
             }
         }
     }
@@ -36260,7 +36537,7 @@ mod tests {
                 tool_calls: vec![RecordedToolCall {
                     id: "w".to_string(),
                     name: "write_file".to_string(),
-                    input: serde_json::json!({"path": "d.txt"}),
+                    input: serde_json::json!({"path": "d.txt", "content": "d"}),
                 }],
                 raw_content: Vec::new(),
                 responses_state: Vec::new(),
@@ -36313,7 +36590,9 @@ mod tests {
             [
                 "\u{2503} and once more",
                 "",
-                "\u{25aa} Cancelled \u{b7} What can xfx do differently?",
+                "\u{25cf} Cancelled d.txt",
+                "",
+                "\u{25aa} Cancelled d.txt \u{b7} What can xfx do differently?",
                 "",
                 "\u{2503} and then",
                 "",
@@ -36333,15 +36612,17 @@ mod tests {
             .nth(1)
             .expect("the prompt is recorded");
         assert!(!held.contains("Cancelled"), "{full}");
-        // The mark in the warning colour and closed before the space, the
-        // word in the hint colour (`lifecycleTerminalLine`, unmarked).
+        // The mark in the warning colour, the word in the hint colour, and
+        // what was stopped in the tool grey.
         assert_eq!(
-            rows[4],
+            rows[6],
             format!(
-                "{}\u{25aa}{} {}Cancelled{} \u{b7} What can xfx do differently?",
+                "{}\u{25aa}{}{} Cancelled{} {}d.txt{} \u{b7} What can xfx do differently?",
                 PALETTE.warning(),
                 PALETTE.reset(),
                 PALETTE.hint(),
+                PALETTE.reset(),
+                PALETTE.tool_output(),
                 PALETTE.reset()
             )
         );
@@ -36435,6 +36716,60 @@ mod tests {
         assert!(shell.editor.is_empty(), "the search outlived the picker");
         assert!(shell.owes_wipe());
         assert_eq!(shell.geometry.panel, 0);
+    }
+
+    #[test]
+    fn the_pickers_folder_question_restarts_opens_here_or_goes_back() {
+        use super::super::session_picker::{ListedSession, Listing, ResumeFailure};
+        let row = ListedSession {
+            id: "a".to_string(),
+            title: Some("first question alpha".to_string()),
+            workspace: "/x/other".to_string(),
+            updated_at_ms: 0,
+            turns: 1,
+        };
+        let asked = || {
+            let mut shell = shell(40, 120);
+            shell.ask_folder(row.clone());
+            assert_eq!(shell.picks_up(), TurnWork::Sessions);
+            shell.work.give_back();
+            shell.apply(UiEvent::Sessions(Some(Listing {
+                current: Vec::new(),
+                all: vec![row.clone()],
+                now_ms: 0,
+            })));
+            assert!(shell
+                .band_rows()
+                .iter()
+                .any(|row| visible_text(row).contains("works in /x/other. Restart xfx there?")));
+            shell
+        };
+        // What is typed or pasted at it is no answer, and no search either.
+        let mut shell = asked();
+        shell.route_bytes(b"zz\x1b[200~n\ry\x1b[201~");
+        assert!(shell.editor.is_empty() && !shell.leaving());
+        assert!(shell.sent.try_recv().is_err(), "a paste answered");
+        // Escape: the list, then Enter asks the runtime as on any row, whose
+        // refusal asks again.
+        shell.route_bytes(b"\x1b");
+        shell.settle_input(Instant::now() + Decoder::ESC_TIMEOUT);
+        assert!(shell.sessions.is_some());
+        shell.route_bytes(b"\r");
+        assert_eq!(shell.picks_up(), TurnWork::Resume("a".to_string()));
+        shell.work.give_back();
+        shell.apply(UiEvent::ResumeFailed {
+            id: "a".to_string(),
+            failure: ResumeFailure::OtherFolder,
+        });
+        shell.route_bytes(b"n");
+        assert_eq!(shell.picks_up(), TurnWork::ResumeHere("a".to_string()));
+        assert_eq!(shell.take_restart(), None);
+
+        let mut shell = asked();
+        shell.route_bytes(b"\r");
+        assert!(shell.leaving());
+        assert_eq!(shell.take_restart().as_deref(), Some("a"));
+        assert!(shell.sent.try_recv().is_err(), "it was opened here too");
     }
 
     #[test]
@@ -39824,8 +40159,8 @@ mod tests {
         // the reason for it: a rule in the configuration, a screen too small to
         // ask on, or a `3` typed at the panel. Said as upstream's tool group
         // says it -- a row and a count (`fx-approvals-cc-40x120-after-cc`) --
-        // and a refusal the tool made on its own as a `Failed` row with its
-        // reason.
+        // and a refusal the tool made on its own as a row that says what it
+        // could not do.
         let mut shell = shell(24, 80);
         shell.apply(tool_start(
             "c1",
@@ -39853,12 +40188,11 @@ mod tests {
 
         assert_eq!(
             shell.written(),
-            vec![
-                "\u{25cf} 2 tool calls \u{b7} 1 read \u{b7} 1 write \u{b7} 1 failed \u{b7} 1 denied"
-                    .to_string(),
-                "\u{251c} Denied file".to_string(),
-                "\u{2514} Failed gone.txt: no such path: `gone.txt`".to_string(),
-                String::new(),
+            [
+                "\u{25cf} 1 call failed \u{b7} 1 denied",
+                "\u{251c} Denied c.txt",
+                "\u{2514} Couldn't read gone.txt",
+                "",
             ]
         );
     }
@@ -39906,7 +40240,7 @@ mod tests {
             [
                 "  I will look at the files first.",
                 "",
-                "\u{25cf} 3 tool calls \u{b7} 1 read \u{b7} 1 list \u{b7} 1 command",
+                "\u{25cf} Ran a command, read a file, searched \u{2713}",
                 "\u{251c} Read a.txt",
                 "\u{251c} Matched **/*.rs",
                 "\u{2514} Ran ls",
@@ -39919,23 +40253,15 @@ mod tests {
 
     #[test]
     fn a_running_command_is_the_groups_last_row_until_its_result_rewrites_it() {
-        // `└ Running <command>` under the group while it runs
-        // (`fx-tools-single-40x120-s1`), and the same row -- not a new one --
-        // once it has: the block is rewritten where it stands.
+        // `Running <command>` while it runs, and the same row -- not a new
+        // one -- once it has: the block is rewritten where it stands.
         let mut shell = shell(24, 80);
         shell.apply(tool_start(
             "1",
             "terminal",
             serde_json::json!({"action": "exec", "command": "sleep 4"}),
         ));
-        assert_eq!(
-            shell.written(),
-            [
-                "\u{25cf} 1 tool call \u{b7} 1 command",
-                "\u{2514} Running sleep 4",
-                ""
-            ]
-        );
+        assert_eq!(shell.written(), ["\u{25cf} Running sleep 4", ""]);
 
         shell.apply(tool_ended(
             "1",
@@ -39956,53 +40282,134 @@ mod tests {
                 .iter()
                 .map(|row| colourless(row))
                 .collect::<Vec<_>>(),
+            ["\u{25cf} Exited 3 sleep 4", ""]
+        );
+    }
+
+    #[test]
+    fn a_call_the_model_wrote_has_its_row_before_it_begins_and_loses_it_with_its_answer() {
+        let mut shell = shell(24, 80);
+        let started = turn_running(&mut shell, b"go\r");
+        let written = |id: &str, tool: &str, input: serde_json::Value| UiEvent::ToolWritten {
+            call_id: id.to_string(),
+            shown: crate::tools::Registry::builtin()
+                .spec(tool)
+                .expect("a tool")
+                .shown(&input),
+        };
+        let sleep = || serde_json::json!({"action": "exec", "command": "sleep 4"});
+        shell.apply(written("1", "terminal", sleep()));
+        assert_eq!(shell.written(), ["\u{25cf} Writing a command: sleep", ""]);
+        shell.settle_band(started);
+        assert!(
+            shell.band_rows()[0].contains("Running"),
+            "{:?}",
+            shell.band_rows()
+        );
+        // It begins in the row it had.
+        shell.apply(tool_start("1", "terminal", sleep()));
+        assert_eq!(shell.written(), ["\u{25cf} Running sleep 4", ""]);
+        shell.apply(tool_ended(
+            "1",
+            "terminal",
+            true,
+            "",
+            CallOutcome::Exited(0),
+        ));
+        // An answer that broke off takes what it wrote with it.
+        let read = serde_json::json!({"path": "a.txt"});
+        shell.apply(written("2", "read_file", read));
+        assert!(
+            shell
+                .written()
+                .contains(&"\u{2514} Preparing to read a.txt".to_string()),
+            "the read has no row"
+        );
+        shell.apply(UiEvent::Restarted);
+        let rows = shell.written();
+        assert!(!rows.iter().any(|row| row.contains("a.txt")), "{rows:?}");
+        // And a turn that ends without beginning it, nobody having stopped it,
+        // leaves nothing cancelled.
+        shell.apply(written("3", "terminal", sleep()));
+        shell.apply(UiEvent::TurnEnded {
+            failure: Some("the provider went away".to_string()),
+        });
+        shell.flush_paced();
+        let rows = shell.written();
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row.contains("Cancelled") || row.contains("Writing")),
+            "{rows:?}"
+        );
+    }
+
+    #[test]
+    fn a_stop_while_the_model_writes_a_call_shows_the_call_cancelled() {
+        let mut shell = shell(24, 80);
+        let _ = turn_running(&mut shell, b"go\r");
+        shell.apply(UiEvent::ToolWritten {
+            call_id: "1".to_string(),
+            shown: crate::tools::terminal::TERMINAL
+                .shown(&serde_json::json!({"action": "exec", "command": "sleep 4"})),
+        });
+        let _ = shell.written();
+        shell.route_bytes(&[0x03]);
+        assert_eq!(
+            shell.written(),
             [
-                "\u{25cf} 1 tool call \u{b7} 1 command \u{b7} 1 failed",
-                "\u{2514} Exited 3 sleep 4",
-                ""
+                "\u{25cf} Cancelled sleep 4",
+                "",
+                "\u{25aa} Cancelled \u{b7} What can xfx do differently?",
+                "",
             ]
         );
     }
 
     #[test]
     fn a_file_change_has_no_row_while_its_approval_is_pending() {
-        // `fx-approvals-40x120-write-ask`: the change being reviewed is not in
-        // the group until it is decided, and then it is, with what it changed.
-        let mut shell = shell(24, 80);
+        // `fx-approvals-40x120-write-ask`: the change being reviewed leaves the
+        // group until it is decided, and then it is there, with what it
+        // changed.
+        let mut shell = shell(40, 80);
         shell.apply(tool_start(
             "1",
             "edit_file",
             serde_json::json!({"path": "a.txt", "old_string": "a", "new_string": "b"}),
         ));
-        assert!(shell.written().is_empty(), "a pending change was drawn");
+        assert_eq!(shell.written(), ["\u{25cf} Editing a.txt", ""]);
+        shell.apply(UiEvent::Approval(question(asked())));
+        let appends = shell.take_pending();
+        assert_eq!(appends.len(), 1, "{appends:?}");
+        assert_eq!(
+            (appends[0].rows.concat().as_str(), appends[0].release),
+            ("", 2),
+            "a change under review was left on the screen"
+        );
+        shell.route_bytes(b"1");
+        let _ = shell.written();
         shell.apply(UiEvent::ToolResult {
             call_id: "1".to_string(),
             tool: "edit_file".to_string(),
             ok: true,
             detail: "Edited a.txt".to_string(),
             outcome: CallOutcome::Finished,
-            changes: Some(LineChanges {
+            changes: Some(crate::tools::LineChanges {
                 added: 1,
                 removed: 1,
             }),
+            file: None,
         });
-        assert_eq!(
-            shell.written(),
-            [
-                "\u{25cf} 1 tool call \u{b7} 1 edit",
-                "\u{2514} Edited a.txt +1 / -1",
-                ""
-            ]
-        );
+        assert_eq!(shell.written(), ["\u{25cf} Edited a.txt +1/-1", ""]);
     }
 
     #[test]
     fn stopping_the_turn_at_an_approval_cancels_the_call_it_was_asking_about() {
         // `fx-approvals-cc-40x120-after-esc`: Esc at a question stops the
         // turn (`app_input_runtime.zig:3139-3143`), and the call the panel was
-        // asking about never runs, so the row says `Cancelled`, the header
-        // counts it, and the call gets its own line under the group -- at the
-        // keystroke. That line is the turn's too: no second `▪ Cancelled`
+        // asking about never runs, so its row says `Cancelled` and the group
+        // gets a line of its own -- at the keystroke. That line is the turn's
+        // too: no second `▪ Cancelled`
         // follows it (`append_turn_cancellation`, `transcript/runtime.zig:
         // 5378-5383`). Claim changed: an interrupt notice used to follow.
         let mut shell = shell(24, 80);
@@ -40022,12 +40429,11 @@ mod tests {
         shell.settle_input(Instant::now() + Duration::from_millis(100));
         let written = shell.written();
         assert_eq!(
-            written[..5],
+            written[..4],
             [
-                "\u{25cf} 1 tool call \u{b7} 1 edit \u{b7} 1 cancelled",
-                "\u{2514} Cancelled file",
+                "\u{25cf} Cancelled notes.txt",
                 "",
-                "\u{25aa} Cancelled file \u{b7} What can xfx do differently?",
+                "\u{25aa} Cancelled notes.txt \u{b7} What can xfx do differently?",
                 "",
             ],
             "{written:#?}"
@@ -40100,8 +40506,8 @@ mod tests {
         assert_eq!(
             shell.written(),
             [
-                "\u{25cf} 2 tool calls \u{b7} 1 edit \u{b7} 1 command \u{b7} 1 denied",
-                "\u{251c} Denied file",
+                "\u{25cf} Running a command \u{b7} 1 denied",
+                "\u{251c} Denied notes.txt",
                 "\u{2514} Running echo next",
                 "",
             ]
@@ -40114,9 +40520,8 @@ mod tests {
         // leaves_its_row_to_its_result`): the stop now reaches the command at
         // once -- the turn's flag is raised with the message and the command's
         // supervisor kills it within a poll -- so the screen says so at the
-        // keystroke, as upstream's does (`fx-interrupt-40x120-cmd-cc`): the
-        // group's `· 1 cancelled`, `└ Cancelled sleep 30`, and the call's own
-        // `▪ Cancelled sleep 30 · …`, which is the turn's line too. The
+        // keystroke, as upstream's does (`fx-interrupt-40x120-cmd-cc`): its
+        // row, and `▪ Cancelled · …` under it, which is the turn's line too. The
         // runtime's result for the call, the same stop in the tool's words,
         // changes nothing, and neither does the turn's conclusion.
         let mut shell = shell(24, 80);
@@ -40138,10 +40543,9 @@ mod tests {
         assert_eq!(
             at_the_key,
             [
-                "\u{25cf} 1 tool call \u{b7} 1 command \u{b7} 1 cancelled",
-                "\u{2514} Cancelled sleep 30",
+                "\u{25cf} Cancelled sleep 30",
                 "",
-                "\u{25aa} Cancelled sleep 30 \u{b7} What can xfx do differently?",
+                "\u{25aa} Cancelled \u{b7} What can xfx do differently?",
                 "",
             ],
             "{at_the_key:#?}"
@@ -40206,12 +40610,8 @@ mod tests {
             .position(|row| row.starts_with(INTERRUPTED_ROW))
             .expect("the turn's line");
         assert_eq!(
-            written[line - 3..line],
-            [
-                "\u{25cf} 1 tool call \u{b7} 1 read",
-                "\u{2514} Read big.txt",
-                ""
-            ],
+            written[..line],
+            ["\u{25cf} Read big.txt", ""],
             "{written:#?}"
         );
     }
@@ -40233,10 +40633,9 @@ mod tests {
         assert_eq!(
             written,
             [
-                "\u{25cf} 1 tool call \u{b7} 1 write \u{b7} 1 cancelled",
-                "\u{2514} Cancelled file",
+                "\u{25cf} Cancelled c.txt",
                 "",
-                "\u{25aa} Cancelled file \u{b7} What can xfx do differently?",
+                "\u{25aa} Cancelled c.txt \u{b7} What can xfx do differently?",
                 "",
                 "\u{2717} system: the turn was cancelled",
                 "",
@@ -40246,10 +40645,9 @@ mod tests {
 
     #[test]
     fn a_line_written_while_a_call_runs_stays_under_the_group_its_result_updates() {
-        // One group per turn, broken by text and nothing else
-        // (`tool_presentation.zig:667-708`): a notice written while a call
-        // runs lands under the group, and the call's result settles its row
-        // above the notice rather than starting a second group under it.
+        // A notice written while a call runs lands under the group, and the
+        // call's result settles its row above the notice rather than starting
+        // a second group under it. The next call does start one.
         let mut shell = shell(24, 80);
         shell.apply(tool_start(
             "1",
@@ -40270,21 +40668,26 @@ mod tests {
         assert_eq!(
             shell.written(),
             [
-                "\u{25cf} 1 tool call \u{b7} 1 command",
-                "\u{2514} Ran make",
+                "\u{25cf} Ran make \u{2713}",
                 "",
                 "» something worth saying",
                 "",
             ]
         );
+        shell.apply(tool_start(
+            "2",
+            "read_file",
+            serde_json::json!({"path": "a.txt"}),
+        ));
+        assert_eq!(shell.written(), ["\u{25cf} Reading a.txt", ""]);
     }
 
     #[test]
-    fn what_the_user_said_at_an_approval_does_not_split_the_group() {
-        // `fx-approvals-40x120-cmd2-ask`: the amendment is read back under
-        // the group as a card, `┃ use capitals` and a blank row, and the next
-        // call of the same turn is counted in the same header and drawn above
-        // it. Text is what breaks a group.
+    fn what_the_user_said_at_an_approval_starts_a_new_group_for_the_calls_after_it() {
+        // Claim changed with fx v0.0.21 (was `..._does_not_split_the_group`),
+        // `fx-approvals-40x120-cmd2-ask`: the amendment is read back under the
+        // group as a card, `┃ use capitals` and a blank row, and the next call
+        // of the same turn starts a group under it.
         let mut shell = shell(24, 80);
         shell.apply(tool_start(
             "1",
@@ -40310,15 +40713,15 @@ mod tests {
         assert_eq!(
             shell.written(),
             [
-                "\u{25cf} 2 tool calls \u{b7} 2 commands",
-                "\u{251c} Ran echo hi",
-                "\u{2514} Running echo again",
+                "\u{25cf} Ran echo hi \u{2713}",
                 "",
                 "\u{2503} use capitals",
                 "",
+                "\u{25cf} Running echo again",
+                "",
             ]
         );
-        // And the answer closes it, under the line.
+        // And the answer closes that one.
         shell.apply(tool_ended(
             "2",
             "terminal",
@@ -40330,17 +40733,8 @@ mod tests {
         shell.flush_paced();
         let written = shell.written();
         assert_eq!(
-            written[..8],
-            [
-                "\u{25cf} 2 tool calls \u{b7} 2 commands",
-                "\u{251c} Ran echo hi",
-                "\u{2514} Ran echo again",
-                "",
-                "\u{2503} use capitals",
-                "",
-                "  Done.",
-                "",
-            ],
+            written[..4],
+            ["\u{25cf} Ran echo again \u{2713}", "", "  Done.", ""],
             "{written:#?}"
         );
     }
@@ -52252,10 +52646,9 @@ mod tests {
         let screen = full_screen(&shell);
         let at = screen
             .iter()
-            .position(|row| row == "\u{2514} Exited 3 echo boom; exit 3")
+            .position(|row| row == "\u{25cf} Exited 3 echo boom; exit 3")
             .unwrap_or_else(|| panic!("no row for the call: {screen:?}"));
-        assert!(screen[at - 1] == "\u{25cf} 1 tool call \u{b7} 1 command \u{b7} 1 failed");
-        assert!(screen[at - 2].ends_with(" UTC \u{b7} Tool"), "{screen:?}");
+        assert!(screen[at - 1].ends_with(" UTC \u{b7} Tool"), "{screen:?}");
         // The command is on the row and `exec` is the only action there is,
         // so neither argument is listed again.
         assert_eq!(
@@ -56294,14 +56687,13 @@ mod tests {
             "terminal",
             serde_json::json!({"action": "exec", "command": "sleep 4"}),
         ));
-        assert_eq!(
-            shell.written(),
-            [
-                "\u{25cf} 1 tool call \u{b7} 1 command",
-                "\u{2514} Running sleep 4",
-                ""
-            ]
-        );
+        assert_eq!(shell.written(), ["\u{25cf} Running sleep 4", ""]);
+        shell.apply(tool_start(
+            "r",
+            "read_file",
+            serde_json::json!({"path": "a.txt"}),
+        ));
+        let _ = shell.written();
         shell.route_bytes(b"/settings\r");
         down(&mut shell, 4);
         shell.route_bytes(RIGHT);
@@ -56311,7 +56703,7 @@ mod tests {
         let written = shell.written();
         assert_eq!(
             written[..2],
-            ["\u{25cf} 1 tool call \u{b7} 1 command", ""],
+            ["\u{25cf} Running a command, read a file", ""],
             "{written:#?}"
         );
         assert!(
@@ -56321,7 +56713,7 @@ mod tests {
             "{written:#?}"
         );
         assert!(
-            !written.iter().any(|row| row.contains("Running")),
+            !written.iter().any(|row| row.contains("sleep")),
             "{written:#?}"
         );
         assert_eq!(
@@ -56344,11 +56736,7 @@ mod tests {
             serde_json::json!({"path": "a.txt"}),
         ));
         let written = shell.written();
-        assert_eq!(
-            written,
-            ["\u{25cf} 1 tool call \u{b7} 1 read", ""],
-            "{written:#?}"
-        );
+        assert_eq!(written, ["\u{25cf} Reading a.txt", ""], "{written:#?}");
     }
 
     #[test]
@@ -57042,7 +57430,7 @@ mod tests {
         // Gone after a second and a half, and the turn's own row is back.
         let later =
             compaction_row(&mut shell, now + compaction::TRANSIENT).expect("the turn's row");
-        assert!(later.contains("Thinking"), "{later:?}");
+        assert!(later.contains("Working"), "{later:?}");
 
         // A prompt that is waiting is the same refusal.
         let mut waiting = with_a_turn();
@@ -57363,8 +57751,8 @@ mod tests {
             compaction::Feedback::Succeeded,
         )));
         let mut row = |after| compaction_row(&mut shell, now + secs(after)).expect("a row");
-        assert!(row(41).contains("Thinking (10m15s)"), "{:?}", row(41));
-        assert!(row(46).contains("Thinking (10m20s)"), "{:?}", row(46));
+        assert!(row(41).contains("Working (10m15s)"), "{:?}", row(41));
+        assert!(row(46).contains("Working (10m20s)"), "{:?}", row(46));
     }
 
     #[test]
@@ -62413,7 +62801,7 @@ mod tests {
         live.route_bytes(b"\x0f");
         let dark = live.screen_rows();
         let plain: Vec<String> = dark.iter().map(|row| colourless(row)).collect();
-        let heading = format!("\u{2514} Read {WIDER_PATH}");
+        let heading = format!("\u{25cf} Read {WIDER_PATH}");
         assert!(plain.contains(&heading), "the heading, raw: {plain:#?}");
         // The screen is at the tail of a record taller than it.
         assert!(
@@ -64520,6 +64908,56 @@ mod tests {
         shell.route_bytes(b"\x15");
         drafts_settled(&mut shell, after(901));
         assert_eq!(drafts_on_disk(home.path()), []);
+    }
+
+    #[test]
+    fn a_session_too_large_to_load_says_so_above_the_turns_it_shows() {
+        let mut shell = shell(24, 160);
+        let mut replay = logged(vec![logged_turn(
+            "asked last",
+            Vec::new(),
+            crate::session::TurnConclusion::left(),
+        )]);
+        replay.cut = true;
+        shell.hydrate(replay, false);
+        let document = shell.document();
+        let said = "i session: This session is too large to load whole: xfx shows the newest \
+                    20 MB of turns. Older turns stay saved.";
+        let top = ["\u{bb} session resumed: asked last", "", said, ""];
+        assert_eq!(document[..4], top, "{document:?}");
+        assert!(document[4].contains("asked last"), "{document:?}");
+    }
+
+    #[test]
+    fn a_prompt_that_waits_for_its_turn_is_kept_until_the_log_has_it() {
+        let home = tempfile::tempdir().expect("a home");
+        let mut shell = keeping(home.path(), Some(SESSION_A));
+        turn_running(&mut shell, b"edit the notes\r");
+        let mut now = Instant::now();
+        let mut settled = |shell: &mut Fixture| {
+            for _ in 0..2 {
+                now += Duration::from_secs(1);
+                drafts_settled(shell, now);
+            }
+            drafts_on_disk(home.path())
+        };
+        let kept = |text: &str| of_session(SESSION_A, text);
+        // A turn may wait for a compaction before the log has its prompt.
+        assert_eq!(settled(&mut shell), kept("edit the notes"));
+        shell.apply(UiEvent::Recorded);
+        assert_eq!(settled(&mut shell), []);
+        // Another waits behind it.
+        shell.route_bytes(b"then the tests\r");
+        shell.route_bytes(b"half");
+        let both = "then the tests\n\nhalf";
+        assert_eq!(settled(&mut shell), kept(both));
+        // Its turn begins, and still nothing has written it down.
+        let submission = shell.work.accepted();
+        shell.apply(UiEvent::TurnEnded { failure: None });
+        shell.apply(UiEvent::TurnStarted { submission });
+        assert_eq!(settled(&mut shell), kept(both));
+        shell.apply(UiEvent::Recorded);
+        assert_eq!(settled(&mut shell), kept("half"));
     }
 
     #[test]

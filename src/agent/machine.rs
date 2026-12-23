@@ -64,16 +64,18 @@ use super::instructions::Context;
 use super::steering::Steering;
 use super::tokens::{self, Progress, Streamed};
 use crate::gateway::protocol::{
-    Completion, CompletionRequest, ContentPart, FinishReason, Message, ResultStatus, ToolChoice,
-    MALFORMED_CALL,
+    Completion, CompletionRequest, ContentPart, FinishReason, Message, ResultStatus, ToolCall,
+    ToolChoice, MALFORMED_CALL,
 };
 use crate::gateway::{DeltaSink, Provider, ProviderError};
 use crate::goal::Status;
 use crate::output::{Answers, Event, EventSink, Resend};
+use crate::session::store::left;
 use crate::session::{
-    CancellationOrigin, LineCounts, RecordedChange, RecordedToolCall, SessionEvent, SteerSource,
-    TerminalReason, ToolEnding, TurnConclusion,
+    CancellationOrigin, CountedRequest, LineCounts, RecordedChange, RecordedToolCall, SessionEvent,
+    SteerSource, TerminalReason, ToolEnding, TurnConclusion,
 };
+use crate::tools::question::ASK_USER_QUESTION;
 use crate::tools::{Outcome, Registry};
 use crate::workspace::ProjectContext;
 
@@ -477,6 +479,9 @@ pub struct TurnMachine {
     /// The request the next step sends, as the compactor was shown it, for
     /// the provider's count of it ([`StepCompactor::answered`]).
     measured: Option<crate::agent::compact::RequestCost>,
+    /// The last of those the provider counted, for the log to keep
+    /// ([`SessionEvent::UsageRecorded`]'s `counted`).
+    counted: Option<CountedRequest>,
     /// The sentence a stopped compaction stopped the turn with
     /// ([`StepCompactor::stopped`]).
     compaction_stop: Option<String>,
@@ -502,6 +507,8 @@ pub struct TurnMachine {
     answered: bool,
     /// The log holds the turn's beginning already ([`Self::going_on`]).
     opened: bool,
+    /// The calls its process left without a result ([`Left::stopped`]).
+    unanswered: Vec<ToolCall>,
     /// What the person sends into the turn while it runs, when the caller
     /// lets them ([`Self::with_steering`]).
     steering: Option<Steering>,
@@ -537,17 +544,47 @@ pub struct TurnMachine {
     compactor: Option<Compactor>,
 }
 
-/// A turn whose model was changed before the model had answered anything in it:
-/// what was asked, what the person said since, and what of an answer they have
-/// read. No step of it completed, so no provider's own blocks are in it.
+/// A turn to go on with that the log has already opened: what was asked, what
+/// the person said since, and what of an answer they have read.
+///
+/// One whose model was changed before the model had answered anything in it, so
+/// no step of it completed and no provider's own blocks are in it. Or one its
+/// process left at a question ([`Self::stopped`]).
 #[derive(Debug)]
 pub struct Left {
     user: Message,
     suffix: Vec<Message>,
+    suffix_start: usize,
+    exchange_ends: Vec<usize>,
+    unanswered: Vec<ToolCall>,
     partial: String,
     output: Answers,
     spent: bool,
     written: u64,
+}
+
+impl Left {
+    /// A turn its process left ([`crate::session::store::left`]).
+    pub(crate) fn stopped(turn: crate::session::store::left::StoppedTurn) -> Self {
+        let owed = turn.unanswered.into_iter();
+        Self {
+            user: turn.user,
+            suffix: turn.suffix,
+            suffix_start: turn.suffix_start,
+            exchange_ends: turn.exchange_ends,
+            unanswered: owed
+                .map(|call| ToolCall {
+                    id: call.id,
+                    name: call.name,
+                    input: call.input,
+                })
+                .collect(),
+            partial: String::new(),
+            output: Answers::default(),
+            spent: false,
+            written: 0,
+        }
+    }
 }
 
 /// The finish reason a turn a compaction ended is concluded with: upstream's
@@ -690,7 +727,8 @@ impl TurnMachine {
             .mcp()
             .map(|link| crate::mcp::catalog::servers_block(&link.runtime))
             .unwrap_or_default();
-        let history = request.history.clone();
+        // Moved, for a long conversation is megabytes.
+        let history = std::mem::take(&mut request.history);
         let user = user_message(&request, None);
         let tools = Registry::builtin().advertisement_for(&request.tools);
         let base = super::instructions::base(request.tools.bash_only() && !tools.is_empty());
@@ -710,6 +748,7 @@ impl TurnMachine {
             suffix_start: 0,
             exchange_ends: Vec::new(),
             measured: None,
+            counted: None,
             compaction_stop: None,
             compacted_in_turn: false,
             output: Answers::default(),
@@ -718,6 +757,7 @@ impl TurnMachine {
             joined: false,
             answered: false,
             opened: false,
+            unanswered: Vec::new(),
             steering: None,
             steps: 0,
             finalized: false,
@@ -744,11 +784,15 @@ impl TurnMachine {
         self
     }
 
-    /// The same turn, as it was when its model was changed: the log holds its
+    /// The same turn, as it was when it was left: the log holds its
     /// beginning, so nothing opens it again.
     pub fn going_on(mut self, left: Left) -> Self {
         self.user = left.user;
         self.suffix = left.suffix;
+        self.compacted_in_turn = left.suffix_start > 0;
+        self.suffix_start = left.suffix_start;
+        self.exchange_ends = left.exchange_ends;
+        self.unanswered = left.unanswered;
         self.partial = left.partial;
         self.output = left.output;
         self.spent = left.spent;
@@ -762,6 +806,9 @@ impl TurnMachine {
         Left {
             user: self.user,
             suffix: self.suffix,
+            suffix_start: self.suffix_start,
+            exchange_ends: self.exchange_ends,
+            unanswered: self.unanswered,
             partial: self.partial,
             output: self.output,
             spent: self.spent,
@@ -991,6 +1038,7 @@ impl TurnMachine {
                 input_tokens,
                 output_tokens,
                 turn_output_tokens: Some(self.written),
+                counted: self.counted.take(),
             });
         }
 
@@ -1086,6 +1134,7 @@ impl TurnMachine {
         let mut malformed = 0;
         // The last reply had nothing in it, and the model was asked again.
         let mut nudged = false;
+        self.answer_what_was_left(events, journal).await?;
         loop {
             if self.request.cancel.is_cancelled() {
                 return Err(TurnError::Cancelled);
@@ -1144,6 +1193,13 @@ impl TurnMachine {
                         self.compactor.as_mut(),
                     ) {
                         compactor.answered(&request, input);
+                        self.counted = Some(CountedRequest {
+                            model: self.request.model.clone(),
+                            input_tokens: input,
+                            bytes: request.bytes as u64,
+                            text_tokens: request.text_tokens as u64,
+                            images: request.images.as_ref().map(super::compact::to_hex),
+                        });
                     }
                     *completion
                 }
@@ -1354,6 +1410,70 @@ impl TurnMachine {
         }
     }
 
+    /// Answers the calls the turn was left at ([`Left::stopped`]), before its
+    /// next request: a question by asking it again, and any other in words,
+    /// for nothing may be run twice unasked (`askStoppedQuestionsAgain`,
+    /// `orchestrator.zig`, `vercel-labs/fx` v0.0.21). A question that gets no
+    /// answer now ends the turn, so that nothing goes out by itself.
+    async fn answer_what_was_left(
+        &mut self,
+        events: &mut dyn EventSink,
+        journal: &mut dyn TurnJournal,
+    ) -> Result<(), TurnError> {
+        let calls = std::mem::take(&mut self.unanswered);
+        for (at, call) in calls.iter().enumerate() {
+            let asks = call.name == ASK_USER_QUESTION.name();
+            let result = if asks {
+                let start = Event::ToolStart {
+                    call_id: call.id.clone(),
+                    tool: call.name.clone(),
+                    shown: ASK_USER_QUESTION.shown(&call.input),
+                };
+                events.emit(&start).map_err(TurnError::Sink)?;
+                let result = Registry::builtin()
+                    .execute(call, &self.request.tools)
+                    .map_err(|err| TurnError::ToolCallUnsupported { tool: err.name })?;
+                let back = Event::ToolResult {
+                    call_id: call.id.clone(),
+                    tool: call.name.clone(),
+                    ok: result.ok,
+                    detail: result.detail.to_string(),
+                    outcome: result.outcome,
+                    changes: None,
+                    end: Default::default(),
+                };
+                events.emit(&back).map_err(TurnError::Sink)?;
+                result
+            } else {
+                crate::tools::ToolResult::failure(left::answer(at, &call.name))
+            };
+            journal.record(SessionEvent::ToolResult {
+                call_id: call.id.clone(),
+                tool: call.name.clone(),
+                ok: result.ok,
+                output: result.output.clone(),
+                ending: recorded_ending(result.outcome),
+                lines: None,
+                change: None,
+            });
+            let answered = result.ok;
+            self.suffix.push(if answered {
+                Message::tool_result_with_images(&call.id, &call.name, result.output, Vec::new())
+            } else {
+                Message::tool_ended(&call.id, &call.name, result.output, ResultStatus::Failure)
+            });
+            // As after any call: the stop it was answered with is read now.
+            yield_once().await;
+            if self.request.cancel.is_cancelled() || (asks && !answered) {
+                return Err(TurnError::Cancelled);
+            }
+        }
+        if !calls.is_empty() {
+            self.exchange_ends.push(self.suffix.len());
+        }
+        Ok(())
+    }
+
     /// The turn as `completion`, its last step, ended it.
     fn outcome(&mut self, completion: Completion) -> TurnOutcome {
         TurnOutcome {
@@ -1529,13 +1649,13 @@ impl TurnMachine {
 
             let shown = match spec {
                 Some(spec) => self.request.tools.shown(spec, &call.input),
-                None => crate::tools::mcp::shown(&call.name),
+                None => crate::tools::mcp::shown_in(&self.request.tools, &call.name),
             };
             events
                 .emit(&Event::ToolStart {
                     call_id: call.id.clone(),
                     tool: call.name.clone(),
-                    shown,
+                    shown: shown.clone(),
                 })
                 .map_err(TurnError::Sink)?;
 
@@ -1551,6 +1671,7 @@ impl TurnMachine {
                     .clipped(&call.name, self.request.tools.limits().max_output_bytes),
             };
 
+            let watched = result.watched.as_deref();
             events
                 .emit(&Event::ToolResult {
                     call_id: call.id.clone(),
@@ -1559,6 +1680,17 @@ impl TurnMachine {
                     detail: result.detail.to_string(),
                     outcome: result.outcome,
                     changes: result.changes,
+                    end: crate::tools::row::End {
+                        reason: crate::tools::row::reason(
+                            &shown,
+                            result.ok,
+                            result.outcome,
+                            &result.output,
+                        ),
+                        file: watched
+                            .and_then(|watched| watched.file.as_ref())
+                            .map(|file| file.display().to_string()),
+                    },
                 })
                 .map_err(TurnError::Sink)?;
 
@@ -1592,7 +1724,7 @@ impl TurnMachine {
             if let Some(change) = &result.change {
                 journal.change_made(&call.id, change);
             }
-            if let Some(presented) = &result.presented {
+            if let Some(presented) = watched.and_then(|watched| watched.presented.as_deref()) {
                 journal.presented(&call.id, &call.name, presented);
             }
             // A call that failed is said as one on the wire, and one that was
@@ -1818,6 +1950,7 @@ impl TurnMachine {
     /// Takes a compaction's history, and its share of this turn's own steps.
     fn compacted(&mut self, compaction: StepCompaction) {
         self.compacted_in_turn = true;
+        self.counted = None;
         self.history = compaction.history;
         // The start of exchange `exchanges`, counted from the turn's first:
         // right after the results of the step before it, so the steers that
@@ -1862,6 +1995,9 @@ impl TurnMachine {
                 text: String::new(),
                 error: None,
                 streamed: Streamed::default(),
+                tools: &self.request.tools,
+                named: Vec::new(),
+                reasoned: false,
             };
             // Raced against a steer, which cuts the answer where it has got
             // to: the stream is dropped -- and its connection with it -- and
@@ -2099,6 +2235,41 @@ struct StepDeltas<'a> {
     /// What this attempt has written, as the estimates its settlement falls
     /// back on ([`super::tokens::Streamed`]).
     streamed: Streamed,
+    /// What says what a call is shown as, before it begins.
+    tools: &'a crate::tools::ToolContext,
+    /// The file changes whose file the reader has been told.
+    named: Vec<String>,
+    /// Whether the reader knows that the model reasons.
+    reasoned: bool,
+}
+
+/// How much of a file change's arguments is looked at for its file while the
+/// model is still writing them. The path comes first where a model follows
+/// the schema, and what follows it can be megabytes.
+const PATH_WITHIN_BYTES: usize = 4 * 1024;
+
+/// The `path` of a file change, out of arguments that are not whole yet.
+fn path_so_far(so_far: &str) -> Option<String> {
+    let mut end = so_far.len().min(PATH_WITHIN_BYTES);
+    while !so_far.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut rest = so_far[..end].trim_start().strip_prefix('{')?;
+    loop {
+        let (key, after) = first_value(rest)?;
+        let (value, after) = first_value(after.trim_start().strip_prefix(':')?)?;
+        if key == "path" {
+            return value.as_str().map(str::to_string);
+        }
+        rest = after.trim_start().strip_prefix(',')?;
+    }
+}
+
+/// The JSON value `text` starts with, once it is whole, and what follows it.
+fn first_value(text: &str) -> Option<(serde_json::Value, &str)> {
+    let mut values = serde_json::Deserializer::from_str(text).into_iter();
+    let value = values.next()?.ok()?;
+    Some((value, &text[values.byte_offset()..]))
 }
 
 impl StepDeltas<'_> {
@@ -2144,6 +2315,37 @@ impl DeltaSink for StepDeltas<'_> {
         let before = self.streamed.unshown();
         self.streamed.reasoning(text);
         self.unshown_moved(before);
+        if !std::mem::replace(&mut self.reasoned, true) {
+            self.events.reasoning();
+        }
+    }
+
+    fn tool_input(&mut self, id: &str, name: &str, so_far: &str) {
+        // A change can be long in the writing, so its file is said before the
+        // rest of it has come. Any other call is short.
+        if !["write_file", "edit_file"].contains(&name) || self.named.iter().any(|it| it == id) {
+            return;
+        }
+        if let Some(path) = path_so_far(so_far) {
+            self.named.push(id.to_string());
+            if let Some(spec) = Registry::builtin().spec(name) {
+                let shown = crate::tools::Shown {
+                    presentation: spec.presentation(),
+                    target: Some(path),
+                    about: crate::tools::row::About::Nothing,
+                };
+                self.events.tool_written(id, &shown);
+            }
+        }
+    }
+
+    fn tool_call(&mut self, id: &str, name: &str, input: &serde_json::Value) {
+        let shown = match Registry::builtin().spec(name) {
+            Some(spec) => self.tools.shown(spec, input),
+            None if name.starts_with("mcp_") => crate::tools::mcp::shown_in(self.tools, name),
+            None => return,
+        };
+        self.events.tool_written(id, &shown);
     }
 
     fn tool_input_delta(&mut self, text: &str) {
@@ -2202,6 +2404,84 @@ mod tests {
         let dir = tempfile::tempdir().expect("temporary workspace");
         let scope = AccessScope::primary_only(dir.path()).expect("a usable root");
         (dir, ToolContext::new(scope))
+    }
+
+    #[test]
+    fn a_calls_file_is_read_out_of_arguments_that_are_not_whole_yet() {
+        for (so_far, path) in [
+            (r#"{"path":"src/a.rs","old_string":"un"#, Some("src/a.rs")),
+            (r#" { "path" : "a\u0062" "#, Some("ab")),
+            (r#"{"replace_all":true,"n":12,"path":"a.rs""#, Some("a.rs")),
+            (r#"{"edits":[{"path":"no"}],"path":"yes""#, Some("yes")),
+            (r#"{"path":"src/a"#, None),
+            (r#"{"content":"path\":"#, None),
+            (r#"{"path":7"#, None),
+            ("", None),
+            ("{", None),
+            ("[", None),
+        ] {
+            assert_eq!(path_so_far(so_far).as_deref(), path, "{so_far}");
+        }
+        // Not looked for behind megabytes of text, which would be read again
+        // at every piece of them.
+        let far = format!(r#"{{"content":"{}","path":"a""#, "x".repeat(8192));
+        assert_eq!(path_so_far(&far), None);
+    }
+
+    #[test]
+    fn a_call_is_told_as_the_model_writes_it_and_a_change_once_its_file_is_known() {
+        #[derive(Default)]
+        struct Told(Vec<String>);
+        impl EventSink for Told {
+            fn emit(&mut self, _: &Event) -> io::Result<()> {
+                Ok(())
+            }
+            fn reasoning(&mut self) {
+                self.0.push("reasoning".to_string());
+            }
+            fn tool_written(&mut self, id: &str, shown: &crate::tools::Shown) {
+                let target = shown.target.as_deref().unwrap_or("-");
+                self.0
+                    .push(format!("{id} {} {target}", shown.presentation.running));
+            }
+        }
+        let (_dir, tools) = tools();
+        let mut told = Told::default();
+        let mut deltas = StepDeltas {
+            events: &mut told,
+            superseded: None,
+            tail: None,
+            text: String::new(),
+            error: None,
+            streamed: Streamed::default(),
+            tools: &tools,
+            named: Vec::new(),
+            reasoned: false,
+        };
+        deltas.reasoning_delta("first");
+        deltas.reasoning_delta("then");
+        let input = serde_json::json!({"path": "c.txt", "content": "x"});
+        for so_far in [
+            r#"{"pa"#,
+            r#"{"path":"c.txt""#,
+            r#"{"path":"c.txt","content":"x"#,
+        ] {
+            deltas.tool_input("w", "write_file", so_far);
+        }
+        deltas.tool_call("w", "write_file", &input);
+        // Any other call is short, and said once it is whole.
+        deltas.tool_input("r", "read_file", r#"{"path":"a.txt""#);
+        deltas.tool_call("r", "read_file", &serde_json::json!({"path": "a.txt"}));
+        deltas.tool_call("n", "no_such_tool", &serde_json::json!({}));
+        assert_eq!(
+            told.0,
+            [
+                "reasoning",
+                "w Writing c.txt",
+                "w Writing c.txt",
+                "r Reading a.txt",
+            ]
+        );
     }
 
     /// A provider that answers from a script and keeps what it was asked.
@@ -2509,6 +2789,7 @@ mod tests {
                 input_tokens: None,
                 output_tokens: None,
                 turn_output_tokens: Some(0),
+                counted: None,
             }]
         );
 
@@ -3615,11 +3896,13 @@ mod tests {
     #[test]
     fn a_new_machine_starts_from_history_plus_the_user_prompt() {
         let (_dir, tools) = tools();
+        let history = vec![Message::user("before")];
+        let handed = history.as_ptr();
         let machine = TurnMachine::new(TurnRequest {
             images: Vec::new(),
             model: "m".to_string(),
             prompt: "now".to_string(),
-            history: vec![Message::user("before")],
+            history,
             max_steps: 1,
             resend_for: Some(Duration::ZERO),
             cancel: crate::gateway::CancelToken::new(),
@@ -3627,6 +3910,9 @@ mod tests {
         });
         assert_eq!(conversation(&machine.messages()), ["before", "now"]);
         assert_eq!(machine.steps(), 0);
+        // The messages it was handed, and no copy of them.
+        assert!(std::ptr::eq(machine.history.as_ptr(), handed));
+        assert!(machine.request.history.is_empty());
     }
 
     #[test]

@@ -681,6 +681,9 @@ fn every_environment_override_the_binary_reads_is_documented() {
         "XFX_MAX_AGENT_STEPS",
         "XFX_TUI",
         "XFX_THEME",
+        "NO_COLOR",
+        "TERM=dumb",
+        "COLORFGBG",
         "VERCEL_OIDC_TOKEN",
         "AI_GATEWAY_API_KEY",
     ] {

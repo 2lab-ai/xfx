@@ -90,7 +90,7 @@ pub trait TurnJournal {
     fn change_made(&mut self, call_id: &str, change: &crate::permission::ApprovalDiff);
 
     /// What the person watching is shown of a call in place of its result,
-    /// when the two differ (`crate::tools::ToolResult::presented`). Handed
+    /// when the two differ (`crate::tools::Watched::presented`). Handed
     /// over after the result's record, for a surface that shows it; never
     /// part of the log.
     fn presented(&mut self, call_id: &str, tool: &str, text: &str);

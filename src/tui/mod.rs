@@ -80,6 +80,17 @@ pub fn run_blocking(cli: Cli) -> ExitCode {
         }
     }
     let _last = LetGo;
+    // The session draws by moving the cursor, which such a terminal cannot do.
+    // Refused first, as fx does, and not handed to the line shell
+    // (`ensureInteractive`, `shell_runtime.zig:203-210@v0.0.21`, and
+    // `app_entry_runtime.zig:227-230`).
+    if env_exception!(var_os("TERM")).is_some_and(|term| term == "dumb") {
+        return fail(
+            "TERM=dumb can't show the interactive session; use xfx ask, or run xfx in a terminal \
+             that supports cursor movement",
+        );
+    }
+    theme::decide_colours(env_exception!(var_os("NO_COLOR")).as_deref());
     let (resume, bash_only) = match cli.command {
         Command::Interactive { resume, bash_only } => (resume, bash_only),
         _ => (None, false),
@@ -96,13 +107,52 @@ pub fn run_blocking(cli: Cli) -> ExitCode {
     if let Some(refusal) = config.launch_refusal(crate::config::Launch::Interactive) {
         return fail(refusal);
     }
-    let code = match session(&config, resume.as_ref()) {
-        Ok(code) => code,
-        Err(err) => fail(&format!("{err}")),
+    let (code, restart) = match session(&config, resume.as_ref()) {
+        Ok(exit) => (exit.code, exit.restart),
+        Err(err) => (fail(&format!("{err}")), None),
     };
     // A panic the session outlived: its line waited for the terminal.
     crate::crash::say();
-    code
+    match restart {
+        Some(id) => start_over(&config, &id),
+        None => code,
+    }
+}
+
+/// Starts xfx again in the folder session `id` works in, which the picker's
+/// question chose, with this launch's own flags (`relaunchInSessionFolder`,
+/// `app_entry_runtime.zig`, `vercel-labs/fx` v0.0.21): one launch there reads
+/// that folder's settings, instructions, skills and MCP servers, as any does.
+/// The mode the person chose is in the profile, which it reads too. Returns
+/// only when it could not, having said how to resume by hand.
+fn start_over(config: &crate::config::RuntimeConfig, id: &str) -> ExitCode {
+    let mut args = Vec::new();
+    if config.bash_only {
+        args.push("--bash-only");
+    }
+    args.extend(["--resume", id]);
+    // Read again from the store, which has the path as it is; what the screen
+    // showed was made inert.
+    let folder = crate::session::SessionId::parse(id).and_then(|id| {
+        let profile = config
+            .profile_dir
+            .as_deref()
+            .unwrap_or(std::path::Path::new(""));
+        crate::session::SessionStore::read_only(profile).folder(&id)
+    });
+    let (folder, problem) = match folder {
+        Ok(folder) => {
+            let problem = crate::process::start_over(&args, &folder);
+            (folder.display().to_string(), problem.to_string())
+        }
+        Err(err) => ("the session's folder".to_string(), err.to_string()),
+    };
+    let args = args.join(" ");
+    fail(&format!(
+        "couldn't start again in {}: {}\nResume the session from that folder with:\nxfx {args}",
+        sanitize::terminal_safe(&folder),
+        sanitize::terminal_safe(&problem),
+    ))
 }
 
 /// How a session that ran to its end left.
@@ -113,6 +163,10 @@ struct Exit {
     /// once the terminal has been given back. `None` for a session with nothing
     /// to come back to ([`worker::Worker::resumable`]).
     handoff: Option<String>,
+    /// The session to start again with, in its own folder ([`start_over`]).
+    /// The one this leaves is saved and the picker lists it, so nothing names
+    /// it then, as upstream's restart does not.
+    restart: Option<String>,
 }
 
 /// Takes the terminal, holds it, and gives it back.
@@ -125,7 +179,7 @@ struct Exit {
 fn session(
     config: &crate::config::RuntimeConfig,
     resume: Option<&crate::session::Selector>,
-) -> io::Result<ExitCode> {
+) -> io::Result<Exit> {
     // The matrix row for a startup that fails before the terminal is touched:
     // nothing has been captured, nothing has been set, and the exit must write
     // no restore bytes for state it never took.
@@ -149,9 +203,17 @@ fn session(
     // that names nothing, or a session another xfx is writing, is reported on
     // a terminal the user still has, rather than after a band was drawn and
     // taken down again for nothing.
-    let resumed = resume
+    //
+    // One that works in another folder is not opened: the band asks where to,
+    // and nothing is written until the person has said ([`worker::Opened`]).
+    let (resumed, elsewhere) = match resume
         .map(|selector| worker::Resumption::open(config, selector))
-        .transpose()?;
+        .transpose()?
+    {
+        Some(worker::Opened::Session(resumed)) => (Some(*resumed), None),
+        Some(worker::Opened::Elsewhere(session)) => (None, Some(session)),
+        None => (None, None),
+    };
     // The provider the session last recorded is the one it continues on, as
     // upstream's resume puts it back (`restoreRuntimePreferences`,
     // `app_session_runtime.zig:6147`), and the model with it, which only a
@@ -269,7 +331,9 @@ fn session(
     // that gives it back, so this function must not return before it runs --
     // no `?`, no early return. Everything that can fail happens inside `hold`,
     // which reports its failure rather than escaping with it.
-    let held = hold(config, tmux, &wakeup, blocked, &mut band, resumed);
+    let held = hold(
+        config, tmux, &wakeup, blocked, &mut band, resumed, elsewhere,
+    );
     // The plane the terminal is really on, asked of the band rather than of the
     // session: `event_loop::shut_down` gives an approval screen back in one
     // frame on every way out of the loop, so this is `false` on every ordinary
@@ -313,14 +377,13 @@ fn session(
     // exit's own cleanup left the cursor on. Best effort, as upstream's is: a
     // standard output that will not take it changes nothing about how the
     // session ended.
-    result.map(|exit| {
-        if let Some(line) = exit.handoff {
+    result.inspect(|exit| {
+        if let Some(line) = &exit.handoff {
             let mut stdout = io::stdout();
             let _ = stdout
                 .write_all(line.as_bytes())
                 .and_then(|()| stdout.flush());
         }
-        exit.code
     })
 }
 
@@ -354,6 +417,7 @@ fn hold(
     blocked: signals::Blocked,
     band: &mut frame::Band,
     resumed: Option<worker::Resumption>,
+    elsewhere: Option<session_picker::ListedSession>,
 ) -> io::Result<Exit> {
     // **Before `install`, and that is the whole of the ordering.** A new thread
     // inherits the creating thread's signal mask, and the mask is still the
@@ -478,12 +542,13 @@ fn hold(
     let colorterm = env_exception!(var("COLORTERM")).ok();
     // The variable a terminal names itself in (`theme_protocol.zig:49-51`).
     let term_program = env_exception!(var("TERM_PROGRAM")).ok();
+    let answered = cursor.background().and_then(theme::parse_osc11);
+    let (pinned, exported) = (env_theme.as_deref(), colorfgbg.as_deref());
+    if let Some(mode) = theme::measured(pinned, answered, exported) {
+        crate::process::terminal_background(mode == theme::Mode::Light);
+    }
     let palette = theme::Palette {
-        mode: theme::detect(
-            env_theme.as_deref(),
-            cursor.background().and_then(theme::parse_osc11),
-            colorfgbg.as_deref(),
-        ),
+        mode: theme::detect(pinned, answered, exported),
     };
 
     // The window title is the shell's to decide (`Shell::take_title`) and
@@ -508,6 +573,9 @@ fn hold(
         term_program.as_deref(),
     ));
     open(&mut shell, config, replay, goal);
+    if let Some(session) = elsewhere {
+        shell.ask_folder(session);
+    }
     let ran = event_loop::run(
         &mut shell,
         band,
@@ -530,8 +598,16 @@ fn hold(
     // Asked of the worker after the loop, because the loop's exit is what
     // joined the thread that knows ([`worker::Worker::resumable`]); formatted
     // by the shell, because the palette and the width are its.
-    let handoff = worker.resumable().map(|id| shell.resume_handoff(id));
-    Ok(Exit { code, handoff })
+    let restart = shell.take_restart();
+    let handoff = worker
+        .resumable()
+        .filter(|_| restart.is_none())
+        .map(|id| shell.resume_handoff(id));
+    Ok(Exit {
+        code,
+        handoff,
+        restart,
+    })
 }
 
 /// The session as the launch hands it to the loop, before its first frame:
@@ -1290,6 +1366,9 @@ mod tests {
             provider: None,
             unauthenticated: None,
             model_replaced: false,
+            moved: None,
+            cut: false,
+            context_used: None,
             next_image: 1,
         };
         for replay in [None, Some(resumed)] {
@@ -1359,6 +1438,9 @@ mod tests {
             provider: None,
             unauthenticated: None,
             model_replaced: false,
+            moved: None,
+            cut: false,
+            context_used: None,
             next_image: 2,
         };
         for replay in [None, Some(resumed)] {

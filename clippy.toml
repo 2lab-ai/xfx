@@ -3,7 +3,7 @@
 # process or nothing -- and started only by `process::spawn`, under the one
 # lock every start takes; a pipe is made only by `process::pipe`, under the
 # same lock; nothing replaces the process through a call named here, the
-# raw `syscall` included. Checked on the resolved call, so an aliased
+# raw `syscall` included, but `process::start_over`, with xfx itself. Checked on the resolved call, so an aliased
 # `Command`, a `map(Command::new)`, a `<Command>::new`, a command started in
 # a later statement and a `Command::spawn(&mut c)` are each caught; inline
 # `asm!` and a dependency's own wrapper of these are not.
@@ -50,7 +50,7 @@ disallowed-methods = [
   { path = "tokio::process::Command::spawn", reason = "a child is started by crate::process::spawn, under the one lock every start takes", allow-invalid = true },
   { path = "tokio::process::Command::status", reason = "a child is started by crate::process::spawn, under the one lock every start takes", allow-invalid = true },
   { path = "tokio::process::Command::output", reason = "a child is started by crate::process::spawn, under the one lock every start takes", allow-invalid = true },
-  { path = "std::os::unix::process::CommandExt::exec", reason = "nothing replaces the process: a start is crate::process::spawn's" },
+  { path = "std::os::unix::process::CommandExt::exec", reason = "only crate::process::start_over replaces the process, with xfx itself: a start is crate::process::spawn's" },
   { path = "libc::execv", reason = "nothing replaces the process: a start is crate::process::spawn's" },
   { path = "libc::execve", reason = "nothing replaces the process: a start is crate::process::spawn's" },
   { path = "libc::execvp", reason = "nothing replaces the process: a start is crate::process::spawn's" },

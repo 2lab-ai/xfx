@@ -3304,6 +3304,10 @@ CHOICE_MARK = "❯ "
 # transcript used to write, and is the document row an approval is asked under.
 READ_NOTES = "Read notes.txt"
 
+# The name in that row, as the row's bytes end once the read is done: a link to
+# the file, which a call still running has not got.
+READ_NOTES_WRITTEN = "notes.txt\x1b]8;;\x1b\\"
+
 # The line a cancelled turn leaves in the document (`src/tui/shell.rs`'s
 # `cancelled_line`; `.prd/tui-phase5/receipts/cancel-marker`, fx v0.0.16's
 # `▪ Cancelled · What can fx do differently?`, in this product's name). It
@@ -3507,7 +3511,7 @@ class Trial:
         env = {
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
             "HOME": self.home,
-            "TERM": "dumb",
+            "TERM": "xterm-256color",
             "XFX_TUI": "1",
             "AI_GATEWAY_API_KEY": FAKE_KEY,
         }
@@ -3819,7 +3823,7 @@ RULE = "\u2500"
 # token suffix once the turn has spent any. Anchored at both ends so a document
 # row that merely mentions thinking cannot pass for it.
 ACTIVITY_ROW = re.compile(
-    r"^[\u2022 ] (?:Thinking|Generating|Running) \((?:\d+h)?(?:\d+m)?\d+s\)"
+    r"^[\u2022 ] (?:Working|Thinking|Generating|Running) \((?:\d+h)?(?:\d+m)?\d+s\)"
     r"(?: \(\u2191\d+(?:\.\d)?k? \u2193\d+(?:\.\d)?k?\))?$"
 )
 
@@ -3827,8 +3831,9 @@ ACTIVITY_ROW = re.compile(
 # The dim row a cleanly ended turn writes under its answer (`3efe232`,
 # `shell.rs`'s `Tally::line`): two columns in, the elapsed time as
 # `formatDurationCompact` says it, and the token counts once either is non-zero.
+# What the turn did leads it (`Explored 1 file · `, `1 file changed +1 -1 · `).
 SUMMARY_ROW = re.compile(
-    r"^  (?:\d+s|\d+m \d+s|\d+h \d{2}m)(?: \(\u2191\d+(?:\.\d)?k? \u2193\d+(?:\.\d)?k?\))?$"
+    r"^  (?:(?:Explored \d+|Ran \d+|\d+ files? changed) .*\S \u00b7 )?(?:\d+s|\d+m \d+s|\d+h \d{2}m)(?: \(\u2191\d+(?:\.\d)?k? \u2193\d+(?:\.\d)?k?\))?$"
 )
 
 
@@ -5299,7 +5304,7 @@ def asked_on_the_alternate_plane(run, trial, what):
     complete, which is where every later search for the repaint starts.
     """
     trial.send("edit the notes " + run.nonce + "\r")
-    trial.wait_for(READ_NOTES)
+    trial.wait_for(READ_NOTES_WRITTEN)
     trial.wait_for(ALTERNATE_ENTER)
     trial.wait_until(
         "%s: the question to be painted on the plane it took" % what,
@@ -6576,13 +6581,13 @@ activity_marker = "\u2022"
 
 
 def scenario_9(run):
-    """`Thinking` while the fixture withholds, and a clock that stops for a person."""
+    """`Working` while the fixture withholds, and a clock that stops for a person."""
     quiet = start_fixture(run, [fixtures.hang()], name="quiet")
     trial = run.trial("thinking", gateway=quiet).settled()
     trial.send("think about " + run.nonce + "\r")
     # Response-only **and** positional, read off the grid: the row the band
     # found **as its activity row** -- above the composer, over the blank row
-    # that keeps it from the draft -- saying `Thinking`. A needle matched
+    # that keeps it from the draft -- saying `Working`. A needle matched
     # anywhere on the wire would be satisfied by the word appearing in the
     # document; this one is satisfied only by the band's own row.
     #
@@ -6592,8 +6597,8 @@ def scenario_9(run):
     # structure instead: the document's own blank row above it (the card's),
     # one blank row under it, then the composer.
     trial.wait_until(
-        "the activity row to say Thinking",
-        lambda _t: (activity_text(trial.peek()) or "")[2:].startswith("Thinking"),
+        "the activity row to say Working",
+        lambda _t: (activity_text(trial.peek()) or "")[2:].startswith("Working"),
     )
     # Off the activity row rather than off the wire: a second that ticked over
     # writes the one digit that changed, so the wire never carries `2s` whole.
@@ -6608,14 +6613,14 @@ def scenario_9(run):
     # a cell of its own whether it is lit or dark (`src/tui/activity.rs`: `•`
     # for half a second and then a space for half a second, so the text beside
     # it does not step left and right twice a second), so a grid catches
-    # `• Thinking (2s) (↑12 ↓0)` half the time and `  Thinking (2s) …` the
+    # `• Working (2s) (↑12 ↓0)` half the time and `  Working (2s) …` the
     # other half. `ACTIVITY_ROW` matches both faces and nothing else.
     row = activity_text(grid) or ""
     run.require(
         band is not None
         and band.activity is not None
         and row[:1] in (activity_marker, " ")
-        and row[2:].startswith("Thinking (")
+        and row[2:].startswith("Working (")
         and (activity_seconds(grid) or 0) >= 2,
         "the activity row is the band's own, marked, and counting: %r" % row,
     )
@@ -6709,7 +6714,7 @@ def scenario_9(run):
     lit.wait_until(
         "a completed frame carrying the activity row in the light palette",
         lambda _t: light_label(lit.peek()) == {"\x1b[38;5;238m"}
-        and (activity_text(lit.peek()) or "")[2:].startswith("Thinking"),
+        and (activity_text(lit.peek()) or "")[2:].startswith("Working"),
     )
     grid_light = lit.grid("thinking-light")
     run.require(
@@ -6832,7 +6837,7 @@ def scenario_10(run):
     to the call and to the turn, by the file and by what the fixture is asked
     next; the two claims that changed are replaced by fx's, for the same keys.
     A refusal reaches the user as the call's own row in the tool group
-    (`Denied file`, `Cancelled file`) where it used to be an `edit_file
+    (`Denied notes.txt`, `Cancelled notes.txt`) where it used to be an `edit_file
     refused` line.
     """
     marker = run.marker("panel")
@@ -6876,7 +6881,7 @@ def scenario_10(run):
     run.require(grid.text().strip() != "", "the screen is not blank")
     run.require(grid.find(marker) is not None, "the fixture's own marker is rendered")
     run.require(
-        grid.find("Edited notes.txt +1 / -1") is not None,
+        grid.find("Edited notes.txt +1/-1") is not None,
         "the edit's row in the tool group says what it did: %r" % grid.text(),
     )
     run.require(
@@ -6903,7 +6908,7 @@ def scenario_10(run):
     run.require(read(no.notes) == "alpha\n", "`3` left the file alone")
     grid = no.grid("refused")
     run.require(
-        grid.find("Denied file") is not None,
+        grid.find("Denied notes.txt") is not None,
         "and the refusal reached the user as the call's own row rather than being silent: %r"
         % grid.text(),
     )
@@ -6934,12 +6939,12 @@ def scenario_10(run):
     # under it, and nothing more is asked of the model.
     fixture, escaped = ask("answer-escape")
     escaped.send(b"\x1b")
-    grid = on_the_grid(escaped, "▪ Cancelled file", "the escaped call's cancelled line")
+    grid = on_the_grid(escaped, "▪ Cancelled notes.txt", "the escaped call's cancelled line")
     escaped.grid("escaped")
     run.require(read(escaped.notes) == "alpha\n", "Esc refused the call")
     run.require(
-        grid.find("Cancelled file") is not None
-        and grid.find("▪ Cancelled file · What can xfx do differently?") is not None,
+        grid.find("└ Cancelled notes.txt") is not None
+        and grid.find("▪ Cancelled notes.txt · What can xfx do differently?") is not None,
         "the call's row and the turn's cancelled line say the turn was stopped: %r" % grid.text(),
     )
     run.require(
@@ -6966,7 +6971,7 @@ def scenario_10(run):
     run.require(read(cancelled.notes) == "alpha\n", "Ctrl-C refused the call")
     grid = cancelled.grid("refused-by-ctrl-c")
     run.require(
-        grid.find("Denied file") is not None and grid.find(marker) is not None,
+        grid.find("Denied notes.txt") is not None and grid.find(marker) is not None,
         "the call was denied and the turn went on to its conclusion: %r" % grid.text(),
     )
     run.require(
@@ -7526,7 +7531,7 @@ def settled_band(run, trial, what):
     band keeps its activity row -- and, per [`band_is_idle`], the row it keeps
     is the document's last line. So a grid taken on one side of the release and
     a grid taken on the other disagree about that row: the released one holds
-    the tail of the answer there and the running one holds `• Thinking  0s`.
+    the tail of the answer there and the running one holds `• Working (0s)`.
     Scenario 13 was comparing two painters across that difference, which is a
     property of the scheduler and not of either painter.
 
@@ -9693,7 +9698,7 @@ def scenario_20(run):
     trial.send("edit the notes " + run.nonce + "\r")
     # The document row the tool wrote before the question, which is what makes
     # "the user's own screen survived" a claim with something on it.
-    trial.wait_for(READ_NOTES)
+    trial.wait_for(READ_NOTES_WRITTEN)
 
     trial.wait_for(ALTERNATE_ENTER)
     # Waited for on the **grid** rather than on the wire, because `peek` reads
@@ -11256,7 +11261,7 @@ def scenario_25(run):
         "the refused call wrote its file anyway",
     )
     run.require(
-        grid.find("Denied file") is not None,
+        grid.find("Denied " + os.path.basename(fixtures.AMENDMENT_PATH)) is not None,
         "the call Ctrl-C refused says so in its row: %r" % grid.text(),
     )
     body = amended_request(cancelled_fixture, "call-0")
@@ -11522,7 +11527,7 @@ def scenario_26(run):
     # of stage 1 surviving in the combined document behind it.
     run.require(read(trial.notes) == "alpha\n", "the notes are unedited before any panel asked")
     trial.send("edit the notes " + run.nonce + "\r")
-    trial.wait_for(READ_NOTES)
+    trial.wait_for(READ_NOTES_WRITTEN)
     panel = on_the_grid(trial, PERMISSION_TITLE, "the approval panel to be committed")
     trial.grid("panel-grown")
     run.require(panel.find(DONT_APPLY) is not None, "the refusal is on the screen")
@@ -11555,7 +11560,7 @@ def scenario_26(run):
     run.require(
         panel_band is not None
         and panel.row_text(panel_band.top - 1) == ""
-        and panel.row_text(panel_band.top - 2) == "\u2514 " + READ_NOTES,
+        and panel.row_text(panel_band.top - 2) == "\u25cf " + READ_NOTES,
         "the band's top is directly under the document's blank row, its last written row the "
         "read's, which it did not paint over: %r"
         % ([panel.row_text(row) for row in range(max(panel_band.top - 2, 0), panel_band.top)] if panel_band else None,),
@@ -11721,7 +11726,7 @@ def scenario_26b(run):
     from_a_known_composer(run, trial, "yield")
 
     trial.send("edit the notes " + run.nonce + "\r")
-    trial.wait_for(READ_NOTES)
+    trial.wait_for(READ_NOTES_WRITTEN)
     trial.wait_until(
         "the edit call's own request to be captured and held",
         lambda _t: fixture.request_count() == 2,
