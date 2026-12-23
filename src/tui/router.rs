@@ -47,7 +47,7 @@ pub(crate) trait CommandHandlers {
     fn resume(&mut self);
     /// `/rename`, with the rest of the line -- already trimmed, and empty when
     /// there was none, which is the one refusal that names the command's own
-    /// grammar (`usage: /rename <title>`).
+    /// grammar (`usage: /rename [title]`).
     fn rename(&mut self, argument: &str);
     fn goal(&mut self, argument: &str);
     /// `/fork`: the menu of the session's prompts a fork can start before. It

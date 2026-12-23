@@ -467,6 +467,10 @@ pub(crate) enum UiEvent {
     /// as upstream's poll only asks for a footer frame
     /// (`pollSessionTitleGeneration`, `app_session_runtime.zig:3706-3779`).
     SessionTitled(String),
+    /// What a `/rename` with no title came to: the title a model gave the
+    /// session, which is the person's from here on, or why the session keeps
+    /// the one it has ([`super::titles::Unavailable::said`]).
+    NamedAgain(Result<String, String>),
     /// What `/undo` did ([`TurnControl::Undo`]): upstream's `» undo: …`
     /// notice, always neutral (`commandUndoLast`, `app_commands.zig:1286-1290`).
     ///
@@ -941,6 +945,9 @@ impl UiEvent {
             // A model's words, cleaned of controls already
             // (`super::titles::sanitize`); not exempt.
             Self::SessionTitled(title) => Self::SessionTitled(inert_owned(title)),
+            Self::NamedAgain(answer) => {
+                Self::NamedAgain(answer.map(inert_owned).map_err(inert_owned))
+            }
             // The notice quotes paths, which are the filesystem's words. The
             // directories travel as paths rather than text: the picker spells
             // each one through `access::terminal_safe` when it paints it,

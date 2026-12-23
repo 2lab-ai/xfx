@@ -11,6 +11,13 @@ upstream `fx`.** What is and is not implemented lives in
 
 ### Added
 
+- `/fork` can start after the last answer: `Fork at this exact point`, the row it
+  opens on. A session another xfx has open can be forked from `/resume` with `f`.
+- A fork keeps every permission rule of the session it was made from, allows and
+  denies, as they stand. It holds nothing wider.
+- `/rename` with no title has a model name the session from its newest messages.
+- Sessions on llmux get a title from a model too: one request to the session's own
+  model at its lowest effort. `/settings` turns it off with `Session titles`.
 - `/goal` and `xfx goal` keep working on a task until the model closes it, needs
   input or stops making progress, and say which it was. `xfx goal` takes the
   permission flags of `xfx ask`: `--auto`, `--full-access`, `--yolo`, `--add-dir`.
@@ -46,6 +53,7 @@ upstream `fx`.** What is and is not implemented lives in
 
 ### Fixed
 
+- Forking a very large session no longer reads it whole into memory.
 - Closing a menu gives back what you had typed, with its pictures and pasted
   text. Escape and Ctrl+C close every menu, and so does Ctrl+D when nothing is
   typed in it. None of them quits xfx any more, and Ctrl+O no longer hides a menu.

@@ -314,6 +314,13 @@ const FORK_UNSAVED: &str = "/fork needs a saved session";
 /// `/rename` with no saved session to name (`app_commands.zig:3031@481104fd`).
 const RENAME_UNSAVED: &str = "no active session to rename";
 
+/// What a `/rename` with no title says at once (`announceTitleRenameStart`,
+/// `app_session_runtime.zig` v0.0.21).
+const NAMING: &str = "naming the session from its recent messages\u{2026}";
+const ALREADY_NAMING: &str = "already naming the session";
+const NOTHING_TO_NAME: &str = "nothing to name yet: send a message first";
+const TITLE_NEEDS_SIGN_IN: &str = "the title model needs a sign-in that this provider takes";
+
 /// What stands over the command that resumes the session a fork was made from
 /// (`writeResumeNotice`, `app_session_runtime.zig` v0.0.21).
 const RESUME_ORIGINAL: &str = "Resume the original session with:";
@@ -5445,6 +5452,13 @@ impl Shell {
                     self.retitle();
                 }
             }
+            UiEvent::NamedAgain(Ok(title)) => {
+                self.session_title = Some(title.clone());
+                self.titled_by_user = true;
+                self.retitle();
+                self.announce(renamed(&title));
+            }
+            UiEvent::NamedAgain(Err(why)) => self.announce(self.kept_title(&why)),
             UiEvent::ResumeFailed { id, failure } => {
                 if let Some(sessions) = self.sessions.as_mut() {
                     sessions.failed(id, failure);
@@ -15655,13 +15669,13 @@ impl CommandHandlers for Shell {
         }
     }
 
-    /// `/rename <title>` (`handleRenameCommand`, `app_commands.zig:3815-3858`).
+    /// `/rename [title]` (`handleRenameCommand`, `app_commands.zig` v0.0.21).
+    /// With none, a model gives it one ([`Self::name_again`]).
     ///
-    /// The title is judged here, by the store's own rule
-    /// ([`crate::session::validate_title`]), and refused at once in upstream's
-    /// words: `✗ usage: /rename <title>` with no topic for an empty one,
-    /// `✗ session: title is too long` and `✗ session: title must be printable
-    /// text` for the other two.
+    /// The title is judged here ([`interactive::typed_title`]) and refused at
+    /// once, in upstream's words ([`interactive::title_refusal`]): under
+    /// `session`, but for the usage line that an empty pair of quotes gets.
+    /// The one it has already is written again, so that it is the person's.
     ///
     /// An accepted one **applies at once**, as upstream's does whether or not
     /// a response is streaming: the window takes the title, as upstream
@@ -15677,7 +15691,11 @@ impl CommandHandlers for Shell {
     /// carries it and a reset, so a title typed after a `/new` names the
     /// session that `/new` starts.
     fn rename(&mut self, argument: &str) {
-        let title = match crate::session::validate_title(argument) {
+        if argument.trim().is_empty() {
+            self.name_again();
+            return;
+        }
+        let title = match interactive::typed_title(argument) {
             Ok(title) => title.to_string(),
             Err(problem) => {
                 let topic = if problem == crate::session::TitleError::Empty {
@@ -15700,7 +15718,9 @@ impl CommandHandlers for Shell {
             self.write_notice(&notice::Notice::error("session", RENAME_UNSAVED));
             return;
         }
-        let announced = self.work.outstanding() > 0;
+        self.work.title_typed();
+        let unchanged = self.session_title.as_ref() == Some(&title);
+        let announced = unchanged || self.work.outstanding() > 0;
         self.work.control(TurnControl::Rename {
             title: title.clone(),
             announced,
@@ -15708,7 +15728,12 @@ impl CommandHandlers for Shell {
         self.session_title = Some(title.clone());
         self.titled_by_user = true;
         self.retitle();
-        if announced {
+        if unchanged {
+            self.announce(notice::Notice::neutral(
+                "session",
+                format!("already named \"{title}\""),
+            ));
+        } else if announced {
             self.announce(renamed(&title));
         }
     }
@@ -17349,7 +17374,7 @@ impl Shell {
             }
             // A title for the conversation the reset dropped: the session it
             // names is in scrollback now, and the next one has none yet.
-            UiEvent::SessionTitled(_) => true,
+            UiEvent::SessionTitled(_) | UiEvent::NamedAgain(_) => true,
             // A compaction the reset stopped: its sentence is about the
             // conversation that was dropped.
             UiEvent::Compaction(_) => {
@@ -17501,6 +17526,37 @@ impl Shell {
         if self.session_title.take().is_some() {
             self.retitle();
         }
+    }
+
+    /// `/rename` with no title: a model names the session from its newest
+    /// messages, and what became of it is said when it answers
+    /// ([`UiEvent::NamedAgain`]). Nothing waits for it, a turn included.
+    fn name_again(&mut self) {
+        let notice = match self.work.ask_rename() {
+            super::titles::Start::Started => notice::Notice::neutral("session", NAMING),
+            super::titles::Start::Running => notice::Notice::neutral("session", ALREADY_NAMING),
+            super::titles::Start::NothingToName => {
+                notice::Notice::neutral("session", NOTHING_TO_NAME)
+            }
+            super::titles::Start::NobodyToAsk if self.unsaved => {
+                notice::Notice::error("session", RENAME_UNSAVED)
+            }
+            super::titles::Start::NobodyToAsk => self.kept_title(TITLE_NEEDS_SIGN_IN),
+            super::titles::Start::Failed => self.kept_title(super::titles::NOT_STARTED),
+        };
+        self.announce(notice);
+    }
+
+    /// A `/rename` with no title that gave none, and `why`
+    /// (`writeTitleRenameKeptText`).
+    fn kept_title(&self, why: &str) -> notice::Notice {
+        notice::Notice::warning(
+            "session",
+            match &self.session_title {
+                Some(title) => format!("kept \"{title}\": {why}"),
+                None => format!("kept the current title: {why}"),
+            },
+        )
     }
 
     /// The band's half of upstream's gate for asking a model to title the
@@ -36628,10 +36684,10 @@ mod tests {
         // `fx-basic-40x120-rename-empty.txt` and `-rename-title.txt`.
         let mut shell = shell(24, 120);
         let _ = shell.take_title();
-        shell.route_bytes(b"/rename\r");
+        shell.route_bytes(b"/rename \"\"\r");
         assert_eq!(
             shell.document(),
-            said(notice::Notice::error("", "usage: /rename <title>"))
+            said(notice::Notice::error("", "usage: /rename [title]"))
         );
         assert_eq!(shell.document(), Vec::<String>::new());
         assert_eq!(
@@ -36642,7 +36698,15 @@ mod tests {
         shell.route_bytes(format!("/rename {}\r", "x".repeat(241)).as_bytes());
         assert_eq!(
             shell.document(),
-            said(notice::Notice::error("session", "title is too long"))
+            said(notice::Notice::error(
+                "session",
+                "title is too long (at most 240 bytes)"
+            ))
+        );
+        CommandHandlers::rename(&mut *shell, "a\nb");
+        assert_eq!(
+            shell.document(),
+            said(notice::Notice::error("session", "title must be one line"))
         );
         CommandHandlers::rename(&mut *shell, "a\tb");
         assert_eq!(
@@ -36676,6 +36740,23 @@ mod tests {
         assert_eq!(
             visible_text(&shell.document()[0]),
             "» session: renamed to \"My Title\""
+        );
+        // The title it has: written again, so that it is the person's, and
+        // said to be the one it had.
+        shell.route_bytes(b"/rename 'My Title'\r");
+        assert_eq!(
+            shell.controlled(),
+            Some(TurnControl::Rename {
+                title: "My Title".to_string(),
+                announced: true,
+            })
+        );
+        assert_eq!(
+            shell.document(),
+            said(notice::Notice::neutral(
+                "session",
+                "already named \"My Title\""
+            ))
         );
         // A store that refused: the title stays this process's, and the
         // warning says so (`app_commands.zig:3833-3846`).
@@ -36799,6 +36880,76 @@ mod tests {
         assert!(visible_text(&shell.hint_row()).contains("Fix the renderer"));
     }
 
+    #[test]
+    fn rename_with_no_title_asks_a_model_and_says_what_came_of_it() {
+        // `fx-rename-generate-40x120-*`, and `announceTitleRenameStart`.
+        let neutral = |body: &str| said(notice::Notice::neutral("session", body));
+        let warning = |body: &str| said(notice::Notice::warning("session", body));
+        let mut shell = shell(24, 120);
+        let _ = shell.take_title();
+        let _answers = asking_desk(&mut shell);
+        shell.route_bytes(b"/rename\r");
+        assert_eq!(
+            shell.document(),
+            neutral("nothing to name yet: send a message first")
+        );
+        let desk = shell.work.title_desk().clone();
+        desk.publish_recent(Some((0, "User: a".to_string())));
+        shell.route_bytes(b"/rename\r");
+        assert_eq!(
+            shell.document(),
+            neutral("naming the session from its recent messages\u{2026}")
+        );
+        shell.route_bytes(b"/rename  \r");
+        assert_eq!(shell.document(), neutral("already naming the session"));
+        assert_eq!(shell.controlled(), None, "no title reached the runtime");
+        assert!(shell.take_title().is_none());
+
+        shell.apply(UiEvent::NamedAgain(Err("a reason".to_string())));
+        assert_eq!(
+            shell.document(),
+            warning("kept the current title: a reason")
+        );
+        shell.apply(UiEvent::NamedAgain(Ok("Renderer loop".to_string())));
+        assert_eq!(shell.document(), neutral("renamed to \"Renderer loop\""));
+        assert_eq!(shell.take_title().as_deref(), Some("Renderer loop"));
+        // The person's from here on: a title nobody asked for is not shown.
+        shell.apply(UiEvent::SessionTitled("Late".to_string()));
+        assert!(shell.take_title().is_none());
+        shell.apply(UiEvent::NamedAgain(Err("a reason".to_string())));
+        assert_eq!(
+            shell.document(),
+            warning("kept \"Renderer loop\": a reason")
+        );
+
+        // A title typed while one is asked for is the title: the desk waits
+        // for no answer any more.
+        shell.route_bytes(b"/rename Mine\r");
+        let _ = shell.document();
+        shell.route_bytes(b"/rename\r");
+        assert_eq!(
+            shell.document(),
+            neutral("naming the session from its recent messages\u{2026}")
+        );
+        // Nobody to ask.
+        shell.work.title_typed();
+        desk.publish_asker(None);
+        shell.route_bytes(b"/rename\r");
+        assert_eq!(
+            shell.document(),
+            warning("kept \"Mine\": the title model needs a sign-in that this provider takes")
+        );
+        shell.unsaved = true;
+        shell.route_bytes(b"/rename\r");
+        assert_eq!(
+            shell.document(),
+            said(notice::Notice::error(
+                "session",
+                "no active session to rename"
+            ))
+        );
+    }
+
     /// The fixture's desk, with somewhere to ask published as the runtime
     /// publishes it, and answered by `answer` -- no network.
     fn asking_desk(shell: &mut Fixture) -> super::super::titles::Answers {
@@ -36829,7 +36980,7 @@ mod tests {
         .expect("a credential");
         let (desk, answers) =
             super::super::titles::TitleDesk::answering(true, move |_| outcome.clone());
-        desk.publish_asker(Some((
+        desk.publish_asker(Some(super::super::titles::TitleModel::Gateway(
             crate::gateway::Endpoint::resolve(Some("http://127.0.0.1:9/v4/ai/language-model"))
                 .expect("a loopback endpoint"),
             credential,
@@ -58548,7 +58699,7 @@ mod tests {
         assert!(shell.editor.entities().skills().is_empty());
         assert_eq!(shell.editor.text(), "");
         assert!(
-            joined(&shell.document()).contains("usage: /rename <title>"),
+            joined(&shell.document()).contains("nothing to name yet"),
             "{:#?}",
             shell.document()
         );

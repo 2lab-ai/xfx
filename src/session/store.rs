@@ -1756,7 +1756,9 @@ pub enum TitleError {
     Empty,
     /// Over [`MAX_RENAMED_TITLE_BYTES`].
     TooLong,
-    /// A control character: a line break, a tab, an escape, a DEL.
+    /// A line break inside it.
+    Multiline,
+    /// Any other control character: a tab, an escape, a DEL.
     NotPrintable,
 }
 
@@ -1779,6 +1781,9 @@ pub fn validate_title(raw: &str) -> Result<&str, TitleError> {
     }
     if title.len() > MAX_RENAMED_TITLE_BYTES {
         return Err(TitleError::TooLong);
+    }
+    if title.contains(['\r', '\n']) {
+        return Err(TitleError::Multiline);
     }
     if title.bytes().any(|byte| byte < 0x20 || byte == 0x7f) {
         return Err(TitleError::NotPrintable);
@@ -5785,6 +5790,7 @@ mod tests {
             validate_title(&"\u{ac00}".repeat(81)),
             Err(TitleError::TooLong)
         );
+        assert_eq!(validate_title("a\nb"), Err(TitleError::Multiline));
         assert_eq!(validate_title("a\tb"), Err(TitleError::NotPrintable));
         assert_eq!(
             validate_title("a\u{1b}]2;x\u{7}"),

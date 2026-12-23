@@ -713,6 +713,16 @@ impl WorkHandle {
         self.titles.ask(excerpt)
     }
 
+    /// A `/rename` with no title ([`super::titles::TitleDesk::ask_again`]).
+    pub(crate) fn ask_rename(&self) -> super::titles::Start {
+        self.titles.ask_again()
+    }
+
+    /// A `/rename` with one: it is the title, whatever a model answers now.
+    pub(crate) fn title_typed(&self) {
+        self.titles.forget_renaming();
+    }
+
     /// The conversation the band shows was let go of -- `/new`, `/clear`,
     /// `/reset` -- at the keystroke: one asked from here on is about the
     /// next, and a question about this one runs on to an answer that is
@@ -2216,24 +2226,36 @@ impl Runtime {
             .map_err(|err| err.to_string())
     }
 
-    /// Where a title is asked from now: the Gateway with its key, or nobody
-    /// (`sessionTitleModel`, `vercel-labs/fx@c1db9191 src/main.zig:471-475`:
-    /// the Gateway names a title model, a configured provider -- llmux's
-    /// place here -- names none), at the endpoint every turn goes to
-    /// (`Bundle::select`).
+    /// Where a title is asked from now, and of which model
+    /// ([`super::titles::TitleModel`]), or nobody: a Gateway with no key, and a
+    /// provider the settings name wrongly.
     ///
     /// Nobody for an unsaved session: upstream titles only the session it
     /// saves, and with no store it has none, so no prompt excerpt goes to a
     /// title model (`activeSessionId(app) orelse return`,
     /// `maybeStartSessionTitleGeneration`,
     /// `src/core/app/app_session_runtime.zig:3036@481104fd`).
-    fn title_asker(&self) -> Option<(crate::gateway::Endpoint, crate::config::Credential)> {
-        if self.store.is_unsaved() {
+    fn title_asker(&self) -> Option<super::titles::TitleModel> {
+        use super::titles::TitleModel;
+        if self.store.is_unsaved() || self.config.provider_rejected.is_some() {
             return None;
         }
-        let credential = gateway_credential(&self.config)?.clone();
-        let endpoint = crate::gateway::Endpoint::from_process().ok()?;
-        Some((endpoint, credential))
+        match self.config.provider {
+            // At the endpoint every turn goes to (`Bundle::select`).
+            ProviderId::Gateway => Some(TitleModel::Gateway(
+                crate::gateway::Endpoint::from_process().ok()?,
+                gateway_credential(&self.config)?.clone(),
+            )),
+            ProviderId::Llmux => {
+                let url = self.config.llmux_url.as_deref()?;
+                let row = self.selector.entry(self.model());
+                Some(TitleModel::Llmux {
+                    endpoint: crate::llmux::endpoint(url, crate::llmux::URL_KEY).ok()?,
+                    model: self.model().to_string(),
+                    effort: row.and_then(|row| row.efforts.first().cloned()),
+                })
+            }
+        }
     }
 
     /// Drops a title that came back for a conversation not yet opened, now
@@ -2362,7 +2384,8 @@ impl Runtime {
         Some(title.to_string())
     }
 
-    /// Publishes what `/copy` would copy from the conversation as it stands.
+    /// Publishes what `/copy` would copy from the conversation as it stands,
+    /// and the newest messages a `/rename` with no title names it from.
     ///
     /// Read out of the session log's own state ([`last_reply`]) rather than
     /// out of the stream the UI was shown, because that stream has been made
@@ -2374,6 +2397,14 @@ impl Runtime {
                 .as_ref()
                 .and_then(|conversation| last_reply(conversation.recorder.state())),
         );
+        self.titles
+            .publish_recent(self.conversation.as_ref().and_then(|conversation| {
+                let turns = &conversation.recorder.state().turns;
+                Some((
+                    self.conversation_lineage?,
+                    super::titles::recent_excerpt(turns)?,
+                ))
+            }));
     }
 
     fn apply_goal(
@@ -3676,9 +3707,18 @@ async fn turn_loop(
                 continue;
             }
             Taken::Nothing => continue,
-            Taken::Catalog => continue,
+            Taken::Catalog => {
+                // A llmux model's title is asked for at the lowest effort its
+                // row lists.
+                state.titles.publish_asker(state.title_asker());
+                continue;
+            }
             Taken::CatalogAsked(ask) => {
                 ask_catalog(&mut state, events, ask).await;
+                continue;
+            }
+            Taken::Title(titled) if titled.about == super::titles::About::RecentMessages => {
+                name_again(&mut state, &titled, events, &cancel).await;
                 continue;
             }
             Taken::Title(titled) => {
@@ -6014,6 +6054,24 @@ async fn write_rename(
     }
 }
 
+/// The answer to a `/rename` with no title, between turns (`applyTitleRename`,
+/// `app_session_runtime.zig` v0.0.21): the person's own title from here on,
+/// written as one they type is.
+async fn name_again(
+    state: &mut Runtime,
+    titled: &super::titles::Titled,
+    events: &Sender<UiEvent>,
+    cancel: &Cancellation,
+) {
+    if !state.titles.settle(titled) {
+        return;
+    }
+    bridge::send_terminal(events, UiEvent::NamedAgain(titled.named())).await;
+    if let Some(title) = titled.title() {
+        write_rename(state, title, true, events, cancel).await;
+    }
+}
+
 /// The session is ending under a reset a shutdown outranked
 /// ([`raced_against_control`]): a title typed after that reset still names
 /// the session it would have started, and the shell has already said so.
@@ -6086,6 +6144,15 @@ async fn titled_while<F: Future>(
             biased;
             titled = answers.next() => {
                 if !desk.settle(&titled) {
+                    continue;
+                }
+                // Written when the turn lets go of the log, in its place among
+                // the renames typed meanwhile.
+                if titled.about == super::titles::About::RecentMessages {
+                    if let Some(title) = titled.title() {
+                        control.defer_rename(title.to_string(), false, true);
+                    }
+                    bridge::send_terminal(events, UiEvent::NamedAgain(titled.named())).await;
                     continue;
                 }
                 // A `/rename` typed during the turn is put aside until it
@@ -9822,12 +9889,12 @@ mod tests {
         let named = SessionId::parse(&fork).expect("an id");
         assert_ne!(named, source);
         let folder = state.store.folder(&named).expect("it is saved");
-        assert_eq!(folder, theirs.path());
+        assert_eq!(folder, theirs.path().canonicalize().expect("a real path"));
         let replay = state
             .resume_by_id(&fork, Elsewhere::OpenHere, &none)
             .expect("opened here, as the person said");
         assert_eq!(replay.title.as_deref(), Some("alpha (fork)"));
-        assert_eq!(state.store.folder(&source).expect("reads"), theirs.path());
+        assert_eq!(state.store.folder(&source).expect("reads"), folder);
     }
 
     #[test]
@@ -17274,18 +17341,119 @@ mod tests {
     }
 
     #[test]
-    fn the_desk_asks_only_on_the_gateway_with_a_key() {
-        // `sessionTitleModel` (`src/main.zig:471-475`): the Gateway names a
-        // title model; a configured provider -- llmux's place -- names none.
+    fn the_desk_asks_the_provider_in_force_of_a_model_it_takes() {
+        use super::super::titles::{TitleModel, MODEL};
         let (_home, _workspace, mut state) = titled_runtime(|_| generated("Asked"));
-        assert!(state.title_asker().is_some());
-        state.config.provider = ProviderId::Llmux;
-        state.publish();
-        assert!(!state.titles.ask("fix the renderer"), "llmux was asked");
-        state.config.provider = ProviderId::Gateway;
-        state.config.credential = None;
+        let gateway = state.title_asker().expect("the Gateway");
+        assert!(matches!(gateway, TitleModel::Gateway(..)));
+        assert_eq!(gateway.name(), MODEL);
+        let credential = state.config.credential.take();
         state.publish();
         assert!(!state.titles.ask("fix the renderer"), "asked with no key");
+
+        // llmux takes no key, and is asked of the session's own model.
+        state.config.provider = ProviderId::Llmux;
+        assert!(state.title_asker().is_none(), "asked of no address");
+        state.config.llmux_url = Some("http://127.0.0.1:9".to_string());
+        let model = state.model().to_string();
+        let asked = |state: &Runtime| match state.title_asker() {
+            Some(TitleModel::Llmux { model, effort, .. }) => (model, effort),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(asked(&state), (model.clone(), None), "no catalog yet");
+        let catalog = CatalogState::Loaded(vec![leveled(&model, &["low", "high"])]);
+        state.selector.set_catalog_for_test(catalog);
+        assert_eq!(asked(&state), (model, Some("low".to_string())));
+        state.publish();
+        assert!(state.titles.ask("fix the renderer"), "llmux was not asked");
+        assert!(credential.is_some());
+    }
+
+    #[test]
+    fn a_rename_with_no_title_gives_the_person_a_title_of_their_own_or_says_why_not() {
+        use super::super::titles::{Outcome, Start, Unavailable};
+        // `applyTitleRename`, `app_session_runtime.zig` v0.0.21.
+        let failing = Arc::new(AtomicBool::new(true));
+        let fails = Arc::clone(&failing);
+        let (_home, _workspace, mut state) = titled_runtime(move |excerpt| {
+            assert_eq!(excerpt, "User: fix the renderer");
+            if fails.load(Ordering::SeqCst) {
+                Outcome::Unavailable(Unavailable::Provider(500))
+            } else {
+                generated("Renderer loop")
+            }
+        });
+        let cancel = Cancellation::new(CancelToken::new());
+        let (events, mut seen) = mpsc::channel::<UiEvent>(bridge::UI_EVENTS);
+        state.ready(&CancelToken::new()).expect("a conversation");
+        state.publish_reply();
+        assert_eq!(state.titles.ask_again(), Start::NothingToName);
+        concluded(&mut state, "fix the renderer");
+        state.publish_reply();
+        let mut named = |state: &mut Runtime| {
+            assert_eq!(state.titles.ask_again(), Start::Started);
+            let titled = next_title_within(state, TEST_DRAIN).expect("an answer");
+            on_a_runtime(name_again(state, &titled, &events, &cancel));
+            let said: Vec<UiEvent> = std::iter::from_fn(|| seen.try_recv().ok()).collect();
+            said
+        };
+        let why = "the title model refused the request (server_error)".to_string();
+        assert_eq!(named(&mut state), [UiEvent::NamedAgain(Err(why))]);
+        assert!(rename_frames(&state).is_empty(), "a failure was written");
+        failing.store(false, Ordering::SeqCst);
+        let title = "Renderer loop".to_string();
+        assert_eq!(named(&mut state), [UiEvent::NamedAgain(Ok(title))]);
+        assert_eq!(
+            rename_frames(&state),
+            [r#""event":{"kind":"session_renamed","title":"Renderer loop","source":"user"}}"#]
+        );
+    }
+
+    #[test]
+    fn a_rename_with_no_title_answered_in_a_turn_takes_its_place_among_those_typed() {
+        // The log is the turn's to write until it ends: the title waits with
+        // the renames typed meanwhile, so the last one is the session's.
+        let (_control_tx, control_rx) = mpsc::unbounded_channel::<TurnControl>();
+        let control = ControlChannel::new(control_rx);
+        let (events, mut seen) = mpsc::channel::<UiEvent>(bridge::UI_EVENTS);
+        let (_home, _workspace, state) = titled_runtime(|_| generated("From the model"));
+        let (desk, mut answers) =
+            super::super::titles::TitleDesk::answering(true, |_| generated("From the model"));
+        desk.publish_asker(state.title_asker());
+        desk.publish_recent(Some((desk.lineage(), "User: a".to_string())));
+        assert_eq!(desk.ask_again(), super::super::titles::Start::Started);
+        control.defer_rename("Typed before".to_string(), false, true);
+        let probe = desk.clone();
+        let body = async move {
+            while probe.ask_again() == super::super::titles::Start::Running {
+                tokio::task::yield_now().await;
+            }
+        };
+        let shown = desk.lineage();
+        let ((), kept) = on_a_runtime(titled_while(
+            body,
+            Some(&mut answers),
+            &desk,
+            shown,
+            &control,
+            &events,
+        ));
+        assert!(kept.is_empty(), "written as a title nobody asked for");
+        let title = "From the model".to_string();
+        assert_eq!(seen.try_recv(), Ok(UiEvent::NamedAgain(Ok(title))));
+        let put_aside: Vec<String> = control
+            .take_deferred()
+            .into_iter()
+            .map(|deferred| match deferred {
+                Deferred::Rename {
+                    title,
+                    after_reset: false,
+                    announced: true,
+                } => title,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(put_aside, ["Typed before", "From the model"]);
     }
 
     #[test]

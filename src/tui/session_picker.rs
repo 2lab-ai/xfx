@@ -1381,7 +1381,7 @@ mod tests {
         );
         assert_eq!(
             plain(&rows[4]),
-            "  Renamed alpha session with a much longer title than the othe…    work \u{b7} now \u{b7} 1 turn"
+            "  Renamed alpha session with a much longer title than the oth…    work \u{b7} now \u{b7} 1 turn"
         );
         assert_eq!(picker.height(40, 0), 5);
     }
@@ -1581,7 +1581,7 @@ mod tests {
         let rows = picker.rows(37, 22, PALETTE);
         assert_eq!(
             plain(&rows[4]),
-            "  Renamed alpha session with a much l\u{2026}"
+            "  Renamed alpha session with a much \u{2026}"
         );
         assert_eq!(plain(&rows[2]), "  third question gamma");
     }

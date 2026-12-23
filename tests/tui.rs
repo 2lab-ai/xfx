@@ -12478,10 +12478,9 @@ fn a_prompt_typed_behind_a_provider_switch_is_titled_by_the_provider_switched_to
     // session and provider in force then (`collectPendingPromptCredential`,
     // `vercel-labs/fx@c1db9191 src/core/app/app_auth_runtime.zig:1840-1842`;
     // `finalizePendingSubmission` -> `snapshotPrompt`, `src/main.zig:1238-1266`,
-    // `:1479-1481`). Here: on llmux, which names no title model, the switch
-    // to the Gateway and a prompt typed before the switch is made. Red
-    // before: the prompt asked at the keystroke, of llmux -- nothing -- and
-    // the session the Gateway answered in kept its derived title.
+    // `:1479-1481`). Here: on llmux, the switch to the Gateway and a prompt
+    // typed before the switch is made. Red before: the prompt asked at the
+    // keystroke, of llmux.
     let gateway = FakeGateway::start(vec![support::fake_gateway::Reply::Sse(
         support::fake_gateway::content_only(&["MARKER-AFTER-THE-SWITCH"]),
     )])
@@ -12513,6 +12512,7 @@ fn a_prompt_typed_behind_a_provider_switch_is_titled_by_the_provider_switched_to
         asked[0].json()["prompt"][1]["content"][0]["text"],
         "fix the renderer after the switch"
     );
+    assert!(daemon.title_requests().is_empty(), "llmux was sent it too");
     session.type_bytes(&[0x04]);
     assert_eq!(session.wait_exit().code(), Some(0));
 }
@@ -16822,6 +16822,79 @@ fn a_title_the_gateway_is_slow_to_name_never_holds_up_the_turn() {
     assert_eq!(gateway.title_requests().len(), 1, "no title was asked for");
     release.store(true, std::sync::atomic::Ordering::SeqCst);
     session.wait_for("\u{1b}]0;Held Then Given\u{1b}\\");
+    session.type_bytes(&[0x04]);
+    assert_eq!(session.wait_exit().code(), Some(0));
+}
+
+#[test]
+fn a_llmux_session_is_titled_by_its_own_model_and_named_again_by_a_bare_rename() {
+    use support::fake_llmux::{anthropic_answer, described_catalog, CatalogModel, FakeLlmux};
+    let daemon = FakeLlmux::start(vec![support::fake_gateway::Reply::Sse(anthropic_answer(
+        &["MARKER-ANSWERED"],
+    ))])
+    .with_catalog(described_catalog(&[CatalogModel {
+        id: "claude-fable-5[1m]",
+        aliases: &["fable"],
+        efforts: &["low", "high"],
+        max_context: Some(1_000_000),
+    }]))
+    .with_title("\"Fix the renderer\"");
+    let sandbox = Sandbox::new();
+    let pty = Pty::open();
+    pty.resize(24, 100);
+    let mut session = Session::spawn_without_taking_the_terminal(&pty, {
+        let mut command = sandbox.command_with_llmux(&daemon);
+        command.env("XFX_TUI", "1");
+        command.env_remove("TMUX");
+        command
+    });
+    session.wait_for(READY);
+    session.type_bytes(b"/rename\r");
+    session.wait_for("nothing to name yet: send a message first");
+    session.type_bytes(b"it draws every row twice\r");
+    session.wait_for("MARKER-ANSWERED");
+    session.wait_for("\u{1b}]0;Fix the renderer\u{1b}\\");
+    assert_eq!(daemon.title_requests().len(), 1);
+
+    let deadline = Instant::now() + WAIT;
+    while renames_on_disk(&sandbox).is_empty() && Instant::now() < deadline {
+        std::thread::sleep(IDLE_POLL);
+    }
+    session.type_bytes(b"/rename\r");
+    session.wait_for("naming the session from its recent messages");
+    session.wait_for("renamed to \"Fix the renderer\"");
+
+    let turn = daemon.only_message_request().json();
+    let asked = daemon.title_requests();
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    let [first, again] = [asked[0].json(), asked[1].json()];
+    for request in [&first, &again] {
+        assert_eq!(request["model"], turn["model"]);
+        assert_eq!(request["max_tokens"], 1024);
+        assert!(request.get("tools").is_none(), "{request}");
+        assert_eq!(request["messages"].as_array().map(Vec::len), Some(1));
+    }
+    let said = |request: &Value| request["messages"][0].to_string();
+    assert!(said(&first).contains("\"it draws every row twice\""));
+    assert!(
+        said(&again).contains("User: it draws every row twice\\n\\nAssistant: MARKER-ANSWERED"),
+        "{again}"
+    );
+    // The catalog has answered by the end of a turn.
+    assert_eq!(again["output_config"]["effort"], "low", "{again}");
+    // The second is the person's own.
+    let written = |source: &str| {
+        serde_json::json!({
+            "kind": "session_renamed", "title": "Fix the renderer", "source": source
+        })
+    };
+    while renames_on_disk(&sandbox).len() < 2 && Instant::now() < deadline {
+        std::thread::sleep(IDLE_POLL);
+    }
+    assert_eq!(
+        renames_on_disk(&sandbox),
+        [written("generated"), written("user")]
+    );
     session.type_bytes(&[0x04]);
     assert_eq!(session.wait_exit().code(), Some(0));
 }

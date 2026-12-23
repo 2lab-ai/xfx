@@ -1748,10 +1748,8 @@ from socketserver import TCPServer
 # than hanging the whole run.
 HANG_TIMEOUT = 90.0
 
-# What a session-title request's instructions begin with (`src/tui/titles.rs`,
-# upstream's `instructions_text`, `vercel-labs/fx@c1db9191
-# src/core/session/session_title_generation.zig:23`).
-TITLE_INSTRUCTIONS = "Generate a short title for a conversation"
+# What a session-title request's instructions begin with (`src/tui/titles.rs`).
+TITLE_INSTRUCTIONS = "Generate a short title for "
 
 
 def text_delta(stream_id, delta):
@@ -2356,6 +2354,9 @@ class Llmux:
     def _answer(self, handler):
         length = int(handler.headers.get("content-length", "0"))
         body = handler.rfile.read(length).decode("utf-8", "replace")
+        if handler.command == "POST" and TITLE_INSTRUCTIONS in body:
+            # Kept apart from the script and the record, as the Gateway's are.
+            return self._stream(handler, anthropic_answer())
         record = {
             "method": handler.command,
             "path": handler.path,

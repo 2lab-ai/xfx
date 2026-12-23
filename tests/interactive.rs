@@ -847,7 +847,7 @@ fn slash_rename_titles_a_session_before_any_prompt_and_slash_resume_says_where_t
     session.type_line("/resume");
     session.wait_for("has no picker");
     session.type_line("/rename");
-    session.wait_for("usage: /rename <title>");
+    session.wait_for("this line-oriented shell takes the title: /rename <title>");
     session.type_line("/rename   My Title  ");
     session.wait_for("[shell] session renamed to \"My Title\"");
     assert_eq!(session.quit().code(), Some(0));
