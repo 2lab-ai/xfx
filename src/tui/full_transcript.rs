@@ -93,6 +93,7 @@ use crate::markdown;
 use crate::permission::ApprovalDiff;
 use crate::session::{SessionEvent, TurnStep};
 use crate::tools::head_tail::HeadTail;
+use crate::tools::question::SavedAnswer;
 use crate::tools::{Activity, LineChanges, Outcome, Registry, Shown};
 
 use super::approval_view::{Line as ReviewLine, Review};
@@ -1065,12 +1066,14 @@ enum Body {
     Structure(markdown::Event),
     Notice(Notice),
     Usage(String),
-    /// Rows the document was given already laid out: what a question batch
-    /// leaves behind (`super::question`'s `answered_rows`), a cancelled turn's
-    /// line (`super::shell`'s `cancelled_line`) -- each with what the document
+    /// Rows the document was given already laid out -- a cancelled turn's line
+    /// (`super::shell`'s `cancelled_line`) -- each with what the document
     /// recorded it as, and the mode they were drawn in, so a theme report
     /// recolours them here as it does there.
     Block(Vec<(String, DocumentRow)>, Mode),
+    /// A question batch that was answered, laid out at the screen's width when
+    /// drawn (`super::question`'s `resolution_rows`).
+    Answered(Vec<SavedAnswer>),
     /// Boxed: a call carries its arguments, its result and the change it made,
     /// and a record of one-line notices should not be as wide as that.
     Tool(Box<Call>),
@@ -1675,12 +1678,17 @@ impl FullTranscript {
         self.push(Body::Notice(notice.clone()));
     }
 
-    /// Rows laid out already -- a question batch's resolution, a cancelled
-    /// turn's line -- which close the group as any other block written into
-    /// the document does.
+    /// Rows laid out already -- a cancelled turn's line -- which close the group
+    /// as any other block written into the document does.
     pub(crate) fn block(&mut self, rows: &[(String, DocumentRow)], drawn_in: Mode) {
         self.group_open = false;
         self.push(Body::Block(rows.to_vec(), drawn_in));
+    }
+
+    /// A question batch that was answered, which closes the group as well.
+    pub(crate) fn answered(&mut self, answers: &[SavedAnswer]) {
+        self.group_open = false;
+        self.push(Body::Answered(answers.to_vec()));
     }
 
     /// The turn's summary under its answer.
@@ -2132,13 +2140,22 @@ impl FullTranscript {
             ),
             Body::Tool(call) => (Some(Kind::Tool), self.tool_rows(call, cols, palette)),
             // Upstream heads only the entries it has a kind for (`metadataKind`,
-            // `full_transcript_screen.zig:6028-6056@481104fd`), and a
-            // question's resolution is not one of them. Its rows are the ones
-            // written at the width of the moment; one wider than this screen
-            // runs on to the next row, as upstream's row walker lets it. In
-            // the palette now in force: upstream rewrites a question's
-            // resolution and a cancelled turn's line through its token table
-            // on a theme switch (`retintEntriesForTheme`, `store.zig:3722-3777`,
+            // `full_transcript_screen.zig:6028-6056@481104fd`), and a question's
+            // resolution is not one of them.
+            Body::Answered(answers) => (
+                None,
+                written(
+                    super::question::resolution_rows(answers, cols, &palette)
+                        .into_iter()
+                        .map(|(row, _)| row)
+                        .collect(),
+                ),
+            ),
+            // Rows written at the width of the moment; one wider than this
+            // screen runs on to the next row, as upstream's row walker lets
+            // it. In the palette now in force: upstream rewrites a cancelled
+            // turn's line through its token table on a theme switch
+            // (`retintEntriesForTheme`, `store.zig:3722-3777`,
             // `themeOwnsRawEntry` `:3802-3814`@481104fd), as a report recolours
             // the document's rows (`super::transcript`'s `recoloured`).
             Body::Block(rows, drawn_in) => (
@@ -2527,7 +2544,7 @@ impl Layout {
 // ---------------------------------------------------------------------------
 
 /// `text` without the colour sequences in it.
-fn unpainted(text: &str) -> String {
+pub(crate) fn unpainted(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while !rest.is_empty() {
@@ -3231,6 +3248,18 @@ fn answer(events: &[markdown::Event], cols: u16, palette: Palette) -> Vec<String
     }
     writer.close();
     drained(writer.transcript, palette)
+}
+
+/// `text` laid out as an answer that says it would be, for Markdown that is
+/// shown somewhere else: a question of the model's ([`super::question`]). `text`
+/// is made safe by whoever asks.
+pub(crate) fn markdown_rows(text: &str, cols: u16, palette: Palette) -> Vec<String> {
+    let theme = markdown::theme::builtin(palette.mode == Mode::Light);
+    let mut presenter =
+        markdown::MarkdownProcessor::with_styles(markdown::ansi::Styles::new(theme));
+    let mut events = presenter.feed(text);
+    events.extend(presenter.finish());
+    answer(&events, cols, palette)
 }
 
 /// The answer's writer, on a transcript of its own.

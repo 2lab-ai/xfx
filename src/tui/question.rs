@@ -71,23 +71,29 @@ use std::sync::Arc;
 
 use tokio::sync::mpsc::Sender;
 
+use crate::markdown::theme::sgr_has_param;
 use crate::tools::question::{
-    answer_safe, QuestionEntry, QuestionOption, SavedAnswer, FREEFORM_LABEL,
+    answer_safe, markdown_safe, QuestionEntry, QuestionOption, SavedAnswer, FREEFORM_LABEL,
     MAX_FREEFORM_ENCODED_BYTES,
 };
 use crate::tools::{QuestionReply, QuestionRequester};
 
 use super::approval::ControlChannel;
-use super::approval_view::safe_rows;
+use super::approval_view::{safe_rows, tamed};
 use super::bridge::{park_on, send_ui, Cancellation, TurnControl, UiEvent};
 use super::freeform::{Direction, Freeform};
+use super::full_transcript::{self, unpainted};
 use super::input::Action;
 // What the hint row's right side says while an Escape at a freeform draft has
 // armed the clear (`input_presentation.zig:530-537`): the composer's own
 // words, because it is the composer's own gesture.
 use super::shell::ESCAPE_ARMED;
-use super::theme::{DocumentRow, Palette, CANCELLED_MARK};
+use super::theme::{DocumentRow, Mode, Palette, CANCELLED_MARK};
 use super::wrap::width;
+
+/// A palette for a question about the rows that has nothing to do with their
+/// colours.
+const ANY: Palette = Palette { mode: Mode::Dark };
 
 /// What the question is written into (`question_ui.zig:78`).
 const TITLE_INDENT: &str = "  ";
@@ -97,13 +103,14 @@ const TITLE_INDENT: &str = "  ";
 /// (`question_freeform_layout.zig:22-24`).
 const OPTION_INDENT: &str = "    ";
 
-/// The fewest choices a screen has to be able to show before xfx will ask at
-/// all.
-///
-/// Two, because a question with one visible answer is not a choice; the shell
-/// refuses the batch rather than painting half of it
-/// ([`QuestionPanel::presents_choices`]).
-const MIN_VISIBLE: usize = 2;
+/// The fewest rows a panel is cut to: one of the question, the blank under it,
+/// and the marked choice between two marks of what is out of sight
+/// (`min_panel_rows`, `question_ui.zig@v0.0.21`).
+const MIN_PANEL_ROWS: u16 = 5;
+
+/// The indent an answer's rows have in the transcript, which a description's
+/// place in the panel, and a question's in the record, stand instead of.
+const GUTTER: u16 = 2;
 
 /// The hint row while a model choice is marked, widest first
 /// (`input_presentation.zig:186-190`): the first that fits is shown when the
@@ -330,13 +337,6 @@ struct Entry {
     options: Vec<QuestionOption>,
     /// An index into [`Self::options`].
     selected: usize,
-    /// The first choice the window is showing, as of the last keystroke.
-    ///
-    /// Re-derived at paint time ([`window`]) rather than trusted, because a
-    /// resize changes how many rows the window has without any keystroke
-    /// happening: a panel that painted from a remembered top would put the
-    /// marked choice off the block on the first screen that shrank under it.
-    top: usize,
     /// What this question has been answered with, once it has been.
     answer: Option<String>,
     /// The freeform answer, whether or not the slot is marked right now: its
@@ -359,7 +359,6 @@ impl Entry {
             question: entry.question,
             options,
             selected: 0,
-            top: 0,
             answer: None,
             draft: Freeform::default(),
         }
@@ -388,13 +387,10 @@ impl Entry {
     }
 }
 
-/// The sequences a panel row is painted with, or none at all.
-///
-/// One construction for the text and the paint ([`QuestionPanel::rows`] and
-/// [`QuestionPanel::painted`]): a sequence costs no cells, so the two cannot be
-/// different heights or wrap in different places.
+/// The sequences a panel row is painted with.
 #[derive(Debug, Clone, Copy)]
 struct Pens {
+    palette: Palette,
     /// The question (`bold_style`).
     bold: &'static str,
     /// The marked choice (`selected_completion_style`, which is the welcome
@@ -409,17 +405,9 @@ struct Pens {
 }
 
 impl Pens {
-    /// No sequences at all: the rows as text.
-    const PLAIN: Self = Self {
-        bold: "",
-        marked: "",
-        dim: "",
-        reverse: "",
-        reset: "",
-    };
-
     fn of(palette: &Palette) -> Self {
         Self {
+            palette: *palette,
             bold: palette.bold(),
             marked: palette.subtitle(),
             dim: palette.dim(),
@@ -430,10 +418,33 @@ impl Pens {
 
     /// `text` in `pen`, ended; nothing around an empty run.
     fn run(&self, pen: &str, text: &str) -> String {
-        if pen.is_empty() || text.is_empty() {
-            return text.to_string();
+        if text.is_empty() {
+            return String::new();
         }
         format!("{pen}{text}{}", self.reset)
+    }
+
+    /// A row of Markdown on top of `pen`: its own styles stay, and `pen` comes
+    /// back after each one that ends it, a reset or the parameter `ends`
+    /// (`writeRowOnBaseStyle`, `question_ui.zig@v0.0.21`).
+    fn over(&self, pen: &str, ends: &str, row: &str) -> String {
+        let mut out = pen.to_string();
+        let mut rest = row;
+        while let Some(at) = rest.find('\u{1b}') {
+            let len = super::pacer::escape_at(&rest[at..]).unwrap_or(1);
+            let (head, tail) = rest.split_at(at + len);
+            out.push_str(head);
+            if ["", "0", ends]
+                .iter()
+                .any(|param| sgr_has_param(&head[at..], param))
+            {
+                out.push_str(pen);
+            }
+            rest = tail;
+        }
+        out.push_str(rest);
+        out.push_str(self.reset);
+        out
     }
 
     /// A row cut to `cols` by the painter's own rule, with a run that may have
@@ -442,7 +453,7 @@ impl Pens {
     /// it would leave its colour open over the next one.
     fn finish(&self, row: &str, cols: u16) -> String {
         let cut = super::frame::clip(row, cols);
-        if cut.len() == row.len() || self.reset.is_empty() || !cut.contains('\u{1b}') {
+        if cut.len() == row.len() || !cut.contains('\u{1b}') {
             return cut.to_string();
         }
         format!("{cut}{}", self.reset)
@@ -483,22 +494,15 @@ impl std::fmt::Debug for QuestionPanel {
     }
 }
 
-/// Which choices the panel shows on a screen of a given size, and whether that
-/// screen can really hold it.
-///
-/// A value rather than three readings of the same conditions inside `rows`,
-/// `height` and `apply`: every row the panel paints, the caret's row and the
-/// window the ordinals are checked against all come from exactly these numbers,
-/// and three derivations are three chances to disagree.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Shape {
-    /// The first choice shown.
-    top: usize,
-    /// How many choices are shown, from [`Self::top`].
-    visible: usize,
-    /// Whether the screen can hold the block **and** show enough of it to be a
-    /// question.
-    fits: bool,
+/// The panel laid out for one screen. A value, because the rows it paints, its
+/// height, the caret's row and the choices a digit may take are one answer.
+#[derive(Debug, Default)]
+struct Laid {
+    rows: Vec<String>,
+    /// The row the marked choice begins on, or the caret's in an open answer.
+    mark: usize,
+    /// The choices whose first row is on the screen.
+    shown: std::ops::Range<usize>,
 }
 
 impl QuestionPanel {
@@ -535,68 +539,13 @@ impl QuestionPanel {
         self.entries.get(self.current)
     }
 
-    /// Which choices the panel shows on this screen.
+    /// The panel on this screen: the question, a blank row, the choices and a
+    /// blank row (`composeQuestionPanelText`, `question_ui.zig@v0.0.21`).
     ///
-    /// `visible = min(options, max(2, rows / 3))` choices, then fewer until the
-    /// whole block is one [`super::layout::fits_approval`] admits: the
-    /// composer gives the question its rows, as it gives a permission question
-    /// its own (`super::shell::Shell::fit`), and the screen's opinion is the
-    /// last word. Rows rather than choices are what the screen is asked about,
-    /// because a choice whose label or description wraps takes more than one.
-    fn shape(&self, cols: u16, terminal_rows: u16) -> Shape {
-        let Some(entry) = self.entry() else {
-            return Shape {
-                top: 0,
-                visible: 0,
-                fits: false,
-            };
-        };
-        let count = entry.options.len();
-        // The question and the blank row under it, and the blank row above the
-        // bottom rule.
-        let fixed = title_rows(&entry.question, cols, Pens::PLAIN).len() + 2;
-        let wanted = count.min(usize::from(terminal_rows / 3).max(MIN_VISIBLE));
-        for visible in (1..=wanted).rev() {
-            let top = window(entry.top, entry.selected, visible, count);
-            let height = fixed
-                + (top..top + visible)
-                    .map(|index| option_height(entry, index, cols, terminal_rows))
-                    .sum::<usize>();
-            let height = u16::try_from(height).unwrap_or(u16::MAX);
-            if super::layout::fits_approval(terminal_rows, cols, height) {
-                return Shape {
-                    top,
-                    visible,
-                    // A screen that can show only one of several choices cannot
-                    // ask the question, whatever it can paint.
-                    fits: visible >= MIN_VISIBLE.min(count),
-                };
-            }
-        }
-        // Still a coherent block, so `rows` and `height` agree about a screen
-        // nothing will be painted on: the shell refuses the batch before
-        // anything is installed.
-        let visible = 1.min(count);
-        Shape {
-            top: window(entry.top, entry.selected, visible, count),
-            visible,
-            fits: false,
-        }
-    }
-
-    /// The panel's rows as text, top first: the question, a blank row, the
-    /// choices the window is showing, and a blank row
-    /// (`composeQuestionPanelText`, `question_ui.zig:40-66`).
-    pub(crate) fn rows(&self, cols: u16, terminal_rows: u16) -> Vec<String> {
-        self.build(cols, terminal_rows, Pens::PLAIN)
-    }
-
-    /// The same rows in the palette's colours, for the band to paint.
-    pub(crate) fn painted(&self, cols: u16, terminal_rows: u16, palette: &Palette) -> Vec<String> {
-        self.build(cols, terminal_rows, Pens::of(palette))
-    }
-
-    /// The one construction [`Self::rows`] and [`Self::painted`] share.
+    /// One taller than the screen has room for is cut. The question goes first,
+    /// down to its first row, with an ellipsis where it ends. The choices keep
+    /// three rows at least and scroll with the mark, a dim row at either end
+    /// saying how many are out of sight (`writeWindowedQuestionPanel`).
     ///
     /// Every row is finished to the screen **here**, by the painter's own rule
     /// (`super::frame::clip`), rather than left for the painter: a row measured
@@ -604,28 +553,84 @@ impl QuestionPanel {
     /// standing in the band. The cut is a *screen* cut and nothing else -- the
     /// canonical strings are untouched, and it is the canonical label that
     /// becomes the answer.
-    fn build(&self, cols: u16, terminal_rows: u16, pens: Pens) -> Vec<String> {
+    fn lay(&self, cols: u16, terminal_rows: u16, palette: &Palette) -> Laid {
         let Some(entry) = self.entry() else {
-            return Vec::new();
+            return Laid::default();
         };
-        let shape = self.shape(cols, terminal_rows);
-        let mut rows = title_rows(&entry.question, cols, pens);
-        rows.push(String::new());
-        for index in shape.top..(shape.top + shape.visible).min(entry.options.len()) {
-            rows.extend(option_rows(entry, index, cols, terminal_rows, pens));
+        let pens = Pens::of(palette);
+        let mut rows = question_rows(&entry.question, cols, pens);
+        let mut choices = Vec::new();
+        let mut starts = Vec::with_capacity(entry.options.len());
+        for index in 0..entry.options.len() {
+            starts.push(choices.len());
+            choices.extend(option_rows(entry, index, cols, pens));
         }
-        rows.push(String::new());
-        rows.into_iter()
-            .map(|row| pens.finish(&row, cols))
-            .collect()
+        let mut focus = starts[entry.selected]
+            ..starts
+                .get(entry.selected + 1)
+                .copied()
+                .unwrap_or(choices.len());
+        if entry.drafting() {
+            let (row, _) = entry.draft.caret(draft_cols(entry.selected, cols));
+            focus.start += row;
+            focus.end = focus.start + 1;
+        }
+        let room = usize::from(panel_room(cols, terminal_rows));
+        let whole = rows.len() + choices.len() + 2 <= room;
+        let mut window = 0..choices.len();
+        if whole {
+            rows.push(String::new());
+        } else {
+            let least = choices.len().min(3);
+            let kept = rows.len().min(room.saturating_sub(least + 1).max(1));
+            if kept < rows.len() {
+                rows.truncate(kept);
+                let last = rows.pop().unwrap_or_default();
+                rows.push(cut_short(&last, cols, pens));
+            }
+            if room - kept > least {
+                rows.push(String::new());
+            }
+            window = scrolled(choices.len(), room - rows.len(), &focus, &starts);
+        }
+        let above = starts.iter().filter(|start| **start < window.start).count();
+        let below = starts.iter().filter(|start| **start >= window.end).count();
+        if window.start > 0 {
+            rows.push(pens.run(pens.dim, &out_of_sight('\u{2191}', above, cols)));
+        }
+        let mark = rows.len() + focus.start - window.start;
+        let hidden = window.end < choices.len();
+        rows.extend(choices.drain(window));
+        if hidden {
+            rows.push(pens.run(pens.dim, &out_of_sight('\u{2193}', below, cols)));
+        } else if whole {
+            rows.push(String::new());
+        }
+        Laid {
+            rows: rows.iter().map(|row| pens.finish(row, cols)).collect(),
+            mark,
+            shown: above..starts.len() - below,
+        }
+    }
+
+    /// The panel's rows in the palette's colours, for the band to paint.
+    pub(crate) fn painted(&self, cols: u16, terminal_rows: u16, palette: &Palette) -> Vec<String> {
+        self.lay(cols, terminal_rows, palette).rows
+    }
+
+    /// The same rows as text.
+    #[cfg(test)]
+    fn rows(&self, cols: u16, terminal_rows: u16) -> Vec<String> {
+        let rows = self.painted(cols, terminal_rows, &ANY);
+        rows.iter().map(|row| unpainted(row)).collect()
     }
 
     /// How many rows the band has to give the panel.
     ///
-    /// The length of [`Self::rows`], so the count the band solved its geometry
-    /// from cannot drift from the paint.
+    /// The length of [`Self::painted`], so the count the band solved its
+    /// geometry from cannot drift from the paint.
     pub(crate) fn height(&self, cols: u16, terminal_rows: u16) -> u16 {
-        u16::try_from(self.rows(cols, terminal_rows).len()).unwrap_or(u16::MAX)
+        u16::try_from(self.lay(cols, terminal_rows, &ANY).rows.len()).unwrap_or(u16::MAX)
     }
 
     /// Whether this screen can put the question in front of the user at all.
@@ -634,24 +639,13 @@ impl QuestionPanel {
     /// and the shell cancels the batch on the user's behalf rather than painting
     /// choices below the last row (`super::shell::Shell::ask_question`).
     pub(crate) fn presents_choices(&self, cols: u16, terminal_rows: u16) -> bool {
-        self.shape(cols, terminal_rows).fits
+        let height = self.height(cols, terminal_rows);
+        height > 0 && super::layout::fits_approval(terminal_rows, cols, height)
     }
 
     /// Which row of the panel the marked choice begins on.
     pub(crate) fn caret_row(&self, cols: u16, terminal_rows: u16) -> u16 {
-        let Some(entry) = self.entry() else {
-            return 0;
-        };
-        let shape = self.shape(cols, terminal_rows);
-        let above = title_rows(&entry.question, cols, Pens::PLAIN).len()
-            + 1
-            + (shape.top..entry.selected.max(shape.top))
-                .map(|index| option_height(entry, index, cols, terminal_rows))
-                .sum::<usize>();
-        // Inside the block whatever the arithmetic above was handed: a caret
-        // reported below the panel's last row would be a caret on the divider.
-        let last = usize::from(self.height(cols, terminal_rows).saturating_sub(1));
-        u16::try_from(above.min(last)).unwrap_or(0)
+        u16::try_from(self.lay(cols, terminal_rows, &ANY).mark).unwrap_or(0)
     }
 
     /// Where the caret goes **while the freeform slot is open**: the answer's
@@ -673,18 +667,13 @@ impl QuestionPanel {
             return None;
         }
         let slot = entry.freeform();
-        let (row, column) = entry.draft.caret(draft_cols(slot, cols));
-        let shown = field_window(&entry.draft, cols, slot, terminal_rows);
-        let row = usize::from(self.caret_row(cols, terminal_rows))
-            .saturating_add(row.saturating_sub(shown.start));
-        let last = usize::from(self.height(cols, terminal_rows).saturating_sub(1));
-        let row = u16::try_from(row.min(last)).unwrap_or(0);
+        let (_, column) = entry.draft.caret(draft_cols(slot, cols));
         let column = prefix_width(slot)
             .saturating_add(column)
             // On the screen, always: a column past the last one is a cursor the
             // terminal clamps silently onto a row it was not placed on.
             .min(cols.saturating_sub(1));
-        Some((row, column))
+        Some((self.caret_row(cols, terminal_rows), column))
     }
 
     /// The row under the band's bottom rule while this batch is up: what the
@@ -695,16 +684,7 @@ impl QuestionPanel {
     /// clear, which takes the row's right side as it does under the composer
     /// (`input_presentation.zig:530-537`).
     pub(crate) fn hint(&self, cols: u16, escape_armed: bool, palette: &Palette) -> String {
-        self.hint_with(cols, escape_armed, Pens::of(palette))
-    }
-
-    /// The same row as text.
-    #[cfg(test)]
-    fn hint_text(&self, cols: u16, escape_armed: bool) -> String {
-        self.hint_with(cols, escape_armed, Pens::PLAIN)
-    }
-
-    fn hint_with(&self, cols: u16, escape_armed: bool, pens: Pens) -> String {
+        let pens = Pens::of(palette);
         let budget = usize::from(cols);
         let drafting = self.entry().is_some_and(Entry::drafting);
         let full = if drafting {
@@ -753,6 +733,12 @@ impl QuestionPanel {
         pens.finish(&row, cols)
     }
 
+    /// The same row as text.
+    #[cfg(test)]
+    fn hint_text(&self, cols: u16, escape_armed: bool) -> String {
+        unpainted(&self.hint(cols, escape_armed, &ANY))
+    }
+
     /// Whether an Escape now would only arm the clear of a draft rather than
     /// cancel the batch: the freeform slot is marked and holds text.
     ///
@@ -777,42 +763,18 @@ impl QuestionPanel {
         true
     }
 
-    /// The rows the document keeps once every question is answered: each
-    /// question under its ordinal, and the answer hung beneath it in the
-    /// answer grey (`writeQuestionAnswerResolution`, `question_ui.zig:465-501`).
-    ///
-    /// Wrapped here, at this width, with every continuation hung under the
-    /// field's first column -- the document does not re-wrap a finished row,
-    /// and a hanging indent is not a gutter it has. The answer is shown as the
-    /// tool encodes it for the model (`answer_safe`), so what the user reads
-    /// back is what was sent.
-    ///
-    /// Each row comes with what it is (`super::theme::DocumentRow`): an
-    /// answer's rows are recorded as answers, so a theme report repaints their
-    /// grey as the answer's and not as a turn summary's, which is the same
-    /// number on a dark screen.
-    pub(crate) fn answered_rows(
-        &self,
-        answers: &[String],
-        cols: u16,
-        palette: &Palette,
-    ) -> Vec<(String, DocumentRow)> {
-        self.answered_with(answers, cols, palette.answer(), palette.reset())
-    }
-
-    fn answered_with(
-        &self,
-        answers: &[String],
-        cols: u16,
-        pen: &str,
-        reset: &str,
-    ) -> Vec<(String, DocumentRow)> {
-        let pairs = self
-            .entries
+    /// The batch answered: each question with its answer as the tool encodes it
+    /// for the model (`answer_safe`), so what the document keeps
+    /// ([`resolution_rows`]) is what was sent.
+    pub(crate) fn resolved(&self, answers: &[String]) -> Vec<SavedAnswer> {
+        self.entries
             .iter()
             .zip(answers)
-            .map(|(entry, answer)| (entry.question.as_str(), answer.as_str()));
-        resolutions(pairs, cols, pen, reset)
+            .map(|(entry, answer)| SavedAnswer {
+                question: entry.question.clone(),
+                answer: answer_safe(answer).into_owned(),
+            })
+            .collect()
     }
 
     /// What one keystroke does.
@@ -846,19 +808,18 @@ impl QuestionPanel {
                 if self.entry_mut().draft.move_vertical(content, direction) {
                     return Answered::Redraw;
                 }
-                self.choose(act == Act::Up, cols, terminal_rows)
+                self.choose(act == Act::Up)
             }
-            Act::Up | Act::SelectUp => self.choose(true, cols, terminal_rows),
-            Act::Down | Act::SelectDown => self.choose(false, cols, terminal_rows),
+            Act::Up | Act::SelectUp => self.choose(true),
+            Act::Down | Act::SelectDown => self.choose(false),
             Act::Text(character) if drafting => {
                 let mut encoded = [0u8; 4];
                 self.insert(character.encode_utf8(&mut encoded))
             }
             Act::Text(character) => {
-                // The window this keystroke is answered against: an ordinal
-                // is about the block the user is looking at.
-                let shape = self.shape(cols, terminal_rows);
-                self.typed(character, shape)
+                // An ordinal is about the choices the user is looking at.
+                let shown = self.lay(cols, terminal_rows, &ANY).shown;
+                self.typed(character, &shown)
             }
             // An empty custom answer, or one of blanks alone, answers nothing
             // (`advanceOnDecision`, `question_prompt.zig@v0.0.21`).
@@ -961,10 +922,8 @@ impl QuestionPanel {
     }
 
     /// The choice above (`up`) or below the marked one, wrapping
-    /// (`moveChoice`, `question_prompt.zig:677-687`), with the window moved to
-    /// keep it on the screen.
-    fn choose(&mut self, up: bool, cols: u16, terminal_rows: u16) -> Answered {
-        let visible = self.shape(cols, terminal_rows).visible;
+    /// (`moveChoice`, `question_prompt.zig:677-687`).
+    fn choose(&mut self, up: bool) -> Answered {
         let entry = self.entry_mut();
         let count = entry.options.len();
         entry.selected = if up {
@@ -972,7 +931,6 @@ impl QuestionPanel {
         } else {
             (entry.selected + 1) % count
         };
-        entry.top = window(entry.top, entry.selected, visible, count);
         self.paste.reset();
         Answered::Redraw
     }
@@ -993,7 +951,7 @@ impl QuestionPanel {
 
     /// One typed character at a marked choice: an ordinal, or nothing. (In an
     /// open answer it is text, and [`Self::apply`] inserts it.)
-    fn typed(&mut self, character: char, shape: Shape) -> Answered {
+    fn typed(&mut self, character: char, shown: &std::ops::Range<usize>) -> Answered {
         let Some(ordinal) = character.to_digit(10).filter(|digit| *digit > 0) else {
             // Every other character. A question that has the focus swallows
             // them rather than letting them fall into a composer whose caret is
@@ -1001,19 +959,13 @@ impl QuestionPanel {
             return Answered::Nothing;
         };
         let index = usize::try_from(ordinal - 1).unwrap_or(usize::MAX);
+        // **Only what the screen is showing.** A digit is a shorthand for a row
+        // on it, so a choice the user cannot read cannot be taken by number.
+        if !shown.contains(&index) {
+            return Answered::Nothing;
+        }
         let entry = self.entry_mut();
-        let count = entry.options.len();
-        if index >= count {
-            return Answered::Nothing;
-        }
-        // **Only what the window is showing.** A digit is a shorthand for a row
-        // on the screen, so a choice the user cannot read cannot be taken by
-        // number (`question_prompt.zig:322`).
-        if index < shape.top || index >= shape.top + shape.visible {
-            return Answered::Nothing;
-        }
         entry.selected = index;
-        entry.top = window(entry.top, index, shape.visible, count);
         if entry.drafting() {
             // The freeform ordinal **opens the editor** rather than answering
             // (`question_prompt.zig:392`): there is nothing to answer with yet.
@@ -1095,60 +1047,52 @@ pub(crate) fn cancelled_row(palette: &Palette) -> String {
     )
 }
 
-/// Each question under its ordinal and its answer hung beneath it
-/// (`writeQuestionAnswerResolution`, `question_ui.zig:461-511@481104fd`): the
-/// rows of an answered batch, for the panel that was answered
-/// ([`QuestionPanel::answered_rows`]) and for a saved one a resume replays
-/// ([`resolution_rows`]) alike -- upstream composes both with
-/// `composeResolvedQuestionAnswers` (`:446-459`), live (`:441`) and replayed
-/// (`main.zig:2335-2346`).
+/// The rows the document keeps for an answered batch, live and replayed: each
+/// question under its ordinal, laid out as the panel showed it, and the answer
+/// hung beneath it in the answer grey, as it was given
+/// (`question_resolution.zig@v0.0.21`). The batch is kept rather than its rows,
+/// so that the full transcript lays it out again at its own width.
 ///
-/// Both texts go through [`safe_rows`], and the answer through
-/// [`answer_safe`] first, so nothing in either reaches the terminal as a
-/// control: a replayed pair is file input.
-fn resolutions<'a>(
-    pairs: impl Iterator<Item = (&'a str, &'a str)>,
-    cols: u16,
-    pen: &str,
-    reset: &str,
-) -> Vec<(String, DocumentRow)> {
-    let mut rows = Vec::new();
-    for (index, (question, answer)) in pairs.enumerate() {
-        let prefix = format!("  {}) ", index + 1);
-        let indent = " ".repeat(usize::from(width(&prefix)));
-        let budget = cols.saturating_sub(width(&prefix)).max(1);
-        for (row, segment) in safe_rows(question, budget).into_iter().enumerate() {
-            let lead = if row == 0 { &prefix } else { &indent };
-            rows.push((format!("{lead}{segment}"), DocumentRow::Plain));
-        }
-        for segment in safe_rows(&answer_safe(answer), budget) {
-            rows.push((
-                if pen.is_empty() {
-                    format!("{indent}{segment}")
-                } else {
-                    format!("{pen}{indent}{segment}{reset}")
-                },
-                DocumentRow::Answer,
-            ));
-        }
-    }
-    rows
-}
-
-/// What a resume writes for a batch whose saved document decoded
-/// ([`crate::tools::question::decode_answers`]): the rows the panel left when
-/// it was answered, composed at the width the replay is written at, as
-/// upstream's are (`writeHistoricalQuestionResolution`, `main.zig:2335-2346`,
-/// at `self.shell.layout.cols`).
+/// Each row comes with what it is (`super::theme::DocumentRow`): an answer's
+/// rows are recorded as answers, so a theme report repaints their grey as the
+/// answer's and not as a turn summary's, which is the same number on a dark
+/// screen.
+///
+/// Both texts are made safe here, whoever wrote them: a replayed pair is file
+/// input.
 pub(crate) fn resolution_rows(
     answers: &[SavedAnswer],
     cols: u16,
     palette: &Palette,
 ) -> Vec<(String, DocumentRow)> {
-    let pairs = answers
-        .iter()
-        .map(|saved| (saved.question.as_str(), saved.answer.as_str()));
-    resolutions(pairs, cols, palette.answer(), palette.reset())
+    let mut rows = Vec::new();
+    for (index, saved) in answers.iter().enumerate() {
+        let ordinal = format!("  {}) ", index + 1);
+        let indent = " ".repeat(ordinal.len());
+        let cells = width(&ordinal);
+        let budget = cols.saturating_sub(cells).max(1);
+        let mut question = Vec::new();
+        if cols >= cells + 4 {
+            question = markdown_rows(&saved.question, budget + GUTTER, *palette)
+                .iter()
+                .map(|row| ungutted(row).to_string())
+                .collect();
+        }
+        if question.is_empty() {
+            question = safe_rows(&saved.question, budget);
+        }
+        for (row, segment) in question.iter().enumerate() {
+            let lead = if row == 0 { &ordinal } else { &indent };
+            rows.push((format!("{lead}{segment}"), DocumentRow::Plain));
+        }
+        for segment in safe_rows(&answer_safe(&saved.answer), budget) {
+            rows.push((
+                format!("{}{indent}{segment}{}", palette.answer(), palette.reset()),
+                DocumentRow::Answer,
+            ));
+        }
+    }
+    rows
 }
 
 /// What a resume writes for an `ask_user_question` call whose result is not
@@ -1203,15 +1147,119 @@ fn widest_fitting<'a>(variants: &[&'a str], budget: usize) -> &'a str {
         .unwrap_or(variants[variants.len() - 1])
 }
 
-/// The question's rows: two columns in, bold, wrapped at the rest of the
-/// screen with every continuation under the first
-/// (`writeQuestionPanelQuestion`, `question_ui.zig:68-90`).
-fn title_rows(question: &str, cols: u16, pens: Pens) -> Vec<String> {
-    let budget = cols.saturating_sub(width(TITLE_INDENT)).max(1);
-    safe_rows(question, budget)
-        .into_iter()
-        .map(|segment| format!("{TITLE_INDENT}{}", pens.run(pens.bold, &segment)))
+/// `text` laid out `cols` wide as the transcript lays an answer out, with every
+/// character in it that a terminal draws wider than xfx counts it named first,
+/// as [`safe_rows`] names them. No rows for Markdown that draws nothing.
+fn markdown_rows(text: &str, cols: u16, palette: Palette) -> Vec<String> {
+    let lines: Vec<String> = markdown_safe(text).split('\n').map(tamed).collect();
+    full_transcript::markdown_rows(&lines.join("\n"), cols, palette)
+}
+
+/// A row of [`markdown_rows`] without the gutter it starts after.
+fn ungutted(row: &str) -> &str {
+    row.strip_prefix(TITLE_INDENT).unwrap_or(row)
+}
+
+/// The question's rows (`composeQuestionRows`, `question_ui.zig@v0.0.21`). One
+/// line of it is the panel's heading, bold from end to end. Several are laid
+/// out as an answer is, so that a list, code or a table keeps its shape.
+/// Markdown that draws nothing shows as it was written.
+fn question_rows(question: &str, cols: u16, pens: Pens) -> Vec<String> {
+    let rows = markdown_rows(question, cols, pens.palette);
+    if rows.is_empty() {
+        let budget = cols.saturating_sub(width(TITLE_INDENT)).max(1);
+        return safe_rows(question, budget)
+            .iter()
+            .map(|segment| format!("{TITLE_INDENT}{}", pens.run(pens.bold, segment)))
+            .collect();
+    }
+    if question.contains('\n') {
+        return rows;
+    }
+    rows.iter()
+        .map(|row| pens.over(pens.bold, "22", row))
         .collect()
+}
+
+/// A description's rows, dim, no wider than `cells`: Markdown without its blank
+/// rows, so that a choice's rows stay together (`composeDescriptionRows`).
+fn description_rows(description: &str, cells: u16, pens: Pens) -> Vec<String> {
+    let rows: Vec<String> = markdown_rows(description, cells + GUTTER, pens.palette)
+        .iter()
+        .filter(|row| !unpainted(row).trim().is_empty())
+        .map(|row| pens.over(pens.dim, "39", ungutted(row)))
+        .collect();
+    if !rows.is_empty() {
+        return rows;
+    }
+    safe_rows(description, cells)
+        .iter()
+        .map(|segment| pens.run(pens.dim, segment))
+        .collect()
+}
+
+/// `row` as the last one shown of a question that goes on: an ellipsis after
+/// its text, which gives up a cell for it where the row is full. A link still
+/// open there ends before the ellipsis.
+fn cut_short(row: &str, cols: u16, pens: Pens) -> String {
+    let kept = super::frame::clip(row, cols.saturating_sub(1)).trim_end();
+    let kept = if kept.is_empty() { TITLE_INDENT } else { kept };
+    format!("{kept}{}\u{2026}{}", super::hyperlink::CLOSE, pens.reset)
+}
+
+/// The row that stands for the choices out of sight past one end, `count` of
+/// them by their first row: none when only the rest of a choice is
+/// (`writeScrollMarker`). The widest form the screen has cells for.
+fn out_of_sight(arrow: char, count: usize, cols: u16) -> String {
+    let (words, counted) = if count > 0 {
+        (format!("{arrow} {count} more"), format!("{arrow} {count}"))
+    } else {
+        (format!("{arrow} more"), arrow.to_string())
+    };
+    let indented = format!("{OPTION_INDENT}{words}");
+    let alone = arrow.to_string();
+    let variants = [&indented, &words, &counted, &alone].map(String::as_str);
+    widest_fitting(&variants, usize::from(cols)).to_string()
+}
+
+/// The rows a panel may take on this screen, and never fewer than the least a
+/// question can be asked in: what [`super::layout::fits_approval`] admits.
+fn panel_room(cols: u16, terminal_rows: u16) -> u16 {
+    (MIN_PANEL_ROWS..=terminal_rows)
+        .rev()
+        .find(|panel| super::layout::fits_approval(terminal_rows, cols, *panel))
+        .unwrap_or(MIN_PANEL_ROWS)
+}
+
+/// Which of `total` rows of choices `room` rows show, a row at either end of
+/// them being given up to say what is out of sight (`solveOptionWindow`).
+///
+/// They start at the top while `focus`, the marked choice's rows, is in reach
+/// from there. Past that, it stands at the bottom -- or at the top, when it is
+/// taller than the window -- and the window opens on a whole choice if it can.
+fn scrolled(
+    total: usize,
+    room: usize,
+    focus: &std::ops::Range<usize>,
+    starts: &[usize],
+) -> std::ops::Range<usize> {
+    if total <= room {
+        return 0..total;
+    }
+    if focus.end < room {
+        return 0..room - 1;
+    }
+    let mut top = focus.end - (room - 2);
+    if top > focus.start {
+        top = focus.start;
+    } else if let Some(start) = starts.iter().find(|start| **start >= top) {
+        top = (*start).min(focus.start);
+    }
+    if top + room > total {
+        return total + 1 - room..total;
+    }
+    let marks = if top == 0 { 1 } else { 2 };
+    top..top + room - marks
 }
 
 /// `N) ` for the choice at `index`: absolute, so the number on the row is the
@@ -1258,13 +1306,7 @@ fn description_column(cols: u16) -> u16 {
 ///
 /// The freeform slot, unmarked, reads as what was typed into it, once
 /// something has been (`questionOptionLabel`, `question_ui.zig:242-251`).
-fn option_rows(
-    entry: &Entry,
-    index: usize,
-    cols: u16,
-    terminal_rows: u16,
-    pens: Pens,
-) -> Vec<String> {
+fn option_rows(entry: &Entry, index: usize, cols: u16, pens: Pens) -> Vec<String> {
     let Some(option) = entry.options.get(index) else {
         return Vec::new();
     };
@@ -1280,8 +1322,7 @@ fn option_rows(
         // the caret's cell reversed (`writeSelectedFreeformOptionLines`,
         // `question_ui.zig:323-399`).
         let field = entry.draft.rows(draft_cols(index, cols));
-        let shown = field_window(&entry.draft, cols, index, terminal_rows);
-        return field[shown]
+        return field
             .iter()
             .enumerate()
             .map(|(row, field)| {
@@ -1322,7 +1363,7 @@ fn option_rows(
             cols
         };
         let labels = safe_rows(label, label_end.saturating_sub(prefix).max(1));
-        let descriptions = safe_rows(description, cols.saturating_sub(column).max(1));
+        let descriptions = description_rows(description, cols.saturating_sub(column).max(1), pens);
         // The description starts one cell before the column
         // (`question_ui.zig:125`), and at least one cell after the label.
         let indent = usize::from(column - 1);
@@ -1336,7 +1377,7 @@ fn option_rows(
             if let Some(said) = descriptions.get(row) {
                 let used = usize::from(prefix) + usize::from(width(segment));
                 line.push_str(&" ".repeat(indent.saturating_sub(used).max(1)));
-                line.push_str(&pens.run(pens.dim, said));
+                line.push_str(said);
             }
             rows.push(line);
         }
@@ -1351,64 +1392,11 @@ fn option_rows(
         });
     }
     if !description.is_empty() {
-        for segment in safe_rows(description, budget) {
-            rows.push(format!("{hang}{}", pens.run(pens.dim, &segment)));
+        for said in description_rows(description, budget, pens) {
+            rows.push(format!("{hang}{said}"));
         }
     }
     rows
-}
-
-/// How many rows the choice at `index` takes: [`option_rows`]'s count, without
-/// painting them. The open answer's rows are counted by the field itself, which
-/// is one pass over the text and no row strings.
-fn option_height(entry: &Entry, index: usize, cols: u16, terminal_rows: u16) -> usize {
-    if index == entry.selected && index == entry.freeform() {
-        return field_window(&entry.draft, cols, index, terminal_rows).len();
-    }
-    option_rows(entry, index, cols, terminal_rows, Pens::PLAIN).len()
-}
-
-/// The open answer's rows that are shown on a screen `terminal_rows` tall.
-///
-/// All of them, as upstream shows them, until there are more than a third of
-/// the screen (the share the choices get, [`QuestionPanel::shape`]); past that,
-/// the third that ends at the caret's row, so the row being typed on is always
-/// on the screen. Upstream lets a field that tall push its rows past the band
-/// and clips them (`question footer clips composed rows to solved footer
-/// band`, `question_ui.zig:600-630`), which can clip the caret's row away.
-fn field_window(
-    draft: &Freeform,
-    cols: u16,
-    slot: usize,
-    terminal_rows: u16,
-) -> std::ops::Range<usize> {
-    let content = draft_cols(slot, cols);
-    let total = draft.rows(content).len();
-    let cap = usize::from(terminal_rows / 3).max(1);
-    if total <= cap {
-        return 0..total;
-    }
-    let (row, _) = draft.caret(content);
-    let start = row.saturating_add(1).saturating_sub(cap);
-    start..start + cap
-}
-
-/// The first choice a `visible`-choice window shows, given where the mark is.
-///
-/// **Derived at every reading rather than remembered**, which is what makes a
-/// resize under a standing question correct without a keystroke: the window is
-/// a function of the mark and of how many rows the screen left, so a screen that
-/// shrank re-derives one the mark is inside of. Total on purpose -- every
-/// subtraction is saturating -- because the inputs include a `0x0` terminal.
-fn window(top: usize, selected: usize, visible: usize, count: usize) -> usize {
-    let visible = visible.max(1);
-    let mut top = top.min(count.saturating_sub(visible));
-    if selected < top {
-        top = selected;
-    } else if selected >= top.saturating_add(visible) {
-        top = selected.saturating_add(1).saturating_sub(visible);
-    }
-    top
 }
 
 // ---------------------------------------------------------------------------
@@ -2504,6 +2492,161 @@ mod tests {
     const DARK: Palette = Palette {
         mode: super::super::theme::Mode::Dark,
     };
+
+    /// A lone question with two described choices.
+    fn markdown(question: &str, first: &str) -> QuestionPanel {
+        let option = |label: &str, description: &str| QuestionOption {
+            label: label.to_string(),
+            description: Some(description.to_string()),
+        };
+        QuestionPanel::new(QuestionRequest {
+            id: QuestionId(6),
+            entries: vec![QuestionEntry {
+                question: question.to_string(),
+                options: vec![option("Fast", first), option("Safe", "Waits for *it*")],
+            }],
+        })
+    }
+
+    #[test]
+    fn a_question_of_several_lines_is_laid_out_as_an_answer_is_at_each_width() {
+        // `fx-question-markdown-40x120-panel` and `-panel-60`, on v0.0.21.
+        let panel = markdown(
+            "Pick a **plan**:\n\n- *Fast* cuts today\n- **Safe** waits for the soak run to end \
+             and for a second reading\n  - nested\n\n```sh\ngit tag v1\n```\n\n\
+             | Plan | Days |\n|---|---:|\n| Fast | 0 |",
+            "Ships **today**\n- no soak",
+        );
+        assert_eq!(
+            panel.rows(60, 40),
+            [
+                "  Pick a plan:",
+                "",
+                "  • Fast cuts today",
+                "  • Safe waits for the soak run to end and for a second",
+                "    reading",
+                "    • nested",
+                "",
+                "  ─ sh ─────",
+                "  git tag v1",
+                "  ──────────",
+                "",
+                "  ┌──────┬──────┐",
+                "  │ Plan │ Days │",
+                "  ├──────┼──────┤",
+                "  │ Fast │    0 │",
+                "  └──────┴──────┘",
+                "",
+                "    1) Fast                  Ships today",
+                "                             • no soak",
+                "    2) Safe                  Waits for it",
+                "    3) Other",
+                "",
+            ]
+        );
+        assert!(panel.rows(120, 40).contains(
+            &"  • Safe waits for the soak run to end and for a second reading".to_string()
+        ));
+    }
+
+    #[test]
+    fn a_question_of_one_line_is_bold_and_keeps_its_own_styles() {
+        let panel = markdown(
+            "Use the `stable` *channel*, **yes**?",
+            "Ships **today**, `v1`",
+        );
+        let rows = panel.painted(120, 40, &DARK);
+        // Bold again after each style that ends it, and the description's grey
+        // after each colour that ends that.
+        let code = "\u{1b}[38;5;255m";
+        assert_eq!(
+            rows[0],
+            format!(
+                "\u{1b}[1m  Use the {code}stable\u{1b}[39m \u{1b}[3mchannel\u{1b}[23m, \
+                 \u{1b}[1myes\u{1b}[22m\u{1b}[1m?\u{1b}[0m"
+            )
+        );
+        assert!(
+            rows[2].ends_with(&format!(
+                "\u{1b}[38;5;245mShips \u{1b}[1mtoday\u{1b}[22m, {code}v1\u{1b}[39m\
+                 \u{1b}[38;5;245m\u{1b}[0m"
+            )),
+            "{:?}",
+            rows[2]
+        );
+    }
+
+    #[test]
+    fn a_question_taller_than_the_screen_is_cut_before_a_choice_gives_up_its_row() {
+        // `fx-question-tall-40x120-short`, `-short-down3` and `-short-other`:
+        // fourteen rows leave the panel nine.
+        let lines: Vec<String> = (1..=30).map(|n| format!("- line {n}")).collect();
+        let mut request = one_entry(&format!("Read:\n{}", lines.join("\n")));
+        request.entries[0].options = (1..=6)
+            .map(|n| QuestionOption {
+                label: format!("Choice {n}"),
+                description: None,
+            })
+            .collect();
+        let mut panel = QuestionPanel::new(request);
+        assert!(panel.presents_choices(80, 24));
+        let question = [
+            "  Read:",
+            "  • line 1",
+            "  • line 2",
+            "  • line 3",
+            "  • line 4…",
+            "",
+        ];
+        let shown = |panel: &QuestionPanel| {
+            let rows = panel.rows(120, 14);
+            assert_eq!(rows.len(), 9);
+            assert_eq!(rows[..6], question);
+            rows[6..].to_vec()
+        };
+        assert_eq!(
+            shown(&panel),
+            ["    1) Choice 1", "    2) Choice 2", "    ↓ 5 more"]
+        );
+        for _ in 0..3 {
+            panel.apply(Act::Down, 120, 14);
+        }
+        assert_eq!(
+            shown(&panel),
+            ["    ↑ 3 more", "    4) Choice 4", "    ↓ 3 more"]
+        );
+        assert_eq!(panel.caret_row(120, 14), 7);
+        for _ in 0..4 {
+            panel.apply(Act::Up, 120, 14);
+        }
+        panel.apply(Act::Text('x'), 120, 14);
+        assert_eq!(
+            shown(&panel),
+            ["    ↑ 5 more", "    6) Choice 6", "    7) x "]
+        );
+        assert_eq!(panel.caret(120, 14), Some((8, 8)));
+        // The whole of it again on a screen that has the rows.
+        assert_eq!(panel.rows(120, 60).len(), 31 + 1 + 7 + 1);
+        // Too few rows for a row of the question, its blank and three of the
+        // choices is a screen the batch is not put on.
+        assert!(panel.presents_choices(120, 10));
+        assert!(!panel.presents_choices(120, 9));
+    }
+
+    #[test]
+    fn a_link_in_a_question_ends_on_each_row_it_is_drawn_on() {
+        use super::super::hyperlink::CLOSE;
+        let link = "[a long name of a page to read](https://example.com/a)";
+        for question in [format!("See {link}?"), format!("See:\n- {link}")] {
+            let panel = markdown(&question, link);
+            for cols in 20..60 {
+                for row in panel.painted(cols, 40, &DARK) {
+                    let opened = row.matches("\u{1b}]8;id=").count();
+                    assert_eq!(row.matches(CLOSE).count(), opened, "{cols}: {row:?}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn the_panel_is_upstreams_rows_at_120_columns() {

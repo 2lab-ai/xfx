@@ -148,6 +148,7 @@ use crate::provider::model::model_id_problem;
 use crate::provider::model::{resolve_in_order, CatalogEntry, CatalogRetry};
 use crate::provider::ProviderId;
 use crate::session::store::title_of;
+use crate::tools::question::SavedAnswer;
 use crate::tools::{LineChanges, Outcome as CallOutcome, Shown};
 use crate::workspace::access::{self as workspace_access, WorkspaceAccess};
 
@@ -2272,9 +2273,11 @@ enum Mark {
     /// Rows laid out already -- wrapped at the screen they were composed for
     /// and painted in the palette's own colours -- each with what it is, as
     /// one block of the document with a blank row above and below it
-    /// ([`Shell::write_block`]), and the mode it was painted in. What a
-    /// question batch leaves behind ([`super::question`]).
+    /// ([`Shell::write_block`]), and the mode it was painted in.
     Block(Vec<(String, DocumentRow)>, Mode),
+    /// A question batch that was answered, one block as well, laid out at the
+    /// screen it lands on ([`question::resolution_rows`]).
+    Answered(Vec<SavedAnswer>),
     /// Where the answer of one request begins, was cut or starts over.
     Answer(Edge),
     /// The end of the answer's line, and nothing else. What a turn that ended
@@ -4358,11 +4361,7 @@ impl Shell {
                 // An answered batch: the record the panel left when it was
                 // answered ([`Self::answer`]), composed at this width, as
                 // upstream's replay composes it (`main.zig:2335-2346`).
-                HydratedStep::Answered(answers) => {
-                    let rows =
-                        question::resolution_rows(&answers, self.geometry.cols, &self.palette);
-                    self.run_mark(Mark::Block(rows, self.palette.mode));
-                }
+                HydratedStep::Answered(answers) => self.run_mark(Mark::Answered(answers)),
                 // Any other batch: upstream's completed row for the call, on
                 // its own -- a block, so the group above it closes first, as
                 // upstream's projection ends a run of calls at an ask
@@ -5861,6 +5860,7 @@ impl Shell {
                 // With each row's kind, for a theme report's recolouring.
                 self.full.block(rows, *drawn_in);
             }
+            Mark::Answered(answers) => self.full.answered(answers),
             Mark::ToolStart { id, shown } => self.full.tool_started(id, shown),
             Mark::ToolResult {
                 id,
@@ -10820,7 +10820,7 @@ impl Shell {
     /// as upstream's does (`finalizeQuestionTranscript`,
     /// `input_question_runtime.zig:120-136`): every question with its answer
     /// hung under it, or `▪ Cancelled` ([`super::question`]'s
-    /// `answered_rows`, `cancelled_row`). Behind the stream rather than at
+    /// `resolution_rows`, `cancelled_row`). Behind the stream rather than at
     /// once ([`Self::mark`]), because a question can be answered while the
     /// text the model wrote before asking it is still being released, and the
     /// record belongs after that text.
@@ -10886,15 +10886,14 @@ impl Shell {
             // the divider.
             question::Answered::Redraw => self.settled_question(),
             question::Answered::Submitted(answers) => {
-                // Composed from the panel before it goes: the questions are
-                // its, and the rows are wrapped at the screen they will land on.
-                let record = ask.answered_rows(&answers, cols, &self.palette);
+                // Taken from the panel before it goes: the questions are its.
+                let record = ask.resolved(&answers);
                 // **The panel goes before anything is sent**, so the band's next
                 // paint has no question in it whatever the runtime does next --
                 // including asking a second batch straight away. The order
                 // [`Self::decide`] uses, for the same reason.
                 self.ask = None;
-                self.mark(Mark::Block(record, self.palette.mode));
+                self.mark(Mark::Answered(record));
                 self.work
                     .control(TurnControl::QuestionAnswer { id, answers });
                 self.settled_question();
@@ -11200,6 +11199,11 @@ impl Shell {
             }
             Mark::Notice(notice) => self.write_notice(&notice),
             Mark::Block(rows, _) => self.write_block(&rows),
+            Mark::Answered(answers) => {
+                let cols = self.geometry.cols;
+                let rows = question::resolution_rows(&answers, cols, &self.palette);
+                self.write_block(&rows);
+            }
             Mark::Answer(edge) => self.answer_edge(edge),
             Mark::EndOfLine => self.finish_document_line(),
             Mark::ToolStart { id, shown } => {
