@@ -443,9 +443,11 @@ fn shutdown_with(
     // from here.
     let took_a_prefix = matches!(screen, Err(Emit::Partial { .. }));
     let cleanup = match band_top {
-        // Leaves the transcript in scrollback and the cursor on a clean line.
+        // Leaves the transcript in scrollback and the cursor at the start of
+        // the row the band began on, which the erase just cleared
+        // (`emitShutdownCleanupAndResume`, `app_lifecycle.zig` v0.0.21).
         Some(top) if !took_a_prefix => {
-            let line = format!("\x1b[{top};1H\x1b[J\x1b[?25h\n");
+            let line = format!("\x1b[{top};1H\x1b[J\x1b[?25h");
             check_cleanup(&line, top, screen_size)
                 .map_err(Emit::rejected)
                 .and_then(|()| out.emit(line.as_bytes()))
@@ -529,27 +531,21 @@ fn check_restore(
 ///
 /// The erase runs from the band's top row to the screen's last and **no
 /// higher**: everything above is the terminal's own document, and an `ED 2`
-/// here would take the user's session with it. The trailing linefeed scrolls
-/// exactly one row when the band began on the last row of the screen and none
-/// otherwise -- not "may scroll": a row that leaves the top of the screen is in
-/// native scrollback for good.
+/// here would take the user's session with it. Nothing scrolls: a row that
+/// leaves the top of the screen is in native scrollback for good.
 fn check_cleanup(bytes: &str, top: u16, (rows, columns): (u16, u16)) -> io::Result<()> {
-    let scrolled = u32::from(top >= rows);
     super::check::preflight(
         &super::check::TerminalModel::seed_foreign(rows, columns, None),
         bytes.as_bytes(),
         &super::check::Declared::new(
             super::check::Intent::Cleanup {
                 top,
-                caret: (top.saturating_add(1).min(rows), 1),
+                caret: (top, 1),
                 cursor_visible: true,
             },
             super::check::Footprint::new(
                 super::check::PlaneKind::Primary,
-                vec![
-                    super::check::Seg::Erase(top..=rows),
-                    super::check::Seg::Scroll { rows: scrolled },
-                ],
+                vec![super::check::Seg::Erase(top..=rows)],
             ),
         ),
     )?;
@@ -1306,7 +1302,7 @@ mod tests {
 
         assert_eq!(
             String::from_utf8_lossy(&screen.written),
-            format!("{RESTORE}\u{1b}[21;1H\u{1b}[J\u{1b}[?25h\n"),
+            format!("{RESTORE}\u{1b}[21;1H\u{1b}[J\u{1b}[?25h"),
             "the exit withheld a segment because of a failure that was not its own"
         );
         assert_eq!(
@@ -1368,7 +1364,7 @@ mod tests {
 
         assert_eq!(
             String::from_utf8_lossy(&screen.written),
-            "\u{1b}[21;1H\u{1b}[J\u{1b}[?25h\n",
+            "\u{1b}[21;1H\u{1b}[J\u{1b}[?25h",
             "the cleanup line was skipped for a restore the screen never took"
         );
         assert_eq!(
@@ -1417,7 +1413,7 @@ mod tests {
         shutdown_with(&mut screen, &owned, false, Some(21), false, (24, 80)).expect("shut down");
         let text = String::from_utf8(screen).expect("the screen bytes are utf-8");
 
-        assert_eq!(text, format!("{RESTORE}\u{1b}[21;1H\u{1b}[J\u{1b}[?25h\n"));
+        assert_eq!(text, format!("{RESTORE}\u{1b}[21;1H\u{1b}[J\u{1b}[?25h"));
     }
 
     #[test]
@@ -1467,7 +1463,7 @@ mod tests {
         );
         assert_eq!(
             text,
-            format!("\u{1b}[?1049l{RESTORE}\u{1b}[22;1H\u{1b}[J\u{1b}[?25h\n"),
+            format!("\u{1b}[?1049l{RESTORE}\u{1b}[22;1H\u{1b}[J\u{1b}[?25h"),
             "the exit wrote something other than the leave and the ordinary restore"
         );
         assert_eq!(
@@ -1788,28 +1784,28 @@ mod tests {
         // `ED 0` erases from the caret down; an `ED 2` would take the whole
         // screen, and everything above the band's top row is the terminal's own
         // document -- answers the user is still reading.
-        let refused = check_cleanup("\u{1b}[21;1H\u{1b}[2J\u{1b}[?25h\n", 21, (24, 80))
+        let refused = check_cleanup("\u{1b}[21;1H\u{1b}[2J\u{1b}[?25h", 21, (24, 80))
             .expect_err("an exit that erased the document");
         assert!(
             refused.to_string().contains("outside the footprint"),
             "the refusal did not name the footprint: {refused}"
         );
-        check_cleanup("\u{1b}[21;1H\u{1b}[J\u{1b}[?25h\n", 21, (24, 80))
+        check_cleanup("\u{1b}[21;1H\u{1b}[J\u{1b}[?25h", 21, (24, 80))
             .expect("the cleanup line as it stands");
     }
 
     #[test]
-    fn the_cleanup_lines_last_linefeed_scrolls_exactly_when_the_band_began_on_the_last_row() {
-        // From the bottom row the trailing linefeed scrolls the screen by one
-        // and the caret stays where it is; from anywhere else it walks the
-        // caret down and moves nothing. Both are asserted, because a scroll
-        // nobody declared puts a document row into native scrollback for good.
-        check_cleanup("\u{1b}[24;1H\u{1b}[J\u{1b}[?25h\n", 24, (24, 80))
-            .expect("a band that began on the last row");
-        check_cleanup("\u{1b}[21;1H\u{1b}[J\u{1b}[?25h\n", 21, (24, 80))
-            .expect("a band that began above it");
-        // And a second linefeed -- one scroll too many from the bottom row.
-        assert!(check_cleanup("\u{1b}[24;1H\u{1b}[J\u{1b}[?25h\n\n", 24, (24, 80)).is_err());
+    fn the_cleanup_line_scrolls_nothing_wherever_the_band_began() {
+        for top in [21, 24] {
+            let line = format!("\u{1b}[{top};1H\u{1b}[J\u{1b}[?25h");
+            check_cleanup(&line, top, (24, 80)).expect("the cleanup line as it stands");
+        }
+        // A linefeed from the bottom row would push a document row off the
+        // screen, and from above it would leave the caret a row too low.
+        for top in [21, 24] {
+            let line = format!("\u{1b}[{top};1H\u{1b}[J\u{1b}[?25h\n");
+            assert!(check_cleanup(&line, top, (24, 80)).is_err(), "row {top}");
+        }
     }
 
     #[test]
@@ -1838,7 +1834,7 @@ mod tests {
 
     #[test]
     fn a_cleanup_line_that_erased_the_scrollback_is_refused() {
-        let damaged = "\u{1b}[21;1H\u{1b}[J\u{1b}[3J\u{1b}[?25h\n";
+        let damaged = "\u{1b}[21;1H\u{1b}[J\u{1b}[3J\u{1b}[?25h";
         assert!(check_cleanup(damaged, 21, (24, 80)).is_err());
     }
 
@@ -1872,7 +1868,7 @@ mod tests {
             "the refused restore segment was written anyway: {text:?}"
         );
         assert_eq!(
-            text, "\u{1b}[21;1H\u{1b}[J\u{1b}[?25h\n",
+            text, "\u{1b}[21;1H\u{1b}[J\u{1b}[?25h",
             "the second segment was skipped because the first was refused"
         );
         assert!(

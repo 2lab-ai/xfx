@@ -18,7 +18,7 @@
 //! way** (`applySettingsCatalogChange`, `app_commands.zig:4110-4210`): a status
 //! line row is `/statusline <item>` with both of its notices, the permission
 //! row is `/permissions <mode>`, the sound row is `/sound <level>`, and
-//! `Fast mode` and `Ultra mode` are `/fast` and `/ultrafast on|off` when they
+//! `Fast mode` and `Ultrafast mode` are `/fast` and `/ultrafast on|off` when they
 //! differ from the session. The four
 //! preferences that have no command of their own are written to the profile
 //! and announce the write (`persistUserPreferences`, `app_commands.zig:167-192`).
@@ -322,7 +322,7 @@ const SPECS: [Spec; 13] = [
     Spec {
         id: Setting::UltraMode,
         category: Category::Agent,
-        label: "Ultra mode",
+        label: "Ultrafast mode",
         description: "Request the highest-speed mode when the model supports it",
     },
     Spec {
@@ -1233,8 +1233,8 @@ mod tests {
             " ".repeat(16)
         ));
         expected.push(format!(
-            "  {DIM}Ultra mode{RESET}{}{BRIGHT}off{RESET}",
-            " ".repeat(15)
+            "  {DIM}Ultrafast mode{RESET}{}{BRIGHT}off{RESET}",
+            " ".repeat(11)
         ));
         expected.push(choice_row(
             "Permission mode",
@@ -1345,7 +1345,7 @@ mod tests {
                     ..snapshot
                 }
             ),
-            ["Ultra mode"]
+            ["Ultrafast mode"]
         );
         assert_eq!(
             labels(
@@ -1381,7 +1381,7 @@ mod tests {
                 "Model",
                 "Reasoning effort",
                 "Fast mode",
-                "Ultra mode",
+                "Ultrafast mode",
                 "Permission mode",
                 "Session titles"
             ]

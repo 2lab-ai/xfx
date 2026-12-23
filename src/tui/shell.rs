@@ -2555,13 +2555,16 @@ enum CatalogKnown {
     Unread(Option<CatalogRetry>, CatalogDue),
 }
 
-/// The catalog as `/model`'s column is drawn from it.
+/// The catalog as `/model`'s column is drawn from it: a failure is a load
+/// again while it is `asked_again` for (`isLoading`,
+/// `src/core/app/model_cache_runtime.zig` v0.0.21).
 ///
-/// A function of two fields rather than a method, so a caller can hold it
-/// while it changes the column -- a third field of the same shell.
-fn known(state: CatalogKnown, catalog: &[CatalogEntry]) -> Known<'_> {
+/// A function of the fields rather than a method, so a caller can hold it
+/// while it changes the column -- another field of the same shell.
+fn known(state: CatalogKnown, asked_again: bool, catalog: &[CatalogEntry]) -> Known<'_> {
     match state {
         CatalogKnown::Loaded => Known::Rows(catalog),
+        CatalogKnown::Unread(..) if asked_again => Known::Loading,
         CatalogKnown::Unread(..) => Known::Failed,
         CatalogKnown::Unasked | CatalogKnown::Asked => Known::Loading,
     }
@@ -3476,7 +3479,7 @@ impl Shell {
     /// on: previewed where the row offers it, and in force when it is bound to
     /// the model ([`Self::fast_bound`]).
     fn hinted_model(&self) -> (String, Option<Effort>, Option<&'static str>) {
-        let catalog = known(self.catalog_known, &self.catalog);
+        let catalog = known(self.catalog_known, self.catalog_nudged, &self.catalog);
         let query = self
             .column
             .active(self.editor.text(), self.in_use(), catalog)
@@ -3676,7 +3679,7 @@ impl Shell {
         // `/effort ` column, for a model in force that has levels: one without
         // has none, and its line shows nothing here at all
         // (`app_render_runtime.zig:750@481104fd`).
-        let catalog = known(self.catalog_known, &self.catalog);
+        let catalog = known(self.catalog_known, self.catalog_nudged, &self.catalog);
         if self
             .column
             .active(self.editor.text(), self.in_use(), catalog)
@@ -6047,7 +6050,7 @@ impl Shell {
         // and gives it back: a command run from here would take its place.
         if self.lent_draft.is_some() {
             self.close_menus();
-            self.note(notice::Notice::warning("help", HELP_KEEPS_DRAFT));
+            self.note(notice::Notice::warning("", HELP_KEEPS_DRAFT));
             return true;
         }
         if help_menu::names_exactly(self.editor.text()) {
@@ -7705,7 +7708,7 @@ impl Shell {
     /// The inline column's rows, under the argument they are about, exactly as
     /// many as the band gave it ([`model_column::height`]).
     fn column_rows(&self) -> Vec<String> {
-        let catalog = known(self.catalog_known, &self.catalog);
+        let catalog = known(self.catalog_known, self.catalog_nudged, &self.catalog);
         let Some(query) = self
             .column
             .active(self.editor.text(), self.in_use(), catalog)
@@ -7794,10 +7797,11 @@ impl Shell {
             effort: &effort,
             speed: self.settings.speed(),
         };
-        let Some(query) =
-            self.column
-                .active(&text, in_use, known(self.catalog_known, &self.catalog))
-        else {
+        let Some(query) = self.column.active(
+            &text,
+            in_use,
+            known(self.catalog_known, self.catalog_nudged, &self.catalog),
+        ) else {
             return false;
         };
         match event {
@@ -7825,29 +7829,30 @@ impl Shell {
                     Action::PageDown => page,
                     _ => 1,
                 };
-                if self
-                    .column
-                    .step_by(&query, known(self.catalog_known, &self.catalog), delta)
-                {
+                if self.column.step_by(
+                    &query,
+                    known(self.catalog_known, self.catalog_nudged, &self.catalog),
+                    delta,
+                ) {
                     self.render.request(Reason::Modal);
                     self.render.request(Reason::Footer);
                 }
                 true
             }
             Input::Action(Action::Tab) => {
-                if let Some(text) = self
-                    .column
-                    .complete(&query, known(self.catalog_known, &self.catalog))
-                {
+                if let Some(text) = self.column.complete(
+                    &query,
+                    known(self.catalog_known, self.catalog_nudged, &self.catalog),
+                ) {
                     self.write_column_text(&text);
                 }
                 true
             }
             Input::Action(Action::Left) => {
-                match self
-                    .column
-                    .step_back(&query, known(self.catalog_known, &self.catalog))
-                {
+                match self.column.step_back(
+                    &query,
+                    known(self.catalog_known, self.catalog_nudged, &self.catalog),
+                ) {
                     Some(text) => {
                         self.write_column_text(&text);
                         true
@@ -7876,7 +7881,7 @@ impl Shell {
         if !self.editor.caret_at_end() || query.effort_command() {
             return false;
         }
-        let catalog = known(self.catalog_known, &self.catalog);
+        let catalog = known(self.catalog_known, self.catalog_nudged, &self.catalog);
         let text = match query.stage {
             model_column::Stage::Model => {
                 Column::exact_model(query.query, catalog).and_then(|entry| {
@@ -7908,7 +7913,7 @@ impl Shell {
     /// levels) the Return is not taken, so the line runs as the command and
     /// it says why (`submitEffortPicker`, `:1301-1310@481104fd`).
     fn submit_column(&mut self, query: &model_column::Query<'_>) -> bool {
-        let catalog = known(self.catalog_known, &self.catalog);
+        let catalog = known(self.catalog_known, self.catalog_nudged, &self.catalog);
         if query.effort_command() {
             let Some(effort) = self.column.chosen_effort(query, catalog) else {
                 return false;
@@ -8040,7 +8045,7 @@ impl Shell {
                 .active(
                     self.editor.text(),
                     self.in_use(),
-                    known(self.catalog_known, &self.catalog),
+                    known(self.catalog_known, self.catalog_nudged, &self.catalog),
                 )
                 .is_some_and(|query| !query.effort_command())
         {
@@ -8098,7 +8103,7 @@ impl Shell {
                 .active(
                     self.editor.text(),
                     self.in_use(),
-                    known(self.catalog_known, &self.catalog),
+                    known(self.catalog_known, self.catalog_nudged, &self.catalog),
                 )
                 .is_some()
         {
@@ -16509,18 +16514,15 @@ impl Shell {
         let Some(query) = self.column.active(
             self.editor.text(),
             self.in_use(),
-            known(self.catalog_known, &self.catalog),
+            known(self.catalog_known, self.catalog_nudged, &self.catalog),
         ) else {
             return;
         };
         if query.stage != model_column::Stage::Model {
             return;
         }
-        // Behind a failure the column goes on saying `unable to load models`
-        // while the read is on its way, as upstream's does: a retry leaves
-        // the cache's state `.failed` (`model_cache_runtime.zig:633-634`),
-        // and its column reads that state (`app_render_runtime.zig:752-753`,
-        // `picker_presentation.zig:914-921`).
+        // Behind a failure the column says `loading models...` while the read
+        // is on its way ([`known`]).
         let _ = self.note_catalog_activity(now);
     }
 
@@ -16818,7 +16820,7 @@ impl Shell {
         if model_id_problem(model).is_some() {
             return usage();
         }
-        let entry = known(self.catalog_known, &self.catalog).entry(model);
+        let entry = known(self.catalog_known, self.catalog_nudged, &self.catalog).entry(model);
         let read = self.catalog_known == CatalogKnown::Loaded;
         let supported = match &entry {
             Some(entry) => effort.supported_by(entry),
@@ -19126,11 +19128,15 @@ mod tests {
                 .join("\n")
         }
 
-        /// Opens `/mcp` the way a person does: typed and submitted.
+        /// Opens `/mcp` the way a person does: typed and submitted. Opening it
+        /// has the runtime look for a change to the files; that look is over
+        /// when this returns, so a file the case writes next is read by the
+        /// reload the case asks for and by nothing before it.
         fn open(&mut self) {
             self.typed("/mcp");
             self.keys([Input::Action(Action::Submit)]);
             assert!(self.shell.mcp_menu.is_some(), "/mcp opened no menu");
+            let _ = self.drained();
         }
 
         /// What the runtime said since the last call, once every job handed
@@ -36447,6 +36453,12 @@ mod tests {
             shell.sent.try_recv().is_err(),
             "a second resume was asked for"
         );
+        // A Ctrl-C is about the work, not the menu: the picker stays, and the
+        // row says what the next one does ([`Shell::leave_menu`]).
+        shell.route_bytes(&[0x03]);
+        assert!(shell.sessions.is_some(), "the picker went under the work");
+        let row = shell.band_rows().last().map(|row| visible_text(row));
+        assert_eq!(row.as_deref(), Some(EXIT_ARMED));
         shell.work.give_back();
         shell.apply(UiEvent::ResumeFailed {
             id: "a".to_string(),
@@ -38088,9 +38100,9 @@ mod tests {
         // every frame that draws it (`footerContext`,
         // `app_render_runtime.zig:559-568@481104fd`), which loads again once
         // the failure's backoff is over (`beginLoad`,
-        // `model_cache_runtime.zig:617`, `:621`) behind the failure, which the
-        // column goes on saying (`:633-634`, `app_render_runtime.zig:752-753`);
-        // a tick that owes no frame draws nothing and asks nothing.
+        // `model_cache_runtime.zig:617`, `:621`), and says so while it loads
+        // (`isLoading` v0.0.21); a tick that owes no frame draws nothing and
+        // asks nothing.
         let mut shell = shell(40, 120);
         shell.apply(UiEvent::CatalogUnread {
             provider: ProviderId::Gateway,
@@ -38113,8 +38125,9 @@ mod tests {
         assert!(shell.controlled().is_none(), "an idle tick asked");
         // The activity row's tick turning over while a turn works -- a frame
         // upstream draws every 50 ms, though no row of this band changed and
-        // none is owed -- asks, once; and the column goes on saying the
-        // failure while the read is on its way.
+        // none is owed -- asks, once; and the column says it is loading
+        // while the read is on its way (`fx-model-column-hold-40x120-
+        // col-retry` v0.0.21).
         shell.shell.animation_turned = true;
         assert!(!shell.render.owed());
         shell.settle_column(catalog_now());
@@ -38122,7 +38135,7 @@ mod tests {
             shell.controlled(),
             Some(TurnControl::Catalog(CatalogAsk::ACTIVITY))
         );
-        assert_eq!(column(&shell)[0], "         unable to load models");
+        assert_eq!(column(&shell)[0], "         loading models...");
         shell.shell.animation_turned = true;
         shell.settle_column(catalog_now());
         assert!(shell.controlled().is_none(), "asked twice for one read");
@@ -55027,7 +55040,7 @@ mod tests {
                 model.as_str(),
                 "  Reasoning effort         default",
                 "  Fast mode                off",
-                "  Ultra mode               off",
+                "  Ultrafast mode           off",
                 "  Permission mode          ask  auto  full access",
                 "  Session titles           off  on",
                 "  Sound level              off  on",
@@ -55154,7 +55167,7 @@ mod tests {
                 format!("  Model               {}", shell.model),
                 "  Reasoning effort    default".to_string(),
                 "  Fast mode           off".to_string(),
-                "  Ultra mode          off".to_string(),
+                "  Ultrafast mode      off".to_string(),
                 "  Permission mode     ask  auto  full access".to_string(),
                 "  Session titles      off  on".to_string(),
             ]
@@ -56404,7 +56417,7 @@ mod tests {
                 "                      fake/model-a".to_string(),
                 "  Reasoning effort    default".to_string(),
                 "  Fast mode           off".to_string(),
-                "  Ultra mode          off".to_string(),
+                "  Ultrafast mode      off".to_string(),
             ]
         );
 
@@ -56473,7 +56486,7 @@ mod tests {
         down(&mut shell, 1);
         assert_eq!(
             settings_text(&shell)[10],
-            "  Ultra mode               off  on"
+            "  Ultrafast mode           off  on"
         );
         shell.route_bytes(RIGHT);
         typed.route_bytes(b"/ultrafast on\r");
@@ -63092,14 +63105,11 @@ mod tests {
         shell.settle_column(catalog_now());
         assert_eq!(catalog_asks(&mut shell), [], "asked inside the backoff");
         assert_eq!(column(&shell)[0], "         unable to load models");
-        // Past it, the frame asks -- and the column goes on saying the
-        // failure while the read is on its way: upstream's retry leaves the
-        // cache `.failed` (`model_cache_runtime.zig:633-634`), which its
-        // column reads (`app_render_runtime.zig:752-753`).
+        // Past it, the frame asks, and the column says it is loading.
         shell.shell.animation_turned = true;
         shell.settle_column(catalog_now() + Duration::from_secs(4));
         assert_eq!(catalog_asks(&mut shell), [("activity", false)]);
-        assert_eq!(column(&shell)[0], "         unable to load models");
+        assert_eq!(column(&shell)[0], "         loading models...");
     }
 
     // -----------------------------------------------------------------------

@@ -4773,8 +4773,8 @@ mod tests {
                 vec![Seg::Erase(24..=24), Seg::Scroll { rows: 1 }],
             ),
         );
-        // The exit's own cleanup line from the screen's last row: erase, show
-        // the cursor, and one linefeed that scrolls.
+        // A cleanup line from the screen's last row: erase, show the cursor,
+        // and one linefeed that scrolls.
         preflight(&seed, b"\x1b[24;1H\x1b[J\x1b[?25h\n", &declared)
             .expect("the cleanup line as it stands");
 

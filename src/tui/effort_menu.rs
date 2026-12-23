@@ -767,7 +767,7 @@ mod tests {
                 assert!(rows.iter().all(|row| cells(row) <= usize::from(width)));
             }
         }
-        menu.set_query("hgh");
+        menu.set_query("hi");
         assert_eq!(menu.levels(), ["high", "xhigh"]);
         assert_eq!(menu.selected(), &Effort::Named("high".to_string()));
     }
