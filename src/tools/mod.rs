@@ -15,6 +15,7 @@
 //!   [`UnadvertisedTool`] rather than inventing a result, and the turn ends
 //!   rather than continuing on a false premise.
 
+pub(crate) mod commands;
 pub(crate) mod head_tail;
 pub mod mcp;
 pub mod mutate;
@@ -155,11 +156,11 @@ pub fn prepare_rule_action(
             mutate::prepare_edit_file(input, context, mutate::Proof::NotRequired)
         }
         ToolInput::CreateFolder(input) => mutate::prepare_create_folder(input, context),
-        ToolInput::Terminal(input) => {
+        ToolInput::Terminal(terminal::TerminalInput::Exec { command, cwd, .. }) => {
             let plan = crate::permission::CommandPlan::prepare(
-                &input.command,
+                command,
                 context.scope(),
-                input.cwd.as_deref(),
+                cwd.as_deref(),
                 context.limits(),
             )?;
             let action = ProposedAction::Command(&plan);
@@ -171,6 +172,10 @@ pub fn prepare_rule_action(
                 display: action.state_display(),
                 shell: plan.shell().map(|shell| shell.into_owned()),
             });
+        }
+        // Decided when the command was started, and never again.
+        ToolInput::Terminal(_) => {
+            return Err("only `exec` is decided, when it starts a command".to_string())
         }
         ToolInput::ReadFile(_)
         | ToolInput::ListFiles(_)
@@ -548,6 +553,7 @@ mod tests {
         // on purpose: it reads images now, and says so in upstream's words
         // (`read_file_description`, `builtins/tools.zig:42-43`). The seven file
         // tools' moved again when full access let them past the workspace.
+        // `terminal`'s moved with `wait` and `stop`.
         const PINNED: &[(&str, &str)] = &[
             (
                 "list_files",
@@ -579,7 +585,7 @@ mod tests {
             ),
             (
                 "terminal",
-                r#"{"description":"Run one command in the workspace and return its captured result: exit status, standard output, and standard error. Set action to exec. A recognized read-only command runs as an exact argument list with no shell, so quoting, globbing, variable substitution, redirection, and operators such as |, &&, ;, and > are not expanded and take the command off the automatic route. Every other command runs in Bash (/bin/sh on a system without /bin/bash). Every command, read-only or not, is subject to the current approval policy. Commands that compile or run project code are never on the automatic route, even though the automatic mode may have written the files they would compile; this includes cargo test, build, check, clippy, bench, run, and fmt, because a cargo alias in .cargo/config.toml can redirect any subcommand that is not a cargo built-in. The automatic cargo surface is cargo --version, cargo -V, cargo --list, and cargo metadata --no-deps. Operands must be relative, must not contain .., and must not resolve outside the authorized roots. Anything else is off the automatic route too. Output is captured, not streamed, and is truncated past a fixed size; the command is killed if it outruns its time limit. There is no sandbox: an approved command runs with the invoking user's privileges. When to use: build, test, lint, or inspect version control state. When NOT to use: reading or searching files (use the file tools), long-lived or interactive processes, or anything that publishes, installs, deletes, or reaches the network.","inputSchema":{"additionalProperties":false,"properties":{"action":{"description":"The only supported action is exec: run one command and capture its result.","enum":["exec"],"type":"string"},"command":{"description":"The command to run, as one line.","type":"string"},"cwd":{"description":"Directory to run in, inside an authorized root. Defaults to the workspace root.","type":"string"}},"required":["action","command"],"type":"object"},"name":"terminal","type":"function"}"#,
+                r#"{"description":"Run a command in the workspace and get its captured result: exit status, standard output, and standard error. Action exec starts a command. If it is still running after yield_time_ms, the result has what it printed so far and a session_id, and the command keeps running: call again with action wait to get what it prints next, or action stop to end it. Never start it again. Nothing ends a command for taking long unless timeout_ms says so. A command ends with everything it started, & and nohup jobs too, when it exits, when it is stopped, and when the session or xfx ends; only a process that moved to a session of its own is left. To run two things at once, start each with its own exec and a short yield_time_ms, then wait for each. A command has no terminal and no input: an interactive program cannot be typed into. A recognized read-only command runs as an exact argument list with no shell, so quoting, globbing, variable substitution, redirection, and operators such as |, &&, ;, and > are not expanded and take the command off the automatic route. Every other command runs in Bash (/bin/sh on a system without /bin/bash). Every command, read-only or not, is subject to the current approval policy, once, at exec. Commands that compile or run project code are never on the automatic route, even though the automatic mode may have written the files they would compile; this includes cargo test, build, check, clippy, bench, run, and fmt, because a cargo alias in .cargo/config.toml can redirect any subcommand that is not a cargo built-in. The automatic cargo surface is cargo --version, cargo -V, cargo --list, and cargo metadata --no-deps. Operands must be relative, must not contain .., and must not resolve outside the authorized roots. Anything else is off the automatic route too. Output is captured, not streamed, and each result has only what is new since the last one, its middle left out past a fixed size. There is no sandbox: an approved command runs with the invoking user's privileges. When to use: build, test, lint, run a server or another agent beside your work, or inspect version control state. When NOT to use: reading or searching files (use the file tools), interactive programs, or anything that publishes, installs, deletes, or reaches the network.","inputSchema":{"additionalProperties":false,"properties":{"action":{"description":"exec runs a command, wait waits for one that is still running, stop ends it.","enum":["exec","wait","stop"],"type":"string"},"command":{"description":"For exec: the command to run, as one line.","type":"string"},"cwd":{"description":"For exec: directory to run in, inside an authorized root. Defaults to the workspace root.","type":"string"},"force":{"description":"For stop: kill the command at once, without asking it to end first.","type":"boolean"},"session_id":{"description":"For wait and stop: the id a result gave a command that was still running.","type":"string"},"timeout_ms":{"description":"For exec: kill the command after this long. Only when asked for a deadline.","type":"integer"},"yield_time_ms":{"description":"For exec and wait: how long to wait for the command to end before returning, up to 300000. Default 30000. For a command you expect to take longer, set a little more than its expected time.","type":"integer"}},"required":["action"],"type":"object"},"name":"terminal","type":"function"}"#,
             ),
         ];
         let registry = Registry::builtin();

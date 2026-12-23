@@ -1829,6 +1829,26 @@ pub(crate) fn field_at(text: &[u8], at: usize, line: &mut Line, fields: bool) ->
     }
 }
 
+/// Where the last line of `text` starts, when it is not over and holds a word
+/// that [`field_at`] knows a later one on it by, or ends inside such a word.
+pub(crate) fn names_a_secret_to_come(text: &[u8]) -> Option<usize> {
+    let mut line = Line::default();
+    line.to(text, text.len());
+    let from = line.command.max(text.len().saturating_sub(LINE_REACH));
+    let words = &text[from..];
+    let begins = |part: &[u8]| {
+        let before = words.strip_suffix(part);
+        before.is_some_and(|before| before.last().is_none_or(|&byte| !is_token_byte(byte)))
+    };
+    [&b"mysql"[..], b"mariadb", b"machine", b"default"]
+        .iter()
+        .any(|name| {
+            memchr::memmem::find(words, name).is_some()
+                || (1..name.len()).any(|len| begins(&name[..len]))
+        })
+        .then_some(from)
+}
+
 /// Whether the text ends in the backslashes at `at`: what they stand before
 /// says what they are.
 fn dangling(text: &[u8], at: usize) -> bool {

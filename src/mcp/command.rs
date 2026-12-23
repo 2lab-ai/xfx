@@ -124,7 +124,7 @@ pub enum Command {
         file: File,
         entry: Entry,
     },
-    /// `add [--project] [--header K=V]... slack`: Slack's server, to sign in
+    /// `add [--global | --project] [--header K=V]... slack`: Slack's server, to sign in
     /// to. Gated.
     AddSlack,
     Remove {
@@ -175,7 +175,7 @@ pub fn parse(args: &[String]) -> Parsed {
                 "{p} path is gone: {p} list shows each server's file."
             )),
             "reload" => moved(format!(
-                "{p} reload is gone: xfx reloads after add, remove, approve, and reject."
+                "{p} reload is gone: xfx loads MCP config changes at your next prompt or {p} command."
             )),
             "resource" | "prompt" => moved(format!(
                 "{p} {first} is gone: xfx doesn't support MCP resources and prompts yet."
@@ -208,8 +208,13 @@ pub fn parse(args: &[String]) -> Parsed {
         let allowed = match verb {
             // `--json` is the CLI surface's only.
             Verb::List | Verb::Show => false,
-            Verb::Add => matches!(arg, "--project" | "--env" | "--header"),
-            Verb::Remove => matches!(arg, "--project" | "--profile"),
+            // `--global` is fx's name for the profile's file since v0.0.17;
+            // `--profile`, the name before it, is still taken.
+            Verb::Add => matches!(
+                arg,
+                "--project" | "--global" | "--profile" | "--env" | "--header"
+            ),
+            Verb::Remove => matches!(arg, "--project" | "--global" | "--profile"),
             Verb::Login => arg == "--no-browser",
             Verb::Approve => arg == "--all",
             Verb::Logout | Verb::Reject => false,
@@ -220,7 +225,7 @@ pub fn parse(args: &[String]) -> Parsed {
         if !allowed {
             return usage(
                 Some(verb),
-                format!("{p} {} has no {} flag.", verb.name(), typed(arg)),
+                format!("{p} {}: unknown flag {}", verb.name(), typed(arg)),
             );
         }
         if arg == "--env" || arg == "--header" {
@@ -246,7 +251,7 @@ pub fn parse(args: &[String]) -> Parsed {
         }
         match arg {
             "--project" => project = true,
-            "--profile" => profile = true,
+            "--global" | "--profile" => profile = true,
             "--all" => all = true,
             // `--no-browser`: a sign-in is gated, so how it would wait is moot.
             _ => {}
@@ -260,6 +265,7 @@ pub fn parse(args: &[String]) -> Parsed {
         );
     }
 
+    let both = || usage(Some(verb), "Use --project or --global, not both.".into());
     match verb {
         Verb::List => {
             if !names.is_empty() {
@@ -279,6 +285,9 @@ pub fn parse(args: &[String]) -> Parsed {
                         typed(name)
                     ),
                 );
+            }
+            if project && profile {
+                return both();
             }
             let file = if project {
                 File::Project
@@ -375,7 +384,7 @@ pub fn parse(args: &[String]) -> Parsed {
         Verb::Show => Command::Show(name),
         Verb::Remove => {
             if project && profile {
-                return usage(Some(verb), "Use --project or --profile, not both.".into());
+                return both();
             }
             let file = if project {
                 Some(File::Project)
@@ -400,7 +409,7 @@ fn is_help(arg: &str) -> bool {
 
 /// The overview's rows (`overview`, `verbs.zig:188-199`).
 const OVERVIEW: [(&str, &str); 10] = [
-    ("list", "configured servers; never connects"),
+    ("list", "configured servers; starts none"),
     ("show NAME", "connect to NAME: status, version, tools"),
     ("add NAME URL", "add an HTTP server"),
     ("add NAME -- CMD [ARGS...]", "add a stdio server"),
@@ -431,13 +440,14 @@ pub fn usage(verb: Option<Verb>) -> String {
         Verb::List => format!("usage: {p} list\n"),
         Verb::Show => format!("usage: {p} show NAME\n"),
         Verb::Add => format!(
-            "usage: {p} add [--project] [--header K=V]... NAME URL\n       \
-             {p} add [--project] [--env K=V]... NAME -- COMMAND [ARGS...]\n       \
-             {p} add [--project] slack\n  \
-             --project  write ./.mcp.json instead of {}\n",
+            "usage: {p} add [--global | --project] [--header K=V]... NAME URL\n       \
+             {p} add [--global | --project] [--env K=V]... NAME -- COMMAND [ARGS...]\n       \
+             {p} add [--global | --project] slack\n  \
+             --global    write {}, the default\n  \
+             --project   write ./.mcp.json\n",
             File::Profile.label()
         ),
-        Verb::Remove => format!("usage: {p} remove [--project | --profile] NAME\n"),
+        Verb::Remove => format!("usage: {p} remove [--global | --project] NAME\n"),
         Verb::Login => format!(
             "usage: {p} login [--no-browser] NAME\n  \
              --no-browser  print the address instead of opening it\n"
@@ -632,7 +642,7 @@ pub fn command_line(command: &str, args: &[String]) -> String {
 }
 
 /// A server's status in words, as `list`, `show` and the completion's
-/// descriptions say it (`statusText`, `verbs.zig:369-388@481104fd`): what
+/// descriptions say it (`row`, `src/core/mcp_host/status_words.zig@v0.0.21`): what
 /// holds it back first -- switched off, waiting for approval, rejected, a
 /// transport xfx does not connect -- then a login it needs, then how its
 /// connection is. `enabled` is its configuration's.
@@ -654,10 +664,12 @@ pub fn status_text(view: &ServerView, enabled: bool) -> String {
     match view.connection {
         Connection::Ready => {
             let tools = view.tool_count.unwrap_or(view.tools_held);
-            format!("ready, {tools} tool{}", if tools == 1 { "" } else { "s" })
+            let s = if tools == 1 { "" } else { "s" };
+            format!("ready \u{b7} {tools} tool{s}")
         }
         Connection::Connecting => "connecting".into(),
         Connection::Retrying => "retrying".into(),
+        Connection::Failed if view.command_missing => "failed \u{b7} command not found".into(),
         Connection::Failed => "failed".into(),
         Connection::Disabled => "disabled".into(),
         // Not started, and no login to be signed in with.
@@ -741,7 +753,7 @@ pub fn handle(runtime: &Arc<McpRuntime>, rest: &str) {
 }
 
 /// `/mcp`'s menu's Remove: `name` from `file`, the ones its question named,
-/// as the typed `remove NAME --profile|--project` removes them -- never
+/// as the typed `remove NAME --global|--project` removes them -- never
 /// parsed again, so a name that reads as a flag is a name -- and only its
 /// warnings said: the menu shows its result in the list
 /// (`.warnings_only`, `VerbJob.run`, `app_mcp_runtime.zig:545-560`,
@@ -782,6 +794,11 @@ fn run(runtime: &Arc<McpRuntime>, args: &[String]) -> Said {
             return said;
         }
     };
+    // What it shows is what the files say now. Never before a choice about an
+    // entry, which is for the one the person was shown.
+    if matches!(command, Command::List | Command::Show(_)) {
+        runtime.refresh();
+    }
     match command {
         Command::Help(verb) => said.out = usage(verb),
         Command::List => list(runtime, &mut said),
@@ -914,6 +931,7 @@ fn show(runtime: &McpRuntime, name: &str, said: &mut Said) {
     if runtime.server(name).is_none() {
         return missing(name, said);
     }
+    runtime.try_again(name, None);
     settle(runtime, name);
     // A reload may have taken it out since: the runtime takes changes in place.
     let Some(server) = runtime.server(name) else {
@@ -929,6 +947,9 @@ fn show(runtime: &McpRuntime, name: &str, said: &mut Said) {
         "  status     {}\n",
         status_text(&view, config.enabled)
     ));
+    if let Some(left_out) = view.dropped.text() {
+        out.push_str(&format!("  left out   {left_out}\n"));
+    }
     if let Some(version) = &view.protocol_version {
         out.push_str(&format!("  version    {}\n", safe(version)));
     }
@@ -1075,7 +1096,7 @@ fn remove(runtime: &McpRuntime, name: &str, only: Option<File>, said: &mut Said)
         };
     if in_profile && in_project {
         said.err = format!(
-            "{shown} is in both {} and {}. Add --profile or --project.\n",
+            "{shown} is in both {} and {}. Add --global or --project.\n",
             File::Profile.label(),
             File::Project.label()
         );
@@ -1186,7 +1207,10 @@ fn trust(runtime: &Arc<McpRuntime>, choice: Trust) {
         if let Trust::Approve(name) | Trust::Reject(name) = &choice {
             match unparsed(runtime, &choice, name) {
                 Unparsed::Choice(action, body) => {
-                    return runtime.run(super::runtime::Job::Trust { action, body })
+                    if matches!(choice, Trust::Approve(_)) && runtime.take_rewritten(name) {
+                        return rewritten(runtime, &[name.as_str()], &[body]);
+                    }
+                    return runtime.run(super::runtime::Job::Trust { action, body });
                 }
                 Unparsed::Changed => {
                     return runtime.notice(
@@ -1228,6 +1252,20 @@ fn trust(runtime: &Arc<McpRuntime>, choice: Trust) {
             format!("Approved {shown}, which {how}: {}", safe(&target))
         })
         .collect();
+    if !matches!(choice, Trust::Reject(_)) {
+        let (names, lines): (Vec<&str>, Vec<String>) = project
+            .iter()
+            .zip(&body)
+            .filter(|(server, _)| {
+                server.config.admission != Some(Admission::Approved)
+                    && runtime.take_rewritten(&server.config.name)
+            })
+            .map(|(server, line)| (server.config.name.as_str(), line.clone()))
+            .unzip();
+        if !names.is_empty() {
+            return rewritten(runtime, &names, &lines);
+        }
+    }
     let action = match choice {
         Trust::Approve(name) => TrustAction::Approve(name),
         Trust::All => TrustAction::ApproveAll,
@@ -1237,6 +1275,26 @@ fn trust(runtime: &Arc<McpRuntime>, choice: Trust) {
         action,
         body: body.join("\n"),
     });
+}
+
+/// The answer to an approval of entries a reload found rewritten: the person
+/// may have read what they were, so nothing is approved until this said what
+/// they are now. `lines` are the sentences the approval would have been.
+fn rewritten(runtime: &McpRuntime, names: &[&str], lines: &[String]) {
+    let names: Vec<String> = names.iter().map(|name| typed(name)).collect();
+    let now: Vec<&str> = lines
+        .iter()
+        .map(|line| line.strip_prefix("Approved ").unwrap_or(line))
+        .collect();
+    runtime.notice(
+        true,
+        format!(
+            "Nothing was approved: {} changed in {} while xfx was running. Now:\n{}\nRun the command again to approve that, or {PROG} to see the whole entry.",
+            names.join(", "),
+            File::Project.label(),
+            now.join("\n")
+        ),
+    );
 }
 
 /// What a typed choice about a `.mcp.json` entry with no server comes to.

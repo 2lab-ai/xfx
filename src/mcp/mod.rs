@@ -17,10 +17,11 @@
 //! | [`transport`] | one request over stdio or HTTP, synchronously, with a deadline |
 //! | [`era`] | which MCP a server speaks: fx's version detection, pure |
 //! | [`wire`] | a JSON-RPC message read from its raw text, as fx reads one |
+//! | [`listed`] | a server's tool list, and why a tool of it is left out |
 //! | [`runtime`] | the live servers, their state machine, reload, and every operation |
 //! | [`catalog`] | the model's servers block, `capability_search`, selected schemas, result envelopes |
 //! | [`command`] | `/mcp`'s text subcommands |
-//! | [`names`] | the `mcp_<server>_<tool>` names |
+//! | [`names`] | the names a model calls a tool by and a rule knows it by |
 //! | [`docker`] | a `docker run` server's container, removed with it |
 //!
 //! # What a server can reach
@@ -47,6 +48,7 @@ pub mod command;
 pub mod config;
 pub mod docker;
 pub mod era;
+pub mod listed;
 pub mod names;
 pub mod runtime;
 pub mod transport;

@@ -14,6 +14,9 @@ upstream `fx`.** What is and is not implemented lives in
 - `/goal` and `xfx goal` keep working on a task until the model closes it, needs
   input or stops making progress, and say which it was. `xfx goal` takes the
   permission flags of `xfx ask`: `--auto`, `--full-access`, `--yolo`, `--add-dir`.
+- The model can let a command go on while it works, wait for it or stop it. That
+  runs a server beside its tests, or several `xfx ask` at once. The hint row
+  shows what is still running and for how long.
 - Text you typed and did not send comes back after a crash, a quit or a move to
   another session. It is kept in a private file until it is sent or cleared.
 - A read or an edit of a file that is not there names up to five close names in
@@ -28,6 +31,11 @@ upstream `fx`.** What is and is not implemented lives in
   file cannot. xfx reads it when nobody else can write to it, and never makes it.
 - `/status` and `xfx status` say how large the instructions are, and why your own
   file was left out when it was.
+- xfx loads a change made to `mcp.json` or `.mcp.json` outside the session at your
+  next prompt or `/mcp`. A project server whose entry changed waits for approval
+  again, and `/mcp approve` first says what it runs now.
+- `/mcp add` and `/mcp remove` take `--global` for `~/.xfx/mcp.json`. `--profile`
+  still works.
 
 ### Fixed
 
@@ -41,6 +49,12 @@ upstream `fx`.** What is and is not implemented lives in
   model a second time.
 - When a model refuses the same way three times and never answered, the row says
   so in the provider's words. `/model` then sends the same prompt to another one.
+- A command was killed after two minutes. It now runs until it ends, unless the
+  model set a deadline for it.
+- A command could go on after xfx: closing the pane or killing xfx left it
+  running. It now ends with xfx, however xfx ends, and `&` and `nohup` jobs end
+  with the command that started them. Only a process that moved to a session of
+  its own is left.
 - A long answer from llmux stopped at 8,192 tokens with no word of it. xfx asks
   for up to 64,000, says when an answer was cut, and never runs a cut tool call.
 - A long tool result keeps its end as well as its start, so the last error line
@@ -48,6 +62,14 @@ upstream `fx`.** What is and is not implemented lives in
 - The context meter and automatic compaction use llmux's real token counts. They
   read about zero before.
 - A search for an MCP tool finds words that are not English.
+- An MCP tool xfx cannot use is counted with the reason, as `left out`, in `/mcp`.
+  It vanished without a word before.
+- An MCP server that gave up or went down is started once more by the next call
+  that needs it.
+- A call to an MCP server on 2026-07-28 over HTTP carries the `Mcp-Param-*`
+  headers its tool asks for. Such a server may refuse a call without them.
+- An MCP server whose command is not there says so at once instead of being tried
+  for a minute and a half.
 - `list_files`, `glob_files` and `grep_files` take an empty path as the workspace.
 
 ### Changed
@@ -70,6 +92,10 @@ upstream `fx`.** What is and is not implemented lives in
   about again, once; a remembered deny still holds. An allow rule in your
   settings or from `/allowlist` is about a command's text, so it applies to
   that command in Bash without a new question.
+- An MCP call may take five minutes, up from one, unless `operation_timeout_ms`
+  says otherwise. A `restart_limit` above 0 no longer limits anything.
+- In `.mcp.json`, a variable that is set to nothing is its value and no longer
+  takes the default after `:-`. In both files `$${` is a literal `${`.
 
 ### Security
 
@@ -84,6 +110,10 @@ upstream `fx`.** What is and is not implemented lives in
   backtick after a `[` inside single quotes: Bash 4 and later can run what it
   names, as in `printf -v 'a[$(cmd)]' x`. A rule that is exactly the command
   still admits it.
+- An MCP tool's name no longer depends on which server answered first, so a
+  permission rule cannot move to another tool. A tool whose name another could
+  share ends in a hash instead of `_2`. A deny or ask rule for the old name still
+  holds, a deny remembered in a session too; an allow rule for it asks.
 
 ## [0.3.0] - 2026-12-21
 

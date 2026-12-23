@@ -28,14 +28,18 @@
 //! description does not offer skills or a `skill` tool, because this build has
 //! neither and the description is a promise (`CONTRIBUTING.md`, rule 1).
 
+use std::sync::Arc;
+
 use serde_json::{Map, Value};
 
 use super::spec::{
-    Activity, InputSchema, PermissionKind, Presentation, Property, PropertyKind, Shown,
+    Activity, InputSchema, McpLink, PermissionKind, Presentation, Property, PropertyKind, Shown,
     ToolContext, ToolInput, ToolResult, ToolSpec,
 };
 use crate::gateway::protocol::ToolCall;
 use crate::mcp::catalog;
+use crate::mcp::runtime::{McpTool, Server};
+use crate::mcp::transport::TOO_DEEP;
 use crate::mcp::McpError;
 use crate::permission::{ControlFiles, McpCallPlan, PolicyDecision, ProposedAction};
 
@@ -222,6 +226,9 @@ fn execute_search(input: &ToolInput, context: &ToolContext) -> ToolResult {
             "MCP is unavailable",
         );
     };
+    if let Some(server) = &input.server {
+        link.runtime.try_again(server, Some(context.cancel()));
+    }
     let mut search = catalog::search(&link.runtime, &input.query, input.server.as_deref());
     search
         .selected
@@ -237,6 +244,16 @@ fn execute_search(input: &ToolInput, context: &ToolContext) -> ToolResult {
     )
 }
 
+/// The tool `name` is, its server given one more try when it is down
+/// ([`crate::mcp::McpRuntime::find_tool`]) -- but nothing is started for a
+/// name the table refuses.
+fn resolve(link: &McpLink, context: &ToolContext, name: &str) -> Option<(Arc<Server>, McpTool)> {
+    if denied(context, name) {
+        return link.runtime.tool_by_alias(name);
+    }
+    link.runtime.find_tool(name, Some(context.cancel()))
+}
+
 fn execute_select(input: &ToolInput, context: &ToolContext) -> ToolResult {
     let ToolInput::McpSelectTool(input) = input else {
         return ToolResult::failure("mcp_select_tool received another tool's input");
@@ -247,7 +264,7 @@ fn execute_select(input: &ToolInput, context: &ToolContext) -> ToolResult {
     // The list is read before the table is asked, so even a refused name
     // makes its server's count known (`toolSchema`'s `ensure`,
     // `vercel-labs/fx@481104fd src/core/mcp_host/model.zig:296-318`).
-    let found = link.runtime.tool_by_alias(&input.name);
+    let found = resolve(link, context, &input.name);
     if let Some((server, _)) = &found {
         catalog::note_selected(&link.runtime, server);
     }
@@ -330,7 +347,7 @@ pub fn select_unselected(context: &ToolContext, name: &str) -> bool {
     let Some(link) = context.mcp() else {
         return false;
     };
-    let Some((server, tool)) = link.runtime.tool_by_alias(name) else {
+    let Some((server, tool)) = resolve(link, context, name) else {
         return false;
     };
     // Read before the table is asked, as `mcp_select_tool` reads it.
@@ -421,6 +438,10 @@ pub fn call(call: &ToolCall, context: &ToolContext) -> ToolResult {
             &server.config.name,
             alias,
             &failure,
+        )),
+        Err(McpError::Named(TOO_DEEP)) => ToolResult::failure(format!(
+            "MCP protocol failure: the server's reply is nested deeper than xfx accepts ({} levels)",
+            crate::mcp::wire::MAX_VALUE_DEPTH
         )),
         Err(McpError::Protocol { code, message, .. }) => {
             ToolResult::failure(catalog::protocol_error(alias, code, &message))
