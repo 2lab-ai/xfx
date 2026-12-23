@@ -950,7 +950,7 @@ scenarios = ["approvals-big"]
 snaps = ["*"]
 fx_row = '^  1–3 choose now    ↑↓ options    tab amend    wheel scroll    enter confirm    esc cancel$|^     \d+ \+ generated line \d+$'
 xfx_row = '^  1–3 choose now    ↑↓ options    tab amend    ctrl\+p/n scroll    enter confirm    esc cancel$|^     \d+ \+ generated line \d+$'
-reason = "A long change is walked with the wheel in fx and with Ctrl+P and Ctrl+N in xfx. xfx asks the terminal for no mouse reports, so that selecting text with the mouse goes on working. A walk of one step is a row shorter."
+reason = "A long change is walked with the wheel in fx and with Ctrl+P and Ctrl+N in xfx. xfx asks the terminal for no mouse reports, so that selecting text with the mouse goes on working. In the captures only xfx's keys move the change, and its question is two rows taller, so other lines of it stand on the screen."
 owner = "user decision xfx 1.0 differences"
 resolution = "the owner keeps the difference for good, or takes the form of fx"
 expires = "date:2027-06-23"
@@ -1297,11 +1297,11 @@ scenarios = ["p5-mcp-config-ignored"]
 snaps = ["*"]
 fx_row = '''^auto · model-a +MCP config has 2 problems · /mcp list$|^  2 config notes: /mcp list shows them$|^(?:! mcp:| ) note: ~/\.xfx/mcp\.json server 'fixture' sets "(?:required|restart_limit)", which xfx ignores; remove it\.$'''
 xfx_row = '^auto · model-a$'
-reason = "Two fields of fx's own MCP settings, `required` and `restart_limit`. fx, which dropped them, asks for their removal at every launch. xfx never had them, reads past a field it does not know, and says nothing."
+reason = "Two fields of a server's settings, `required` and `restart_limit`. fx reads them, no longer does what they say, and asks for their removal at every launch. xfx says nothing: with a `restart_limit` of 0 it still leaves a server that stopped alone, and `required` changes nothing."
 owner = "user decision xfx 1.0 differences"
 resolution = "the owner keeps the difference for good, or takes the form of fx"
 expires = "date:2027-06-23"
-source = ["docs/parity.md:378"]
+source = ["src/mcp/runtime.rs:2043", "docs/parity.md:378"]
 
 [[divergence]]
 id = "own-grants-list"
@@ -1494,7 +1494,7 @@ scenarios = ["trace-nowhere"]
 snaps = ["*"]
 fx_row = '^(?:auto · model-a +Trace copied to clipboard\. Review and redact it before sharing\.)$'
 xfx_row = '^(?:✗ Could not create trace\.|auto · model-a)$'
-reason = "A folder for temporary files that is not there. fx writes its trace somewhere else, xfx says that it could not write one."
+reason = "A folder for temporary files that is not there. fx keeps its traces in its profile folder and needs none; xfx writes its report there, and says that it could not."
 owner = "user decision xfx 1.0 differences"
 resolution = "the owner keeps the difference for good, or takes the form of fx"
 expires = "date:2027-06-23"
@@ -1665,16 +1665,6 @@ fx_row = '^⚠ .+ · retrying in <s> \(try \d+\)$|^~ (?:Generating|Running|Worki
 xfx_row = '^⚠ .+ · retrying in <s> \(try \d+\)$|^~ (?:Generating|Running|Working) \(<s>\)|^  Recovered(?: answer\.)?$|^  slow words(?: after)?$|^● (?:Running|Ran) sleep|^  (?:Ran 1 command · )?<wall> \(↑\d+ ↓\d+\)$|^▪ Cancelled|^  after recovery\.$|^  Done with it\.$|esc again to interrupt$|^auto · model-a$'
 fix = "take the snap when the row that ends the wait is on the screen, not after a count of seconds; fx adds up to half a second at random to each wait, so the two sides still meet at different tries"
 why = "These snaps are taken a fixed time after a key, near the moment a request is sent again, a command ends or a second Escape is due, so a busy machine puts one side before it and the other after. The sentences of both are the same, and .prd/v1/receipts/retry/README.md has the same run where they meet."
-
-[[cause]]
-id = "preview-frame-before-the-turn-start"
-kind = ["unit", "nondeterminism"]
-owner = "the harness: the frame a snap falls on"
-scenarios = ["p5-transcript-submit-multi"]
-snaps = ["frame1", "frame2", "card"]
-whole_snap = true
-fix = "build the frame that clears the composer against the band a running turn has, the activity row in it, whether or not the turn's start has been read -- fx draws `• Thinking` with the prompt -- so the preview and the document sit where fx's do whichever comes first"
-why = "The frame that clears the composer (the card's preview) is built in the tick after the Enter is read, whatever the worker has said by then. When the turn's start reaches the shell a tick late, that frame's band has no activity row: the preview sits one row lower and the document does not scroll as fx's does, so frame 1, frame 2 and the card's frame are one row off fx's and the base's; the frame after the card's is the base's again. Seen once in seven captures of p5-transcript-submit-multi from one build, and in neither of two instrumented runs of the same commit (.prd/tui-phase5/receipts/submit-card-preview/round3/race.txt; round4/preview-room-log.txt:2 records the second's win, and the first, round 3's probe, has no file in the receipt); any previewed card can meet it. These are check.py's frame claims, not sweep snaps."
 
 [[cause]]
 id = "verbs-refused-port-word"
