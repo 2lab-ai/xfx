@@ -2270,8 +2270,9 @@ enum Mark {
     /// The end of the answer's line, and nothing else. What a turn that ended
     /// without a failure owes: the next thing written starts on a new row.
     EndOfLine,
-    /// Operational text ([`UiEvent::Operational`]): answer prose of xfx's own,
-    /// under the answer's last line, which [`Mark::EndOfLine`] ends before it.
+    /// Operational text ([`UiEvent::Operational`]): answer prose of xfx's own
+    /// under the answer's last line, which the presenter lets go of first
+    /// (`fx-fast-unconfirmed-40x120-turn` v0.0.21).
     Operational(String),
     /// A tool call started: a row in the open group, or a group of its own.
     ToolStart { id: String, shown: Shown },
@@ -4697,10 +4698,6 @@ impl Shell {
             // answer that arrived before it.
             UiEvent::Operational(text) => {
                 if !self.cancelling {
-                    // Under the last line of the answer it is about, which the
-                    // presenter lets go of first (`fx-fast-unconfirmed-40x120-
-                    // turn` v0.0.21).
-                    self.mark(Mark::EndOfLine);
                     self.mark(Mark::Operational(text));
                 } else if self.keeps_late_text() {
                     self.late.push(Late::Operational(text));
@@ -9995,10 +9992,7 @@ impl Shell {
         for held in std::mem::take(&mut self.late) {
             match held {
                 Late::Text(text) if presented => self.stream(&text),
-                Late::Operational(text) if presented => {
-                    self.mark(Mark::EndOfLine);
-                    self.mark(Mark::Operational(text));
-                }
+                Late::Operational(text) if presented => self.mark(Mark::Operational(text)),
                 Late::Tool(mark) => self.mark(mark),
                 Late::Text(_) | Late::Operational(_) => {}
             }
@@ -10927,6 +10921,10 @@ impl Shell {
             }
             Mark::Amendment(text) => self.write_card(&text, &BadgeLinks::new(), &SkillRuns::new()),
             Mark::Operational(text) => {
+                self.finish_markdown();
+                if self.answer.open && self.answer.held == 0 {
+                    self.write_prose("\n");
+                }
                 self.full.presented(&markdown::Event::Text(text.clone()));
                 self.write_prose(&full_transcript::drawn_wider_named(&text));
             }
@@ -14991,11 +14989,16 @@ impl Shell {
 
     /// Whatever the presenter is still holding, and the answer's block closed.
     fn close_answer(&mut self) {
+        self.finish_markdown();
+        self.close_prose();
+    }
+
+    /// Whatever the presenter is still holding, written.
+    fn finish_markdown(&mut self) {
         for event in self.markdown.finish() {
             self.present(event);
         }
         self.markdown.reset();
-        self.close_prose();
     }
 
     /// `/goal`, and whether it was taken: one that was refused has said why,
@@ -37564,9 +37567,9 @@ mod tests {
         ] {
             let mut shell = harness_shell();
             pasted(&mut shell, line);
-            // Over the column, which would take the Return itself where the
+            // The column put away, which would take the Return itself where the
             // text names a level or a speed.
-            shell.route_bytes(b"\x1b");
+            escape(&mut shell);
             shell.route_bytes(b"\r");
             assert_eq!(
                 shell.document().join(""),
@@ -37594,7 +37597,12 @@ mod tests {
             pasted(&mut shell, "/model openai/gpt-6-astra high");
             shell.route_bytes(b"\r");
             assert!(shell.editor.is_empty(), "{:?}", shell.document());
-            let change = change(&mut shell);
+            let change = std::iter::from_fn(|| shell.controlled())
+                .find_map(|sent| match sent {
+                    TurnControl::Model(change) => Some(change),
+                    _ => None,
+                })
+                .expect("a model change");
             assert_eq!(change.name, "openai/gpt-6-astra");
             assert_eq!(change.effort, Some(Effort::Named("high".to_string())));
             assert_eq!(change.speed, Some(Speed::Normal));
@@ -37650,14 +37658,27 @@ mod tests {
         ] {
             let _ = shell.document();
             pasted(&mut shell, refused);
+            // The column spends the Return with nothing to take; put away, the
+            // line itself is refused.
             shell.route_bytes(b"\r");
+            assert!(shell.controlled().is_none() && shell.document().is_empty());
+            escape(&mut shell);
+            shell.route_bytes(b"\r");
+            assert!(!shell.document().is_empty(), "{refused}");
             assert!(shell.controlled().is_none(), "{refused}");
             assert_eq!(shell.editor.text(), refused);
             shell.shell.clear_composer();
         }
-        // Two words are `normal`: both switches off, on a model that had one.
+        // Two words go on to the speeds, on the one in use. With the column
+        // put away they are `normal`: both switches off.
         let _ = shell.document();
         pasted(&mut shell, "/model openai/gpt-6-astra high");
+        shell.route_bytes(b"\r");
+        assert_eq!(shell.editor.text(), "/model openai/gpt-6-astra high ");
+        assert!(shell.settings.ultrafast && shell.controlled().is_none());
+        shell.shell.clear_composer();
+        pasted(&mut shell, "/model openai/gpt-6-astra high");
+        escape(&mut shell);
         shell.route_bytes(b"\r");
         assert_eq!(change(&mut shell).speed, Some(Speed::Normal));
         assert!(!shell.settings.ultrafast && !shell.settings.fast);
@@ -37677,7 +37698,8 @@ mod tests {
 
     #[test]
     fn an_explicit_form_that_holds_is_applied_with_its_effort_and_announced() {
-        // `fx-model3-40x120-paste-ok`'s two-word half: the speed is `normal`.
+        // `fx-model-effort-40x120-explicit-ok` v0.0.21: the level's column
+        // takes it, and a model that offers no speed keeps none.
         let mut shell = harness_shell();
         pasted(&mut shell, "/model openai/gpt-6-astra xhigh");
         shell.route_bytes(b"\r");
@@ -37689,7 +37711,7 @@ mod tests {
                 picker: true,
                 announced: true,
                 next_turn: false,
-                speed: Some(Speed::Normal),
+                speed: None,
                 provider: ProviderId::Gateway,
                 effort_only: false,
             }
@@ -38611,6 +38633,10 @@ mod tests {
         shell.shell.speed_saves.deliver(1, Some(shadow.clone()));
         shell.settle_band(Instant::now());
         let mut expected = said(shadow);
+        expected.extend(said(notice::Notice::neutral(
+            "ultrafast",
+            "This model does not come with an Ultrafast mode.",
+        )));
         expected.extend(said(notice::Notice::error(
             "",
             "usage: /ultrafast [on|off|status]",
@@ -55896,12 +55922,13 @@ mod tests {
         );
         assert_eq!(profile_at(root.path()), "{\n  \"effort\": \"high\"\n}\n");
         assert!(change(&mut shell).effort_only);
-        // A space typed in the column goes nowhere; Left is the caret's.
+        // A space typed in the column is text; Left is the caret's.
         shell.route_bytes(b"/effort hi ");
-        assert_eq!(shell.editor.text(), "/effort hi");
+        assert_eq!(shell.editor.text(), "/effort hi ");
+        assert_eq!(column(&shell), levels_at_ten(&["high", "xhigh"]));
         let caret = shell.cursor().1;
         shell.route_bytes(b"\x1b[D");
-        assert_eq!(shell.editor.text(), "/effort hi");
+        assert_eq!(shell.editor.text(), "/effort hi ");
         assert_eq!(shell.cursor().1, caret - 1);
         shell.route_bytes(b"\x1b[C");
         // Enter takes the marked row of a filter that keeps two.

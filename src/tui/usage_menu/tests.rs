@@ -1077,3 +1077,39 @@ fn sh_m2_filtered_refresh_reconciles_selection_in_display_order() {
         .iter()
         .any(|line| line.contains("No matching models")));
 }
+
+#[test]
+fn a_searched_model_stays_marked_across_a_refresh_and_a_cleared_search() {
+    // The mark is the model's and not a row's: the refresh moves its row, and
+    // clearing the search brings the others back round it.
+    let mut models = month_models();
+    let mut shown = screen(snapshot(Status::Ready, false, &models));
+    shown.set_query("gpt");
+    let listed = draw(&shown, 120, 40).join("\n");
+    assert!(!listed.contains("anthropic/"), "{listed}");
+    assert_eq!(marked(&shown, 40), "openai/gpt-5.6-luna");
+    assert!(shown.move_model(true, 2));
+    models.swap(1, 2);
+    shown.replace(snapshot(Status::Ready, false, &models));
+    assert_eq!(marked(&shown, 40), "openai/gpt-6.1-sol");
+    shown.set_query("");
+    assert_eq!(marked(&shown, 40), "openai/gpt-6.1-sol");
+    assert!(draw(&shown, 120, 40).join("\n").contains("anthropic/"));
+    shown.set_query("none-of-these");
+    assert!(find(&draw(&shown, 120, 40), "No matching models").is_some());
+    assert!(!shown.open_detail());
+    assert!(!shown.move_model(true, 1));
+}
+
+#[test]
+fn a_late_model_stays_in_view_once_its_search_is_cleared() {
+    let models: Vec<_> = (0..25)
+        .map(|n| row(&format!("model-{n:02}"), 2.0, 1, 22))
+        .collect();
+    let mut shown = screen(snapshot(Status::Ready, false, &models));
+    shown.set_query("model-24");
+    shown.set_query("");
+    for height in [11, 14, 19] {
+        assert_eq!(marked(&shown, height), "model-24", "{height} rows");
+    }
+}

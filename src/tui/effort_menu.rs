@@ -752,4 +752,27 @@ mod tests {
         assert!(menu.levels().is_empty());
         assert_eq!(menu.options.len(), 5);
     }
+
+    #[test]
+    fn an_empty_result_says_so_in_every_size_and_goes_with_the_search() {
+        // The header counts what the search finds, and the message is the row
+        // a short or narrow band keeps.
+        let mut menu = astra(&Effort::Named("high".to_string()));
+        menu.set_query("absent");
+        let height = menu.height(40, 0);
+        let rows = menu.rows(100, height, PALETTE);
+        assert_eq!(plain(&rows[0]), "Effort 0  openai/gpt-6-astra");
+        assert_eq!(plain(rows.last().expect("rows")), "  No levels found.");
+        assert!(!menu.step_by(1, 3), "there is no row to move to");
+        for height in 1..=height {
+            for width in 1..=24 {
+                let rows = menu.rows(width, height, PALETTE);
+                assert_eq!(rows.len(), usize::from(height));
+                assert!(rows.iter().all(|row| cells(row) <= usize::from(width)));
+            }
+        }
+        menu.set_query("hgh");
+        assert_eq!(menu.levels(), ["high", "xhigh"]);
+        assert_eq!(menu.selected(), &Effort::Named("high".to_string()));
+    }
 }

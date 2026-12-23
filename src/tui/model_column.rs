@@ -1059,7 +1059,7 @@ mod tests {
             ("/model openai/gpt-6-astra high", Stage::Effort, "high", 26),
             ("/model openai/gpt-6-astra max ", Stage::Effort, "max ", 26),
             ("/model openai/gpt-6-astra high ", Stage::Speed, "", 31),
-            ("/model openai/gpt-6-astra  low \t fa", Stage::Speed, "fa", 34),
+            ("/model openai/gpt-6-astra  low \t fa", Stage::Speed, "fa", 33),
             // Levels and no speed: the last column is the levels'.
             ("/model zai/glm-5.2 low ", Stage::Effort, "low ", 19),
             // A speed and no levels: the default is its one level.
