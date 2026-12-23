@@ -2,7 +2,8 @@
 
 xfx is a coding agent for your terminal. You give it a task in your own words.
 It reads the files in the folder you start it in, changes them and runs
-commands, until the task is done.
+commands, until the task is done. By default it changes files there
+[without asking](#what-it-does-without-asking).
 
 It works with a model that you connect: one from
 [Vercel AI Gateway](https://vercel.com/ai-gateway), or one from
@@ -29,11 +30,15 @@ running on the same computer. The provider bills you for the model.
    export AI_GATEWAY_API_KEY=...
    ```
 
-   Or with llmux. For a Claude model, read [Connect a model](#connect-a-model) first.
+   Or with llmux:
 
    ```bash
    xfx setup llmux
    ```
+
+   It prints the model it chose. If that is a Claude model, read
+   [Connect a model](#llmux) before you go on: Claude plans are meant for
+   Anthropic's own applications.
 
 3. Go to your project, check the setup, and start.
 
@@ -73,7 +78,7 @@ scrollback, and the line you type in stays at the bottom.
 - Type `/` for the commands and `@` to pick a file.
 - Keep typing while it works. What you send joins the running turn.
 - Ctrl+C stops a running turn. Ctrl+O shows the whole conversation, with every call.
-- Ctrl+P and Ctrl+N bring back earlier prompts.
+- Up brings back what you sent before.
 - Text you did not send comes back the next time, after a closed window or a
   crash. Ctrl+C clears it.
 
@@ -107,14 +112,15 @@ into a running command.
 
 ### Continue later, or try another way
 
-- `xfx --resume last` opens the latest session of this folder, and
-  `xfx ask --resume last "..."` continues it from the command line.
+- xfx saves each conversation as a session. `xfx --resume last` opens the latest
+  one of this folder, and `xfx ask --resume last "..."` continues it from the
+  command line.
 - `/resume` lists the saved sessions, and `xfx sessions` does so from the command
   line.
 - A session of another folder is not opened by surprise. The interface asks
   whether to restart there. `xfx ask` refuses and names both folders.
-- `/undo` takes back the newest change of the file tools in this conversation. It
-  does not take back what a command did.
+- `/undo` takes back the newest change of the file tools in this session. It does
+  not take back what a command did.
 - `/fork` starts a new session from this one, as it is or from before one of your
   prompts. It leaves the first session and your files as they are.
 
@@ -217,7 +223,8 @@ This looks for llmux at the address of the last setup, then at
 `http://127.0.0.1:3456`, then at the port in llmux's own settings. It records the
 address only when llmux answers there with its list of models. It sends no prompt,
 so it costs nothing. When you had not chosen a model, it takes the first one on
-the list and names it. `/model` changes it.
+the list, often a Claude model, and prints its name. To take another, type
+`/model <name>` in xfx, or set `XFX_MODEL` for one run.
 
 The models are the ones that llmux offers, `gpt-` and `grok-` models among them.
 Whether an account answers xfx is up to its provider:
@@ -391,7 +398,7 @@ by hand:
 | `XFX_THEME` | A theme for one session. |
 | `XFX_SOUND` | `off` stops the bell when a turn ends or needs you. It is on by default on macOS only. |
 | `XFX_SKILL_SYMLINK_AUTHORITIES` | The same as the key, with `:` between the paths. |
-| `XFX_TUI` | `0` makes a bare `xfx` open a plain line shell, which leaves the screen alone. Use it, or `xfx ask`, where `TERM` is `dumb`. |
+| `XFX_TUI` | `0` makes a bare `xfx` open a plain line shell, which leaves the screen alone. A command that needs the full screen says so there. Use it, or `xfx ask`, where `TERM` is `dumb`. |
 | `NO_COLOR` | Anything but an empty value turns off colors. |
 
 xfx does not guess at a setting that it cannot read:
