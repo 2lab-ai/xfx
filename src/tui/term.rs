@@ -319,9 +319,7 @@ fn restore_pair_over(owned: &Owned, tmux: bool) -> bool {
         return false;
     }
     let _ = restore_attrs(owned);
-    if !has_room(owned.output, PATIENCE) {
-        discard_output(owned);
-    }
+    make_room(owned);
     let bytes = abnormal_restore(tmux).as_bytes();
     // SAFETY: `write` is async-signal-safe, the fd was recorded at entry and is
     // owned by the process for its whole life, and the buffer is 'static.
@@ -335,6 +333,14 @@ fn in_the_background(owned: &Owned) -> bool {
     // SAFETY: as in [`restore_attrs`].
     let fd = unsafe { BorrowedFd::borrow_raw(owned.input) };
     tcgetpgrp(fd).is_ok_and(|group| group != rustix::process::getpgrp())
+}
+
+/// Leaves the terminal with room for a restore, which is smaller than what it
+/// queues.
+fn make_room(owned: &Owned) {
+    if !has_room(owned.output, PATIENCE) {
+        discard_output(owned);
+    }
 }
 
 /// Throws away what the terminal has not taken yet.
@@ -355,11 +361,20 @@ fn discard_output(owned: &Owned) {
 /// last bytes [`PATIENCE`] to be read, and then throws them away. For any
 /// other, and on Linux, whose pty holds nothing back (`TIOCOUTQ` is 0), they
 /// stay queued for whoever reads next.
+///
+/// A signal that would end the process waits with it: the terminal makes
+/// signals of Ctrl+C again by now, and a third press from someone who has
+/// pressed it twice would end the process here, with its last bytes queued.
 pub(crate) fn let_go() {
     let Some(owned) = OWNED.get() else { return };
     // SAFETY: neither call takes an argument that could be wrong.
     if unsafe { libc::getsid(0) != libc::getpid() } {
         return;
+    }
+    // Not lifted: the process ends next, or a handler returns and its own
+    // mask with it.
+    if let Ok(blocked) = super::signals::block_owned() {
+        std::mem::forget(blocked);
     }
     let deadline = Instant::now() + PATIENCE;
     while unread_output(owned) > 0 {
@@ -454,6 +469,7 @@ pub(crate) fn shutdown(
     // writer cannot say how much of a vector the terminal took -- and on the
     // exit, that number is what decides whether the cleanup below may be
     // written at all.
+    make_room(owned);
     let mut out = RawTty::stdout();
     shutdown_with(
         &mut out,

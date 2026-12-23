@@ -1953,10 +1953,11 @@ fn sigterm_restores_the_line_discipline_and_dies_by_the_signal() {
 }
 
 /// Types until the frames `session` draws have nowhere to go: the terminal
-/// takes nothing more, and the UI thread is inside a frame's `write`.
+/// takes nothing more, with a frame half written.
 ///
-/// macOS queues a pty's output on the terminal, 1024 bytes of it, and says how
-/// much waits (`TIOCOUTQ`), so there the full queue is what is waited for.
+/// macOS queues a pty's output on the terminal, says how much waits
+/// (`TIOCOUTQ`), and has room for a writer while that is 256 bytes or fewer,
+/// so there more than that is what is waited for.
 /// Linux moves it straight to the reader's 64 KiB buffer, reports none and
 /// waits for none -- not in `tcsetattr`, not in a process's exit -- so there
 /// the frames only have to have been asked for.
@@ -1964,7 +1965,7 @@ fn fill_the_terminal(session: &Session, pty: &Pty) {
     session.type_bytes("word ".repeat(160).as_bytes());
     if cfg!(target_os = "macos") {
         let deadline = Instant::now() + WAIT;
-        while unread_output(pty) < 1000 {
+        while unread_output(pty) <= 256 {
             assert!(Instant::now() < deadline, "the terminal never filled");
             std::thread::sleep(IDLE_POLL);
         }
@@ -2022,6 +2023,74 @@ fn a_terminal_that_reads_nothing_does_not_hold_a_death_by_signal() {
     }
 }
 
+/// Ctrl+C twice ends a session whose terminal takes nothing, with the status
+/// and the terminal of any other, and a third press does not undo it. The keys
+/// still reach it; the frame it was writing did not come back, so nothing read
+/// them.
+#[test]
+fn ctrl_c_twice_ends_a_session_whose_terminal_reads_nothing() {
+    for leads in [false, true] {
+        let sandbox = Sandbox::new();
+        let pty = Pty::open();
+        let before = modes(&pty);
+        let mut session = if leads {
+            Session::spawn(&pty, tui(&sandbox))
+        } else {
+            in_its_own_process_group(&sandbox, &pty)
+        };
+        session.wait_for(READY);
+        session.wait_for(FRAME_END);
+        session.stop_reading();
+        fill_the_terminal(&session, &pty);
+        session.type_bytes(b"\x03\x03");
+        if leads {
+            // Once the terminal is cooked again this one is a `SIGINT`.
+            let deadline = Instant::now() + WAIT;
+            while is_raw(&modes(&pty)) {
+                assert!(Instant::now() < deadline, "the terminal stayed raw");
+                std::thread::sleep(IDLE_POLL);
+            }
+            session.type_bytes(b"\x03");
+        }
+        assert_eq!(
+            session.wait_state("the session to end", |state| !matches!(
+                state,
+                Wait::Running
+            )),
+            Wait::Exited(130),
+            "leads: {leads}"
+        );
+        if !leads {
+            assert_eq!(before, modes(&pty));
+        }
+    }
+}
+
+/// And a terminal that only paused, for longer than a screen may refuse
+/// frames, has its session back: the same session, with every key typed
+/// meanwhile, in order, and one Ctrl+C among them no exit.
+#[test]
+fn a_terminal_that_reads_again_has_its_session_and_the_keys_typed_meanwhile() {
+    let sandbox = Sandbox::new();
+    let pty = Pty::open();
+    let mut session = started(&sandbox, &pty);
+    session.stop_reading();
+    fill_the_terminal(&session, &pty);
+    session.type_bytes(b"\x03");
+    // How long the terminal was away is the case: past `FRAME_BUDGET`.
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    session.type_bytes(b"typed at a frozen window");
+    session.start_reading();
+    let (rows, cols) = (24, 80);
+    on_screen(
+        &session,
+        (rows, cols),
+        &["typed at a frozen window"],
+        &["word word"],
+    );
+    assert_eq!(session.state(), Wait::Running);
+}
+
 /// And a stop stops it, with the terminal's mode given back.
 #[test]
 fn a_terminal_that_reads_nothing_does_not_hold_a_stop() {
@@ -2052,7 +2121,7 @@ fn a_stopped_job_dies_by_the_signal_it_wakes_to() {
     let sandbox = Sandbox::new();
     let pty = Pty::open();
     let xfx = tui(&sandbox);
-    let mut shell = Command::new("/bin/sh");
+    let mut shell = support::command("/bin/sh");
     shell.arg("-i");
     shell.current_dir(xfx.get_current_dir().expect("the sandbox's workspace"));
     shell.env_clear();

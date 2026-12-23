@@ -370,13 +370,26 @@ impl Session {
         }
         let child = xfx::process::spawn(&mut command).expect("spawn xfx on the pty");
 
-        let master = Arc::clone(&pty.master);
-        let output = Arc::new(Mutex::new(Vec::new()));
-        let reading = Arc::new(AtomicBool::new(true));
-        let thread_master = Arc::clone(&master);
-        let thread_output = Arc::clone(&output);
-        let thread_reading = Arc::clone(&reading);
-        let reader = thread::spawn(move || {
+        let mut session = Self {
+            child,
+            master: Arc::clone(&pty.master),
+            output: Arc::new(Mutex::new(Vec::new())),
+            reading: Arc::new(AtomicBool::new(false)),
+            reader: None,
+            exited: None,
+            pasted: AtomicBool::new(false),
+        };
+        session.start_reading();
+        session
+    }
+
+    /// Reads the terminal from here on, into [`Self::text`].
+    pub fn start_reading(&mut self) {
+        self.reading.store(true, Ordering::SeqCst);
+        let thread_master = Arc::clone(&self.master);
+        let thread_output = Arc::clone(&self.output);
+        let thread_reading = Arc::clone(&self.reading);
+        self.reader = Some(thread::spawn(move || {
             let mut buffer = [0u8; 4096];
             while thread_reading.load(Ordering::SeqCst) {
                 match (&*thread_master).read(&mut buffer) {
@@ -397,17 +410,7 @@ impl Session {
                     Err(_) => break,
                 }
             }
-        });
-
-        Self {
-            child,
-            master,
-            output,
-            reading,
-            reader: Some(reader),
-            exited: None,
-            pasted: AtomicBool::new(false),
-        }
+        }));
     }
 
     /// Everything the terminal has received so far, decoded leniently: a test

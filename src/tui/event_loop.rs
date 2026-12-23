@@ -73,7 +73,7 @@ use tokio::sync::mpsc::Receiver;
 
 use super::approval_readiness::Outcome;
 use super::bridge::{self, UiEvent};
-use super::deliver::{Counted, Emit, RawTty, Sink};
+use super::deliver::{Counted, Emit, RawTty, Sink, Stalled};
 use super::frame::{
     Band, Built, Collapse, Recorded, Retint, BEGIN_FRAME, END_FRAME, END_FRAME_HIDDEN,
 };
@@ -201,7 +201,9 @@ pub(crate) fn run(
     events: &mut Receiver<UiEvent>,
 ) -> io::Result<ExitCode> {
     let mut failures = FrameFailures::default();
-    let outcome = session(shell, band, launch, events, &mut failures);
+    let stalled = Stalled::default();
+    let outcome = session(shell, band, launch, events, &mut failures, &stalled);
+    stalled.leave();
 
     // Everything an exit owes, in one call, with the two things this function
     // has that a test cannot make -- a terminal to reconcile and a runtime to
@@ -209,9 +211,9 @@ pub(crate) fn run(
     let broken = shut_down(
         shell,
         band,
-        &mut RawTty::stdout(),
+        &mut RawTty::heard_by(&stalled),
         &mut failures,
-        outcome.is_ok(),
+        outcome.is_ok() && !stalled.interrupted(),
         Shutdown {
             reconcile: |shell, band| collect_facts(shell, band, launch, Instant::now()),
             drain: |taken| worker.shutdown(events, Instant::now() + worker::DRAIN_DEADLINE, taken),
@@ -238,6 +240,7 @@ fn session(
     launch: &Launch<'_>,
     events: &mut Receiver<UiEvent>,
     failures: &mut FrameFailures,
+    stalled: &Stalled,
 ) -> io::Result<ExitCode> {
     launch_title(shell, band);
     // The probe's leftovers are the session's first bytes, and they go into the
@@ -276,19 +279,28 @@ fn session(
         // line discipline assembled rather than the keystrokes this session is
         // decoding.
         let reconciled = collect_facts(shell, band, launch, Instant::now())?;
-        loop_turn(
+        let turned = loop_turn(
             shell,
             band,
             events,
-            &mut RawTty::stdout(),
+            &mut RawTty::heard_by(stalled),
             failures,
-            |shell| read_burst(shell, &stdin, &mut buffer, launch, reconciled),
+            |shell| read_burst(shell, &stdin, &mut buffer, launch, reconciled, stalled),
             // Before a frame is painted: the burst's own readiness checks are
             // waits too, so a stop could have landed inside one of them. The
             // first token was spent on the read, so this reconcile is not
             // optional -- it is the only way to have one.
-            |shell, band| collect_facts(shell, band, launch, Instant::now()),
-        )?;
+            |shell, band| {
+                stalled.follow(shell.pasting());
+                collect_facts(shell, band, launch, Instant::now())
+            },
+        );
+        // Ahead of the turn's failure, which is the frame Ctrl+C gave up on.
+        if stalled.interrupted() {
+            shell.leave_interrupted();
+            return Ok(shell.exit_code());
+        }
+        turned?;
 
         // The matrix row for a UI that cannot keep up with what it asked for.
         // A frame that costs this much is what fills the `UiEvent` channel and
@@ -685,14 +697,24 @@ fn read_burst(
     buffer: &mut [u8],
     launch: &Launch<'_>,
     _reconciled: Reconciled,
+    stalled: &Stalled,
 ) -> io::Result<()> {
     burst(
         shell,
         buffer,
         // Standard input blocks, so "there was something a moment ago" is not
-        // a licence to read again.
-        || signals::wait_for_input(&[stdin.as_fd()], Some(Duration::ZERO), launch.held),
-        |buffer| rustix::io::read(stdin, buffer),
+        // a licence to read again. The keys a stalled frame kept come first:
+        // they were typed first.
+        || {
+            if stalled.has_keys() {
+                return Ok(true);
+            }
+            signals::wait_for_input(&[stdin.as_fd()], Some(Duration::ZERO), launch.held)
+        },
+        |buffer| match stalled.take_keys(buffer) {
+            0 => rustix::io::read(stdin, buffer),
+            kept => Ok(kept),
+        },
     )
 }
 

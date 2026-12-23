@@ -11550,6 +11550,17 @@ impl Shell {
         self.leave_by(Leaving::Quit);
     }
 
+    /// Ends it as a second Ctrl-C does, for one the loop could not route here
+    /// (`super::deliver::Stalled`).
+    pub(crate) fn leave_interrupted(&mut self) {
+        self.leave_by(Leaving::Interrupted);
+    }
+
+    /// Whether the next byte read is a paste's.
+    pub(crate) fn pasting(&self) -> bool {
+        self.decoder.pasting()
+    }
+
     /// The line that names `id` as the session to come back to
     /// ([`resume_handoff`]), in this session's palette and at the width the
     /// terminal last reported -- upstream measures it against its own layout's
