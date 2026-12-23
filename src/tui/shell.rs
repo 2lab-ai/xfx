@@ -757,7 +757,15 @@ enum SpeedCommand {
 /// none -- and the speed: `ultrafast` with Ultra on, `fast` with Fast on or for
 /// an id that is a fast one itself (`intrinsic_fast`,
 /// `model_capabilities.zig:117-119`), and `normal` otherwise.
-fn switched(next_turn: bool, model: &str, settings: &TurnSettings) -> String {
+///
+/// `entry` is the model's catalog row: a level it does not list is not the one
+/// its requests go out with (`effectiveEffort`, `model_capabilities.zig`).
+fn switched(
+    next_turn: bool,
+    model: &str,
+    settings: &TurnSettings,
+    entry: Option<&CatalogEntry>,
+) -> String {
     let lead = if next_turn {
         "Next turn will use "
     } else {
@@ -770,9 +778,13 @@ fn switched(next_turn: bool, model: &str, settings: &TurnSettings) -> String {
     } else {
         Speed::Normal
     };
+    let effort = match entry {
+        Some(entry) if !settings.effort.supported_by(entry) => &Effort::Auto,
+        _ => &settings.effort,
+    };
     format!(
         "{lead}{model} (effort: {}, speed: {})",
-        settings.effort.display(),
+        effort.display(),
         speed.label()
     )
 }
@@ -5162,7 +5174,8 @@ impl Shell {
                     // catalog that could not be read, because upstream adds
                     // none.
                     ModelAnswer::Applied { .. } | ModelAnswer::Unchanged => {
-                        let line = switched(next_turn, &self.model, &self.settings);
+                        let entry = self.catalog_row(&self.model);
+                        let line = switched(next_turn, &self.model, &self.settings, entry);
                         self.announce(notice::Notice::neutral("", line));
                     }
                     // xfx's own words, from the selector. Nothing of the id is
@@ -6673,7 +6686,11 @@ impl Shell {
             permission_mode: self.mode,
             session_titles: self.work.session_titles(),
             sound: self.sound.notifications(),
-            search: self.editor.text(),
+            search: match &self.model_menu {
+                None => self.editor.text(),
+                // The composer searches the models under the Model row.
+                Some(_) => "",
+            },
             prompt_history: self.recall.enabled,
             // `/model`'s menu beside the settings menu is the Model row's
             // list: nothing else opens one while the settings menu is up.
@@ -7002,6 +7019,21 @@ impl Shell {
     /// `app_input_runtime.zig:2489-2552`).
     fn open_settings_models(&mut self) {
         self.open_models_with("");
+        self.search_moved();
+    }
+
+    /// The composer's search goes from the settings to the models under the
+    /// Model row, or back: it starts empty, with the mark on that row
+    /// (`clearSettingsSearch`, `app_input_runtime.zig:4284@1790ba8e6`).
+    fn search_moved(&mut self) {
+        self.clear_composer();
+        let Some(mut menu) = self.settings_menu.take() else {
+            return;
+        };
+        menu.select(Setting::Model, &self.settings_snapshot());
+        self.settings_menu = Some(menu);
+        self.refit();
+        self.render.request(Reason::Modal);
     }
 
     /// The list's Left or Enter: the marked model, chosen as a picker chooses
@@ -7020,6 +7052,7 @@ impl Shell {
             return;
         };
         self.model_menu = None;
+        self.search_moved();
         // `selectModelFromPicker(app, selected, app.effort, app.fast_mode,
         // false)`: the session's Fast mode, no Ultra -- a picker's `None`.
         self.request_change(ModelChange {
@@ -9809,7 +9842,9 @@ impl Shell {
                 menu.set_query(text);
             }
             if let Some(menu) = self.settings_menu.as_mut() {
-                menu.set_query(text);
+                if self.model_menu.is_none() {
+                    menu.set_query(text);
+                }
             }
             // `/model`'s, and the settings menu's Model row's.
             if let Some(menu) = self.model_menu.as_mut() {
@@ -17408,7 +17443,8 @@ impl Shell {
             self.model = change.name.clone();
             self.settings = settings;
             self.fast_bound = true;
-            let line = switched(change.next_turn, &self.model, &self.settings);
+            let entry = self.catalog_row(&self.model);
+            let line = switched(change.next_turn, &self.model, &self.settings, entry);
             self.announce(notice::Notice::neutral("", line));
             self.render.request(Reason::Footer);
         }
@@ -34729,32 +34765,6 @@ mod tests {
     }
 
     #[test]
-    fn stats_is_upstreams_five_counters_as_they_stand_before_it_is_written() {
-        // `fx-stats-40x120-after.txt`: one neutral row, upstream's five keys in
-        // upstream's order.
-        let mut shell = shell(40, 120);
-        shell.metrics = Metrics {
-            ansi_bytes: 1732,
-            redraws: 2,
-            debounced_resizes: 1,
-            footer_updates: 9,
-            stream_chunks: 4,
-        };
-        shell.route_bytes(b"/stats\r");
-        assert_eq!(
-            shell.document(),
-            said(notice::Notice::neutral(
-                "stats",
-                "ansi_bytes=1732, redraws=2, debounced_resizes=1, footer_updates=9, \
-                 stream_chunks=4"
-            ))
-        );
-        assert!(shell.sent.try_recv().is_err(), "/stats reached the runtime");
-        // Reporting is not writing: the counters are the loop's to move.
-        assert_eq!(shell.metrics.ansi_bytes, 1732);
-    }
-
-    #[test]
     fn an_address_in_a_notice_is_underlined_as_an_answers_is() {
         // `allowlist2 after-reset` and `p5-mcp-discover-http-modern show`: the
         // quote that follows without a blank is part of it, as in an answer.
@@ -34781,6 +34791,32 @@ mod tests {
             ["https://e.x/*\"", "http://e.x/mcp"],
             "{rows:?}"
         );
+    }
+
+    #[test]
+    fn stats_is_upstreams_five_counters_as_they_stand_before_it_is_written() {
+        // `fx-stats-40x120-after.txt`: one neutral row, upstream's five keys in
+        // upstream's order.
+        let mut shell = shell(40, 120);
+        shell.metrics = Metrics {
+            ansi_bytes: 1732,
+            redraws: 2,
+            debounced_resizes: 1,
+            footer_updates: 9,
+            stream_chunks: 4,
+        };
+        shell.route_bytes(b"/stats\r");
+        assert_eq!(
+            shell.document(),
+            said(notice::Notice::neutral(
+                "stats",
+                "ansi_bytes=1732, redraws=2, debounced_resizes=1, footer_updates=9, \
+                 stream_chunks=4"
+            ))
+        );
+        assert!(shell.sent.try_recv().is_err(), "/stats reached the runtime");
+        // Reporting is not writing: the counters are the loop's to move.
+        assert_eq!(shell.metrics.ansi_bytes, 1732);
     }
 
     #[test]
@@ -38703,15 +38739,15 @@ mod tests {
             "{}",
             shell.hint()
         );
-        // The effort is the session's: a model that does not list it hides it
-        // on the footer and keeps it for the next one that does.
+        // The effort is the session's: a model that does not list it runs at
+        // its default, and the next one that does has it again.
         shell.shell.use_model("fake/model-a");
         let _ = change(&mut shell);
         assert_eq!(
             shell.document(),
             said(notice::Notice::neutral(
                 "",
-                "Switched to fake/model-a (effort: xhigh, speed: normal)"
+                "Switched to fake/model-a (effort: default, speed: normal)"
             ))
         );
         assert!(
@@ -57788,21 +57824,31 @@ mod tests {
         escape(&mut shell);
         assert!(shell.hint().ends_with("xhigh"), "{}", shell.hint());
 
-        // A model with no levels and the default in force: the value alone,
-        // and Right changes nothing.
-        shell.model = "fake/model-a".to_string();
-        shell.settings.effort = Effort::Auto;
-        let _ = shell.document();
-        while shell.controlled().is_some() {}
-        shell.route_bytes(b"/settings\r");
-        down(&mut shell, 6);
-        assert_eq!(
-            settings_text(&shell)[8],
-            "  Reasoning effort         default"
-        );
-        shell.route_bytes(RIGHT);
-        assert!(shell.document().is_empty());
-        assert_eq!(shell.controlled(), None);
+        // A model with no levels: the default alone, whatever was saved for
+        // another, and Right changes nothing.
+        for saved in [Effort::Auto, Effort::Named("xhigh".to_string())] {
+            shell.model = "fake/model-a".to_string();
+            shell.settings.effort = saved.clone();
+            let _ = shell.document();
+            while shell.controlled().is_some() {}
+            shell.route_bytes(b"/settings\r");
+            down(&mut shell, 6);
+            assert_eq!(
+                settings_text(&shell)[8],
+                "  Reasoning effort         default"
+            );
+            shell.route_bytes(RIGHT);
+            assert!(shell.document().is_empty());
+            assert_eq!(shell.controlled(), None);
+            assert_eq!(shell.settings.effort, saved);
+            escape(&mut shell);
+            // And the line that says a switch says the level it runs at.
+            let entry = shell.catalog_row("fake/model-a");
+            assert_eq!(
+                switched(false, "fake/model-a", &shell.settings, entry),
+                "Switched to fake/model-a (effort: default, speed: normal)"
+            );
+        }
     }
 
     #[test]
@@ -57949,17 +57995,18 @@ mod tests {
         shell.route_bytes(b"\r");
         assert!(shell.settings_menu.is_some(), "the settings menu closed");
         assert!(shell.model_menu.is_some(), "no list under the row");
-        assert_eq!(shell.editor.text(), "model used", "the search was taken");
+        assert_eq!(shell.editor.text(), "", "the models are searched for that");
         assert_eq!(
             shell.controlled(),
             Some(TurnControl::Catalog(CatalogAsk::TOLD))
         );
         assert!(shell.document().is_empty());
-        // Waiting for the catalog: one dim line, four columns in.
+        // Waiting for the catalog: one dim line, four columns in, and under it
+        // the settings of an empty search.
         assert_eq!(
-            settings_text(&shell)[2..],
+            settings_text(&shell)[2..4],
             [
-                format!("  Model    {}", shell.model),
+                format!("  Model                    {}", shell.model),
                 "    Loading models\u{2026}".to_string(),
             ]
         );
@@ -57976,41 +58023,27 @@ mod tests {
             provider: ProviderId::Gateway,
             entries: harness_rows(),
         });
+        let under = |name: &str| format!("{}{name}", " ".repeat(27));
         assert_eq!(
-            settings_text(&shell)[2..],
+            settings_text(&shell)[2..7],
             [
-                format!("  Model    {}", shell.model),
-                "           openai/gpt-6-astra".to_string(),
-                "           anthropic/claude-opus-5".to_string(),
-                "           fake/model-a".to_string(),
-                "           xai/grok-4.7".to_string(),
+                format!("  Model                    {}", shell.model),
+                under("openai/gpt-6-astra"),
+                under("anthropic/claude-opus-5"),
+                under("fake/model-a"),
+                under("xai/grok-4.7"),
             ]
         );
         let (bright, dim, reset) = (PALETTE.subtitle(), PALETTE.dim(), PALETTE.reset());
-        assert_eq!(
-            menu(&shell)[3],
-            format!("           {bright}openai/gpt-6-astra{reset}")
-        );
-        assert_eq!(
-            menu(&shell)[4],
-            format!("           {dim}anthropic/claude-opus-5{reset}")
-        );
-        assert_eq!(
-            shell.geometry.panel, 7,
-            "the band did not grow for the list"
-        );
+        let under = |colour: &str, name: &str| under(&format!("{colour}{name}{reset}"));
+        assert_eq!(menu(&shell)[3], under(bright, "openai/gpt-6-astra"));
+        assert_eq!(menu(&shell)[4], under(dim, "anthropic/claude-opus-5"));
 
         // The arrows are the list's, and wrap.
         shell.route_bytes(b"\x1b[B\x1b[B");
-        assert_eq!(
-            menu(&shell)[5],
-            format!("           {bright}fake/model-a{reset}")
-        );
+        assert_eq!(menu(&shell)[5], under(bright, "fake/model-a"));
         shell.route_bytes(b"\x1b[A\x1b[A\x1b[A");
-        assert_eq!(
-            menu(&shell)[6],
-            format!("           {bright}xai/grok-4.7{reset}")
-        );
+        assert_eq!(menu(&shell)[6], under(bright, "xai/grok-4.7"));
         // Right is nothing; Left uses the marked model, as a picker does, and
         // closes the list with the settings menu still up.
         shell.route_bytes(RIGHT);
@@ -58086,9 +58119,11 @@ mod tests {
     }
 
     #[test]
-    fn the_model_list_searches_the_composer_from_its_first_edit() {
-        // `syncCatalogMenus` (`app_input_runtime.zig:2922-2928`): an edit is
-        // the settings menu's search and the list's.
+    fn the_open_model_list_has_the_search_and_gives_it_back() {
+        // `openSettingsModelList`, `closeSettingsModelList`
+        // (`app_input_runtime.zig:4270-4292@1790ba8e6`): with the models open
+        // the composer searches them alone, and the settings are those of an
+        // empty search, the mark on Model.
         let root = tempfile::tempdir().expect("a root");
         let mut shell = with_settings(root.path());
         shell.apply(UiEvent::CatalogLoaded {
@@ -58096,47 +58131,42 @@ mod tests {
             provider: ProviderId::Gateway,
             entries: harness_rows(),
         });
-        shell.route_bytes(b"mod");
-        shell.route_bytes(b"\r");
-        assert_eq!(settings_text(&shell)[3].trim(), "openai/gpt-6-astra");
-        // `model` finds the effort and speed rows too (their descriptions name
-        // the model), so the value column is past `Reasoning effort`.
-        shell.route_bytes(b"el");
+        let settings = |shell: &Fixture| {
+            let rows = settings_text(shell);
+            rows.iter().filter(|row| row.contains("  off")).count()
+        };
+        shell.route_bytes(b"used\r");
+        assert_eq!(shell.editor.text(), "");
+        let under = settings(&shell);
+        assert!(under > 0, "the search still narrowed the settings");
+        shell.route_bytes(b"zzz");
         assert_eq!(
-            settings_text(&shell)[2..],
-            [
-                format!("  Model               {}", shell.model),
-                "                      fake/model-a".to_string(),
-                "  Reasoning effort    default".to_string(),
-                "  Fast mode           off".to_string(),
-                "  Ultrafast mode      off".to_string(),
-            ]
+            settings_text(&shell)[3],
+            "    No models found",
+            "{:?}",
+            settings_text(&shell)
         );
-
-        // A search the Model row matches and no model does: one dim line, and
-        // nothing listed is nothing to use.
-        let mut none = with_settings(root.path());
-        none.apply(UiEvent::CatalogLoaded {
-            due: CatalogDue::at(catalog_now() + crate::provider::model::REFRESH_INTERVAL),
-            provider: ProviderId::Gateway,
-            entries: harness_rows(),
-        });
-        none.route_bytes(b"used");
-        none.route_bytes(b"\r");
-        assert_eq!(settings_text(&none).len(), 7, "{:?}", settings_text(&none));
-        none.route_bytes(b" ");
         assert_eq!(
-            settings_text(&none)[2..],
-            [
-                format!("  Model    {}", none.model),
-                "    No models found".to_string(),
-            ]
+            settings(&shell),
+            under,
+            "the models' search hid the settings"
         );
-        none.route_bytes(LEFT);
-        assert!(none.model_menu.is_some());
-        // The menu's own ask for the catalog, and no change.
-        assert!(std::iter::from_fn(|| none.controlled())
+        // Nothing listed is nothing to use.
+        shell.route_bytes(LEFT);
+        assert!(shell.model_menu.is_some());
+        assert!(std::iter::from_fn(|| shell.controlled())
             .all(|asked| matches!(asked, TurnControl::Catalog(_))));
+        // One that is found is used, and the settings are searched again.
+        shell.route_bytes(&[0x15]);
+        shell.route_bytes(b"opus-5\r");
+        assert_eq!(shell.model, "anthropic/claude-opus-5");
+        assert!(shell.model_menu.is_none());
+        assert_eq!(shell.editor.text(), "");
+        let marked = shell.settings_menu.as_ref().and_then(|menu| {
+            let snapshot = shell.settings_snapshot();
+            menu.selected(&snapshot)
+        });
+        assert_eq!(marked, Some(Setting::Model));
     }
 
     #[test]
