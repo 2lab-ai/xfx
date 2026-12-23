@@ -2926,7 +2926,7 @@ fn tamed(row: &str, colours: bool) -> String {
             if colours {
                 out.push_str(sequence);
             } else {
-                out.push_str(&super::pacer::without_colour(sequence));
+                out.push_str(&super::pacer::sgr_without_colour(sequence));
             }
             rest = after;
             continue;

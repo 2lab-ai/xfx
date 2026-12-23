@@ -603,7 +603,7 @@ fn is_palette_sgr(text: &str) -> bool {
 ///
 /// Nothing at all once nothing is left, never a bare `CSI m`, which is a reset
 /// (`writeSgrWithoutColors`, `engine.zig:3940-3984@v0.0.21`).
-pub(crate) fn without_colour(sgr: &str) -> String {
+pub(crate) fn sgr_without_colour(sgr: &str) -> String {
     let body = &sgr["\u{1b}[".len()..sgr.len() - "m".len()];
     if body.is_empty() {
         return sgr.to_string();
@@ -1526,7 +1526,7 @@ mod tests {
             ("\u{1b}[0m", "\u{1b}[0m"),
             ("\u{1b}[m", "\u{1b}[m"),
         ] {
-            assert_eq!(without_colour(whole), plain, "{whole:?}");
+            assert_eq!(sgr_without_colour(whole), plain, "{whole:?}");
         }
     }
 
