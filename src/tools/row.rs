@@ -59,7 +59,7 @@ const REASON_BYTES: usize = 160;
 /// Why a call failed, in one line for its row: of a command, the line of its
 /// output that says so; of a file change, a few plain words; of any other
 /// call, the first sentence of its result. `None` for a call that did not
-/// fail, and for one that left nothing to say.
+/// fail, and for one that left nothing to say in a sentence.
 pub fn reason(shown: &Shown, ok: bool, outcome: Outcome, output: &str) -> Option<String> {
     let said = match outcome {
         Outcome::Exited(0) => return None,
@@ -71,6 +71,7 @@ pub fn reason(shown: &Shown, ok: bool, outcome: Outcome, output: &str) -> Option
             };
             message(verdict(&printed, &programs)?).to_string()
         }
+        Outcome::Finished if output.starts_with(super::spec::EXECUTION_FAILURE) => return None,
         Outcome::Finished if !ok => match shown.presentation.activity {
             Activity::Write | Activity::Edit => change_words(output),
             _ => first_sentence(first_line(&failure_text(output))?).to_string(),
@@ -617,6 +618,16 @@ mod tests {
             .as_deref(),
             Some("Path not found: a")
         );
+        // A failure written for the model, in fields, is no sentence of a row.
+        let fields = crate::tools::spec::execution_failure(
+            "read_file",
+            "read_file requires a regular file",
+            &[("path", "src")],
+            None,
+        );
+        for shown in [&read, &edit] {
+            assert_eq!(reason(shown, false, Outcome::Finished, &fields), None);
+        }
         let mcp = crate::tools::mcp::shown("mcp_fixture_echo");
         let answer = r#"{"server":"fixture","tool":"mcp_fixture_echo","result":{"content":[{"type":"text","text":"no such channel"}],"isError":true}}"#;
         assert_eq!(

@@ -2579,6 +2579,13 @@ impl Call {
             _ => ("\u{25cf}", palette.succeeded()),
         };
         let whole = match self.target() {
+            Some(target) if self.kind == Kind::Find => {
+                format!(
+                    "{} for {}",
+                    presentation.default_target,
+                    spelled(target, presentation)
+                )
+            }
             Some(target) => spelled(target, presentation),
             None => presentation.default_target.to_string(),
         };
@@ -5175,6 +5182,15 @@ mod tests {
             calls().running(reads("a\nb\rc")).text(),
             r"● Reading a\x0ab\x0dc"
         );
+    }
+
+    #[test]
+    fn a_search_for_tools_reads_the_same_on_its_row_and_in_the_full_transcript() {
+        let group = calls().did(finds("echo\u{1b}")).closed();
+        let row =
+            r"\u{25cf} Searched skills and tools for echo\x1b".replace(r"\u{25cf}", "\u{25cf}");
+        assert_eq!(group.text(), row);
+        assert_eq!(strip(&group.group.expanded(DARK)[0]), row);
     }
 
     #[test]

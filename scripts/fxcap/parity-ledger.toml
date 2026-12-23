@@ -577,15 +577,6 @@ whole_snap = true
 why = "/theme opens a picker, repaints the whole screen in the marked theme at each move, goes back on Escape and saves on Enter. xfx has no /theme: the name is an unknown command and, with an argument, a prompt."
 
 [[cause]]
-id = "v21-tool-row-forms"
-kind = "unit"
-owner = "V1-ROWS"
-scenarios = ["toolrows"]
-snaps = ["pending", "running", "end"]
-whole_snap = true
-why = "A call the model has named but not finished sending is a row at once (`Preparing to read a.txt, b.txt, missing.txt`), calls of one kind share a row, a failure is quoted in a few words, and the last line says what the turn changed. xfx draws no row until the answer ends, one row per call and a count of calls."
-
-[[cause]]
 id = "v21-partial-line"
 kind = "unit"
 owner = "V1-STREAM"
@@ -1283,8 +1274,8 @@ kind = "unit"
 owner = "CMD-SIZE (after train 2; raising the bound is an S change)"
 scenarios = ["p5-call-row-long"]
 snaps = ["end"]
-fx_row = '^● 1 tool call · 1 command$|^└ Ran echo shown$'
-xfx_row = ' · 1 failed$|^└ Failed echo shown\.\.\.$'
+fx_row = '^● 1 tool call · 1 command$|^└ Ran echo shown$|^● Ran echo ✓$|^  Ran 1 command · '
+xfx_row = ' · 1 failed$|^└ Failed echo shown\.\.\.$|^● Couldn.t run echo · terminal exec refuses a command of |^  <wall> \(↑'
 xfx = ["src/permission/authority.rs:38-41", "src/permission/authority.rs:1145-1149"]
 fx = ["src/core/terminal/contracts.zig:8@c1db9191", "src/core/shell_command/command_effect.zig:4@c1db9191"]
 why = "xfx refuses a command whose text, once trimmed, passes 8 KiB (`terminal exec refuses a command of N bytes; the bound is 8192`, `authority.rs:1145-1149`) -- a deliberate choice of fx's planning bound for the tool's (`authority.rs:38-40`; `command_effect.zig`'s, past which fx asks rather than classifies) -- where fx runs one up to 64 KiB. `p5-call-row-long`'s command, 14 421 bytes with no white space at either end, ran on fx (`Ran`, `1 tool call · 1 command`) and was refused on xfx (`Failed`, `· 1 failed`), and xfx's row names no reason for it. The row's target is the raw command (`src/tools/spec.rs:214`), not the trimmed one, so a command that is read only in part can still be admitted: with at least 6 208 bytes of white space at its ends (14 400 - 8 192, more by its tail's length) it passes the bound and runs, its row ending `...` (`call-row-source-cut`). Raising the bound is an S change (unit CMD-SIZE)."
@@ -1589,24 +1580,35 @@ xfx_row = '^  X{23} \S+ · |^┃ full detail · ctrl\+o close · '
 why = "Ctrl+O closes with one line of keys, starts with what the session loaded and has one row per model call with its time and tokens. xfx heads each entry with a full date and has no row for a call."
 
 [[cause]]
-id = "v21-tool-rows"
+id = "v21-call-page"
 kind = "unit"
-owner = "V1-ROWS"
-scenarios = ["*"]
-snaps = ["*"]
-fx_row = '^[●├└] \S|^  (?:Explored|Ran|\d+ files? changed) .*<wall> \(↑'
-xfx_row = '^● \d+ tool calls? · |^[├└] \S|^  <wall> \(↑'
-why = "The tool rows say what was done (`Edited files, ran commands, read files ✗`), name a pending call, put calls of one kind on one row and quote a failure in a few words, and the turn's last line says what changed. xfx counts the calls."
+owner = "V1-CALLS"
+scenarios = ["fulltranscript", "p5-call-row-safe", "p5-mcp-live", "p5-toolgroup-ctrlo", "p5-transcript-tools", "read-failures", "resume-tools", "search-roots", "toolrows"]
+snaps = ["full*", "*ctrl-o*", "ctrlo"]
+fx_row = '^[●▪] \S|^    \S|^  │ '
+xfx_row = '^[●▪│] |^  │ '
+why = "What Ctrl+O has under a call's line: fx sets its arguments, its time and its result four columns in with no rail, writes a failed edit's whole answer on the line itself, and lists a call the model has only named (`Preparing to read a.txt`). xfx has a rail and no time there, says the row's few words on the line with the whole answer under it, and lists a call once it begins. The lines themselves read the same, so where a page holds different ones it starts at another row."
 
 [[cause]]
-id = "v21-activity-word"
-kind = "unit"
-owner = "V1-ROWS"
-scenarios = ["*"]
+id = "v21-call-row-spelled"
+kind = "decision"
+owner = "V1-QA: renew or drop the approvals of v0.0.16 (CALLROW-SAFE), which lapsed on 2026-12-04"
+scenarios = ["p5-call-row-safe"]
 snaps = ["*"]
-fx_row = '^[~ ] (?:Working|Thinking|Generating|Running)\b'
-xfx_row = '^[~ ] (?:Working|Thinking|Generating|Running)\b'
-why = "The activity row says `Working` until the model reasons, writes or calls a tool, and keeps `Running` over the step after a tool. xfx says `Thinking` and `Generating`."
+fx_row = '^[●├└] (?:Matched|Couldn.t read) '
+xfx_row = '^[●├└] (?:Matched|Couldn.t read) '
+why = "xfx names every control character of a pattern or a path in its row (`p\\x1b[2Jq\\x09r`), as both products do in a command's. fx drops an escape and a tab there without a word and ends the row at a carriage return. It was approved for v0.0.16 (`call-row-raw-argument`), and an approval does not carry to a new pin."
+
+[[cause]]
+id = "v21-mcp-tool-names"
+kind = "scenario"
+owner = "V1-QA: a script that calls MCP tools as v0.0.21 names them"
+scenarios = ["p5-mcp-live", "p5-mcp-turn"]
+snaps = ["*"]
+fx_row = '^[●├└] .*(?:calls? failed|Couldn.t (?:run capability_search|use (?:Web|Fixture) to echo))|^  it failed\.$|^  <wall> \(↑'
+xfx_row = '^[●├└] .*(?:[Uu]s(?:ed|ing) (?:an )?MCP tools?|[Ss]earched skills and tools|(?:Us(?:ed|ing)|Cancelled using|Couldn.t use) (?:Web|Fixture) to echo)|^▪ Cancelled using Web to echo · '
+why = "The scripted model calls `capability_search` and then `mcp_web_echo`, which xfx has. fx v0.0.21 reaches both through `toolbox`, so on fx every one of these calls fails and the turn it would have waited on ends."
+fix = "give fx a script of its own, with `toolbox` calls for the same server and tool"
 
 [[cause]]
 id = "v21-resume-line"

@@ -668,6 +668,10 @@ fn summarize(text: &str) -> String {
     }
 }
 
+/// How [`execution_failure`] opens, by which a row knows a failure written for
+/// the model alone (`super::row::reason`).
+pub(crate) const EXECUTION_FAILURE: &str = r#"{"error":{"type":"tool_execution_failed""#;
+
 /// Upstream's model-facing failure of a tool call that got past its
 /// preflight and then could not be done (`toolExecutionFailureJson`,
 /// `vercel-labs/fx@c1db9191 src/core/tooling/tool_result_errors.zig:323-347`),
@@ -686,7 +690,7 @@ pub(crate) fn execution_failure(
 ) -> String {
     let quoted = |text: &str| serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_string());
     let mut out = format!(
-        r#"{{"error":{{"type":"tool_execution_failed","tool_name":{},"message":{}"#,
+        r#"{EXECUTION_FAILURE},"tool_name":{},"message":{}"#,
         quoted(tool),
         quoted(message)
     );
