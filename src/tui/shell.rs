@@ -14507,6 +14507,7 @@ impl Shell {
                 if moved {
                     self.paste_mark = None;
                     self.moved();
+                    self.draft_revision += 1;
                 }
             }
             // A yank **is** an edit: it puts text in the composer, so it ends
@@ -65795,6 +65796,46 @@ mod tests {
         shell.route_bytes(b"\x15");
         drafts_settled(&mut shell, after(901));
         assert_eq!(drafts_on_disk(home.path()), []);
+    }
+
+    #[test]
+    fn an_undone_and_a_redone_edit_is_kept_as_any_other() {
+        // Found by hand (QA of 1.0): Ctrl-_ and then a kill gave back the text
+        // from before the undo.
+        let home = tempfile::tempdir().expect("a home");
+        let mut shell = keeping(home.path(), None);
+        let typed = Instant::now();
+        let after = |millis| typed + Duration::from_millis(millis);
+        shell.route_bytes(b"one");
+        // A paste is an edit of its own.
+        shell.route_bytes(b"\x1b[200~ two\x1b[201~");
+        drafts_settled(&mut shell, typed);
+        drafts_settled(&mut shell, after(300));
+        assert_eq!(drafts_on_disk(home.path()), unstarted("one two"));
+        shell.route_bytes(b"\x1f");
+        assert_eq!(shell.editor.text(), "one");
+        drafts_settled(&mut shell, after(400));
+        drafts_settled(&mut shell, after(700));
+        assert_eq!(drafts_on_disk(home.path()), unstarted("one"));
+        shell.act(Action::Redo, after(800));
+        assert_eq!(shell.editor.text(), "one two");
+        drafts_settled(&mut shell, after(800));
+        drafts_settled(&mut shell, after(1100));
+        assert_eq!(drafts_on_disk(home.path()), unstarted("one two"));
+    }
+
+    #[test]
+    fn ctrl_d_leaves_the_full_transcript_and_touches_no_draft_behind_it() {
+        let mut shell = shell(24, 80);
+        for draft in ["", "a draft"] {
+            shell.route_bytes(draft.as_bytes());
+            shell.route_bytes(b"\x01\x0f");
+            assert!(shell.full.is_open(), "{draft:?}");
+            shell.route_bytes(b"\x04");
+            assert!(!shell.full.is_open(), "{draft:?}: still up");
+            assert!(!shell.leaving(), "{draft:?}: it ended the session");
+            assert_eq!(shell.editor.text(), draft);
+        }
     }
 
     #[test]
