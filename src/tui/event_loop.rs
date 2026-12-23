@@ -2597,6 +2597,11 @@ fn commit_document(
             }
         }
     }
+    // The band under what is queued now: a line of the answer that lands under
+    // a turn's card opens the band's blank row, and nothing has solved the band
+    // for it. Left to [`Shell::document_carried`], the carry missed that row
+    // and the line was written over the blank row under the card.
+    shell.refloat();
     // Rows the open block gives back go before the carry: a review that opens
     // takes the row its change had in the tool group, and only then scrolls
     // the document for what it still needs.
@@ -11175,6 +11180,39 @@ mod tests {
                     "{step} characters a frame on {rows}x{cols}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_blank_row_stands_under_the_card_when_the_answer_waits_for_its_table() {
+        // `fulltranscript-response-split`, `table`: the paragraph before the
+        // table is whole in the first piece and the table is not. On a screen
+        // with room, and on one the document fills.
+        for before in [1, 60] {
+            let mut streamed = Streamed::new(24, 80);
+            for line in 0..before {
+                streamed.stream(&format!("line {line}\n\n"), usize::MAX);
+            }
+            streamed.shell.apply(UiEvent::TurnEnded { failure: None });
+            streamed.frame();
+            streamed.shell.route_bytes(b"the table\r");
+            streamed.frame();
+            streamed.shell.start_turn();
+            streamed.frame();
+            let head = "| name | size |\n|---|---|\n| alpha | 1 |\n";
+            streamed.stream(&format!("Before the table.\n\n{head}"), usize::MAX);
+            streamed.stream("| beta | 2 |\n", usize::MAX);
+            streamed.stream("\nAfter the table.\n", usize::MAX);
+            streamed.shell.apply(UiEvent::TurnEnded { failure: None });
+            streamed.frame();
+            let screen = streamed.screen();
+            let card = screen.iter().position(|row| row.ends_with("the table"));
+            let card = card.expect("the card");
+            assert_eq!(
+                screen[card + 1..card + 4],
+                ["", "  Before the table.", ""],
+                "after {before} lines: {screen:#?}"
+            );
         }
     }
 
