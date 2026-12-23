@@ -755,15 +755,16 @@ fn string_field<'a>(event: &'a Map<String, Value>, key: &str) -> Option<&'a str>
 /// The daemon's own description of a failure, if it gave one.
 fn failure_detail(event: &Map<String, Value>) -> Option<String> {
     let error = event.get("error")?;
-    match error {
-        Value::String(text) if !text.is_empty() => Some(text.clone()),
+    let said = match error {
+        Value::String(text) if !text.is_empty() => text.clone(),
         Value::Object(object) => match object.get("message") {
-            Some(Value::String(message)) if !message.is_empty() => Some(message.clone()),
-            _ => Some(error.to_string()),
+            Some(Value::String(message)) if !message.is_empty() => message.clone(),
+            _ => error.to_string(),
         },
-        Value::Null => None,
-        other => Some(other.to_string()),
-    }
+        Value::Null => return None,
+        other => other.to_string(),
+    };
+    Some(crate::secret::without_foreign_keys(said))
 }
 
 /// One token total, when the provider reported a readable one.

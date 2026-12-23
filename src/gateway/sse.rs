@@ -31,7 +31,7 @@ use crate::gateway::protocol::{
     Billing, Completion, FinishReason, Served, ServiceTier, ToolCall, Usage, MALFORMED_CALL,
 };
 use crate::provider::Wire;
-use crate::secret::{error_detail, Json, Secret};
+use crate::secret::{error_detail, without_foreign_keys, Json, Secret};
 
 /// The largest single SSE event xfx will buffer, in bytes.
 pub const MAX_EVENT_BYTES: usize = 32 * 1024 * 1024;
@@ -962,9 +962,10 @@ fn failure_detail(event: &Map<String, Value>, token: &str) -> Option<String> {
     }
     let text = error.as_str().or_else(|| error.get("message")?.as_str());
     if let Some(text) = text.filter(|text| !text.is_empty()) {
-        return Some(error_detail(text, token));
+        return Some(without_foreign_keys(error_detail(text, token)));
     }
-    Some(error_detail(&Secret(error.to_string()).0, token))
+    let whole = Secret(error.to_string());
+    Some(without_foreign_keys(error_detail(&whole.0, token)))
 }
 
 /// Token totals, when the provider reported readable ones

@@ -2135,6 +2135,41 @@ async fn a_cut_error_body_does_not_expose_a_credential_prefix() {
     assert!(body.len() <= 4096);
 }
 
+/// A provider that stands before another can quote that one's key in its
+/// refusal. It is not xfx's own key, which is looked for by its value, so it is
+/// found by its shape: before the failure is a line on stderr or in the log.
+#[tokio::test]
+async fn a_key_of_somebody_elses_that_a_refusal_quotes_is_hidden() {
+    let foreign = "sk-ant-api03-AAAABBBBCCCCDDDDEEEEFFFFGGGG";
+    let said = format!("Incorrect API key provided: {foreign}. Authorization: Bearer {foreign}");
+    let error = json!({ "type": "error", "error": { "type": "auth", "message": said } });
+    for llmux in [false, true] {
+        for reply in [
+            Reply::Status(400, error.to_string()),
+            Reply::Status(400, said.clone()),
+            Reply::Sse(format!("event: error\ndata: {error}\n\n")),
+        ] {
+            let what = format!("llmux {llmux}, {reply:?}");
+            let gateway = FakeGateway::start(vec![reply]);
+            let provider = provider_at(&gateway, llmux, CancelToken::new());
+            let failure = provider
+                .stream(
+                    &content_only_request("fixture"),
+                    &mut RecordingDeltas::default(),
+                )
+                .await
+                .expect_err("a refusal");
+            for text in [format!("{failure}"), format!("{failure:?}")] {
+                assert!(!text.contains("AAAABBBB"), "{what}: {text}");
+                assert!(
+                    text.contains("Incorrect API key provided"),
+                    "{what}: {text}"
+                );
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn the_live_credential_is_absent_even_in_debug_and_after_json_decoding() {
     let escaped = TEST_KEY.replacen('x', r"\u0078", 1);

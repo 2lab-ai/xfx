@@ -214,6 +214,8 @@ upstream `fx`.** What is and is not implemented lives in
   servers or your `~/.xfx/AGENTS.md` asks you every time, in full access too and
   whatever your rules allow. A command is not covered.
 - A deny rule about a file holds for the file tools in full access.
+- A key that a provider quotes in its refusal is masked in what `xfx ask` prints and in
+  the session log too, not only on the screen.
 - Replies, traces and logs also mask cookie headers, `--password`, MySQL's `-p`,
   netrc passwords, Vercel and Google sign-in tokens, xAI keys, and keys that were
   cut short.
