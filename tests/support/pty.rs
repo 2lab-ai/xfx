@@ -681,7 +681,8 @@ impl Drop for Session {
             // and a case that stopped reading ([`Session::stop_reading`]) left
             // that here.
             let mut unread = [0u8; 4096];
-            while matches!(self.child.try_wait(), Ok(None)) {
+            let deadline = Instant::now() + WAIT;
+            while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < deadline {
                 if !matches!((&*self.master).read(&mut unread), Ok(read) if read > 0) {
                     thread::sleep(IDLE_POLL);
                 }

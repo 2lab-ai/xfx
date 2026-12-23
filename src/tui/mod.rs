@@ -105,7 +105,7 @@ pub fn run_blocking(cli: Cli) -> ExitCode {
 /// How a session that ran to its end left.
 struct Exit {
     code: ExitCode,
-    /// Upstream's way back in (`formatResumeHandoff`, `app_entry_runtime.zig:921@v0.0.21`):
+    /// Upstream's way back in (`formatResumeHandoff`, `render.zig:964@v0.0.21`):
     /// the lines that name the session to resume, written to standard output
     /// once the terminal has been given back. `None` for a session with nothing
     /// to come back to ([`worker::Worker::resumable`]).
@@ -278,6 +278,7 @@ fn session(
     // The terminal is back, so the signals go back too -- before `wakeup` is
     // dropped, because the handlers were handed its write end and outlive it.
     signals::release();
+    signals::let_go_on_death();
     // The first failure wins, and the restore was attempted either way: a
     // screen error that happened while xfx still had the terminal is the one
     // worth reporting, and a terminal left raw is worse than either.

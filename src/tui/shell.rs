@@ -201,14 +201,19 @@ fn welcome_line_of(build: crate::BuildInfo, palette: Palette) -> String {
 
 /// Upstream's way back into a session, written to standard output once the
 /// terminal has been given back (`formatResumeHandoff`,
-/// `app_entry_runtime.zig:921-923@v0.0.21`).
+/// `render.zig:964-971@v0.0.21`).
 ///
-/// The label, then the command on a row of its own, from its first column and
-/// in no colour, so it is copied as it stands. `xfx` where upstream says `fx`,
+/// The label, then the command on a row of its own from its first column, both
+/// in the dim grey. `xfx` where upstream says `fx`,
 /// because the command has to be one this binary answers: a bare
 /// `xfx --resume <id>` is the TUI on that session (`crate::cli`).
-pub(crate) fn resume_handoff(id: &str, bash_only: bool) -> String {
-    format!("{RESUME_LABEL}\n{}\n", resume_command(id, bash_only))
+pub(crate) fn resume_handoff(id: &str, bash_only: bool, palette: Palette) -> String {
+    format!(
+        "{}{RESUME_LABEL}\n{}{}\n",
+        palette.dim(),
+        resume_command(id, bash_only),
+        palette.reset()
+    )
 }
 
 /// The command that opens the session `id` as this one is run. A Bash-only one
@@ -11550,9 +11555,9 @@ impl Shell {
     }
 
     /// The lines that name `id` as the session to come back to
-    /// ([`resume_handoff`]).
+    /// ([`resume_handoff`]), in this session's palette.
     pub(crate) fn resume_handoff(&self, id: &crate::session::SessionId) -> String {
-        resume_handoff(id.as_str(), self.bash_only)
+        resume_handoff(id.as_str(), self.bash_only, self.palette)
     }
 
     /// Ends the session, keeping the first reason it was given.
@@ -34820,13 +34825,17 @@ mod tests {
     #[test]
     fn the_handoff_is_upstreams_two_rows_naming_the_xfx_command() {
         assert_eq!(
-            resume_handoff("abc", false),
-            "Resume this session with:\nxfx --resume abc\n"
+            resume_handoff("abc", false, PALETTE),
+            "\u{1b}[38;5;245mResume this session with:\nxfx --resume abc\u{1b}[0m\n"
         );
-        // A Bash-only session's command says so.
+        // A Bash-only session's command says so, and the light theme has its
+        // own dim grey.
+        let light = Palette {
+            mode: super::super::theme::Mode::Light,
+        };
         assert_eq!(
-            resume_handoff("abc", true),
-            "Resume this session with:\nxfx --bash-only --resume abc\n"
+            resume_handoff("abc", true, light),
+            "\u{1b}[38;5;247mResume this session with:\nxfx --bash-only --resume abc\u{1b}[0m\n"
         );
     }
 

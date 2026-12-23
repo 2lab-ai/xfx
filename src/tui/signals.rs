@@ -475,12 +475,8 @@ pub(crate) fn install_tstp() -> io::Result<()> {
 ///
 /// Two things end here. The dispositions: after `term::shutdown` there is
 /// nothing left for a handler to restore, and a `SIGTERM` arriving during the
-/// exit should not write another restore sequence over a terminal the user has
-/// back. **It waits instead**, blocked, for the process that is about to end by
-/// itself: the terminal makes signals of Ctrl+C again by now, and a third press
-/// from someone who had to press it twice would end the process ahead of
-/// [`term::let_go`], with output queued that the kernel then waits for. And the
-/// poke: the handlers are process-wide
+/// exit should end the process rather than write another restore sequence over
+/// a terminal the user has back. And the poke: the handlers are process-wide
 /// state, but the pipe they were given is a **session-local** descriptor, so a
 /// `SIGCONT` or `SIGWINCH` arriving after the session ended would otherwise
 /// write a byte into whatever the process had opened at that number since.
@@ -502,10 +498,6 @@ pub(crate) fn install_tstp() -> io::Result<()> {
 /// here too: it is still the launcher's, and the default would undo the ignore
 /// for whatever the process does after the session.
 pub(crate) fn release() {
-    if let Ok(blocked) = block_owned() {
-        // Kept to the end of the process rather than for a scope.
-        std::mem::forget(blocked);
-    }
     // SAFETY: `signal` with `SIG_DFL` on a platform signal number; a failure is
     // reported by return value and there is nothing to do about one here.
     unsafe {
@@ -517,6 +509,21 @@ pub(crate) fn release() {
         }
     }
     POKE.store(-1, Ordering::Release);
+}
+
+/// After [`release`], for what is left of a process that is ending: a death by
+/// signal still lets the terminal go first ([`term::let_go`]). A third Ctrl+C,
+/// which the terminal makes a signal of again by now, comes ahead of the
+/// exit's own.
+pub(crate) fn let_go_on_death() {
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        if signal == libc::SIGINT && launcher_ignored(signal) {
+            continue;
+        }
+        // SAFETY: the handler makes async-signal-safe calls alone. One that
+        // cannot be installed leaves the default, which ends the process too.
+        let _ = unsafe { handler(signal, let_go_and_reraise) };
+    }
 }
 
 /// Whether `signal` is ignored right now -- before [`install_handlers`], the
@@ -628,10 +635,20 @@ unsafe fn handler(signal: libc::c_int, func: extern "C" fn(libc::c_int)) -> io::
 extern "C" fn restore_and_reraise(signal: libc::c_int) {
     limit_the_end();
     term::restore_pair();
+    die_by(signal);
+}
+
+/// The end of a process whose terminal has been given back.
+extern "C" fn let_go_and_reraise(signal: libc::c_int) {
+    limit_the_end();
+    die_by(signal);
+}
+
+fn die_by(signal: libc::c_int) {
     term::let_go();
     // SAFETY: both calls are async-signal-safe, and the disposition being
     // restored is the default one, so the re-raise terminates this process with
-    // the signal rather than re-entering this function.
+    // the signal rather than re-entering its handler.
     unsafe {
         libc::signal(signal, libc::SIG_DFL);
         libc::raise(signal);

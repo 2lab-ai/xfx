@@ -976,20 +976,17 @@ fn quit_after_a_conversation_names_the_session_and_resume_continues_it() {
     let ids = sandbox.session_ids();
     assert_eq!(ids.len(), 1, "one conversation is one session: {ids:?}");
     let id = &ids[0];
-    let line = format!("Resume this session with:\r\nxfx --resume {id}\r\n");
+    let line = format!(
+        "\u{1b}[J\u{1b}[?25h\u{1b}[38;5;245mResume this session with:\r\nxfx --resume {id}\u{1b}[0m\r\n"
+    );
     let text = first.settled_text();
     let after = after_the_restore(&text);
     let named = after
         .find(&line)
         .unwrap_or_else(|| panic!("the exit did not name the session: {after:?}"));
-    // On a terminal that is the user's again: after the band's erase, and in
-    // no colour.
-    let erased = after.find("\u{1b}[J").expect("the band's erase");
-    assert!(
-        erased < named,
-        "the line was written before the band came down: {after:?}"
-    );
-    assert!(!after[erased..named].contains("\u{1b}[38"), "{after:?}");
+    // On a terminal that is the user's again: after the band's erase, on the
+    // row the band began on, in the dim grey.
+    assert_eq!(after.find("\u{1b}[J"), Some(named), "{after:?}");
     assert_eq!(after.matches("--resume").count(), 1, "{after:?}");
 
     // The command it names really continues it: the next prompt carries the
@@ -1105,7 +1102,7 @@ fn quitting_a_bash_only_session_names_the_command_that_continues_it_bash_only() 
     };
     let after = quit(&["--bash-only"], "MARKER-FIRST", 1);
     let id = sandbox.session_ids().remove(0);
-    let named = format!("Resume this session with:\r\nxfx --bash-only --resume {id}\r\n");
+    let named = format!("Resume this session with:\r\nxfx --bash-only --resume {id}\u{1b}[0m\r\n");
     assert!(after.contains(&named), "{after:?}");
     // The line is a command: given its own arguments, the same session goes
     // on with the one tool.
@@ -2035,7 +2032,11 @@ fn ctrl_c_twice_ends_a_session_whose_terminal_reads_nothing() {
         if leads {
             // Once the terminal is cooked again this one is a `SIGINT`.
             let deadline = Instant::now() + WAIT;
-            while is_raw(&modes(&pty)) {
+            // A leader that is already gone took its terminal with it.
+            while pty
+                .try_termios()
+                .is_ok_and(|now| !now.local_modes.contains(LocalModes::ISIG))
+            {
                 assert!(Instant::now() < deadline, "the terminal stayed raw");
                 std::thread::sleep(IDLE_POLL);
             }
