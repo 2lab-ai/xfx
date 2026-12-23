@@ -1783,6 +1783,45 @@ fn a_flat_model_that_is_not_the_one_used_is_said_and_not_guessed_about() {
 }
 
 #[test]
+fn a_model_set_up_for_llmux_is_not_sent_to_the_gateway() {
+    // `xfx setup llmux` leaves llmux's own name for a model in the flat key an
+    // older xfx reads, and the Gateway serves no such name.
+    let set_up =
+        r#""llmux_url":"http://127.0.0.1:3456","model":"fable","models":{"llmux":"fable"}"#;
+    for keys in [
+        r#""provider":"gateway","backend":"llmux""#,
+        r#""provider":"gateway","backend":"gateway""#,
+        r#""backend":"gateway""#,
+    ] {
+        let sandbox = Sandbox::new();
+        sandbox.write_user_settings(&format!("{{{keys},{set_up}}}"));
+        let config =
+            RuntimeConfig::load_with(&environment(&sandbox.home, &[]), &sandbox.workspace).unwrap();
+        assert_eq!(config.provider, ProviderId::Gateway, "{keys}");
+        assert_eq!(config.model, xfx::config::DEFAULT_MODEL, "{keys}");
+        assert_eq!(
+            config.sources.model,
+            SettingSource::CompiledDefault,
+            "{keys}"
+        );
+        let line = "user: unused_model; key=model; model=fable was set up for llmux, so \
+                    zai/glm-5.2 is used; /model settles it";
+        assert!(
+            config.diagnostics.iter().any(|d| d.startup_line() == line),
+            "{keys}: {:?}",
+            config.diagnostics
+        );
+    }
+    // One nobody set up for llmux is the Gateway's, whatever it is called.
+    let sandbox = Sandbox::new();
+    sandbox.write_user_settings(r#"{"model":"fable","models":{"llmux":"opus"}}"#);
+    let config =
+        RuntimeConfig::load_with(&environment(&sandbox.home, &[]), &sandbox.workspace).unwrap();
+    assert_eq!(config.model, "fable");
+    assert_eq!(config.diagnostics, []);
+}
+
+#[test]
 fn two_keys_that_agree_are_not_reported_as_a_disagreement() {
     let sandbox = Sandbox::new();
     sandbox.write_user_settings(

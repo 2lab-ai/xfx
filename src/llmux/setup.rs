@@ -217,8 +217,9 @@ async fn probe_candidates(
             Ok(catalog) => return Ok((candidate, catalog)),
             Err(err) => {
                 // A candidate that answered and was not llmux is the one worth
-                // repeating: it means something else holds that port.
-                if let SetupError::NotLlmux { .. } = &err {
+                // repeating: it means something else holds that port, or that
+                // llmux is not up yet.
+                if let SetupError::NotLlmux { .. } | SetupError::NoWholeAnswer { .. } = &err {
                     answered = Some(err.to_string());
                 }
                 tried.push(candidate);
@@ -272,8 +273,19 @@ async fn probe(base: &str) -> Result<Vec<model::CatalogEntry>, SetupError> {
         detail,
     };
 
+    let unfinished = |asked: &'static str, detail: String| SetupError::NoWholeAnswer {
+        url: base.to_string(),
+        asked,
+        detail,
+    };
+
     // Check that GET / returns "llmux" to identify the daemon.
-    let root = fetch_root(base).await.map_err(refuse)?;
+    let root = model::fetch_loopback_bounded(&format!("{base}/"), 1024 * 1024)
+        .await
+        .map_err(|err| match err {
+            model::LoopbackFailure::Cut(detail) => unfinished("/", detail),
+            other => refuse(other.to_string()),
+        })?;
     if root.trim() != ROOT_BODY {
         return Err(refuse(format!(
             "`GET /` answered {:?} rather than `{ROOT_BODY}`, so something else is on this port",
@@ -283,28 +295,22 @@ async fn probe(base: &str) -> Result<Vec<model::CatalogEntry>, SetupError> {
 
     // Fetch the catalog using the shared fetch_catalog function.
     let catalog_url = format!("{base}/models");
-    model::fetch_catalog(&catalog_url).await.map_err(|err| {
-        refuse(match err {
-            model::CatalogError::Empty => {
+    model::fetch_catalog(&catalog_url)
+        .await
+        .map_err(|err| match err {
+            model::CatalogError::Empty => refuse(
                 "`GET /models` answered an empty catalog, so the daemon has no model to use"
-                    .to_string()
-            }
-            model::CatalogError::Malformed { detail } => {
-                format!("`GET /models` did not answer a model catalog: {detail}")
-            }
+                    .to_string(),
+            ),
+            model::CatalogError::Malformed { detail } => refuse(format!(
+                "`GET /models` did not answer a model catalog: {detail}"
+            )),
+            // It has said it is llmux, so this is about its catalog alone.
             // `fetch_catalog` reads a daemon, never the Gateway; answered
             // rather than assumed away, in the words it carries.
             model::CatalogError::Unavailable { detail }
-            | model::CatalogError::Gateway { detail, .. } => detail,
+            | model::CatalogError::Gateway { detail, .. } => unfinished("/models", detail),
         })
-    })
-}
-
-/// Fetches the root endpoint to identify the daemon using the shared loopback helper.
-async fn fetch_root(base: &str) -> Result<String, String> {
-    model::fetch_loopback_bounded(&format!("{base}/"), 1024 * 1024)
-        .await
-        .map_err(|err| err.to_string())
 }
 
 /// Keeps the configured model when the daemon has it, else takes the first.

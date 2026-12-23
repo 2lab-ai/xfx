@@ -2461,6 +2461,28 @@ fn setup_refuses_a_server_that_does_not_identify_itself_as_the_daemon() {
 }
 
 #[test]
+fn setup_does_not_call_a_daemon_that_stopped_partway_another_server() {
+    // It answered some of what it was asked, so what it is stays open: sent to
+    // look for another program on the port, a person would find llmux.
+    for (catalog, named) in [(false, "`GET /`"), (true, "`GET /models`")] {
+        let daemon = FakeLlmux::start(Vec::new()).with_cut_probe(catalog);
+        let sandbox = Sandbox::new();
+        let run = sandbox.run(&["setup", "llmux", "--url", &daemon.url()], &[]);
+        assert_eq!(run.code, Some(1), "stdout={:?}", run.stdout);
+        assert!(
+            run.stderr.contains(&format!(
+                "`{}` gave no whole answer to {named}",
+                daemon.url()
+            )) && run.stderr.contains("run this again"),
+            "{}",
+            run.stderr
+        );
+        assert!(!run.stderr.contains("as an llmux daemon"), "{}", run.stderr);
+        assert!(!sandbox.settings_path().exists());
+    }
+}
+
+#[test]
 fn setup_does_not_buffer_an_unbounded_probe_body() {
     // Whatever is on that port decides how many bytes it sends. A probe that
     // materialized the whole body before clipping would let a hostile or merely

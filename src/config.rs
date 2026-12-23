@@ -585,8 +585,8 @@ pub enum DiagnosticCause {
     InvalidValue,
     /// Two keys select a provider and they disagree.
     ConflictingProviderSelection,
-    /// The flat `model` names another model than the provider's own entry in
-    /// `models`, which is the one used.
+    /// The flat `model` is not the one used: the provider's own entry in
+    /// `models` names another, or it was set up for another provider.
     UnusedModel,
 }
 
@@ -1359,6 +1359,35 @@ impl RuntimeConfig {
         // directory's model must not stop working when the global file grows a
         // `models` object. Comparing the two sources is the whole rule.
         let tag = provider.label();
+
+        // `xfx setup llmux` keeps the flat `model` in step for an xfx that reads
+        // no other key, and what it holds then is llmux's own name for a model
+        // (`fable`). The Gateway serves no such name, so a profile turned back
+        // to it by hand starts from the default and says so.
+        let llmux = ProviderId::Llmux.label();
+        let from_the_flats_layer = |source: Option<SettingSource>| source == Some(sources.model);
+        let set_up_for_llmux = (settings.backend == Some(ProviderId::Llmux)
+            && from_the_flats_layer(settings.backend_source))
+            || (settings.models.get(llmux) == settings.model.as_ref()
+                && from_the_flats_layer(settings.models_sources.get(llmux).copied()));
+        if provider == ProviderId::Gateway
+            && provider_rejected.is_none()
+            && !settings.models.contains_key(tag)
+            && set_up_for_llmux
+        {
+            if let Some(flat) = settings.model.take() {
+                sources.model = SettingSource::CompiledDefault;
+                diagnostics.push(Diagnostic::with_note(
+                    ConfigLayer::User,
+                    DiagnosticCause::UnusedModel,
+                    "model",
+                    format!(
+                        "model={flat} was set up for {llmux}, so {DEFAULT_MODEL} is used; \
+                         /model settles it"
+                    ),
+                ));
+            }
+        }
         let flat_source = sources.model;
 
         // xfx writes the two keys together, so a difference in one layer is an

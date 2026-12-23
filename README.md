@@ -165,9 +165,10 @@ Read this before using `--auto` or `--yolo` on a repository you care about.
   and sends it to one endpoint. **What the model reads is a different question,
   and the answer is that it is saved.** Every file's contents and every
   command's output that a tool returns is written verbatim to
-  `~/.xfx/sessions/<id>/events.jsonl` as owner-only (`0600`) plaintext, so if
-  you have the model read a file holding your own secrets, that secret is on
-  disk in the session log. Use `--no-save` for a turn that must leave nothing
+  `~/.xfx/sessions/<id>/events.jsonl` as owner-only (`0600`) plaintext, and so
+  are the model's answers and, on llmux, its reasoning, which the provider wants
+  back with the next request. So if you have the model read a file holding your
+  own secrets, that secret is on disk in the session log until you delete it. Use `--no-save` for a turn that must leave nothing
   behind.
 - **What you submit at the full-screen shell's composer is kept too.** Every
   prompt and command line -- a collapsed paste as the text it stands for -- is
