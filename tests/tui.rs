@@ -14272,7 +14272,7 @@ fn a_model_the_catalog_does_not_vouch_for_is_refused_before_any_request() {
         ),
         (
             catalog_tagging(&["tool-use"]),
-            "request failed: SubscriptionNativeImageUnavailable",
+            "This model takes no images, so the image was not sent.",
         ),
     ] {
         let gateway = FakeGateway::start(vec![support::fake_gateway::Reply::Sse(
@@ -16326,7 +16326,7 @@ fn a_prompt_still_too_large_after_a_compaction_is_not_sent_and_ends_in_upstreams
     on_screen(
         &session,
         (40, 120),
-        &["\u{2717} system: request failed: ContextCapacityExceeded"],
+        &["\u{2717} Request failed: context capacity exceeded"],
         &["Compacting "],
     );
     // Only the first turn's request went; the first turn was compacted.

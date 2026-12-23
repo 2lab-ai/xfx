@@ -1996,6 +1996,31 @@ enum Trailed {
     Asked,
 }
 
+/// What a turn that failed is said to have failed of: an error with no topic,
+/// as a person reads it (`formatErrorBody`, `app_process_runtime.zig:184-190`,
+/// `error_words.zig`, `vercel-labs/fx@1790ba8e6`). A name out of the code is
+/// its parts in lower case: `Request failed: context capacity exceeded`.
+fn failure_words(failure: &str) -> String {
+    let failure = unattributed(failure);
+    let mut said = String::with_capacity(failure.len() + 8);
+    match failure.strip_prefix("request failed: ") {
+        Some(name) if name.bytes().all(|byte| byte.is_ascii_alphanumeric()) => {
+            said.push_str("request failed: ");
+            for (at, letter) in name.char_indices() {
+                if at > 0 && letter.is_ascii_uppercase() {
+                    said.push(' ');
+                }
+                said.push(letter.to_ascii_lowercase());
+            }
+        }
+        _ => said.push_str(failure),
+    }
+    if let Some(first) = said.get_mut(..1) {
+        first.make_ascii_uppercase();
+    }
+    said
+}
+
 /// Queues one whole line onto `transcript`, on rows of its own -- the
 /// transcript half of [`Shell::write_document_line`].
 pub(crate) fn queue_line(transcript: &mut Transcript, line: &str, role: Role) {
@@ -5403,10 +5428,8 @@ impl Shell {
                         let said = format!("Not sent: {cause}");
                         self.announce(notice::Notice::warning("", said));
                     }
-                    // Upstream reports a request that failed as an error under
-                    // `system` (`app_process_runtime.zig:58-63`).
                     (Some(failure), _) => {
-                        self.announce(notice::Notice::error("system", unattributed(&failure)));
+                        self.announce(notice::Notice::error("", failure_words(&failure)));
                     }
                     (None, Some(summary)) => {
                         self.mark(Mark::Summary(summary));
@@ -41304,7 +41327,7 @@ mod tests {
                 "",
                 "\u{25aa} Cancelled c.txt \u{b7} What can xfx do differently?",
                 "",
-                "\u{2717} system: the turn was cancelled",
+                "\u{2717} The turn was cancelled",
                 "",
             ]
         );
@@ -41549,7 +41572,7 @@ mod tests {
             vec![
                 "  part of an answer",
                 "",
-                "\u{2717} system: the turn was cancelled",
+                "\u{2717} The turn was cancelled",
                 ""
             ]
         );
@@ -62525,7 +62548,7 @@ mod tests {
             assert_eq!(
                 (
                     wire,
-                    text.contains("system: the session log could not be written: disk full"),
+                    text.contains("The session log could not be written: disk full"),
                     text.matches("\u{25aa} Cancelled").count()
                 ),
                 (
