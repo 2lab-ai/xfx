@@ -5,17 +5,15 @@
 //! whatever the shell printed before xfx ran. Nothing in this process knows
 //! what that was or how far down it reached, and there is exactly one authority
 //! that does: the terminal. So the session asks it -- `CSI 6n`, the cursor
-//! position report -- and pushes the rows above the answer into scrollback, so
-//! the band opens on lines that were the terminal's to give.
+//! position report -- and starts on the row under what the shell left there.
 //!
 //! The answer arrives **on standard input**, in the same stream as the user's
 //! keystrokes and indistinguishable from them until it is parsed. Two
 //! consequences shape everything here:
 //!
 //! * A terminal that does not implement the query answers nothing at all, so
-//!   the read has a [`DEADLINE`] and the session starts on row 1 when it
-//!   passes. Row 1 is the answer that assumes the least: it pushes nothing and
-//!   paints over nothing.
+//!   the read has a [`DEADLINE`] and the session starts at the bottom of the
+//!   screen when it passes: whatever the shell printed is above that.
 //! * A keystroke typed while the query is in flight lands in the same read.
 //!   It is *deferred*, never dropped -- [`CursorProbe::take_deferred`] hands
 //!   back, in arrival order, every byte the probe read and did not use.
@@ -43,12 +41,14 @@ use std::time::{Duration, Instant};
 /// The cursor position report request (`CSI 6n`).
 pub(crate) const QUERY: &str = "\x1b[6n";
 
-/// How long a terminal has to answer before the session assumes row 1.
+/// How long a terminal has to answer the launch's queries
+/// (`cursor_reply_deadline_ms`, `launch_cursor.zig:46@v0.0.21`).
 ///
-/// Long enough for a local terminal emulator and a multiplexer in front of it,
-/// short enough that a terminal which will never answer costs a tenth of a
-/// second once, at launch (`shell_runtime.zig:178-206`).
-pub(crate) const DEADLINE: Duration = Duration::from_millis(100);
+/// Long enough for a terminal at the far end of a slow link or on a busy
+/// machine: an answer that comes after it is too late to put the session under
+/// the shell's text. The usual terminal answers in a few milliseconds and
+/// ends the wait there; one that never will costs a second, once, at launch.
+pub(crate) const DEADLINE: Duration = Duration::from_millis(1000);
 
 /// The longest byte string that can still become a reply.
 ///
@@ -343,7 +343,7 @@ impl CursorProbe {
     ///
     /// `None` means the terminal did not answer before `deadline` -- the
     /// ordinary case for a terminal without the query, and one the caller
-    /// treats as row 1 rather than as a failure. An `Err` is a descriptor that
+    /// has a row for rather than a failure. An `Err` is a descriptor that
     /// broke, which is a different thing and is reported.
     pub(crate) fn read_reply(
         &mut self,
@@ -459,8 +459,8 @@ fn extend(value: u16, digit: u8) -> Option<u16> {
 /// `block_owned` through `lift_deaths_keeping_the_stop`. Letting it in here
 /// instead would park a stopped session in a call with no resume behind it: the
 /// re-raw on `SIGCONT` lives in the event loop, not in a launch probe. The
-/// deadline is what makes that safe to say -- this wait cannot outlast a tenth
-/// of a second, so nothing waits on a held stop for long.
+/// deadline is what makes that safe to say -- this wait cannot outlast a
+/// second, so nothing waits on a held stop for long.
 fn readable_before(fd: BorrowedFd<'_>, deadline: Instant) -> io::Result<bool> {
     let raw = fd.as_raw_fd();
     // `FD_SET` on a descriptor at or past `FD_SETSIZE` writes outside the set.
@@ -512,26 +512,11 @@ fn readable_before(fd: BorrowedFd<'_>, deadline: Instant) -> io::Result<bool> {
     }
 }
 
-/// How many rows the launch has to scroll away.
-///
-/// Everything above the cursor is the shell's, and all of it goes into
-/// scrollback: the session then owns a screen that begins at row 1, which is
-/// what the transcript viewport is anchored to (`.prd/03-tui-port.md:62-63`,
-/// `.prd/research/tui-core.md:30,114`). So the count is the number of rows
-/// above the cursor -- capped at the screen, because a cursor row reported
-/// larger than the window cannot mean more scrolling than the screen holds.
-///
-/// This is the **amount**. [`push`] is the mechanics, and the two are separate
-/// because only the second one is about where the cursor happens to be.
-pub(crate) fn scrollback_push(cursor_row: u16, rows: u16) -> u16 {
-    cursor_row.min(rows).saturating_sub(1)
-}
-
-/// The document rows a launch keeps under its start when it does **not**
-/// push the shell's output away: room for the welcome line and what follows
-/// it (`welcome_message_reserved_rows`, `src/ui/render.zig:24`, handed to the
-/// launch as `startup_min_body_rows`, `app_bootstrap_runtime.zig:420`).
-pub(crate) const STARTUP_BODY_ROWS: u16 = 11;
+/// The document rows a launch keeps under its start: the welcome line and the
+/// blank row under it (`welcome_message_reserved_rows`,
+/// `src/ui/render.zig:23@v0.0.21`). A resume keeps none: it has no welcome,
+/// and its first frame scrolls what its transcript needs.
+pub(crate) const STARTUP_BODY_ROWS: u16 = 2;
 
 /// Where a launch starts, and what it scrolls away to start there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -542,42 +527,19 @@ pub(crate) struct Origin {
     pub(crate) row: u16,
 }
 
-/// The launch's start (`prepareStartupViewport`, `app_lifecycle.zig:966-988`).
-///
-/// With `startup_scrollback` on -- the default -- everything above the
-/// cursor goes into scrollback and the session starts on row 1
-/// ([`scrollback_push`]). Off, it starts on the cursor's own row, under what
-/// the shell left there, unless that leaves fewer than [`STARTUP_BODY_ROWS`]
-/// rows above `content_bottom` -- the last row a band at the bottom leaves the
-/// document -- in which case only as much is pushed as makes room.
-pub(crate) fn launch_origin(
-    cursor_row: u16,
-    rows: u16,
-    content_bottom: u16,
-    scrollback: bool,
-) -> Origin {
-    let start = cursor_row.clamp(1, rows.max(1));
-    if scrollback && start > 1 {
-        return Origin {
-            push: scrollback_push(cursor_row, rows),
-            row: 1,
-        };
-    }
-    let reserve = STARTUP_BODY_ROWS.min(content_bottom);
-    let latest = if reserve > 0 {
-        content_bottom - reserve + 1
-    } else {
-        content_bottom
-    };
-    if content_bottom > 0 && start > latest {
-        return Origin {
-            push: start - latest,
-            row: latest,
-        };
-    }
+/// The launch's start (`prepareStartupViewport`,
+/// `app_lifecycle.zig:900-917@v0.0.21`): the cursor's own row, under what the
+/// shell left on the screen, unless that leaves fewer than `reserve` rows
+/// above `content_bottom` -- the last row a band at the bottom leaves the
+/// document -- in which case only as much is pushed into scrollback as makes
+/// room. A cursor nobody could read is on that last row.
+pub(crate) fn launch_origin(cursor_row: Option<u16>, content_bottom: u16, reserve: u16) -> Origin {
+    let bottom = content_bottom.max(1);
+    let start = cursor_row.unwrap_or(bottom).max(1);
+    let latest = bottom - reserve.min(bottom).saturating_sub(1);
     Origin {
-        push: 0,
-        row: start,
+        push: start.saturating_sub(latest),
+        row: start.min(latest),
     }
 }
 
@@ -611,8 +573,7 @@ pub(crate) fn start_row(row: u16, column: u16, rows: u16) -> u16 {
 /// A push of nothing writes nothing: there is no reason to move the shell's
 /// cursor when there is nothing above it to save.
 ///
-/// The count is decided by [`launch_origin`]; [`push`] is the default
-/// launch's, everything above the cursor.
+/// The count is decided by [`launch_origin`].
 pub(crate) fn push_lines(
     out: &mut impl Sink,
     lines: u16,
@@ -635,18 +596,6 @@ pub(crate) fn push_lines(
     // Converted here for the reason `CursorProbe::ask` converts: this runs
     // once, at launch, above a restore and below no budget.
     out.emit(&bytes).map_err(Emit::into_error)
-}
-
-/// The push a launch with `startup_scrollback` on makes: everything above
-/// the cursor ([`scrollback_push`]).
-#[cfg(test)]
-pub(crate) fn push(
-    out: &mut impl Sink,
-    cursor_row: u16,
-    rows: u16,
-    columns: u16,
-) -> io::Result<()> {
-    push_lines(out, scrollback_push(cursor_row, rows), rows, columns)
 }
 
 /// The launch queries, in the order the fence needs them.
@@ -845,7 +794,7 @@ mod tests {
     /// What the push does to a screen the shell printed `through - 1` lines on.
     fn pushed(rows: u16, through: u16) -> (Screen, Vec<u8>) {
         let mut wire = Vec::new();
-        push(&mut wire, through, rows, 80).expect("write the push");
+        push_lines(&mut wire, through.min(rows) - 1, rows, 80).expect("write the push");
         let mut screen = Screen::shell_printed(rows, through);
         screen.feed(&wire);
         (screen, wire)
@@ -913,46 +862,31 @@ mod tests {
     }
 
     #[test]
-    fn the_push_moves_the_shell_output_above_the_cursor_and_no_further() {
-        // On row 1 there is nothing above to push.
-        assert_eq!(scrollback_push(1, 24), 0);
-        // Nine lines of shell output above the cursor: nine newlines put them
-        // above the band, and never more than the screen holds.
-        assert_eq!(scrollback_push(10, 24), 9);
-        assert_eq!(scrollback_push(24, 24), 23);
-        assert_eq!(scrollback_push(30, 24), 23);
-    }
-
-    #[test]
-    fn a_launch_with_startup_scrollback_off_starts_under_the_shells_output() {
-        // `prepareStartupViewport` (`app_lifecycle.zig:966-988`) on a 24-row
-        // screen whose band leaves the document rows 1-21: on, the rows above
-        // the cursor go and the session starts on row 1; off, it starts on the
-        // cursor's row while eleven rows are left under it there, and from
-        // row 11 -- 21 - 11 + 1 -- with only the difference pushed, past that.
-        assert_eq!(launch_origin(10, 24, 21, true), Origin { push: 9, row: 1 });
-        assert_eq!(launch_origin(1, 24, 21, true), Origin { push: 0, row: 1 });
+    fn a_launch_starts_under_the_shells_output_and_pushes_only_what_the_welcome_needs() {
+        // A 24-row screen whose band leaves the document rows 1-21: the launch
+        // starts on the cursor's row while two rows are left there for the
+        // welcome, and from row 20 with only the difference pushed past that.
+        let fresh = |row| launch_origin(Some(row), 21, STARTUP_BODY_ROWS);
+        assert_eq!(fresh(1), Origin { push: 0, row: 1 });
+        assert_eq!(fresh(10), Origin { push: 0, row: 10 });
+        assert_eq!(fresh(20), Origin { push: 0, row: 20 });
+        assert_eq!(fresh(21), Origin { push: 1, row: 20 });
+        assert_eq!(fresh(24), Origin { push: 4, row: 20 });
+        // A resume has no welcome to keep a row for.
+        assert_eq!(launch_origin(Some(21), 21, 0), Origin { push: 0, row: 21 });
+        assert_eq!(launch_origin(Some(24), 21, 0), Origin { push: 3, row: 21 });
+        // A cursor nobody could read is taken to be at the bottom, which is
+        // under anything the shell can have printed.
         assert_eq!(
-            launch_origin(10, 24, 21, false),
-            Origin { push: 0, row: 10 }
+            launch_origin(None, 21, STARTUP_BODY_ROWS),
+            Origin { push: 1, row: 20 }
         );
+        assert_eq!(launch_origin(None, 21, 0), Origin { push: 0, row: 21 });
+        // And a screen with one document row starts on it.
         assert_eq!(
-            launch_origin(11, 24, 21, false),
-            Origin { push: 0, row: 11 }
+            launch_origin(Some(6), 1, STARTUP_BODY_ROWS),
+            Origin { push: 5, row: 1 }
         );
-        assert_eq!(
-            launch_origin(12, 24, 21, false),
-            Origin { push: 1, row: 11 }
-        );
-        assert_eq!(
-            launch_origin(24, 24, 21, false),
-            Origin { push: 13, row: 11 }
-        );
-        // A screen with fewer than eleven document rows keeps them all.
-        assert_eq!(launch_origin(6, 8, 5, false), Origin { push: 5, row: 1 });
-        // And a launch that could not read the cursor starts on row 1 either
-        // way, pushing nothing.
-        assert_eq!(launch_origin(1, 24, 21, false), Origin { push: 0, row: 1 });
     }
 
     #[test]
@@ -1360,7 +1294,7 @@ mod tests {
         // slice the emit is handed, rather than a second formatting of the
         // same intention that a check could pass while the screen got the other.
         let mut wire = Vec::new();
-        push(&mut wire, 5, 24, 80).expect("a push the check accepted");
+        push_lines(&mut wire, 4, 24, 80).expect("a push the check accepted");
         let mut expected = b"\x1b[24;1H".to_vec();
         expected.extend(std::iter::repeat_n(b'\n', 4));
         assert_eq!(wire, expected, "the push changed what it puts on the wire");
@@ -1390,7 +1324,7 @@ mod tests {
         }
 
         let mut screen = Counted::default();
-        push(&mut screen, 12, 24, 80).expect("a push the check accepted");
+        push_lines(&mut screen, 11, 24, 80).expect("a push the check accepted");
         assert_eq!(screen.writes, 1, "the push was written in pieces");
         assert_eq!(
             screen.written.iter().filter(|byte| **byte == b'\n').count(),

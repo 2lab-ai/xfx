@@ -2052,13 +2052,13 @@ fn ctrl_c_twice_ends_a_session_whose_terminal_reads_nothing() {
             }
             session.type_bytes(b"\x03");
         }
-        assert_eq!(
-            session.wait_state("the session to end", |state| !matches!(
-                state,
-                Wait::Running
-            )),
-            Wait::Exited(130),
-            "leads: {leads}"
+        let ended = session.wait_state("the session to end", |state| {
+            !matches!(state, Wait::Running)
+        });
+        // The third press ends it by itself when it comes ahead of the rest.
+        assert!(
+            ended == Wait::Exited(130) || (leads && ended == Wait::Signalled(libc::SIGINT)),
+            "leads: {leads}: {ended:?}"
         );
         if !leads {
             assert_eq!(before, modes(&pty));
@@ -2484,7 +2484,7 @@ fn a_stop_before_the_first_frame_paints_only_after_the_terminal_is_taken_back() 
     // the frame it has not yet painted, and the assertion below confirms that
     // rather than trusting it.
     let sandbox = Sandbox::new();
-    let pty = Pty::open();
+    let pty = Pty::open_silent();
     pty.resize(24, 80);
     let before = modes(&pty);
     let session = in_its_own_process_group(&sandbox, &pty);
@@ -2542,10 +2542,10 @@ fn a_stop_before_the_first_frame_paints_only_after_the_terminal_is_taken_back() 
 #[test]
 fn the_launch_probe_asks_where_the_cursor_is_and_does_not_eat_the_answer() {
     let sandbox = Sandbox::new();
-    let pty = Pty::open();
+    let pty = Pty::open_silent();
     let mut session = Session::spawn_without_taking_the_terminal(&pty, tui(&sandbox));
-    // The pty answers nothing on its own, so the harness plays the terminal:
-    // the query must be on the wire before the reply is typed back.
+    // The case plays the terminal: the query must be on the wire before the
+    // reply is typed back.
     session.wait_for(PROBE);
     session.type_bytes(b"\x1b[7;1R");
     session.wait_for(READY);
@@ -2565,7 +2565,7 @@ fn a_keystroke_that_arrives_with_the_answer_is_deferred_rather_than_swallowed() 
     // again. A session that dropped what it did not parse would sit here until
     // the harness gave up.
     let sandbox = Sandbox::new();
-    let pty = Pty::open();
+    let pty = Pty::open_silent();
     pty.resize(24, 80);
     let mut session = Session::spawn_without_taking_the_terminal(&pty, tui(&sandbox));
     session.wait_for(PROBE);
@@ -2596,198 +2596,111 @@ fn a_keystroke_that_arrived_with_the_answer_is_typed_rather_than_scanned() {
     // loop reads afterwards -- so a character typed while the query was in
     // flight is in the composer, in the order it was typed.
     let sandbox = Sandbox::new();
-    let pty = Pty::open();
+    let pty = Pty::open_silent();
     pty.resize(24, 80);
     let mut session = Session::spawn_without_taking_the_terminal(&pty, tui(&sandbox));
     session.wait_for(PROBE);
     session.type_bytes(b"\x1b[7;1Rhi");
-    // The composer, then the hint row two rows under it: the band floats
-    // under the welcome, on rows 3 to 5.
-    session.wait_for("\u{2503}\u{1b}[0m hi\u{1b}[5;1H");
+    // The composer, then the hint row two rows under it: the welcome is on
+    // the cursor's row, and the band floats under it, on rows 9 to 11.
+    session.wait_for("\u{2503}\u{1b}[0m hi\u{1b}[11;1H");
 
     session.type_bytes(&[0x15, 0x04]);
     assert_eq!(session.wait_exit().code(), Some(0));
 }
 
-#[test]
-fn shell_output_from_before_the_launch_is_still_readable_afterwards() {
+/// `/bin/sh -c <printed>`, then xfx in the shell's place, on a silent 24x80
+/// terminal: what a launch under a shell's output is.
+fn launched_under(printed: &str) -> (Sandbox, Pty, Session) {
     let sandbox = Sandbox::new();
-    let pty = Pty::open();
-    // Fixed before the child is spawned, so the row the push moves to is the
-    // terminal's own answer rather than the 24x80 a pty with no size falls
-    // back to -- and so the assertion below is about geometry.
+    let pty = Pty::open_silent();
     pty.resize(24, 80);
     let mut command = support::command("/bin/sh");
-    command.arg("-c").arg(format!(
-        "printf 'PRIOR-OUTPUT-MARKER\\n'; exec {}",
-        env!("CARGO_BIN_EXE_xfx")
-    ));
+    command
+        .arg("-c")
+        .arg(format!("{printed}; exec {}", env!("CARGO_BIN_EXE_xfx")));
     // The same controlled environment `Sandbox::command` builds, plus the
     // opt-in.
     sandbox.apply_env(&mut command);
     command.env("XFX_TUI", "1");
-
-    let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
+    let session = Session::spawn_without_taking_the_terminal(&pty, command);
     session.wait_for(PROBE);
-    session.type_bytes(b"\x1b[2;1R");
-    // The band, not the mode set: `READY` is written before the probe and would
-    // be satisfied by the announce this test is already past.
-    session.wait_for(FRAME_END);
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
-
-    let text = session.settled_text();
-    assert!(
-        text.contains("PRIOR-OUTPUT-MARKER"),
-        "the shell's output was erased: {text:?}"
-    );
-    let marker = text.find("PRIOR-OUTPUT-MARKER").expect("the marker");
-    let announced = text.find(READY).expect("the session's announce");
-    assert!(
-        marker < announced,
-        "xfx painted over output that was there first"
-    );
-    // Row 2 of the 24 this terminal really has: one line of shell output above
-    // the cursor, so the push is a move to the bottom row and exactly one
-    // newline. The move is the load-bearing half -- a linefeed from row 2
-    // scrolls nothing at all -- so the bytes are asserted whole and in order.
-    // Counted after the mode set, because the shell's own newline is on the
-    // terminal before xfx starts.
-    let after = &text[announced..];
-    // Bounded at the first frame: the band writes to the bottom row too, and
-    // the exit writes a newline of its own, so a slice that ran to the end of
-    // the session would be counting the push and the paint together.
-    let launch = &after[..after.find(FRAME_BEGIN).expect("the band's first frame")];
-    assert!(
-        launch.contains("\u{1b}[24;1H"),
-        "the push never moved the cursor to the bottom margin, so nothing scrolled: {text:?}"
-    );
-    // And bounded at the welcome line's own append too, which is a document
-    // write of its own (`Shell::welcome`) and scrolls in the same way: the
-    // push ends where the next move to the bottom margin begins.
-    let push_end = launch
-        .match_indices("\u{1b}[24;1H")
-        .nth(1)
-        .map_or(launch.len(), |(at, _)| at);
-    let launch = &launch[..push_end];
-    let to_bottom = launch.find("\u{1b}[24;1H").expect("the move to the bottom");
-    let first_newline = launch.find('\n').expect("the newline that scrolls");
-    assert!(
-        to_bottom < first_newline,
-        "the newline was written before the cursor reached the bottom margin: {text:?}"
-    );
-    assert_eq!(
-        launch.matches('\n').count(),
-        1,
-        "the push was not the row the terminal reported: {text:?}"
-    );
+    (sandbox, pty, session)
 }
 
-#[test]
-fn a_line_the_shell_did_not_end_is_pushed_with_the_rows_above_it() {
-    // `app_lifecycle.zig:944-948`: a cursor past the first column is on a
-    // line the shell left unfinished, so the launch starts on the row under
-    // it -- and with `startup_scrollback` on, that line goes into scrollback
-    // with the rest instead of being written over by the welcome line.
-    let sandbox = Sandbox::new();
-    let pty = Pty::open();
-    pty.resize(24, 80);
-    let mut command = support::command("/bin/sh");
-    command.arg("-c").arg(format!(
-        "printf 'PRIOR-OUTPUT-MARKER'; exec {}",
-        env!("CARGO_BIN_EXE_xfx")
-    ));
-    sandbox.apply_env(&mut command);
-    command.env("XFX_TUI", "1");
-
-    let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
-    session.wait_for(PROBE);
-    // Row 1, column 20: just past the marker the shell printed.
-    session.type_bytes(b"\x1b[1;20R");
-    session.wait_for(FRAME_END);
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
-
-    let text = session.settled_text();
-    let announced = text.find(READY).expect("the session's announce");
-    let after = &text[announced..];
-    let launch = &after[..after.find(FRAME_BEGIN).expect("the band's first frame")];
-    let push_end = launch
-        .match_indices("\u{1b}[24;1H")
-        .nth(1)
-        .map_or(launch.len(), |(at, _)| at);
-    let push = &launch[..push_end];
-    let to_bottom = push
-        .find("\u{1b}[24;1H")
-        .unwrap_or_else(|| panic!("the unfinished line was not pushed away: {text:?}"));
-    let newline = push
-        .find('\n')
-        .unwrap_or_else(|| panic!("nothing scrolled: {text:?}"));
-    assert!(to_bottom < newline, "{text:?}");
-    assert_eq!(
-        push.matches('\n').count(),
-        1,
-        "the push was not the one row the line is on: {text:?}"
-    );
-}
-
-#[test]
-fn with_startup_scrollback_off_the_launch_starts_under_the_shells_output() {
-    // `prepareStartupViewport` with `startup_scrollback` off
-    // (`app_lifecycle.zig:966-988`): nothing is pushed while eleven rows are
-    // left under the cursor, and the session's first row is the cursor's own
-    // -- row 2, under the line the shell printed -- rather than row 1.
-    let sandbox = Sandbox::new();
-    let profile = sandbox.settings_path();
-    std::fs::create_dir_all(profile.parent().expect("a profile dir")).expect("the profile dir");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(
-            profile.parent().expect("a profile dir"),
-            std::fs::Permissions::from_mode(0o700),
-        )
-        .expect("tighten the profile dir");
-    }
-    std::fs::write(&profile, "{\"startup_scrollback\":false}").expect("the profile");
-    let pty = Pty::open();
-    pty.resize(24, 80);
-    let mut command = support::command("/bin/sh");
-    command.arg("-c").arg(format!(
-        "printf 'PRIOR-OUTPUT-MARKER\\n'; exec {}",
-        env!("CARGO_BIN_EXE_xfx")
-    ));
-    sandbox.apply_env(&mut command);
-    command.env("XFX_TUI", "1");
-
-    let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
-    session.wait_for(PROBE);
-    session.type_bytes(b"\x1b[2;1R");
-    session.wait_for(FRAME_END);
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
-
-    let text = session.settled_text();
-    let announced = text.find(READY).expect("the session's announce");
-    let after = &text[announced..];
-    // Through the first update: the welcome line is the document's growth, so
-    // it is written inside the band's first frame, ahead of the band.
-    let launch = &after[..after.find(FRAME_END).expect("the band's first frame")];
-    assert!(
-        !launch.contains('\n'),
-        "the launch pushed the shell's output away: {text:?}"
-    );
-    // The welcome line is the document's first row, and it is row 2.
+/// What the launch wrote from its announcement through its first frame, and
+/// that frame's part above the band: the document's first rows.
+fn first_screen(session: &Session) -> (String, String) {
+    let text = session.wait_for(FRAME_END);
+    let launch = &text[text.find(READY).expect("the session's announce")..];
+    let launch = &launch[..launch.find(FRAME_END).expect("the band's first frame")];
     let first = &launch[launch.find(FRAME_BEGIN).expect("the band's first frame")..];
-    let welcome = &first[..first.len() - band_part(first).len()];
-    assert!(
-        welcome.contains("\u{1b}[2;1H"),
-        "the welcome line is not on the cursor's row: {launch:?}"
-    );
-    assert!(
-        !launch.contains("\u{1b}[1;1H"),
-        "the session wrote on the shell's row: {launch:?}"
-    );
+    let document = &first[..first.len() - band_part(first).len()];
+    (launch.to_string(), document.to_string())
+}
+
+#[test]
+fn a_launch_starts_under_the_shells_output_and_leaves_it_on_the_screen() {
+    // `prepareStartupViewport` (`app_lifecycle.zig:900-917@v0.0.21`): the
+    // session's first row is the cursor's own, and nothing above it moves. A
+    // cursor past the first column is on a line the shell did not end, which
+    // is not written over: the launch starts on the row under it.
+    for (printed, cursor) in [
+        ("printf 'PRIOR-OUTPUT-MARKER\\n'", "\u{1b}[2;1R"),
+        ("printf 'PRIOR-OUTPUT-MARKER'", "\u{1b}[1;20R"),
+    ] {
+        let (_sandbox, _pty, session) = launched_under(printed);
+        session.type_bytes(cursor.as_bytes());
+        let (launch, document) = first_screen(&session);
+        assert!(
+            !launch.contains('\n'),
+            "the launch scrolled the shell's output away: {launch:?}"
+        );
+        assert!(
+            document.contains("\u{1b}[2;1H") && document.contains("Run /help"),
+            "the welcome line is not on row 2: {document:?}"
+        );
+        assert!(
+            !launch.contains("\u{1b}[1;1H"),
+            "the session wrote on the shell's row: {launch:?}"
+        );
+    }
+}
+
+#[test]
+fn a_launch_at_the_bottom_of_the_screen_scrolls_only_what_the_welcome_needs() {
+    // The band leaves the document rows 1-21, and the welcome takes two of
+    // them, so a prompt on the last row costs four rows of the shell's output
+    // and leaves nineteen on the screen.
+    let (_sandbox, _pty, session) = launched_under("seq 1 30");
+    session.type_bytes(b"\x1b[24;1R");
+    let (launch, document) = first_screen(&session);
+    // To the bottom row first: a linefeed from anywhere else scrolls nothing.
+    assert!(launch.contains("\u{1b}[24;1H\n\n\n\n\u{1b}"), "{launch:?}");
+    assert_eq!(launch.matches('\n').count(), 4, "{launch:?}");
+    assert!(document.contains("\u{1b}[20;1H"), "{document:?}");
+}
+
+#[test]
+fn an_answer_that_comes_late_still_puts_the_launch_under_the_shells_output() {
+    // Over a slow link, or on a busy machine: 400 ms is past the tenth of a
+    // second a launch used to wait, and inside the second it waits now.
+    let (_sandbox, _pty, session) = launched_under("printf 'one\\ntwo\\n'");
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    session.type_bytes(b"\x1b[3;1R");
+    let (launch, document) = first_screen(&session);
+    assert!(document.contains("\u{1b}[3;1H"), "{document:?}");
+    assert!(!launch.contains('\n'), "{launch:?}");
+}
+
+#[test]
+fn a_launch_on_a_terminal_that_never_answers_starts_at_the_bottom() {
+    // Wherever the shell stopped, it is above that. One row makes room for
+    // the welcome's two.
+    let (_sandbox, _pty, session) = launched_under("printf 'one\\ntwo\\n'");
+    let (launch, document) = first_screen(&session);
+    assert!(document.contains("\u{1b}[20;1H"), "{document:?}");
+    assert_eq!(launch.matches('\n').count(), 1, "{launch:?}");
 }
 
 /// The background query the launch asks the terminal (`OSC 11 ; ? ST`).
@@ -2878,7 +2791,7 @@ fn depth_of_the_test_machine(command: &mut Command) {
 fn the_terminal_is_asked_for_its_background_and_a_light_answer_changes_the_palette() {
     let sandbox = Sandbox::new();
 
-    let pty = Pty::open();
+    let pty = Pty::open_silent();
     pty.resize(24, 80);
     let mut light = tui(&sandbox);
     // The palette is decided by three things and this case is about the second,
@@ -2902,7 +2815,7 @@ fn the_terminal_is_asked_for_its_background_and_a_light_answer_changes_the_palet
     session.type_bytes(&[0x04]);
     assert_eq!(session.wait_exit().code(), Some(0));
 
-    let pty = Pty::open();
+    let pty = Pty::open_silent();
     pty.resize(24, 80);
     let mut dark = tui(&sandbox);
     dark.env("XFX_THEME", "dark");
@@ -2955,7 +2868,7 @@ fn the_terminal_is_asked_for_its_background_and_a_light_answer_changes_the_palet
 #[test]
 fn a_live_theme_notification_repaints_the_band_without_losing_the_draft() {
     let sandbox = Sandbox::new();
-    let pty = Pty::open();
+    let pty = Pty::open_silent();
     pty.resize(24, 80);
     let before = modes(&pty);
     let mut command = tui(&sandbox);
@@ -3139,7 +3052,7 @@ fn a_palette_the_user_named_is_not_overruled_by_the_terminal() {
     // assertion rather than a timeout: something has to reach the screen for
     // "and it was not a repaint" to be checkable at all.
     let sandbox = Sandbox::new();
-    let pty = Pty::open();
+    let pty = Pty::open_silent();
     pty.resize(24, 80);
     let mut command = tui(&sandbox);
     command.env("XFX_THEME", "dark");
@@ -3192,7 +3105,7 @@ fn the_launch_asks_for_the_background_then_the_mode_and_the_cursor_report_fences
     // reply that is not coming. A mode query written behind the fence would
     // cost the whole deadline on every terminal that has no `?996n`.
     let sandbox = Sandbox::new();
-    let pty = Pty::open();
+    let pty = Pty::open_silent();
     pty.resize(24, 80);
     let mut command = tui(&sandbox);
     command.env_remove("XFX_THEME");
@@ -3219,7 +3132,7 @@ fn the_launch_asks_for_the_background_then_the_mode_and_the_cursor_report_fences
     // The other half of the same conditional: a session whose palette the user
     // decided asks neither question. Read after the child was reaped, because
     // this is a claim about bytes that were never written.
-    let pty = Pty::open();
+    let pty = Pty::open_silent();
     pty.resize(24, 80);
     let mut decided = tui(&sandbox);
     decided.env("XFX_THEME", "dark");
@@ -3251,7 +3164,7 @@ fn a_notification_that_answers_the_launch_decides_the_palette_the_first_frame_pa
     // *only* difference between them is the notification.
     let sandbox = Sandbox::new();
 
-    let pty = Pty::open();
+    let pty = Pty::open_silent();
     pty.resize(24, 80);
     let mut told = tui(&sandbox);
     told.env_remove("XFX_THEME");
@@ -3265,7 +3178,7 @@ fn a_notification_that_answers_the_launch_decides_the_palette_the_first_frame_pa
     session.type_bytes(&[0x04]);
     assert_eq!(session.wait_exit().code(), Some(0));
 
-    let pty = Pty::open();
+    let pty = Pty::open_silent();
     pty.resize(24, 80);
     let mut silent = tui(&sandbox);
     silent.env_remove("XFX_THEME");

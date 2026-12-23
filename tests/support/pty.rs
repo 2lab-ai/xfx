@@ -187,9 +187,26 @@ pub struct Pty {
     /// version's blind spot deliberately.
     pub slave: Option<File>,
     pub slave_path: PathBuf,
+    /// Whether the harness answers `CSI 6n` ([`Self::open_silent`]).
+    answers: bool,
 }
 
+/// The launch's question, and the answer of a terminal nothing is on.
+const CURSOR_QUERY: &[u8] = b"\x1b[6n";
+const CURSOR_ON_THE_FIRST_ROW: &[u8] = b"\x1b[1;1R";
+
 impl Pty {
+    /// A terminal that does not say where its cursor is, for a case that
+    /// answers for it or is about one that never does.
+    pub fn open_silent() -> Self {
+        let mut pty = Self::open();
+        pty.answers = false;
+        pty
+    }
+
+    /// A terminal with nothing on it, which says so when it is asked where
+    /// its cursor is: the first row. A session starts there at once, where
+    /// one on a silent terminal waits a second and starts at the bottom.
     pub fn open() -> Self {
         let master = retrying("allocate a pty master", Self::allocate);
         let name: CString = ptsname(&master, Vec::new()).expect("name the pty slave");
@@ -201,6 +218,7 @@ impl Pty {
             master: Arc::new(File::from(master)),
             slave: Some(slave),
             slave_path,
+            answers: true,
         }
     }
 
@@ -316,6 +334,10 @@ pub struct Session {
     pub exited: Option<ExitStatus>,
     /// Whether the last write ended a bracketed paste ([`PASTE_PAUSE`]).
     pasted: AtomicBool,
+    /// [`Pty::answers`], and how far into [`Self::output`] the query has been
+    /// looked for.
+    answers: bool,
+    asked_to: Arc<Mutex<usize>>,
 }
 
 impl Session {
@@ -378,6 +400,8 @@ impl Session {
             reader: None,
             exited: None,
             pasted: AtomicBool::new(false),
+            answers: pty.answers,
+            asked_to: Arc::new(Mutex::new(0)),
         };
         session.start_reading();
         session
@@ -389,6 +413,7 @@ impl Session {
         let thread_master = Arc::clone(&self.master);
         let thread_output = Arc::clone(&self.output);
         let thread_reading = Arc::clone(&self.reading);
+        let asked_to = self.answers.then(|| Arc::clone(&self.asked_to));
         self.reader = Some(thread::spawn(move || {
             let mut buffer = [0u8; 4096];
             while thread_reading.load(Ordering::SeqCst) {
@@ -400,10 +425,22 @@ impl Session {
                     // non-blocking. Both cases are still handled: the reader
                     // must not spin on a descriptor that is genuinely finished.
                     Ok(0) => break,
-                    Ok(read) => thread_output
-                        .lock()
-                        .expect("output lock")
-                        .extend_from_slice(&buffer[..read]),
+                    Ok(read) => {
+                        let mut output = thread_output.lock().expect("output lock");
+                        output.extend_from_slice(&buffer[..read]);
+                        let Some(asked_to) = &asked_to else {
+                            continue;
+                        };
+                        let mut from = asked_to.lock().expect("query lock");
+                        while let Some(at) = output[*from..]
+                            .windows(CURSOR_QUERY.len())
+                            .position(|window| window == CURSOR_QUERY)
+                        {
+                            *from += at + CURSOR_QUERY.len();
+                            // Seven bytes into a queue a launch leaves empty.
+                            let _ = (&*thread_master).write(CURSOR_ON_THE_FIRST_ROW);
+                        }
+                    }
                     Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                         thread::sleep(IDLE_POLL);
                     }
