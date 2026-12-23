@@ -5576,41 +5576,45 @@ mod tests {
     }
 
     #[test]
-    fn a_questions_resolution_is_shown_as_the_document_has_it_under_no_header() {
-        // Upstream's `question_resolution` entries have no metadata kind
-        // (`metadataKind`, `full_transcript_screen.zig:6028-6056@481104fd`),
-        // so no header.
+    fn an_answered_question_is_laid_out_again_at_each_width_under_no_header() {
+        // The batch is kept and not its rows (`question_resolution.zig@v0.0.21`),
+        // and its entry has no metadata kind, so no header
+        // (`fx-question-markdown-40x120-ctrlo-120`, `-ctrlo-60`).
         let mut record = record();
         record.prompt("ask me");
-        record.block(
-            &[
-                ("  1) Which database?".to_string(), DocumentRow::Plain),
-                ("     SQLite".to_string(), DocumentRow::Answer),
-            ],
-            Mode::Dark,
-        );
-        let rows = screen(&record);
+        record.answered(&[SavedAnswer {
+            question: "Pick **one**:\n- the engine that the nightly import job writes to"
+                .to_string(),
+            answer: "SQLite, on the fast local disk".to_string(),
+        }]);
+        let rows = |cols: u16| record_at(&record, cols)[3..].to_vec();
         assert_eq!(
-            &rows[..5],
+            rows(80)[..3],
             [
-                "  2026-10-06 14:43:50.620 UTC \u{b7} Prompt",
-                "\u{2503} ask me",
-                "",
-                "  1) Which database?",
-                "     SQLite",
+                "  1) Pick one:",
+                "     • the engine that the nightly import job writes to",
+                "     SQLite, on the fast local disk",
+            ]
+        );
+        assert_eq!(
+            rows(32)[..5],
+            [
+                "  1) Pick one:",
+                "     • the engine that the ",
+                "       nightly import job ",
+                "       writes to",
+                "     SQLite, on the fast local",
             ]
         );
     }
 
     #[test]
-    fn a_resolution_wider_than_a_narrowed_screen_runs_on_to_the_next_row() {
+    fn a_block_wider_than_a_narrowed_screen_runs_on_to_the_next_row() {
         // fx v0.0.16 keeps the rows it composed at the width of the moment
         // and walks a row wider than the screen onto the next one, cell by
         // cell and in its colours, as a terminal wraps it
         // (`ProjectionRowWalker.appendWithSoftWrapPrefix`,
-        // `full_transcript_screen.zig:3968-4039@481104fd`):
-        // `p5-transcript-question` at 60 columns, `  1) Which of the two
-        // storage engines should the nightly imp` / `ort job write …`.
+        // `full_transcript_screen.zig:3968-4039@481104fd`).
         let question = "  1) Which of the two storage engines should the nightly import job write its staging tables into before it runs the";
         let mut record = record();
         record.prompt("pick a storage engine");

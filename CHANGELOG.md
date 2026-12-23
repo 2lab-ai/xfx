@@ -71,6 +71,12 @@ upstream `fx`.** What is and is not implemented lives in
 - An MCP server whose command is not there says so at once instead of being tried
   for a minute and a half.
 - `list_files`, `glob_files` and `grep_files` take an empty path as the workspace.
+- A question of the model's keeps its line breaks and shows Markdown, and so does
+  each choice's description. A question taller than the screen is cut short and
+  its choices scroll, where it was refused before.
+- An empty custom answer to a question is no longer sent. The field stays open.
+- Ctrl+J, the composer's new line, no longer answers a question, a permission
+  question or a rule's confirmation. Only Enter does.
 
 ### Changed
 
