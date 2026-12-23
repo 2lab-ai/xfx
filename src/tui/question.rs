@@ -112,24 +112,19 @@ const MIN_PANEL_ROWS: u16 = 5;
 /// place in the panel, and a question's in the record, stand instead of.
 const GUTTER: u16 = 2;
 
-/// The hint row while a model choice is marked, widest first
-/// (`input_presentation.zig:186-190`): the first that fits is shown when the
-/// full row ([`choose_hint`]) does not.
+/// The keys of a batch while a model choice is marked, widest first, after the
+/// full row ([`choose_hint`]) (`predefined_batch_hints`,
+/// `input_presentation.zig@v0.0.21`).
 const CHOICE_HINTS: [&str; 3] = [
     "↑↓ options · tab questions · enter answer · esc cancel",
     "tab questions · enter answer · esc cancel",
     "enter answer · esc cancel",
 ];
 
-/// The hint row while the freeform slot is marked
-/// (`input_presentation.zig:212-214`): the plain arrows walk the answer's rows
-/// and the shifted ones choose ([`Act::SelectUp`]).
-const FREEFORM_HINT: &str =
-    "type answer    ↑↓←→ cursor    shift+↑↓ options    tab questions    enter answer    esc cancel";
-
-/// The same, widest first, every one keeping Enter and Escape
-/// (`input_presentation.zig:179-184`).
-const FREEFORM_HINTS: [&str; 4] = [
+/// The same while the freeform slot is marked: the plain arrows walk the
+/// answer's rows and the shifted ones choose ([`Act::SelectUp`]).
+const FREEFORM_HINTS: [&str; 5] = [
+    "type answer    ↑↓←→ cursor    shift+↑↓ options    tab questions    enter answer    esc cancel",
     "↑↓ cursor · shift+↑↓ options · tab questions · enter answer · esc cancel",
     "shift+↑↓ options · tab questions · enter answer · esc cancel",
     "tab questions · enter answer · esc cancel",
@@ -180,9 +175,8 @@ pub(crate) enum Act {
     /// Tab walks (`question_prompt.zig:603-634`).
     Tab,
     /// Take the marked choice, or the draft when the freeform slot is marked:
-    /// Enter, and `C-j`, the other byte upstream reads as `.submit`
-    /// (`'\r', '\n'`, `questionActionFromByte`,
-    /// `src/ui/input/runtime.zig:141@481104fd`).
+    /// Enter, and nothing else (`questionActionFromByte`,
+    /// `src/ui/input/runtime.zig@v0.0.21`).
     Submit,
     /// Cancel the batch.
     Escape,
@@ -288,15 +282,7 @@ impl Act {
             Action::PasteStart => Some(Self::PasteStart),
             Action::PasteEnd => Some(Self::PasteEnd),
             Action::Tab => Some(Self::Tab),
-            // Enter, and `C-j`: upstream maps both bytes to a question's
-            // `.submit` (`questionActionFromByte`,
-            // `src/ui/input/runtime.zig:141@481104fd`), at a choice and in the
-            // field alike -- the field's own route keeps no newline
-            // (`:199-209`; `shortcuts.zig:26`, `:31-41`) -- so C-j is Enter
-            // wherever a question has the keys (QUESTION-CTRL-J). The
-            // composer's newline habit comes with it, as in fx: a C-j typed
-            // for a new line once a question is up answers it.
-            Action::Submit | Action::ControlJ => Some(Self::Submit),
+            Action::Submit => Some(Self::Submit),
             Action::Escape => Some(Self::Escape),
             Action::Cancel => Some(Self::Cancel),
             Action::Backspace => Some(Self::Backspace),
@@ -678,7 +664,7 @@ impl QuestionPanel {
 
     /// The row under the band's bottom rule while this batch is up: what the
     /// keys do, and -- for a batch of more than one -- which question this is
-    /// (`questionInteractionHint`, `input_presentation.zig:192-249`).
+    /// (`questionInteractionHint`, `input_presentation.zig@v0.0.21`).
     ///
     /// `escape_armed` is whether an Escape at a freeform draft has armed the
     /// clear, which takes the row's right side as it does under the composer
@@ -686,31 +672,42 @@ impl QuestionPanel {
     pub(crate) fn hint(&self, cols: u16, escape_armed: bool, palette: &Palette) -> String {
         let pens = Pens::of(palette);
         let budget = usize::from(cols);
-        let drafting = self.entry().is_some_and(Entry::drafting);
-        let full = if drafting {
-            FREEFORM_HINT.to_string()
+        let cells = |text: &str| usize::from(width(text));
+        let batch = self.entries.len() > 1;
+        let mut keys: Vec<String> = Vec::new();
+        if self.entry().is_some_and(Entry::drafting) {
+            keys.extend(FREEFORM_HINTS.map(String::from));
         } else {
-            choose_hint(self.entry().map_or(0, |entry| entry.options.len()))
-        };
-        let mut line = if usize::from(width(&full)) <= budget {
-            full
-        } else if drafting {
-            widest_fitting(&FREEFORM_HINTS, budget).to_string()
-        } else {
-            widest_fitting(&CHOICE_HINTS, budget).to_string()
-        };
-        // Batch progress, right-aligned, and only where it leaves two cells
-        // between itself and the keys (`input_presentation.zig:228-246`). A
-        // lone question needs no counter.
-        if self.entries.len() > 1 {
-            let counter = format!("Question {} of {}", self.current + 1, self.entries.len());
-            let used = usize::from(width(&line));
-            let counted = usize::from(width(&counter));
-            if used + counted + 2 <= budget {
-                line.push_str(&" ".repeat(budget - used - counted));
-                line.push_str(&counter);
+            keys.push(choose_hint(
+                self.entry().map_or(0, |entry| entry.options.len()),
+            ));
+            keys.extend(CHOICE_HINTS.map(String::from));
+        }
+        if !batch {
+            // There is no other question for Tab to go to.
+            for keys in &mut keys {
+                *keys = keys
+                    .replace("tab questions    ", "")
+                    .replace("tab questions · ", "");
             }
         }
+        // A batch says which question this is at the row's right end, two cells
+        // from the keys at least. The keys give up width before it does, and
+        // then it is shortened.
+        let (at, of) = (self.current + 1, self.entries.len());
+        let counted = [format!("Question {at} of {of}"), format!("{at}/{of}")]
+            .into_iter()
+            .filter(|_| batch)
+            .find_map(|counter| {
+                let room = budget.checked_sub(cells(&counter) + 2)?;
+                let keys = keys.iter().find(|keys| cells(keys) <= room)?;
+                let air = " ".repeat(budget - cells(keys) - cells(&counter));
+                Some(format!("{keys}{air}{counter}"))
+            });
+        let line = counted.unwrap_or_else(|| {
+            let variants: Vec<&str> = keys.iter().map(String::as_str).collect();
+            widest_fitting(&variants, budget).to_string()
+        });
         if !escape_armed {
             return pens.finish(&pens.run(pens.dim, &line), cols);
         }
@@ -1929,14 +1926,10 @@ mod tests {
     }
 
     #[test]
-    fn a_batch_of_twenty_counts_in_two_digits_only_where_the_row_has_room() {
-        // `questionInteractionHint` (`input_presentation.zig:198-246@481104fd`):
-        // the keys, the widest variant that fits when they do not, and the
-        // counter right-aligned only where two cells of air are left. fx's
-        // screens (`fx-p5-input-question20-*-q20-panel`, `-q20-tab10`): at 120
-        // both counters show, at 72 the short keys leave room for
-        // `Question 1 of 20` and not for `Question 10 of 20`, and at 80 the
-        // full keys fit and no counter does.
+    fn a_batch_of_twenty_is_counted_at_every_width_and_its_keys_give_way() {
+        // The count keeps its place and the keys give up width for it
+        // (`questionInteractionHint`, `input_presentation.zig@v0.0.21`); on a
+        // row too narrow for both, it is shortened.
         let mut panel = batch(20);
         let full = "1\u{2013}3 choose now    \u{2191}\u{2193} options    tab questions    \
                     enter answer    esc cancel";
@@ -1951,7 +1944,10 @@ mod tests {
                 " ".repeat(120 - full.chars().count() - 16)
             )
         );
-        assert_eq!(row(&panel, 80), full);
+        assert_eq!(
+            row(&panel, 80),
+            format!("{short}{}Question 1 of 20", " ".repeat(10))
+        );
         assert_eq!(row(&panel, 72), format!("{short}  Question 1 of 20"));
         for _ in 0..9 {
             panel.apply(Act::Tab, 120, 40);
@@ -1964,7 +1960,12 @@ mod tests {
                 " ".repeat(120 - full.chars().count() - 17)
             )
         );
-        assert_eq!(row(&panel, 72), short);
+        assert_eq!(
+            row(&panel, 60),
+            "tab questions · enter answer · esc cancel  Question 10 of 20"
+        );
+        assert_eq!(row(&panel, 40), "enter answer · esc cancel          10/20");
+        assert_eq!(row(&panel, 30), "enter answer · esc cancel");
     }
 
     #[test]
@@ -2755,14 +2756,22 @@ mod tests {
         let lone = QuestionPanel::new(one_entry("Proceed?"));
         assert_eq!(
             lone.hint_text(120, false),
-            "1–3 choose now    ↑↓ options    tab questions    enter answer    esc cancel"
+            "1–3 choose now    ↑↓ options    enter answer    esc cancel"
+        );
+        assert_eq!(
+            lone.hint_text(40, false),
+            "↑↓ options · enter answer · esc cancel"
+        );
+        let mut lone = lone;
+        lone.apply(Act::Text('3'), 120, 40);
+        assert_eq!(
+            lone.hint_text(120, false),
+            "type answer    ↑↓←→ cursor    shift+↑↓ options    enter answer    esc cancel"
         );
     }
 
     #[test]
-    fn a_narrow_hint_row_keeps_enter_and_escape_and_drops_the_count_first() {
-        // The ladder (`input_presentation.zig:186-190`): the first variant
-        // that fits, and the counter only with two cells of air beside it.
+    fn a_narrow_hint_row_keeps_enter_and_escape_and_the_count_as_long_as_it_can() {
         let panel = captured();
         assert_eq!(
             panel.hint_text(72, false),
@@ -2773,9 +2782,9 @@ mod tests {
         );
         assert_eq!(
             panel.hint_text(60, false),
-            "↑↓ options · tab questions · enter answer · esc cancel"
+            "tab questions · enter answer · esc cancel    Question 1 of 2"
         );
-        assert_eq!(panel.hint_text(30, false), "enter answer · esc cancel");
+        assert_eq!(panel.hint_text(30, false), "enter answer · esc cancel  1/2");
         assert!(width(&panel.hint_text(20, false)) <= 20);
     }
 
@@ -2796,7 +2805,7 @@ mod tests {
         );
         assert_eq!(
             panel.hint_text(80, false),
-            "↑↓ cursor · shift+↑↓ options · tab questions · enter answer · esc cancel"
+            "shift+↑↓ options · tab questions · enter answer · esc cancel     Question 1 of 2"
         );
         // A one-row answer has no row above or below, so the plain arrows
         // choose -- upstream's fallback (`input_question_runtime.zig:155-170`).
@@ -2969,22 +2978,11 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_j_is_enter_to_a_model_question_and_the_newline_keys_are_not() {
-        // `'\r', '\n' => .submit` (`questionActionFromByte`,
-        // `src/ui/input/runtime.zig:141@481104fd`): the byte C-j is, in every
-        // spelling the decoder reads as `ControlJ`. Alt-Enter and Shift-Enter
-        // are `.insert_newline`, which a question has no action for
-        // (`questionActionFromDecoded`, `:211-227`; `:155-176`).
-        assert_eq!(Act::of(Action::ControlJ), Some(Act::Submit));
+    fn only_enter_answers_a_model_question() {
         assert_eq!(Act::of(Action::Submit), Some(Act::Submit));
-        assert_eq!(Act::of(Action::InsertNewline), None);
-        // In the field it is the draft's answer, as Enter's is: no newline.
-        let mut panel = captured();
-        panel.apply(Act::Text('4'), 60, 40);
-        panel.apply(Act::Text('a'), 60, 40);
-        let act = Act::of(Action::ControlJ).expect("bound");
-        assert!(matches!(panel.apply(act, 60, 40), Answered::Redraw));
-        assert_eq!(submitted(&mut panel, &[Act::Text('1')], 60, 40)[0], "a");
+        for newline in [Action::ControlJ, Action::InsertNewline] {
+            assert_eq!(Act::of(newline), None, "{newline:?}");
+        }
     }
 
     #[test]
