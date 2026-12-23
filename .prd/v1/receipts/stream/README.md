@@ -6,7 +6,8 @@ Status: done. Measured 2026-12-23 on macOS 26.7.1 arm64, release builds, 40x120,
 | | xfx |
 |---|---|
 | Before | the 1.0 line at `c4c564e27`, where this branch starts |
-| After | this branch at `f7237ba32`. The commits after it change tests, scripts, comments and documents only |
+| After, the 49 scenarios | this branch at `f7237ba32` |
+| After, the cost and 8 of the scenarios again | this branch at `3ef799c4e`, which cuts a line of more than 16 KiB. The commits after it change tests and documents only |
 
 ## The screens
 
@@ -35,10 +36,10 @@ No pair that matched before differs now. The cause is out of the
 | `p5-transcript-submit`, `-submit-multi` | 7 | 9 | 9 | |
 | `model-busy`, `model-busy-known` | 2 | 4 | 4 | |
 | `rename-midturn` | 2 | 3 | 3 | |
-| `interrupt` | 2 | 9 | 12 | fx had not taken its second Escape in time; all 12 matched on an earlier build of this branch |
+| `interrupt` | 2 | 9 | 12 | fx had not taken its second Escape in time; 12 of 12 on the last build |
 | `p5-transcript-cancel` | 0 | 6 | 7 | The Ctrl+O page |
 | `interrupt-recovered` | 5 | 9 | 10 | The Ctrl+O page |
-| `interrupt-retry` | 3 | 7 | 8 | A snap 0.55 s into a retry: try 2 or try 3 |
+| `interrupt-retry` | 3 | 7 | 8 | Which try a snap catches; 3 of 8 on the last build, where the third try came after the 2.5 s snap |
 | `p5-lifecycle-retry` | 1 | 4 | 7 | The words of a refused request |
 | `p5-effort-fork-effort-menu` | 16 | 17 | 18 | The hint row beside a long message |
 | `notice-midstream` | 0 | 1 | 4 | The grey of a notice's version |
@@ -46,33 +47,41 @@ No pair that matched before differs now. The cause is out of the
 
 Three xfx captures of the after side (`retry-resend`, `p5-submit-preview-fresh`, `p5-transcript-md`) did not start on a
 loaded machine (`the fake gateway never listened`) and were taken again once. fx's inventory timed out in that run; the
-one of an earlier run of the same fx was used, and it counts surfaces, not pairs.
+one of an earlier run of the same fx was used, and it counts surfaces, not pairs. The 8 scenarios taken again on the
+last build are `streaming`, `interrupt`, `interrupt2`, `interrupt-retry`, `retry-resend`, `notice-midstream`, `links` and
+`p5-transcript-cancel`: the other six matched as in the table.
 
 ## The cost
 
 One answer of 20,000 tokens (131,140 bytes: headings, prose with bold and code, lists, tables, code) from a loopback
-provider, 200 tokens a second for 100 seconds. Both builds ran at the same time, at a load of about 270.
+provider, 200 tokens a second for 100 seconds. Both builds ran at the same time, at a load of 110 to 250.
 
 | | Before | After |
 |---|---:|---:|
-| First word on the screen | 39 ms | 30 ms |
-| A word of prose, sent to shown: median | 1,659 ms | 21 ms |
-| The same, 95th percentile | 1,944 ms | 81 ms |
-| The same, longest | 2,055 ms | 236 ms |
-| A cell of a table: median | 1,623 ms | 153 ms |
-| A word of a code block: median | 1,616 ms | 216 ms |
-| Last word, after the stream ended | 889 ms | 44 ms |
-| Bytes to the terminal | 369,572 | 685,645 |
-| Frames | 1,019 | 3,088 |
-| Bytes a frame | 363 | 222 |
-| CPU, all threads | 3.78 s | 4.87 s |
-| CPU a frame | 3.7 ms | 1.6 ms |
+| First word on the screen | 97 ms | 18 ms |
+| A word of prose, sent to shown: median | 1,649 ms | 12 ms |
+| The same, 95th percentile | 1,942 ms | 23 ms |
+| The same, longest | 2,023 ms | 102 ms |
+| A cell of a table: median | 1,600 ms | 126 ms |
+| A word of a code block: median | 1,601 ms | 201 ms |
+| Last word, after the stream ended | 941 ms | 17 ms |
+| Bytes to the terminal | 374,485 | 734,817 |
+| Frames | 1,110 | 3,922 |
+| Bytes a frame | 337 | 187 |
+| CPU, all threads | 3.79 s | 5.21 s |
+| CPU a frame | 3.4 ms | 1.3 ms |
+
+An earlier pair of runs at a load of 230 to 300 had 1,659 ms and 21 ms for the median, 369,572 and 685,645 bytes.
 
 The delay before was not the wait for the end of a line alone: the pacer let 400 to 5,000 bytes a second out. fx
 v0.0.21 has no such rate any more.
 
-One line with no break, 200 tokens a second: 2,300 words cost 0.82 s of CPU over 11.5 s. Past 16 KiB nothing more of
-the line is drawn until it ends, so 6,000 words cost 1.88 s over 30 s.
+One line with no break, 200 tokens a second: 2,300 words cost 0.9 s of CPU over 11.5 s. Past 16 KiB nothing more of the
+line is drawn until it ends, and 6,000 words cost 1.7 s over 30 s.
+
+A finished line is written twice: drawn on the band, then placed in the document. Leaving the drawn cells where they are
+saved 9 % of the bytes (84,133 against 92,097 on 2,400 tokens) and was taken out again: it was a second way to write a
+document row.
 
 ## How it works
 

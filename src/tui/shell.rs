@@ -39878,16 +39878,21 @@ mod tests {
         let mut shell = shell(24, 80);
         let start = Instant::now();
         let frame = super::super::pacer::REVEAL_FRAME;
-        shell.apply(UiEvent::Delta("word ".repeat(MAX_PARTIAL_BYTES / 5)));
+        let long = "word ".repeat(MAX_PARTIAL_BYTES);
+        shell.apply(UiEvent::Delta(long[..MAX_PARTIAL_BYTES].to_string()));
         shell.settle_band(start);
         let drawn = partial(&shell);
         assert!(!drawn.is_empty());
-        shell.apply(UiEvent::Delta("and more LAST".to_string()));
+        shell.apply(UiEvent::Delta(" and more LAST".to_string()));
         shell.settle_band(start + frame);
         assert_eq!(partial(&shell), drawn);
         // A screen of another size has the line too.
         shell.resize(24, 60);
-        assert!(partial(&shell).len() > drawn.len());
+        let narrow = partial(&shell);
+        assert_eq!(narrow.len(), drawn.len(), "as many as there is room for");
+        assert!(narrow
+            .iter()
+            .all(|row| row.starts_with("  word") && row.len() <= 60));
         shell.resize(24, 80);
         assert_eq!(partial(&shell), drawn);
         shell.apply(UiEvent::Delta("\n\nnext".to_string()));
@@ -39895,15 +39900,10 @@ mod tests {
         assert!(shell.document().iter().any(|row| row.contains("LAST")));
         assert_eq!(partial(&shell), ["", "  next"]);
         // And one that is past it at once takes the place of the line before.
-        shell.apply(UiEvent::Delta(format!(
-            " line\n\n{}",
-            "word ".repeat(MAX_PARTIAL_BYTES)
-        )));
+        shell.apply(UiEvent::Delta(format!(" line\n\n{long}")));
         shell.settle_band(start + frame * 3);
         assert!(shell.document().iter().any(|row| row == "  next line"));
-        let shown = partial(&shell);
-        assert!(!shown.iter().any(|row| row.contains("next")), "{shown:?}");
-        assert_eq!(shown.len(), drawn.len() + 1, "a blank row and the line");
+        assert_eq!(partial(&shell), drawn);
     }
 
     #[test]
