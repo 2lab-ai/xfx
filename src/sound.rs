@@ -138,7 +138,7 @@ pub fn save(path: &Path, level: Level) -> io::Result<()> {
 /// a path and a parser's message about a file someone else wrote.
 pub fn not_saved(changed: bool, reason: &str) -> String {
     format!(
-        "{}not saved to user settings ({})",
+        "{}not saved to global settings ({})",
         if changed {
             "active for this process but "
         } else {
@@ -224,11 +224,11 @@ mod tests {
     fn a_failed_save_says_whether_this_process_changed_anyway() {
         assert_eq!(
             not_saved(true, "Permission denied (os error 13)"),
-            "active for this process but not saved to user settings (Permission denied (os error 13))"
+            "active for this process but not saved to global settings (Permission denied (os error 13))"
         );
         assert_eq!(
             not_saved(false, "it is not valid JSON"),
-            "not saved to user settings (it is not valid JSON)"
+            "not saved to global settings (it is not valid JSON)"
         );
         // The reason is one inert line.
         assert!(!not_saved(true, "a\nb\u{1b}[2J").contains(['\n', '\u{1b}']));

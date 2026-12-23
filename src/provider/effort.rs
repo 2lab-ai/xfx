@@ -88,19 +88,18 @@ impl TurnSettings {
         }
     }
 
-    /// `/fast` (`toggleFastForModel`, `:733-751`): off when it is on; on --
-    /// and Ultra off -- when the model offers it; `None`, nothing changed,
-    /// when it does not.
-    pub fn after_fast(&self, entry: Option<&CatalogEntry>) -> Option<Self> {
-        if self.fast {
-            return Some(Self {
-                fast: false,
-                ..self.clone()
-            });
+    /// `/fast` with `on`, the switch it names or `None` for the other one
+    /// (`setFastMode`, `:941-947@v0.0.21`): turning it on -- and Ultra off --
+    /// takes a model that offers it, `None` with nothing changed otherwise;
+    /// one that is on already stays on.
+    pub fn after_fast(&self, on: Option<bool>, entry: Option<&CatalogEntry>) -> Option<Self> {
+        let on = on.unwrap_or(!self.fast);
+        if on && !self.fast && !entry.is_some_and(|entry| entry.facts.fast) {
+            return None;
         }
-        entry.filter(|entry| entry.facts.fast).map(|_| Self {
-            fast: true,
-            ultrafast: false,
+        Some(Self {
+            fast: on,
+            ultrafast: !on && self.ultrafast,
             ..self.clone()
         })
     }
@@ -328,7 +327,9 @@ mod tests {
         .unwrap();
         assert!(rows[0].facts.token_pass && !rows[0].facts.fast);
         assert_eq!(Speed::options(&rows[0]), [Speed::Normal]);
-        assert!(TurnSettings::default().after_fast(Some(&rows[0])).is_none());
+        assert!(TurnSettings::default()
+            .after_fast(None, Some(&rows[0]))
+            .is_none());
         assert!(rows[1].facts.folded && intrinsic_fast(&rows[1].id));
         assert!(!rows[2].facts.folded && !rows[5].facts.folded);
         for index in [3, 4, 6] {
@@ -378,17 +379,22 @@ mod tests {
     fn fast_and_ultra_are_exclusive_and_offered_by_the_row() {
         let mut row = entry(&[]);
         let off = TurnSettings::default();
-        assert_eq!(off.after_fast(Some(&row)), None, "no fast mode");
+        assert_eq!(off.after_fast(None, Some(&row)), None, "no fast mode");
         assert_eq!(off.after_ultrafast(true, Some(&row)), None, "no ultra mode");
         assert_eq!(off.after_ultrafast(true, None), None);
         row.facts.fast = true;
         row.facts.ultrafast = true;
         let ultra = off.after_ultrafast(true, Some(&row)).expect("offered");
         assert!(ultra.ultrafast && !ultra.fast);
-        let fast = ultra.after_fast(Some(&row)).expect("offered");
+        let fast = ultra.after_fast(None, Some(&row)).expect("offered");
         assert!(fast.fast && !fast.ultrafast, "Fast turns Ultra off");
-        let toggled = fast.after_fast(None).expect("off needs no row");
+        let toggled = fast.after_fast(None, None).expect("off needs no row");
         assert!(!toggled.fast);
+        // Named, it is where it says: on again without a row to ask, off
+        // twice, and Ultra left alone by an off.
+        assert_eq!(fast.after_fast(Some(true), None), Some(fast.clone()));
+        assert_eq!(off.after_fast(Some(true), None), None);
+        assert_eq!(ultra.after_fast(Some(false), None), Some(ultra.clone()));
         let ultra = fast.after_ultrafast(true, Some(&row)).expect("offered");
         assert!(ultra.ultrafast && !ultra.fast, "Ultra turns Fast off");
         // Off needs no row, and leaves Fast as it was.

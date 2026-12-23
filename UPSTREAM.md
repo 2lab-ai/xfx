@@ -40,8 +40,8 @@ records behavior measured against fx v0.0.16 (`481104fd`) and the earlier pins
 against them.
 
 Of what upstream added after the original pin, xfx 0.2.0 has workspace skills
-(under `.xfx/skills`) and provider switching inside a session (`/provider`,
-with `/setup` as its alias). It does not have Codex or Grok subscription OAuth,
+(under `.xfx/skills`) and provider switching inside a session (`/provider`).
+It does not have Codex or Grok subscription OAuth,
 ACP or the WASM SDK, and `docs/parity.md` records each of those as absent.
 
 The 1.0 sweep measures xfx against v0.0.21. Its [ledger](scripts/fxcap/parity-ledger.toml)

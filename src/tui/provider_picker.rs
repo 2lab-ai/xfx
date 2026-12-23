@@ -1,6 +1,6 @@
 //! The `/provider` picker: upstream's provider column, over xfx's providers.
 //!
-//! Upstream's `/provider` (alias `/setup`) is a columnar picker in the band
+//! Upstream's `/provider` is a columnar picker in the band
 //! under the composer: the provider, then for the Gateway how it signs in, the
 //! key it uses or the Vercel team (`vercel-labs/fx@c1db9191
 //! src/core/app/provider_picker_runtime.zig:1-11`). xfx has the **first column
@@ -16,7 +16,7 @@
 //!
 //! `fx-provider-40x120-open`, row for row: the composer reseeded to
 //! `/provider `, and between the two rules one row per provider **anchored
-//! under the argument** -- column 12 for `/provider `, column 9 for `/setup `
+//! under the argument** -- column 12 for `/provider `
 //! (`app_render_runtime.zig:599-628`, `input_presentation.zig:347-372`). The
 //! marked row is bold in the hint grey and every other row dim; the active
 //! provider carries ` · current` in the dim grey whatever its own brightness
@@ -31,7 +31,7 @@
 //!
 //! It is a **view of the composer**, like the completion menu: what follows
 //! the prefix is the query, typing filters live, and the caret stays in the
-//! composer. The prefix is `/provider ` or `/setup `, matched without regard
+//! composer. The prefix is `/provider `, matched without regard
 //! to case after leading blanks and kept as typed (`picker_state.zig:50-57`,
 //! `:574-581`); `/login ` is upstream's third spelling and is not one here,
 //! because `/login` is the gated command. The query is every byte after the
@@ -52,13 +52,9 @@ use crate::provider::ProviderId;
 use super::picker::{cells, edge_start};
 use super::theme::Palette;
 
-/// The canonical prefix, which a bare `/provider` or `/setup` reseeds the
+/// The prefix that opens the picker, which a bare `/provider` reseeds the
 /// composer with (`picker_state.provider_prefix`, `picker_state.zig:54`).
 pub(crate) const PROVIDER_PREFIX: &str = "/provider ";
-
-/// Every prefix that opens the picker: upstream's `provider_picker_prefixes`
-/// (`picker_state.zig:57`) less `/login `, the gated command.
-const PREFIXES: [&str; 2] = [PROVIDER_PREFIX, "/setup "];
 
 /// The most rows the column shows (`list_window.default_max_picker_rows`,
 /// `list_window.zig:3`).
@@ -103,15 +99,13 @@ struct Query<'a> {
 fn query_of(text: &str) -> Option<Query<'_>> {
     let trimmed = text.trim_start_matches([' ', '\t']);
     let lead = text.len() - trimmed.len();
-    PREFIXES.iter().find_map(|prefix| {
-        // `get` rather than a slice: a prefix-length cut can land inside a
-        // multi-byte character of something that is not a prefix at all.
-        let head = trimmed.get(..prefix.len())?;
-        head.eq_ignore_ascii_case(prefix).then(|| Query {
-            prefix: head,
-            token_start: lead + prefix.len(),
-            query: &trimmed[prefix.len()..],
-        })
+    // `get` rather than a slice: a prefix-length cut can land inside a
+    // multi-byte character of something that is not the prefix at all.
+    let head = trimmed.get(..PROVIDER_PREFIX.len())?;
+    head.eq_ignore_ascii_case(PROVIDER_PREFIX).then(|| Query {
+        prefix: head,
+        token_start: lead + PROVIDER_PREFIX.len(),
+        query: &trimmed[PROVIDER_PREFIX.len()..],
     })
 }
 
@@ -261,7 +255,7 @@ impl ProviderPicker {
     /// empty (`selectedLabel`, `provider_picker_runtime.zig:490-502`).
     ///
     /// A query that **is** a label -- `llmux`, `LLMUX`, ` llmux ` -- takes that
-    /// row whatever is marked (`exactLabel`, `:576-583`), so `/setup llmux`
+    /// row whatever is marked (`exactLabel`, `:576-583`), so `/provider llmux`
     /// and a Return commits llmux however the mark got where it is.
     pub(crate) fn chosen(&self) -> Option<ProviderId> {
         if self.rows.is_empty() {
@@ -373,14 +367,13 @@ mod tests {
     }
 
     #[test]
-    fn both_spellings_open_it_after_leading_blanks_and_in_any_case() {
+    fn it_opens_after_leading_blanks_and_in_any_case() {
         for (text, prefix, start, query) in [
             ("/provider ", "/provider ", 10, ""),
-            ("/setup ", "/setup ", 7, ""),
             ("/provider ll", "/provider ", 10, "ll"),
-            ("  \t/setup llmux", "/setup ", 10, "llmux"),
+            ("  \t/provider llmux", "/provider ", 13, "llmux"),
             ("/PROVIDER gw", "/PROVIDER ", 10, "gw"),
-            ("/Setup  ", "/Setup ", 7, " "),
+            ("/Provider  ", "/Provider ", 10, " "),
         ] {
             assert_eq!(
                 query_of(text),
@@ -396,9 +389,9 @@ mod tests {
         // Enter on it is the command that reseeds the composer.
         for text in [
             "/provider",
-            "/setup",
+            // Retired: a line that says to use `/provider`.
+            "/setup ",
             "/providers ",
-            "/setupx",
             "say /provider ",
             "/login ",
             "",
@@ -433,7 +426,7 @@ mod tests {
         // `current` follows the provider, not the mark: an llmux session
         // opens on the Gateway row with llmux annotated
         // (`fx-provider-40x120-down1`'s unmarked `vercel · current`).
-        let llmux = open("/setup ", Some(ProviderId::Llmux));
+        let llmux = open("/provider ", Some(ProviderId::Llmux));
         let pad = " ".repeat(9);
         assert_eq!(
             llmux.rows(120, 9, 6, PALETTE).drawn()[..2],
@@ -475,7 +468,11 @@ mod tests {
     fn a_query_that_names_no_provider_is_upstreams_dim_row_and_chooses_nothing() {
         // `fx-provider-40x120-arg-nomatch`, and a second word -- there is no
         // second column for it to belong to.
-        for text in ["/provider zz", "/provider llmux x", "/setup gateway extra"] {
+        for text in [
+            "/provider zz",
+            "/provider llmux x",
+            "/provider gateway extra",
+        ] {
             let mut picker = open(text, Some(ProviderId::Gateway));
             assert!(picker.rows.is_empty(), "{text:?}");
             let rows = picker.rows(120, 12, 6, PALETTE).drawn();
@@ -508,9 +505,9 @@ mod tests {
 
     #[test]
     fn a_query_that_is_a_label_takes_that_row_whatever_is_marked() {
-        let picker = open("/setup LLMUX", None);
+        let picker = open("/provider LLMUX", None);
         assert_eq!(picker.chosen(), Some(ProviderId::Llmux));
-        assert_eq!(picker.completion().as_deref(), Some("/setup llmux"));
+        assert_eq!(picker.completion().as_deref(), Some("/provider llmux"));
         let picker = open("/provider gateway ", None);
         assert_eq!(picker.chosen(), Some(ProviderId::Gateway));
     }
@@ -523,9 +520,9 @@ mod tests {
             open("/provider ll", None).completion().as_deref(),
             Some("/provider llmux")
         );
-        let mut picker = open("/setup ", None);
+        let mut picker = open("/provider ", None);
         assert!(picker.step(true));
-        assert_eq!(picker.completion().as_deref(), Some("/setup llmux"));
+        assert_eq!(picker.completion().as_deref(), Some("/provider llmux"));
         assert_eq!(
             open("  /PROVIDER g", None).completion().as_deref(),
             Some("/PROVIDER gateway")

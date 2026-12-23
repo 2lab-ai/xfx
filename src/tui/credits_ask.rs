@@ -33,6 +33,8 @@ const NO_THREAD: &str = "failed to fetch credits from gateway";
 pub(crate) struct Asks {
     done: Sender<Answer>,
     answers: Receiver<Answer>,
+    /// Whether a question is out: one at a time, as upstream's lookup is.
+    waiting: bool,
     /// The questions a set built by a test was asked, in order; such a set
     /// starts no thread, so what it answers is only what the test delivers.
     #[cfg(test)]
@@ -45,6 +47,7 @@ impl Asks {
         Self {
             done,
             answers,
+            waiting: false,
             #[cfg(test)]
             asked: None,
         }
@@ -72,11 +75,16 @@ impl Asks {
         let _ = self.done.send(answer);
     }
 
-    /// Starts asking `question`, and returns without waiting. Every start is
-    /// its own question, answered in the order the answers arrive.
+    /// Whether an answer is still to come.
+    pub(crate) fn waiting(&self) -> bool {
+        self.waiting
+    }
+
+    /// Starts asking `question`, and returns without waiting.
     ///
     /// `Err` with the answer to show when no thread could be started for it.
     pub(crate) fn start(&mut self, question: Question) -> Result<(), Answer> {
+        self.waiting = true;
         #[cfg(test)]
         if let Some(asked) = self.asked.as_mut() {
             asked.push(question);
@@ -100,7 +108,10 @@ impl Asks {
             let _ = done.send(answer);
         })
         .map(drop)
-        .map_err(|_| Answer::Failed(NO_THREAD.to_string()))
+        .map_err(|_| {
+            self.waiting = false;
+            Answer::Failed(NO_THREAD.to_string())
+        })
     }
 
     /// An answer that has arrived, made inert, or `None` when none has since
@@ -110,9 +121,11 @@ impl Asks {
     /// about to be painted: every control character but a line break becomes
     /// a space ([`super::bridge::inert`]). A line break is a field's own
     /// continuation row.
-    pub(crate) fn finished(&self) -> Option<Answer> {
+    pub(crate) fn finished(&mut self) -> Option<Answer> {
         let inert = |text: String| super::bridge::inert(&text).into_owned();
-        self.answers.try_recv().ok().map(|answer| match answer {
+        let answer = self.answers.try_recv().ok()?;
+        self.waiting = false;
+        Some(match answer {
             Answer::Failed(reason) => Answer::Failed(inert(reason)),
             Answer::Credits {
                 balance,
@@ -144,7 +157,7 @@ mod tests {
 
     #[test]
     fn an_answer_is_made_inert_on_the_way_to_the_screen() {
-        let asks = Asks::by_hand();
+        let mut asks = Asks::by_hand();
         asks.deliver(Answer::Credits {
             balance: Some("4\u{1b}[2J2".to_string()),
             used: Some("1\n2".to_string()),

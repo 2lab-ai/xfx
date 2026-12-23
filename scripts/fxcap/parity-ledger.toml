@@ -632,12 +632,36 @@ why = "Unsent text is saved with the session and is in the composer again after 
 [[cause]]
 id = "v21-plain-note"
 kind = "unit"
-owner = "unowned (V1-NOTICE moved the changed settings; these answers are left)"
+owner = "unowned (V1-NOTICE moved the changed settings and V1-SLASH the images; these answers are left)"
 scenarios = ["*"]
 snaps = ["*"]
-fx_row = ' {4}(?:no pending images|cleared pending images|That edit exceeds the .* limit and was not applied\.|Input that arrived right after the paste was ignored\.)$'
-xfx_row = '^[*»!✗] (?:images: (?:no pending images|cleared pending images)|input: )'
-why = "fx says some other answers at the right of the status line too, without a topic (`showOn`, src/core/output/status_note.zig:89@1790ba8e6). xfx writes a notice into the transcript, so every row under it stands lower."
+fx_row = ' {4}(?:That edit exceeds the .* limit and was not applied\.|Input that arrived right after the paste was ignored\.)$| {4}(?:Trace copied to clipboard|Clipboard copy failed\. Trace saved)\. Review and redact it before sharing\.$|^» Trace saved at '
+xfx_row = '^[*»!✗] input: |^» Trace copied to clipboard\. |^✗ Clipboard copy failed\. Trace saved at '
+why = "fx says two answers about the draft, and how a `/trace` went, at the right of the status line too, without a topic (`showOn`, src/core/output/status_note.zig:89@1790ba8e6; `write_trace_notice`, src/core/app/app_commands.zig:106@1790ba8e6). xfx writes a notice into the transcript, so every row under it stands lower."
+
+[[cause]]
+id = "notice-url-link"
+kind = "defect"
+owner = "unowned"
+scenarios = ["allowlist*"]
+snaps = ["*"]
+fx_row = 'https://example\.com/\*'
+xfx_row = 'https://example\.com/\*'
+xfx = ["src/tui/notice.rs:142"]
+fx = ["src/ui/render_engine/transcript_blocks.zig:3133@1790ba8e6"]
+why = "The words are the same. fx underlines an address inside a notice and links it (with the quote after it, in `/allowlist`'s answers), and xfx draws a notice's body as plain text."
+
+[[cause]]
+id = "settings-model-search"
+kind = "defect"
+owner = "unowned"
+scenarios = ["p5-page-keys-settings"]
+snaps = ["empty*"]
+fx_row = '^Settings \d+ .* models |^\s+No models found$|^  [A-Z][a-z ]+ {2,}\S'
+xfx_row = '^Settings 0 .* models |No settings found\.'
+xfx = ["src/tui/settings.rs:601"]
+fx = ["src/core/app/app_input_runtime.zig:4760@1790ba8e6"]
+why = "With the models open under the row in /settings, typing searches the models in fx and the settings in xfx, whose head still says `models` over an empty list. Seen since the scenario takes fx to the Model row."
 
 [[cause]]
 id = "v21-image-limit"
@@ -660,14 +684,14 @@ xfx_row = ' effort: '
 why = "Beside a long note fx cuts the model line where the room ends (`appendHintCut`, src/ui/footer/input_presentation.zig:861@1790ba8e6). xfx leaves out the whole segment that does not fit."
 
 [[cause]]
-id = "v21-command-words"
-kind = "unit"
-owner = "V1-SLASH"
+id = "left-out-settings"
+kind = "decision"
+owner = "proposed by V1-SLASH for leaving out of 1.0, not decided (.prd/09-v1-scope.md): `Message background`, `Rex session names` and the sound's `max`"
 scenarios = ["*"]
 snaps = ["*"]
-fx_row = '^  /(?:copy|trust) .*(?:a named target from recent replies|\.mcp\.json servers)'
-xfx_row = '^  /copy .*copy the last assistant response'
-why = "The command list says what /copy does since it changed, and /trust is about MCP servers alone. The longest entry sets the width of the popup's columns, so rows beside these move with them."
+fx_row = '^Settings \d+\b|^\s+(?:Message background|Rex session names)\s{2,}\S|^\s+Sound level\s+off  on  max$|^[*»] sound: max$|^✗ usage: /sound \[on\|off\|max\]$|^  (?:Model|Reasoning effort|Fast mode|Ultrafast mode|Permission mode|Session titles|Prompt history) {2,}\S'
+xfx_row = '^Settings \d+\b|^\s+Sound level\s+off  on$|^✗ usage: /sound \[on\|off\]$|^  (?:Model|Reasoning effort|Fast mode|Ultrafast mode|Permission mode|Session titles|Prompt history) {2,}\S'
+why = "fx's settings have two rows that xfx leaves out: one is off until somebody turns it on, and one is for a terminal of Vercel's. fx's sound has a third level with chimes, where xfx rings the terminal's bell. The count and the rows under them move with them; a moved row that also changed its value would read the same here, so look at the pair."
 
 [[cause]]
 id = "v21-skill-folders"
@@ -743,46 +767,6 @@ xfx_row = '^✓ recovered · attempt \d+$|^⚠ Provider unavailable · HTTP 50[0
 why = "fx retries the request with its try count and Esc ends the wait with Cancelled (delta-v0.0.20.md:52-53). xfx still shows an inline notice or exhausts its budget."
 
 [[cause]]
-id = "p6-retired-slash"
-kind = "unit"
-owner = "V1-SLASH"
-scenarios = ["alias", "p5-panels-slash", "p5-panels-sweep-a", "provider", "p5-effort-fork-slash-rank"]
-snaps = ["*"]
-fx_row = '^✗ command: /setup was removed; use /provider$|^✗ command: Unknown command\. Try /help\.$|^┃ /alias build(?: zig build)?$|^  ANSWER-(?:ONE|TWO)\.$'
-xfx_row = '^[*»] aliases: Aliases are not yet configurable\.$|^  /alias +show alias availability'
-why = "The alias is absent from the fx menu, a bare /alias is unknown, and /setup points to /provider. Alias forms with arguments are prompts on the pinned fx."
-
-[[cause]]
-id = "p6-settings-retired"
-kind = "unit"
-owner = "V1-SLASH"
-scenarios = ["settings", "settings-scrollback", "settings-toggle"]
-snaps = ["ss-query", "toggle", "off", "usage", "row", "row-off"]
-fx_row = '^✗ usage: /settings$|^ *No settings found[.]$|^Settings 0  '
-xfx_row = '^✗ usage: /settings \[startup-scrollback \[on\|off\]\]$|^[*»] settings: startup_scrollback: (?:on|off) \(applies on next launch\)$|^  Startup scrollback +off  on$'
-why = "fx refuses the retired setting with bare usage. The xfx menu still supports it. C5-3 owns retirement of the stored key."
-
-[[cause]]
-id = "p6-persistent-scope"
-kind = "unit"
-owner = "V1-SLASH"
-scenarios = ["allowlist", "allowlist2", "allowlist3", "p5-slash-arg-skills", "settings-toggle", "statusline", "statusline-turn"]
-snaps = ["*"]
-fx_row = '^[*»] (?:collapse tool calls|statusline): saved to global settings \(scope=global\)$|^[*»] allowlist: (?:.*\(scope=(?:workspace|global)\)|(?:workspace|global) persistent allow rules:)|^  global rules are shadowed by workspace settings$'
-xfx_row = '^[*»] (?:collapse tool calls|statusline): saved to user settings \(scope=user\)$|^[*»] allowlist: .*\(scope=(?:user|local)\)|^✗ usage: /allowlist \[view '
-why = "fx accepts workspace and global scopes in place of local and user. Keep each reply and all side effects for comparison."
-
-
-# (b) units in flight, the specific rows first.
-
-# (The launch with a profile fx v0.0.16 refuses was the cause
-# `profile-refuse-at-launch`, the whole `launch` snap of p5-panels-badsettings,
-# until PROFILE-REFUSE-AT-LAUNCH copied the refusal: xfx's TUI, line shell and
-# `ask` now exit 1 with `xfx: InvalidProfileConfiguration` before the
-# terminal is taken, and the pair is normalized-identical under
-# `tmux-dead-pane`; .prd/tui-phase5/receipts/profile-refuse-at-launch/README.md.)
-
-[[cause]]
 id = "preview-frame-before-the-turn-start"
 kind = ["unit", "nondeterminism"]
 owner = "SUBMIT-PREVIEW-EDGES"
@@ -831,33 +815,14 @@ fx_row = '^┃ use capitals$'
 xfx_row = '^\[you\] use capitals$'
 why = "An amended approval's words read back as `[you] …`; fx shows them as its prompt card `┃ …`. R1's 30d97731 ports the card; the sweep's xfx predates it."
 
-[[cause]]
-id = "C8-shell"
-kind = "unit"
-owner = "left out of 1.0 (.prd/09-v1-scope.md): /shell reload"
-scenarios = ["*"]
-snaps = ["*"]
-fx_row = '^\s+(?:❯ )?/shell\b'
-why = "fx's /shell row in /help and the popup; xfx has no /shell until C8 lands."
+# (b) units in flight, the specific rows first.
 
-[[cause]]
-id = "C7-help-entries"
-kind = "unit"
-owner = "V1-SLASH"
-scenarios = ["*"]
-snaps = ["*"]
-fx_row = '^\s+(?:❯ )?/model\s+choose what model and reasoning effort to use'
-xfx_row = '^\s+(?:❯ )?/model\s+show the model, or `/model <id>`'
-why = "xfx's /model summary is the line shell's; C7 r2 gives every registry row fx's help entry."
-
-[[cause]]
-id = "C7-help-search"
-kind = "unit"
-owner = "V1-SLASH"
-scenarios = ["help", "alias"]
-snaps = ["query-*", "help-query-*"]
-whole_snap = true
-why = "/help's search: fx matches a query against each command's help entry (helpCatalogSpecMatches), xfx against its summaries, so the lists, counts and name columns differ. C7 r2's receipt: query-name byte for byte, query-session short only of the gated /logout, query-command short only of C8's /shell."
+# (The launch with a profile fx v0.0.16 refuses was the cause
+# `profile-refuse-at-launch`, the whole `launch` snap of p5-panels-badsettings,
+# until PROFILE-REFUSE-AT-LAUNCH copied the refusal: xfx's TUI, line shell and
+# `ask` now exit 1 with `xfx: InvalidProfileConfiguration` before the
+# terminal is taken, and the pair is normalized-identical under
+# `tmux-dead-pane`; .prd/tui-phase5/receipts/profile-refuse-at-launch/README.md.)
 
 [[cause]]
 id = "K-recover"
@@ -916,29 +881,49 @@ why = "The resize answer `resize-document-repaint` names: fx clears the screen a
 # (a) awaiting a user decision: what the approved rows push.
 
 [[cause]]
-id = "menu-count"
-kind = ["decision", "unit"]
-owner = "user decision Codex/Grok sign-in (#88) for /login and /logout; user decision /feedback destination; C8 feat/tui-phase4-shell-reload 76ede613 for /shell"
+id = "trace-words"
+kind = "decision"
+owner = "xfx's own words (docs/parity.md, the `/trace` row)"
 scenarios = ["*"]
 snaps = ["*"]
-fx_row = '^(?:Commands|Results) \d+\b'
-xfx_row = '^(?:Commands|Results) \d+\b'
-why = "The menus' count: fx 36, xfx 32 -- /login, /logout, /feedback awaiting decisions, /shell C8's."
+fx_row = '^\s+(?:❯ )?/trace\s{2,}copy a private diagnostic trace as JSONL\b'
+xfx_row = '^\s+(?:❯ )?/trace\s{2,}copy a private diagnostic trace(?:\s{2,}\S|$)'
+why = "fx's `/trace` writes JSONL for its own support tools and says so. xfx's writes a report for a person to read, so its row stops before those words."
 
 [[cause]]
-id = "menu-shift"
-kind = ["decision", "unit"]
-owner = "user decision Codex/Grok sign-in (#88); user decision /feedback destination; C8 feat/tui-phase4-shell-reload 76ede613"
+id = "own-argument-words"
+kind = "decision"
+owner = "xfx offers only what it takes (docs/parity.md, the slash commands)"
+scenarios = ["p5-slash-arg-skills", "skills"]
+snaps = ["sound*", "allowlist-add-tool", "bogus"]
+fx_row = '^\s+max$|^\s+↓ 3 more$|^» usage: /skills .*\[name\|url\|path\]$'
+xfx_row = '^\s+skill$|^» usage: /skills .*\[name\|path\]$'
+why = "fx offers `max` after `/sound `, the tools `install_skill` and `subagent` after `/allowlist add tool `, and an address after `/skills`. xfx refuses each of them, so it lists none: six tools fit the rows where fx's eight end in `↓ 3 more`."
+
+[[cause]]
+id = "left-out-answers"
+kind = "decision"
+owner = "left out of 1.0 (.prd/09-v1-scope.md): /shell, /login, /logout and /feedback"
+scenarios = ["p5-panels-sweep-a"]
+snaps = ["*"]
+fx_row = '^» shell: The next command reloads your shell startup files\.|^» auth: No xfx login session found\.$|^┃ /login$'
+xfx_row = '^┃ /shell reload$|^▪ Cancelled$|^⚠ Gateway error · retrying in |^✗ command: Unknown command\. Try /help\.$'
+why = "The scenario sends commands that xfx left out. `/shell reload` has a word after a name xfx does not know, so it is a prompt, and the bare names are unknown commands. Their answers stay on the screen for the rest of the run."
+
+[[cause]]
+id = "left-out-commands"
+kind = "decision"
+owner = "left out of 1.0 (.prd/09-v1-scope.md): /launch, /close, /agents, /login, /logout, /feedback, /shell and /trust"
 scenarios = ["*"]
 snaps = ["*"]
-fx_row = '^\s+(?:❯ )?/[a-z]+\s{2,}\S'
-xfx_row = '^\s+(?:❯ )?/[a-z]+\s{2,}\S'
-why = "Command rows that only moved: a window without the four absent rows shows two others, and its name column is as wide as its widest visible name."
+fx_row = '^(?:Commands|Results) \d+\b|^\s+(?:❯ )?/[a-z]+\s{2,}\S|^\s+↓ \d+ more$'
+xfx_row = '^(?:Commands|Results) \d+\b|^\s+(?:❯ )?/[a-z]+\s{2,}\S|^\s+↓ \d+ more$'
+why = "fx v0.0.21 lists eight commands that xfx leaves out, and xfx lists `/goal`, its own. So a list has another count, the window of a list shows other rows, and its name column is as wide as its widest name in view. The rows the two share say the same, in one order: `the_commands_fx_has_too_stand_in_its_order_with_its_words_and_categories` in src/interactive.rs holds them to fx's table."
 
 [[cause]]
 id = "help-login-args"
 kind = "decision"
-owner = "user decision Codex/Grok sign-in (#88)"
+owner = "left out of 1.0 (.prd/09-v1-scope.md): sign-in"
 scenarios = ["help"]
 snaps = ["enter-args"]
 fx_row = '^┃ /login$|^\s+(?:codex|grok)$'
@@ -1126,18 +1111,6 @@ fx = ["src/builtins/commands.zig:257-260@c1db9191"]
 why = "The scenario records what fx v0.0.16 prints for `fx update --help`, `fx upgrade --help` and `fx help update` -- `update` is the alias 0.0.16 gave `upgrade` (`src/builtins/commands.zig:242@481104fd`) -- so that the deferred `upgrade` row can say it (L-U4, .prd/tui-phase5/receipts/cli-ledger/README.md, whose captures are fx's alone). xfx has no `upgrade` and refuses both names as it refuses any name it has never heard of (`error: unrecognized subcommand`, exit 1; `tests/parity.rs` `every_deferred_command_and_alias_is_refused_like_an_unknown_name`), so every snap is that refusal against fx's help."
 
 [[cause]]
-id = "sound-max"
-kind = "defect"
-owner = "unowned"
-scenarios = ["*"]
-snaps = ["*"]
-fx_row = '^\s+Sound level\s+off  on  max$|^[*»] sound: max$|^✗ usage: /sound \[on\|off\|max\]$'
-xfx_row = '^\s+Sound level\s+off  on$|^✗ usage: /sound \[on\|off\]$'
-xfx = ["src/sound.rs:37", "src/tui/settings.rs:361"]
-fx = ["src/core/config/settings_catalog.zig:280@c1db9191", "src/core/app/app_commands.zig:3984@c1db9191"]
-why = "fx's sound has a third level, `max`; xfx's (the terminal bell) has none: Sound level is `off  on`, `/sound max` a usage error (docs/parity.md:109, :116). No reason outside xfx is recorded, so it is a defect, no longer an approval."
-
-[[cause]]
 id = "approval-scroll"
 kind = "defect"
 owner = "unowned"
@@ -1219,16 +1192,6 @@ whole_snap = true
 xfx = ["src/tui/layout.rs:98"]
 fx = ["src/ui/render_engine/footer_layout.zig:50@c1db9191"]
 why = "With the whole answer delivered and the turn held open, fx leaves a blank row between the answer's last line and the activity row and xfx does not (the same in two retakes with the fixed turns file, xfx at plan de6618de); in this sweep it is mixed with the stream's timing."
-
-[[cause]]
-id = "settings-downs"
-kind = "scenario"
-owner = "scenario (fixed in this branch)"
-scenarios = ["settings-perm", "settings2"]
-snaps = ["*"]
-whole_snap = true
-fix = "one Down count for both binaries (fx's): xfx's /settings has fx's 14 rows since the speed rows landed, so `xfx: key Down` x7 and x8 mark Fast mode and Ultra mode where fx marks Permission mode and Sound level"
-why = "The per-binary Down counts predate xfx's Fast and Ultra rows: xfx's Right moved another row, so neither the notice (`! permissions: mode set to …`, `* sound: on`) nor the footer's mode follows."
 
 # No cause for where a stream stands. A snap or a keystroke at a fixed second
 # into a paced stream landed at a different chunk on each binary (`streaming`

@@ -2,6 +2,8 @@
 # that offers Fast and not Ultra (`models.json`): Fast's row has `off  on`
 # and Right is `/fast`; Ultra's is its value alone and Right does nothing.
 # fx's harness launches it with FX_SOUND=0; xfx is given the same start.
+# fx has a row more above it, `Message background`, that xfx leaves out
+# (.prd/09-v1-scope.md), so fx takes one Down more to the same setting.
 xfx: env XFX_SOUND=off
 models models.json
 seed fast-seed-opus.json
@@ -11,6 +13,7 @@ type /settings
 key Enter
 wait 1.5
 key Down Down Down Down Down Down Down
+fx: key Down
 wait 0.3
 snap fast-marked
 key Right
