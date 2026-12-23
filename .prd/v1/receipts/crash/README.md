@@ -1,6 +1,6 @@
 # A crash leaves one private file and one line that names it
 
-Status: done. Measured 2026-12-23 on macOS arm64 at `3db7b7378f14`: a release build with `fault-injection`,
+Status: done. Measured 2026-12-23 on macOS arm64 at `04395072918e`: a release build with `fault-injection`,
 stripped as a published one is, against a loopback model. The rules are the
 [crash contract](../../../08-v1.md#crash-contract).
 
@@ -17,7 +17,7 @@ the answer, the model from the environment and the workspace's path. No other bu
 | A link in the folder's place | The panic, then `… it is a symbolic link` | Nothing behind the link |
 | A full disk | The panic, then `No space left on device (os error 28)` | None, and no part of one |
 | A read-only disk | The panic, then `Read-only file system (os error 30)` | None |
-| `/quit` while a `/trace` is stuck in its write | The shell is back 0.3 s after Enter | No report with a name |
+| `/quit` while a `/trace` is stuck in its write | The shell is back 0.2 s after Enter | No report with a name |
 
 Neither record holds the prompt, the tool's output, the answer, the model, the file's name, the run's folder, the
 home folder or the user's name. `stty` is compared without `pendin`, which the tty driver flips between two commands
@@ -26,8 +26,8 @@ of a shell with no xfx in it too.
 The record of the TUI's panic, as written:
 
 ```json
-{"type":"crash","format_version":1,"version":"0.3.0 (release 2026-12-23-0043-3db7b7378f14)",
- "revision":"3db7b7378f14","platform":"macos aarch64","at":"2026-12-23T00:58:29Z","thread":"main",
+{"type":"crash","format_version":1,"version":"0.3.0 (release 2026-12-23-0133-04395072918e)",
+ "revision":"04395072918e","platform":"macos aarch64","at":"2026-12-23T01:38:05Z","thread":"main",
  "message":"left out: it was put together while xfx ran and may quote the session",
  "location":"src/tui/shell.rs:16364:13","backtrace":["install+0x475cc0","install-0x944", …]}
 ```
