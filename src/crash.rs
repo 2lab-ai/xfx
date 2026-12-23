@@ -257,6 +257,7 @@ mod tests {
         let secret = String::from("\u{d55c} the prompt");
         let numbers = [1, 2, 3];
         let past = secret.len();
+        let failed = || std::hint::black_box(Err::<(), String>(secret.clone()));
         assert_eq!(kept(|| panic!("a literal")), "a literal");
         assert_eq!(kept(|| panic!("over {secret}")), LEFT_OUT);
         assert_eq!(kept(|| std::panic::panic_any(secret.clone())), LEFT_OUT);
@@ -265,18 +266,11 @@ mod tests {
             kept(|| assert_eq!(secret, "another", "over {secret}")),
             LEFT_OUT
         );
-        assert_eq!(
-            kept(|| {
-                Err::<(), _>(secret.clone()).expect("a literal");
-            }),
-            LEFT_OUT
-        );
+        assert_eq!(kept(|| failed().expect("a literal")), LEFT_OUT);
         // Raised by the standard library itself, so this fails when its words
         // change.
         assert_eq!(
-            kept(|| {
-                Err::<(), _>(secret.clone()).unwrap();
-            }),
+            kept(|| failed().unwrap()),
             "called `Result::unwrap()` on an `Err` value"
         );
         assert_eq!(
