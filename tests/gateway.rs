@@ -2448,6 +2448,113 @@ fn a_cut_answer_is_asked_for_again_and_the_stream_says_which_text_is_gone() {
     }
 }
 
+/// A finish the provider has a word of its own for.
+fn finish_as(unified: &str, raw: &str) -> Value {
+    json!({ "type": "finish", "finishReason": { "unified": unified, "raw": raw } })
+}
+
+/// What the last message of a request says.
+fn told(request: &Value) -> String {
+    let said = conversation(request).last().expect("a message")["content"][0]["text"].clone();
+    said.as_str().expect("text").to_string()
+}
+
+#[test]
+fn a_reply_with_nothing_in_it_is_asked_for_again_and_said_beside_the_answer() {
+    let stalled = || Reply::Sse(sse_body(&[finish_as("other", "UNEXPECTED_TOOL_CALL")]));
+    let stopped = "The model stopped without a reply (provider reason: UNEXPECTED_TOOL_CALL).";
+    let asking = format!("[notice] {stopped} Asking it to continue.\n");
+    let ended = format!("{stopped} Continue with a follow-up prompt if needed.");
+    for json in [false, true] {
+        let ask = |script: Vec<Reply>| {
+            let gateway = FakeGateway::start(script);
+            let format: &[&str] = if json { &["--json"] } else { &[] };
+            let run = Sandbox::new().run(
+                &[&["ask", "--no-save"], format, &["hello"]].concat(),
+                &[
+                    ("AI_GATEWAY_API_KEY", TEST_KEY),
+                    ("XFX_GATEWAY_URL", &gateway.chat_url()),
+                ],
+            );
+            (run, gateway.requests())
+        };
+        let (run, asked) = ask(vec![stalled(), Reply::Sse(content_only(&["Here."]))]);
+        assert_eq!((run.code, &run.stderr), (Some(0), &asking));
+        assert_eq!(
+            told(&asked[1].json()),
+            "Your last reply had no text and no tool call. Continue the task: call the next tool \
+             you need, or give your final answer."
+        );
+        match json {
+            true => assert_eq!(run.events().last().unwrap()["output"], "Here."),
+            false => assert_eq!(run.stdout, "Here.\n"),
+        }
+
+        let (run, asked) = ask(vec![stalled(), stalled()]);
+        assert_eq!((run.code, asked.len()), (Some(1), 2));
+        match json {
+            true => assert_eq!(run.events().last().unwrap()["message"], *ended),
+            false => assert_eq!(run.stderr, format!("{asking}{ended}\n")),
+        }
+
+        // An ordinary stop is the model's own end, and is only said.
+        let (run, asked) = ask(vec![Reply::Sse(sse_body(&[finish_as("stop", "")]))]);
+        assert_eq!((run.code, asked.len()), (Some(0), 1));
+        assert_eq!(
+            run.stderr,
+            "[notice] The model stopped without a reply (finish reason: stop). Continue with a \
+             follow-up prompt if needed.\n"
+        );
+    }
+}
+
+#[test]
+fn a_call_the_provider_could_not_read_is_told_to_the_model_and_not_sent_again_as_it_was() {
+    let garbled = || {
+        Reply::Sse(sse_body(&[
+            json!({ "type": "tool-input-start", "id": "c1", "toolName": "read_file" }),
+            finish_as("error", "MALFORMED_FUNCTION_CALL"),
+        ]))
+    };
+    let ask = |script: Vec<Reply>| {
+        let gateway = FakeGateway::start(script);
+        let run = Sandbox::new().run(
+            &["ask", "--no-save", "hello"],
+            &[
+                ("AI_GATEWAY_API_KEY", TEST_KEY),
+                ("XFX_GATEWAY_URL", &gateway.chat_url()),
+            ],
+        );
+        (run, gateway.requests())
+    };
+    let (run, asked) = ask(vec![
+        garbled(),
+        Reply::Sse(content_only(&["In text, then."])),
+    ]);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert_eq!(run.stdout, "In text, then.\n");
+    assert_eq!(
+        run.stderr,
+        "[notice] The model's tool call could not be read (provider reason: \
+         MALFORMED_FUNCTION_CALL). Asking it to try again.\n"
+    );
+    let told = told(&asked[1].json());
+    assert!(
+        told.starts_with("Your last tool call to read_file could not be read:"),
+        "{told}"
+    );
+
+    let (run, asked) = ask((0..3).map(|_| garbled()).collect());
+    assert_eq!((run.code, asked.len()), (Some(1), 3));
+    assert!(
+        run.stderr
+            .ends_with("Continue with a follow-up prompt if needed.\n")
+            && run.stderr.contains("could not be read 3 times in a row"),
+        "{}",
+        run.stderr
+    );
+}
+
 #[test]
 fn a_reader_of_plain_text_is_told_where_the_answer_starts_over() {
     let gateway = FakeGateway::start(vec![

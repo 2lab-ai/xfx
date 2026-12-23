@@ -143,6 +143,7 @@ pub mod app;
 pub mod cli;
 pub mod clipboard;
 pub mod config;
+pub mod crash;
 pub mod credits;
 pub mod draft;
 pub mod gateway;

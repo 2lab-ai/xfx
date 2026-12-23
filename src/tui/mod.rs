@@ -87,10 +87,13 @@ pub fn run_blocking(cli: Cli) -> ExitCode {
     if let Some(refusal) = config.launch_refusal(crate::config::Launch::Interactive) {
         return fail(refusal);
     }
-    match session(&config, resume.as_ref()) {
+    let code = match session(&config, resume.as_ref()) {
         Ok(code) => code,
         Err(err) => fail(&format!("{err}")),
-    }
+    };
+    // A panic the session outlived: its line waited for the terminal.
+    crate::crash::say();
+    code
 }
 
 /// How a session that ran to its end left.

@@ -12383,6 +12383,7 @@ mod tests {
                             target: "notes.txt".into(),
                             summary: "replace `alpha` with `beta` in notes.txt".into(),
                             always_scope: "allow every future edit_file to `notes.txt`".into(),
+                            why: None,
                             diff: None,
                             subject: crate::permission::ApprovalSubject::Path("notes.txt".into()),
                         })
