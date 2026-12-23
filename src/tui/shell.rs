@@ -3220,9 +3220,7 @@ impl Shell {
                 // A first Ctrl-C that stopped work behind a menu says so where
                 // the menu's keys were (`composeVariantHintRow`).
                 if self.exit_armed && self.composer_searched() {
-                    return Some(
-                        self.painted(self.palette.statusline(), EXIT_ARMED.to_string()),
-                    );
+                    return Some(self.painted(self.palette.statusline(), EXIT_ARMED.to_string()));
                 }
                 self.painted(self.palette.dim(), self.menu_keys()?)
             }
@@ -6073,7 +6071,6 @@ impl Shell {
         false
     }
 
-
     /// Takes in a list of skills that has landed, as the loop's next tick
     /// would, for a case with no loop to tick.
     #[cfg(test)]
@@ -6375,7 +6372,6 @@ impl Shell {
         }
     }
 
-
     /// A `$word` that came in with a paste and names a skill opens the menu on
     /// it (`maybeOpenPastedSkillMenu`, `input_paste_runtime.zig:634-663`):
     /// the first such word in `range` of the draft, outside an `@` path.
@@ -6478,19 +6474,14 @@ impl Shell {
     /// change the marked setting at once (`changeSettingsMenuSelection`,
     /// `app_input_runtime.zig:2489-2514`) -- on `Model`, Right opens the list
     /// of models under it and Left does nothing; Enter opens the list on
-    /// `Model` and is spent on every other row; Escape closes the menu and
-    /// empties its search.
+    /// `Model` and is spent on every other row. What closes it is
+    /// [`Self::leave_menu`]'s, here as in every menu.
     ///
     /// **With the list open** the keys are its (`:2489-2552`;
     /// `routeSettingsMenuMove`, `input_completion_runtime.zig:440-455@481104fd`):
     /// Up, Down, `C-j`, `C-k` and a page move its mark, Left and Enter use the
-    /// marked model and close
-    /// it, Right does nothing, Tab and Shift-Tab close it with the tab change
-    /// (`cycleSettingsMenuCategory`, `app_input_runtime.zig:3014-3018`).
-    /// Escape closes the settings menu and only that
-    /// (`cancelSettingsMenu` is asked first, `:3146`), so the list is left up
-    /// as `/model`'s menu -- upstream's own screen
-    /// (`fx-settings-model-40x120-esc`).
+    /// marked model and close it, Right does nothing, and Tab and Shift-Tab
+    /// walk its provider tabs (`fx-settings-model-list-40x120-tab` v0.0.21).
     fn offer_to_settings(&mut self, event: &Input) -> bool {
         let Input::Action(action) = event else {
             return false;
@@ -6578,7 +6569,11 @@ impl Shell {
             return false;
         }
         if let Some(forward) = cycle_models {
-            if self.model_menu.as_mut().is_some_and(|list| list.cycle(forward)) {
+            if self
+                .model_menu
+                .as_mut()
+                .is_some_and(|list| list.cycle(forward))
+            {
                 self.refit();
                 self.render.request(Reason::Modal);
             }
@@ -6762,7 +6757,6 @@ impl Shell {
         self.render.request(Reason::Modal);
         true
     }
-
 
     /// The `Model` row's Enter or Right: `/model`'s menu, opened **under the
     /// row** and inside the settings menu, with nothing searched for yet --
@@ -7111,9 +7105,8 @@ impl Shell {
     /// The keys [`SessionAction::of`] names: the arrows, `C-k`/`C-j` and the
     /// page keys move the mark and **stop** at the ends (`moveVisibleItems`,
     /// `app_session_runtime.zig:538-552`),
-    /// Tab and Shift-Tab change the scope, Escape closes the picker and empties
-    /// the search, and Enter asks the runtime for the marked session. Anything
-    /// else is an edit of the search.
+    /// Tab and Shift-Tab change the scope, and Enter asks the runtime for the
+    /// marked session. Anything else is an edit of the search.
     fn offer_to_sessions(&mut self, event: &Input) -> bool {
         let Input::Action(action) = event else {
             return false;
@@ -7166,8 +7159,7 @@ impl Shell {
     /// catalog's: a letter, a Backspace or a C-u edits the search and goes on to
     /// the composer with the menu still up. Up and Down wrap; Tab and Shift-Tab
     /// change the vendor tab, and with it the menu's height, so the band is
-    /// re-solved; Enter uses the marked model and Escape closes the menu and
-    /// empties its search (`fx-model2-40x120-menu-esc`).
+    /// re-solved; Enter uses the marked model.
     fn offer_to_models(&mut self, event: &Input) -> bool {
         let Input::Action(action) = event else {
             return false;
@@ -7215,9 +7207,8 @@ impl Shell {
     /// The keys [`EffortAction::of`] names, and nothing else: Up and Down
     /// wrap, a page moves by the composer's row cap and wraps the same way,
     /// Enter applies the marked level -- the menu closed first
-    /// (`submitEffortMenuSelection`, `app_input_runtime.zig:2876-2884@481104fd`)
-    /// -- and Escape closes it. Anything else goes on to the composer, where
-    /// an edit closes it too ([`Self::amended`]).
+    /// (`submitEffortMenuSelection`, `app_input_runtime.zig:2876-2884@481104fd`).
+    /// Anything else goes on to the composer, which is its search.
     fn offer_to_effort(&mut self, event: &Input) -> bool {
         let Input::Action(action) = event else {
             return false;
@@ -7353,7 +7344,7 @@ impl Shell {
     /// at the oldest and the newest, a page moves by the composer's row cap
     /// and stops the same way, Enter forks before the selected prompt -- the
     /// menu closed first (`forkBeforeSelectedPrompt`'s `menu.* = .{}`,
-    /// `app_session_runtime.zig:2104`) -- and Escape closes it. Anything else
+    /// `app_session_runtime.zig:2104`). Anything else
     /// goes on to the composer, where an edit closes it too
     /// ([`Self::amended`]).
     fn offer_to_fork(&mut self, event: &Input) -> bool {
@@ -7669,7 +7660,6 @@ impl Shell {
         self.render.request(Reason::Modal);
         true
     }
-
 
     /// Enter, while `/model`'s menu is up (`submitModelMenuSelection`,
     /// `app_input_runtime.zig:2766-2785`).
@@ -8058,7 +8048,6 @@ impl Shell {
         }
     }
 
-
     /// The draft set aside, back in the composer in place of whatever the
     /// menu left there (`giveBack`, `src/core/input/runtime.zig` v0.0.21), and
     /// whether there was one.
@@ -8364,10 +8353,7 @@ impl Shell {
 
     /// Opens `panel` in the band in place of the composer, with every other
     /// menu that shares the slot closed and one panel at a time
-    /// (`openInfoPanel`, `app_commands.zig:528-536@481104fd`, which closes the
-    /// skills and model menus, the catalog, the settings menu and the inline
-    /// command menus -- `/effort`'s among them,
-    /// `closeInlineCommandMenusIfPresent`, `:1174-1182`). `/fork`'s menu goes
+    /// (`openInfoPanel`, `app_commands.zig:528-536@481104fd`). `/fork`'s menu goes
     /// too, and one still on its way from the runtime ([`Self::close_fork_menu`]):
     /// upstream's is closed by the edit that typed the command, and a panel
     /// opened over it would leave two surfaces in the slot. Nothing is written
@@ -17569,9 +17555,9 @@ impl Shell {
     /// a rule that ended the walk on every keystroke would make that
     /// impossible.
     fn amended(&mut self, delta: Option<Delta>) {
-        // `/effort`'s and `/fork`'s menus read nothing from the composer, so
-        // an edit closes them -- and a `/fork` on its way, before its menu
-        // opens -- and the edit stands ([`Self::dismiss_for_edit`]).
+        // `/fork`'s menu reads nothing from the composer, so an edit closes
+        // it -- and one on its way, before it opens -- and the edit stands
+        // ([`Self::dismiss_for_edit`]).
         self.dismiss_for_edit();
         // An edit went through: the next refusal is a new run, and is said.
         self.over_limit = false;
@@ -17585,9 +17571,9 @@ impl Shell {
         self.edited(delta);
     }
 
-    /// Closes the menus that read no query from the composer -- `/effort`'s,
-    /// and `/fork`'s with a `/fork` still on its way ([`Self::close_fork_menu`])
-    /// -- as the keys upstream counts as edits do, whether or not they change
+    /// Closes the menu that reads no query from the composer -- `/fork`'s, with
+    /// a `/fork` still on its way ([`Self::close_fork_menu`]) -- as the keys
+    /// upstream counts as edits do, whether or not they change
     /// the text: typing, a paste, an undo or a redo, a select-all, among
     /// others (`dismissActiveMenusForComposerEdit`,
     /// `app_input_runtime.zig:1984-1990@481104fd`, called at `:333`,
@@ -17679,11 +17665,7 @@ impl Shell {
 
     /// That text as its file keeps it ([`kept_text`]).
     fn own_draft_kept(&self) -> String {
-        match (
-            self.own_draft(),
-            self.history.set_aside(),
-            &self.lent_draft,
-        ) {
+        match (self.own_draft(), self.history.set_aside(), &self.lent_draft) {
             ((Holder::SetAside, text), Some(entry), _) => {
                 kept_text(text, &Entities::recalled(entry.entities()))
             }
@@ -17985,9 +17967,7 @@ impl Shell {
         // panel scrolls in what it is given).
         if matches!(
             slot,
-            Some(Slot::Statusline(_))
-                | Some(Slot::Info(_))
-                | Some(Slot::Workspace(_))
+            Some(Slot::Statusline(_)) | Some(Slot::Info(_)) | Some(Slot::Workspace(_))
         ) {
             return (1..=fixed)
                 .rev()
@@ -44732,7 +44712,10 @@ mod tests {
             one_burst_with_ctrl_o(&mut effort, key);
             assert_eq!(effort.effort_menu, mark, "/effort, {key:#x} moved the mark");
             assert_eq!(effort.editor.text(), "", "/effort, {key:#x}");
-            assert!(!effort.full.is_open(), "/effort, {key:#x}: the screen stayed");
+            assert!(
+                !effort.full.is_open(),
+                "/effort, {key:#x}: the screen stayed"
+            );
         }
         for (key, text) in [(0x0b, ""), (0x0a, "")] {
             let mut shell = shell(40, 120);
@@ -47303,11 +47286,7 @@ mod tests {
                 mcp_arg_row("add", 6, "add a server", false),
                 mcp_arg_row("remove", 6, "remove a server and its login", false),
                 mcp_arg_row("login", 6, "sign in to an HTTP server", false),
-                format!(
-                    "       {}\u{2193} 3 more{}",
-                    PALETTE.dim(),
-                    PALETTE.reset()
-                ),
+                format!("       {}\u{2193} 3 more{}", PALETTE.dim(), PALETTE.reset()),
             ]
         );
         assert_eq!(shell.hint(), hint, "the hint row was taken over");
@@ -47656,20 +47635,26 @@ mod tests {
         );
         shell.route_bytes(b"t\t");
         assert_eq!(shell.editor.text(), "/allowlist add tool ");
-        assert_eq!(
-            menu(&shell),
-            table(
-                22,
-                &[
-                    "read_file",
-                    "write_file",
-                    "edit_file",
-                    "glob_files",
-                    "grep_files",
-                    "skill"
-                ]
-            )
+        // Eight tools in six rows: the last says how many follow
+        // (`slashCompletionVisibleRows` v0.0.21).
+        let mut tools = table(
+            22,
+            &[
+                "read_file",
+                "write_file",
+                "edit_file",
+                "glob_files",
+                "grep_files",
+            ],
         );
+        tools.pop();
+        tools.push(format!(
+            "{}{}\u{2193} 3 more{}",
+            " ".repeat(22),
+            PALETTE.dim(),
+            PALETTE.reset()
+        ));
+        assert_eq!(menu(&shell), tools);
         shell.route_bytes(b"sk\t");
         assert_eq!(shell.editor.text(), "/allowlist add tool skill");
         assert!(menu(&shell)[0].contains("skill"));
@@ -54706,10 +54691,7 @@ mod tests {
             band[8],
             "  model                        spent   share  requests  tokens"
         );
-        assert!(
-            band[9].starts_with("  anthropic/claude-opus-5"),
-            "{band:?}"
-        );
+        assert!(band[9].starts_with("  anthropic/claude-opus-5"), "{band:?}");
         assert_eq!(
             band.last().map(String::as_str),
             Some("\u{2191}\u{2193} navigate     tab period     enter detail     ctrl+r refresh     esc close")
@@ -64898,7 +64880,11 @@ mod tests {
     /// stands in the composer's place.
     const LEFT_MENUS: [(&str, IsOpen, Option<bool>); 13] = [
         ("/help", |shell| shell.help_menu.is_some(), Some(true)),
-        ("/settings", |shell| shell.settings_menu.is_some(), Some(true)),
+        (
+            "/settings",
+            |shell| shell.settings_menu.is_some(),
+            Some(true),
+        ),
         ("/model", |shell| shell.model_menu.is_some(), Some(true)),
         ("/resume", |shell| shell.sessions.is_some(), Some(true)),
         ("/skills", |shell| shell.skills_menu.is_some(), Some(true)),

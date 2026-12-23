@@ -549,10 +549,16 @@ mod tests {
         assert!(args.step_by(2, 6));
         assert_eq!(args.chosen(), Some("/mcp list"));
         // A list that fits, and one row, have none.
-        assert_eq!(plain(args.rows(120, 7, 8, PALETTE))[7].trim(), "reject   reject a project server");
-        assert_eq!(plain(args.rows(120, 7, 1, PALETTE)), ["       list  configured servers"]);
+        assert_eq!(
+            plain(args.rows(120, 7, 8, PALETTE))[7].trim(),
+            "reject   reject a project server"
+        );
+        assert_eq!(
+            plain(args.rows(120, 7, 1, PALETTE)),
+            ["       list  configured servers"]
+        );
         // And it is cut to the cells there are.
-        assert_eq!(plain(args.rows(11, 7, 3, PALETTE))[2], "       \u{2193} 6");
+        assert_eq!(plain(args.rows(10, 7, 3, PALETTE))[2], "       \u{2193} 6");
     }
 
     #[test]

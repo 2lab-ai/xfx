@@ -395,7 +395,14 @@ impl Screen {
             return lines;
         }
         let shown = self.visible_models(visible);
-        let start = self.window_start.min(models.saturating_sub(shown));
+        // Round the mark wherever the last move or search left the window: a
+        // mark nobody sees is still what Enter opens.
+        let start = super::picker::edge_start(
+            self.window_start,
+            models,
+            self.selected,
+            u16::try_from(shown).unwrap_or(u16::MAX),
+        );
         let end = start.saturating_add(shown).min(models);
         lines.extend((start..end).map(Line::Model));
         if end < models {
@@ -505,7 +512,11 @@ impl Screen {
         let title = format!("Usage {}", self.listed().len());
         let (account, status) = (self.heading_left(), self.heading_status());
         let (account_width, status_width) = (cells(&account), cells(&status));
-        let tail = if status.is_empty() { 0 } else { 3 + status_width };
+        let tail = if status.is_empty() {
+            0
+        } else {
+            3 + status_width
+        };
         // The cells the sign-in gets beside `left` cells, `None` when the
         // status does not fit there either (`tryFitHeadingRight`).
         let fit = |left: usize| {

@@ -140,7 +140,10 @@ fn marked(screen: &Screen, visible: u16) -> String {
     let mut found = rows.iter().filter_map(|row| row.strip_prefix(&bright));
     let row = found.next().expect("a bright row").to_string();
     assert!(found.next().is_none(), "two of them");
-    row.split_whitespace().next().unwrap_or_default().to_string()
+    row.split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_string()
 }
 
 fn find(rows: &[String], needle: &str) -> Option<usize> {
@@ -461,13 +464,22 @@ fn the_heading_gives_up_the_sign_in_then_the_other_periods_then_the_status() {
     };
     let left = "Usage 5  today  7d  [month]";
     let right = "API key (AI_GATEWAY_API_KEY) \u{b7} updated just now";
-    assert_eq!(at(Status::Ready, 120), format!("{left}{}{right}", " ".repeat(46)));
+    assert_eq!(
+        at(Status::Ready, 120),
+        format!("{left}{}{right}", " ".repeat(46))
+    );
     assert_eq!(
         at(Status::Ready, 60),
         format!("{left}  API key (AI\u{2026} \u{b7} updated just now")
     );
-    assert_eq!(at(Status::Ready, 50), format!("{left}       updated just now"));
-    assert_eq!(at(Status::Ready, 40), "Usage 5  [month]        updated just now");
+    assert_eq!(
+        at(Status::Ready, 50),
+        format!("{left}       updated just now")
+    );
+    assert_eq!(
+        at(Status::Ready, 40),
+        "Usage 5  [month]        updated just now"
+    );
     assert_eq!(at(Status::Ready, 20), "Usage 5  [month]");
     assert_eq!(at(Status::Ready, 5), "Usag\u{2026}");
     // A failure is in normal weight, freshness dim.

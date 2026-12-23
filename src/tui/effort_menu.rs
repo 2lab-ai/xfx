@@ -362,11 +362,7 @@ impl EffortMenu {
     /// The widest listed level's label, in cells (`labelColumnWidth`,
     /// `:108-112`).
     fn widest_label(&self) -> usize {
-        self.levels()
-            .into_iter()
-            .map(cells)
-            .max()
-            .unwrap_or(0)
+        self.levels().into_iter().map(cells).max().unwrap_or(0)
     }
 
     /// Where everything goes in `row_budget` rows (`Layout.build`, `:24-35`).
@@ -762,7 +758,7 @@ mod tests {
         let height = menu.height(40, 0);
         let rows = menu.rows(100, height, PALETTE);
         assert_eq!(plain(&rows[0]), "Effort 0  openai/gpt-6-astra");
-        assert_eq!(plain(rows.last().expect("rows")), "  No levels found.");
+        assert_eq!(plain(rows.last().expect("rows")), "No levels found.");
         assert!(!menu.step_by(1, 3), "there is no row to move to");
         for height in 1..=height {
             for width in 1..=24 {

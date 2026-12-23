@@ -1053,20 +1053,35 @@ mod tests {
         for (text, stage, query, at) in [
             ("/model ", Stage::Model, "", 7),
             ("  /MODEL gpt", Stage::Model, "gpt", 9),
-            ("/model openai/gpt-6-astra", Stage::Model, "openai/gpt-6-astra", 7),
+            (
+                "/model openai/gpt-6-astra",
+                Stage::Model,
+                "openai/gpt-6-astra",
+                7,
+            ),
             ("/model openai/gpt-6-astra ", Stage::Effort, "", 26),
             ("/model openai/gpt-6-astra hi", Stage::Effort, "hi", 26),
             ("/model openai/gpt-6-astra high", Stage::Effort, "high", 26),
             ("/model openai/gpt-6-astra max ", Stage::Effort, "max ", 26),
             ("/model openai/gpt-6-astra high ", Stage::Speed, "", 31),
-            ("/model openai/gpt-6-astra  low \t fa", Stage::Speed, "fa", 33),
+            (
+                "/model openai/gpt-6-astra  low \t fa",
+                Stage::Speed,
+                "fa",
+                33,
+            ),
             // Levels and no speed: the last column is the levels'.
             ("/model zai/glm-5.2 low ", Stage::Effort, "low ", 19),
             // A speed and no levels: the default is its one level.
             ("/model openai/ultra-only def", Stage::Effort, "def", 25),
             ("/model openai/ultra-only default ", Stage::Speed, "", 33),
             // Nothing more to pick, or no such id: the models'.
-            ("/model fake/model-a high", Stage::Model, "fake/model-a high", 7),
+            (
+                "/model fake/model-a high",
+                Stage::Model,
+                "fake/model-a high",
+                7,
+            ),
             ("/model gpt high", Stage::Model, "gpt high", 7),
         ] {
             assert_eq!(place(text), (stage, query.to_string(), at), "{text:?}");
@@ -1149,7 +1164,10 @@ mod tests {
         }
         for (text, speed) in [
             ("/model openai/gpt-6-astra low fast", Some(Speed::Fast)),
-            ("/model openai/gpt-6-astra low ULTRAFAST", Some(Speed::Ultrafast)),
+            (
+                "/model openai/gpt-6-astra low ULTRAFAST",
+                Some(Speed::Ultrafast),
+            ),
             ("/model openai/gpt-6-astra low fa", Some(Speed::Fast)),
             ("/model openai/gpt-6-astra low slow", None),
             ("/model anthropic/claude-opus-5 low ultrafast", None),
@@ -1163,7 +1181,10 @@ mod tests {
         );
         // Moved to, a value stays marked while a row shows it.
         assert!(column.step_by(&at(levels), known, 1));
-        assert_eq!(column.chosen_effort(&at(levels), known), Some(named("xhigh")));
+        assert_eq!(
+            column.chosen_effort(&at(levels), known),
+            Some(named("xhigh"))
+        );
         assert_eq!(
             column.chosen_effort(&at("/model openai/gpt-6-astra high"), known),
             Some(named("xhigh"))
@@ -1199,10 +1220,7 @@ mod tests {
         let typed = "/model openai/gpt-6-astra default fast";
         column.settle(typed);
         assert_eq!(column.speed_effort(&at(typed)), None);
-        assert_eq!(
-            column.step_back(&at(typed), known).as_deref(),
-            Some(levels)
-        );
+        assert_eq!(column.step_back(&at(typed), known).as_deref(), Some(levels));
         assert!(column.passes_over(&at(levels)));
         // Another level in its place is the person's own; so is one moved to.
         column.speeds_after(&rows[0], &Effort::Auto, true);
@@ -1457,7 +1475,6 @@ mod tests {
         levels.iter().map(Effort::display).collect()
     }
 
-
     #[test]
     fn an_effort_line_lists_the_levels_of_the_model_in_force() {
         let rows = catalog();
@@ -1592,7 +1609,14 @@ mod tests {
             ]
         );
         assert_eq!(
-            plain(&column.rows(&read_on("/effort zz", ASTRA, known), known, 10, 120, 6, PALETTE))[0],
+            plain(&column.rows(
+                &read_on("/effort zz", ASTRA, known),
+                known,
+                10,
+                120,
+                6,
+                PALETTE
+            ))[0],
             "          no matching effort"
         );
     }

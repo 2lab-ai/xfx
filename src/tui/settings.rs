@@ -36,8 +36,8 @@
 //! `composeModelRow`, `settings_menu_presentation.zig:15-19`, `:277-310`): up to
 //! six model ids at the value column, the marked one bold, or one dim line
 //! four columns in while there is nothing to list. The arrows move its mark,
-//! Left and Enter use the marked model and close it, Tab closes it with the
-//! tab change. It is `/model`'s menu, held by the shell
+//! Left and Enter use the marked model and close it, Tab walks its provider
+//! tabs. It is `/model`'s menu, held by the shell
 //! ([`super::model_menu::ModelMenu::inline`]); this module only lays it out.
 //!
 //! # What it lists
@@ -1751,7 +1751,10 @@ mod tests {
             key_help(false, 50),
             "\u{2191}\u{2193} navigate  tab category  \u{2190}\u{2192} change  esc close"
         );
-        assert_eq!(key_help(false, 30), "tab category  \u{2190}\u{2192} change  esc");
+        assert_eq!(
+            key_help(false, 30),
+            "tab category  \u{2190}\u{2192} change  esc"
+        );
         assert_eq!(key_help(false, 5), "tab \u{2190}\u{2192} esc");
         // With the list of models open, Tab is its provider tab's.
         assert_eq!(

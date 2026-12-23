@@ -15921,8 +15921,7 @@ mod tests {
         enter(&mut shell);
         enter(&mut shell);
         frame(&mut shell, &mut band);
-        let asked =
-            super::super::mcp_menu::Screen::Confirm(super::super::mcp_menu::Choice::Remove);
+        let asked = super::super::mcp_menu::Screen::Confirm(super::super::mcp_menu::Choice::Remove);
         assert_eq!(
             shell.mcp_screen(),
             Some(asked),

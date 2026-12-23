@@ -58,7 +58,11 @@ const KEY_HELP: [&str; 5] = [
     "enter use  esc close",
     "enter esc",
 ];
-const TAB_HELP: [&str; 3] = ["tab provider     esc close", "tab provider  esc", "tab  esc"];
+const TAB_HELP: [&str; 3] = [
+    "tab provider     esc close",
+    "tab provider  esc",
+    "tab  esc",
+];
 /// Models to use and one provider: the slash menu's keys, for `/skills` too.
 pub(super) const USE_HELP: [&str; 5] = [
     "\u{2191}\u{2193} navigate     enter use     esc close",
