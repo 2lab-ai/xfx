@@ -18,7 +18,7 @@ use std::cell::RefCell;
 
 use super::ansi::{self, Styles};
 use super::block_parse as bp;
-use super::block_render;
+use super::block_render::{self, OrderedMarkers};
 use super::inline_render::{self, RenderContext};
 use super::payload::{CodeBlockPayload, FootnoteSink, MarkdownCompletions, TablePayload};
 use super::text_util as tu;
@@ -137,6 +137,16 @@ struct ActiveFootnote {
     append_body: bool,
 }
 
+/// An ordered item whose number was moved right to end under the others
+/// ([`block_render::ordered_marker_pad`]). A source line indented to
+/// `content_column` belongs to it and moves by `shift`, the padding of the
+/// item and of the ones it is nested in.
+#[derive(Clone, Copy)]
+struct OpenOrderedItem {
+    content_column: usize,
+    shift: usize,
+}
+
 /// The render context over a processor's own colours, link counter, and
 /// footnotes. A macro rather than a method so the borrow stays on those
 /// three fields and the caller can keep mutating the rest.
@@ -167,6 +177,8 @@ pub struct MarkdownProcessor {
     footnotes: Footnotes,
     active_footnote: Option<ActiveFootnote>,
     previous_line_was_blank: bool,
+    /// The innermost last.
+    open_ordered_items: Vec<OpenOrderedItem>,
     styles: Styles,
     next_link_id: u32,
 }
@@ -199,6 +211,7 @@ impl MarkdownProcessor {
             footnotes: Footnotes::default(),
             active_footnote: None,
             previous_line_was_blank: true,
+            open_ordered_items: Vec::new(),
             styles,
             next_link_id: 1,
         }
@@ -270,6 +283,7 @@ impl MarkdownProcessor {
         self.active_definition = false;
         self.active_footnote = None;
         self.previous_line_was_blank = true;
+        self.open_ordered_items.clear();
     }
 
     /// Feeds a chunk with every completed block taken over by the caller, and
@@ -377,6 +391,7 @@ impl MarkdownProcessor {
             self.code_fence = None;
         }
         self.flush_footnotes(out);
+        self.open_ordered_items.clear();
         self.active_blockquote = None;
         self.active_definition = false;
         self.active_footnote = None;
@@ -600,6 +615,8 @@ impl MarkdownProcessor {
             return;
         }
 
+        let shift = self.ordered_item_shift(line);
+
         if bp::is_horizontal_rule(line) {
             ansi::write_horizontal_rule(out);
             return;
@@ -614,7 +631,7 @@ impl MarkdownProcessor {
 
         if let Some(parsed) = bp::parse_blockquote(line) {
             let blockquote = bp::BlockquotePrefix {
-                indent: parsed.indent.len(),
+                indent: shift + parsed.indent.len(),
                 depth: parsed.depth,
             };
             self.active_blockquote =
@@ -629,7 +646,15 @@ impl MarkdownProcessor {
             return;
         }
 
-        if block_render::write_list_line(&mut cx!(self), line, line_has_lf, out) {
+        out.resize(out.len() + shift, b' ');
+        let markers = OrderedMarkers::RightAligned;
+        if block_render::write_list_line(&mut cx!(self), line, line_has_lf, markers, out) {
+            if let Some(item) = bp::parse_ordered_list(line) {
+                self.open_ordered_items.push(OpenOrderedItem {
+                    content_column: item.indent.len() + item.marker.len() + 1,
+                    shift: shift + block_render::ordered_marker_pad(item.marker),
+                });
+            }
             return;
         }
 
@@ -639,6 +664,22 @@ impl MarkdownProcessor {
             out,
             false,
         );
+    }
+
+    /// How far the ordered items `line` is nested in move it. Closes the ones
+    /// it is not indented into; a blank line closes none.
+    fn ordered_item_shift(&mut self, line: &[u8]) -> usize {
+        if tu::is_blank_markdown_line(line) {
+            return 0;
+        }
+        let indent = line.len() - tu::left_trim(line).len();
+        while let Some(item) = self.open_ordered_items.last() {
+            if indent >= item.content_column {
+                return item.shift;
+            }
+            self.open_ordered_items.pop();
+        }
+        0
     }
 
     fn finalize_pipe_block(

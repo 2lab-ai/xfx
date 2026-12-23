@@ -110,8 +110,13 @@ pub(crate) enum Continuation {
     /// text, or an indented paragraph's own indent.
     Indent(usize),
     /// A quote's: its own indent, then its rule and a space for each level,
-    /// dim, as the first row has them.
-    Quote { indent: usize, depth: usize },
+    /// dim, as the first row has them, and then blanks under the marker of a
+    /// list item in it (fx v0.0.21, `assistant_wrap.zig:2077@1790ba8e6`).
+    Quote {
+        indent: usize,
+        depth: usize,
+        list: usize,
+    },
 }
 
 impl Continuation {
@@ -119,7 +124,11 @@ impl Continuation {
     pub(crate) fn width(self) -> usize {
         match self {
             Continuation::Indent(indent) => indent,
-            Continuation::Quote { indent, depth } => indent + 2 * depth,
+            Continuation::Quote {
+                indent,
+                depth,
+                list,
+            } => indent + 2 * depth + list,
         }
     }
 
@@ -128,7 +137,11 @@ impl Continuation {
     pub(crate) fn lead(self) -> String {
         match self {
             Continuation::Indent(indent) => " ".repeat(indent),
-            Continuation::Quote { indent, depth } => {
+            Continuation::Quote {
+                indent,
+                depth,
+                list,
+            } => {
                 let mut lead = " ".repeat(indent);
                 for _ in 0..depth {
                     lead.push_str(DIM_OPEN);
@@ -136,6 +149,7 @@ impl Continuation {
                     lead.push(' ');
                     lead.push_str(DIM_CLOSE);
                 }
+                lead.push_str(&" ".repeat(list));
                 lead
             }
         }
@@ -633,12 +647,13 @@ impl<'a> Layout<'a> {
         }
     }
 
-    /// Whether a space at `col` is the one that ends the line's marker -- a
-    /// break there would leave the marker alone on its row
-    /// (`isContinuationMarkerSeparator`, `:821-828`).
+    /// Whether a space at `col` is part of the line's marker -- a break there
+    /// would leave the marker alone on its row, and the marker is no word in
+    /// front of the line's first one (fx v0.0.21, `lineTextStart`,
+    /// `assistant_wrap.zig:2082@1790ba8e6`).
     fn separates_marker(&self, col: usize) -> bool {
         self.continuation
-            .is_some_and(|continuation| col == continuation.width())
+            .is_some_and(|continuation| col <= continuation.width())
     }
 }
 
@@ -825,7 +840,11 @@ pub(crate) fn continuation_at(text: &str, line_start: usize) -> Option<Continuat
         i = end;
     }
     if depth > 0 {
-        return Some(Continuation::Quote { indent, depth });
+        return Some(Continuation::Quote {
+            indent,
+            depth,
+            list: list_indent(bytes, i).unwrap_or(0),
+        });
     }
     prose_indent(text, line_start).map(Continuation::Indent)
 }
@@ -1353,12 +1372,35 @@ mod tests {
             (
                 "\u{1b}[2m12.\u{1b}[22m \u{1b}[2m\u{2610} \u{1b}[22malpha beta gamma",
                 20,
-                "12. \u{2610} alpha\n      beta gamma",
+                "12. \u{2610} alpha beta\n      gamma",
             ),
             (
                 "  \u{1b}[38;5;252m\u{2713}\u{1b}[39m abcdefghij",
                 10,
                 "  \u{2713} abcdef\n    ghij",
+            ),
+            // fx v0.0.21: a list item in a quote, and a nested one
+            // (`assistant_wrap.zig:2886-2902@1790ba8e6`), and a number
+            // moved right to end under the others.
+            (
+                "\u{1b}[2m\u{2502} \u{1b}[22m\u{1b}[2m\u{2022} \u{1b}[22malpha beta gamma",
+                14,
+                "\u{2502} \u{2022} alpha\n\u{2502}   beta gamma",
+            ),
+            (
+                "\u{1b}[2m\u{2502} \u{1b}[22m\u{1b}[2m\u{2022} \u{1b}[22malphabetagamma",
+                7,
+                "\u{2502} \u{2022} alp\n\u{2502}   hab\n\u{2502}   eta\n\u{2502}   gam\n\u{2502}   ma",
+            ),
+            (
+                "\u{1b}[2m\u{2502} \u{1b}[22m  \u{1b}[2m\u{2022} \u{1b}[22malpha beta gamma",
+                16,
+                "\u{2502}   \u{2022} alpha\n\u{2502}     beta gamma",
+            ),
+            (
+                " \u{1b}[2m12.\u{1b}[22m alpha beta gamma delta",
+                16,
+                " 12. alpha beta\n     gamma delta",
             ),
             ("   abcdef", 3, "\nabc\ndef"),
         ];
@@ -1685,6 +1727,7 @@ mod tests {
             Opening::Continued(Some(Continuation::Quote {
                 indent: 0,
                 depth: 1,
+                list: 2,
             })),
         ];
         let mut rng = wrap::corpus::Rng(0xd1b5_4a32_d192_ed03);

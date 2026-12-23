@@ -41,6 +41,7 @@ mod unicode_display_data;
 pub use ansi::{write_horizontal_rule, Styles};
 pub use block_render::{render_code_block_payload, render_table_payload, write_table_header_cell};
 pub use display_width::{visible_width, visible_width_ignoring_ansi};
+pub(crate) use payload::TABLE_CELL_LINE_BREAK;
 pub use payload::{
     CodeBlockCompletion, CodeBlockPayload, MarkdownCompletions, TableColumnAlign, TableCompletion,
     TablePayload, TableRow, ThematicRuleCompletion,

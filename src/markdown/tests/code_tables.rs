@@ -697,7 +697,7 @@ fn nested_ordered_list_preserves_indent() {
     let mut out = Vec::new();
 
     processor.push("    1. sub-step\n", &mut out);
-    assert_eq!(text(&out), "    \x1b[2m1.\x1b[22m sub-step\n");
+    assert_eq!(text(&out), "      \x1b[2m1.\x1b[22m sub-step\n");
 }
 
 #[test]

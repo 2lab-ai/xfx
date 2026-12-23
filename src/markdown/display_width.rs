@@ -449,12 +449,16 @@ pub fn status_prefix_end(label: &[u8]) -> usize {
     }
 }
 
-/// The longest prefix within `max_width`, cut at its last space when it has
-/// one past the start.
+/// The longest prefix within `max_width`, cut in front of the last spaces that
+/// fit when they are past the start. A word that ends where the width does
+/// stays whole.
 pub fn wrap_cut_ignoring_ansi(text: &[u8], max_width: usize) -> &[u8] {
     let prefix = prefix_by_width_ignoring_ansi(text, max_width);
     if prefix.len() == text.len() {
         return prefix;
+    }
+    if text[prefix.len()] == b' ' {
+        return without_break_spaces(prefix);
     }
 
     let mut last_space = None;
@@ -471,12 +475,33 @@ pub fn wrap_cut_ignoring_ansi(text: &[u8], max_width: usize) -> &[u8] {
         }
         index += unit.byte_len;
     }
-    if let Some(space_index) = last_space {
-        if space_index > 0 {
-            return &text[..space_index];
+    match last_space {
+        Some(space) if space > 0 => without_break_spaces(&text[..space]),
+        _ => prefix,
+    }
+}
+
+/// `line` without the spaces it ends on, or as it is when it holds nothing
+/// else. A space in front of an escape is not at the end.
+fn without_break_spaces(line: &[u8]) -> &[u8] {
+    let mut kept = 0;
+    let mut index = 0;
+    while index < line.len() {
+        let space = matches!(line[index], b' ' | b'\t');
+        index = if line[index] == 0x1b {
+            ansi_sequence_end(line, index)
+        } else {
+            index + display_unit_at(line, index).byte_len
+        };
+        if !space {
+            kept = index;
         }
     }
-    prefix
+    if visible_width_ignoring_ansi(&line[..kept]) > 0 {
+        &line[..kept]
+    } else {
+        line
+    }
 }
 
 pub fn trim_break_whitespace(text: &[u8]) -> &[u8] {
