@@ -6,6 +6,7 @@
 //! assistant text arrives in order, exactly one terminal event is written, and
 //! exactly one conclusion is journaled.
 
+pub(crate) mod call;
 pub mod compact;
 pub mod compaction_trace;
 pub(crate) mod instructions;

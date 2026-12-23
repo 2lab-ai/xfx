@@ -5075,6 +5075,7 @@ fn calls_step(calls: Vec<ToolCall>) -> Completion {
         wire: Wire::VercelGateway,
         billing: None,
         service_tier: None,
+        served: None,
     }
 }
 
@@ -5089,6 +5090,7 @@ fn answer_step(text: &str) -> Completion {
         wire: Wire::VercelGateway,
         billing: None,
         service_tier: None,
+        served: None,
     }
 }
 

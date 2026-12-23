@@ -1987,6 +1987,8 @@ enum Trailed {
     /// What the user said at an approval, as its card ([`Mark::Amendment`]).
     Card(String),
     Notice(notice::Notice),
+    /// A question batch that came back with no answers ([`Mark::Asked`]).
+    Asked,
 }
 
 /// Queues one whole line onto `transcript`, on rows of its own -- the
@@ -2314,7 +2316,19 @@ enum Mark {
     Block(Vec<(String, DocumentRow)>, Mode),
     /// A question batch that was answered, one block as well, laid out at the
     /// screen it lands on ([`question::resolution_rows`]).
-    Answered(Vec<SavedAnswer>),
+    /// `id` is the call's when a resumed session replays it.
+    Answered {
+        id: Option<String>,
+        answers: Vec<SavedAnswer>,
+    },
+    /// A question batch that came back with anything else: the call's own
+    /// line ([`question::asked_row`]).
+    Asked { id: String },
+    /// A notice for the full transcript alone.
+    FullDetail(notice::Notice),
+    /// A request to a model settled: the full transcript's alone too
+    /// ([`FullTranscript::hold`]).
+    Called(Box<crate::session::ModelCall>),
     /// Where the answer of one request begins, was cut or starts over.
     Answer(Edge),
     /// The end of the answer's line, and nothing else. What a turn that ended
@@ -4019,6 +4033,7 @@ impl Shell {
                 crate::tools::ADVERTISED_TOOLS
             },
             &self.work.mcp().views(),
+            crate::agent::instructions::base(self.bash_only).len(),
         ));
     }
 
@@ -4263,14 +4278,6 @@ impl Shell {
             self.settings = settings;
             self.fast_bound = self.fast_bound && replay.keeps_fast_binding;
         }
-        // Upstream's projection starts stamped with the moment of the resume
-        // (`beginResumeProjection`, `main.zig:1366-1372`) and keeps whatever
-        // stamp it was last given (`ResumeProjection.setCreatedAtMs`,
-        // `resume_projection.zig:76-78`): the notice and any turn before the
-        // first one with a summary carry the resume, and a turn with no
-        // summary carries the one before's conclusion.
-        let mut stamp = self.full.now();
-        self.full.stamp_with(Some(stamp));
         let mut title = replay.title;
         if matches!(opened, Reopened::Resumed) {
             self.resumed(title.take());
@@ -4283,7 +4290,7 @@ impl Shell {
             ));
         }
         for turn in replay.turns {
-            stamp = self.replay_turn(turn, stamp);
+            self.replay_turn(turn);
         }
         self.files.finished_replay();
         self.full.stamp_with(None);
@@ -4332,30 +4339,12 @@ impl Shell {
     /// amendment row, the conclusion.
     ///
     /// The full transcript is filled by the same writes, and given what the
-    /// screen never shows -- each call's arguments and whole result -- before
-    /// them, to wait for their rows ([`full_transcript::details_of`]). Its
-    /// entries carry the log's times, as upstream's replay stamps them
-    /// (`replayHistoryToSinkIncremental`'s `setCreatedAtMs`,
-    /// `app_session_runtime.zig:4753-4810`, which the TUI's resume sink passes
-    /// on -- `DetachedHistorySink`, `:4272-4274`, into `ResumeProjection`,
-    /// `resume_projection.zig:76-78` -- rather than the no-op of the sink it
-    /// does not take, `:3972`). A turn with a summary -- one that concluded:
-    /// upstream gives one to its finished turns only (`setHistoryTurnSummary`,
-    /// `orchestrator.zig:9267`, `:12313`, `finalization.zig:194`, each an
-    /// `.assistant` turn) and sets the stamp only for them (`:4764-4772`) --
-    /// carries its start on the card and what it did on the way, and its
-    /// conclusion on the answer after its last call and the summary. Any other
-    /// carries `carried`, the stamp the replay had reached, throughout. Every
-    /// call's entry carries the turn's conclusion: upstream's header prefers
-    /// the call's persisted result's time (`full_transcript_screen.zig:
-    /// 5801-5814`, set `transcript/runtime.zig:5826`), and that is the moment
-    /// the turn was committed, when its results are built
-    /// (`PersistedToolResult.created_at_ms`, `execution_memory.zig:52`, from
-    /// `buildNormalExecutionMemory` `:421` at `orchestrator.zig:9260`; an
-    /// interrupted turn's at its own commit, `runtime/interruption.zig`) --
-    /// `fx-read-failures-40x120-ctrl-o`, every call at the Usage's instant.
-    /// Answers the stamp the next turn is to carry.
-    fn replay_turn(&mut self, turn: HydratedTurn, carried: i64) -> i64 {
+    /// screen never shows -- each call's arguments and whole result, and the
+    /// requests -- of the times the log has: a call when its result was
+    /// written ([`full_transcript::details_of`]), the card when it was sent,
+    /// and what ends the turn when it ended (`replayHistoryToSinkIncremental`'s
+    /// `setCreatedAtMs`, `app_session_runtime.zig`, `vercel-labs/fx` v0.0.21).
+    fn replay_turn(&mut self, turn: HydratedTurn) {
         for (call_id, detail) in turn.details {
             // Made inert here as the channel would have: a launch's replay is
             // handed over without crossing it.
@@ -4364,22 +4353,13 @@ impl Shell {
                 detail: detail.made_inert(),
             });
         }
-        let summarized = matches!(turn.ending, Ending::Concluded { .. });
-        let (started, concluded) = if summarized {
-            (
-                turn.started_at_ms,
-                turn.concluded_at_ms.unwrap_or(turn.started_at_ms),
-            )
-        } else {
-            (carried, carried)
-        };
-        let committed = turn.concluded_at_ms.unwrap_or(concluded);
-        self.full.stamp_with(Some(started));
+        let concluded = turn.concluded_at_ms.unwrap_or(turn.started_at_ms);
+        self.full.stamp_with(Some(turn.started_at_ms));
         self.full.replay(true);
         let concluding = turn
             .steps
             .iter()
-            .rposition(|step| !matches!(step, HydratedStep::Text(_)))
+            .rposition(|step| !matches!(step, HydratedStep::Text(_) | HydratedStep::Called(_)))
             .map_or(0, |last| last + 1);
         // A stop that ended a call is said under that call's group, once.
         let stop_said = turn.steps.iter().any(|step| {
@@ -4403,13 +4383,11 @@ impl Shell {
                 }
                 HydratedStep::ToolStart { id, shown } => {
                     self.files.edit_started(&id, &shown);
-                    self.full.stamp_call(Some(committed));
                     let last = last_call.as_ref() == Some(&id);
                     self.run_mark(Mark::ToolStart { id, shown });
                     if last {
                         self.group.ends_its_turn();
                     }
-                    self.full.stamp_call(None);
                 }
                 HydratedStep::ToolResult {
                     id,
@@ -4432,15 +4410,16 @@ impl Shell {
                 // An answered batch: the record the panel left when it was
                 // answered ([`Self::answer`]), composed at this width, as
                 // upstream's replay composes it (`main.zig:2335-2346`).
-                HydratedStep::Answered(answers) => self.run_mark(Mark::Answered(answers)),
+                HydratedStep::Answered { id, answers } => {
+                    let id = Some(id);
+                    self.run_mark(Mark::Answered { id, answers });
+                }
                 // Any other batch: upstream's completed row for the call, on
                 // its own -- a block, so the group above it closes first, as
                 // upstream's projection ends a run of calls at an ask
                 // (`tool_group_projection.zig:1356-1359`, `:1372`).
-                HydratedStep::Asked => self.run_mark(Mark::Block(
-                    vec![(question::asked_row(&self.palette), DocumentRow::Plain)],
-                    self.palette.mode,
-                )),
+                HydratedStep::Asked { id } => self.run_mark(Mark::Asked { id }),
+                HydratedStep::Called(call) => self.run_mark(Mark::Called(call)),
                 // The card the live session wrote when it was delivered
                 // (`UiEvent::ToolFeedback` below), in the place the log keeps.
                 HydratedStep::Feedback(text) => self.run_mark(Mark::Amendment(text)),
@@ -4491,7 +4470,6 @@ impl Shell {
             }
         }
         self.full.replay(false);
-        concluded
     }
 
     /// Ends the transcript's current line, leaving it in the document.
@@ -4966,12 +4944,12 @@ impl Shell {
             }
             UiEvent::ToolResult {
                 call_id,
+                tool,
                 ok,
                 detail,
                 outcome,
                 changes,
                 file,
-                ..
             } => {
                 // The row goes on saying `Running` until the model reasons,
                 // writes or stops: that it has the turn again is no news.
@@ -4986,6 +4964,15 @@ impl Shell {
                     reason: Some(detail).filter(|reason| !reason.is_empty()),
                     file,
                 };
+                // A question nobody was asked: its own line, as a resume has
+                // it. One that was answered left the answers, and one the
+                // person stopped says so with the turn.
+                let asked = tool == crate::tools::question::ASK_USER_QUESTION.name();
+                if asked && !ok && outcome != CallOutcome::Cancelled {
+                    self.mark(Mark::Asked {
+                        id: call_id.clone(),
+                    });
+                }
                 self.mark_tool(Mark::ToolResult {
                     id: call_id,
                     finished,
@@ -5014,10 +5001,12 @@ impl Shell {
                 }
                 self.announce(notice);
             }
-            // The full transcript's alone, and taken above
-            // ([`Self::full_transcript_sees`]): nothing of it is written into
-            // the document.
-            UiEvent::ToolDetail { .. } | UiEvent::FullDetail(_) => {}
+            // The full transcript's alone: a call's detail was taken above
+            // ([`Self::full_transcript_sees`]), and the rest stands where the
+            // stream has got to.
+            UiEvent::ToolDetail { .. } => {}
+            UiEvent::FullDetail(notice) => self.mark(Mark::FullDetail(notice)),
+            UiEvent::Called(call) => self.mark(Mark::Called(Box::new(call))),
             // The switch is **done** by the time this arrives: the file is
             // written, the configuration has been re-read from it, and the
             // runtime has swapped. So every field here is adopted rather than
@@ -5739,10 +5728,8 @@ impl Shell {
             return screen.painted(cols, rows, &self.palette);
         }
         if self.full.is_open() {
-            // The hint row the band would paint, as upstream's screen keeps
-            // its statusline under the footer (`paint_plan.zig:1034-1045`).
-            let status = self.painted(self.palette.statusline(), self.hint_row());
-            return self.full.rows(cols, rows, self.palette, &status);
+            let note = self.status_note.as_ref();
+            return self.full.rows(cols, rows, self.palette, note);
         }
         Vec::new()
     }
@@ -5935,8 +5922,15 @@ impl Shell {
                 // With each row's kind, for a theme report's recolouring.
                 self.full.block(rows, *drawn_in);
             }
-            Mark::ToolWritten { .. } | Mark::ToolsUnwritten => {}
-            Mark::Answered(answers) => self.full.answered(answers),
+            Mark::ToolWritten { id, shown } => self.full.tool_written(id, shown),
+            Mark::ToolsUnwritten => self.full.tools_unwritten(),
+            Mark::Answered { id, answers } => self.full.answered(id.as_deref(), answers),
+            Mark::Asked { id } => self.full.asked(id),
+            Mark::FullDetail(notice) => self.full.full_detail(notice.clone()),
+            Mark::Called(call) if self.markdown.is_holding() => {
+                self.full.hold((**call).clone());
+            }
+            Mark::Called(call) => self.full.called((**call).clone()),
             Mark::ToolStart { id, shown } => self.full.tool_started(id, shown),
             Mark::ToolResult { id, finished } => self.full.tool_finished(id, finished),
             Mark::TurnOver => self.full.turn_over(),
@@ -10940,7 +10934,10 @@ impl Shell {
                 // including asking a second batch straight away. The order
                 // [`Self::decide`] uses, for the same reason.
                 self.ask = None;
-                self.mark(Mark::Answered(record));
+                self.mark(Mark::Answered {
+                    id: None,
+                    answers: record,
+                });
                 self.work
                     .control(TurnControl::QuestionAnswer { id, answers });
                 self.settled_question();
@@ -10992,10 +10989,8 @@ impl Shell {
                 let last = self.half == Half::Last;
                 self.half = Half::Unwritten;
                 let said = format!("{}\n", crate::output::RESTARTED);
-                // The record holds the half, which seldom ends its line.
-                self.full
-                    .presented(&markdown::Event::Text(format!("\n\n{said}\n")));
                 if last {
+                    self.full.take_back();
                     // The whole answer stands in the place of the half and
                     // needs no word -- unless the half could not be taken
                     // away, which only the write itself knows.
@@ -11003,6 +10998,9 @@ impl Shell {
                         .queue_take_back(crate::output::RESTARTED.to_string());
                     self.owed();
                 } else {
+                    // The record holds the half, which seldom ends its line.
+                    self.full
+                        .presented(&markdown::Event::Text(format!("\n\n{said}\n")));
                     self.write_prose(&said);
                     self.close_prose();
                 }
@@ -11280,11 +11278,14 @@ impl Shell {
         // ends only the rows already written: the line the presenter is still
         // holding goes on under it ([`Self::write_notice`]). Operational text
         // ends nothing: it is the answer's prose.
-        if !matches!(mark, Mark::Notice(_) | Mark::Operational(_)) {
-            if matches!(mark, Mark::Answer(Edge::Cut)) {
-                self.freeze_answer();
+        match mark {
+            Mark::Notice(_) | Mark::Operational(_) | Mark::FullDetail(_) | Mark::Called(_) => {}
+            _ => {
+                if matches!(mark, Mark::Answer(Edge::Cut)) {
+                    self.freeze_answer();
+                }
+                self.close_answer();
             }
-            self.close_answer();
         }
         // After the answer's close, which is the document's order: what the
         // presenter was holding is written -- and recorded
@@ -11324,11 +11325,23 @@ impl Shell {
             }
             Mark::Notice(notice) => self.write_notice(&notice),
             Mark::Block(rows, _) => self.write_block(&rows),
-            Mark::Answered(answers) => {
+            Mark::Answered { answers, .. } => {
                 let cols = self.geometry.cols;
                 let rows = question::resolution_rows(&answers, cols, &self.palette);
                 self.write_block(&rows);
             }
+            // Under a group that is still open: the model may have written
+            // more of its calls, and their rows are above this one.
+            Mark::Asked { .. } => {
+                if self.group.drawn() {
+                    self.trail_group(Trailed::Asked);
+                } else {
+                    let row = question::asked_row(&self.palette);
+                    self.write_block(&[(row, DocumentRow::Plain)]);
+                }
+            }
+            // Written nowhere in the document.
+            Mark::FullDetail(_) | Mark::Called(_) => {}
             Mark::Answer(edge) => self.answer_edge(edge),
             Mark::EndOfLine => self.finish_document_line(),
             Mark::ToolWritten { id, shown } => {
@@ -11605,6 +11618,15 @@ impl Shell {
                 Trailed::Card(text) => queue_card(&mut scratch, text),
                 Trailed::Notice(notice) => {
                     queue_notice(&mut scratch, notice);
+                }
+                Trailed::Asked => {
+                    scratch.queue_gutter(Gutter::None);
+                    if !scratch.ends_blank() {
+                        scratch.queue_end_line();
+                    }
+                    scratch.queue_push(&question::asked_row(&self.palette), Role::Plain);
+                    scratch.queue_end_line();
+                    scratch.queue_end_line();
                 }
             }
         }
@@ -15574,6 +15596,7 @@ impl Shell {
             self.present(event);
         }
         self.markdown.reset();
+        self.full.answer_over();
     }
 
     /// `/goal`, and whether it was taken: one that was refused has said why,
@@ -17676,6 +17699,7 @@ impl Shell {
             | UiEvent::ToolResult { .. }
             | UiEvent::ToolDetail { .. }
             | UiEvent::FullDetail(_)
+            | UiEvent::Called(_)
             | UiEvent::ToolFeedback { .. }
             | UiEvent::Notice(_)
             | UiEvent::Retrying { .. }
@@ -31457,10 +31481,19 @@ mod tests {
         // The runtime gives the turn's place back once it is over.
         shell.work.give_back();
         shell.route_bytes(b"/notacommand\r");
-        shell.apply(UiEvent::FullDetail(notice::Notice::warning(
-            "network",
-            "provider: gateway \u{b7} model: fake/model-a \u{b7} 9ms\nfailed: unauthorized",
-        )));
+        shell.apply(UiEvent::Called(crate::session::ModelCall {
+            at_ms: 1,
+            elapsed_ms: 9,
+            provider: "gateway".to_string(),
+            model: "fake/model-a".to_string(),
+            end: crate::session::CallEnd::Failed {
+                failure: "unauthorized".to_string(),
+                detail: None,
+                retry_after_s: None,
+                resent: None,
+            },
+            ..Default::default()
+        }));
         let _ = shell.document();
 
         shell.route_bytes(b"/trace\r");
@@ -32660,8 +32693,9 @@ mod tests {
         shell.route_bytes(b"\x0f");
         let screen = full_screen(&shell);
         assert!(
-            screen.iter().any(|row| row
-                == "» config: user: invalid_value; key=permission; `sure` is not a permission action; use allow, ask or deny"),
+            screen.iter().any(|row| row.ends_with(
+                " \u{b7} config: user: invalid_value; key=permission; `sure` is not a permission action; use allow, ask or deny"
+            )),
             "{screen:#?}"
         );
         // In full access it says that it goes on without the table rather than
@@ -35374,7 +35408,11 @@ mod tests {
     /// replay the runtime builds from it ([`Hydration::of`]) -- the whole
     /// path a resume takes but the file.
     fn logged(turns: Vec<crate::session::HistoryTurn>) -> Hydration {
-        let state = crate::session::DurableState {
+        Hydration::of(&logged_state(turns), None)
+    }
+
+    fn logged_state(turns: Vec<crate::session::HistoryTurn>) -> crate::session::DurableState {
+        crate::session::DurableState {
             id: "s".to_string(),
             created_at_ms: 0,
             updated_at_ms: 0,
@@ -35396,8 +35434,7 @@ mod tests {
             context_used: None,
             calibration: None,
             turn_settings: None,
-        };
-        Hydration::of(&state, None)
+        }
     }
 
     fn logged_turn(
@@ -35549,7 +35586,7 @@ mod tests {
             .iter()
             .position(|row| row == "\u{2503} use capitals")
             .unwrap_or_else(|| panic!("no card in the full transcript: {full:#?}"));
-        assert!(full[card - 1].ends_with("\u{b7} Prompt"), "{full:#?}");
+        assert!(full_transcript::is_dated(&full[card + 1]), "{full:#?}");
     }
 
     #[test]
@@ -35612,11 +35649,9 @@ mod tests {
         // 2026-10-02 00:00:00 UTC, and two seconds later.
         turn.started_at_ms = 1_790_899_200_000;
         turn.concluded_at_ms = Some(1_790_899_202_000);
-        turn.details = full_transcript::details_of(&steps);
-        // Turns with no summary, before it and after it: upstream sets no
-        // stamp for them (`app_session_runtime.zig:4780-4783`), so they carry
-        // the one the replay had reached -- the resume's, then this turn's
-        // conclusion -- whatever the log says of their own times.
+        turn.details = full_transcript::details_of(&steps, &[1_790_899_200_500, 1_790_899_201_000]);
+        // Turns that did not conclude, before it and after it: each prompt has
+        // the time it was sent (`promptTime`, `app_session_runtime.zig@v0.0.21`).
         let stopped = |user: &str, started_at_ms: i64| {
             let mut turn = saved(user, Vec::new(), 0, None);
             turn.ending = Ending::Cancelled;
@@ -35638,33 +35673,39 @@ mod tests {
         );
         shell.route_bytes(b"\x0f");
         let screen = full_screen(&shell);
-        let headers: Vec<&str> = screen
+        let at = screen
             .iter()
-            .filter(|row| row.contains(" UTC \u{b7} "))
-            .map(String::as_str)
-            .collect();
-        let resumed_at = headers[0]
-            .strip_suffix(" Notice")
-            .expect("the resume notice first");
-        assert_eq!(headers[1], format!("{resumed_at} Prompt"), "{screen:#?}");
+            .position(|row| row == "\u{2503} before")
+            .expect("the first prompt");
+        assert!(screen[at - 2].ends_with("session resumed: look"));
         assert_eq!(
-            headers[2..],
+            &screen[at..at + 17],
             [
-                "  2026-10-02 00:00:00.000 UTC \u{b7} Prompt",
-                "  2026-10-02 00:00:00.000 UTC \u{b7} Response",
-                // At the turn's commit, as upstream's results are stamped.
-                "  2026-10-02 00:00:02.000 UTC \u{b7} Tool",
-                "  2026-10-02 00:00:02.000 UTC \u{b7} Response",
-                "  2026-10-02 00:00:02.000 UTC \u{b7} Usage",
-                "  2026-10-02 00:00:02.000 UTC \u{b7} Prompt",
+                "\u{2503} before",
+                "  Oct 1 23:58:20",
+                "",
+                "\u{25aa} Cancelled \u{b7} What can xfx do differently?",
+                "",
+                "\u{2503} look",
+                "  Oct 2 00:00:00",
+                "",
+                "  Looking.",
+                "",
+                "\u{25cf} Read notes.txt",
+                // The moment its result was written, and what the read
+                // returned, which the document never showed -- spelled as a
+                // live turn's would be at the channel.
+                "    00:00:01",
+                "    1    ONLY-IN-THE-LOG\\x1b[2J",
+                "",
+                "  Done.",
+                "",
+                "  Turn \u{b7} 00:00:02 \u{b7} 2s (\u{2191}1 \u{2193}40)",
             ],
             "{screen:#?}"
         );
-        // What the read returned, which the document never showed -- spelled
-        // as fx spells a result (`TerminalSafeIndentedWriter`), as a live
-        // turn's would be at the channel.
         assert!(
-            screen.contains(&"\u{2502}  1    ONLY-IN-THE-LOG\\x1b[2J".to_string()),
+            screen.contains(&"  Oct 2 00:01:40".to_string()),
             "{screen:#?}"
         );
         assert!(
@@ -36474,10 +36515,7 @@ mod tests {
         let rows = uncoloured_rows(&resumed.screen_rows());
         let heading = format!("\u{25cf} Ran {}\\u{{202e}}z", "a".repeat(116));
         assert!(rows.contains(&heading), "{rows:#?}");
-        assert!(
-            rows.iter().any(|row| row == "\u{2502}  cwd: a\\"),
-            "{rows:#?}"
-        );
+        assert!(rows.iter().any(|row| row == "    cwd: a\\"), "{rows:#?}");
     }
 
     #[test]
@@ -52583,13 +52621,12 @@ mod tests {
 
     #[test]
     fn the_full_transcript_keeps_a_notice_mid_answer_as_an_entry_before_the_line_it_interrupted() {
-        // `fx-fulltranscript-notice-40x120-full-top`: Response `Opening line…`,
-        // the refusal, the version, and **one** Response holding the whole
+        // `fx-fulltranscript-notice-40x120-full-top`: `Opening line…`,
+        // the refusal, the version, and **one** answer holding the whole
         // paragraph and the closing line -- upstream's presenter keeps the
         // line it is in and its notice is an entry beside it
         // (`store.zig:1343-1390`). Recorded from the raw text, the record
-        // cut the paragraph at each notice: `…word110 word` | Error |
-        // `111 … ` | Notice | `…`.
+        // cut the paragraph at each notice.
         let mut shell = shell(40, 120);
         let start = Instant::now();
         let words: Vec<String> = (10..=19)
@@ -52620,21 +52657,24 @@ mod tests {
         shell.route_bytes(b"\x0f");
 
         let screen = full_screen(&shell);
-        let kinds: Vec<&str> = screen
+        let first = screen
             .iter()
-            .filter_map(|row| row.split_once(" UTC \u{b7} ").map(|(_, kind)| kind))
-            .collect();
-        assert_eq!(
-            kinds,
-            ["Response", "Error", "Notice", "Response"],
+            .position(|row| row == "  Opening line of the answer.")
+            .expect("the first line");
+        assert_eq!(screen[first + 1], "");
+        assert!(
+            screen[first + 2].starts_with("  Error \u{b7} ")
+                && screen[first + 2].contains("Unknown command"),
             "{screen:#?}"
         );
-        let second = screen
-            .iter()
-            .rposition(|row| row.ends_with(" UTC \u{b7} Response"))
-            .expect("the second response");
+        assert_eq!(screen[first + 3], "");
+        assert!(
+            screen[first + 4].contains(&crate::build_info().version()),
+            "{screen:#?}"
+        );
+        assert_eq!(screen[first + 5], "");
         assert_eq!(
-            screen[second + 1..second + 7],
+            screen[first + 6..first + 12],
             // Each wrapped row with the space it broke on hung past it, as
             // the document's rows are.
             [
@@ -52647,12 +52687,6 @@ mod tests {
             ],
             "{screen:#?}"
         );
-        let first = screen
-            .iter()
-            .position(|row| row.ends_with(" UTC \u{b7} Response"))
-            .expect("the first response");
-        assert_eq!(screen[first + 1], "  Opening line of the answer.");
-        assert_eq!(screen[first + 2], "");
     }
 
     #[test]
@@ -52668,34 +52702,38 @@ mod tests {
         let screen = full_screen(&shell);
         let at = screen
             .iter()
-            .position(|row| row.starts_with("» session: "))
+            .position(|row| row.contains(" \u{b7} session: "))
             .expect("the session record");
         assert!(
-            screen[at - 1].ends_with(" UTC \u{b7} Notice"),
+            screen[at].ends_with(&format!(
+                " \u{b7} session: provider: {} \u{b7} model: {} \u{b7} effort: auto",
+                shell.provider.label(),
+                shell.model
+            )),
+            "{screen:#?}"
+        );
+        let base = crate::agent::instructions::base(shell.bash_only).len();
+        assert_eq!(screen[at + 1], format!("    system prompt: {base} bytes"));
+        // Wrapped at the screen's width, four columns in.
+        assert!(
+            screen[at + 2..at + 4]
+                .iter()
+                .all(|row| row.starts_with("    ")),
             "{screen:#?}"
         );
         assert_eq!(
-            screen[at],
+            format!("{} {}", screen[at + 2].trim(), screen[at + 3].trim()),
             format!(
-                "» session: provider: {} \u{b7} model: {} \u{b7} effort: auto",
-                shell.provider.label(),
-                shell.model
+                "tools the model can use: {} ({}, +{} more)",
+                crate::tools::ADVERTISED_TOOLS.len(),
+                crate::tools::ADVERTISED_TOOLS[..8].join(", "),
+                crate::tools::ADVERTISED_TOOLS.len() - 8
             )
         );
-        // Wrapped at the screen's width, two columns in, as upstream's
-        // `+7` / `more)` is at 120 columns -- here at the comma, `+2 more)`
-        // being one word too many for the first row.
         assert_eq!(
-            screen[at + 1..at + 4],
-            [
-                format!(
-                    "  tools: {} advertised ({},",
-                    crate::tools::ADVERTISED_TOOLS.len(),
-                    crate::tools::ADVERTISED_TOOLS[..8].join(", ")
-                ),
-                format!("  +{} more)", crate::tools::ADVERTISED_TOOLS.len() - 8),
-                "  mcp: none".to_string(),
-            ]
+            screen[at + 4..at + 6],
+            ["    skills: still loading", "    MCP servers: none"],
+            "{screen:#?}"
         );
         // A reset starts the record again without it, as upstream's clear
         // drops its records (`transcript/runtime.zig:4967`).
@@ -52705,7 +52743,7 @@ mod tests {
         assert!(
             !full_screen(&shell)
                 .iter()
-                .any(|row| row.starts_with("» session: ")),
+                .any(|row| row.contains(" \u{b7} session: ")),
             "{:#?}",
             full_screen(&shell)
         );
@@ -52733,17 +52771,14 @@ mod tests {
         shell.shell.flush_paced();
         shell.route_bytes(b"\x0f");
         let screen = full_screen(&shell);
-        let kinds: Vec<&str> = screen
-            .iter()
-            .filter_map(|row| row.split_once(" UTC \u{b7} ").map(|(_, kind)| kind))
-            .collect();
-        assert_eq!(
-            kinds,
-            ["Prompt", "Response", "Tool", "Response", "Usage"],
-            "{screen:#?}"
-        );
-        assert!(screen.contains(&"  Looking.".to_string()), "{screen:#?}");
-        assert!(screen.contains(&"  Done.".to_string()), "{screen:#?}");
+        let at = |text: &str| {
+            screen
+                .iter()
+                .position(|row| row == text)
+                .unwrap_or_else(|| panic!("no {text:?}: {screen:#?}"))
+        };
+        assert!(at("  Looking.") < at("\u{25cf} Read notes.txt"));
+        assert!(at("\u{25cf} Read notes.txt") < at("  Done."));
     }
 
     #[test]
@@ -53037,12 +53072,8 @@ mod tests {
             assert_eq!(shell.screen_owner(), ScreenOwner::Alternate, "{close:?}");
             let screen = full_screen(&shell);
             assert_eq!(screen.len(), 40);
-            assert_eq!(screen[37], format!("\u{2503} {}", full_transcript::FOOTER));
-            // The band's own hint row, under the footer
-            // (`paint_plan.zig:1034-1045`).
-            let hint = colourless(shell.band_rows().last().expect("a hint row"));
-            assert_eq!(screen[39], hint);
-            assert_eq!(shell.screen_cursor(), (39, 0));
+            assert_eq!(screen[39], format!("  {}", full_transcript::KEYS));
+            assert_eq!(shell.screen_cursor(), (40, 0));
 
             shell.route_bytes(close);
             if settle {
@@ -53079,40 +53110,32 @@ mod tests {
             .iter()
             .position(|row| row == "\u{25cf} Exited 3 echo boom; exit 3")
             .unwrap_or_else(|| panic!("no row for the call: {screen:?}"));
-        assert!(screen[at - 1].ends_with(" UTC \u{b7} Tool"), "{screen:?}");
         // The command is on the row and `exec` is the only action there is,
-        // so neither argument is listed again.
-        assert_eq!(
-            &screen[at + 1..at + 4],
-            ["\u{2502} boom", "\u{2502} exit code 3", ""]
-        );
+        // so neither argument is listed again: the time, and what it wrote.
+        assert!(screen[at + 1].starts_with("    "), "{screen:?}");
+        assert_eq!(&screen[at + 2..at + 5], ["    boom", "    exit code 3", ""]);
         let prompt = screen
             .iter()
             .position(|row| row == "\u{2503} run the loop")
             .expect("the prompt");
-        assert!(screen[prompt - 1].ends_with(" UTC \u{b7} Prompt"));
+        assert!(full_transcript::is_dated(&screen[prompt + 1]), "{screen:?}");
         let answer = screen
             .iter()
             .position(|row| row == "  All done.")
             .expect("the answer");
-        assert!(screen[answer - 1].ends_with(" UTC \u{b7} Response"));
         assert!(prompt < at && at < answer);
-        assert!(screen.iter().any(|row| row.ends_with(" UTC \u{b7} Usage")));
+        assert!(screen.iter().any(|row| row.starts_with("  Turn \u{b7} ")));
     }
 
     #[test]
-    fn the_full_transcripts_rows_for_a_card_a_notice_and_an_answer_are_the_documents_own() {
+    fn the_full_transcripts_rows_for_a_card_and_an_answer_are_the_documents_own() {
         // The full transcript lays its entries out with its own transcript
-        // (`super::full_transcript`'s `card`, `notice_rows`, `answer`); this
+        // (`super::full_transcript`'s `card`, `answer`); this
         // is what keeps those from drifting from what the document wrote.
         let mut shell = shell(40, 80);
         shell.route_bytes(b"a prompt\r");
         let _ = shell.picks_up();
         shell.start_turn();
-        shell.apply(UiEvent::Notice(notice::Notice::warning(
-            "session",
-            "two lines\nof it",
-        )));
         shell.apply(UiEvent::Delta(
             "Some **bold** prose.\n\n```rust\nfn main() {}\n```\n".into(),
         ));
@@ -53121,20 +53144,31 @@ mod tests {
         let document: Vec<String> = shell.written();
         shell.route_bytes(b"\x0f");
         let screen = full_screen(&shell);
-        // Every row of the record but its headers is a row the document has,
+        // Every row of the record but its times is a row the document has,
         // in the same order.
-        let record: Vec<&String> = screen[..36]
-            .iter()
-            .filter(|row| !row.ends_with(" UTC \u{b7} Prompt"))
-            .filter(|row| !row.contains(" UTC \u{b7} "))
+        let record: Vec<String> = without_times(&screen[..38])
+            .into_iter()
             .filter(|row| !row.is_empty())
             .collect();
-        let written: Vec<&String> = document
-            .iter()
+        let written: Vec<String> = document
+            .into_iter()
             .filter(|row| !row.is_empty())
             .filter(|row| !row.starts_with("x\u{1d487}x"))
             .collect();
         assert_eq!(record, written);
+    }
+
+    /// Ctrl-O's rows without their times: the row under a prompt gone, and the
+    /// summary as the document has it.
+    fn without_times(screen: &[String]) -> Vec<String> {
+        screen
+            .iter()
+            .filter(|row| !full_transcript::is_dated(row))
+            .map(|row| match row.strip_prefix("  Turn \u{b7} ") {
+                Some(said) => format!("  {}", said.split_once(" \u{b7} ").expect("a time").1),
+                None => row.clone(),
+            })
+            .collect()
     }
 
     /// An answer with a code block, a table and a rule, each between lines
@@ -53144,11 +53178,10 @@ mod tests {
 
     #[test]
     fn an_answers_blocks_split_its_ctrl_o_record_and_leave_its_document_as_it_was() {
-        // FULLTRANSCRIPT-RESPONSE-HEADER: Ctrl-O heads the text after each
-        // block with a `Response` of its own, as fx v0.0.16's record splits
-        // an answer at its blocks (`super::full_transcript`'s `presented`).
-        // The inline transcript is not that record and does not change: no
-        // header, one blank row around each block, these rows as the base
+        // Ctrl-O's record splits an answer at its blocks
+        // (`super::full_transcript`'s `presented`).
+        // The inline transcript is not that record and does not change: one
+        // blank row around each block, these rows as the base
         // (3f2d6e78) wrote them; `fulltranscript-response-split`'s inline
         // snaps are fx's, cell for cell, at the base and at the head.
         let mut shell = shell(40, 80);
@@ -53195,28 +53228,16 @@ mod tests {
         );
         shell.route_bytes(b"\x0f");
         let screen = full_screen(&shell);
-        let kinds: Vec<&str> = screen
-            .iter()
-            .filter_map(|row| row.split_once(" UTC \u{b7} ").map(|(_, kind)| kind))
-            .collect();
-        assert_eq!(
-            kinds,
-            ["Prompt", "Response", "Response", "Response", "Response", "Usage"],
-            "{screen:#?}"
-        );
-        // Every row of the record but its headers is the document's, in the
-        // same order, blank rows included: the split adds a header and moves
+        // Every row of the record but its times is the document's, in the
+        // same order, blank rows included: the split moves
         // no row, so each block keeps one blank row above it and one below.
         // The record is shorter than the screen: the rows under it, before
         // the footer, are the screen's own.
-        let shown = screen[..36]
+        let shown = screen[..38]
             .iter()
             .rposition(|row| !row.is_empty())
             .expect("the record's last row");
-        let record: Vec<&String> = screen[..=shown]
-            .iter()
-            .filter(|row| !row.contains(" UTC \u{b7} "))
-            .collect();
+        let record = without_times(&screen[..=shown]);
         // The document ends on a blank row under the summary, which the
         // record, ending on its last entry's last row, has not: the one row
         // left out, and only once it is seen to be blank.
@@ -53225,17 +53246,72 @@ mod tests {
             Some(""),
             "{document:#?}"
         );
-        let written: Vec<&String> = document[..document.len() - 1].iter().collect();
-        assert_eq!(record, written, "{screen:#?}");
+        assert_eq!(record, document[..document.len() - 1], "{screen:#?}");
     }
 
     #[test]
-    fn a_resumed_answers_runs_carry_the_turns_conclusion_as_upstreams_replay_stamps_them() {
-        // Upstream's replay stamps every entry of the answer with the turn's
-        // completion before it writes the answer's markdown
-        // (`setCreatedAtMs`, `app_session_runtime.zig:3986-4003@481104fd`;
-        // `ResumeProjection`'s appenders, `resume_projection.zig:150-193`),
-        // so the run after a block carries the same moment as the one before.
+    fn a_requests_line_waits_for_the_words_the_presenter_holds_and_writes_none_of_them() {
+        // The document is given an answer's last line when the answer closes,
+        // and a request that settles before that changes nothing of it.
+        let answered = |text: &str| {
+            let mut shell = shell(40, 120);
+            shell.route_bytes(b"go\r");
+            let _ = shell.picks_up();
+            shell.start_turn();
+            shell.apply(UiEvent::Delta(text.to_string()));
+            // Shown at its pace, not flushed: a flush closes the answer.
+            let start = Instant::now();
+            for at in 1..=1000 / TICK_MILLIS {
+                shell.settle_band(start + Duration::from_millis(at * TICK_MILLIS));
+            }
+            shell.apply(UiEvent::Called(crate::session::ModelCall {
+                at_ms: 1_790_899_200_000,
+                elapsed_ms: 400,
+                model: "fake/model-a".to_string(),
+                end: crate::session::CallEnd::Answered {
+                    finish: "stop".to_string(),
+                    on_try: None,
+                },
+                ..Default::default()
+            }));
+            shell
+        };
+        for (text, last, held) in [
+            ("All of it.\n\nThe last line", "  The last line", true),
+            ("All of it.\n\n```sh\nls", "  ls", true),
+            ("All of it.\n\n", "  All of it.", false),
+        ] {
+            let mut shell = answered(text);
+            assert_eq!(
+                shell.written().contains(&last.to_string()),
+                !held,
+                "{text:?}: the document"
+            );
+            shell.apply(UiEvent::TurnEnded { failure: None });
+            shell.shell.flush_paced();
+            assert!(shell.written().contains(&last.to_string()) || !held);
+            shell.route_bytes(b"\x0f");
+            let screen = full_screen(&shell);
+            let line = screen
+                .iter()
+                .position(|row| row.ends_with(" \u{b7} model-a \u{b7} 0.4 s"))
+                .unwrap_or_else(|| panic!("no line for the request: {screen:#?}"));
+            let words = screen
+                .iter()
+                .position(|row| row == last)
+                .unwrap_or_else(|| panic!("no {last:?}: {screen:#?}"));
+            assert!(
+                words < line && screen[words..line].iter().all(|row| !row.is_empty()),
+                "{text:?}: {screen:#?}"
+            );
+            assert_eq!(screen[line + 1], "");
+            assert!(screen[line + 2].starts_with("  Turn"), "{screen:#?}");
+        }
+    }
+
+    #[test]
+    fn a_resumed_turn_has_the_day_it_was_sent_and_the_moment_it_ended() {
+        // `promptTime` and `setCreatedAtMs` (`app_session_runtime.zig@v0.0.21`).
         let mut turn = saved(
             "look",
             vec![HydratedStep::Text(SPLIT_ANSWER.to_string())],
@@ -53249,29 +53325,157 @@ mod tests {
         shell.hydrate(replay(Some("look"), vec![turn]), false);
         shell.route_bytes(b"\x0f");
         let screen = full_screen(&shell);
-        let headers: Vec<&str> = screen
-            .iter()
-            .filter(|row| row.contains(" UTC \u{b7} "))
-            .map(String::as_str)
-            .collect();
-        // The turn's, after the resume's own.
-        let turn: Vec<&str> = headers
-            .iter()
-            .copied()
-            .skip_while(|row| !row.starts_with("  2026-10-02 "))
-            .collect();
-        assert_eq!(
-            turn,
-            [
-                "  2026-10-02 00:00:00.000 UTC \u{b7} Prompt",
-                "  2026-10-02 00:00:02.000 UTC \u{b7} Response",
-                "  2026-10-02 00:00:02.000 UTC \u{b7} Response",
-                "  2026-10-02 00:00:02.000 UTC \u{b7} Response",
-                "  2026-10-02 00:00:02.000 UTC \u{b7} Response",
-                "  2026-10-02 00:00:02.000 UTC \u{b7} Usage",
-            ],
+        assert!(
+            screen.contains(&"  Oct 2 00:00:00".to_string()),
             "{screen:#?}"
         );
+        assert!(
+            screen.contains(&"  Turn \u{b7} 00:00:02 \u{b7} 2s (\u{2191}1 \u{2193}40)".to_string()),
+            "{screen:#?}"
+        );
+    }
+
+    #[test]
+    fn a_page_key_walks_past_a_long_result_and_a_compaction_to_the_first_prompt() {
+        // Upstream keeps the newest entries in memory and pages the rest in
+        // from an archive (`full_transcript_archive.zig@v0.0.21`). Here the
+        // record holds every entry of the session, a compaction takes none
+        // away, and a resume replays the turns it covers too: the key that
+        // reaches the top of one page goes on to the one before it.
+        const LINES: usize = 3_000;
+        // One of 50 KB is there whole. One of 300 KB is the two ends the page
+        // keeps and the line that says so (`super::full_transcript`'s
+        // `RESULT_BYTES`), which the key goes past too.
+        for (wide, cut) in [(0, false), (90, true)] {
+            walks_past(LINES, &" ".repeat(wide), cut);
+        }
+    }
+
+    /// A session whose first turn read a file of `lines` lines, each ending on
+    /// `fill`, and was compacted before the second: live and resumed, walked
+    /// from its end to its first prompt.
+    fn walks_past(lines: usize, fill: &str, cut: bool) {
+        use crate::session::{Checkpoint, RecordedToolCall, TurnConclusion, TurnStep};
+        let input = serde_json::json!({"path": "long.txt"});
+        let content: String = (1..=lines)
+            .map(|n| format!("{n}\tline {n}{fill}.\n"))
+            .collect();
+        let output = format!("<path>long.txt</path>\n<content>\n{content}</content>");
+        let result = |output: &str| TurnStep::ToolResult {
+            call_id: "c1".into(),
+            tool: "read_file".into(),
+            ok: true,
+            output: output.to_string(),
+            images: Vec::new(),
+            ending: None,
+            lines: None,
+            change: None,
+        };
+
+        let mut live = shell(40, 120);
+        live.route_bytes(b"first question\r");
+        let _ = live.picks_up();
+        live.start_turn();
+        live.apply(tool_start("c1", "read_file", input.clone()));
+        live.apply(tool_result("c1", "read_file", true, ""));
+        for (call_id, detail) in full_transcript::details_of(&[result(&output)], &[]) {
+            live.apply(UiEvent::ToolDetail { call_id, detail }.made_inert());
+        }
+        live.apply(UiEvent::Delta("First answer.".into()));
+        live.apply(UiEvent::TurnEnded { failure: None });
+        live.apply(UiEvent::Compaction(compaction::Update::Settled(
+            compaction::Feedback::Succeeded,
+        )));
+        live.route_bytes(b"second question\r");
+        let _ = live.picks_up();
+        live.start_turn();
+        live.apply(UiEvent::Delta("Second answer.".into()));
+        live.apply(UiEvent::TurnEnded { failure: None });
+        live.shell.flush_paced();
+
+        let said = |text: &str, tool_calls: Vec<RecordedToolCall>| TurnStep::Assistant {
+            text: text.to_string(),
+            tool_calls,
+            raw_content: Vec::new(),
+            responses_state: Vec::new(),
+            wire: None,
+            model: None,
+        };
+        let concluded = |steps| TurnConclusion::Final {
+            finish_reason: "stop".to_string(),
+            steps,
+        };
+        let read = RecordedToolCall {
+            id: "c1".into(),
+            name: "read_file".into(),
+            input,
+        };
+        let mut state = logged_state(vec![
+            logged_turn(
+                "first question",
+                vec![
+                    said("", vec![read]),
+                    result(&output),
+                    said("First answer.", Vec::new()),
+                ],
+                concluded(2),
+            ),
+            logged_turn(
+                "second question",
+                vec![said("Second answer.", Vec::new())],
+                concluded(1),
+            ),
+        ]);
+        state.checkpoint = Some(Checkpoint {
+            covers_through_seq: 5,
+            covered_turns: 1,
+            covered_steps: 0,
+            compacted: Default::default(),
+            count: 1,
+        });
+        let mut resumed = shell(40, 120);
+        resumed.hydrate(bridge::inert_hydration(Hydration::of(&state, None)), false);
+
+        for (case, shell) in [("live", &mut live), ("resumed", &mut resumed)] {
+            shell.route_bytes(b"\x0f");
+            let mut page = full_screen(shell);
+            assert!(page.contains(&"  Second answer.".to_string()), "{case}");
+            let mut walked = page.clone();
+            let mut pages = 1;
+            loop {
+                shell.route_bytes(b"\x1b[5~");
+                let above = full_screen(shell);
+                if above == page {
+                    break;
+                }
+                walked.extend(above.iter().cloned());
+                page = above;
+                pages += 1;
+                assert!(pages < lines, "{case}: the walk never ends");
+            }
+            assert!(pages > lines / 60, "{case}: {pages} pages");
+            assert!(
+                page.contains(&"\u{2503} first question".to_string()),
+                "{case}: {page:#?}"
+            );
+            let rows: std::collections::HashSet<&str> =
+                walked.iter().map(|row| row.trim()).collect();
+            let shown = (1..=lines)
+                .filter(|n| rows.contains(format!("{n}    line {n}{fill}.").trim()))
+                .count();
+            assert_eq!(
+                walked.iter().any(|row| row.trim().starts_with("\u{2026} ")),
+                cut,
+                "{case}: the line that says what is left out"
+            );
+            assert_eq!(shown < lines, cut, "{case}: {shown} of {lines} lines");
+            for end in [1, lines] {
+                assert!(
+                    rows.contains(format!("{end}    line {end}{fill}.").trim()),
+                    "{case}: no line {end}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -53291,7 +53495,7 @@ mod tests {
         shell.route_bytes(b"draft");
         shell.route_bytes(b"\x0f");
         let tail = full_screen(&shell);
-        assert_eq!(tail[19], "» n: 19");
+        assert!(tail[21].ends_with(" \u{b7} n: 19"), "{tail:#?}");
         shell.route_bytes(b"\x1b[5~");
         let paged = full_screen(&shell);
         assert_ne!(paged, tail, "PgUp did not move the screen");
@@ -63025,7 +63229,7 @@ mod tests {
             .position(|row| row == "\u{2503} stream something")
             .expect("the prompt is recorded");
         assert_eq!(
-            full[card + 1..card + 4],
+            full[card + 2..card + 5],
             [
                 "",
                 "\u{25aa} Cancelled \u{b7} What can xfx do differently?",
@@ -63116,8 +63320,8 @@ mod tests {
     // Train 6 joins: CTRLO-WIDER's names through T-U4's Ctrl-O caches
     // -----------------------------------------------------------------------
 
-    /// Ctrl-O's screen with every entry's time taken out (`yyyy-mm-dd
-    /// hh:mm:ss.mmm`, the one thing two sessions given the same events write
+    /// Ctrl-O's screen with every entry's time taken out
+    /// (`hh:mm:ss`, the one thing two sessions given the same events write
     /// differently); the rows' colours are kept.
     fn timeless(rows: &[String]) -> Vec<String> {
         rows.iter()
@@ -63125,18 +63329,15 @@ mod tests {
                 let mut out = String::new();
                 let mut rest = row.as_str();
                 while !rest.is_empty() {
-                    let stamp = rest.len() >= 23
-                        && rest.is_char_boundary(23)
-                        && rest[..23].char_indices().all(|(at, c)| match at {
-                            4 | 7 => c == '-',
-                            10 => c == ' ',
-                            13 | 16 => c == ':',
-                            19 => c == '.',
+                    let stamp = rest.len() >= 8
+                        && rest.is_char_boundary(8)
+                        && rest[..8].char_indices().all(|(at, c)| match at {
+                            2 | 5 => c == ':',
                             _ => c.is_ascii_digit(),
                         });
                     if stamp {
                         out.push_str("<time>");
-                        rest = &rest[23..];
+                        rest = &rest[8..];
                     } else {
                         let c = rest.chars().next().expect("a character");
                         out.push(c);
@@ -63232,7 +63433,7 @@ mod tests {
             "{plain:#?}"
         );
         assert!(
-            plain.contains(&format!("\u{2502}  path: {WIDER_PATH_NAMED}")),
+            plain.contains(&format!("    path: {WIDER_PATH_NAMED}")),
             "the argument row, named: {plain:#?}"
         );
         assert!(
@@ -63537,7 +63738,7 @@ mod tests {
     /// compared with byte for byte.
     fn shown_and_whole_raw(shell: &Fixture) -> (Vec<String>, Vec<String>) {
         let mut shown = shell.screen_rows();
-        shown.truncate(36);
+        shown.truncate(38);
         let whole = shell.full.all_rows(shell.geometry.cols, shell.palette);
         (shown, whole)
     }
@@ -63568,10 +63769,8 @@ mod tests {
         let (sentence, report) = a_trace(&mut live, &tool, dirs[0].path());
         let token = "x".repeat(130);
         assert!(
-            report
-                .lines()
-                .any(|line| line.trim_start().starts_with("\u{2502}  ") && line.contains(&token)),
-            "the argument row at the report's width: {report}"
+            report.lines().filter(|line| line.contains(&token)).count() == 2,
+            "on the call's line and on the argument's row, at the report's width: {report}"
         );
         traced.push(sentence);
         live.route_bytes(b"\x0f");
@@ -63591,16 +63790,16 @@ mod tests {
         );
         let whole: Vec<String> = opened.1.iter().map(|row| colourless(row)).collect();
         for row in [
-            "\u{2502}  cwd: sub dir \\u{2e3a} \u{65e5}\u{672c}",
-            "\u{2502}  note: first",
-            "\u{2502}  ",
+            "    cwd: sub dir \\u{2e3a} \u{65e5}\u{672c}",
+            "    note: first",
+            "    ",
         ] {
             assert!(whole.contains(&row.to_string()), "{row:?}: {whole:#?}");
         }
         assert!(
             whole
                 .iter()
-                .any(|row| row.starts_with("\u{2502}  pattern: src/**/alpha")),
+                .any(|row| row.starts_with("    pattern: src/**/alpha")),
             "{whole:#?}"
         );
         assert!(
@@ -63663,7 +63862,7 @@ mod tests {
             joined
                 .1
                 .iter()
-                .any(|row| colourless(row) == "\u{2502}  note: joined late"),
+                .any(|row| colourless(row) == "    note: joined late"),
             "{:#?}",
             joined.1
         );
@@ -63736,13 +63935,11 @@ mod tests {
         let rows: Vec<String> = replaced.1.iter().map(|row| colourless(row)).collect();
         assert!(
             rows.iter()
-                .any(|row| row.starts_with("\u{2502}  pattern: lib/**/\\u{2e3a}")),
+                .any(|row| row.starts_with("    pattern: lib/**/\\u{2e3a}")),
             "{rows:#?}"
         );
         assert!(
-            !rows
-                .iter()
-                .any(|row| row.starts_with("\u{2502}  pattern: src/")),
+            !rows.iter().any(|row| row.starts_with("    pattern: src/")),
             "{rows:#?}"
         );
     }

@@ -1026,11 +1026,17 @@ struct ScriptedProvider {
 
 enum ScriptedResult {
     /// Emit these text fragments, then return this completion.
-    Streamed(Vec<String>, Completion),
+    Streamed(Vec<String>, Box<Completion>),
     /// Emit these fragments and then fail. Proves that a failure after partial
     /// delivery is not replayed even when the failure itself looks retryable.
     StreamedThenFailed(Vec<String>, ProviderError),
     Failed(ProviderError),
+}
+
+impl ScriptedResult {
+    fn streamed(fragments: Vec<String>, completion: Completion) -> Self {
+        Self::Streamed(fragments, Box::new(completion))
+    }
 }
 
 impl ScriptedProvider {
@@ -1074,7 +1080,7 @@ impl Provider for ScriptedProvider {
                 for fragment in fragments {
                     deltas.text_delta(&fragment).map_err(ProviderError::Sink)?;
                 }
-                Ok(completion)
+                Ok(*completion)
             }
             Some(ScriptedResult::StreamedThenFailed(fragments, err)) => {
                 for fragment in fragments {
@@ -1110,6 +1116,7 @@ fn stopped(text: &str) -> Completion {
         wire: Wire::VercelGateway,
         billing: None,
         service_tier: None,
+        served: None,
     }
 }
 
@@ -1151,7 +1158,7 @@ fn kinds(sink: &RecordingSink) -> Vec<&'static str> {
 
 #[tokio::test]
 async fn a_content_only_turn_emits_ordered_deltas_then_exactly_one_final() {
-    let provider = ScriptedProvider::new(vec![ScriptedResult::Streamed(
+    let provider = ScriptedProvider::new(vec![ScriptedResult::streamed(
         vec!["Hel".to_string(), "lo".to_string()],
         stopped("Hello"),
     )]);
@@ -1182,7 +1189,7 @@ async fn a_content_only_turn_emits_ordered_deltas_then_exactly_one_final() {
 #[tokio::test]
 async fn the_turn_sends_the_user_prompt_and_the_configured_model() {
     let provider =
-        ScriptedProvider::new(vec![ScriptedResult::Streamed(Vec::new(), stopped("done"))]);
+        ScriptedProvider::new(vec![ScriptedResult::streamed(Vec::new(), stopped("done"))]);
     let mut sink = RecordingSink::new();
     run_turn(turn("read the file"), &provider, &mut sink)
         .await
@@ -1270,7 +1277,7 @@ async fn a_resend_waits_as_long_as_the_server_asks_up_to_thirty_seconds() {
     for (asked, waited) in [(400, 400), (20_000, 20_000), (600_000, 30_000)] {
         let provider = ScriptedProvider::new(vec![
             ScriptedResult::Failed(edge_status(Some(Duration::from_millis(asked)))),
-            ScriptedResult::Streamed(vec!["ok".to_string()], stopped("ok")),
+            ScriptedResult::streamed(vec!["ok".to_string()], stopped("ok")),
         ]);
         let mut sink = RecordingSink::new();
         let started = tokio::time::Instant::now();
@@ -1294,7 +1301,7 @@ async fn cancelling_during_a_backoff_ends_the_turn_without_another_attempt() {
     // its way out, so the turn is cancelled while it is waiting.
     let provider = ScriptedProvider::new(vec![
         ScriptedResult::Failed(edge_status(Some(Duration::from_secs(600)))),
-        ScriptedResult::Streamed(vec!["never".to_string()], stopped("never")),
+        ScriptedResult::streamed(vec!["never".to_string()], stopped("never")),
     ])
     .cancelling_on_attempt(1, cancel);
 
@@ -1348,7 +1355,7 @@ async fn a_request_that_was_lost_on_the_way_is_sent_again() {
         let named = err.to_string();
         let provider = ScriptedProvider::new(vec![
             ScriptedResult::Failed(err),
-            ScriptedResult::Streamed(vec!["ok".to_string()], stopped("ok")),
+            ScriptedResult::streamed(vec!["ok".to_string()], stopped("ok")),
         ]);
         let mut sink = RecordingSink::new();
         run_turn(turn("hi"), &provider, &mut sink)
@@ -1388,7 +1395,7 @@ async fn an_answer_that_was_cut_is_sent_again_from_the_start_and_counts_once() {
             vec!["half ".to_string(), "again".to_string()],
             ProviderError::Protocol(SseError::MissingFinish),
         ),
-        ScriptedResult::Streamed(
+        ScriptedResult::streamed(
             vec!["the whole ".to_string(), "answer".to_string()],
             stopped("the whole answer"),
         ),
@@ -1453,7 +1460,7 @@ async fn only_a_refusal_that_can_pass_is_sent_again() {
     ] {
         let provider = ScriptedProvider::new(vec![
             ScriptedResult::Failed(refused(status)),
-            ScriptedResult::Streamed(vec!["ok".to_string()], stopped("ok")),
+            ScriptedResult::streamed(vec!["ok".to_string()], stopped("ok")),
         ]);
         let outcome = run_turn(turn("hi"), &provider, &mut RecordingSink::new()).await;
         assert_eq!(outcome.is_ok(), again, "{status}");
@@ -1479,8 +1486,9 @@ async fn a_call_for_a_tool_that_is_not_advertised_is_rejected_rather_than_simula
         wire: Wire::VercelGateway,
         billing: None,
         service_tier: None,
+        served: None,
     };
-    let provider = ScriptedProvider::new(vec![ScriptedResult::Streamed(Vec::new(), completion)]);
+    let provider = ScriptedProvider::new(vec![ScriptedResult::streamed(Vec::new(), completion)]);
     let mut sink = RecordingSink::new();
     let err = run_turn(turn("hi"), &provider, &mut sink)
         .await
@@ -1505,8 +1513,9 @@ async fn a_provider_error_finish_fails_the_turn_with_its_detail() {
         wire: Wire::VercelGateway,
         billing: None,
         service_tier: None,
+        served: None,
     };
-    let provider = ScriptedProvider::new(vec![ScriptedResult::Streamed(
+    let provider = ScriptedProvider::new(vec![ScriptedResult::streamed(
         vec!["half".to_string()],
         completion,
     )]);
@@ -1533,8 +1542,9 @@ async fn a_tool_call_finish_that_names_no_tool_is_rejected() {
         wire: Wire::VercelGateway,
         billing: None,
         service_tier: None,
+        served: None,
     };
-    let provider = ScriptedProvider::new(vec![ScriptedResult::Streamed(Vec::new(), completion)]);
+    let provider = ScriptedProvider::new(vec![ScriptedResult::streamed(Vec::new(), completion)]);
     let mut sink = RecordingSink::new();
     let err = run_turn(turn("hi"), &provider, &mut sink)
         .await
@@ -1545,7 +1555,7 @@ async fn a_tool_call_finish_that_names_no_tool_is_rejected() {
 
 #[tokio::test]
 async fn a_machine_refuses_to_run_a_second_time() {
-    let provider = ScriptedProvider::new(vec![ScriptedResult::Streamed(
+    let provider = ScriptedProvider::new(vec![ScriptedResult::streamed(
         vec!["once".to_string()],
         stopped("once"),
     )]);
@@ -1594,7 +1604,7 @@ fn the_step_bound_treats_zero_as_unbounded_and_binds_above_it() {
 #[tokio::test]
 async fn an_unbounded_step_limit_still_runs_a_content_only_turn() {
     let provider =
-        ScriptedProvider::new(vec![ScriptedResult::Streamed(Vec::new(), stopped("done"))]);
+        ScriptedProvider::new(vec![ScriptedResult::streamed(Vec::new(), stopped("done"))]);
     let mut request = turn("hi");
     request.max_steps = 0;
     let mut sink = RecordingSink::new();

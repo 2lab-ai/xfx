@@ -5,7 +5,7 @@ use std::io;
 
 use crate::gateway::protocol::{FinishReason, Message, Usage, MALFORMED_CALL};
 use crate::gateway::{CancelToken, ProviderError};
-use crate::session::SessionEvent;
+use crate::session::{ModelCall, SessionEvent};
 use crate::tools::ToolContext;
 
 /// One user request, with the bounds it must run inside.
@@ -95,6 +95,14 @@ pub trait TurnJournal {
     /// part of the log.
     fn presented(&mut self, call_id: &str, tool: &str, text: &str);
 
+    /// One request to the model, once it has settled ([`ModelCall`]): the
+    /// turn's own, or a compaction's.
+    ///
+    /// Handed over ahead of the step it wrote, and one that failed only when
+    /// it is known whether it goes again. A method rather than a record, for
+    /// a journal keeps it in a frame of its own or not at all.
+    fn called(&mut self, call: &ModelCall);
+
     /// The images the user message just recorded carries.
     ///
     /// **A method rather than an event**, because recording them is two
@@ -140,6 +148,11 @@ pub trait StepCompactor {
     /// frame to write even if it fails.
     fn spent(&mut self) -> bool {
         false
+    }
+
+    /// The notes requests it made since it was last asked, in order.
+    fn calls(&mut self) -> Vec<ModelCall> {
+        Vec::new()
     }
 
     /// The provider counted `input_tokens` for the request measured as
@@ -210,6 +223,8 @@ impl TurnJournal for NoJournal {
     fn change_made(&mut self, _call_id: &str, _change: &crate::permission::ApprovalDiff) {}
 
     fn presented(&mut self, _call_id: &str, _tool: &str, _text: &str) {}
+
+    fn called(&mut self, _call: &ModelCall) {}
 
     fn attach_images(&mut self, _images: &[crate::image::Image]) -> Option<std::path::PathBuf> {
         None

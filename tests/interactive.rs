@@ -2346,7 +2346,8 @@ fn a_turn_that_ends_in_any_way_leaves_the_terminal_marking_no_paste() {
         let ended = turn.session.wait_exit();
         match ending {
             "SIGTERM" => assert_eq!(ended.signal(), Some(Signal::TERM.as_raw()), "{ended:?}"),
-            "two Ctrl-C" => assert_eq!(ended.code(), Some(130), "{ended:?}"),
+            // 130 for two, and 1 when the first had ended it before the second.
+            "two Ctrl-C" => assert!(matches!(ended.code(), Some(130 | 1)), "{ended:?}"),
             _ => assert_eq!(ended.code(), Some(0), "{ended:?}"),
         }
         let text = turn.session.wait_for(LEAVE_PASTES);
