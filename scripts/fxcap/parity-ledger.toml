@@ -647,6 +647,8 @@ scenarios = ["p5-page-keys-settings"]
 snaps = ["empty*"]
 fx_row = '^Settings \d+ .* models |^\s+No models found$|^  [A-Z][a-z ]+ {2,}\S'
 xfx_row = '^Settings 0 .* models |No settings found\.'
+xfx = ["src/tui/settings.rs:601"]
+fx = ["src/core/app/app_input_runtime.zig:4760@1790ba8e6"]
 why = "With the models open under the row in /settings, typing searches the models in fx and the settings in xfx, whose head still says `models` over an empty list. Seen since the scenario takes fx to the Model row."
 
 [[cause]]
