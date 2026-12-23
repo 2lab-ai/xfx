@@ -2145,13 +2145,15 @@ fn a_stopped_job_dies_by_the_signal_it_wakes_to() {
     let _job = KillGroup(job);
     rustix::process::kill_process_group(job, Signal::TSTP).expect("stop the job");
     session.wait_for("Stopped");
-    // Not every `kill` wakes the job it sends a `TERM` to, and a `wait` for a
-    // job that is still down as stopped can answer with that.
-    session.type_line(
-        "kill %1; kill -s CONT %1; while kill -0 %1 2>/dev/null; do sleep 0.1; done; \
-         wait %1; echo \"ended $?.\"",
-    );
-    session.wait_for("ended 143.");
+    // Not every `kill` wakes the job it sends a `TERM` to.
+    session.type_line("kill %1; kill -s CONT %1");
+    // A shell says how a job ended before its next prompt.
+    let until = Instant::now() + WAIT;
+    while !session.text().contains("Terminated") {
+        assert!(Instant::now() < until, "still there: {}", session.text());
+        session.type_line(":");
+        std::thread::sleep(IDLE_POLL);
+    }
 }
 
 /// Requires that no program status report follows the last `restore` on the
