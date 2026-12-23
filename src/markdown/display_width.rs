@@ -873,9 +873,41 @@ mod tests {
             b"\x1b[31maaaa"
         );
         assert_eq!(
-            wrap_cut_ignoring_ansi(b"see \x1b]8;id=1;https://x.io/a b\x1b\\docs more", 8),
+            wrap_cut_ignoring_ansi(b"see \x1b]8;id=1;https://x.io/a b\x1b\\docs more", 7),
             b"see"
         );
+    }
+
+    /// fx v0.0.21 (`display_width.zig:1675-1697@1790ba8e6`).
+    #[test]
+    fn wrap_cut_ignoring_ansi_keeps_a_word_that_ends_where_the_width_does() {
+        for (text, width, line) in [
+            ("aaaa bbbb cccc", 9, "aaaa bbbb"),
+            ("aaaa bbbb\tcccc", 9, "aaaa bbbb"),
+            // One cell short of the space, the cut is at the last one.
+            ("aaaa bbbb cccc", 8, "aaaa"),
+            // The spaces in front of the cut stay off the line.
+            ("aaaa  bbbb", 5, "aaaa"),
+            ("aa  bbbbbb", 7, "aa"),
+            // Spaces alone keep their cells.
+            ("   abc", 2, "  "),
+            (
+                "\x1b[31maaaa bbbb\x1b[0m cccc",
+                9,
+                "\x1b[31maaaa bbbb\x1b[0m",
+            ),
+            (
+                "see \x1b]8;id=1;https://x.io/a b\x1b\\docs more",
+                8,
+                "see \x1b]8;id=1;https://x.io/a b\x1b\\docs",
+            ),
+        ] {
+            assert_eq!(
+                wrap_cut_ignoring_ansi(text.as_bytes(), width),
+                line.as_bytes(),
+                "{text:?} at {width}"
+            );
+        }
     }
 
     #[test]
