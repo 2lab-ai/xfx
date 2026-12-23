@@ -118,6 +118,11 @@ pub(crate) enum Fault {
     /// at its first job for good, and no key and no exit may wait for it
     /// (`super::drafts`).
     DraftDisk,
+    /// A panic whose words are the session's own -- its prompts, its answers,
+    /// what its tools printed, its model and its paths -- in `ask` once the
+    /// turn is over, and in the TUI on the UI thread at a `/trace`: what
+    /// `crate::crash` must keep out of its record.
+    QuotingPanic,
 }
 
 impl Fault {
@@ -140,6 +145,7 @@ impl Fault {
             Self::FullPaintReference => "full-paint-reference",
             Self::TraceBeforePublish => "trace-before-publish",
             Self::DraftDisk => "draft-disk",
+            Self::QuotingPanic => "quoting-panic",
         }
     }
 }

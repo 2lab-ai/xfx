@@ -354,7 +354,12 @@ async fn run_streams(
                 "{}",
                 snapshot.render(OutputFormat::from_json_flag(json))
             )?;
-            Ok(ExitCode::SUCCESS)
+            // A script reads the code: a failed check is a turn that cannot
+            // run, a warning is not (`cli_surface.zig:11021` at v0.0.21).
+            Ok(match snapshot.fail_count {
+                0 => ExitCode::SUCCESS,
+                _ => ExitCode::from(REJECTED_EXIT_CODE),
+            })
         }
         Command::Rejected { message } => {
             // Diagnostics go to stderr so a rejected `--json` invocation never
@@ -631,8 +636,18 @@ async fn run_ask(
     // unreachable from the binary.
     watch_for_interrupt(cancel.clone());
 
-    let mut permissions =
-        permission_session(mode, LiveRules::new(config.permission.effective().clone()));
+    let rules = LiveRules::new(config.permission.effective().clone());
+    // A script reads JSON, on a terminal too, so it is refused rather than
+    // asked, unless the run is in the mode whose whole point is to ask. fx asks
+    // there only with `--prompt-permissions` (`commands.zig:430@v0.0.21`).
+    let mut permissions = if request.json && mode != PermissionMode::Ask {
+        PermissionSession::new(mode).with_live_rules(rules)
+    } else {
+        permission_session(mode, rules)
+    };
+    let _marks = permissions
+        .has_prompter()
+        .then(crate::permission::decision_line::mark_pastes);
     // The prompt has to state the scope it is actually selling. When this turn
     // is being recorded, an "always" answer outlives the process and will be
     // reused by any later `ask --resume-id <id>`, so the id goes into the
@@ -738,6 +753,12 @@ async fn run_ask(
             .await
         }
     };
+
+    #[cfg(all(unix, feature = "fault-injection"))]
+    if crate::tui::fault::injected(crate::tui::fault::Fault::QuotingPanic) {
+        let session = opened.recorder.as_ref().map(|recorder| recorder.state());
+        panic!("the turn came apart over {session:?}");
+    }
 
     // Approvals the user gave during the turn are recorded after it, once, so a
     // grant survives to the next resume. Reading them back from the shared
@@ -863,10 +884,21 @@ impl EventSink for CopyErrorNamed<'_> {
     /// what the turn produced, and a wait is not.
     fn resending(&mut self, resend: &crate::output::Resend<'_>) {
         if self.json {
-            let line = crate::output::resend_line(&resend.cause(), resend.delay, resend.attempt);
-            let _ = writeln!(io::stderr(), "[notice] {line}");
+            self.remark(&crate::output::resend_line(
+                &resend.cause(),
+                resend.delay,
+                resend.attempt,
+            ));
         } else {
             self.inner.resending(resend);
+        }
+    }
+
+    fn remark(&mut self, sentence: &str) {
+        if self.json {
+            let _ = writeln!(io::stderr(), "[notice] {sentence}");
+        } else {
+            self.inner.remark(sentence);
         }
     }
 
@@ -876,6 +908,10 @@ impl EventSink for CopyErrorNamed<'_> {
 
     fn output_tokens(&mut self, progress: crate::agent::tokens::Progress) {
         self.inner.output_tokens(progress);
+    }
+
+    fn answer_follows(&mut self) -> io::Result<()> {
+        self.inner.answer_follows()
     }
 
     fn goal_marker(&mut self, text: &str) -> io::Result<()> {
@@ -965,6 +1001,7 @@ fn watch_for_interrupt(cancel: CancelToken) {
         if cancel.is_cancelled() {
             // Asked twice. The first request is still being honored somewhere;
             // the user has decided not to wait for it.
+            crate::permission::decision_line::leave_paste_marks();
             std::process::exit(INTERRUPTED_EXIT_CODE);
         }
         cancel.cancel();
@@ -1231,6 +1268,14 @@ fn doctor_checks(config: &RuntimeConfig) -> Vec<DoctorCheck> {
         checks.retain(|check| check.name != "config" && check.name != "startup");
         checks.insert(1, fail("config", "failed to load config"));
         checks.push(fail("startup", "failed to resolve startup settings"));
+    } else if let Some(error) = config.launch_refusal(crate::config::Launch::Ask) {
+        // `status` answers for a profile no turn starts with, so that is said
+        // here, and as a failure (`doctor_runtime.zig:349-371` at v0.0.21).
+        let detail = format!(
+            "`xfx ask` refuses ~/{}/settings.json: {error}",
+            crate::config::PROFILE_DIR_NAME
+        );
+        checks.insert(1, DoctorCheck::new("config", CheckStatus::Fail, detail));
     }
     checks
 }
@@ -1336,13 +1381,19 @@ fn permissions_check(mode: PermissionMode) -> DoctorCheck {
             };
             DoctorCheck::new("permissions", status, detail)
         }
-        PermissionMode::Auto => DoctorCheck::new(
-            "permissions",
-            CheckStatus::Ok,
-            format!(
-                "mode=auto: bounded workspace changes and reporting commands run without asking, but nothing that compiles or runs project code; sandbox={sandbox}"
-            ),
-        ),
+        PermissionMode::Auto => {
+            let rest = match TtyPrompter::available() {
+                Some(_) => "asks for approval on this terminal",
+                None => "is refused, because this run has no terminal to ask on",
+            };
+            DoctorCheck::new(
+                "permissions",
+                CheckStatus::Ok,
+                format!(
+                    "mode=auto: bounded workspace changes and reporting commands run without asking; anything else that no rule of yours allows, such as compiling or running project code, {rest}; sandbox={sandbox}"
+                ),
+            )
+        }
         PermissionMode::Yolo => DoctorCheck::new(
             "permissions",
             CheckStatus::Warn,

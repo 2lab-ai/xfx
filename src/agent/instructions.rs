@@ -125,7 +125,7 @@ fn meaning(mode: PermissionMode) -> &'static str {
     match mode {
         PermissionMode::Ask => "xfx asks the user about each change and command their rules do not cover",
         PermissionMode::Auto => {
-            "xfx runs what it can check by itself or the user's rules allow, and refuses the rest, saying why"
+            "xfx runs what it can check by itself or the user's rules allow and asks the user about the rest; where nobody can answer, it refuses the rest, saying why"
         }
         PermissionMode::Yolo => "xfx checks nothing, so the care is yours",
     }
@@ -195,7 +195,7 @@ mod tests {
                 platform.as_str(),
                 "date: 2026-12-22",
                 "git branch: feat/x",
-                "permission mode: auto (xfx runs what it can check by itself or the user's rules allow, and refuses the rest, saying why)",
+                "permission mode: auto (xfx runs what it can check by itself or the user's rules allow and asks the user about the rest; where nobody can answer, it refuses the rest, saying why)",
                 "model: acme/m",
                 "</xfx-context>",
             ]

@@ -16,7 +16,8 @@ use std::process::{Command, Output};
 use serde_json::Value;
 use tempfile::TempDir;
 use xfx::config::{
-    CredentialSource, DiagnosticCause, Environment, PermissionMode, RuntimeConfig, SettingSource,
+    ConfigLayer, CredentialSource, DiagnosticCause, Environment, PermissionMode, RuntimeConfig,
+    SettingSource,
 };
 use xfx::provider::{resolve_credential_for, ProviderCredential, ProviderId};
 
@@ -539,7 +540,7 @@ fn status_defaults_permission_mode_to_auto() {
 #[test]
 fn doctor_json_reports_aggregate_counts_and_named_checks() {
     let sandbox = Sandbox::new();
-    let run = sandbox.run(&["doctor", "--json"]);
+    let run = sandbox.run_with_env(&["doctor", "--json"], &[("AI_GATEWAY_API_KEY", "a-key")]);
     assert_eq!(run.code, Some(0));
     assert_eq!(run.stderr, "");
     let json = run.json();
@@ -577,6 +578,49 @@ fn doctor_json_reports_aggregate_counts_and_named_checks() {
         assert!(
             names.contains(&expected),
             "doctor must run the `{expected}` check, got {names:?}"
+        );
+    }
+}
+
+#[test]
+fn doctor_fails_when_a_check_does_and_never_for_a_warning() {
+    // A script reads the exit code, so it says what the counts say
+    // (`cli_surface.zig:11021` at v0.0.21).
+    // A machine with no profile yet has a warning of its own.
+    let sandbox = Sandbox::new();
+    let key = ("AI_GATEWAY_API_KEY", "a-key");
+    let yolo = ("XFX_PERMISSION_MODE", "yolo");
+    for (env, warns, fails) in [(vec![key], 1, 0), (vec![key, yolo], 2, 0), (vec![], 1, 1)] {
+        for args in [vec!["doctor", "--json"], vec!["doctor"]] {
+            let run = sandbox.run_with_env(&args, &env);
+            assert_eq!(run.code, Some(fails), "{args:?} {env:?}: {}", run.stdout);
+            assert_eq!(run.stderr, "", "{args:?} {env:?}");
+        }
+        let json = sandbox.run_with_env(&["doctor", "--json"], &env).json();
+        let counts = (json["warn_count"].as_i64(), json["fail_count"].as_i64());
+        assert_eq!(counts, (Some(warns), Some(fails.into())), "{env:?}: {json}");
+    }
+}
+
+#[test]
+fn doctor_fails_for_a_profile_that_ask_refuses() {
+    // One that does not read, and one that reads and holds a model fx's load
+    // refuses. fx v0.0.21 fails the check for a file it does not start with
+    // (`doctor_runtime.zig:349-371`).
+    let sandbox = Sandbox::new();
+    let key = [("AI_GATEWAY_API_KEY", "a-key")];
+    for settings in ["[1, 2]", r#"{"model": " a"}"#] {
+        sandbox.write_user_settings(settings);
+        let refused = sandbox.run_with_env(&["ask", "--no-save", "hello"], &key);
+        assert_eq!(refused.stderr, "xfx: InvalidProfileConfiguration\n");
+        let doctor = sandbox.run_with_env(&["doctor"], &key);
+        assert_eq!(doctor.code, Some(1), "{settings}: {}", doctor.stdout);
+        let line = "[fail] config: `xfx ask` refuses ~/.xfx/settings.json: \
+                    InvalidProfileConfiguration\n";
+        assert!(
+            doctor.stdout.contains(line),
+            "{settings}: {}",
+            doctor.stdout
         );
     }
 }
@@ -683,8 +727,9 @@ fn doctor_reports_a_staged_manifest_left_by_an_interrupted_write() {
 #[test]
 fn doctor_text_reports_counts_and_one_line_per_check() {
     let sandbox = Sandbox::new();
-    let text = sandbox.run(&["doctor"]);
-    let json = sandbox.run(&["doctor", "--json"]).json();
+    let key = [("AI_GATEWAY_API_KEY", "a-key")];
+    let text = sandbox.run_with_env(&["doctor"], &key);
+    let json = sandbox.run_with_env(&["doctor", "--json"], &key).json();
     assert_eq!(text.code, Some(0));
     assert_eq!(text.stderr, "");
     assert!(
@@ -725,7 +770,7 @@ fn read_only_commands_never_create_the_profile_directory() {
         vec!["--help"],
         vec!["--version"],
     ] {
-        let run = sandbox.run(&args);
+        let run = sandbox.run_with_env(&args, &[("AI_GATEWAY_API_KEY", "a-key")]);
         assert_eq!(run.code, Some(0), "{args:?} must succeed");
         assert!(
             !sandbox.profile_dir().exists(),
@@ -805,12 +850,12 @@ fn the_oidc_token_outranks_the_gateway_key_unless_it_is_blank() {
 }
 
 #[test]
-fn missing_credentials_are_a_reported_fact_not_a_failure() {
+fn missing_credentials_are_a_fact_to_status_and_a_failed_check_to_doctor() {
     let sandbox = Sandbox::new();
     let status = sandbox.run(&["status", "--json"]);
     let doctor = sandbox.run(&["doctor", "--json"]);
     assert_eq!(status.code, Some(0), "status must not require credentials");
-    assert_eq!(doctor.code, Some(0), "doctor must not require credentials");
+    assert_eq!(doctor.code, Some(1), "no turn can run without credentials");
 
     let status_json = status.json();
     assert_eq!(status_json["auth"], "missing");
@@ -1106,8 +1151,8 @@ fn a_directory_where_a_settings_file_belongs_is_found_but_unusable() {
     // A directory at the settings path is present but can never be parsed.
     fs::create_dir_all(sandbox.profile_dir().join("settings.json")).expect("occupy the path");
 
-    let doctor = sandbox.run(&["doctor", "--json"]);
-    assert_eq!(doctor.code, Some(0), "doctor must still run");
+    let doctor = sandbox.run_with_env(&["doctor", "--json"], &[("AI_GATEWAY_API_KEY", "a-key")]);
+    assert_eq!(doctor.code, Some(1), "`ask` refuses such a profile");
     let details = config_details(&doctor.json());
     assert!(
         !details.iter().any(|d| d.contains("no config files found")),
@@ -1658,6 +1703,148 @@ fn a_provider_key_outranks_a_legacy_backend_key_and_the_disagreement_is_reported
 }
 
 #[test]
+fn only_the_users_own_file_can_set_the_two_keys_that_disagree() {
+    // What the diagnostic's layer says: `user` is `~/.xfx/settings.json` with
+    // its `workspaces` entries, and no other layer has a say in either key.
+    let here = |sandbox: &Sandbox| {
+        serde_json::to_string(&sandbox.workspace.display().to_string()).unwrap()
+    };
+    for (global, entry) in [
+        (r#""provider":"llmux","backend":"gateway""#, ""),
+        (r#""provider":"llmux""#, r#""backend":"gateway""#),
+        (r#""backend":"llmux""#, r#""provider":"gateway""#),
+        ("", r#""provider":"llmux","backend":"gateway""#),
+    ] {
+        let sandbox = Sandbox::new();
+        let global = global
+            .is_empty()
+            .then(String::new)
+            .unwrap_or(format!("{global},"));
+        sandbox.write_user_settings(&format!(
+            "{{{global}\"workspaces\":{{{}:{{{entry}}}}}}}",
+            here(&sandbox)
+        ));
+        let config =
+            RuntimeConfig::load_with(&environment(&sandbox.home, &[]), &sandbox.workspace).unwrap();
+        let layers: Vec<_> = config
+            .diagnostics
+            .iter()
+            .filter(|d| d.cause == DiagnosticCause::ConflictingProviderSelection)
+            .map(|d| d.layer)
+            .collect();
+        assert_eq!(layers, [ConfigLayer::User], "{global} then {entry}");
+    }
+
+    // The project's file names both, and the environment tries to.
+    let sandbox = Sandbox::new();
+    sandbox.write_user_settings(r#"{"provider":"gateway"}"#);
+    sandbox.write_project_settings(r#"{"provider":"llmux","backend":"llmux"}"#);
+    let tries = [("XFX_PROVIDER", "llmux"), ("XFX_BACKEND", "llmux")];
+    let config =
+        RuntimeConfig::load_with(&environment(&sandbox.home, &tries), &sandbox.workspace).unwrap();
+    assert_eq!(config.provider, ProviderId::Gateway);
+    assert!(
+        config
+            .diagnostics
+            .iter()
+            .all(|d| d.cause == DiagnosticCause::IgnoredProjectProfileSetting),
+        "{:?}",
+        config.diagnostics
+    );
+}
+
+#[test]
+fn a_flat_model_that_is_not_the_one_used_is_said_and_not_guessed_about() {
+    // xfx writes the two together, so a difference is an edit by hand or by an
+    // older xfx. The file does not say which came last, so the rule stands and
+    // the person is told what is used.
+    let said = |settings: &str, env: &[(&str, &str)]| {
+        let sandbox = Sandbox::new();
+        sandbox.write_user_settings(&settings.replace(
+            "HERE",
+            &serde_json::to_string(&sandbox.workspace.display().to_string()).unwrap(),
+        ));
+        let config =
+            RuntimeConfig::load_with(&environment(&sandbox.home, env), &sandbox.workspace).unwrap();
+        let lines: Vec<String> = config
+            .diagnostics
+            .iter()
+            .map(|d| d.startup_line())
+            .collect();
+        (config.model, lines)
+    };
+    let edited = r#""backend":"gateway","provider":"gateway","models":{"gateway":"a/used"},"model":"a/edited""#;
+    let line = "user: unused_model; key=model; models.gateway=a/used is used, not model=a/edited; \
+                /model settles it";
+    assert_eq!(
+        said(&format!("{{{edited}}}"), &[]),
+        ("a/used".to_string(), vec![line.to_string()])
+    );
+    assert_eq!(
+        said(&format!("{{\"workspaces\":{{HERE:{{{edited}}}}}}}"), &[]).1,
+        [line]
+    );
+    // Nothing is unused where they agree, where another layer or the
+    // environment decides, or where the flat one is the other provider's.
+    for (settings, env) in [
+        (
+            r#"{"models":{"gateway":"a/used"},"model":"a/used"}"#,
+            &[][..],
+        ),
+        (
+            r#"{"models":{"gateway":"a/used"},"workspaces":{HERE:{"model":"a/edited"}}}"#,
+            &[],
+        ),
+        (&format!("{{{edited}}}"), &[("XFX_MODEL", "a/asked")]),
+        (
+            r#"{"provider":"gateway","backend":"gateway","models":{"llmux":"fable"},"model":"a/used"}"#,
+            &[],
+        ),
+    ] {
+        assert_eq!(said(settings, env).1, Vec::<String>::new(), "{settings}");
+    }
+}
+
+#[test]
+fn a_model_set_up_for_llmux_is_not_sent_to_the_gateway() {
+    // `xfx setup llmux` leaves llmux's own name for a model in the flat key an
+    // older xfx reads, and the Gateway serves no such name.
+    let set_up =
+        r#""llmux_url":"http://127.0.0.1:3456","model":"fable","models":{"llmux":"fable"}"#;
+    for keys in [
+        r#""provider":"gateway","backend":"llmux""#,
+        r#""provider":"gateway","backend":"gateway""#,
+        r#""backend":"gateway""#,
+    ] {
+        let sandbox = Sandbox::new();
+        sandbox.write_user_settings(&format!("{{{keys},{set_up}}}"));
+        let config =
+            RuntimeConfig::load_with(&environment(&sandbox.home, &[]), &sandbox.workspace).unwrap();
+        assert_eq!(config.provider, ProviderId::Gateway, "{keys}");
+        assert_eq!(config.model, xfx::config::DEFAULT_MODEL, "{keys}");
+        assert_eq!(
+            config.sources.model,
+            SettingSource::CompiledDefault,
+            "{keys}"
+        );
+        let line = "user: unused_model; key=model; model=fable was set up for llmux, so \
+                    zai/glm-5.2 is used; /model settles it";
+        assert!(
+            config.diagnostics.iter().any(|d| d.startup_line() == line),
+            "{keys}: {:?}",
+            config.diagnostics
+        );
+    }
+    // One nobody set up for llmux is the Gateway's, whatever it is called.
+    let sandbox = Sandbox::new();
+    sandbox.write_user_settings(r#"{"model":"fable","models":{"llmux":"opus"}}"#);
+    let config =
+        RuntimeConfig::load_with(&environment(&sandbox.home, &[]), &sandbox.workspace).unwrap();
+    assert_eq!(config.model, "fable");
+    assert_eq!(config.diagnostics, []);
+}
+
+#[test]
 fn two_keys_that_agree_are_not_reported_as_a_disagreement() {
     let sandbox = Sandbox::new();
     sandbox.write_user_settings(
@@ -1827,7 +2014,7 @@ fn disagreement_diagnostic_surfaces_in_doctor_json() {
           \"workspaces\":{{{}:{{\"backend\":\"gateway\"}}}}}}",
         serde_json::to_string(&sandbox.workspace.display().to_string()).unwrap()
     ));
-    let run = sandbox.run(&["doctor", "--json"]);
+    let run = sandbox.run_with_env(&["doctor", "--json"], &[("AI_GATEWAY_API_KEY", "a-key")]);
     assert_eq!(run.code, Some(0));
 
     let output: serde_json::Value =
@@ -2258,8 +2445,9 @@ fn the_commands_fx_answers_without_a_launch_answer_with_a_profile_it_refuses() {
             "{args:?}: {}",
             run.stderr
         );
-        let expected = if args == ["session", "last"] { 1 } else { 0 };
-        assert_eq!(run.code, Some(expected), "{args:?}: {}", run.stderr);
+        // `doctor` answers too, and what it says is that the profile fails.
+        let fails = args == ["session", "last"] || args == ["doctor"];
+        assert_eq!(run.code, Some(fails.into()), "{args:?}: {}", run.stderr);
     }
 }
 
@@ -2305,8 +2493,14 @@ fn status_stops_where_fxs_load_fails_and_the_rest_still_answer() {
                 "{name} {args:?}: {}",
                 run.stderr
             );
-            let expected = if args == ["session", "last"] { 1 } else { 0 };
-            assert_eq!(run.code, Some(expected), "{name} {args:?}: {}", run.stderr);
+            // `doctor` answers too, and what it says is that two checks failed.
+            let fails = args == ["session", "last"] || args == ["doctor"];
+            assert_eq!(
+                run.code,
+                Some(fails.into()),
+                "{name} {args:?}: {}",
+                run.stderr
+            );
         }
     }
 }

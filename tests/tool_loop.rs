@@ -3949,6 +3949,53 @@ fn ask_reads_a_workspace_file_and_reports_the_call_between_the_deltas() {
 }
 
 #[test]
+fn ask_parts_the_answers_of_two_steps_by_one_blank_line() {
+    let script = || {
+        FakeGateway::start(vec![
+            Reply::Sse(sse_body(&[
+                text_delta("a0", "I will read the note."),
+                tool_call("c1", "read_file", json!({ "path": "notes.md" })),
+                finish("tool-calls"),
+            ])),
+            read_file_reply("c2", "notes.md"),
+            Reply::Sse(sse_body(&[
+                text_delta("a1", "\n"),
+                text_delta("a1", "It says hi."),
+                finish("stop"),
+            ])),
+        ])
+    };
+    let answer = "I will read the note.\n\nIt says hi.";
+    let sandbox = Sandbox::new();
+    sandbox.write("notes.md", "hi\n");
+    let ask = |format: &[&str]| {
+        let gateway = script();
+        let args = [&["ask", "--no-save"], format, &["read it"]].concat();
+        let run = sandbox.run(
+            &args,
+            &[
+                ("AI_GATEWAY_API_KEY", TEST_KEY),
+                ("XFX_GATEWAY_URL", &gateway.chat_url()),
+            ],
+        );
+        assert_eq!(run.code, Some(0), "stderr={:?}", run.stderr);
+        let sent = gateway.requests()[2].json().to_string();
+        assert!(!sent.contains("note.\\n"), "the model was sent it: {sent}");
+        run
+    };
+
+    assert_eq!(ask(&[]).stdout, format!("{answer}\n"));
+    let events = ask(&["--json"]).events();
+    assert_eq!(events.last().expect("a final event")["output"], answer);
+    let said: String = events
+        .iter()
+        .filter(|event| event["kind"] == "assistant_delta")
+        .filter_map(|event| event["text"].as_str())
+        .collect();
+    assert_eq!(said, answer, "the fragments are not the final answer");
+}
+
+#[test]
 fn ask_refuses_a_path_outside_the_workspace_when_no_directory_was_added() {
     let outside = TempDir::new().expect("outside directory");
     let secret = outside.path().join("secret.txt");
