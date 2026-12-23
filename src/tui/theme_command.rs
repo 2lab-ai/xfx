@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 
 use crate::config::{RuntimeConfig, THEME_KEY};
 
+use super::legible::{legible, Ground};
 use super::notice::Notice;
 use super::sanitize::terminal_safe;
 use super::theme::{colours_on, Look, Mode, Theme};
@@ -83,6 +84,8 @@ pub(crate) struct Themes {
     theme: Theme,
     /// What the terminal said it is, once something did.
     terminal: Option<Mode>,
+    /// The background it answered the launch with, while it is that mode's.
+    reported: Option<[u8; 3]>,
     truecolor: bool,
     /// The session is in tmux, which takes a pane's mode from the pane's
     /// background: while that is a theme's, what it reports is the theme's
@@ -114,6 +117,7 @@ impl Themes {
             standing: Standing::Shown,
             theme: Theme::own(mode),
             terminal: Some(mode),
+            reported: None,
             truecolor: true,
             tmux: false,
             preview: None,
@@ -125,13 +129,13 @@ impl Themes {
     }
 
     /// The theme a launch is in: `variable` (`XFX_THEME`) before the profile's
-    /// setting, on a terminal that said `terminal` of itself; and what to say
+    /// setting, on a terminal that said its mode and its background; and what to say
     /// when the one that was named does not load, which leaves fx's own
     /// colours (`writeFallbackNotice`, `themes.zig:265-299`).
     pub(crate) fn launch(
         config: &RuntimeConfig,
         variable: Option<&str>,
-        terminal: Option<Mode>,
+        (terminal, reported): (Option<Mode>, Option<[u8; 3]>),
         truecolor: bool,
     ) -> (Self, Option<Notice>) {
         let pinned = named_by(variable).map(str::to_string);
@@ -155,6 +159,7 @@ impl Themes {
             settings,
             pinned,
             terminal,
+            reported,
             truecolor,
             ..Self::plain(Mode::Dark, false)
         };
@@ -219,10 +224,29 @@ impl Themes {
         self.terminal.unwrap_or(Mode::Dark)
     }
 
+    /// The theme `name` as this terminal can show it: every word of it over the
+    /// floor, on the background it is drawn on (`super::legible`). The one way
+    /// a theme with a name gets into the session.
+    fn find(&self, name: &str) -> Found {
+        let mode = self.terminal_mode();
+        match self.folder.find(name, mode) {
+            Found::Theme(theme) => {
+                let ground = Ground::of(mode, self.reported, self.truecolor);
+                Found::Theme(legible(*theme, &ground).into())
+            }
+            found => found,
+        }
+    }
+
     /// Takes the terminal's word for what it is, and says what is wrong with
     /// the theme's file for that mode where the theme changes with it.
     pub(crate) fn terminal_is(&mut self, mode: Mode) -> Option<Notice> {
-        if self.terminal.replace(mode) == Some(mode) || self.locked() {
+        if self.terminal.replace(mode) == Some(mode) {
+            return None;
+        }
+        // It says which way round it is now, and not in what colour.
+        self.reported = None;
+        if self.locked() {
             return None;
         }
         self.preview = None;
@@ -245,7 +269,7 @@ impl Themes {
             Value::Off => (Theme::off(own.mode), Standing::Shown, None),
             Value::Own => (own, Standing::Shown, None),
             Value::Pinned(mode) => (Theme::own(*mode), Standing::Shown, None),
-            Value::Named(name) => match self.folder.find(name, own.mode) {
+            Value::Named(name) => match self.find(name) {
                 Found::Theme(theme) => (*theme, Standing::Shown, None),
                 Found::OtherMode => (own, Standing::OtherMode, None),
                 refused => (own, Standing::Fallback, Some(refused)),
@@ -325,7 +349,7 @@ impl Themes {
             Value::Off => Some(Theme::off(mode)),
             Value::Own => Some(Theme::own(mode)),
             Value::Pinned(mode) => Some(Theme::own(mode)),
-            Value::Named(name) => match self.folder.find(&name, mode) {
+            Value::Named(name) => match self.find(&name) {
                 Found::Theme(theme) => Some(*theme),
                 Found::OtherMode => Some(Theme::own(mode)),
                 Found::Missing | Found::Broken(_) => None,
@@ -409,7 +433,7 @@ impl Themes {
 
     /// Why `/theme name` changes nothing, if it does not load.
     fn refusal(&mut self, name: &str) -> Option<String> {
-        let broken = match self.folder.find(name, self.terminal_mode()) {
+        let broken = match self.find(name) {
             Found::Theme(_) | Found::OtherMode => return None,
             Found::Broken(broken) => Some(broken),
             Found::Missing => None,
@@ -515,7 +539,7 @@ impl Themes {
             return None;
         }
         if let Value::Named(name) = &saved {
-            let found = self.folder.find(name, self.terminal_mode());
+            let found = self.find(name);
             if matches!(found, Found::Missing | Found::Broken(_)) {
                 return Some(self.fell_back(Origin::Settings, name, &found));
             }
@@ -539,7 +563,7 @@ impl Themes {
             return None;
         }
         self.files_seen = seen;
-        let broken = match self.folder.find(name, self.terminal_mode()) {
+        let broken = match self.find(name) {
             Found::Theme(_) | Found::OtherMode => {
                 self.preview = None;
                 self.put_on(self.value.clone());
@@ -592,6 +616,7 @@ fn saved(path: &Path, workspace: &Path) -> Option<Value> {
 mod tests {
     use super::*;
     use crate::tui::notice::Tone;
+    use crate::tui::theme::{Ink, Slot, Style};
 
     /// A profile, its settings and its themes, and a session over it.
     struct Home {
@@ -623,7 +648,7 @@ mod tests {
         }
 
         fn launch(&self, variable: Option<&str>) -> (Themes, Option<Notice>) {
-            Themes::launch(&self.config, variable, Some(Mode::Dark), true)
+            Themes::launch(&self.config, variable, (Some(Mode::Dark), None), true)
         }
 
         fn path(&self, name: &str) -> PathBuf {
@@ -642,7 +667,7 @@ mod tests {
     }
 
     const RED: &str = r##"{"colors": {"dim": "#ff0000"}}"##;
-    const BLUE: &str = r##"{"colors": {"dim": "#0000ff"}}"##;
+    const BLUE: &str = r##"{"colors": {"dim": "#8080ff"}}"##;
 
     fn dim(themes: &Themes) -> Option<crate::tui::theme::Style> {
         themes.shown().get(crate::tui::theme::Slot::Dim)
@@ -653,6 +678,29 @@ mod tests {
         *now += CHECK;
         let said = themes.follow(*now);
         said.into_iter().map(|notice| notice.text()).collect()
+    }
+
+    #[test]
+    fn a_word_a_file_would_hide_in_its_own_background_is_black_or_white() {
+        // Against the slot's own background, else the theme's; and a slot
+        // with no colour of its own as the default text, which is white here.
+        let file = r##"{"background": "#202020", "colors": {
+            "dim": "#202020", "hint": "#a0a0a0", "divider": "#202020",
+            "statusline": {"bg": "#f0f0f0"},
+            "selected_completion": {"fg": "#ffffff", "bg": "#fefefe", "bold": true}}}"##;
+        let home = Home::new(r#"{"theme": "mine"}"#, &[("mine.json", file)]);
+        let (themes, said) = home.launch(None);
+        assert_eq!(said, None);
+        let shown = |slot: Slot| themes.shown().get(slot).expect("a style");
+        let (white, black) = (Ink::Rgb(255, 255, 255), Ink::Rgb(0, 0, 0));
+        assert_eq!(shown(Slot::Dim), Style::ink(white));
+        assert_eq!(shown(Slot::Hint), Style::ink(Ink::Rgb(0xa0, 0xa0, 0xa0)));
+        assert_eq!(shown(Slot::Statusline).fg, Some(black));
+        let marked = shown(Slot::Selected);
+        assert_eq!((marked.fg, marked.bold), (Some(black), true));
+        assert_eq!(marked.bg, Some(Ink::Rgb(0xfe, 0xfe, 0xfe)));
+        // A rule is no word.
+        assert_eq!(shown(Slot::Divider), Style::ink(Ink::Rgb(0x20, 0x20, 0x20)));
     }
 
     #[test]
@@ -799,7 +847,7 @@ mod tests {
     #[test]
     fn a_pinned_mode_ignores_the_terminal_until_it_is_let_go() {
         let home = Home::new(r#"{"theme": "light"}"#, &[]);
-        let (mut themes, _) = Themes::launch(&home.config, None, None, true);
+        let (mut themes, _) = Themes::launch(&home.config, None, (None, None), true);
         assert!(themes.locked() && !themes.unsure());
         assert_eq!(themes.mode(), Mode::Light);
         assert_eq!(themes.background(), None, "nobody said what it is on");

@@ -196,7 +196,7 @@ const CUBE: [u8; 6] = [0, 95, 135, 175, 215, 255];
 
 /// The nearest of xterm's 256 to a direct colour, in the cube or on the grey
 /// ramp (`rgbToAnsi256`, `theme.zig:797-815@v0.0.21`). The cube wins a tie.
-fn nearest_indexed(r: u8, g: u8, b: u8) -> u8 {
+pub(crate) fn nearest_indexed(r: u8, g: u8, b: u8) -> u8 {
     let level = |v: u8| {
         let mut best = 0usize;
         for (index, &cube) in CUBE.iter().enumerate() {
@@ -221,6 +221,19 @@ fn nearest_indexed(r: u8, g: u8, b: u8) -> u8 {
         return 232 + step;
     }
     (16 + 36 * ri + 6 * gi + bi) as u8
+}
+
+/// The colour one of xterm's 256 is; `None` for the first sixteen, which are
+/// the terminal's own.
+pub(crate) fn indexed(index: u8) -> Option<[u8; 3]> {
+    match index {
+        0..=15 => None,
+        16..=231 => {
+            let at = usize::from(index - 16);
+            Some([at / 36, at / 6 % 6, at % 6].map(|level| CUBE[level]))
+        }
+        232..=255 => Some([8 + (index - 232) * 10; 3]),
+    }
 }
 
 /// What a theme draws one slot in. Colours and four attributes and nothing
@@ -394,6 +407,12 @@ impl Slot {
     /// (`mark(.dim)`, `ansi.zig:41-47@v0.0.21`).
     fn lifts_dim(self) -> bool {
         matches!(self, Self::Quote | Self::ListMarker | Self::Rule)
+    }
+
+    /// Whether it draws lines and never a word: rules, a table's borders and
+    /// the rail of a quote.
+    pub(crate) fn is_a_line(self) -> bool {
+        matches!(self, Self::Divider | Self::Quote | Self::Rule)
     }
 
     /// Whether it is what a list draws its chosen row in.
@@ -885,6 +904,101 @@ pub(crate) fn drawn(text: &str) -> String {
     out
 }
 
+/// The words of `written` a person could not tell from what they stand on:
+/// under 3 to 1 on a terminal of `text` on `ground`, whose own colours the
+/// bytes may change. A reader of its own, so that it shares nothing with what
+/// it judges.
+#[cfg(test)]
+pub(crate) fn unreadable(written: &str, text: [u8; 3], ground: [u8; 3]) -> Vec<String> {
+    let light = |[r, g, b]: [u8; 3]| {
+        let channel = |value: u8| {
+            let value = f64::from(value) / 255.0;
+            if value <= 0.04045 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b)
+    };
+    let indexed = |index: u8| match index {
+        232..=255 => [8 + (index - 232) * 10; 3],
+        16..=231 => {
+            let at = index - 16;
+            [at / 36, at / 6 % 6, at % 6].map(|level| [0, 95, 135, 175, 215, 255][level as usize])
+        }
+        _ => panic!("one of the terminal's own sixteen: {index}"),
+    };
+    let (user, mut own) = ([text, ground], [text, ground]);
+    let mut shown: [Option<[u8; 3]>; 2] = [None; 2];
+    let mut reverse = false;
+    let mut found = Vec::new();
+    let mut word = String::new();
+    let mut rest = written;
+    while let Some(first) = rest.chars().next() {
+        if first.is_alphanumeric() {
+            let mut colours = [shown[0].unwrap_or(own[0]), shown[1].unwrap_or(own[1])];
+            if reverse {
+                colours.reverse();
+            }
+            let [a, b] = colours.map(|colour| light(colour) + 0.05);
+            if a.max(b) / a.min(b) < 3.0 {
+                word.push(first);
+            }
+        } else if !word.is_empty() {
+            found.push(std::mem::take(&mut word));
+        }
+        if let Some(string) = rest.strip_prefix("\u{1b}]") {
+            let ends = ["\u{1b}\\", "\u{7}"].map(|end| string.find(end).map(|at| (at, end.len())));
+            let (at, len) = ends.into_iter().flatten().min().expect("a string's end");
+            for (which, name) in ["10", "11"].into_iter().enumerate() {
+                let said = string[..at].strip_prefix(name);
+                if let Some(hex) = said.and_then(|said| said.strip_prefix(";#")) {
+                    let value = u32::from_str_radix(hex, 16)
+                        .expect("a colour")
+                        .to_be_bytes();
+                    own[which] = [value[1], value[2], value[3]];
+                }
+                if string[..at] == format!("1{name}") {
+                    own[which] = user[which];
+                }
+            }
+            rest = &string[at + len..];
+            continue;
+        }
+        let Some(sequence) = rest.strip_prefix("\u{1b}[") else {
+            rest = &rest[first.len_utf8()..];
+            continue;
+        };
+        let end = sequence
+            .find(|end: char| ('@'..='~').contains(&end))
+            .expect("a sequence's end");
+        if sequence[end..].starts_with('m') {
+            let mut codes = sequence[..end]
+                .split(';')
+                .map(|code| code.parse().unwrap_or(0));
+            while let Some(code) = codes.next() {
+                match code {
+                    0 => (shown, reverse) = ([None; 2], false),
+                    7 | 27 => reverse = code == 7,
+                    39 | 49 => shown[usize::from(code == 49)] = None,
+                    38 | 48 => {
+                        let mut next = || codes.next().expect("a colour's part");
+                        let colour = match next() {
+                            2 => [next(), next(), next()],
+                            _ => indexed(next()),
+                        };
+                        shown[usize::from(code == 48)] = Some(colour);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        rest = &sequence[end + 1..];
+    }
+    found
+}
+
 /// Rows a painter made, as a terminal is to have them: for a test that holds
 /// them to the sequences of a capture.
 #[cfg(test)]
@@ -1226,16 +1340,7 @@ impl Palette {
 /// answer" has to be tellable from "the terminal said dark" for that question
 /// to be asked at all.
 pub(crate) fn parse_osc11(reply: &str) -> Option<Mode> {
-    let body = reply.strip_prefix("\u{1b}]11;rgb:")?;
-    let body = body
-        .strip_suffix("\u{1b}\\")
-        .or_else(|| body.strip_suffix('\u{07}'))?;
-    let mut components = body.split('/');
-    let mut channel = || component(components.next());
-    let (red, green, blue) = (channel()?, channel()?, channel()?);
-    if components.next().is_some() {
-        return None;
-    }
+    let [red, green, blue] = channels(reply)?;
     // Each channel is at most `0xffff`, so the weighted sum is at most
     // `0xffff * 1000` and stays inside a `u32` without a widening step.
     let luminance = (red * 299 + green * 587 + blue * 114) / 1000;
@@ -1244,6 +1349,23 @@ pub(crate) fn parse_osc11(reply: &str) -> Option<Mode> {
     } else {
         Mode::Dark
     })
+}
+
+/// The background itself, as a whole reply gives it.
+pub(crate) fn reported_background(reply: &str) -> Option<[u8; 3]> {
+    Some(channels(reply)?.map(|channel| (channel >> 8) as u8))
+}
+
+/// A reply's three channels, sixteen bits each.
+fn channels(reply: &str) -> Option<[u32; 3]> {
+    let body = reply.strip_prefix("\u{1b}]11;rgb:")?;
+    let body = body
+        .strip_suffix("\u{1b}\\")
+        .or_else(|| body.strip_suffix('\u{07}'))?;
+    let mut components = body.split('/');
+    let mut channel = || component(components.next());
+    let all = [channel()?, channel()?, channel()?];
+    components.next().is_none().then_some(all)
 }
 
 /// One hexadecimal component of an `OSC 11` reply, scaled to sixteen bits

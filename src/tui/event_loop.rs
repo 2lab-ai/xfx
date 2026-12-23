@@ -6330,7 +6330,7 @@ mod tests {
         .expect("a configuration");
         let dark = Some(super::super::theme::Mode::Dark);
         let (themes, _) =
-            super::super::theme_command::Themes::launch(&config, None, dark, true);
+            super::super::theme_command::Themes::launch(&config, None, (dark, None), true);
         let mut shell = shell();
         shell.dress(themes);
         (home, shell)
@@ -6401,6 +6401,34 @@ mod tests {
                 format!("{ABNORMAL_RESTORE_TMUX}{back}"),
                 "{theme}"
             );
+        }
+    }
+
+    #[test]
+    fn a_dark_theme_on_white_hides_no_word_of_an_answer_or_an_approval() {
+        // The review's own case: every colour the file leaves out is fx's for
+        // a dark screen, and the terminal's own text is white. What an
+        // approval asks about is not to be white on white.
+        use super::super::theme::unreadable;
+        const WHITE: [u8; 3] = [0xff; 3];
+        const BLACK: [u8; 3] = [0; 3];
+        for asked in [asked_inline(), a_change_too_big_for_the_band()] {
+            let (_home, mut shell) =
+                a_session_with_a_theme(r##"{"type": "dark", "background": "#ffffff"}"##);
+            let mut band = Band::new();
+            shell.route_bytes(b"/theme night\r");
+            let mut written = vectors_of(&mut shell, &mut band).concat();
+            shell.start_turn();
+            shell.apply(UiEvent::Delta(
+                "Plain, **bold** and `code`.\n\n> quoted\n\n- item\n\n".to_string(),
+            ));
+            shell.flush_paced();
+            shell.apply(asked);
+            written.push_str(&vectors_of(&mut shell, &mut band).concat());
+            written.push_str(&vectors_of(&mut shell, &mut band).concat());
+            assert!(written.contains("notes.txt"), "{written:?}");
+            assert!(written.contains("Plain"), "{written:?}");
+            assert_eq!(unreadable(&written, WHITE, BLACK), [""; 0], "{written:?}");
         }
     }
 

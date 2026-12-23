@@ -538,11 +538,15 @@ fn hold(
     // The variable a terminal names itself in (`theme_protocol.zig:49-51`).
     let term_program = env_exception!(var("TERM_PROGRAM")).ok();
     let truecolor = theme::truecolor(colorterm.as_deref(), term_program.as_deref());
-    let terminal = theme::measured(
-        cursor.background().and_then(theme::parse_osc11),
-        colorfgbg.as_deref(),
+    let reply = cursor.background();
+    let terminal = theme::measured(reply.and_then(theme::parse_osc11), colorfgbg.as_deref());
+    let reported = reply.and_then(theme::reported_background);
+    let (mut themes, refused) = Themes::launch(
+        config,
+        env_theme.as_deref(),
+        (terminal, reported),
+        truecolor,
     );
-    let (mut themes, refused) = Themes::launch(config, env_theme.as_deref(), terminal, truecolor);
     themes.tmux = tmux;
     let palette = theme::Palette {
         mode: themes.mode(),
@@ -907,6 +911,7 @@ mod info_panel;
 mod inline_completion;
 mod input;
 mod layout;
+mod legible;
 mod marks;
 mod mcp_args;
 mod mcp_menu;
