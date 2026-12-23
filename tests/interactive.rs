@@ -1642,6 +1642,7 @@ fn a_hard_exit_on_a_second_interrupt_still_leaves_a_usable_terminal() {
 fn the_shell_runs_tools_under_the_configured_permission_mode() {
     let gateway = FakeGateway::start(vec![
         Reply::Sse(sse_body(&[
+            support::fake_gateway::text_delta("a0", "Opening the notes."),
             support::fake_gateway::tool_call(
                 "call-1",
                 "read_file",
@@ -1656,7 +1657,13 @@ fn the_shell_runs_tools_under_the_configured_permission_mode() {
     let pty = Pty::open();
     let mut session = start(&sandbox, &pty, sandbox.command_with(&gateway));
 
-    type_and_wait(&session, "read notes.txt", "read it");
+    let shown = type_and_wait(&session, "read notes.txt", "read it");
+    assert!(
+        shown.contains(
+            "Opening the notes.\r\n[tool] read_file running\r\n[tool] read_file ok\r\n\r\nread it"
+        ),
+        "the two answers are not a blank line apart: {shown:?}"
+    );
 
     let body = request_body(&gateway, 1);
     let text = serde_json::to_string(&body).expect("serialize");

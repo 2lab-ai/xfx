@@ -74,6 +74,27 @@ upstream `fx`.** What is and is not implemented lives in
 - An MCP server whose command is not there says so at once instead of being tried
   for a minute and a half.
 - `list_files`, `glob_files` and `grep_files` take an empty path as the workspace.
+- `xfx setup llmux` names the model it chose and how to change it, and no longer
+  says that a model you never chose is missing.
+- `xfx setup llmux` called a daemon that was restarting "not llmux". It says that
+  the answer was cut, and to run it again in a moment.
+- A profile set up for llmux and turned back to the Gateway by hand sent it llmux's
+  own name for the model. It starts from the default model and says so.
+- A terminal that took only part of a colour change, or of the question about its
+  theme, ended the session. xfx finishes either and goes on.
+- A `model` edited by hand in `~/.xfx/settings.json` could be passed over in
+  silence for the one `/model` had saved. xfx says which is used, and keeps the
+  two the same when it writes one.
+- `xfx doctor` exits 1 when a check fails. It exited 0 whatever it found.
+- A reply with no text and no tool call ended the turn in silence. xfx says so and
+  asks the model once to go on when the provider stopped it. A tool call the
+  provider could not read is told to the model twice before the turn ends.
+- `edit_file` edits a file that is not UTF-8 and keeps its other bytes. It sent the
+  model to read the file first, which could never be enough.
+- An image paste waits at most five seconds for the clipboard. A clipboard that
+  never answered left a process waiting for ever.
+- `xfx ask`, `xfx goal` and the line shell ran the answers of two steps together.
+  One blank line stands between them now, in `--json` too.
 
 ### Changed
 

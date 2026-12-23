@@ -72,7 +72,7 @@ are running can be tied back to a source revision; a build from a tag answers
 | **Permissions** | `ask` asks you on the terminal, `auto` asks only about what is not a bounded reversible change or a reporting-only command, `yolo` skips the checks and says so on stderr. |
 | **Sessions** | Every turn is recorded to an append-only log under `~/.xfx/sessions/<id>/`, with an atomically published manifest. `xfx sessions`, `xfx session <id>`, and `xfx ask --resume last` read it back. `--no-save` writes nothing at all. |
 | **Context** | xfx's own short working instructions, your `~/.xfx/AGENTS.md` for every project, and bounded `AGENTS.md` files from the filesystem root down to your workspace, refreshed every turn rather than remembered; then the folder, platform, date, branch, permission mode and model. Only you can ask for a commit, a push or a pull request, in the conversation or in your own file. |
-| **Diagnostics** | `xfx status [--json]` and `xfx doctor [--json]` report what xfx resolved, without needing a credential and without creating anything. |
+| **Diagnostics** | `xfx status [--json]` and `xfx doctor [--json]` report what xfx resolved, without needing a credential and without creating anything. `doctor` exits 1 when a check fails. |
 
 ## What it does not do
 
@@ -167,9 +167,10 @@ Read this before using `--auto` or `--yolo` on a repository you care about.
   and sends it to one endpoint. **What the model reads is a different question,
   and the answer is that it is saved.** Every file's contents and every
   command's output that a tool returns is written verbatim to
-  `~/.xfx/sessions/<id>/events.jsonl` as owner-only (`0600`) plaintext, so if
-  you have the model read a file holding your own secrets, that secret is on
-  disk in the session log. Use `--no-save` for a turn that must leave nothing
+  `~/.xfx/sessions/<id>/events.jsonl` as owner-only (`0600`) plaintext, and so
+  are the model's answers and, on llmux, its reasoning, which the provider wants
+  back with the next request. So if you have the model read a file holding your
+  own secrets, that secret is on disk in the session log until you delete it. Use `--no-save` for a turn that must leave nothing
   behind.
 - **What you submit at the full-screen shell's composer is kept too.** Every
   prompt and command line -- a collapsed paste as the text it stands for -- is

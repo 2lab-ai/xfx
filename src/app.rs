@@ -354,7 +354,12 @@ async fn run_streams(
                 "{}",
                 snapshot.render(OutputFormat::from_json_flag(json))
             )?;
-            Ok(ExitCode::SUCCESS)
+            // A script reads the code: a failed check is a turn that cannot
+            // run, a warning is not (`cli_surface.zig:11021` at v0.0.21).
+            Ok(match snapshot.fail_count {
+                0 => ExitCode::SUCCESS,
+                _ => ExitCode::from(REJECTED_EXIT_CODE),
+            })
         }
         Command::Rejected { message } => {
             // Diagnostics go to stderr so a rejected `--json` invocation never
@@ -879,10 +884,21 @@ impl EventSink for CopyErrorNamed<'_> {
     /// what the turn produced, and a wait is not.
     fn resending(&mut self, resend: &crate::output::Resend<'_>) {
         if self.json {
-            let line = crate::output::resend_line(&resend.cause(), resend.delay, resend.attempt);
-            let _ = writeln!(io::stderr(), "[notice] {line}");
+            self.remark(&crate::output::resend_line(
+                &resend.cause(),
+                resend.delay,
+                resend.attempt,
+            ));
         } else {
             self.inner.resending(resend);
+        }
+    }
+
+    fn remark(&mut self, sentence: &str) {
+        if self.json {
+            let _ = writeln!(io::stderr(), "[notice] {sentence}");
+        } else {
+            self.inner.remark(sentence);
         }
     }
 
@@ -892,6 +908,10 @@ impl EventSink for CopyErrorNamed<'_> {
 
     fn output_tokens(&mut self, progress: crate::agent::tokens::Progress) {
         self.inner.output_tokens(progress);
+    }
+
+    fn answer_follows(&mut self) -> io::Result<()> {
+        self.inner.answer_follows()
     }
 
     fn goal_marker(&mut self, text: &str) -> io::Result<()> {
@@ -1248,6 +1268,14 @@ fn doctor_checks(config: &RuntimeConfig) -> Vec<DoctorCheck> {
         checks.retain(|check| check.name != "config" && check.name != "startup");
         checks.insert(1, fail("config", "failed to load config"));
         checks.push(fail("startup", "failed to resolve startup settings"));
+    } else if let Some(error) = config.launch_refusal(crate::config::Launch::Ask) {
+        // `status` answers for a profile no turn starts with, so that is said
+        // here, and as a failure (`doctor_runtime.zig:349-371` at v0.0.21).
+        let detail = format!(
+            "`xfx ask` refuses ~/{}/settings.json: {error}",
+            crate::config::PROFILE_DIR_NAME
+        );
+        checks.insert(1, DoctorCheck::new("config", CheckStatus::Fail, detail));
     }
     checks
 }

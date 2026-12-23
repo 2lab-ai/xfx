@@ -5580,7 +5580,13 @@ fn status_reports_the_permission_mode_the_flags_selected() {
 fn doctor_says_what_the_current_mode_will_do_without_being_asked() {
     let sandbox = Sandbox::new();
     let check = |mode: &str| -> Value {
-        let run = sandbox.run(&["doctor", "--json"], &[("XFX_PERMISSION_MODE", mode)]);
+        let run = sandbox.run(
+            &["doctor", "--json"],
+            &[
+                ("XFX_PERMISSION_MODE", mode),
+                ("AI_GATEWAY_API_KEY", "a-key"),
+            ],
+        );
         assert_eq!(run.code, Some(0), "stderr={:?}", run.stderr);
         let document: Value = serde_json::from_str(run.stdout.trim()).expect("one JSON document");
         document["checks"]
