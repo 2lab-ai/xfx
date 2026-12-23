@@ -45445,13 +45445,15 @@ mod tests {
         // fx trusts the list, and takes its painted rows, only from a frame
         // whose receipt shows the file picker (`picker_kind == .file`,
         // `app_render_runtime.zig:1854-1857@481104fd`). The read-only panel
-        // outranks a list a paste opens under it (`Self::slot`; the paste
-        // reaches the composer, `Self::pasted`), so a frame lands showing the
-        // panel while the list exists: it leaves the count at six, and the
-        // Down after the panel closes is spent.
+        // outranks a list an unsent prompt opens under it as it comes back
+        // (`Self::slot`, `Self::put_unsent_back`), so a frame lands showing
+        // the panel while the list exists: it leaves the count at six, and
+        // the Down after the panel closes is spent.
         let (_workspace, mut shell) = in_ws2(40, 120);
         shell.open_info_panel(fx_status_panel());
-        pasted(&mut shell, "@");
+        shell
+            .shell
+            .put_unsent_back(&HistoryEntry::new("@".to_string(), Vec::new()));
         listed(&mut shell);
         assert!(
             matches!(shell.slot(), Some(Slot::Info(_))),
@@ -58832,14 +58834,15 @@ mod tests {
     }
 
     #[test]
-    fn the_panel_swallows_every_key_it_does_not_bind_and_a_paste_reaches_the_composer() {
+    fn the_panel_swallows_every_key_it_does_not_bind_and_refuses_a_paste() {
         // `cap/panels/new/fx-p5-panels-keys-40x120-{btab,tab-pgdn,paste,
-        // ctrl-c,after-ctrl-c-esc}`: Shift-Tab changes no mode, Tab and Page
-        // Down change nothing, a paste leaves the panel as it was and lands in
-        // the hidden composer, a Ctrl-C neither arms the exit nor clears that
-        // draft, and Escape shows it.
+        // ctrl-c,after-ctrl-c-esc}` v0.0.21: Shift-Tab changes no mode, Tab and
+        // Page Down change nothing, a paste leaves the panel as it was and is
+        // refused in the status line, a Ctrl-C neither arms the exit nor clears
+        // the draft behind it, and Escape shows that.
         let mut shell = shell(40, 120);
         let mode = shell.mode;
+        shell.route_bytes(b"typed words");
         shell.open_info_panel(fx_status_panel());
         let open = shell.band_rows();
         assert_eq!(open.len(), 1 + 13 + 1 + 1);
@@ -58849,12 +58852,20 @@ mod tests {
         assert_eq!(shell.mode, mode, "Shift-Tab moved the mode under the panel");
         shell.route_bytes(b"\t\x1b[6~\x1b[5~x/");
         assert_eq!(shell.band_rows(), open, "a key it does not bind moved it");
-        assert!(shell.editor.is_empty(), "a typed key reached the composer");
+        assert_eq!(
+            shell.editor.text(),
+            "typed words",
+            "a typed key reached the composer"
+        );
 
         pasted(&mut shell, "pasted words");
+        assert_eq!(
+            noted(&mut shell).as_deref(),
+            Some("paste not added while a menu is open; paste again")
+        );
         assert_eq!(shell.band_rows(), open, "the paste moved the panel");
         assert!(shell.info_panel.is_some());
-        assert_eq!(shell.editor.text(), "pasted words");
+        assert_eq!(shell.editor.text(), "typed words");
 
         shell.route_bytes(&[0x03]);
         assert!(
@@ -58864,13 +58875,13 @@ mod tests {
         assert_eq!(shell.band_rows(), open);
         assert_eq!(
             shell.editor.text(),
-            "pasted words",
+            "typed words",
             "a Ctrl-C cleared the draft"
         );
 
         escape(&mut shell);
         assert!(shell.info_panel.is_none());
-        assert_eq!(shell.band_rows()[0], composer_row("pasted words"));
+        assert_eq!(shell.band_rows()[0], composer_row("typed words"));
         assert!(shell.document().is_empty());
         assert!(shell.sent.try_recv().is_err());
     }
