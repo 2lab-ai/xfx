@@ -4384,7 +4384,7 @@ impl Shell {
             self.announce(notice::Notice::warning("model", MODEL_NOT_RESTORED));
         }
         if let Some(moved) = replay.moved {
-            self.announce(notice::Notice::neutral("session", moved));
+            self.announce(notice::Notice::information("session", moved));
         }
         // **A resume or a fork is activity**, as upstream's is
         // (`startResumedSessionWarmup` -> `startModelCacheWarmup`,
@@ -35271,12 +35271,16 @@ mod tests {
         let mut shell = shell(24, 240);
         let mut replay = replay(Some("first question alpha"), Vec::new());
         replay.model_replaced = true;
+        replay.moved = Some("/a no longer exists".to_string());
         shell.apply(UiEvent::Resumed(replay));
         let mut expected = said(notice::Notice::neutral(
             "session resumed",
             "first question alpha",
         ));
         expected.extend(said(notice::Notice::warning("model", MODEL_NOT_RESTORED)));
+        // And that its folder is gone, with fx's mark for it
+        // (`writeLaunchFolderGone`, `app_session_runtime.zig:2389@1790ba8e6`).
+        expected.extend(["i session: /a no longer exists".to_string(), String::new()]);
         assert_eq!(shell.document(), expected);
         // An ordinary resume says nothing of it.
         let mut quiet = self::shell(24, 240);

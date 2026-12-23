@@ -109,6 +109,10 @@ impl Notice {
         Self::new(Tone::Neutral, topic, body)
     }
 
+    pub(crate) fn information(topic: impl Into<String>, body: impl Into<String>) -> Self {
+        Self::new(Tone::Information, topic, body)
+    }
+
     pub(crate) fn warning(topic: impl Into<String>, body: impl Into<String>) -> Self {
         Self::new(Tone::Warning, topic, body)
     }
