@@ -16128,12 +16128,15 @@ mod tests {
     }
 
     #[test]
-    fn a_menu_question_the_return_from_the_full_transcript_never_painted_takes_no_answer() {
-        // opus-B (b): the band `restore_primary` gives the plane back with
-        // carries `/mcp`'s question, and the menu marks it drawn as it is
+    fn a_menu_question_no_frame_painted_takes_no_answer_and_ctrl_o_leaves_it_up() {
+        // opus-B (b): the menu marks `/mcp`'s question drawn as its row is
         // composed. Refused -- by the frame's own check, or by the screen --
-        // it was never painted, so an Enter answers nothing until a frame
-        // that lands draws it again.
+        // that frame was never painted, so an Enter answers nothing until one
+        // that lands draws it again. And a menu that searches with the
+        // composer takes the plane back before the frame
+        // (`footerMenuTakesFrame`, `app_render_runtime.zig` v0.0.21), so under
+        // Ctrl-O the question never leaves the screen, and an Enter answers
+        // what the person still reads.
         let fixture =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/mcp_fixture.sh");
         for screen_refuses in [false, true] {
@@ -16146,6 +16149,7 @@ mod tests {
             let entry = serde_json::json!({"command": "/bin/sh", "args": [&fixture]});
             let written = serde_json::json!({"mcpServers": {"keep": entry}}).to_string();
             std::fs::write(&profile, &written).expect("the profile");
+            let saved = || std::fs::read_to_string(&profile).expect("the profile");
             let runtime = crate::mcp::McpRuntime::new(crate::mcp::Paths {
                 profile: Some(profile.clone()),
                 settings: Some(xfx.join("settings.json")),
@@ -16193,7 +16197,6 @@ mod tests {
             shell.settle_band(Instant::now() + Duration::from_secs(1));
             enter(&mut shell);
             enter(&mut shell);
-            frame(&mut shell, &mut band, false);
             let asked =
                 super::super::mcp_menu::Screen::Confirm(super::super::mcp_menu::Choice::Remove);
             assert_eq!(
@@ -16201,11 +16204,7 @@ mod tests {
                 Some(asked),
                 "the question was never asked"
             );
-            // Ctrl-O over it, and Ctrl-O back: the band that returns refused.
-            shell.route_read(b"\x0f");
-            frame(&mut shell, &mut band, false);
-            assert!(band.on_alternate(), "the full transcript took no plane");
-            shell.route_read(b"\x0f");
+            // The frame that would paint it is refused.
             if screen_refuses {
                 frame(&mut shell, &mut band, true);
             } else {
@@ -16213,25 +16212,23 @@ mod tests {
                 frame(&mut shell, &mut band, false);
                 band.untamper();
             }
-            assert!(
-                band.on_alternate(),
-                "the refused return gave the plane back"
-            );
             enter(&mut shell);
             // Read without composing a frame: `band_rows` would mark the
-            // question drawn, and the retry below would prove nothing (opus-Y).
+            // question drawn, and the rest would prove nothing (opus-Y).
             assert_eq!(
                 shell.mcp_screen(),
                 Some(asked),
                 "a question no frame painted was answered (screen refuses: {screen_refuses})"
             );
-            assert_eq!(
-                std::fs::read_to_string(&profile).expect("the profile"),
-                written
-            );
-            // The next frame lands, and draws it: now Enter answers.
+            assert_eq!(saved(), written);
+            // The next frame lands and draws it, and Ctrl-O leaves it there.
             frame(&mut shell, &mut band, false);
-            assert!(!band.on_alternate(), "the retry never gave the plane back");
+            shell.route_read(b"\x0f");
+            assert_eq!(shell.screen_owner(), ScreenOwner::Alternate);
+            frame(&mut shell, &mut band, false);
+            assert!(!band.on_alternate(), "the full transcript took the plane");
+            assert_eq!(shell.mcp_screen(), Some(asked));
+            assert_eq!(saved(), written);
             enter(&mut shell);
             assert_ne!(
                 shell.mcp_screen(),

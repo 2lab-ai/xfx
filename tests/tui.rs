@@ -71,7 +71,7 @@ fn menu_on_screen(session: &Session, (rows, cols): (usize, usize), menu: &[&str]
     session.wait_until(&format!("the menu to be {menu:?} over {keys:?}"), |text| {
         Screen::painted(text, rows, cols).is_some_and(|screen| {
             screen.menu().is_some_and(|shown| shown == menu)
-                && screen.row_text(screen.hint_row()).contains(keys)
+                && screen.row_text(screen.hint_row()).trim() == keys
         })
     });
 }
@@ -80,6 +80,13 @@ fn menu_on_screen(session: &Session, (rows, cols): (usize, usize), menu: &[&str]
 /// use, and of the skills menu (fx v0.0.20 at 24x80 and at 40x120).
 const SLASH_KEYS: &str = "\u{2191}\u{2193} navigate     enter use     esc close";
 const MODEL_KEYS: &str = "\u{2191}\u{2193} navigate     tab provider     enter use     esc close";
+
+/// The same menu's while no list could be read: nothing to use and no
+/// provider to change to (`fx-model-reask-40x120-menu-failed` v0.0.21).
+const EMPTY_MODEL_KEYS: &str = "esc close";
+
+/// The same menu's over the models of one provider.
+const ONE_PROVIDER_KEYS: &str = "\u{2191}\u{2193} navigate     enter use     esc close";
 const SKILL_KEYS: &str = "\u{2191}\u{2193} navigate     tab source     enter use     esc close";
 
 /// [`on_screen`] for a notice that names a path: the notice is found
@@ -6681,19 +6688,20 @@ fn every_slash_command_is_answered_by_the_session_rather_than_by_the_model() {
     session.type_bytes(b"/version\r");
     session.wait_for("version:");
     session.type_bytes(b"/model\r");
-    // `/model`'s menu, which only it opens: its key help says `tab provider`.
+    // `/model`'s menu, which only it opens. With no list read its key help
+    // says `esc close` and no more.
     // This fake publishes no catalog, so the menu says the load failed -- and
     // the catalog request is not a turn ([`FakeGateway::catalog_requests`]).
     menu_on_screen(
         &session,
         (24, 80),
         &["models   < All >", "", "  unable to load models."],
-        "tab provider",
+        EMPTY_MODEL_KEYS,
     );
     // Escape takes it down; the hint row painted back is what says it settled,
     // a lone ESC being the Escape key only after 50 ms of quiet.
     session.type_bytes(&[0x1b]);
-    on_screen(&session, (24, 80), &["glm-5.2"], &["tab provider"]);
+    on_screen(&session, (24, 80), &["glm-5.2"], &["esc close"]);
     // Bare, so it opens the provider column without switching anything --
     // which still proves the name is answered by the session, and still costs
     // the provider nothing. The column's second row is the needle: no answer
@@ -6917,10 +6925,10 @@ fn a_slash_word_opens_a_menu_that_completes_without_taking_the_caret() {
         &session,
         (24, 80),
         &["models   < All >", "", "  unable to load models."],
-        "tab provider",
+        EMPTY_MODEL_KEYS,
     );
     session.type_bytes(&[0x1b]);
-    on_screen(&session, (24, 80), &["glm-5.2"], &["tab provider"]);
+    on_screen(&session, (24, 80), &["glm-5.2"], &["esc close"]);
 
     // A partial word and a Return runs the command the menu marked for it,
     // in that one Return (`input_submit_runtime.zig:1087-1089`).
@@ -7575,10 +7583,9 @@ fn usage_reads_the_gateways_report_only_while_open_and_draws_its_names_inert() {
         &session,
         (40, 120),
         &[
-            "usage: API key (AI_GATEWAY_API_KEY)",
-            "updated just now",
-            "today       $0.4435         3    102K",
-            "\u{276f} anthropic/claude-opus-5",
+            "Usage 2  today  7d  [month]",
+            "API key (AI_GATEWAY_API_KEY) \u{b7} updated just now",
+            "  anthropic/claude-opus-5",
             "evil/\\x1b]0;pwned\\x07\\x1b[2Jname",
         ],
         &[],
@@ -7614,7 +7621,7 @@ fn usage_reads_the_gateways_report_only_while_open_and_draws_its_names_inert() {
 
     // Closed, an hour on: nothing is asked.
     session.type_bytes(&[0x1b]);
-    on_screen(&session, (40, 120), &["glm-5.2"], &["usage: API key"]);
+    on_screen(&session, (40, 120), &["glm-5.2"], &["API key"]);
     for hour_quarter in 1..=4 {
         std::fs::write(
             &clock,
@@ -10705,7 +10712,7 @@ mod faults {
         let sandbox = Sandbox::new();
         let (_gateway, mut command) = quoting(&sandbox, false);
         // A reader that has stopped reading: the pipe is full before xfx runs.
-        let (reader, writer) = std::io::pipe().expect("a pipe");
+        let (reader, writer) = xfx::process::pipe().expect("a pipe");
         rustix::io::ioctl_fionbio(&writer, true).expect("not blocking");
         while rustix::io::write(&writer, &[b'.'; 512]).is_ok() {}
         while rustix::io::write(&writer, b".").is_ok() {}
@@ -12383,7 +12390,7 @@ fn the_model_menu_lists_the_daemons_models_and_a_choice_is_saved_for_the_next_la
             "  claude-fable-5[1m]   1M context",
             "  plain-model",
         ],
-        MODEL_KEYS,
+        ONE_PROVIDER_KEYS,
     );
 
     // Down to the second row and Enter: that model, applied at once.
@@ -12572,8 +12579,8 @@ fn a_bare_model_on_the_gateway_lists_its_catalog_asked_with_the_turns_key() {
     let all = [
         "models   < All >",
         "",
-        "  openai/gpt-6-astra        400K context   128K output   Fast mode, Ultrafast mode",
-        "  anthropic/claude-opus-5     1M context    64K output   Fast mode",
+        "  openai/gpt-6-astra        400K context   128K output   \u{26a1}\u{fe0e}",
+        "  anthropic/claude-opus-5     1M context    64K output   \u{26a1}\u{fe0e}",
         "  fake/model-a",
         "  xai/grok-4.7",
         "",
@@ -12585,11 +12592,11 @@ fn a_bare_model_on_the_gateway_lists_its_catalog_asked_with_the_turns_key() {
     for vendor in [
         [
             "models   < Anthropic >",
-            "  anthropic/claude-opus-5   1M context   64K output   Fast mode",
+            "  anthropic/claude-opus-5   1M context   64K output   \u{26a1}\u{fe0e}",
         ],
         [
             "models   < OpenAI >",
-            "  openai/gpt-6-astra   400K context   128K output   Fast mode, Ultrafast mode",
+            "  openai/gpt-6-astra   400K context   128K output   \u{26a1}\u{fe0e}",
         ],
         ["models   < xAI >", "  xai/grok-4.7"],
         ["models   < Others >", "  fake/model-a"],
@@ -12611,22 +12618,21 @@ fn a_bare_model_on_the_gateway_lists_its_catalog_asked_with_the_turns_key() {
     );
 
     // Down to opus and Enter: this catalog lists no levels for it and it
-    // offers Fast, so the menu goes on into the speed column at `auto`, `fast`
-    // marked (`beginExactModelSelection` -> `beginModelPickerOptions`,
-    // `input_completion_runtime.zig:1227-1262`); `normal` and Enter applies
-    // it, saved, and the footer follows it.
+    // offers Fast, so the menu goes on into the speed column at `default`, the
+    // speed in use marked and no other previewed; Enter keeps it, and the
+    // footer follows the model.
     session.type_bytes(b"\x1b[B");
     session.type_bytes(b"\r");
     on_screen(
         &session,
         (40, 120),
         &[
-            "\u{2503} /model anthropic/claude-opus-5 auto",
-            "auto \u{b7} opus 5 \u{b7} \u{26a1}\u{fe0e}",
+            "\u{2503} /model anthropic/claude-opus-5 default",
+            "auto \u{b7} opus 5",
         ],
-        &[],
+        &["\u{26a1}"],
     );
-    session.type_bytes(b"normal\r");
+    session.type_bytes(b"\r");
     session.wait_for("Switched to anthropic/claude-opus-5 (effort: default, speed: normal)");
     on_screen(&session, (40, 120), &["auto \u{b7} opus 5"], &["\u{26a1}"]);
     // The router form, over the same catalog without asking for it again.
@@ -12634,14 +12640,10 @@ fn a_bare_model_on_the_gateway_lists_its_catalog_asked_with_the_turns_key() {
     session.wait_for("Switched to xai/grok-4.7 (effort: default, speed: normal)");
     session.type_bytes(b"/model nonexistent-xyz\r");
     session.wait_for("Switched to nonexistent-xyz (effort: default, speed: normal)");
-    // An explicit form the model cannot take is upstream's usage line, and
-    // the text stays in the composer. **Pasted**, as upstream's capture of it
-    // is (`fx-model3-40x120-paste-bad-effort`): typed key by key, the space
-    // after the exact id is the inline column's, which makes the change for a
-    // model with no levels and sends `high` as a prompt
-    // (`fx-model2-40x120-explicit-bad-effort`). The Enter is a key of its own,
-    // after the paste has landed: one in the read that ended the paste would
-    // refuse it (`paste_framing.zig:160-167`).
+    // A level for a model that has none is said to be that, and the text stays
+    // in the composer. The Enter is a key of its own, after the paste has
+    // landed: one in the read that ended the paste would refuse it
+    // (`paste_framing.zig:160-167`).
     session.type_bytes(b"\x1b[200~/model fake/model-a high\x1b[201~");
     on_screen(
         &session,
@@ -12650,19 +12652,19 @@ fn a_bare_model_on_the_gateway_lists_its_catalog_asked_with_the_turns_key() {
         &[],
     );
     session.type_bytes(b"\r");
-    session.wait_for("usage: /model <id> <effort> [normal|fast|ultrafast]");
+    session.wait_for("Reasoning effort is unavailable for the active model");
     session.type_bytes(&[0x15]);
     // Typed, `/model opus` and Enter take the column's marked row, which goes
-    // on into the speed column for the same reason; Enter there takes the
-    // marked `fast`.
+    // on into the speed column for the same reason; Down and Enter there take
+    // `fast`.
     session.type_bytes(b"/model opus\r");
     on_screen(
         &session,
         (40, 120),
-        &["\u{2503} /model anthropic/claude-opus-5 auto"],
+        &["\u{2503} /model anthropic/claude-opus-5 default"],
         &[],
     );
-    session.type_bytes(b"\r");
+    session.type_bytes(b"\x1b[B\r");
     session.wait_for("Switched to anthropic/claude-opus-5 (effort: default, speed: fast)");
     session.type_bytes(b"say something\r");
     session.wait_for("MARKER-A-MODEL-MENU-ANSWERED");
@@ -13024,18 +13026,18 @@ fn the_speed_column_and_the_switches_ride_as_upstreams_provider_options() {
         &session,
         (40, 120),
         &[
-            "\u{2503} /model openai/gpt-6-astra auto",
+            "\u{2503} /model openai/gpt-6-astra default",
             "                                 normal",
             "                                 fast",
             "                                 ultrafast",
         ],
         &[],
     );
-    session.type_bytes(b"\x1b[B\r");
+    session.type_bytes(b"\x1b[B\x1b[B\r");
     session.wait_for("Switched to openai/gpt-6-astra (effort: default, speed: ultrafast)");
     session.type_bytes(b"say something\r");
     session.wait_for("MARKER-A-ULTRA-ANSWERED");
-    // This fake confirms no tier, so the turn says so above its answer, in
+    // This fake confirms no tier, so the turn says so under its answer, in
     // upstream's words (`orchestrator.zig:8015-8022`).
     on_screen(
         &session,

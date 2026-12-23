@@ -446,7 +446,7 @@ pub const SLASH_REGISTRY: &[SlashSpec] = &[
         aliases: &[],
         // Upstream's words (`commands.zig:493`); the grammar is
         // `/ultrafast [on|off|status]`, which its refusal prints.
-        summary: "request Ultra mode when supported",
+        summary: "request Ultrafast mode when supported",
         category: "Model",
         has_args: true,
     },

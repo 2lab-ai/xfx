@@ -246,9 +246,6 @@ pub(crate) enum SessionAction {
     Scope,
     /// Resume the marked session. Enter.
     Resume,
-    /// Close it and empty the search (`cancelSessionMenu`,
-    /// `app_input_runtime.zig:3300-3307`). Escape.
-    Close,
 }
 
 impl SessionAction {
@@ -263,7 +260,6 @@ impl SessionAction {
             Action::PageDown => Some(Self::Page(true)),
             Action::Tab | Action::BackTab => Some(Self::Scope),
             Action::Submit => Some(Self::Resume),
-            Action::Escape => Some(Self::Close),
             _ => None,
         }
     }
@@ -484,6 +480,11 @@ impl SessionPicker {
     pub(crate) fn resuming(&mut self, id: String) {
         self.failure = None;
         self.pending = Some(id);
+    }
+
+    /// Whether a session chosen here is on its way in.
+    pub(crate) fn is_resuming(&self) -> bool {
+        self.pending.is_some()
     }
 
     /// The runtime could not resume `id`: the row under the header says why,
@@ -980,13 +981,9 @@ fn age(updated_at_ms: i64, now_ms: i64) -> String {
     }
 }
 
-/// What the hint row says while the picker is up, on a screen `cols` wide.
+/// What the hint row says while the menu is up, on a screen `cols` wide.
 pub(crate) fn key_help(cols: u16) -> &'static str {
-    KEY_HELP
-        .iter()
-        .copied()
-        .find(|candidate| cells(candidate) <= usize::from(cols))
-        .unwrap_or(KEY_HELP[KEY_HELP.len() - 1])
+    super::picker::keys_that_fit(&KEY_HELP, cols)
 }
 
 #[cfg(test)]
@@ -1561,10 +1558,7 @@ mod tests {
             SessionAction::of(Action::Submit),
             Some(SessionAction::Resume)
         );
-        assert_eq!(
-            SessionAction::of(Action::Escape),
-            Some(SessionAction::Close)
-        );
+        assert_eq!(SessionAction::of(Action::Escape), None);
         assert_eq!(SessionAction::of(Action::Backspace), None);
     }
 
