@@ -36668,8 +36668,9 @@ mod tests {
         // the first and an escape at the second: the channel flattens and
         // spells it (`encodeTerminalSafeInline`, `text_utils.zig:397-417
         // @481104fd`), and the document's row and Ctrl-O's heading carry the
-        // same text. A resumed failure's row says it too, and its line on
-        // Ctrl-O does not, with the whole result under it
+        // same text. What crosses it in a turn is what the result says in one
+        // line (`tools::row::reason`), and a resumed failure's row says that
+        // too; its line on Ctrl-O does not, with the whole result under it
         // (`fx-resume-tools-40x120-ctrl-o`).
         let reason = format!(
             "Path not found: {}\t \r\n{}\u{1b}[2J{}\u{202e}{}",
@@ -36750,13 +36751,20 @@ mod tests {
         }
 
         use crate::session::{RecordedToolCall, TurnConclusion, TurnStep};
+        let gone = serde_json::json!({"path": "gone.txt"});
+        let said_live = crate::tools::row::reason(
+            &crate::tools::read::READ_FILE.shown(&gone),
+            false,
+            CallOutcome::Finished,
+            &reason,
+        );
         let steps = vec![
             TurnStep::Assistant {
                 text: String::new(),
                 tool_calls: vec![RecordedToolCall {
                     id: "r".to_string(),
                     name: "read_file".to_string(),
-                    input: serde_json::json!({"path": "gone.txt"}),
+                    input: gone,
                 }],
                 raw_content: Vec::new(),
                 responses_state: Vec::new(),
@@ -36782,15 +36790,13 @@ mod tests {
                 steps: 1,
             },
         )]);
+        let in_one_line = format!("Path not found: {}", "a".repeat(100));
+        assert_eq!(said_live.as_deref(), Some(in_one_line.as_str()));
         let mut resumed = shell(40, 300);
         resumed.hydrate(bridge::inert_hydration(state), false);
         let document = uncoloured_rows(&resumed.painted_document());
-        // The group's row has the reason as far as its first line's bound.
-        assert!(
-            document.iter().any(|line| line
-                .starts_with("\u{25cf} Couldn't read gone.txt \u{b7} Path not found: aaa")),
-            "{document:#?}"
-        );
+        let row = format!("\u{25cf} Couldn't read gone.txt \u{b7} {in_one_line}");
+        assert!(document.contains(&row), "{document:#?}");
         resumed.route_bytes(b"\x0f");
         let full = uncoloured_rows(&resumed.screen_rows());
         assert!(
