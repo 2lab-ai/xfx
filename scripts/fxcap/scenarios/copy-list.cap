@@ -1,0 +1,62 @@
+# The list of /copy past what copy-targets shows: more blocks than its rows, a
+# filter, a name nothing has, Esc, a block inside a list, and a name picked
+# during a turn whose reply changes what it means, which copies nothing until
+# the line is edited.
+gateway copy-list.json
+wait 2
+type show the parts
+key Enter
+until shown Parts done.
+wait 1
+type /copy
+key Space
+wait 0.8
+snap list
+key Down
+key Down
+key Down
+key Down
+key Down
+key Down
+key Down
+wait 0.4
+snap scrolled
+key NPage
+wait 0.4
+snap page
+key NPage
+wait 0.4
+snap page-past
+type cmd
+wait 0.4
+snap filtered
+type zz
+wait 0.4
+snap none
+key Escape
+wait 0.4
+snap closed
+key C-u
+wait 0.3
+type /copy cmd_npm
+key Enter
+wait 1
+snap transcript
+clip transcript
+type and one more
+key Enter
+wait 1
+type /copy heading_part
+until shown (↑3 ↓40)
+wait 1
+snap changed
+key Enter
+wait 0.6
+snap refused
+key BSpace
+wait 0.6
+snap edited
+key Enter
+wait 1
+snap copied
+clip copied

@@ -50,6 +50,11 @@ upstream `fx`.** What is and is not implemented lives in
   links stay. `xfx ask` takes `--no-color`; its answer is plain text either way.
 - A command the model runs is told by `COLORFGBG` whether your terminal is light
   or dark, when the terminal said so.
+- `/copy ` lists the commands, code blocks, tables and other blocks of the last three
+  answers, and copies the one you pick. A command is copied without its `$ ` prompt
+  and its output. A bare `/copy` still copies the whole last answer.
+- `Ctrl+V` pastes the clipboard's text when there is no picture on it, in the draft
+  and in a menu's search.
 
 ### Fixed
 

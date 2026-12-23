@@ -612,32 +612,13 @@ whole_snap = true
 why = "Unsent text is saved with the session and is in the composer again after a relaunch, with a session or before one. xfx starts with an empty composer, so Enter sends nothing and the rows under it move."
 
 [[cause]]
-id = "v21-copy-target"
-kind = "unit"
-owner = "V1-COPY"
-scenarios = ["copy-targets"]
-snaps = ["*"]
-whole_snap = true
-why = "/copy takes one paragraph, command, block or table of a reply by name, from a list or typed. xfx copies the whole reply and answers an argument as an unknown command."
-
-[[cause]]
-id = "v21-copy-notice"
-kind = "unit"
-owner = "V1-COPY"
-scenarios = ["*"]
-snaps = ["*"]
-fx_row = ' (?:Copied to clipboard\.|No assistant reply to copy\.|Copy target not found\. .*)$'
-xfx_row = '^[*»] clipboard: '
-why = "fx says what /copy did at the right of the footer for a moment. xfx writes a notice into the transcript."
-
-[[cause]]
 id = "v21-plain-note"
 kind = "unit"
 owner = "unowned (V1-NOTICE moved the changed settings; these answers are left)"
 scenarios = ["*"]
 snaps = ["*"]
-fx_row = ' {4}(?:no pending images|cleared pending images|reading clipboard|failed to paste clipboard image: \S+|That edit exceeds the .* limit and was not applied\.|Input that arrived right after the paste was ignored\.)$'
-xfx_row = '^[*»!✗] (?:images: (?:no pending images|cleared pending images|failed to paste clipboard image: )|input: )'
+fx_row = ' {4}(?:no pending images|cleared pending images|That edit exceeds the .* limit and was not applied\.|Input that arrived right after the paste was ignored\.)$'
+xfx_row = '^[*»!✗] (?:images: (?:no pending images|cleared pending images)|input: )'
 why = "fx says some other answers at the right of the status line too, without a topic (`showOn`, src/core/output/status_note.zig:89@1790ba8e6). xfx writes a notice into the transcript, so every row under it stands lower."
 
 [[cause]]

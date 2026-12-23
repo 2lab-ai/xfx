@@ -215,7 +215,10 @@
 #                          image, src/core/hosts/native.zig:398@1da8221ca)
 #                          with scenarios/<file>'s bytes, from a copy in the
 #                          run; `off` (the default) answers nothing and exits
-#                          0. The fake never reads the clipboard.
+#                          0. The fake never reads the clipboard. While it is
+#                          set the clipboard holds no image, so an image read
+#                          exits 1, unless `clipimage` is set too; an empty
+#                          file is a clipboard with neither.
 #   relaunch [<args>...]   starts the binary again in the same pane, with the
 #                          same HOME and environment and these arguments --
 #                          after `keep` and an exit, so a second launch sees
@@ -1179,7 +1182,8 @@ main() {
   # its last argument (`/trace`), for `clipfile`, and exits 0 -- or, while
   # `clipfail on`, exits 1 and keeps nothing. A clipboard-image read (`/paste`,
   # Ctrl-V) is never kept: it writes the `clipimage` file, when one is set, to
-  # the path its script names, and nothing otherwise.
+  # the path its script names; it fails while `cliptext` is, as the real one
+  # does for a clipboard that holds text; and it does nothing otherwise.
   cat > "$run/shim/osascript" <<SHIM
 #!/bin/sh
 if [ -f "$run/clipboard-fail" ]; then exit 1; fi
@@ -1189,6 +1193,8 @@ case \$2 in
       out=\${2#*POSIX file \\"}
       out=\${out%%\\"*}
       cp "$run/clipimage" "\$out" 2>/dev/null
+    elif [ -e "$run/cliptext" ]; then
+      exit 1
     fi
     exit 0
     ;;
