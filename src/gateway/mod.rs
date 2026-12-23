@@ -11,10 +11,9 @@
 //!   bounded decoder in [`sse`].
 //!
 //! **One attempt per call.** `stream` performs exactly one transport attempt and
-//! reports whether the failed attempt provably delivered nothing. Retry policy
-//! belongs to the turn, which is the only layer that knows whether an answer has
-//! already reached the user. Upstream draws the same line: when the agent owns
-//! attempts, the transport's retry count is forced to one
+//! says what went wrong with it ([`ProviderError::trouble`]). Whether and when
+//! the request goes again belongs to the turn. Upstream draws the same line:
+//! when the agent owns attempts, the transport's retry count is forced to one
 //! (`vercel-labs/fx@580a0c5d src/gateway/client.zig:1169-1172`).
 
 pub mod protocol;
@@ -53,12 +52,11 @@ pub const DEFAULT_CHAT_URL: &str = "https://ai-gateway.vercel.sh/v4/ai/language-
 /// can say which ones are acceptable.
 pub const GATEWAY_URL_ENV: &str = "XFX_GATEWAY_URL";
 
-/// How many transport attempts one model step may spend.
-///
-/// An xfx bound, not an upstream constant. It exists so that a single flaky
-/// connection does not fail a turn, and it is small because every attempt past
-/// the first is a chance to duplicate model intent.
-pub const DEFAULT_MAX_ATTEMPTS: u32 = 3;
+/// How long after a request's first failure it may still be sent again where
+/// nobody watches the wait: `ask`, `goal` and the line shell. Upstream's `ask`
+/// has the same five minutes (`default_retry_budget_ms`,
+/// `vercel-labs/fx@v0.0.21 src/core/recovery/recovery.zig`).
+pub const UNWATCHED_RETRIES: Duration = Duration::from_secs(5 * 60);
 
 /// How long a connection may take to establish.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -540,26 +538,112 @@ pub enum ProviderError {
     Image(&'static str),
 }
 
+/// A failure that can pass, so the same request is worth sending again
+/// (`Failure.Kind`'s waiting kinds, `vercel-labs/fx@v0.0.21
+/// src/core/recovery/recovery.zig`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trouble {
+    /// No path to the provider: nothing was sent.
+    Offline,
+    /// The connection was lost, or the stream ended before the answer did.
+    Dropped,
+    /// The provider failed, or has too much to do.
+    Server,
+    RateLimited,
+    /// The provider answered with a stream xfx could not read.
+    Unreadable,
+}
+
 impl ProviderError {
-    /// Whether this failure provably delivered nothing and may be replayed.
+    /// What can pass about this failure, or `None` when the same request would
+    /// fail the same way again: one the provider rejected, a login it refused,
+    /// an allowance that is used up, or a request that never left.
     ///
-    /// Everything ambiguous answers `false`. A retry after an ambiguous delivery
-    /// can duplicate model intent and its cost, which is worse than failing the
-    /// turn (design, "Risks and controls").
-    pub fn is_replayable(&self) -> bool {
+    /// The **one** place that decides it, and total over every error: a new
+    /// one is a compile error here until somebody says which it is.
+    pub fn trouble(&self) -> Option<Trouble> {
         match self {
-            // The connection never opened, so the payload never left.
-            Self::Connect { .. } => true,
-            // The endpoint rejected the request outright and streamed nothing.
-            Self::Status { retryable, .. } => *retryable,
-            // A provider failure delivered in-band. Anthropic sends an overload
-            // or a rate limit as an `error` frame inside a 200, where the
-            // Gateway sends the same condition as a 429 -- so the transport a
-            // failure happened to arrive over must not decide how many attempts
-            // it is worth. The turn still refuses to replay anything that was
-            // already delivered.
-            Self::Protocol(SseError::ProviderFailure { retryable, .. }) => *retryable,
+            Self::Connect { .. } => Some(Trouble::Offline),
+            Self::Transport { .. } => Some(Trouble::Dropped),
+            Self::Status {
+                retryable: true,
+                status,
+                ..
+            } => Some(match status {
+                429 => Trouble::RateLimited,
+                _ => Trouble::Server,
+            }),
+            Self::Protocol(err) => err.trouble(),
+            Self::Status {
+                retryable: false, ..
+            }
+            | Self::Endpoint(_)
+            | Self::Request { .. }
+            | Self::InvalidHeader { .. }
+            | Self::Sink(_)
+            | Self::Cancelled
+            | Self::Image(_) => None,
+        }
+    }
+
+    /// Whether the request was refused here, before a byte of it was written,
+    /// for something about this process rather than about the prompt: a bad
+    /// image copy is said as a request that failed, as upstream says it.
+    pub fn never_left(&self) -> bool {
+        matches!(
+            self,
+            Self::Endpoint(_) | Self::Request { .. } | Self::InvalidHeader { .. }
+        )
+    }
+
+    /// What [`Self::trouble`] is called where a person waits it out, with the
+    /// provider named for the two that are its own.
+    pub fn trouble_name(&self) -> &'static str {
+        let llmux = match self {
+            Self::Connect { subject, .. }
+            | Self::Status { subject, .. }
+            | Self::Protocol(SseError::ProviderFailure { subject, .. }) => {
+                *subject == crate::llmux::SUBJECT
+            }
             _ => false,
+        };
+        match self.trouble() {
+            Some(Trouble::Offline) if llmux => "llmux offline",
+            Some(Trouble::Offline) => "Offline",
+            Some(Trouble::Dropped) => "Connection lost",
+            Some(Trouble::RateLimited) => "Rate limited",
+            Some(Trouble::Unreadable) => "Unreadable reply",
+            Some(Trouble::Server) | None if llmux => "llmux error",
+            Some(Trouble::Server) | None => "Gateway error",
+        }
+    }
+
+    /// The provider's own words for turning the request down, as one line:
+    /// `HTTP 429 \u{b7} rate_limit_error: slow down`.
+    pub fn words(&self) -> String {
+        match self {
+            Self::Status { status, body, .. } => refusal_words(*status, body),
+            Self::Protocol(SseError::ProviderFailure { detail, .. }) => detail.clone(),
+            other => other.to_string(),
+        }
+    }
+
+    /// What says that two refusals are the same one: the status and the code,
+    /// or the words when there is no code -- a message may count seconds down,
+    /// and a body may carry its own request's number. `None` when the provider
+    /// itself turned nothing down.
+    pub(crate) fn refusal(&self) -> Option<String> {
+        match self {
+            Self::Status { status, body, .. } => {
+                let parsed: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+                let code = error_codes(&parsed["error"]).next().map(str::to_string);
+                Some(match code {
+                    Some(code) => format!("{status} {code}"),
+                    None => self.words(),
+                })
+            }
+            Self::Protocol(SseError::ProviderFailure { detail, .. }) => Some(detail.clone()),
+            _ => None,
         }
     }
 
@@ -792,13 +876,9 @@ impl Provider for GatewayProvider {
             })?;
         let headers = self.headers(&request.model)?;
 
-        let response = self
-            .client
-            .post(self.endpoint.url())
-            .headers(headers)
-            .body(body)
-            .send()
-            .await
+        let asked = self.client.post(self.endpoint.url());
+        let response = send_unless_cancelled(asked.headers(headers).body(body), &self.cancel)
+            .await?
             .map_err(|err| transport_failure(GATEWAY_SUBJECT, &err.without_url()))?;
 
         if !response.status().is_success() {
@@ -912,10 +992,86 @@ pub(crate) fn transport_failure(subject: &'static str, err: &reqwest::Error) -> 
     }
 }
 
-/// Statuses the Gateway edge returns without having produced a completion
-/// (`vercel-labs/fx@580a0c5d src/gateway/client.zig:1810-1820`).
+/// Statuses that say the request was fine and this was not the moment for it.
+/// 529 is Anthropic's `overloaded_error` as a status.
 pub(crate) fn is_retryable_status(status: u16) -> bool {
-    matches!(status, 429 | 500 | 502 | 503 | 504)
+    matches!(status, 408 | 429 | 500 | 502 | 503 | 504 | 529)
+}
+
+/// What an error code says can pass, for the codes OpenAI, Anthropic, Google
+/// and the Gateway use, in a stream's own error event as in a refusal's body
+/// (`vercel-labs/fx@v0.0.21 src/gateway/error_codes.zig`). `None` for any
+/// other: it may be a request the provider rejected, which would be rejected
+/// again.
+pub(crate) fn trouble_of_code(code: &str) -> Option<Trouble> {
+    match code {
+        "rate_limit_error"
+        | "rate_limit_exceeded"
+        | "rate_limited"
+        | "too_many_requests"
+        | "resource_exhausted" => Some(Trouble::RateLimited),
+        "api_error"
+        | "bad_gateway"
+        | "deadline_exceeded"
+        | "gateway_stream_terminated"
+        | "gateway_timeout"
+        | "internal"
+        | "internal_error"
+        | "internal_server_error"
+        | "no_available_providers"
+        | "overloaded"
+        | "overloaded_error"
+        | "provider_down"
+        | "provider_error"
+        | "provider_unavailable"
+        | "server_error"
+        | "service_unavailable"
+        | "timeout_error"
+        | "unavailable" => Some(Trouble::Server),
+        _ => None,
+    }
+}
+
+/// The codes an error object carries: its `code`, then its `type`.
+pub(crate) fn error_codes(error: &serde_json::Value) -> impl Iterator<Item = &str> {
+    ["code", "type"]
+        .into_iter()
+        .filter_map(|name| error.get(name)?.as_str())
+}
+
+/// Whether a refusal's body names an allowance that is used up. It arrives as
+/// a 429 like a rate limit, and no wait brings it back (`errorBodyNamesQuota`,
+/// `vercel-labs/fx@v0.0.21 src/gateway/client.zig`).
+fn names_a_used_up_allowance(body: &str) -> bool {
+    let body: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+    let error = &body["error"];
+    let used_up = error_codes(error).any(|code| {
+        matches!(
+            code,
+            "insufficient_quota" | "insufficient_funds" | "credit_card_required"
+        )
+    });
+    used_up
+}
+
+/// `request`, sent, or [`ProviderError::Cancelled`] as soon as the turn is
+/// stopped. A model that thinks first sends no header until it has, so this is
+/// where a stopped turn can wait longest. Dropping the request closes its
+/// connection.
+pub(crate) async fn send_unless_cancelled(
+    request: reqwest::RequestBuilder,
+    cancel: &CancelToken,
+) -> Result<Result<reqwest::Response, reqwest::Error>, ProviderError> {
+    let sent = request.send();
+    tokio::pin!(sent);
+    loop {
+        if let Ok(answered) = tokio::time::timeout(CANCEL_POLL, &mut sent).await {
+            return Ok(answered);
+        }
+        if cancel.is_cancelled() {
+            return Err(ProviderError::Cancelled);
+        }
+    }
 }
 
 /// Only turns have a cancellation token. Poll the same read future through
@@ -938,13 +1094,56 @@ pub(crate) async fn status_error(
             return ProviderError::Status {
                 subject,
                 status,
+                retryable: is_retryable_status(status)
+                    && !(status == 429 && names_a_used_up_allowance(&body)),
                 body,
-                retryable: is_retryable_status(status),
                 retry_after,
             };
         }
     }
     ProviderError::Cancelled
+}
+
+/// A refusal as one line: the status, then the provider, the code and the
+/// message its body names, or the body itself (`formatHttpDiagnostic`,
+/// `gateway_error_format.zig:77-145`).
+fn refusal_words(status: u16, body: &str) -> String {
+    if body.is_empty() {
+        return format!("HTTP {status}");
+    }
+    let parsed: Option<serde_json::Value> = serde_json::from_str(body).ok();
+    let Some(error) = parsed
+        .as_ref()
+        .and_then(|root| root.get("error"))
+        .and_then(serde_json::Value::as_object)
+    else {
+        return format!("HTTP {status}: {body}");
+    };
+    let field = |object: &serde_json::Map<String, serde_json::Value>, name: &str| {
+        object
+            .get(name)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+    };
+    let param = error.get("param").and_then(serde_json::Value::as_object);
+    let code = field(error, "code")
+        .or_else(|| field(error, "type"))
+        .or_else(|| param.and_then(|param| field(param, "name")));
+    let message =
+        field(error, "message").or_else(|| param.and_then(|param| field(param, "message")));
+    let mut text = format!("HTTP {status}");
+    if let Some(provider) = field(error, "provider") {
+        text.push_str(&format!(" \u{b7} Provider: {provider}"));
+    }
+    match (code, message) {
+        (Some(code), Some(message)) if code != message => {
+            text.push_str(&format!(" \u{b7} {code}: {message}"));
+        }
+        (Some(code), _) => text.push_str(&format!(" \u{b7} {code}")),
+        (None, Some(message)) => text.push_str(&format!(" \u{b7} {message}")),
+        (None, None) => {}
+    }
+    text
 }
 
 /// Reads at most `limit` bytes of a failed response body.
@@ -1314,47 +1513,81 @@ mod tests {
     }
 
     #[test]
-    fn only_edge_statuses_are_replayable() {
-        for status in [429, 500, 502, 503, 504] {
+    fn a_status_that_can_pass_is_told_from_a_rejected_request() {
+        for status in [408, 429, 500, 502, 503, 504, 529] {
             assert!(is_retryable_status(status), "{status}");
         }
-        for status in [400, 401, 403, 404, 409, 422, 501] {
+        for status in [400, 401, 402, 403, 404, 409, 413, 422, 501, 505] {
             assert!(!is_retryable_status(status), "{status}");
         }
     }
 
     #[test]
-    fn only_a_connection_setup_failure_and_an_edge_status_are_replayable() {
-        assert!(ProviderError::Connect {
-            subject: GATEWAY_SUBJECT,
-            detail: "refused".to_string()
-        }
-        .is_replayable());
-        assert!(ProviderError::Status {
-            subject: GATEWAY_SUBJECT,
-            status: 503,
-            body: String::new(),
-            retryable: true,
-            retry_after: None,
-        }
-        .is_replayable());
-        for err in [
-            ProviderError::Transport {
-                subject: GATEWAY_SUBJECT,
-                detail: "reset".to_string(),
-            },
-            ProviderError::Status {
-                subject: GATEWAY_SUBJECT,
-                status: 401,
-                body: String::new(),
-                retryable: false,
-                retry_after: None,
-            },
-            ProviderError::Protocol(SseError::MissingFinish),
-            ProviderError::Cancelled,
-            ProviderError::Sink(io::Error::other("closed")),
+    fn a_used_up_allowance_is_told_from_a_rate_limit_by_its_code() {
+        for body in [
+            r#"{"error":{"type":"insufficient_quota","message":"You exceeded your quota"}}"#,
+            r#"{"error":{"code":"insufficient_funds","type":"billing"}}"#,
         ] {
-            assert!(!err.is_replayable(), "{err} must not be replayed");
+            assert!(names_a_used_up_allowance(body), "{body}");
+        }
+        for body in [
+            r#"{"error":{"type":"rate_limit_error","message":"insufficient_quota"}}"#,
+            r#"{"error":"insufficient_quota"}"#,
+            "insufficient_quota",
+            "",
+        ] {
+            assert!(!names_a_used_up_allowance(body), "{body}");
+        }
+    }
+
+    #[test]
+    fn each_failure_says_what_can_pass_about_it() {
+        let subject = GATEWAY_SUBJECT;
+        let status = |status, retryable| ProviderError::Status {
+            subject,
+            status,
+            body: String::new(),
+            retryable,
+            retry_after: None,
+        };
+        let detail = String::new;
+        for (err, trouble) in [
+            (
+                ProviderError::Connect {
+                    subject,
+                    detail: detail(),
+                },
+                Some(Trouble::Offline),
+            ),
+            (
+                ProviderError::Transport {
+                    subject,
+                    detail: detail(),
+                },
+                Some(Trouble::Dropped),
+            ),
+            (status(503, true), Some(Trouble::Server)),
+            (status(408, true), Some(Trouble::Server)),
+            (status(429, true), Some(Trouble::RateLimited)),
+            (status(429, false), None),
+            (status(401, false), None),
+            (
+                ProviderError::Protocol(SseError::MissingFinish),
+                Some(Trouble::Dropped),
+            ),
+            (
+                ProviderError::Protocol(SseError::InvalidToolCall { detail: detail() }),
+                Some(Trouble::Unreadable),
+            ),
+            (
+                ProviderError::Protocol(SseError::CompletionTooLarge { limit: 1 }),
+                None,
+            ),
+            (ProviderError::Cancelled, None),
+            (ProviderError::Sink(io::Error::other("closed")), None),
+            (ProviderError::Image("ImageTooLarge"), None),
+        ] {
+            assert_eq!(err.trouble(), trouble, "{err:?}");
         }
     }
 

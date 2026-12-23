@@ -22,16 +22,14 @@ machine-wide lock, and at most one of them owns `src/tui/shell.rs`.
 
 | ID | Status | Branch | Scope and next evidence |
 |---|---|---|---|
-| V1-RETRY | 🟡 | v1/retry | 503 for a minute, a cut stream and a refused connection all recover. Esc and typing during a wait. |
 | V1-LONGCMD | 🟡 | v1/longcmd | A three-minute command finishes. Wait, stop, quit and hang-up leave no process behind. |
-| V1-RESUME | 🔴 | v1/resume | Folder question, question asked again, note on calls that may have run, 100 MB log. |
+| V1-RESUME | 🟡 | v1/resume | Folder question, question asked again, note on calls that may have run, 100 MB log. |
 | V1-FORK | 🔴 | v1/fork | Fork after the last turn, title on demand, titles on llmux. |
 | V1-MCP | 🟡 | v1/mcp | Connecting row, left-out reasons, missing command, outside edits, five-minute limit. |
-| V1-GUARD | 🟡 | v1/guard | Control files ask in every mode. Masking corpus from v0.0.21. Security review. |
-| V1-AUTO | 🔴 | v1/auto | `auto` asks where a person can answer instead of refusing. Security review. |
-| V1-ISSUES | 🔴 | v1/issues | #6, #14, #16, #27 by code and test. `doctor` exit code. Also: a blank line between the answers of two steps in plain and `--json` output, as in fx. |
-| V1-MENUS | 🔴 | v1/menus | Esc, Ctrl+C, Ctrl+D and Ctrl+O on every menu with a draft and an image. |
-| V1-ROWS | 🔴 | v1/rows | v0.0.21 row corpus and paired captures. |
+| V1-AUTO | 🟡 | v1/auto | `auto` asks where a person can answer instead of refusing. Security review. |
+| V1-ISSUES | 🔴 | v1/issues | #6, #14, #16, #27 by code and test. `doctor` exit code. Also: a blank line between the answers of two steps in plain and `--json` output, as in fx. An answer with nothing in it is asked for once more and then said. |
+| V1-MENUS | 🟡 | v1/menus | Esc, Ctrl+C, Ctrl+D and Ctrl+O on every menu with a draft and an image. |
+| V1-ROWS | 🟡 | v1/rows | v0.0.21 row corpus and paired captures. |
 | V1-STREAM | 🔴 | v1/stream | Partial lines formatted, no flicker, bounded frames. |
 | V1-START | 🔴 | v1/start | Shell output above the launch stays. Late cursor answer. Title. |
 | V1-COMPACT | 🔴 | v1/compact | Percentage, own clock and final time, manual and automatic. |

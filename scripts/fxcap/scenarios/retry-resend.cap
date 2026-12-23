@@ -2,41 +2,34 @@
 # keeps its first words until the second try replaces them; a busy provider
 # (503) names the cause, the wait and the try number, and text sent during the
 # wait joins the request that is waiting; Escape twice ends the turn. fx waits
-# 1, 2, 4, ... s, so each look is at a try number and not at a second. xfx
-# ends the turn at the cut today, so its waits are fixed ones: V1-RETRY takes
-# the `fx: ` off the `until` lines and drops them.
+# 1, 2, 4, ... s, so each look is at a try number and not at a second.
 gateway retry-resend.json
 wait 2
 type answer in full
 key Enter
 until shown PARTIAL-ONE
-fx: until shown (try 2)
+until shown (try 2)
 snap cut
-fx: until shown WHOLE answer
-xfx: wait 2
+until shown WHOLE answer
 wait 1
 snap answered
 snapfull answered
 type now it is busy
 key Enter
-fx: until shown (try 2)
-xfx: wait 0.3
+until shown (try 2)
 snap wait2
-fx: until shown (try 3)
-xfx: wait 0.6
+until shown (try 3)
 snap wait3
 type and one more thing
 key Enter
 wait 0.4
 snap joined
-fx: until shown It worked in the end.
-xfx: wait 3
+until shown It worked in the end.
 wait 1
 snap worked
 type busy for good
 key Enter
-fx: until shown (try 3)
-xfx: wait 3
+until shown (try 3)
 key Escape
 wait 0.4
 snap esc1

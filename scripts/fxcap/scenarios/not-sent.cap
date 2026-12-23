@@ -8,7 +8,7 @@ keep
 wait 2
 type keep this prompt
 key Enter
-fx: until shown Esc to stop
+until shown Esc to stop
 wait 1
 snap asked
 key Enter
@@ -24,7 +24,7 @@ wait 1
 snap stopped
 type a second prompt
 key Enter
-fx: until shown Esc to stop
+until shown Esc to stop
 wait 1
 type /quit
 key Enter

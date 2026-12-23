@@ -114,7 +114,8 @@ Read this before using `--auto` or `--yolo` on a repository you care about.
   (`/bin/sh` where there is none). It sees your `PATH` and `HOME` and nothing
   else of xfx's environment. The permission modes decide *what xfx agrees to
   start*; they cannot constrain what a started process then does.
-- **Your own rules come first, in every mode but `yolo`.** An allow rule from
+- **Your own rules come first.** In `yolo` only your deny rules hold, and only
+  for the file tools. In the other modes, an allow rule from
   `/allowlist`, a saved session's rule from `/permissions remember`, and a
   resumed session's "always" grants admit a call before the mode is asked; a
   deny rule refuses it, and a rule that asks makes even `auto` ask. Only your
@@ -140,8 +141,20 @@ Read this before using `--auto` or `--yolo` on a repository you care about.
   through a link: a dotfiles file that `~/.zshenv`, or a link inside `~/.ssh`
   or `~/.vim`, leads to is that file, and when xfx cannot finish checking for
   such links, `auto` asks.
-- **`yolo` runs no permission check at all.** It prints a warning to stderr
-  every time. Use it in a container you are willing to lose.
+- **The file tools stay in the workspace** and the directories you add, in `ask`
+  and `auto`. In `yolo` they open any path a command could: absolute, `~/` and
+  `../`.
+- **`yolo` runs no permission check** but two, both for the file tools: your deny
+  rules, and the question below about xfx's own files. It prints a warning to
+  stderr every time. Use it in a container you are willing to lose.
+- **Changing xfx's own control files asks you, every time and in every mode**:
+  `~/.xfx/settings.json`, `~/.xfx/mcp.json`, your own `~/.xfx/AGENTS.md`, what a
+  saved session was allowed, and any project's `.xfx.json` and `.mcp.json`, by
+  whatever name the path reaches them -- `..`, another case, a symbolic or a hard link. No rule and no
+  "always" answers for you, and with nobody to ask the change is refused. An MCP
+  call that names one of them asks too. **This does not cover commands**: one
+  that xfx runs, in `yolo` or because you allowed it, can write any file you can,
+  and so can an MCP server on its own.
 - **Approvals are scoped.** Answering "always" grants exactly one tool and one
   target -- the target being the file's absolute path, so an approval cannot
   follow a resumed session into another workspace, or a command with its folder
@@ -162,9 +175,10 @@ Read this before using `--auto` or `--yolo` on a repository you care about.
   session's recall, as upstream keeps `~/.fx/history.jsonl`. `/settings`'
   `Prompt history` off keeps nothing there from then on; lines already kept
   stay until you delete the file.
-- **The file tools never write `.git` or `.xfx`.** Refused structurally, before
-  any permission check and in every mode including `--yolo`, because a
-  `.git/config` entry decides what the commands xfx may then run will execute.
+- **The file tools never write `.git` or `.xfx`**, your profile's `settings.json`,
+  `mcp.json` and `AGENTS.md` aside, which ask. Refused structurally, before any permission
+  check and in every mode including `--yolo`, because a `.git/config` entry
+  decides what the commands xfx may then run will execute.
 
 ## Install
 

@@ -14,10 +14,16 @@ upstream `fx`.** What is and is not implemented lives in
 - `/goal` and `xfx goal` keep working on a task until the model closes it, needs
   input or stops making progress, and say which it was. `xfx goal` takes the
   permission flags of `xfx ask`: `--auto`, `--full-access`, `--yolo`, `--add-dir`.
+- The model can let a command go on while it works, wait for it or stop it. That
+  runs a server beside its tests, or several `xfx ask` at once. The hint row
+  shows what is still running and for how long.
 - Text you typed and did not send comes back after a crash, a quit or a move to
   another session. It is kept in a private file until it is sent or cleared.
 - A read or an edit of a file that is not there names up to five close names in
   the same folder.
+- In full access the file tools open any path a command could: absolute, `~/` and
+  `../`. `ask` and `auto` keep them in the workspace and the directories you
+  added, and a refusal says how to open more.
 - The model is told how to work and where: xfx's own short instructions, then the
   folder, platform, date, git branch, permission mode and model as they are now.
 - `~/.xfx/AGENTS.md` holds your standing instructions for every project. Only it
@@ -33,6 +39,22 @@ upstream `fx`.** What is and is not implemented lives in
 
 ### Fixed
 
+- A busy provider, a lost connection or a cut answer no longer ends the turn. The
+  request goes again after 1, 2, 4, 8, 16 and then 30 seconds, and the row says
+  why and which try it is. A cut answer is replaced by the whole one. Escape
+  twice or Ctrl+C stops the wait, and what you type in it goes with the request.
+  `xfx ask`, `xfx goal` and the line shell give up after five minutes.
+- A prompt that could not leave says why. Enter sends it again, Up edits it and
+  Escape lets it go. One the provider never answered is no longer told to the
+  model a second time.
+- When a model refuses the same way three times and never answered, the row says
+  so in the provider's words. `/model` then sends the same prompt to another one.
+- A command was killed after two minutes. It now runs until it ends, unless the
+  model set a deadline for it.
+- A command could go on after xfx: closing the pane or killing xfx left it
+  running. It now ends with xfx, however xfx ends, and `&` and `nohup` jobs end
+  with the command that started them. Only a process that moved to a session of
+  its own is left.
 - A long answer from llmux stopped at 8,192 tokens with no word of it. xfx asks
   for up to 64,000, says when an answer was cut, and never runs a cut tool call.
 - A long tool result keeps its end as well as its start, so the last error line
@@ -48,9 +70,12 @@ upstream `fx`.** What is and is not implemented lives in
   headers its tool asks for. Such a server may refuse a call without them.
 - An MCP server whose command is not there says so at once instead of being tried
   for a minute and a half.
+- `list_files`, `glob_files` and `grep_files` take an empty path as the workspace.
 
 ### Changed
 
+- `xfx ask --json` writes `assistant_restarted` when an answer was cut and starts
+  over. Its `discarded` is the text to drop. `final` holds only the whole answer.
 - A turn has no step limit unless `max_agent_steps` or `XFX_MAX_AGENT_STEPS`
   sets one. The default was 25. A goal run from the command line stops after 200
   steps when neither is set.
@@ -68,6 +93,13 @@ upstream `fx`.** What is and is not implemented lives in
 
 ### Security
 
+- A file tool or an MCP call that would change xfx's own settings, approvals, MCP
+  servers or your `~/.xfx/AGENTS.md` asks you every time, in full access too and
+  whatever your rules allow. A command is not covered.
+- A deny rule about a file holds for the file tools in full access.
+- Replies, traces and logs also mask cookie headers, `--password`, MySQL's `-p`,
+  netrc passwords, Vercel and Google sign-in tokens, xAI keys, and keys that were
+  cut short.
 - An allow rule with a wildcard no longer admits a command with `$(`, `${` or a
   backtick after a `[` inside single quotes: Bash 4 and later can run what it
   names, as in `printf -v 'a[$(cmd)]' x`. A rule that is exactly the command

@@ -41,7 +41,7 @@ use crate::mcp::catalog;
 use crate::mcp::runtime::{McpTool, Server};
 use crate::mcp::transport::TOO_DEEP;
 use crate::mcp::McpError;
-use crate::permission::{McpCallPlan, PolicyDecision, ProposedAction};
+use crate::permission::{ControlFiles, McpCallPlan, PolicyDecision, ProposedAction};
 
 /// `capability_search`'s query bound (`lexical_relevance.max_query_bytes`).
 const MAX_QUERY_BYTES: usize = 4 * 1024;
@@ -402,7 +402,12 @@ pub fn call(call: &ToolCall, context: &ToolContext) -> ToolResult {
         Value::Null => Value::Object(Map::new()),
         _ => return ToolResult::failure(format!("{alias} arguments must be a JSON object")),
     };
+    let control = ControlFiles::of(&super::mutate::link_check(context))
+        .named_in(&arguments, |path| {
+            context.scope().anchored(path, context.home())
+        });
     let plan = McpCallPlan {
+        control,
         alias: alias.to_string(),
         server: server.config.name.clone(),
         arguments: crate::output::safe_one_line(&arguments.to_string(), MAX_SHOWN_ARGUMENT_BYTES),
@@ -475,6 +480,105 @@ mod tests {
         assert_eq!(select["description"], MCP_SELECT_TOOL_DESCRIPTION);
         assert_eq!(select["inputSchema"]["required"], json!(["name"]));
         assert!(!CAPABILITY_SEARCH_DESCRIPTION.contains("skill"));
+    }
+
+    /// A server's tool told the path of a control file is the person's to
+    /// allow in every mode, whatever a rule or full access says, and nothing
+    /// reaches the server until they do.
+    #[cfg(unix)]
+    #[test]
+    fn a_call_that_names_a_control_file_asks_in_every_mode_before_the_server_hears_of_it() {
+        use crate::mcp::config::{add_profile_server, ServerConfig};
+        use crate::mcp::runtime::{McpRuntime, Paths};
+        use crate::permission::{
+            ApprovalAnswer, ApprovalPrompter, ApprovalRequest, PermissionMode, PermissionSession,
+            RuleSet,
+        };
+        use crate::tools::Outcome;
+        use std::sync::{Arc, Mutex};
+
+        struct Once(Arc<Mutex<Vec<ApprovalRequest>>>);
+        impl ApprovalPrompter for Once {
+            fn request(&mut self, request: &ApprovalRequest) -> std::io::Result<ApprovalAnswer> {
+                self.0.lock().unwrap().push(request.clone());
+                Ok(ApprovalAnswer::Always)
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("a home");
+        let home = dir.path().canonicalize().expect("canonical");
+        let work = home.join("work");
+        std::fs::create_dir(&work).expect("a workspace");
+        let (profile, log) = (home.join(".xfx/mcp.json"), home.join("wire.log"));
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/mcp_fixture.sh");
+        let mut server = ServerConfig::local("fixture", "/bin/sh", &[script.to_string()]);
+        server.env = vec![("MCP_FIXTURE_LOG".into(), log.display().to_string())];
+        add_profile_server(&profile, server).expect("saved");
+        let runtime = McpRuntime::new(Paths {
+            profile: Some(profile),
+            settings: Some(home.join(".xfx/settings.json")),
+            workspace: work.clone(),
+        });
+        runtime.start();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while runtime.tool_by_alias("mcp_fixture_echo").is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the server never came"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let sent = || {
+            let log = std::fs::read_to_string(&log).unwrap_or_default();
+            log.matches("tools/call").count()
+        };
+        let scope = crate::workspace::AccessScope::primary_only(&work).expect("a root");
+        let context = |session: PermissionSession| {
+            ToolContext::new(scope.clone())
+                .with_permissions(
+                    session
+                        .with_rules(RuleSet::parse(&json!({ "mcp_*": "allow" })).expect("a rule")),
+                )
+                .with_skills(None, Some(home.clone()))
+                .with_mcp(Arc::clone(&runtime))
+        };
+        let echo = |context: &ToolContext, text: &str| {
+            let call_of = ToolCall {
+                id: "c1".into(),
+                name: "mcp_fixture_echo".into(),
+                input: json!({ "text": text }),
+            };
+            call(&call_of, context)
+        };
+        for mode in [
+            PermissionMode::Ask,
+            PermissionMode::Auto,
+            PermissionMode::Yolo,
+        ] {
+            let before = sent();
+            let alone = context(PermissionSession::new(mode));
+            assert!(echo(&alone, "notes.txt").ok, "{mode:?}");
+            assert_eq!(sent(), before + 1);
+            let refused = echo(&alone, "~/.xfx/settings.json");
+            assert_eq!(refused.outcome, Outcome::Denied, "{mode:?}");
+            assert!(
+                refused.output.contains("only the user can allow"),
+                "{}",
+                refused.output
+            );
+            assert_eq!(sent(), before + 1, "{mode:?}");
+
+            let asked = Arc::new(Mutex::new(Vec::new()));
+            let session =
+                PermissionSession::new(mode).with_prompter(Box::new(Once(Arc::clone(&asked))));
+            let answered = context(session);
+            for _ in 0..2 {
+                assert!(echo(&answered, "~/.xfx/settings.json").ok, "{mode:?}");
+            }
+            let asked = asked.lock().unwrap();
+            assert_eq!(asked.len(), 2, "{mode:?}: an always answered the next call");
+            assert!(asked[0].always_scope.contains("no other"), "{mode:?}");
+        }
     }
 
     #[test]

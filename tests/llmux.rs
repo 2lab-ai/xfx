@@ -25,7 +25,7 @@ use xfx::gateway::protocol::{
     Completion, CompletionRequest, FinishReason, Message, ToolCall, ToolChoice,
 };
 use xfx::gateway::sse::{SseError, MAX_EVENT_BYTES};
-use xfx::gateway::{CancelToken, DeltaSink, Provider, ProviderError};
+use xfx::gateway::{CancelToken, DeltaSink, Provider, ProviderError, Trouble};
 use xfx::llmux::sse::AnthropicReader;
 use xfx::llmux::LlmuxProvider;
 use xfx::llmux::{protocol, setup};
@@ -922,20 +922,19 @@ fn a_text_delta_for_a_block_nobody_opened_is_dropped() {
 }
 
 #[tokio::test]
-async fn a_transient_in_band_error_is_replayable_and_a_client_error_is_not() {
+async fn an_in_band_error_says_by_its_code_what_can_pass() {
     // Anthropic delivers `overloaded_error` and `rate_limit_error` as HTTP 200
-    // plus an `error` frame. Treating every in-band error as unreplayable gave
-    // llmux zero retries for the most common transient failure, while the same
-    // upstream condition arriving as a 429 on the Gateway path got three.
-    for (kind, replayable) in [
-        ("overloaded_error", true),
-        ("rate_limit_error", true),
-        ("api_error", true),
-        ("invalid_request_error", false),
-        ("authentication_error", false),
-        ("permission_error", false),
-        ("not_found_error", false),
-        ("something_new", false),
+    // plus an `error` frame, where the Gateway has a 429 or a 5xx for the same
+    // condition: the way a failure arrives must not decide what can pass.
+    for (kind, trouble) in [
+        ("overloaded_error", Some(Trouble::Server)),
+        ("rate_limit_error", Some(Trouble::RateLimited)),
+        ("api_error", Some(Trouble::Server)),
+        ("invalid_request_error", None),
+        ("authentication_error", None),
+        ("permission_error", None),
+        ("not_found_error", None),
+        ("something_new", None),
     ] {
         let daemon = FakeLlmux::start(vec![Reply::Sse(anthropic_event(
             "error",
@@ -948,7 +947,7 @@ async fn a_transient_in_band_error_is_replayable_and_a_client_error_is_not() {
             .await
             .0
             .expect_err("an error frame is not a completion");
-        assert_eq!(err.is_replayable(), replayable, "for `{kind}`: {err}");
+        assert_eq!(err.trouble(), trouble, "for `{kind}`: {err}");
         assert!(
             err.to_string().contains("upstream said so"),
             "for `{kind}`: {err}"
@@ -1343,7 +1342,7 @@ async fn a_connection_that_dies_mid_body_is_never_replayed() {
         matches!(err, ProviderError::Transport { .. }),
         "got {err:?}"
     );
-    assert!(!err.is_replayable(), "delivery had already started");
+    assert_eq!(err.trouble(), Some(Trouble::Dropped));
 }
 
 #[tokio::test]
@@ -1364,7 +1363,7 @@ async fn a_non_success_status_carries_the_bounded_body_and_its_replay_verdict() 
     let Err(err) = outcome else {
         panic!("a 429 is not a completion");
     };
-    assert!(err.is_replayable(), "an edge 429 delivered nothing");
+    assert_eq!(err.trouble(), Some(Trouble::RateLimited));
     assert_eq!(err.retry_after(), Some(std::time::Duration::from_secs(2)));
     let message = err.to_string();
     assert!(message.contains("429"), "{message}");
@@ -1375,10 +1374,7 @@ async fn a_non_success_status_carries_the_bounded_body_and_its_replay_verdict() 
     let Err(err) = outcome else {
         panic!("a 400 is not a completion");
     };
-    assert!(
-        !err.is_replayable(),
-        "a rejected request must not be resent"
-    );
+    assert_eq!(err.trouble(), None, "a rejected request must not be resent");
 }
 
 /// What Anthropic answers a model whose output ceiling is lower.
@@ -1590,7 +1586,7 @@ async fn a_daemon_that_is_not_listening_is_a_replayable_connect_failure() {
         .await
         .expect_err("nothing is listening");
     assert!(matches!(err, ProviderError::Connect { .. }), "got {err:?}");
-    assert!(err.is_replayable());
+    assert_eq!(err.trouble(), Some(Trouble::Offline));
 }
 
 #[tokio::test]

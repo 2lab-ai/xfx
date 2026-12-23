@@ -1349,9 +1349,11 @@ struct Span {
 /// URL's `user:password@`, an AWS access key id, a sensitive `KEY=value`
 /// assignment, a known variable's assignment, and a token with a known issuer
 /// prefix. Then the credential shapes `scripts/check-no-secrets.sh` refuses to
-/// let into this repository, which upstream's rules do not all reach: a Google
-/// API key, a Slack token of any kind, a GitHub token shorter than upstream's
-/// 36, a JSON web token, a lowercase `bearer`, and a PEM private key block.
+/// let into this repository, which upstream's rules do not all reach: a Slack
+/// token of any kind, a GitHub token shorter than upstream's 36, a JSON web
+/// token, a lowercase `bearer`, and a PEM private key block. Then a password
+/// or a cookie by the words around it ([`field_at`]), and a key a display cut
+/// short ([`cut_short`]), as fx v0.0.21 finds them.
 ///
 /// Borrowed back when nothing was found, so masking clean text costs a scan.
 pub fn mask_secrets(text: &str) -> Cow<'_, str> {
@@ -1359,8 +1361,16 @@ pub fn mask_secrets(text: &str) -> Cow<'_, str> {
     let mut out: Option<String> = None;
     let mut copied = 0;
     let mut index = 0;
+    let mut line = Line::default();
     while index < bytes.len() {
-        if let Some(span) = secret_at(bytes, index) {
+        let field = || match field_at(bytes, index, &mut line, true) {
+            Field::Secret { start, end, .. } => Some(Span {
+                start,
+                len: end - start,
+            }),
+            Field::None | Field::Open => None,
+        };
+        if let Some(span) = secret_at(bytes, index).or_else(field) {
             let masked = out.get_or_insert_with(|| String::with_capacity(text.len()));
             masked.push_str(&text[copied..span.start]);
             masked.push_str(REDACTED);
@@ -1424,36 +1434,683 @@ fn secret_at(text: &[u8], start: usize) -> Option<Span> {
             return Some(span);
         }
     }
-    xfx_shape(text, start)
+    xfx_shape(text, start).or_else(|| cut_short(text, start))
 }
 
-/// A token with a known issuer prefix, 16 bytes or more with it
-/// (`matchesInlineKey`, `text_utils.zig:664-677`), or a GitHub token
-/// (`matchesGithubToken`, `:679-690`).
+/// How the body of a token goes on, and what tells a key from a name that
+/// starts like one (`TokenBody`, `text_utils.zig:3812-3827@v0.0.21`).
+enum Body {
+    Any,
+    /// Never a dot: `sk-docs.example.com` is a host.
+    Undotted,
+    /// No dot, and a capital or a digit somewhere: `vca_register_driver` is a
+    /// function.
+    Random,
+    /// The same, in pieces joined by dots, one of them this long at least: a
+    /// host's labels are short.
+    Dotted(usize),
+}
+
+/// The tokens known by how they start: the start, the body, and how long the
+/// whole is at least (`inline_token_shapes`, `text_utils.zig:3840-3871@v0.0.21`).
+/// `vck_` starts an AI Gateway key, `vca_` a Vercel access token, `ya29.` and
+/// `1//0` Google's access and refresh tokens, `xai-` an xAI key.
+const TOKENS: &[(&str, Body, usize)] = &[
+    ("sk-", Body::Undotted, 16),
+    ("sk_live_", Body::Undotted, 16),
+    ("pk_live_", Body::Undotted, 16),
+    ("github_pat_", Body::Undotted, 16),
+    ("xoxb-", Body::Undotted, 16),
+    ("xoxp-", Body::Undotted, 16),
+    ("Bearer ", Body::Any, 16),
+    ("vck_", Body::Random, 16),
+    ("vca_", Body::Random, 16),
+    ("AIza", Body::Random, 16),
+    ("ya29.", Body::Dotted(11), 16),
+    ("1//0", Body::Random, 30),
+    ("xai-", Body::Undotted, 16),
+];
+
+const GITHUB: &[&str] = &["ghp_", "gho_", "ghu_", "ghs_", "ghr_"];
+const AWS: &[&str] = &["AKIA", "ASIA", "AIDA", "AGPA", "AROA", "ANPA"];
+
+/// A token with a known issuer prefix (`matchesInlineKey`,
+/// `text_utils.zig:3942-3956@v0.0.21`), or a GitHub token
+/// (`matchesGithubToken`).
 fn inline_key(text: &[u8], start: usize) -> Option<Span> {
     if start > 0 && is_token_byte(text[start - 1]) {
         return None;
     }
-    for prefix in [
-        "sk-",
-        "sk_live_",
-        "pk_live_",
-        "github_pat_",
-        "xoxb-",
-        "xoxp-",
-        "Bearer ",
-    ] {
-        if start + prefix.len() < text.len() && text[start..].starts_with(prefix.as_bytes()) {
-            let end = run_end(text, start + prefix.len(), is_token_byte);
-            if end - start >= 16 {
-                return Some(Span {
-                    start,
-                    len: end - start,
-                });
+    for (prefix, body, least) in TOKENS {
+        if !text[start..].starts_with(prefix.as_bytes()) {
+            continue;
+        }
+        let from = start + prefix.len();
+        let mut end = run_end(text, from, |byte| {
+            is_token_byte(byte) && (byte != b'.' || matches!(body, Body::Any | Body::Dotted(_)))
+        });
+        if let Body::Dotted(_) = body {
+            // The dot that ends a sentence.
+            while end > from && text[end - 1] == b'.' {
+                end -= 1;
             }
+        }
+        let held = &text[from..end];
+        let random = || {
+            held.iter()
+                .any(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+        };
+        let kept = match body {
+            Body::Any | Body::Undotted => true,
+            Body::Random => random(),
+            Body::Dotted(piece) => {
+                random()
+                    && held
+                        .split(|byte| *byte == b'.')
+                        .any(|part| part.len() >= *piece)
+            }
+        };
+        if kept && end - start >= *least {
+            return Some(Span {
+                start,
+                len: end - start,
+            });
         }
     }
     github_token(text, start)
+}
+
+/// The most of a key looked through for the mark that cut it.
+const MAX_CUT_SHORT: usize = 512;
+
+/// The start of a key, a token or a URL's `user:password` that a display cut
+/// short, by the `...` or the `…` where it was cut: too little is left for the
+/// rules above (`maskSecretsCutShort`, `text_utils.zig:3024-3150@v0.0.21`).
+/// The start alone is a placeholder: `sk-...`.
+fn cut_short(text: &[u8], start: usize) -> Option<Span> {
+    let rest = &text[start..text.len().min(start + MAX_CUT_SHORT)];
+    let marked =
+        |at: usize| rest[at..].starts_with(b"...") || rest[at..].starts_with("…".as_bytes());
+    if let Some(credentials) = url_scheme(rest) {
+        let end = run_end(rest, credentials, |byte| {
+            !byte.is_ascii_whitespace() && !b"/?#@.\"'<>".contains(&byte) && byte != 0xe2
+        });
+        let colon = rest[credentials..end]
+            .iter()
+            .position(|byte| *byte == b':')?;
+        let port = rest[credentials + colon + 1..end]
+            .iter()
+            .all(u8::is_ascii_digit);
+        return (marked(end) && !port).then_some(Span {
+            start: start + credentials,
+            len: end - credentials,
+        });
+    }
+    if start > 0 && is_token_byte(text[start - 1]) {
+        return None;
+    }
+    let prefix = TOKENS
+        .iter()
+        .map(|(prefix, ..)| *prefix)
+        .chain(GITHUB.iter().chain(AWS).copied())
+        .find(|prefix| rest.starts_with(prefix.as_bytes()))?;
+    let end = run_end(rest, prefix.len(), |byte| {
+        is_token_byte(byte) && byte != b'.'
+    });
+    // `Bearer abc...`: the word stays, as nothing of it is the key.
+    let lead = if prefix == "Bearer " { prefix.len() } else { 0 };
+    (end > prefix.len() && marked(end)).then_some(Span {
+        start: start + lead,
+        len: end - lead,
+    })
+}
+
+/// Where the authority of an `http` or `https` URL starts, in any case.
+fn url_scheme(text: &[u8]) -> Option<usize> {
+    [&b"https://"[..], b"http://"]
+        .into_iter()
+        .find(|scheme| {
+            text.get(..scheme.len())
+                .is_some_and(|start| start.eq_ignore_ascii_case(scheme))
+        })
+        .map(<[u8]>::len)
+}
+
+// ---------------------------------------------------------------------------
+// passwords and cookies, by the words around them
+// ---------------------------------------------------------------------------
+
+/// How far back in its line a rule reads, and how far on it looks for the
+/// quote that closes a value (`max_field_line_bytes`, `text_utils.zig@v0.0.21`).
+const LINE_REACH: usize = 1024;
+
+/// What the rules about a line find at one place in a text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Field {
+    None,
+    /// The text ends before it can be said whether a secret starts here.
+    Open,
+    /// A secret, and whether the text goes on past where it ends.
+    Secret {
+        start: usize,
+        end: usize,
+        ended: bool,
+    },
+}
+
+/// A quote as a text writes it: the character and the backslashes before it.
+/// Inside a shell's `'` string, `'\''` is one quote ([`IDIOM`]).
+type Quote = (u8, usize);
+const IDIOM: usize = usize::MAX;
+
+/// What is written at one place: a quote, a blank, or something else, and
+/// how many bytes it takes. A JSON string's `\n` and `\"` are the line break
+/// and the quote they stand for.
+enum Mark {
+    Quote(Quote),
+    Break,
+    /// A line break a backslash takes back, as a shell reads one.
+    Joined,
+    Blank,
+    Escaped,
+    Plain(u8),
+}
+
+fn mark(text: &[u8], at: usize) -> (Mark, usize) {
+    let run = run_end(text, at, |byte| byte == b'\\') - at;
+    let Some(&byte) = text.get(at + run) else {
+        return (Mark::Escaped, run);
+    };
+    let kind = match byte {
+        b'\'' if run == 0 => {
+            let slashes = run_end(text, at + 1, |byte| byte == b'\\') - at - 1;
+            if slashes > 0 && text[at + 1 + slashes..].starts_with(b"''") {
+                return (Mark::Quote((b'\'', IDIOM)), slashes + 3);
+            }
+            Mark::Quote((b'\'', 0))
+        }
+        b'"' => Mark::Quote((b'"', run)),
+        b'\n' if run % 2 == 1 => Mark::Joined,
+        b'\n' | b'\r' if run == 0 => Mark::Break,
+        b'n' if run > 1 && run % 2 == 1 => Mark::Joined,
+        b'n' | b'r' if run == 1 => Mark::Break,
+        b't' if run == 1 => Mark::Blank,
+        b' ' | b'\t' if run == 0 => Mark::Blank,
+        _ if run == 0 => Mark::Plain(byte),
+        // The backslashes of a run before a break or an even one's quote are
+        // read with what they escape.
+        b'\n' | b'\r' => return (Mark::Escaped, run),
+        _ => Mark::Escaped,
+    };
+    (kind, run + 1)
+}
+
+/// Whether `quote` ends the string `open` began (`endsString`,
+/// `text_utils.zig:4431-4439@v0.0.21`): the same one, or a bare `"`, which
+/// ends an escaped string with the JSON string around it.
+fn ends(open: Quote, quote: Quote) -> bool {
+    open == quote || (quote.0 == b'"' && open.0 == b'"' && quote.1 < open.1)
+}
+
+/// The most strings inside strings that are followed.
+const MAX_QUOTES: usize = 8;
+
+/// The line a place in a text is on, read once from the start as a scan goes
+/// on: where it and the command on it began, and the strings open there.
+#[derive(Default)]
+pub(crate) struct Line {
+    at: usize,
+    start: usize,
+    /// As `start`, but a line a backslash joined to the one before it is part
+    /// of that one's command.
+    command: usize,
+    /// Each with where its text begins.
+    open: Vec<(Quote, usize)>,
+    word: bool,
+}
+
+impl Line {
+    fn to(&mut self, text: &[u8], to: usize) {
+        while self.at < to {
+            let (kind, len) = mark(text, self.at);
+            if self.at + len > to {
+                break;
+            }
+            self.at += len;
+            match kind {
+                Mark::Quote(quote) => {
+                    match self.open.iter().rposition(|(open, _)| ends(*open, quote)) {
+                        Some(layer) => self.open.truncate(layer),
+                        // Not inside a word: `it's`.
+                        None if !self.word && self.open.len() < MAX_QUOTES => {
+                            self.open.push((quote, self.at));
+                        }
+                        None => {}
+                    }
+                }
+                Mark::Break | Mark::Joined => {
+                    self.start = self.at;
+                    if let Mark::Break = kind {
+                        self.command = self.at;
+                        // A break written in a JSON string is inside it still.
+                        let json = text[self.at - 1] != b'\n' && text[self.at - 1] != b'\r';
+                        let kept = json
+                            && self
+                                .open
+                                .first()
+                                .is_some_and(|(open, _)| *open == (b'"', 0));
+                        self.open.truncate(usize::from(kept));
+                    }
+                }
+                Mark::Blank | Mark::Escaped | Mark::Plain(_) => {}
+            }
+            self.word = matches!(kind, Mark::Plain(byte) if byte.is_ascii_alphanumeric());
+        }
+    }
+
+    /// What is on the line before `at`, inside the string open there.
+    fn before<'t>(&self, text: &'t [u8], at: usize) -> &'t [u8] {
+        let from = self.open.last().map_or(self.start, |(_, from)| *from);
+        let from = from.max(self.start).max(at.saturating_sub(LINE_REACH));
+        text[blanks(text, from, false).min(at)..at].trim_ascii_end()
+    }
+}
+
+/// A password or a cookie that starts at `at`, by what is written around it
+/// (`matchesPasswordOrCookie`, `text_utils.zig:4290-4668@v0.0.21`): the word
+/// after `--password`, the one joined to a MySQL client's `-p`, a netrc
+/// entry's, a cookie header's value and -- where `fields` -- a `password:`
+/// line's or a JSON string's under such a key.
+///
+/// `line` is the reader of the same text, never given an earlier place.
+pub(crate) fn field_at(text: &[u8], at: usize, line: &mut Line, fields: bool) -> Field {
+    let first = text[at].to_ascii_lowercase();
+    if !(matches!(first, b'-' | b'c') || (fields && is_key_byte(first)) || first == b'p') {
+        return Field::None;
+    }
+    // The character before, a JSON string's break or tab being a blank.
+    let blank = |byte: u8| matches!(byte, b' ' | b'\t' | b'\n' | b'\r');
+    let prev = match at {
+        0 => b'\n',
+        _ if at > 1 && text[at - 2] == b'\\' && matches!(text[at - 1], b'n' | b'r' | b't') => b'\n',
+        _ => text[at - 1],
+    };
+    if prev == b'\\' {
+        return Field::None;
+    }
+    let rest = &text[at..];
+    let gap = blank(prev) || matches!(prev, b'\'' | b'"' | b'`' | b'(' | b'=');
+    match first {
+        b'-' if !gap => Field::None,
+        b'-' => {
+            for flag in [&b"--password"[..], b"--passwd"] {
+                if flag.starts_with(rest) {
+                    return Field::Open;
+                }
+                if rest.starts_with(flag) {
+                    let from = blanks(text, at + flag.len(), true);
+                    return match text.get(from) {
+                        None => Field::Open,
+                        Some(_) if dangling(text, from) => Field::Open,
+                        Some(b'-') => Field::None,
+                        Some(_) if from == at + flag.len() => Field::None,
+                        Some(_) => {
+                            line.to(text, at);
+                            shell_word(text, from, line.open.last().map(|(open, _)| *open))
+                        }
+                    };
+                }
+            }
+            if !blank(prev) || !rest.starts_with(b"-p") {
+                return Field::None;
+            }
+            line.to(text, at);
+            let command = &text[line.command.max(at.saturating_sub(LINE_REACH))..at];
+            let client = |name: &[u8]| {
+                memchr::memmem::find_iter(command, name).any(|index| {
+                    // A JSON string's tab before it is no letter of it.
+                    index == 0
+                        || !is_token_byte(command[index - 1])
+                        || (index > 1 && command[index - 2] == b'\\')
+                })
+            };
+            if !(client(b"mysql") || client(b"mariadb")) {
+                Field::None
+            } else if rest.len() == 2 {
+                Field::Open
+            } else {
+                shell_word(text, at + 2, line.open.last().map(|(open, _)| *open))
+            }
+        }
+        b'c' if !prev.is_ascii_alphanumeric() => {
+            let same = rest.len().min(6);
+            if !rest[..same].eq_ignore_ascii_case(&b"cookie"[..same]) {
+                key_field(text, at, prev, line, fields)
+            } else if same < 6 {
+                Field::Open
+            } else {
+                cookie(text, at + 6, line)
+            }
+        }
+        _ if is_key_byte(prev) => Field::None,
+        b'p' if rest.starts_with(b"password") && dangling(text, at + 8) => Field::Open,
+        b'p' if rest.starts_with(b"password") && blanks(text, at + 8, false) > at + 8 => {
+            line.to(text, at);
+            let before = line.before(text, at);
+            let entry = (before.starts_with(b"machine ") || before.starts_with(b"default "))
+                && before.windows(7).any(|word| word == b" login ");
+            if !(entry || before.is_empty()) || !(blank(prev) || matches!(prev, b'\'' | b'"')) {
+                return Field::None;
+            }
+            let open = line.open.last().map(|(open, _)| *open);
+            let from = blanks(text, at + 8, false);
+            if from == text.len() {
+                return Field::Open;
+            }
+            let found = shell_word(text, from, open);
+            let Field::Secret { start, end, .. } = found else {
+                return found;
+            };
+            if entry {
+                return found;
+            }
+            // Alone on its line, in an entry of several.
+            match field_end(text, end, open) {
+                Some(true) => found,
+                Some(false) => Field::None,
+                None => Field::Secret {
+                    start,
+                    end,
+                    ended: false,
+                },
+            }
+        }
+        _ => key_field(text, at, prev, line, fields),
+    }
+}
+
+/// Whether the text ends in the backslashes at `at`: what they stand before
+/// says what they are.
+fn dangling(text: &[u8], at: usize) -> bool {
+    at < text.len() && run_end(text, at, |byte| byte == b'\\') == text.len()
+}
+
+/// Where the blanks at `at` end, with the line breaks a backslash takes back
+/// among them when `joined`.
+fn blanks(text: &[u8], mut at: usize, joined: bool) -> usize {
+    while at < text.len() {
+        match mark(text, at) {
+            (Mark::Blank, len) => at += len,
+            (Mark::Joined, len) if joined => at += len,
+            _ => break,
+        }
+    }
+    at
+}
+
+/// Whether nothing but blanks follow `at` on its line, or in the string
+/// `open`; `None` when the text ends first.
+fn field_end(text: &[u8], at: usize, open: Option<Quote>) -> Option<bool> {
+    let mut at = match (text.get(at)?, mark(text, at)) {
+        // The value's own closing quote.
+        (_, (Mark::Quote(quote), len)) if open.is_none_or(|open| !ends(open, quote)) => at + len,
+        _ => at,
+    };
+    at = blanks(text, at, false);
+    text.get(at)?;
+    Some(match mark(text, at).0 {
+        Mark::Break => true,
+        Mark::Quote(quote) => open.is_some_and(|open| ends(open, quote)),
+        _ => false,
+    })
+}
+
+/// The shell's whole word at `from`, in the string `open`: every quoted and
+/// unquoted part joined to it, over a line break a backslash takes back
+/// (`shellWordSpan`, `text_utils.zig:4884-4960@v0.0.21`). A word that is one
+/// quoted string keeps its quotes, and one that only names a variable is none.
+fn shell_word(text: &[u8], from: usize, mut open: Option<Quote>) -> Field {
+    let mut at = from;
+    let mut lone = None;
+    let mut ended = false;
+    while at < text.len() {
+        let (kind, len) = mark(text, at);
+        match kind {
+            Mark::Blank | Mark::Break => {
+                ended = true;
+                break;
+            }
+            Mark::Plain(byte) if b";&|<>()`".contains(&byte) => {
+                ended = true;
+                break;
+            }
+            Mark::Quote(quote) if open.is_some_and(|open| ends(open, quote)) => {
+                // The end of the string around it. A shell joins what
+                // stands against that quote to the word before it.
+                let next = at + len;
+                let left = &text[next..];
+                if left.len() < 3 && left.iter().all(|byte| b"\\'".contains(byte)) {
+                    // Which of the two it is comes next.
+                    if at == from {
+                        return Field::Open;
+                    }
+                    break;
+                }
+                let goes_on = text.get(next).is_some_and(|byte| {
+                    !byte.is_ascii_whitespace() && !b",}]):;&|<>\\\"'`".contains(byte)
+                });
+                if !goes_on {
+                    ended = true;
+                    break;
+                }
+                open = None;
+                at = next;
+                if at - len == from {
+                    return shell_word(text, at, None);
+                }
+            }
+            Mark::Quote(quote) => {
+                let first = at == from;
+                let inside = at + len;
+                let (close, whole) = closing(text, inside, quote, open);
+                match whole {
+                    Some(len) => {
+                        lone = first.then_some((inside, close, quote));
+                        at = close + len;
+                        continue;
+                    }
+                    None => {
+                        // Never closed: to the end of its line, or of the
+                        // string around it.
+                        let start = if first { inside } else { from };
+                        return secret(text, start, close, close < text.len(), quote);
+                    }
+                }
+            }
+            Mark::Joined | Mark::Escaped | Mark::Plain(_) => {}
+        }
+        lone = None;
+        if let Mark::Quote(_) = kind {
+            continue;
+        }
+        at += len;
+    }
+    match lone {
+        Some((start, end, quote)) => secret(text, start, end, ended, quote),
+        None => secret(text, from, at, ended, (b'"', 0)),
+    }
+}
+
+/// The value from `start` to `end`: none when it is empty or, but in a `'`
+/// string, only names a variable.
+fn secret(text: &[u8], start: usize, end: usize, ended: bool, quote: Quote) -> Field {
+    let named = quote.0 != b'\'' && is_variable_reference(&text[start..end]);
+    if start == end || named {
+        return if ended { Field::None } else { Field::Open };
+    }
+    Field::Secret { start, end, ended }
+}
+
+/// Where the string `quote` opened before `from` ends, and how long its
+/// closing quote is; or the end of the line, or of the string `open` around
+/// it, when none closes it within [`LINE_REACH`].
+fn closing(text: &[u8], from: usize, quote: Quote, open: Option<Quote>) -> (usize, Option<usize>) {
+    let mut at = from;
+    let mut line = None;
+    while at < text.len() && at - from <= LINE_REACH {
+        let (kind, len) = mark(text, at);
+        match kind {
+            Mark::Quote(found) if found == quote => return (at, Some(len)),
+            Mark::Quote(found) if open.is_some_and(|open| ends(open, found)) => return (at, None),
+            Mark::Break if line.is_none() => line = Some(at),
+            _ => {}
+        }
+        at += len;
+    }
+    let mut at = at.min(text.len());
+    while at < text.len() && text[at] & 0xc0 == 0x80 {
+        at += 1;
+    }
+    // Short of the reach the rest is all that came, and may be the value.
+    (
+        if at == text.len() {
+            at
+        } else {
+            line.unwrap_or(at)
+        },
+        None,
+    )
+}
+
+/// The value of a `Cookie:` or `Set-Cookie:` header whose name ends at `at`
+/// (`matchesCookieHeader`): a `name=value` and everything after it, to the end
+/// of the line or of the string it is in.
+fn cookie(text: &[u8], mut at: usize, line: &mut Line) -> Field {
+    if at == text.len() || dangling(text, at) {
+        return Field::Open;
+    }
+    let json = match mark(text, at) {
+        (Mark::Quote((b'"', _)), len) => {
+            at += len;
+            true
+        }
+        _ => false,
+    };
+    match text.get(at) {
+        None => return Field::Open,
+        Some(b':') => at = blanks(text, at + 1, false),
+        Some(_) => return Field::None,
+    }
+    if at == text.len() || dangling(text, at) {
+        return Field::Open;
+    }
+    let open = match mark(text, at) {
+        (Mark::Quote(quote @ (b'"', _)), len) => {
+            at += len;
+            Some(quote)
+        }
+        _ if json => return Field::None,
+        _ => {
+            line.to(text, at);
+            line.open.last().map(|(open, _)| *open)
+        }
+    };
+    let name = run_end(text, at, |byte| is_token_byte(byte) || byte == b'%');
+    match text.get(name) {
+        None => return Field::Open,
+        Some(b'=') if name > at => {}
+        Some(_) => return Field::None,
+    }
+    let start = at;
+    at = name;
+    let mut end = name;
+    while at < text.len() {
+        let (kind, len) = mark(text, at);
+        match kind {
+            Mark::Break => {
+                return Field::Secret {
+                    start,
+                    end,
+                    ended: true,
+                }
+            }
+            Mark::Quote(quote) if open.is_some_and(|open| ends(open, quote)) => {
+                return Field::Secret {
+                    start,
+                    end,
+                    ended: true,
+                }
+            }
+            Mark::Blank => {}
+            _ => end = at + len,
+        }
+        at += len;
+    }
+    Field::Secret {
+        start,
+        end,
+        ended: false,
+    }
+}
+
+/// The value of a key that holds `password` and a colon
+/// (`matchesPasswordField`): a JSON string's, or -- at the start of a line --
+/// one word or one string that ends it. A type, a template and a name of a
+/// variable are none.
+fn key_field(text: &[u8], at: usize, prev: u8, line: &mut Line, fields: bool) -> Field {
+    if !fields || is_key_byte(prev) {
+        return Field::None;
+    }
+    let key = run_end(text, at, is_key_byte);
+    let named = text[at..key].to_ascii_lowercase();
+    if key == text.len() || !named.windows(8).any(|word| word == b"password") {
+        return Field::None;
+    }
+    if let (Mark::Quote(quote), len) = mark(text, key) {
+        let colon = key + len;
+        if prev != quote.0 || text.get(colon) != Some(&b':') {
+            return Field::None;
+        }
+        let value = blanks(text, colon + 1, false);
+        return match (value < text.len()).then(|| mark(text, value)) {
+            Some((Mark::Quote(quote), len)) => {
+                let (end, _) = closing(text, value + len, quote, None);
+                secret(text, value + len, end, end < text.len(), quote)
+            }
+            _ => Field::None,
+        };
+    }
+    let from = blanks(text, key + 1, false);
+    if text[key] != b':' || from == key + 1 || from == text.len() {
+        return Field::None;
+    }
+    line.to(text, at);
+    if !matches!(line.before(text, at), b"" | b"-") {
+        return Field::None;
+    }
+    let open = line.open.last().map(|(open, _)| *open);
+    let found = shell_word(text, from, open);
+    let Field::Secret { start, end, .. } = found else {
+        return Field::None;
+    };
+    if start > from {
+        return found;
+    }
+    let value = &text[start..end];
+    let code = value.len() < 4
+        || b"{$%<([".contains(&value[0])
+        || b",;{([".contains(&value[value.len() - 1])
+        || field_end(text, end, open) == Some(false)
+        || [
+            "string", "bool", "boolean", "number", "bytes", "null", "none", "true", "false",
+        ]
+        .iter()
+        .any(|word| value.eq_ignore_ascii_case(word.as_bytes()));
+    if code {
+        Field::None
+    } else {
+        found
+    }
 }
 
 fn github_token(text: &[u8], start: usize) -> Option<Span> {
@@ -1461,7 +2118,7 @@ fn github_token(text: &[u8], start: usize) -> Option<Span> {
         return None;
     }
     let rest = &text[start..];
-    if !["ghp_", "gho_", "ghu_", "ghs_", "ghr_"]
+    if !GITHUB
         .iter()
         .any(|prefix| rest.starts_with(prefix.as_bytes()))
     {
@@ -1480,7 +2137,7 @@ fn github_token(text: &[u8], start: usize) -> Option<Span> {
 /// Twenty upper-case letters and digits behind a known AWS prefix, standing
 /// alone (`matchesAwsAccessKey`, `text_utils.zig:692-705`).
 fn aws_access_key(text: &[u8], start: usize) -> Option<Span> {
-    for prefix in ["AKIA", "ASIA", "AIDA", "AGPA", "AROA", "ANPA"] {
+    for prefix in AWS {
         if start + 20 > text.len() || !text[start..].starts_with(prefix.as_bytes()) {
             continue;
         }
@@ -1501,14 +2158,10 @@ fn aws_access_key(text: &[u8], start: usize) -> Option<Span> {
     None
 }
 
-/// The `user:password` of an `https://user:password@host` URL
-/// (`matchesBasicAuthUrl`, `text_utils.zig:707-724`).
+/// The `user:password` of an `https://user:password@host` URL, or an `http`
+/// one's, in any case (`matchesBasicAuthUrl`, `text_utils.zig:4016-4032@v0.0.21`).
 fn basic_auth_url(text: &[u8], start: usize) -> Option<Span> {
-    const SCHEME: &[u8] = b"https://";
-    if !text[start..].starts_with(SCHEME) {
-        return None;
-    }
-    let credentials = start + SCHEME.len();
+    let credentials = start + url_scheme(&text[start..])?;
     let mut colon = None;
     for (index, &byte) in text.iter().enumerate().skip(credentials) {
         if byte.is_ascii_whitespace() {
@@ -1710,16 +2363,6 @@ fn xfx_shape(text: &[u8], start: usize) -> Option<Span> {
             return Some(span);
         }
     }
-    // `AIza[0-9A-Za-z_-]{30,}`
-    if rest.starts_with(b"AIza") {
-        if let Some(span) = shaped(
-            4,
-            |byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-',
-            30,
-        ) {
-            return Some(span);
-        }
-    }
     // `xox[abprs]-[0-9A-Za-z-]{10,}`
     if rest.len() > 4 && rest.starts_with(b"xox") && b"abprs".contains(&rest[3]) && rest[4] == b'-'
     {
@@ -1875,7 +2518,7 @@ fn percent_decoded(text: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::config::{Environment, PermissionMode};
     use crate::session::{
@@ -2049,6 +2692,325 @@ mod tests {
             masked("한글 password=hunter2 끝 \u{1F600}"),
             "한글 password=[redacted] 끝 \u{1F600}"
         );
+    }
+
+    /// Texts with a password or a cookie in a command, a file or a header,
+    /// and each as it is shown: the cases of fx v0.0.21's own tests
+    /// (`text_utils.zig:6503-6650`, `:6857-7270`) with values of our own. The
+    /// screen's masker reads the same table (`crate::tui::sanitize`).
+    pub(crate) const FIELDS: &[(&str, &str)] = &[
+        // A command's flag.
+        (
+            "psql --password wint3rRye -h db",
+            "psql --password [redacted] -h db",
+        ),
+        (
+            "tool --passwd 'wint3r rye' next",
+            "tool --passwd '[redacted]' next",
+        ),
+        ("x --password \"wint3r rye\"", "x --password \"[redacted]\""),
+        (
+            "x --password wint3rRye;echo after",
+            "x --password [redacted];echo after",
+        ),
+        (
+            "x --password wint3r\\&Rye -h db",
+            "x --password [redacted] -h db",
+        ),
+        (
+            "x --password wint3r\\ Rye next",
+            "x --password [redacted] next",
+        ),
+        (
+            "x --password pre\"wint3r rye\"suf -h",
+            "x --password [redacted] -h",
+        ),
+        (
+            "x --password \"wint3r\"suf -h",
+            "x --password [redacted] -h",
+        ),
+        (
+            "x --password \\\n  wint3rRye -h",
+            "x --password \\\n  [redacted] -h",
+        ),
+        (
+            "x --password wint3r\\\nRye -h",
+            "x --password [redacted] -h",
+        ),
+        (
+            "x --password 'wint3r\nrye' -h",
+            "x --password '[redacted]' -h",
+        ),
+        (
+            "sh -c \"x --password 'wint3r'\" && echo done",
+            "sh -c \"x --password '[redacted]'\" && echo done",
+        ),
+        (
+            "bash -c 'x --passwd '\\''wint3r'\\'' -h db'",
+            "bash -c 'x --passwd '\\''[redacted]'\\'' -h db'",
+        ),
+        (
+            "{\"command\":\"x --password wint3rRye\",\"cwd\":\"/tmp\"}",
+            "{\"command\":\"x --password [redacted]\",\"cwd\":\"/tmp\"}",
+        ),
+        (
+            "{\"command\":\"x --password \\\"wint3r rye\\\" -h\"}",
+            "{\"command\":\"x --password \\\"[redacted]\\\" -h\"}",
+        ),
+        (
+            "{\"command\":\"x --password \\\"wint3r\",\"cwd\":\"/tmp\"}",
+            "{\"command\":\"x --password \\\"[redacted]\",\"cwd\":\"/tmp\"}",
+        ),
+        // The MySQL clients' joined `-p`.
+        (
+            "mysql -uroot -pwint3rRye prod",
+            "mysql -uroot -p[redacted] prod",
+        ),
+        (
+            "/usr/bin/mysqldump -h db -p'wint3r' app",
+            "/usr/bin/mysqldump -h db -p'[redacted]' app",
+        ),
+        (
+            "mariadb -u app -p\"wint3r\"",
+            "mariadb -u app -p\"[redacted]\"",
+        ),
+        (
+            "mysql -pwint3r&&echo after",
+            "mysql -p[redacted]&&echo after",
+        ),
+        (
+            "mysql -u root \\\n  -pwint3rRye db",
+            "mysql -u root \\\n  -p[redacted] db",
+        ),
+        (
+            "{\"output\":\"ok\\n\\tmysql -uroot -pwint3r prod\"}",
+            "{\"output\":\"ok\\n\\tmysql -uroot -p[redacted] prod\"}",
+        ),
+        // A netrc entry, on one line and on several.
+        (
+            "machine h.test login ann password wint3rRye\n",
+            "machine h.test login ann password [redacted]\n",
+        ),
+        (
+            "machine h.test login \"ann\" password wint3rRye account x",
+            "machine h.test login \"ann\" password [redacted] account x",
+        ),
+        (
+            "machine h.test\n  password wint3rRye\n  login ann\n",
+            "machine h.test\n  password [redacted]\n  login ann\n",
+        ),
+        (
+            "echo 'machine h.test login ann password wint3rRye' >> ~/.netrc",
+            "echo 'machine h.test login ann password [redacted]' >> ~/.netrc",
+        ),
+        (
+            "{\"output\":\"a\\n  password wint3rRye\\r\\nb\"}",
+            "{\"output\":\"a\\n  password [redacted]\\r\\nb\"}",
+        ),
+        // A cookie header, which ends with its line or its string.
+        ("Cookie: session=wint3r9c1e7b", "Cookie: [redacted]"),
+        (
+            "> cookie: a=1; sid=wint3r\n< set-cookie: sid=wint3r; Path=/; HttpOnly\nok",
+            "> cookie: [redacted]\n< set-cookie: [redacted]\nok",
+        ),
+        (
+            "curl -H 'Cookie: sid=wint3r' https://h.test",
+            "curl -H 'Cookie: [redacted]' https://h.test",
+        ),
+        (
+            "{\"Cookie\": \"sid=wint3r\", \"Accept\": \"*/*\"}",
+            "{\"Cookie\": \"[redacted]\", \"Accept\": \"*/*\"}",
+        ),
+        (
+            "{\"output\":\"{\\\"Set-Cookie\\\":\\\"sid=wint3r\\\"}\"}",
+            "{\"output\":\"{\\\"Set-Cookie\\\":\\\"[redacted]\\\"}\"}",
+        ),
+        (
+            "{\"output\":\"ann's Cookie: sid=wint3r\\nHost: h\"}",
+            "{\"output\":\"ann's Cookie: [redacted]\\nHost: h\"}",
+        ),
+        // A field, as YAML and JSON write one.
+        ("password: wint3rRye!", "password: [redacted]"),
+        (
+            "db:\n  password: wint3r\n  user: app",
+            "db:\n  password: [redacted]\n  user: app",
+        ),
+        (
+            "{\"user\": \"app\", \"password\": \"wint3r\"}",
+            "{\"user\": \"app\", \"password\": \"[redacted]\"}",
+        ),
+        ("- DB_PASSWORD: 'wint3r rye'", "- DB_PASSWORD: '[redacted]'"),
+    ];
+
+    /// Words of ordinary text that look like the start of one of them.
+    pub(crate) const ORDINARY: &[&str] = &[
+        "mkdir -p build/out && ssh -p 22 host && git add -p",
+        "mysql -p prod",
+        "mysql -h db -P 3306 -u app",
+        "mysql -p; echo after",
+        "mysql -p|cat",
+        "psql --password -h db",
+        "tool --password-file /etc/app/pass",
+        "Pass --password, or --passwd.",
+        "Cookie: chocolate chip",
+        "a cookie: none needed",
+        "{cookie:Object.entries(c).map(([n,v])=>`${n}=${v}`).join(';')}",
+        "switch(t){case\"cookie\":value=\"cookies\"in req?req.cookies[k]:x}",
+        "machine learning models need data",
+        "echo 'machine learning, password reset'",
+        "Enter the \"old\" password first",
+        "Password reset link sent to you",
+        "{\"command\":\"mysql -p\",\"cwd\":\"/tmp\"}",
+        "sh -c \"mysql -p\" && echo hi",
+        "args = [\"--password \", pw]",
+        // What a build, a log and a picture are full of.
+        "commit 4f2a9c1e7b3d8a6f0e5c9b2d7a1f4c8e5d6b7a80",
+        "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+        "id 3f2504e0-4f89-41d3-9a0c-0305e82c3301 done",
+        "![dot](data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==)",
+        "비밀번호는 여덟 글자 이상이어야 합니다. 쿠키와 토큰은 따로 저장하세요.",
+        "쿠키: 초콜릿, 암호: 없음 — 한글 문장은 그대로 둡니다",
+        // Names, hosts and sums that only start like a key.
+        "call vca_register_device_driver(dev)",
+        "fn vck_compute_checksum_for_block() void",
+        "open https://vercel.com/acme/vca_dashboard_settings_page now",
+        "connect to ya29.internal-cluster.example.com.local:443",
+        "chunk = total * 1//number_of_workers_in_the_pool_today",
+        "x = 1//0.0000000000000000000000000001",
+        "AIza.config.loader.module.settings.value",
+        "run xai-grok-cli now",
+        "see sk-docs.example.com for it",
+        "and so on...",
+        "see https://example.com/docs...",
+        "it costs 3.50... wait...",
+        "ghp_ is a prefix, and sk-... is a placeholder",
+    ];
+
+    /// Tokens Vercel, Google and xAI hand out, in halves so that
+    /// `scripts/check-no-secrets.sh` finds none here, and keys a display cut
+    /// short, with what is left of each.
+    pub(crate) fn tokens() -> Vec<(String, String)> {
+        let body = "Wq7Lk2Vx9Rt4Nc8Jd1Hf6Zb3";
+        let whole = |lead: &str, tail: &str| ([lead, tail].concat(), "[redacted]".to_string());
+        let cut = |lead: &str, tail: &str| {
+            let (text, _) = whole(lead, tail);
+            (
+                text,
+                format!(
+                    "[redacted]{}",
+                    &tail[tail.find(['.', '\u{2026}']).unwrap()..]
+                ),
+            )
+        };
+        vec![
+            whole("vck", &format!("_{body}{body}")),
+            whole("vca", &format!("_{body}")),
+            whole("AI", &format!("za{}", &body[..14])),
+            whole("ya", &format!("29.a0{body}")),
+            whole("ya", &format!("29.c.{body}.{body}")),
+            whole("1/", &format!("/0g{body}-{body}")),
+            whole("xa", &format!("i-{body}")),
+            cut("gh", "p_Wq7Lk2..."),
+            cut("sk", "-proj-Wq7..."),
+            cut("AK", "IAWQ7L\u{2026}"),
+            cut("vc", "k_Wq7\u{2026}"),
+        ]
+    }
+
+    #[test]
+    fn passwords_and_cookies_in_commands_files_and_headers_are_masked_and_nothing_beside_them() {
+        for (text, shown) in FIELDS {
+            assert_eq!(masked(text), *shown, "{text}");
+            assert_eq!(masked(shown), *shown, "a second time");
+        }
+        for text in ORDINARY {
+            assert!(
+                matches!(mask_secrets(text), Cow::Borrowed(_)),
+                "{text}: {}",
+                masked(text)
+            );
+        }
+        // What names a password without being one.
+        for text in [
+            "password: ${DB_PASSWORD}",
+            "x --password \"$DB_PASSWORD\" -h db",
+            "mysql -p$DB_PASSWORD db",
+            "    password: []const u8,",
+            "    password: str",
+            "  password: string;",
+            "  password: z",
+            "print(\"password: \" + pw)",
+            "Your password: must have 8 characters",
+            "Enter your password:\n",
+            "input_tokens: 1234, output_tokens: 56",
+        ] {
+            assert!(
+                matches!(mask_secrets(text), Cow::Borrowed(_)),
+                "{text}: {}",
+                masked(text)
+            );
+        }
+        assert_eq!(
+            masked("url=HTTP://ann:wint3r@h.test/a and http://ann@h.test"),
+            "url=HTTP://[redacted]@h.test/a and http://ann@h.test"
+        );
+    }
+
+    #[test]
+    fn a_token_is_masked_whole_by_its_shape_and_by_its_start_when_a_display_cut_it() {
+        for (token, shown) in tokens() {
+            for (before, after) in [("error at ", " in body"), ("(", ")"), ("", "")] {
+                assert_eq!(
+                    masked(&format!("{before}{token}{after}")),
+                    format!("{before}{shown}{after}"),
+                    "{token}"
+                );
+            }
+        }
+        assert_eq!(
+            masked("clone https://ann:wint... and Bearer Wq7..."),
+            "clone https://[redacted]... and Bearer [redacted]..."
+        );
+    }
+
+    #[test]
+    fn a_long_line_of_quotes_flags_and_backslashes_is_read_once() {
+        // One line eight times as long costs about what eight lines do; one
+        // read again from its start at every word costs eight times that.
+        // CPU time, so another process's work is not counted.
+        use crate::markdown::tests::thread_cpu_time;
+        let cost = |text: &str, times: usize| {
+            let from = thread_cpu_time();
+            for _ in 0..times {
+                let _ = mask_secrets(text);
+                let _ = crate::tui::sanitize::mask(text);
+                let _ = crate::tui::sanitize::ready(text);
+            }
+            (thread_cpu_time() - from).as_secs_f64()
+        };
+        for unit in [
+            "mysql -p\" ",
+            "x --password '",
+            "x --password w ",
+            "Cookie: a",
+            "Cookie: a=b' ",
+            "\\",
+            "password '",
+            "machine login password ",
+            "sk-...",
+            "\"'",
+        ] {
+            let line = |bytes: usize| unit.repeat(bytes / unit.len());
+            let (short, long) = (line(16 * 1024), line(128 * 1024));
+            let mut ratios = Vec::new();
+            while ratios.len() < 3 && ratios.iter().all(|ratio| *ratio > 4.0) {
+                ratios.push(cost(&long, 1) / cost(&short, 8));
+            }
+            assert!(
+                ratios.iter().any(|ratio| *ratio <= 4.0),
+                "{unit:?}: {ratios:?}"
+            );
+        }
     }
 
     #[test]

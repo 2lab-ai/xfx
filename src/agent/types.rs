@@ -28,8 +28,10 @@ pub struct TurnRequest {
     /// the configured semantics
     /// (`vercel-labs/fx@580a0c5d src/core/config/agent_steps.zig:3-31`).
     pub max_steps: u32,
-    /// The most transport attempts one step may spend.
-    pub max_attempts: u32,
+    /// How long after a request's first failure it may still be sent again;
+    /// `None` until it is answered or the turn is stopped, which is for a
+    /// surface where a person watches the wait and can stop it.
+    pub resend_for: Option<std::time::Duration>,
     pub cancel: CancelToken,
     /// Where this turn's tool calls may read, and the bounds they run under.
     ///
@@ -241,7 +243,7 @@ pub const MAX_CUT_REPLIES: u32 = 3;
 /// variant says what happened rather than naming an internal state.
 #[derive(Debug)]
 pub enum TurnError {
-    /// The transport failed and could not be safely replayed.
+    /// The provider could not be asked, or did not answer.
     Provider(ProviderError),
     /// The model asked to run a tool this build does not advertise.
     ///
@@ -268,8 +270,6 @@ pub enum TurnError {
     ProviderFailure { detail: String },
     /// The step budget ran out before the turn reached a terminal state.
     StepLimit { limit: u32 },
-    /// The attempt budget was exhausted, or was zero to begin with.
-    AttemptLimit { limit: u32 },
     /// The request is too large for the model's window even with
     /// everything before it compacted (`ContextCapacityExceeded`,
     /// `orchestrator.zig:7344-7350`).
@@ -283,6 +283,10 @@ pub enum TurnError {
     CompactionEnded { reason: &'static str },
     /// The turn was cancelled.
     Cancelled,
+    /// The person chose another model over one that kept refusing the request.
+    /// **The turn is not over**: nothing concludes it, and it goes on in the
+    /// other model ([`crate::agent::machine::TurnMachine::going_on`]).
+    ModelChanged,
     /// Turn events could not be written.
     Sink(io::Error),
     /// The turn was already finalized; it cannot run twice.
@@ -324,11 +328,8 @@ impl fmt::Display for TurnError {
             Self::StepLimit { limit } => {
                 write!(f, "the turn reached its limit of {limit} model steps")
             }
-            Self::AttemptLimit { limit } => write!(
-                f,
-                "the turn reached its limit of {limit} Gateway attempts for one step"
-            ),
             Self::Cancelled => write!(f, "the turn was cancelled"),
+            Self::ModelChanged => write!(f, "the turn goes on in another model"),
             Self::Sink(err) => write!(f, "cannot write turn output: {err}"),
             Self::AlreadyFinalized => write!(f, "this turn has already finished"),
         }

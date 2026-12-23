@@ -1,8 +1,8 @@
 //! The bounded turn state machine.
 //!
 //! A turn is a loop over model steps. Each step builds one request from the
-//! conversation so far, spends at most `max_attempts` transport attempts on it,
-//! and then either finishes the turn or extends the conversation. A completion
+//! conversation so far, sends it until it is answered, and then either finishes
+//! the turn or extends the conversation. A completion
 //! with no tool calls ends the turn; a completion with tool calls is executed
 //! locally, appended to the conversation as one assistant message plus one
 //! correlated result per call, and the loop asks the model what to do next
@@ -14,19 +14,22 @@
 //!   `assistant_delta`; the single `match` in [`TurnMachine::run`] emits
 //!   exactly one `final` or one `error`. There is no path that emits both and
 //!   no path that emits neither, and a machine refuses to run twice.
-//! - **No blind replay.** An attempt is replayed only when the failure proves
-//!   nothing was delivered *and* nothing has yet been written to the user this
-//!   step. Upstream forces the transport's retry count to one when the agent
-//!   owns attempts (`vercel-labs/fx@580a0c5d src/gateway/client.zig:1169-1172`);
-//!   this is the layer that then decides.
+//! - **A failure that can pass does not end the turn.** The request goes again,
+//!   from the start, until it is answered, the person stops it, or -- where
+//!   nobody watches -- [`TurnRequest::resend_for`] runs out. Which failures can
+//!   pass is [`ProviderError::trouble`]'s to say and nothing else's. An answer
+//!   that was cut is asked for again whole: nothing of it is recorded, and its
+//!   reader is told when the new one begins ([`Event::AssistantRestarted`]).
 //! - **No immediate replay.** A retry that fires the instant the last one failed
 //!   is not a retry, it is a second request to a server that just said it could
 //!   not take one. The turn waits, preferring the server's own `Retry-After`
-//!   over its own guess, and the wait is interruptible.
+//!   over its own guess, and the wait is interruptible -- by a stop, and by the
+//!   person's words, which join the request that is waiting.
 //! - **Exactly once per call.** Every tool call is checked -- unique id, known
 //!   tool -- before any of them runs, and then each runs once and appends
 //!   exactly one correlated result. A call that cannot be checked stops the turn
-//!   before the first execution, so a turn never half-runs a step.
+//!   before the first execution, so a turn never half-runs a step. Only a step
+//!   the provider completed runs any, so a request that goes again re-runs none.
 //!
 //! # The shape of a request
 //!
@@ -53,7 +56,9 @@ use std::borrow::Cow;
 use std::io;
 use std::path::PathBuf;
 use std::task::Poll;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use tokio::time::Instant;
 
 use super::instructions::Context;
 use super::steering::Steering;
@@ -61,9 +66,9 @@ use super::tokens::{self, Progress, Streamed};
 use crate::gateway::protocol::{
     Completion, CompletionRequest, ContentPart, FinishReason, Message, ResultStatus, ToolChoice,
 };
-use crate::gateway::{CancelToken, DeltaSink, Provider, ProviderError};
+use crate::gateway::{DeltaSink, Provider, ProviderError};
 use crate::goal::Status;
-use crate::output::{Event, EventSink};
+use crate::output::{Event, EventSink, Resend};
 use crate::session::{
     CancellationOrigin, LineCounts, RecordedChange, RecordedToolCall, SessionEvent, SteerSource,
     TerminalReason, ToolEnding, TurnConclusion,
@@ -83,19 +88,18 @@ const CUT_CALL: &str = "the reply reached its output limit before this call was 
      did not run it\nContinue the task in smaller steps: at most one or two edits per reply, and \
      split a large file or change across several calls.";
 
-/// The first backoff, doubled per failed attempt when the server names no delay.
-///
-/// An xfx value. Upstream backs off linearly from 150 ms
-/// (`vercel-labs/fx@580a0c5d src/gateway/client.zig:180`, `:1827-1830`); xfx
-/// starts a little later and doubles, so a second failure costs the server less.
-const RETRY_BACKOFF_BASE: Duration = Duration::from_millis(250);
+/// The seconds a request waits before it is sent again, the last for every wait
+/// after it (`backoff_ms`, `vercel-labs/fx@v0.0.21
+/// src/core/recovery/recovery.zig`; without fx's jitter, and for a connection
+/// that never opened too, where fx has a table of its own).
+const RESEND_WAITS: [u64; 6] = [1, 2, 4, 8, 16, 30];
 
-/// The longest a turn will wait between attempts, however long the server asks.
-///
-/// Upstream's ceiling (`src/gateway/client.zig:182`). A server may legitimately
-/// ask for minutes; a foreground command that appears to hang for minutes is
-/// indistinguishable from a broken one, so the turn fails instead of obeying.
-const MAX_RETRY_DELAY: Duration = Duration::from_secs(5);
+/// The longest a turn waits between two sends, however long the server asks.
+const MAX_RESEND_WAIT: Duration = Duration::from_secs(RESEND_WAITS[RESEND_WAITS.len() - 1]);
+
+/// How many equal refusals in a row say that this model is not going to
+/// answer, when it never has ([`TurnMachine::answered_before`]).
+const EQUAL_REFUSALS: u32 = 3;
 
 /// How often a wait notices that the turn was cancelled.
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -158,6 +162,7 @@ fn recorded_ending(outcome: Outcome) -> Option<ToolEnding> {
         Outcome::Denied => Some(ToolEnding::Denied),
         Outcome::Exited(code) => Some(ToolEnding::Exited { code }),
         Outcome::Signalled(signal) => Some(ToolEnding::Signalled { signal }),
+        Outcome::Running => Some(ToolEnding::Running),
         Outcome::TimedOut => Some(ToolEnding::TimedOut),
         Outcome::Cancelled => Some(ToolEnding::Cancelled),
     }
@@ -205,20 +210,48 @@ fn target_path(value: Option<&serde_json::Value>) -> Option<PathBuf> {
     (!raw.is_empty()).then(|| PathBuf::from(raw))
 }
 
-/// How long to wait before replaying `attempt`, which has just failed.
+/// The request in hand, as often as it has failed.
 ///
-/// `attempt` is 1-based. A server-supplied delay always wins over the local
-/// guess -- it is the only party that knows when it will be ready -- but it is
-/// still capped, so a hostile or mistaken `Retry-After` cannot stall the turn.
-pub fn retry_delay(attempt: u32, retry_after: Option<Duration>) -> Duration {
-    if let Some(requested) = retry_after {
-        return requested.min(MAX_RETRY_DELAY);
+/// The machine's and not the step's, because what the person says into a wait
+/// changes the request and not how long the provider has been failing.
+#[derive(Debug, Default)]
+struct Resends {
+    /// How often it has been sent.
+    sent: u32,
+    /// How many of its waits were taken from [`RESEND_WAITS`].
+    waits: usize,
+    /// When it first failed.
+    failing_since: Option<Instant>,
+    /// What the provider last refused it with, and how often in a row.
+    refusal: Option<(String, u32)>,
+}
+
+impl Resends {
+    /// Counts one failure that can pass, and says how long to wait.
+    ///
+    /// The server's own delay wins over the table -- it is the only party that
+    /// knows when it will be ready -- and does not use up a step of it. It is
+    /// capped, so a mistaken one cannot stall the turn, and zero is no delay at
+    /// all: a server that said so with every refusal would be asked in a loop.
+    fn failed(&mut self, err: &ProviderError) -> Duration {
+        self.failing_since.get_or_insert_with(Instant::now);
+        self.refusal = err.refusal().map(|refusal| match self.refusal.take() {
+            Some((last, times)) if last == refusal => (last, times + 1),
+            _ => (refusal, 1),
+        });
+        if let Some(asked) = err.retry_after().filter(|asked| !asked.is_zero()) {
+            return asked.min(MAX_RESEND_WAIT);
+        }
+        let wait = RESEND_WAITS[self.waits.min(RESEND_WAITS.len() - 1)];
+        self.waits += 1;
+        Duration::from_secs(wait)
     }
-    let doubling = attempt.saturating_sub(1).min(u32::BITS - 1);
-    RETRY_BACKOFF_BASE
-        .checked_mul(1u32 << doubling)
-        .unwrap_or(MAX_RETRY_DELAY)
-        .min(MAX_RETRY_DELAY)
+
+    /// Whether a wait of `delay` more would go past `budget`.
+    fn past(&self, budget: Option<Duration>, delay: Duration) -> bool {
+        let failing = self.failing_since.map_or(Duration::ZERO, |at| at.elapsed());
+        budget.is_some_and(|budget| failing.saturating_add(delay) > budget)
+    }
 }
 
 /// Hands control back to whatever is driving this turn, exactly once.
@@ -245,25 +278,6 @@ async fn yield_once() {
         Poll::Pending
     })
     .await;
-}
-
-/// Waits `delay`, or stops early when the turn is cancelled.
-///
-/// The token is a flag rather than a channel, so the wait is sliced instead of
-/// awaited once. A user who presses Ctrl-C during a backoff should not have to
-/// wait out a delay that exists for the server's benefit.
-async fn wait_before_retry(delay: Duration, cancel: &CancelToken) -> Result<(), TurnError> {
-    let deadline = Instant::now() + delay;
-    loop {
-        if cancel.is_cancelled() {
-            return Err(TurnError::Cancelled);
-        }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Ok(());
-        }
-        tokio::time::sleep(remaining.min(CANCEL_POLL_INTERVAL)).await;
-    }
 }
 
 /// Runs one turn to a terminal state, emitting exactly one terminal event.
@@ -431,6 +445,15 @@ pub struct TurnMachine {
     /// by the sentence that says it ended early (`session.zig:3057-3069`;
     /// `crate::session::store`'s `close_interrupted`).
     partial: String,
+    /// The request in hand, as often as it has failed.
+    resends: Resends,
+    /// The person's words joined a request that was waiting to go again, since
+    /// the loop last looked: a goal's count of idle answers starts over.
+    joined: bool,
+    /// The model has answered in this session ([`Self::answered_before`]).
+    answered: bool,
+    /// The log holds the turn's beginning already ([`Self::going_on`]).
+    opened: bool,
     /// What the person sends into the turn while it runs, when the caller
     /// lets them ([`Self::with_steering`]).
     steering: Option<Steering>,
@@ -464,6 +487,19 @@ pub struct TurnMachine {
     /// Asked before each step whether to compact first; `None` for a turn
     /// that never compacts.
     compactor: Option<Compactor>,
+}
+
+/// A turn whose model was changed before the model had answered anything in it:
+/// what was asked, what the person said since, and what of an answer they have
+/// read. No step of it completed, so no provider's own blocks are in it.
+#[derive(Debug)]
+pub struct Left {
+    user: Message,
+    suffix: Vec<Message>,
+    partial: String,
+    output: String,
+    spent: bool,
+    written: u64,
 }
 
 /// The finish reason a turn a compaction ended is concluded with: upstream's
@@ -630,6 +666,10 @@ impl TurnMachine {
             compacted_in_turn: false,
             output: String::new(),
             partial: String::new(),
+            resends: Resends::default(),
+            joined: false,
+            answered: false,
+            opened: false,
             steering: None,
             steps: 0,
             finalized: false,
@@ -647,9 +687,49 @@ impl TurnMachine {
         self
     }
 
+    /// The same machine, told whether its model has answered in this session
+    /// already. One that has not, and refuses the same way
+    /// [`EQUAL_REFUSALS`] times, is named with its refusal
+    /// ([`Resend::refused`]).
+    pub fn answered_before(mut self, answered: bool) -> Self {
+        self.answered = answered;
+        self
+    }
+
+    /// The same turn, as it was when its model was changed: the log holds its
+    /// beginning, so nothing opens it again.
+    pub fn going_on(mut self, left: Left) -> Self {
+        self.user = left.user;
+        self.suffix = left.suffix;
+        self.partial = left.partial;
+        self.output = left.output;
+        self.spent = left.spent;
+        self.written = left.written;
+        self.opened = true;
+        self
+    }
+
+    /// What a turn that ended in [`TurnError::ModelChanged`] goes on with.
+    pub fn left(self) -> Left {
+        Left {
+            user: self.user,
+            suffix: self.suffix,
+            partial: self.partial,
+            output: self.output,
+            spent: self.spent,
+            written: self.written,
+        }
+    }
+
+    /// Whether the model has answered, in this turn or before it.
+    pub fn answered(&self) -> bool {
+        self.answered
+    }
+
     /// The same machine, taking the prompts the person sends into it while
     /// it runs, at upstream's boundaries ([`crate::agent::steering`]).
     pub fn with_steering(mut self, steering: Steering) -> Self {
+        self.request.tools = self.request.tools.with_steering(steering.clone());
         self.steering = Some(steering);
         self
     }
@@ -765,7 +845,7 @@ impl TurnMachine {
         // prompt kept (`orchestrator.zig:5923-5948@481104fd`).
         if self.request.cancel.is_cancelled() {
             stopped = Some(TurnError::Cancelled);
-        } else if self.compactor.is_some() {
+        } else if self.compactor.is_some() && !self.opened {
             match self
                 .compact_before_step(provider, journal, false, false)
                 .await
@@ -795,19 +875,24 @@ impl TurnMachine {
         // The user's message opens the turn in the log before anything can go
         // wrong, so a turn that fails on its first request is still a turn that
         // was asked.
-        journal.record(SessionEvent::UserMessage {
-            text: self.request.prompt.clone(),
-        });
-        // Where the log saved them, for the note a request that cannot carry
-        // one says in its place ([`crate::image::withhold`]).
-        if let Some(saved) = journal.attach_images(&self.request.images) {
-            self.user = user_message(&self.request, Some(&saved));
+        if !self.opened {
+            journal.record(SessionEvent::UserMessage {
+                text: self.request.prompt.clone(),
+            });
+            // Where the log saved them, for the note a request that cannot carry
+            // one says in its place ([`crate::image::withhold`]).
+            if let Some(saved) = journal.attach_images(&self.request.images) {
+                self.user = user_message(&self.request, Some(&saved));
+            }
         }
 
         let result = match stopped {
             Some(err) => Err(err),
             None => self.drive(provider, events, journal, start).await,
         };
+        if matches!(result, Err(TurnError::ModelChanged)) {
+            return result;
+        }
 
         if let Some(mut goal) = self.goal.take() {
             match &result {
@@ -992,10 +1077,15 @@ impl TurnMachine {
                 }
             }
 
+            let stepped = self.step(provider, events, journal).await;
             let measured = self.measured.take();
-            let completion = match self.step(provider, events).await {
+            if std::mem::take(&mut self.joined) {
+                progress.asked();
+            }
+            let completion = match stepped {
                 Ok(Stepped::Completed(completion)) => {
                     self.spent = true;
+                    self.answered = true;
                     if let (Some(request), Some(input), Some(Compactor(compactor))) = (
                         measured,
                         completion.usage.input_tokens,
@@ -1021,18 +1111,7 @@ impl TurnMachine {
                     }
                     self.steps += 1;
                     self.output.push_str(&partial);
-                    if !partial.is_empty() {
-                        journal.record(SessionEvent::AssistantMessage {
-                            text: partial.clone(),
-                            tool_calls: Vec::new(),
-                            raw_content: Vec::new(),
-                            responses_state: Vec::new(),
-                            wire: None,
-                            model: None,
-                        });
-                        self.suffix
-                            .push(Message::assistant(Some(&partial), Vec::new()));
-                    }
+                    self.tell_partial(partial, journal);
                     let steers = self.waiting_steers(false);
                     self.tell_steers(steers, events, journal);
                     progress.asked();
@@ -1358,7 +1437,7 @@ impl TurnMachine {
             }
 
             let shown = match spec {
-                Some(spec) => spec.shown(&call.input),
+                Some(spec) => self.request.tools.shown(spec, &call.input),
                 None => crate::tools::mcp::shown(&call.name),
             };
             events
@@ -1597,7 +1676,6 @@ impl TurnMachine {
             .collect()
     }
 
-    /// Runs one model step, spending at most `max_attempts` transport attempts.
     /// Asks the compactor about the request this step would send, and counts
     /// its notes requests among the turn's ([`Self::spent`]).
     async fn compact_before_step(
@@ -1663,36 +1741,32 @@ impl TurnMachine {
         };
     }
 
+    /// Runs one model step: sends its request until it is answered.
     async fn step(
         &mut self,
         provider: &dyn Provider,
         events: &mut dyn EventSink,
+        journal: &mut dyn TurnJournal,
     ) -> Result<Stepped, TurnError> {
-        let request = self.completion_request();
-        let mut attempt = 0u32;
         loop {
             // A steer already waiting is told before anything is sent: a
             // request the model would answer without it is a request spent on
-            // a question the person has since changed.
-            if self.steering.as_ref().is_some_and(Steering::pending) {
+            // a question the person has since changed. One that has failed
+            // takes it in place ([`Self::join_steers`]).
+            if self.resends.sent > 0 {
+                self.join_steers(events, journal);
+            } else if self.steering.as_ref().is_some_and(Steering::pending) {
                 return Ok(Stepped::Steered {
                     partial: String::new(),
                     sent: false,
                 });
             }
-            if attempt >= self.request.max_attempts {
-                return Err(TurnError::AttemptLimit {
-                    limit: self.request.max_attempts,
-                });
-            }
-            attempt += 1;
-            if attempt > 1 {
-                events.retry_started(attempt, self.request.max_attempts);
-            }
+            self.resends.sent += 1;
+            let request = self.completion_request();
 
             let mut deltas = StepDeltas {
                 events: &mut *events,
-                delivered: false,
+                superseded: Some(self.partial.clone()).filter(|half| !half.is_empty()),
                 tail: self.goal.is_some().then(String::new),
                 text: String::new(),
                 error: None,
@@ -1714,36 +1788,47 @@ impl TurnMachine {
                 None => Some(provider.stream(&request, &mut deltas).await),
             };
             let flushed = deltas.flush();
+            // A whole answer with nothing in it to show still takes the place
+            // of the half one.
+            let restarted = match &outcome {
+                Some(Ok(_)) => deltas.restart(),
+                _ => Ok(()),
+            };
+            let flushed = flushed.and(restarted);
+            let sink_failure = deltas.error.take();
+            let text = std::mem::take(&mut deltas.text);
+            let streamed = deltas.streamed;
+            // What the reader has of the answer: what an attempt delivered, and
+            // until one delivers more, what the last one had.
+            let answering = !text.is_empty();
+            if answering {
+                self.partial = text;
+            }
             let Some(outcome) = outcome else {
-                let sink_failure = deltas.error.take().or(flushed.err());
-                let partial = std::mem::take(&mut deltas.text);
+                let sink_failure = sink_failure.or(flushed.err());
                 // Cut short, it is settled as a stopped attempt is: at the
                 // estimate of what it streamed, for no usage will come
                 // (`finishTokenRequestWithoutUsage`, `telemetry.zig:149-155`).
                 self.written = self
                     .written
-                    .saturating_add(tokens::settled_output(None, &deltas.streamed));
+                    .saturating_add(tokens::settled_output(None, &streamed));
                 events.output_tokens(Progress::Settled(self.written));
                 if let Some(err) = sink_failure {
                     return Err(TurnError::Sink(err));
                 }
-                self.partial.clear();
+                // The provider had begun to answer, so the next request is a
+                // new one; cut before a word, it is the one that keeps failing.
+                if answering {
+                    self.resends = Resends::default();
+                }
                 return Ok(Stepped::Steered {
-                    partial,
+                    partial: std::mem::take(&mut self.partial),
                     sent: true,
                 });
             };
-            let delivered = deltas.delivered;
-            let streamed = deltas.streamed;
-            // What reached the user, kept for a turn that ends here; a step
-            // that completes records its own text instead.
-            self.partial = std::mem::take(&mut deltas.text);
             // An attempt that failed is reported as that, not as the words it
             // left behind.
-            let sink_failure = deltas
-                .error
-                .take()
-                .or(flushed.err().filter(|_| outcome.is_ok()));
+            let sink_failure = sink_failure.or(flushed.err().filter(|_| outcome.is_ok()));
             // The attempt is over whichever way it went, and it is settled
             // here, before any of the ways out below: at what the provider
             // reported, or at the estimate of what it streamed when the
@@ -1766,63 +1851,114 @@ impl TurnMachine {
                 return Err(TurnError::Sink(err));
             }
 
-            match outcome {
+            let err = match outcome {
                 Ok(completion) => {
                     self.partial.clear();
-                    if attempt > 1 {
-                        events.recovered(attempt, self.request.max_attempts);
-                    }
+                    self.resends = Resends::default();
                     return Ok(Stepped::Completed(Box::new(completion)));
                 }
-                Err(err) => {
-                    // `delivered` is the decisive fact: once part of an answer
-                    // is in front of the user, a replay would produce a second
-                    // answer to one question and bill for both.
-                    if delivered || !err.is_replayable() || attempt >= self.request.max_attempts {
-                        // A request that left and was lost may have been
-                        // billed, and nothing will ever say for how much
-                        // (`ambiguous_delivery`, `session_usage.zig:43-53`).
-                        // One the endpoint refused, or that never left, was
-                        // not.
-                        if may_have_billed(&err) {
-                            self.spent = true;
-                        }
-                        return Err(TurnError::from(err));
-                    }
-                    // The failure survived every "do not replay" test, so this
-                    // is the one place a retry is allowed -- and it waits first.
-                    // Said before the wait, to whoever is showing the turn: the
-                    // decision is already made, and the delay is the one
-                    // `wait_for_retry` is about to spend (`retry_delay` is a
-                    // function of exactly these two values).
-                    events.retrying(
-                        &err,
-                        attempt,
-                        self.request.max_attempts,
-                        retry_delay(attempt, err.retry_after()),
-                    );
-                    self.wait_for_retry(&err, attempt).await?;
-                }
+                Err(err) => err,
+            };
+            // A request that left and was lost may have been billed, and
+            // nothing will ever say for how much (`ambiguous_delivery`,
+            // `session_usage.zig:43-53`). One the endpoint refused, or that
+            // never left, was not.
+            self.spent |= may_have_billed(&err);
+            if err.trouble().is_none() {
+                return Err(TurnError::from(err));
             }
+            if self.request.cancel.is_cancelled() {
+                return Err(TurnError::Cancelled);
+            }
+            let delay = self.resends.failed(&err);
+            if self.resends.past(self.request.resend_for, delay) {
+                return Err(TurnError::from(err));
+            }
+            // Said before the wait, to whoever is showing the turn.
+            events.resending(&Resend {
+                error: &err,
+                attempt: self.resends.sent + 1,
+                delay,
+                refused: self.wants_model().then_some(&self.request.model),
+            });
+            self.wait_to_resend(delay, events, journal).await?;
         }
     }
 
-    /// Waits out the backoff between two attempts.
+    /// Whether this model is not going to answer: it never has in this session,
+    /// and keeps refusing the same way.
+    fn wants_model(&self) -> bool {
+        !self.answered && matches!(self.resends.refusal, Some((_, EQUAL_REFUSALS..)))
+    }
+
+    /// Waits `delay` before the request goes again. A stop ends the wait at
+    /// once with nothing sent, and what the person says meanwhile joins the
+    /// request, which goes when it would have gone (`waitForResend`,
+    /// `vercel-labs/fx@v0.0.21 src/core/agent/runtime/orchestrator.zig`).
     ///
-    /// Split from [`Self::step`] so the wait is one named decision rather than
-    /// something buried in a retry branch.
-    async fn wait_for_retry(&self, err: &ProviderError, attempt: u32) -> Result<(), TurnError> {
-        let delay = retry_delay(attempt, err.retry_after());
-        if delay.is_zero() {
-            // Still an explicit cancellation point: a zero delay must not be a
-            // hole through which a cancelled turn issues another request.
-            return if self.request.cancel.is_cancelled() {
-                Err(TurnError::Cancelled)
-            } else {
-                Ok(())
-            };
+    /// The token is a flag rather than a channel, so the wait is sliced instead
+    /// of awaited once.
+    async fn wait_to_resend(
+        &mut self,
+        delay: Duration,
+        events: &mut dyn EventSink,
+        journal: &mut dyn TurnJournal,
+    ) -> Result<(), TurnError> {
+        let deadline = Instant::now() + delay;
+        loop {
+            if self.request.cancel.is_cancelled() {
+                return Err(TurnError::Cancelled);
+            }
+            self.join_steers(events, journal);
+            let chosen = self.steering.as_ref().is_some_and(Steering::take_choice);
+            if chosen && self.wants_model() {
+                return Err(TurnError::ModelChanged);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(());
+            }
+            tokio::time::sleep(remaining.min(CANCEL_POLL_INTERVAL)).await;
         }
-        wait_before_retry(delay, &self.request.cancel).await
+    }
+
+    /// Takes what the person has said into the request that is to go again,
+    /// recorded at once, so a crash in the wait keeps it.
+    ///
+    /// The words the failed attempt had shown go ahead of it as the
+    /// assistant's: the person read them and may be answering them. The next
+    /// attempt then goes on from there and restarts nothing.
+    fn join_steers(&mut self, events: &mut dyn EventSink, journal: &mut dyn TurnJournal) {
+        let steers = self.waiting_steers(false);
+        if steers.is_empty() {
+            return;
+        }
+        let partial = std::mem::take(&mut self.partial);
+        self.output.push_str(&partial);
+        self.tell_partial(partial, journal);
+        self.tell_steers(steers, events, journal);
+        self.joined = true;
+        // The provider's count of it will not be of the request that was
+        // measured.
+        self.measured = None;
+    }
+
+    /// Records an answer that ended early as the assistant's message, and puts
+    /// it into the conversation.
+    fn tell_partial(&mut self, partial: String, journal: &mut dyn TurnJournal) {
+        if partial.is_empty() {
+            return;
+        }
+        self.suffix
+            .push(Message::assistant(Some(&partial), Vec::new()));
+        journal.record(SessionEvent::AssistantMessage {
+            text: partial,
+            tool_calls: Vec::new(),
+            raw_content: Vec::new(),
+            responses_state: Vec::new(),
+            wire: None,
+            model: None,
+        });
     }
 
     /// The request for the next model step -- before the first, the request
@@ -1855,11 +1991,12 @@ impl TurnMachine {
 
 /// Forwards decoded assistant text to the turn's event sink.
 ///
-/// It also records the one fact the retry decision needs: whether anything was
-/// put in front of the user during this attempt.
+/// It also knows whether an earlier attempt left half an answer in front of the
+/// user, which the first text of this one takes the place of.
 struct StepDeltas<'a> {
     events: &'a mut dyn EventSink,
-    delivered: bool,
+    /// The half answer still to be taken back.
+    superseded: Option<String>,
     /// In a turn that carries a goal, the end of the text so far that may be
     /// the marker closing it ([`crate::goal::showable`]): held until more of
     /// the answer, or its end, says which.
@@ -1874,6 +2011,14 @@ struct StepDeltas<'a> {
 }
 
 impl StepDeltas<'_> {
+    /// Tells the reader the answer starts over, once, if it does.
+    fn restart(&mut self) -> io::Result<()> {
+        match self.superseded.take() {
+            Some(discarded) => self.events.emit(&Event::AssistantRestarted { discarded }),
+            None => Ok(()),
+        }
+    }
+
     /// Hands over what was held back, once the answer has ended: its closing
     /// marker, or words that only began like one.
     fn flush(&mut self) -> io::Result<()> {
@@ -1881,6 +2026,7 @@ impl StepDeltas<'_> {
         if tail.is_empty() || self.error.is_some() {
             return Ok(());
         }
+        self.restart()?;
         if crate::goal::closing(&tail).1.is_some() {
             self.events.goal_marker(&tail)?;
         } else {
@@ -1916,7 +2062,6 @@ impl DeltaSink for StepDeltas<'_> {
     }
 
     fn text_delta(&mut self, text: &str) -> io::Result<()> {
-        self.delivered = true;
         // Counted as it arrived, whether or not the reader took it: the
         // model wrote it either way (`assistant_stream.zig:235-246` counts
         // before it presents).
@@ -1935,7 +2080,7 @@ impl DeltaSink for StepDeltas<'_> {
         let event = Event::AssistantDelta {
             text: ready.clone(),
         };
-        match self.events.emit(&event) {
+        match self.restart().and_then(|()| self.events.emit(&event)) {
             Ok(()) => {
                 self.text.push_str(&ready);
                 Ok(())
@@ -1954,6 +2099,7 @@ impl DeltaSink for StepDeltas<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gateway::CancelToken;
     use crate::tools::ToolContext;
     use crate::workspace::AccessScope;
 
@@ -2105,7 +2251,7 @@ mod tests {
                 Message::assistant(Some("BEFORE"), Vec::new()),
             ],
             max_steps: 4,
-            max_attempts: 1,
+            resend_for: Some(Duration::ZERO),
             cancel: crate::gateway::CancelToken::new(),
             tools,
         })
@@ -2583,7 +2729,7 @@ mod tests {
             prompt: "[Image #1][Image #2] compare".to_string(),
             history: Vec::new(),
             max_steps: 1,
-            max_attempts: 1,
+            resend_for: Some(Duration::ZERO),
             cancel: crate::gateway::CancelToken::new(),
             tools,
         };
@@ -2713,6 +2859,7 @@ mod tests {
     struct Log {
         recorder: crate::session::SessionRecorder,
         statuses: Vec<Status>,
+        events: Vec<SessionEvent>,
     }
 
     impl TurnJournal for Log {
@@ -2720,6 +2867,7 @@ mod tests {
             if let SessionEvent::GoalChanged { goal: Some(goal) } = &event {
                 self.statuses.push(goal.status);
             }
+            self.events.push(event.clone());
             self.recorder.record(event);
         }
 
@@ -2764,6 +2912,7 @@ mod tests {
         Log {
             recorder,
             statuses: Vec::new(),
+            events: Vec::new(),
         }
     }
 
@@ -2830,7 +2979,7 @@ mod tests {
             prompt: prompt.to_string(),
             history: vec![Message::user("before")],
             max_steps,
-            max_attempts: 1,
+            resend_for: Some(Duration::ZERO),
             cancel,
             tools,
         })
@@ -2863,6 +3012,84 @@ mod tests {
             .messages
             .iter()
             .any(|message| message.text() == context)
+    }
+
+    /// Runs a long command, then says it is done.
+    struct RunsLong(std::cell::RefCell<Vec<CompletionRequest>>);
+
+    #[async_trait::async_trait(?Send)]
+    impl Provider for RunsLong {
+        async fn stream(
+            &self,
+            request: &CompletionRequest,
+            _deltas: &mut dyn DeltaSink,
+        ) -> Result<Completion, ProviderError> {
+            self.0.borrow_mut().push(request.clone());
+            if self.0.borrow().len() > 1 {
+                return answer("done");
+            }
+            let mut completion = answer("")?;
+            completion.finish_reason = FinishReason::ToolCalls;
+            completion.tool_calls = vec![crate::gateway::protocol::ToolCall {
+                id: "long".to_string(),
+                name: "terminal".to_string(),
+                input: serde_json::json!({
+                    "action": "exec", "command": "sleep 60", "yield_ms": 60_000
+                }),
+            }];
+            Ok(completion)
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn words_sent_while_a_command_runs_reach_the_model_and_leave_it_running() {
+        let (_dir, tools) = tools();
+        let tools = tools.with_permissions(crate::permission::PermissionSession::new(
+            crate::permission::PermissionMode::Yolo,
+        ));
+        let steering = Steering::new();
+        steering.open();
+        let person = std::thread::spawn({
+            let steering = steering.clone();
+            move || {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                steering.offer(1, "use the other branch".to_string())
+            }
+        });
+        let provider = RunsLong(std::cell::RefCell::default());
+        let began = std::time::Instant::now();
+        TurnMachine::new(TurnRequest {
+            images: Vec::new(),
+            model: "m".to_string(),
+            prompt: "build it".to_string(),
+            history: Vec::new(),
+            max_steps: 5,
+            resend_for: None,
+            cancel: CancelToken::new(),
+            tools: tools.clone(),
+        })
+        .with_steering(steering)
+        .run(&provider, &mut Both::default())
+        .await
+        .expect("the turn");
+        assert!(person.join().expect("the person"), "the turn took no words");
+        assert!(
+            began.elapsed() < std::time::Duration::from_secs(20),
+            "the words waited {:?}",
+            began.elapsed()
+        );
+        let told: Vec<String> = provider.0.borrow()[1]
+            .messages
+            .iter()
+            .map(Message::text)
+            .collect();
+        assert!(
+            told.last()
+                .is_some_and(|last| last.contains("the other branch")),
+            "{told:?}"
+        );
+        assert_eq!(tools.commands().live().len(), 1, "the command was stopped");
     }
 
     #[tokio::test]
@@ -3056,7 +3283,7 @@ mod tests {
             prompt: "now".to_string(),
             history: vec![Message::user("before")],
             max_steps: 1,
-            max_attempts: 1,
+            resend_for: Some(Duration::ZERO),
             cancel: crate::gateway::CancelToken::new(),
             tools,
         });
@@ -3073,7 +3300,7 @@ mod tests {
             prompt: "hi".to_string(),
             history: Vec::new(),
             max_steps: 1,
-            max_attempts: 1,
+            resend_for: Some(Duration::ZERO),
             cancel: crate::gateway::CancelToken::new(),
             tools,
         });
@@ -3101,7 +3328,7 @@ mod tests {
             prompt: "use a script".to_string(),
             history: Vec::new(),
             max_steps: 1,
-            max_attempts: 1,
+            resend_for: Some(Duration::ZERO),
             cancel: crate::gateway::CancelToken::new(),
             tools: tools.clone(),
         });
@@ -3163,7 +3390,7 @@ mod tests {
                 prompt: "hi".to_string(),
                 history: Vec::new(),
                 max_steps: 1,
-                max_attempts: 1,
+                resend_for: Some(Duration::ZERO),
                 cancel: crate::gateway::CancelToken::new(),
                 tools: tools.clone(),
             })
@@ -3215,7 +3442,7 @@ mod tests {
             prompt: "hi".to_string(),
             history: Vec::new(),
             max_steps: 4,
-            max_attempts: 1,
+            resend_for: Some(Duration::ZERO),
             cancel: crate::gateway::CancelToken::new(),
             tools,
         });
@@ -3357,83 +3584,445 @@ mod tests {
         );
     }
 
-    #[test]
-    fn an_absent_server_delay_backs_off_exponentially_up_to_the_cap() {
-        assert_eq!(retry_delay(1, None), Duration::from_millis(250));
-        assert_eq!(retry_delay(2, None), Duration::from_millis(500));
-        assert_eq!(retry_delay(3, None), Duration::from_secs(1));
-        assert_eq!(retry_delay(4, None), Duration::from_secs(2));
-        // The cap holds however many attempts a caller allows, and the doubling
-        // never overflows into a short wait.
-        assert_eq!(retry_delay(9, None), MAX_RETRY_DELAY);
-        assert_eq!(retry_delay(u32::MAX, None), MAX_RETRY_DELAY);
+    fn refusal(retry_after: Option<Duration>) -> ProviderError {
+        ProviderError::Status {
+            subject: "the Gateway",
+            status: 503,
+            body: "busy".to_string(),
+            retryable: true,
+            retry_after,
+        }
     }
 
     #[test]
-    fn a_server_delay_outranks_the_local_backoff_and_is_still_capped() {
-        // Shorter than the local guess: the server knows better in both
-        // directions, so the turn does not sit out its own backoff.
-        assert_eq!(
-            retry_delay(3, Some(Duration::from_millis(100))),
-            Duration::from_millis(100)
-        );
-        assert_eq!(
-            retry_delay(1, Some(Duration::from_secs(2))),
-            Duration::from_secs(2)
-        );
-        // Longer than the cap: bounded, not obeyed.
-        assert_eq!(
-            retry_delay(1, Some(Duration::from_secs(600))),
-            MAX_RETRY_DELAY
-        );
-        assert_eq!(retry_delay(1, Some(Duration::MAX)), MAX_RETRY_DELAY);
-        assert_eq!(retry_delay(2, Some(Duration::ZERO)), Duration::ZERO);
+    fn the_waits_double_to_the_longest_and_never_overflow() {
+        let mut resends = Resends::default();
+        let mut waits = (0..200).map(|_| resends.failed(&refusal(None)).as_secs());
+        let first: Vec<u64> = waits.by_ref().take(7).collect();
+        assert_eq!(first, [1, 2, 4, 8, 16, 30, 30]);
+        assert!(waits.all(|wait| wait == 30));
     }
 
-    #[tokio::test]
-    async fn a_wait_runs_for_its_full_delay_when_nothing_cancels_it() {
-        let cancel = crate::gateway::CancelToken::new();
+    #[test]
+    fn a_servers_own_wait_outranks_the_table_keeps_its_place_and_is_capped() {
+        let mut resends = Resends::default();
+        let mut wait = |asked| resends.failed(&refusal(asked));
+        assert_eq!(wait(None).as_secs(), 1);
+        assert_eq!(wait(Some(Duration::from_millis(100))).as_millis(), 100);
+        assert_eq!(wait(Some(Duration::from_secs(20))).as_secs(), 20);
+        assert_eq!(wait(Some(Duration::from_secs(600))), MAX_RESEND_WAIT);
+        assert_eq!(wait(Some(Duration::MAX)), MAX_RESEND_WAIT);
+        // Nought is no wait at all, and the table goes on where it was.
+        assert_eq!(wait(Some(Duration::ZERO)).as_secs(), 2);
+        assert_eq!(wait(None).as_secs(), 4);
+    }
+
+    #[test]
+    fn a_refusal_is_the_same_one_by_its_code_whatever_its_message_counts() {
+        let refused = |body: &str| ProviderError::Status {
+            subject: "the llmux daemon",
+            status: 429,
+            body: body.to_string(),
+            retryable: true,
+            retry_after: None,
+        };
+        let mut resends = Resends::default();
+        let mut times = |err: &ProviderError| {
+            resends.failed(err);
+            resends.refusal.as_ref().map(|(_, times)| *times)
+        };
+        let named = |seconds| {
+            format!(r#"{{"error":{{"type":"rate_limit_error","message":"again in {seconds}s"}}}}"#)
+        };
+        assert_eq!(times(&refused(&named(9))), Some(1));
+        assert_eq!(times(&refused(&named(8))), Some(2));
+        assert_eq!(times(&refused("other words")), Some(1));
+        assert_eq!(times(&refused("other words")), Some(2));
+        // A lost connection refused nothing.
+        let lost = ProviderError::Transport {
+            subject: "the llmux daemon",
+            detail: "reset".to_string(),
+        };
+        assert_eq!(times(&lost), None);
+        assert_eq!(times(&refused("other words")), Some(1));
+    }
+
+    /// What one request does in [`waiting_turn`], and what happens in the wait
+    /// after it.
+    #[derive(Default)]
+    struct Try {
+        shows: &'static str,
+        fails: Option<ProviderError>,
+        /// This long into the wait.
+        after: Duration,
+        says: &'static str,
+        stops: bool,
+        chooses: bool,
+    }
+
+    /// What a turn that waited did, as its reader and its provider saw it.
+    struct Waited {
+        result: Result<TurnOutcome, TurnError>,
+        asked: Vec<CompletionRequest>,
+        /// The try each wait was for and its length, and what it was called.
+        waits: Vec<(u32, Duration, String)>,
+        took: Duration,
+        /// `restart` where the answer started over, and its words.
+        shown: Vec<String>,
+    }
+
+    struct Watching(Vec<(u32, Duration, String)>, Vec<String>);
+
+    impl EventSink for Watching {
+        fn emit(&mut self, event: &Event) -> io::Result<()> {
+            match event {
+                Event::AssistantDelta { text } => self.1.push(text.clone()),
+                Event::AssistantRestarted { discarded } => {
+                    self.1.push(format!("restart without `{discarded}`"));
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+
+        fn resending(&mut self, resend: &Resend<'_>) {
+            self.0.push((resend.attempt, resend.delay, resend.cause()));
+        }
+
+        fn steered(&mut self, steers: &[crate::agent::Steer]) {
+            self.1
+                .extend(steers.iter().map(|steer| format!("> {}", steer.text)));
+        }
+    }
+
+    struct Trying {
+        tries: std::cell::RefCell<std::collections::VecDeque<Try>>,
+        asked: std::cell::RefCell<Vec<CompletionRequest>>,
+        cancel: CancelToken,
+        steering: Steering,
+    }
+
+    #[async_trait::async_trait(?Send)]
+    impl Provider for Trying {
+        async fn stream(
+            &self,
+            request: &CompletionRequest,
+            deltas: &mut dyn DeltaSink,
+        ) -> Result<Completion, ProviderError> {
+            self.asked.borrow_mut().push(request.clone());
+            let next = self.tries.borrow_mut().pop_front().expect("a try");
+            if !next.shows.is_empty() {
+                deltas.text_delta(next.shows).map_err(ProviderError::Sink)?;
+            }
+            let Some(err) = next.fails else {
+                return answer(next.shows);
+            };
+            let (cancel, steering) = (self.cancel.clone(), self.steering.clone());
+            tokio::task::spawn_local(async move {
+                tokio::time::sleep(next.after).await;
+                if !next.says.is_empty() {
+                    assert!(steering.offer(1, next.says.to_string()));
+                }
+                if next.chooses {
+                    steering.choose_model();
+                }
+                if next.stops {
+                    cancel.cancel();
+                }
+            });
+            Err(err)
+        }
+    }
+
+    /// One turn over `tries`, recorded in `log`, on a clock that waits for
+    /// nobody.
+    async fn waiting_turn(log: &mut Log, resend_for: Option<Duration>, tries: Vec<Try>) -> Waited {
+        let (_dir, tools) = tools();
+        let cancel = CancelToken::new();
+        let steering = Steering::new();
+        steering.open();
+        let provider = Trying {
+            tries: std::cell::RefCell::new(tries.into()),
+            asked: std::cell::RefCell::default(),
+            cancel: cancel.clone(),
+            steering: steering.clone(),
+        };
+        let mut sink = Watching(Vec::new(), Vec::new());
         let started = Instant::now();
-        wait_before_retry(Duration::from_millis(120), &cancel)
-            .await
-            .expect("an uncancelled wait completes");
+        let mut turn = TurnMachine::new(TurnRequest {
+            images: Vec::new(),
+            model: "m".to_string(),
+            prompt: "now".to_string(),
+            history: log
+                .recorder
+                .state()
+                .history_messages(crate::provider::Wire::VercelGateway, "m")
+                .messages,
+            max_steps: 4,
+            resend_for,
+            cancel,
+            tools,
+        })
+        .with_steering(steering);
+        let turn = turn.run_journaled(&provider, &mut sink, log);
+        let result = tokio::task::LocalSet::new().run_until(turn).await;
+        Waited {
+            result,
+            asked: provider.asked.into_inner(),
+            waits: sink.0,
+            took: started.elapsed(),
+            shown: sink.1,
+        }
+    }
+
+    fn fails(err: ProviderError) -> Try {
+        Try {
+            fails: Some(err),
+            ..Try::default()
+        }
+    }
+
+    fn answers(text: &'static str) -> Try {
+        Try {
+            shows: text,
+            ..Try::default()
+        }
+    }
+
+    fn words(request: &CompletionRequest) -> Vec<String> {
+        conversation(&request.messages)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_ends_a_wait_at_once_and_sends_nothing() {
+        let mut log = left_at(Status::Complete);
+        let turn = waiting_turn(
+            &mut log,
+            None,
+            vec![Try {
+                after: Duration::from_secs(5),
+                stops: true,
+                ..fails(refusal(Some(Duration::from_secs(30))))
+            }],
+        )
+        .await;
+        assert!(matches!(turn.result, Err(TurnError::Cancelled)));
+        assert_eq!(turn.asked.len(), 1, "a stopped turn sent another request");
+        assert_eq!(turn.waits[0].1.as_secs(), 30);
         assert!(
-            started.elapsed() >= Duration::from_millis(110),
-            "waited only {:?}",
-            started.elapsed()
+            turn.took >= Duration::from_secs(5) && turn.took <= Duration::from_millis(5_050),
+            "the stop took {:?}",
+            turn.took
         );
     }
 
-    #[tokio::test]
-    async fn a_wait_stops_as_soon_as_the_turn_is_cancelled() {
-        let cancel = crate::gateway::CancelToken::new();
-        let watcher = cancel.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(40)).await;
-            watcher.cancel();
-        });
+    #[tokio::test(start_paused = true)]
+    async fn what_is_said_in_a_wait_joins_the_request_and_changes_nothing_else_of_it() {
+        // Half an answer, then two refusals; the person speaks four seconds
+        // into none of them but the second wait. The wait, the try and the
+        // table go on, the half answer they had read goes ahead of their words,
+        // and the log replays to the request that then went.
+        let mut log = left_at(Status::Complete);
+        let turn = waiting_turn(
+            &mut log,
+            None,
+            vec![
+                Try {
+                    shows: "half ",
+                    ..fails(ProviderError::Protocol(
+                        crate::gateway::sse::SseError::MissingFinish,
+                    ))
+                },
+                Try {
+                    after: Duration::from_millis(500),
+                    says: "in French",
+                    ..fails(refusal(None))
+                },
+                fails(refusal(None)),
+                answers("oui"),
+            ],
+        )
+        .await;
+        assert_eq!(turn.result.expect("answered").output, "half oui");
+        let waits: Vec<(u32, u64, &str)> = turn
+            .waits
+            .iter()
+            .map(|(attempt, delay, cause)| (*attempt, delay.as_secs(), cause.as_str()))
+            .collect();
+        assert_eq!(
+            waits,
+            [
+                (2, 1, "Connection lost"),
+                (3, 2, "Gateway error"),
+                (4, 4, "Gateway error")
+            ]
+        );
+        assert_eq!(
+            turn.took.as_secs(),
+            7,
+            "the words cut a wait short or drew it out"
+        );
+        assert_eq!(turn.shown, ["half ", "> in French", "oui"]);
+        let steer = crate::agent::steering::message("in French");
+        assert_eq!(words(&turn.asked[0]), ["now"]);
+        assert_eq!(words(&turn.asked[1]), ["now"]);
+        assert_eq!(words(&turn.asked[2]), ["now", "half ", steer.as_str()]);
+        assert_eq!(turn.asked[2].messages, turn.asked[3].messages);
+    }
 
-        let started = Instant::now();
-        let err = wait_before_retry(Duration::from_secs(30), &cancel)
-            .await
-            .expect_err("a cancelled wait must not run to its deadline");
-        assert!(matches!(err, TurnError::Cancelled));
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "the wait ignored cancellation for {:?}",
-            started.elapsed()
+    #[tokio::test(start_paused = true)]
+    async fn a_crash_in_a_wait_replays_the_conversation_that_was_waiting() {
+        // The log as a crash after each request would leave it: what was
+        // written by then, replayed, is the request that had just gone.
+        let mut log = left_at(Status::Complete);
+        let turn = waiting_turn(
+            &mut log,
+            Some(Duration::from_secs(4)),
+            vec![
+                Try {
+                    shows: "half ",
+                    after: Duration::from_millis(500),
+                    says: "in French",
+                    ..fails(ProviderError::Protocol(
+                        crate::gateway::sse::SseError::MissingFinish,
+                    ))
+                },
+                fails(refusal(None)),
+                fails(refusal(None)),
+            ],
+        )
+        .await;
+        assert!(turn.result.is_err(), "the budget is four seconds");
+        let events = log.events;
+        let concluded = events
+            .iter()
+            .position(|event| matches!(event, SessionEvent::TurnConcluded { .. }))
+            .expect("a conclusion");
+        let mut crashed = left_at(Status::Complete);
+        for event in &events[..concluded] {
+            if !matches!(event, SessionEvent::GoalChanged { .. }) {
+                crashed.recorder.record(event.clone());
+            }
+        }
+        let replayed = crashed
+            .recorder
+            .state()
+            .history_messages(crate::provider::Wire::VercelGateway, "m")
+            .messages;
+        // A steer replays as the person typed it, as every one does.
+        let steer = crate::agent::steering::message("in French");
+        let waiting = words(turn.asked.last().expect("a request"));
+        assert_eq!(waiting, ["now", "half ", steer.as_str()]);
+        assert_eq!(
+            conversation(&replayed),
+            ["now", "half ", "in French"],
+            "a crash in the wait changed the conversation"
         );
     }
 
-    #[tokio::test]
-    async fn a_wait_that_is_already_cancelled_never_sleeps() {
-        let cancel = crate::gateway::CancelToken::new();
-        cancel.cancel();
-        let started = Instant::now();
+    #[tokio::test(start_paused = true)]
+    async fn a_budget_ends_the_turn_on_the_providers_own_error() {
+        let mut log = left_at(Status::Complete);
+        let turn = waiting_turn(
+            &mut log,
+            Some(crate::gateway::UNWATCHED_RETRIES),
+            (0..14).map(|_| fails(refusal(None))).collect(),
+        )
+        .await;
+        let err = turn.result.expect_err("nobody waits for ever");
+        assert_eq!(err.to_string(), "the Gateway returned HTTP 503: busy");
+        // 1 + 2 + 4 + 8 + 16 and then 30 s each, as far as five minutes go.
+        assert_eq!(turn.took.as_secs(), 271);
+        assert_eq!(turn.asked.len(), 14);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_model_that_refuses_three_times_and_never_answered_is_named_with_its_words() {
+        let mut log = left_at(Status::Complete);
+        let tries = || {
+            vec![
+                fails(refusal(None)),
+                fails(refusal(None)),
+                fails(refusal(None)),
+                answers("at last"),
+            ]
+        };
+        let turn = waiting_turn(&mut log, None, tries()).await;
+        let causes: Vec<&str> = turn.waits.iter().map(|wait| wait.2.as_str()).collect();
+        assert_eq!(
+            causes,
+            [
+                "Gateway error",
+                "Gateway error",
+                "m refused: HTTP 503: busy"
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn another_model_takes_the_request_over_with_the_turn_still_open() {
+        let mut log = left_at(Status::Complete);
+        let (_dir, tools) = tools();
+        let steering = Steering::new();
+        steering.open();
+        let provider = Trying {
+            tries: std::cell::RefCell::new(
+                vec![
+                    fails(refusal(None)),
+                    Try {
+                        // Not yet: two refusals name no model, so the choice is
+                        // the next turn's.
+                        after: Duration::from_millis(100),
+                        says: "and be brief",
+                        ..fails(refusal(None))
+                    },
+                    Try {
+                        after: Duration::from_millis(100),
+                        chooses: true,
+                        ..fails(refusal(None))
+                    },
+                    answers("yes"),
+                ]
+                .into(),
+            ),
+            asked: std::cell::RefCell::default(),
+            cancel: CancelToken::new(),
+            steering: steering.clone(),
+        };
+        let request = |model: &str| TurnRequest {
+            images: Vec::new(),
+            model: model.to_string(),
+            prompt: "now".to_string(),
+            history: Vec::new(),
+            max_steps: 4,
+            resend_for: None,
+            cancel: CancelToken::new(),
+            tools: tools.clone(),
+        };
+        let local = tokio::task::LocalSet::new();
+        let mut first = TurnMachine::new(request("m")).with_steering(steering.clone());
+        let mut sink = Watching(Vec::new(), Vec::new());
+        let result = local
+            .run_until(first.run_journaled(&provider, &mut sink, &mut log))
+            .await;
+        assert!(matches!(result, Err(TurnError::ModelChanged)), "{result:?}");
+        let mut second = TurnMachine::new(request("n"))
+            .with_steering(steering)
+            .going_on(first.left());
+        let result = local
+            .run_until(second.run_journaled(&provider, &mut sink, &mut log))
+            .await;
+        assert_eq!(result.expect("answered").output, "yes");
+
+        let asked = provider.asked.borrow();
+        let models: Vec<&str> = asked.iter().map(|request| request.model.as_str()).collect();
+        assert_eq!(models, ["m", "m", "m", "n"]);
+        assert_eq!(words(&asked[2]), words(&asked[3]), "another prompt went");
+        let turns = &log.recorder.state().turns;
+        assert_eq!(turns.len(), 1, "the change of model began another turn");
         assert!(matches!(
-            wait_before_retry(Duration::from_secs(30), &cancel).await,
-            Err(TurnError::Cancelled)
+            turns[0].outcome,
+            Some(TurnConclusion::Final { .. })
         ));
-        assert!(started.elapsed() < Duration::from_secs(1));
     }
 }

@@ -1801,6 +1801,78 @@ fn a_saved_turn_records_its_tokens_and_no_usage_ledger() {
     run.assert_no_secret();
 }
 
+/// Who said what in the one request `gateway` was sent, xfx's own instructions
+/// left out.
+fn said_in(gateway: &FakeGateway) -> Vec<String> {
+    let body = gateway.only_request().json();
+    support::fake_gateway::conversation(&body)
+        .into_iter()
+        .map(|message| {
+            let words = match &message["content"] {
+                Value::Array(parts) => parts
+                    .iter()
+                    .filter_map(|part| part["text"].as_str())
+                    .collect(),
+                other => other.as_str().unwrap_or("").to_string(),
+            };
+            format!("{}:{words}", message["role"].as_str().unwrap_or(""))
+        })
+        .collect()
+}
+
+#[test]
+fn a_prompt_the_provider_never_answered_is_not_told_to_the_model_after_a_resume() {
+    let sandbox = Sandbox::new();
+    let refuses = || vec![Reply::Status(400, "not now".to_string())];
+    let first = FakeGateway::start(refuses());
+    let url = first.chat_url();
+    let run = sandbox.run(&["ask", "count the files"], &gateway_env(&url, TEST_KEY));
+    assert_eq!(run.code, Some(1), "stderr={:?}", run.stderr);
+
+    let second = FakeGateway::start(vec![Reply::Sse(content_only(&["three"]))]);
+    let url = second.chat_url();
+    let run = sandbox.run(
+        &["ask", "--resume", "last", "count the files"],
+        &gateway_env(&url, TEST_KEY),
+    );
+    assert_eq!(run.code, Some(0), "stderr={:?}", run.stderr);
+    assert_eq!(said_in(&second), ["user:count the files"]);
+
+    // The log still says it was asked, and that it failed.
+    let ids = sandbox.saved_ids();
+    let [id] = ids.as_slice() else {
+        panic!("one session: {ids:?}");
+    };
+    let log = sandbox.sessions_dir().join(id).join("events.jsonl");
+    let log = fs::read_to_string(log).expect("the session log");
+    assert_eq!(log.matches("\"user_message\"").count(), 2, "{log}");
+    assert_eq!(log.matches("not now").count(), 1, "{log}");
+}
+
+#[test]
+fn a_goals_turn_the_provider_never_answered_is_not_told_to_the_model_twice() {
+    let sandbox = Sandbox::new();
+    let first = FakeGateway::start(vec![Reply::Status(400, "not now".to_string())]);
+    let url = first.chat_url();
+    let run = sandbox.run(&["goal", "write the report"], &gateway_env(&url, TEST_KEY));
+    assert_eq!(run.code, Some(1), "stderr={:?}", run.stderr);
+
+    let second = FakeGateway::start(vec![Reply::Sse(content_only(&["done\n[goal:complete]"]))]);
+    let url = second.chat_url();
+    let run = sandbox.run(&["goal", "resume"], &gateway_env(&url, TEST_KEY));
+    assert_eq!(run.code, Some(0), "stderr={:?}", run.stderr);
+    let said = said_in(&second);
+    let tells = said
+        .iter()
+        .filter(|words| words.contains("write the report"))
+        .count();
+    assert_eq!(tells, 1, "{said:#?}");
+    assert!(
+        !said.iter().any(|words| words.contains("turn_aborted")),
+        "{said:#?}"
+    );
+}
+
 #[test]
 fn ask_resume_replays_durable_history_in_the_next_request() {
     let sandbox = Sandbox::new();

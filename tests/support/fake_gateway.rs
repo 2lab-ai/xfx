@@ -118,7 +118,7 @@ pub enum Reply {
     /// the request and has not answered it yet. Made by [`Reply::held`].
     ///
     /// A hold nobody releases -- the fixture dropped first, or
-    /// [`HANG_TIMEOUT`] gone by -- is answered with a 500 rather than with the
+    /// [`HANG_TIMEOUT`] gone by -- is answered with a 501 rather than with the
     /// reply, so a test that forgot its release fails instead of passing late.
     ///
     /// What a test does with that interval is look at the screen while the
@@ -142,7 +142,7 @@ impl Reply {
     /// `reply`, held until the returned flag is set ([`Reply::Held`]).
     ///
     /// **The caller must set it within [`HANG_TIMEOUT`]** of the request
-    /// arriving; a hold still standing then is answered with a 500.
+    /// arriving; a hold still standing then is answered with a 501.
     pub fn held(reply: Reply) -> (Self, Arc<AtomicBool>) {
         let release = Arc::new(AtomicBool::new(false));
         (Self::Held(Arc::clone(&release), Box::new(reply)), release)
@@ -195,7 +195,7 @@ pub struct FakeGateway {
 impl FakeGateway {
     /// Starts a Gateway that answers requests with `script`, in order.
     ///
-    /// A request past the end of the script is answered `500`, so an unexpected
+    /// A request past the end of the script is answered `501`, so an unexpected
     /// extra request fails the test rather than hanging it.
     pub fn start(script: Vec<Reply>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback port");
@@ -444,10 +444,14 @@ fn answer_scripted(
     close_cleanly(&mut writer);
 }
 
-/// Writes one scripted reply, or a 500 when the script has run out.
+/// What a request nobody scripted is answered with: a refusal no wait changes.
+/// A turn waits a 500 out and asks again, and would hang the test.
+const UNSCRIPTED: u16 = 501;
+
+/// Writes one scripted reply, or [`UNSCRIPTED`] when the script has run out.
 ///
-/// Shared with `fake_llmux`: an unscripted request answering 500 is what makes
-/// an unexpected extra request fail a test rather than hang it, and the chunk
+/// Shared with `fake_llmux`: that answer is what makes an unexpected extra
+/// request fail a test rather than hang it, and the chunk
 /// splitting, abort, and hang shapes are transport facts that do not depend on
 /// which wire is being spoken over them.
 pub fn write_reply(writer: &mut TcpStream, reply: Option<Reply>, shutdown: &Arc<AtomicBool>) {
@@ -489,13 +493,13 @@ pub fn write_reply(writer: &mut TcpStream, reply: Option<Reply>, shutdown: &Arc<
             } else {
                 write_status(
                     writer,
-                    500,
+                    UNSCRIPTED,
                     &[],
                     "fake server: a held reply was never released",
                 );
             }
         }
-        None => write_status(writer, 500, &[], "fake server: unscripted request"),
+        None => write_status(writer, UNSCRIPTED, &[], "fake server: unscripted request"),
     }
 }
 
@@ -655,6 +659,7 @@ fn reason_phrase(status: u16) -> &'static str {
         308 => "Permanent Redirect",
         429 => "Too Many Requests",
         500 => "Internal Server Error",
+        501 => "Not Implemented",
         503 => "Service Unavailable",
         _ => "Status",
     }

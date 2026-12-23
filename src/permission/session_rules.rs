@@ -1020,6 +1020,7 @@ mod tests {
                 server: server.to_string(),
                 arguments: arguments.to_string(),
                 key: arguments.to_string(),
+                control: None,
             };
             ProposedAction::Mcp(&plan).state_key().expect("a key")
         };

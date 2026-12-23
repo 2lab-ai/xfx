@@ -44,7 +44,7 @@
 
 use crate::markdown::code_highlight::{self, Variant};
 use crate::markdown::{code_highlight_languages, theme as syntax};
-use crate::tools::{mcp, mutate, Activity, LineChanges, Outcome, Presentation, Shown};
+use crate::tools::{mcp, mutate, terminal, Activity, LineChanges, Outcome, Presentation, Shown};
 
 use super::theme::{DocumentRow, Mode, Palette, Redraw, CANCELLED_MARK};
 
@@ -288,6 +288,8 @@ enum State {
     /// A command that ran to this status. Zero is a success.
     Exited(i32),
     Signalled(i32),
+    /// The call has come back and its command has not ended.
+    StillRunning,
     TimedOut,
     Denied,
     Cancelled,
@@ -395,6 +397,14 @@ impl Call {
             State::Exited(code) => format!("Exited {code}"),
             // Upstream's spelling (`commandOutcomeDecision`).
             State::Signalled(signal) => format!("Signaled {signal}"),
+            // Upstream's label for a `run` that came back first
+            // (`still_running_label`, `vercel-labs/fx@v0.0.21
+            // src/core/agent/runtime/tool_presentation.zig:2202`). A later look
+            // that finds it running is a look like any other (`:2225`).
+            State::StillRunning if presentation == terminal::TERMINAL.presentation() => {
+                "Still running".to_string()
+            }
+            State::StillRunning => presentation.done.to_string(),
             State::TimedOut => "Timed out".to_string(),
             State::Denied => "Denied".to_string(),
             State::Cancelled => "Cancelled".to_string(),
@@ -544,6 +554,7 @@ impl ToolGroup {
             Outcome::Denied => State::Denied,
             Outcome::Exited(code) => State::Exited(code),
             Outcome::Signalled(signal) => State::Signalled(signal),
+            Outcome::Running => State::StillRunning,
             Outcome::TimedOut => State::TimedOut,
             Outcome::Cancelled => State::Cancelled,
             Outcome::Finished if ok => State::Done(changes),
@@ -593,8 +604,8 @@ impl ToolGroup {
     }
 
     /// Whether a command is among the calls that have not returned: the one
-    /// kind of call a stop reaches while it runs (`crate::tools::terminal`'s
-    /// supervisor polls the turn's flag), so the one a keystroke may settle.
+    /// kind of call a stop reaches while it runs (a call that waits for one
+    /// polls the turn's flag), so the one a keystroke may settle.
     pub(crate) fn running_command(&self) -> bool {
         self.calls.iter().any(|call| {
             call.state == State::Running && call.shown.presentation.activity == Activity::Command
@@ -874,7 +885,11 @@ impl State {
             State::Exited(code) if *code != 0 => Some("failed"),
             State::Denied => Some("denied"),
             State::Cancelled => Some("cancelled"),
-            State::Running | State::Done(_) | State::Unchanged | State::Exited(_) => None,
+            State::Running
+            | State::StillRunning
+            | State::Done(_)
+            | State::Unchanged
+            | State::Exited(_) => None,
         }
     }
 }

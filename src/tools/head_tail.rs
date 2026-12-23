@@ -83,6 +83,38 @@ impl HeadTail {
         self.tail.extend(rest);
     }
 
+    /// What has come since the last look, taken out, and how many bytes at its
+    /// end are left for the next one.
+    ///
+    /// A look is one more cut, and it falls wherever the writer happens to be:
+    /// in the middle of a token as likely as after one. So it is placed by the
+    /// same scan as the other two ([`head_end`]), and what it would split stays
+    /// here and is the start of the next look.
+    pub(crate) fn so_far(&mut self) -> (Self, usize) {
+        let mut taken = std::mem::replace(self, Self::new(self.limit));
+        let last = if taken.total <= taken.limit {
+            // Nothing has been left out, so the two ends are one text.
+            let mut whole = std::mem::take(&mut taken.head);
+            whole.extend_from_slice(taken.tail.make_contiguous());
+            let end = head_end(&whole);
+            taken = Self::of(&whole[..end], taken.limit);
+            whole.split_off(end)
+        } else {
+            let last = taken.tail.make_contiguous();
+            let end = head_end(last);
+            let last = last[end..].to_vec();
+            taken.tail.truncate(end);
+            taken.total -= last.len();
+            // The two ends are read as halves of the bound.
+            if !last.is_empty() {
+                taken.limit = 2 * end;
+            }
+            last
+        };
+        self.push(&last);
+        (taken, last.len())
+    }
+
     /// `render` of the most of it that `max` bytes hold.
     ///
     /// What a text becomes on its way to the model -- escaped, framed, put in
@@ -175,6 +207,8 @@ fn tail_start(tail: &[u8]) -> usize {
         // Nothing this long is a secret: a quote or a key block nobody closed.
         .or_else(|| lines.next())
         .unwrap_or(2 * before);
+    // Nor before a secret that what is left out names.
+    let start = sanitize::past_fields(&text, start);
     // Not inside a character, or a colour whose letter would then stand
     // against the word after it.
     let inside = |at: &usize| {
@@ -399,7 +433,12 @@ mod tests {
                 true,
             ),
             one("https://deploy:", body(7, 32), "@example.com/x", true),
-            one("{\"password\": \"", body(8, 40), "\"}", false),
+            one("{\"password\": \"", body(8, 40), "\"}", true),
+            one("psql --password ", body(11, 40), " -h db", true),
+            one("mysql -u root -p", body(12, 40), " app", true),
+            one("\nmachine h login a password ", body(13, 40), "", true),
+            one("Cookie: sid=", body(14, 40), "; b=2", true),
+            one("", format!("vck_{}", body(15, 48)), "", true),
             one("Authorization: Bearer ", body(9, 64), "", false),
             one(
                 "\u{1b}[31m",
@@ -473,6 +512,59 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+    #[test]
+    fn looks_in_turn_give_the_whole_text_once_and_split_nothing() {
+        // Each look is a cut of its own, at a place the writer chose.
+        let as_shown = |text: &str| text.replace("\u{1b}[31m", "").replace("\u{1b}[0m", "");
+        for (written, bodies, _) in secrets() {
+            let text = format!("some words\n{written}\nwords after\n");
+            let step = written.len() / 60 + 1;
+            for at in (0..text.len()).step_by(step) {
+                let mut held = HeadTail::new(LIMIT);
+                held.push(&text.as_bytes()[..at]);
+                let (first, kept_back) = held.so_far();
+                held.push(&text.as_bytes()[at..]);
+                let first = first.fitted(LIMIT, |kept| kept.head.clone());
+                let rest = held.fitted(LIMIT, |kept| kept.head.clone());
+                assert_eq!(first.len() + kept_back, at);
+                assert_eq!(format!("{first}{rest}"), text, "looked at {at}");
+                for look in [&first, &rest] {
+                    let screen = sanitize::mask(&as_shown(look)).into_owned();
+                    for body in &bodies {
+                        assert_eq!(piece(&screen, body), None, "looked at {at}: {look:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_look_at_more_than_the_bound_counts_every_byte_and_the_next_starts_after_it() {
+        let limit = 4 * LIMIT;
+        for wide in ["", "\u{d55c}"] {
+            let mut held = HeadTail::new(limit);
+            let line = "a line of a log\n";
+            let text = format!("{}{wide}", line.repeat(limit / 8));
+            let (now, later) = text.as_bytes().split_at(text.len() - wide.len() / 2);
+            held.push(now);
+            let (first, kept_back) = held.so_far();
+            // The part of a character that had come by then.
+            assert_eq!(kept_back, wide.len() - later.len());
+            let kept = first.fitted(limit, |kept| {
+                assert_eq!(
+                    kept.head.len() + kept.omitted + kept.tail.len(),
+                    now.len() - kept_back
+                );
+                assert!(text.starts_with(&kept.head));
+                kept.tail.clone()
+            });
+            assert!(kept.ends_with(line), "{:?}", &kept[kept.len() - 40..]);
+            held.push(later);
+            held.push(b"next\n");
+            let next = held.fitted(limit, |kept| kept.head.clone());
+            assert_eq!(next, format!("{wide}next\n"));
         }
     }
 }

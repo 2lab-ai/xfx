@@ -755,6 +755,37 @@ pub struct HistoryTurn {
 }
 
 impl HistoryTurn {
+    /// Whether the turn failed before the model had written anything: no text,
+    /// no thinking and no tool call.
+    ///
+    /// **Its prompt is the person's again**, given back to be sent or edited,
+    /// so the model is told of none of it: sent once more it would read the
+    /// same request twice, the first time under a note not to carry it on. The
+    /// log keeps the turn, and a resumed screen shows it. Upstream keeps no such
+    /// turn at all (`answeredNothing`, `vercel-labs/fx@v0.0.21
+    /// src/core/agent/runtime/orchestrator.zig`). A turn the person stopped was
+    /// asked and is not one.
+    pub fn answered_nothing(&self) -> bool {
+        let failed = match &self.outcome {
+            Some(TurnConclusion::Interrupted {
+                terminal_reason, ..
+            }) => *terminal_reason == Some(super::TerminalReason::Failed),
+            Some(TurnConclusion::Final { finish_reason, .. }) => {
+                finish_reason == crate::agent::machine::COMPACTION_ENDED
+            }
+            None => false,
+        };
+        let wrote = self.timing.output_tokens.is_some_and(|tokens| tokens > 0);
+        failed
+            && !wrote
+            && !self.steps.iter().any(|step| {
+                matches!(
+                    step,
+                    TurnStep::Assistant { .. } | TurnStep::ToolResult { .. }
+                )
+            })
+    }
+
     /// `answer`, one of this turn's, as the person is shown it: in a turn
     /// that worked on a goal, without the marker that closes it.
     pub(crate) fn shown<'a>(&self, answer: &'a str) -> &'a str {
@@ -994,7 +1025,8 @@ impl DurableState {
     /// to what a checkpoint that cut inside it left -- its first user
     /// message, its images, and its steps from the first one the checkpoint
     /// does not cover (`split`'s `retained_history`,
-    /// `vercel-labs/fx@c1db9191 src/core/compactor/window.zig:286-290`).
+    /// `vercel-labs/fx@c1db9191 src/core/compactor/window.zig:286-290`). Not one
+    /// that answered nothing ([`HistoryTurn::answered_nothing`]).
     pub fn retained_turns(&self) -> Vec<std::borrow::Cow<'_, HistoryTurn>> {
         let covered_steps = self
             .checkpoint
@@ -1010,6 +1042,7 @@ impl DurableState {
                     std::borrow::Cow::Borrowed(turn)
                 }
             })
+            .filter(|turn| !turn.answered_nothing())
             .collect()
     }
 
@@ -1079,6 +1112,15 @@ impl DurableState {
             turns.pop();
         }
         self.history_of(&turns, active, model)
+    }
+
+    /// Whether the log says that `model` has answered in this session: the
+    /// steps that keep a provider's own blocks name the model that sealed them.
+    pub fn answered_by(&self, model: &str) -> bool {
+        self.turns
+            .iter()
+            .flat_map(|turn| &turn.steps)
+            .any(|step| matches!(step, TurnStep::Assistant { model: Some(by), .. } if by == model))
     }
 
     fn history_of(
@@ -5133,6 +5175,74 @@ mod tests {
                 (Role::User, TURN_ABORTED.to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn a_turn_that_failed_before_the_model_wrote_anything_is_not_told_to_it() {
+        let ended = |reason| SessionEvent::TurnConcluded {
+            outcome: TurnConclusion::Interrupted {
+                reason: "the Gateway returned HTTP 401".to_string(),
+                terminal_reason: Some(reason),
+                cancellation_origin: Default::default(),
+            },
+        };
+        let user = |text: &str| SessionEvent::UserMessage {
+            text: text.to_string(),
+        };
+        let wrote = |tokens| SessionEvent::UsageRecorded {
+            input_tokens: None,
+            output_tokens: None,
+            turn_output_tokens: Some(tokens),
+        };
+        let steered = SessionEvent::Steered {
+            text: "in French".to_string(),
+            source: SteerSource::User,
+        };
+        use crate::session::TerminalReason::{Cancelled, Failed};
+        let too_large = SessionEvent::TurnConcluded {
+            outcome: TurnConclusion::Final {
+                finish_reason: crate::agent::machine::COMPACTION_ENDED.to_string(),
+                steps: 0,
+            },
+        };
+        for (told, turn) in [
+            (false, vec![user("lost"), ended(Failed)]),
+            (false, vec![user("lost"), steered, wrote(0), ended(Failed)]),
+            (false, vec![user("lost"), too_large]),
+            // Thinking and nothing else, half an answer, a call: each was
+            // asked. So was a turn the person stopped, and one a crash cut.
+            (true, vec![user("lost"), wrote(3), ended(Failed)]),
+            (
+                true,
+                vec![user("lost"), assistant("half", &[]), ended(Failed)],
+            ),
+            (
+                true,
+                vec![
+                    user("lost"),
+                    assistant("", &[("c1", "read_file")]),
+                    result("c1", "read_file", true, "bytes"),
+                    ended(Failed),
+                ],
+            ),
+            (true, vec![user("lost"), ended(Cancelled)]),
+            (true, vec![user("lost")]),
+        ] {
+            let mut events = vec![started(), user("first"), assistant("one", &[]), concluded()];
+            events.extend(turn.clone());
+            let state = reduce(events).expect("reduces");
+            let replay = state.history_messages(Wire::VercelGateway, &state.model);
+            let said = shape(&replay.messages);
+            assert_eq!(
+                said.contains(&(Role::User, "lost".to_string())),
+                told,
+                "{turn:?}: {said:?}"
+            );
+            if !told {
+                assert_eq!(said.len(), 2, "something of it was told: {said:?}");
+            }
+            assert_eq!(state.turns.len(), 2, "the log lost the turn");
+        }
     }
 
     #[test]

@@ -64,9 +64,9 @@
 //!
 //! # What differs from upstream's screen, and why
 //!
-//! * Upstream's `» recovery:` record (a retry it scheduled,
-//!   `app_worker_runtime.zig:95-133`) has no counterpart: xfx's turn retries
-//!   without telling anything (`agent::machine`'s `wait_for_retry`).
+//! * A request that failed and goes again leaves a `! recovery:` record with
+//!   the failure in full ([`super::retry::record`]). Upstream's is a line of
+//!   the failed call's own (v0.0.21), which this screen does not have yet.
 //! * The `» session:` record has no `system prompt:` or `skills:` line
 //!   ([`session_record`]): `/status` says how large the instructions are, and
 //!   xfx has no skill catalog at launch.
@@ -684,6 +684,13 @@ fn command_result(output: &str) -> Option<(String, Option<String>)> {
         let (code, rest) = rest.split_once("</exit_code>\n")?;
         let code: i32 = code.parse().ok()?;
         ((code != 0).then(|| format!("exit code {code}")), rest)
+    } else if let Some(rest) = rest.strip_prefix("<session_id>") {
+        // One that was still running when its call came back: upstream adds no
+        // row for that, the call's own already says it
+        // (captured on fx v0.0.21).
+        let (_, rest) = rest.split_once("</session_id>\n<running_ms>")?;
+        let (_, rest) = rest.split_once("</running_ms>\n")?;
+        (None, rest)
     } else {
         let rest = rest.strip_prefix("<signal>")?;
         let (signal, rest) = rest.split_once("</signal>\n")?;
@@ -5755,6 +5762,18 @@ mod tests {
             Detail::Command {
                 output: String::new(),
                 status: Some("signal 9".into()),
+            }
+        );
+        // One still running shows what it printed so far: its row says the
+        // rest, and the id and the sentence after it are the model's.
+        let running = "<command>x</command>\n<cwd>.</cwd>\n<session_id>cmd-1</session_id>\n\
+                       <running_ms>900</running_ms>\n<stdout>\nup\n</stdout>\n<stderr>\n\
+                       </stderr>\n... [the command is still running; action wait]\n";
+        assert_eq!(
+            result("terminal", running),
+            Detail::Command {
+                output: "up".into(),
+                status: None,
             }
         );
         // A refusal is not in that frame and is shown as itself.

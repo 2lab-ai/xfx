@@ -77,8 +77,9 @@ use namespace::Location;
 
 /// Shared by every mutating tool: what a path may be, and what it may not.
 const PATH_DESCRIPTION: &str = "Path to change, relative to the workspace root or absolute inside an authorized root. \
-Every component is opened without following symbolic links, so a path through a link is refused rather than redirected. \
-`..` components are refused; name the path from the workspace root instead.";
+In full access, absolute, ~/ and ../ paths anywhere else open too; a change to xfx's own settings, its MCP servers or ~/.xfx/AGENTS.md always asks the user. \
+A file that is a symbolic link is refused rather than written through. \
+Outside full access, `..` components are refused.";
 
 const WRITE_FILE_DESCRIPTION: &str = "Create a file, or replace an existing file's entire contents. \
 An existing file must have been read in full with read_file first, and must not have changed since that read; \
@@ -338,7 +339,7 @@ pub(crate) fn prepare_write_file(
     let bytes = input.content.as_bytes();
     bounded("write_file", "content", bytes.len(), context).map_err(ToolResult::failure)?;
 
-    let located = namespace::locate(context.scope(), &input.path, "write_file")
+    let located = namespace::locate(context.scope(), context.reach(), &input.path, "write_file")
         .map_err(ToolResult::failure)?;
     let preimage = read_preimage(&located, "write_file", context).map_err(ToolResult::failure)?;
     if proof == Proof::Required {
@@ -419,7 +420,7 @@ pub(crate) fn prepare_edit_file(
         bounded("edit_file", field, value.len(), context).map_err(ToolResult::failure)?;
     }
 
-    let located = namespace::locate(context.scope(), &input.path, "edit_file")
+    let located = namespace::locate(context.scope(), context.reach(), &input.path, "edit_file")
         .map_err(ToolResult::failure)?;
     let preimage = read_preimage(&located, "edit_file", context).map_err(ToolResult::failure)?;
     let TargetState::Present { bytes, .. } = &preimage else {
@@ -539,8 +540,13 @@ pub(crate) fn prepare_create_folder(
     input: &CreateFolderInput,
     context: &ToolContext,
 ) -> Result<Prepared, ToolResult> {
-    let located = namespace::locate(context.scope(), &input.path, "create_folder")
-        .map_err(ToolResult::failure)?;
+    let located = namespace::locate(
+        context.scope(),
+        context.reach(),
+        &input.path,
+        "create_folder",
+    )
+    .map_err(ToolResult::failure)?;
 
     // Checking whether the directory is already there is a read, so it happens
     // before any decision: creating nothing needs no authority.
@@ -589,7 +595,7 @@ pub(crate) fn prepare_create_folder(
 /// without one is checked below its roots alone, and is never sent to the
 /// process's own `$HOME` -- a test's context would otherwise walk the real
 /// one.
-fn link_check(context: &ToolContext) -> crate::permission::LinkCheck {
+pub(super) fn link_check(context: &ToolContext) -> crate::permission::LinkCheck {
     use crate::permission::LinkBase;
     let mut bases: Vec<LinkBase> = context
         .home()
@@ -871,11 +877,12 @@ fn commit(
 /// command runs `undoLast` straight from its handler
 /// (`commandUndoLast`, `app_commands.zig:1242-1290`) in every permission mode.
 /// What a write is held to *structurally* is held here as well, because it is
-/// the same path to the same file: the target is located again from the
-/// conversation's own scope ([`namespace::locate`] -- inside an authorized
-/// root, no `..`, nothing under `.git` or `.xfx`, and no symbolic link on the
-/// way), read without following a link, and replaced by a staged file renamed
-/// into its own directory with its permission bits kept, or unlinked there.
+/// the same path to the same file: the target is located again
+/// ([`namespace::locate`] -- nothing under `.git` or `.xfx`, and no symbolic
+/// link on the way), read without following a link, and replaced by a staged
+/// file renamed into its own directory with its permission bits kept, or
+/// unlinked there. A file outside every root is taken back in every mode: only
+/// full access could have changed it.
 ///
 /// # Nothing nobody has seen is discarded
 ///
@@ -937,7 +944,20 @@ fn take_back(context: &ToolContext, change: &TrackedChange) -> Result<(), String
         .path
         .to_str()
         .ok_or_else(|| "the recorded path is not text".to_string())?;
-    let located = namespace::locate(context.scope(), requested, "undo")?;
+    // Wherever the change was made: a mode left since does not keep the person
+    // from taking it back. The journal holds only what a tool was let change,
+    // so a file of the profile on it is one the person said yes to.
+    let reach = crate::workspace::Reach {
+        home: change.path.parent().and_then(std::path::Path::parent),
+        anywhere: true,
+    };
+    let located = namespace::locate(context.scope(), reach, requested, "undo")?;
+    if located.full() != change.path {
+        return Err(format!(
+            "a link now stands on the path to `{requested}`, which leads to `{}`",
+            located.display()
+        ));
+    }
     let now = namespace::read_target(&located, context.limits().max_read_bytes)?;
     let expected = match &now {
         None => Preimage::Absent,
@@ -1031,7 +1051,8 @@ mod namespace {
     use rustix::io::Errno;
 
     use crate::permission::{FileIdentity, MutationKind, MutationPlan, Preimage, TargetScope};
-    use crate::workspace::AccessScope;
+    use crate::workspace::path::{folded, real_parent};
+    use crate::workspace::{AccessScope, Reach, OUTSIDE_HELP};
 
     /// Permissions for a directory xfx creates, before the umask. `Mode`'s
     /// underlying integer type differs by platform, so the bits are named rather
@@ -1131,57 +1152,57 @@ mod namespace {
     }
 
     /// Resolves `requested` to a pinned parent and a final name, creating nothing.
-    pub fn locate(scope: &AccessScope, requested: &str, tool: &str) -> Result<Location, String> {
+    ///
+    /// A path written inside a root is walked as it is written, so a link
+    /// below the root is refused. One written any other way -- absolute, `~/`,
+    /// through `..` -- is resolved first, as `/tmp` is a link on macOS, and it
+    /// is the place it leads to that is judged, shown and walked: its links
+    /// are followed once, before anything looks at it, and never again.
+    pub fn locate(
+        scope: &AccessScope,
+        reach: Reach<'_>,
+        requested: &str,
+        tool: &str,
+    ) -> Result<Location, String> {
         let trimmed = requested.trim();
         if trimmed.is_empty() {
             return Err(format!(
                 "{tool} refused the path: the path must not be empty"
             ));
         }
-        let candidate = Path::new(trimmed);
-        let anchored = if candidate.is_absolute() {
-            candidate.to_path_buf()
-        } else {
-            scope.primary().join(candidate)
-        };
-
-        // `..` is refused rather than normalized. Normalizing it lexically would
-        // be wrong through a symlink, and resolving it for real would mean
-        // walking the path twice with two different answers.
-        let mut components: Vec<OsString> = Vec::new();
-        for component in anchored.components() {
-            match component {
-                Component::RootDir | Component::Prefix(_) | Component::CurDir => {}
-                Component::ParentDir => {
-                    return Err(format!(
-                        "{tool} refused the path: `{trimmed}` contains a `..` component; name the path from the workspace root"
-                    ))
-                }
-                Component::Normal(name) => components.push(name.to_os_string()),
-            }
+        let anchored = scope.anchored(trimmed, reach.home);
+        let written = folded(&anchored);
+        let climbs = anchored
+            .components()
+            .any(|component| component == Component::ParentDir);
+        let inside = containing_root(scope, &written).is_some();
+        // Outside full access `..` is refused rather than resolved: every
+        // file the tools may change there has a name without one.
+        if climbs && inside && !reach.anywhere {
+            return Err(format!(
+                "{tool} refused the path: `{trimmed}` contains a `..` component; name the path from the workspace root"
+            ));
         }
-        if components.is_empty() {
+        let full = if inside && !climbs {
+            written.clone()
+        } else {
+            real_parent(&anchored)
+        };
+        if full == Path::new("/") {
             return Err(format!(
                 "{tool} refused the path: `{trimmed}` names a root directory rather than a file"
             ));
         }
 
-        // Rebuild the path from the components xfx accepted, so what is walked
-        // and what is reported are the same string.
-        let mut full = PathBuf::from("/");
-        for component in &components {
-            full.push(component);
-        }
-
-        let Some(root) = containing_root(scope, &full) else {
-            return Err(format!(
-                "{tool} refused the path: `{trimmed}` resolves outside the authorized workspace roots"
-            ));
-        };
-        let target_scope = if root == scope.primary() {
-            TargetScope::PrimaryWorkspace
-        } else {
-            TargetScope::AdditionalRoot
+        let (root, target_scope) = match containing_root(scope, &full) {
+            Some(root) if root == scope.primary() => (root, TargetScope::PrimaryWorkspace),
+            Some(root) => (root, TargetScope::AdditionalRoot),
+            None if reach.anywhere => (Path::new("/"), TargetScope::Outside),
+            None => {
+                return Err(format!(
+                    "{tool} refused the path: `{trimmed}` is outside the workspace; {OUTSIDE_HELP}"
+                ))
+            }
         };
         let relative: Vec<OsString> = full
             .strip_prefix(root)
@@ -1201,8 +1222,18 @@ mod namespace {
         // Before policy, in every mode: the file tools do not rewrite the
         // metadata that decides what xfx and git are allowed to do. This is
         // structural rather than a rule, so no mode, rule, or standing approval
-        // can reach past it.
-        if let Some(protected) = protected_component(&relative) {
+        // can reach past it. The three files the person is asked about
+        // instead, in every mode, are the profile's own settings, MCP servers
+        // and `AGENTS.md` (`crate::permission::MutationPlan::control_file`).
+        let asked_about = reach
+            .home
+            .is_some_and(|home| crate::permission::is_profile_file(&full, home));
+        let judged = if asked_about {
+            relative.len().saturating_sub(2)
+        } else {
+            relative.len()
+        };
+        if let Some(protected) = protected_component(&relative[..judged]) {
             return Err(format!(
                 "{tool} refused the path: `{trimmed}` passes through `{protected}`, which holds repository or xfx metadata; \
                  the file tools never change it in any permission mode, because a `{protected}` entry decides what later commands are allowed to run"
@@ -1220,12 +1251,18 @@ mod namespace {
 
         let last = relative.len() - 1;
         let mut missing: Vec<OsString> = Vec::new();
-        for component in &relative[..last] {
+        for (index, component) in relative[..last].iter().enumerate() {
             if !missing.is_empty() {
                 missing.push(component.clone());
                 continue;
             }
-            match open_directory(parent.as_fd(), component.as_os_str()) {
+            let mut opened = open_directory(parent.as_fd(), component.as_os_str());
+            // One on the way may be searched and not listed: `/home`, on many
+            // shared machines.
+            if matches!(opened, Err(Errno::ACCESS)) && index + 1 < last {
+                opened = search_directory(parent.as_fd(), component.as_os_str());
+            }
+            match opened {
                 Ok(fd) => parent = fd,
                 Err(Errno::NOENT) => missing.push(component.clone()),
                 Err(err) => {
@@ -1237,7 +1274,18 @@ mod namespace {
             }
         }
 
-        let rule_targets = rule_targets(scope, root, &relative, &missing);
+        let mut rule_targets = rule_targets(scope, root, &relative, &missing);
+        if target_scope == TargetScope::Outside {
+            // As the person would write a rule about it, too: `/etc/hosts`
+            // for `/private/etc/hosts`.
+            let place = |path: &Path| crate::permission::rules::rule_path(scope.primary(), path);
+            let aliases = [Some(written.as_path()), written.parent()];
+            for alias in aliases.into_iter().flatten().map(place) {
+                if !rule_targets.contains(&alias) {
+                    rule_targets.push(alias);
+                }
+            }
+        }
         Ok(Location {
             parent,
             rule_targets,
@@ -1327,6 +1375,23 @@ mod namespace {
             parent,
             name,
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+    }
+
+    /// [`open_directory`], to go on through and not to read: `O_PATH` on Linux
+    /// and `O_SEARCH` on macOS ask for no more than that.
+    fn search_directory(parent: BorrowedFd<'_>, name: &OsStr) -> Result<OwnedFd, Errno> {
+        #[cfg(target_os = "macos")]
+        let through = OFlags::from_bits_retain(libc::O_SEARCH as _);
+        #[cfg(target_os = "linux")]
+        let through = OFlags::PATH;
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let through = OFlags::RDONLY;
+        rustix::fs::openat(
+            parent,
+            name,
+            through | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
         )
     }
@@ -1692,7 +1757,7 @@ mod namespace {
     use std::path::Path;
 
     use crate::permission::{FileIdentity, MutationPlan, TargetScope};
-    use crate::workspace::AccessScope;
+    use crate::workspace::{AccessScope, Reach};
 
     const UNSUPPORTED: &str =
         "refused the path: xfx changes files only on Unix, where a target can be opened relative to a verified directory";
@@ -1729,7 +1794,12 @@ mod namespace {
         Failed(String),
     }
 
-    pub fn locate(_scope: &AccessScope, _requested: &str, tool: &str) -> Result<Location, String> {
+    pub fn locate(
+        _scope: &AccessScope,
+        _reach: Reach<'_>,
+        _requested: &str,
+        tool: &str,
+    ) -> Result<Location, String> {
         Err(format!("{tool} {UNSUPPORTED}"))
     }
 
@@ -1833,7 +1903,7 @@ mod tests {
 
     #[test]
     fn the_path_description_states_the_rules_the_tools_actually_enforce() {
-        for disclosure in ["symbolic links", "`..`", "workspace root"] {
+        for disclosure in ["symbolic link", "`..`", "workspace root", "full access"] {
             assert!(
                 PATH_DESCRIPTION.contains(disclosure),
                 "the path description omits {disclosure}: {PATH_DESCRIPTION}"
@@ -2615,14 +2685,51 @@ mod tests {
     }
 
     #[test]
+    fn a_change_outside_the_workspace_is_taken_back_in_every_mode() {
+        use crate::permission::{LiveAuthority, PermissionMode, PermissionSession};
+        for mode in [
+            PermissionMode::Ask,
+            PermissionMode::Auto,
+            PermissionMode::Yolo,
+        ] {
+            let (_dir, context) = committing();
+            let live = LiveAuthority::new(PermissionMode::Yolo);
+            let context = context.with_permissions(
+                PermissionSession::new(PermissionMode::Ask).with_live(live.clone()),
+            );
+            let outside = tempfile::tempdir().expect("another directory");
+            let outside = outside.path().canonicalize().expect("canonical");
+            let (kept, made) = (outside.join("kept.txt"), outside.join("made.txt"));
+            std::fs::write(&kept, "one\n").expect("fixture");
+            let name = |path: &std::path::Path| path.to_str().expect("text").to_string();
+            read(&context, &name(&kept));
+            assert!(write(&context, &name(&kept), "two\n").ok);
+            assert!(write(&context, &name(&made), "made\n").ok);
+            live.set_mode(mode);
+            assert_eq!(undo_last(&context), Undone::Deleted(made), "{mode:?}");
+            assert_eq!(
+                undo_last(&context),
+                Undone::Restored(kept.clone()),
+                "{mode:?}"
+            );
+            assert_eq!(std::fs::read_to_string(&kept).expect("read"), "one\n");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn undo_reaches_only_what_a_write_could_reach() {
-        // The journal is filled by `commit` alone, so a change outside the
-        // workspace or under `.git` cannot be on it -- and if one were, the
-        // undo locates it again from the conversation's scope, as a write
-        // would, and is refused before it touches anything.
+        // The journal is filled by `commit` alone, so a change under `.git`
+        // cannot be on it -- and if one were, the undo locates it again, as a
+        // write would, and is refused before it touches anything. A folder on
+        // the path that has become a link since leads to another file, which
+        // the change is not about.
         let (_dir, context) = committing();
         let outside = tempfile::tempdir().expect("another directory");
-        let stray = outside.path().join("stray.txt");
+        let outside = outside.path().canonicalize().expect("canonical");
+        std::fs::create_dir(outside.join("real")).expect("fixture dir");
+        std::os::unix::fs::symlink(outside.join("real"), outside.join("then")).expect("link");
+        let stray = outside.join("then/stray.txt");
         std::fs::write(&stray, "outside\n").expect("fixture");
         std::fs::create_dir(located(&context, ".git")).expect("fixture dir");
         let config = located(&context, ".git/config");
