@@ -1826,7 +1826,12 @@ impl FullTranscript {
             }
         };
         match action {
-            Action::ToggleTranscript | Action::Escape | Action::Cancel => Reply::Close,
+            // Ctrl-D as well, as it leaves every menu here: upstream gives it
+            // to the composer behind the screen, where it deletes a letter
+            // nobody sees or, with nothing typed, ends the session.
+            Action::ToggleTranscript | Action::Escape | Action::Cancel | Action::Eof => {
+                Reply::Close
+            }
             Action::PageUp => moved(true, None),
             Action::PageDown => moved(false, None),
             Action::Up => moved(true, Some(ARROW_ROWS)),
@@ -5612,7 +5617,6 @@ mod tests {
             Action::Submit,
             Action::Tab,
             Action::Backspace,
-            Action::Eof,
             Action::PasteStart,
             Action::ControlP,
         ] {
@@ -5622,7 +5626,12 @@ mod tests {
                 "{action:?}"
             );
         }
-        for action in [Action::ToggleTranscript, Action::Escape, Action::Cancel] {
+        for action in [
+            Action::ToggleTranscript,
+            Action::Escape,
+            Action::Cancel,
+            Action::Eof,
+        ] {
             assert_eq!(record.key(action, 120, 40, DARK), Reply::Close);
         }
     }
