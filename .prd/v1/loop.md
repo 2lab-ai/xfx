@@ -23,12 +23,11 @@ machine-wide lock, and at most one of them owns `src/tui/shell.rs`.
 | ID | Status | Branch | Scope and next evidence |
 |---|---|---|---|
 | V1-FORK | 🟡 | v1/fork | Fork after the last turn, title on demand, titles on llmux. |
-| V1-ROWS | 🟡 | v1/rows | v0.0.21 row corpus and paired captures. |
-| V1-STREAM | 🔴 | v1/stream | Partial lines formatted, no flicker, bounded frames. |
+| V1-STREAM | 🟡 | v1/stream | Partial lines formatted, no flicker, bounded frames. |
 | V1-THEME | 🟡 | v1/theme | Shipped and user themes, live preview, rollback, tables repainted. |
 | V1-COPY | 🟡 | v1/copy | Targets and picker. Text paste. |
 | V1-SLASH | 🔴 | v1/slash | Registry, arguments, retired aliases, help entries. |
-| V1-CALLS | 🔴 | v1/calls | One line per call with model, time and tokens. |
+| V1-CALLS | 🟡 | v1/calls | One line per call with model, time and tokens. |
 | V1-LONGTURN | 🔴 | v1/longturn | Key-to-frame time with 500 tool rows, resize pairs. Build only what the numbers ask. |
 | V1-QA | 🔴 | — | Paired screens, journeys 1 to 5, full v0.0.21 sweep at the release head against the V1-REPIN floor. |
 | V1-MERGE | 🔴 | #129 | Hosted CI green at the exact head. Reviews closed. |
