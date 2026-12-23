@@ -148,6 +148,7 @@ use crate::provider::model::model_id_problem;
 use crate::provider::model::{resolve_in_order, CatalogEntry, CatalogRetry};
 use crate::provider::ProviderId;
 use crate::session::store::title_of;
+use crate::session::ForkAt;
 use crate::tools::question::SavedAnswer;
 use crate::tools::{LineChanges, Outcome as CallOutcome, Shown};
 use crate::workspace::access::{self as workspace_access, WorkspaceAccess};
@@ -7508,9 +7509,10 @@ impl Shell {
             self.write_notice(&notice::Notice::neutral("session", FORK_BUSY));
             return;
         }
-        match self.work.submit_switch(TurnWork::Fork {
-            before_turn: point.turn,
-        }) {
+        match self
+            .work
+            .submit_switch(TurnWork::Fork(ForkAt::Before(point.turn)))
+        {
             Ok(()) => self.fork_prompt = Some(point.prompt),
             Err(rejected) => self.refused(rejected),
         }
@@ -59449,7 +59451,7 @@ mod tests {
         forked_menu(&mut shell, three_points());
         shell.route_bytes(b"\x1b[A\r");
         assert!(shell.fork_menu.is_none());
-        assert_eq!(shell.picks_up(), TurnWork::Fork { before_turn: 2 });
+        assert_eq!(shell.picks_up(), TurnWork::Fork(ForkAt::Before(2)));
         shell.work.give_back();
         assert!(
             shell.editor.is_empty(),
@@ -59571,7 +59573,7 @@ mod tests {
         let _ = shell.document();
         forked_menu(&mut shell, three_points());
         shell.route_bytes(b"\x1b[A\r");
-        assert_eq!(shell.picks_up(), TurnWork::Fork { before_turn: 2 });
+        assert_eq!(shell.picks_up(), TurnWork::Fork(ForkAt::Before(2)));
         shell.work.give_back();
         recall_until(&mut shell, "/version");
         shell.route_bytes(&[0x10]);
@@ -59625,7 +59627,7 @@ mod tests {
         assert!(!open(shell));
         forked_menu(shell, three_points());
         shell.route_bytes(b"\x1b[A\r");
-        assert_eq!(shell.picks_up(), TurnWork::Fork { before_turn: 2 });
+        assert_eq!(shell.picks_up(), TurnWork::Fork(ForkAt::Before(2)));
         shell.work.give_back();
         recall_until(shell, command);
         shell.route_bytes(b"\r");
@@ -59650,7 +59652,7 @@ mod tests {
             let mut shell = shell(40, 120);
             forked_menu(&mut shell, three_points());
             shell.route_bytes(b"\x1b[A\r");
-            assert_eq!(shell.picks_up(), TurnWork::Fork { before_turn: 2 });
+            assert_eq!(shell.picks_up(), TurnWork::Fork(ForkAt::Before(2)));
             shell.work.give_back();
             shell.route_bytes(&[0x10]);
             assert!(shell.model_menu.is_some(), "C-p opened no model menu");
@@ -59744,7 +59746,7 @@ mod tests {
         escape(&mut shell);
         forked_menu(&mut shell, three_points());
         shell.route_bytes(b"\x1b[A\r");
-        assert_eq!(shell.picks_up(), TurnWork::Fork { before_turn: 2 });
+        assert_eq!(shell.picks_up(), TurnWork::Fork(ForkAt::Before(2)));
         shell.work.give_back();
         recall_until(&mut shell, "/resume");
         shell.route_bytes(b"\r");
@@ -59831,7 +59833,7 @@ mod tests {
         let mut shell = shell(40, 120);
         forked_menu(&mut shell, vec![fork_point(1, "only prompt omega")]);
         shell.route_bytes(b"\r");
-        assert_eq!(shell.picks_up(), TurnWork::Fork { before_turn: 1 });
+        assert_eq!(shell.picks_up(), TurnWork::Fork(ForkAt::Before(1)));
         shell.work.give_back();
         shell.apply(UiEvent::Forked {
             replay: replay(Some("only prompt omega (fork)"), Vec::new()),
@@ -59867,7 +59869,7 @@ mod tests {
         let mut shell = shell(40, 120);
         forked_menu(&mut shell, vec![fork_point(1, "only prompt omega")]);
         shell.route_bytes(b"\r");
-        assert_eq!(shell.picks_up(), TurnWork::Fork { before_turn: 1 });
+        assert_eq!(shell.picks_up(), TurnWork::Fork(ForkAt::Before(1)));
         shell.work.give_back();
         shell.apply(UiEvent::Forked {
             replay: replay(Some("only prompt omega (fork)"), Vec::new()),
@@ -60110,7 +60112,7 @@ mod tests {
         let mut shell = shell(40, 120);
         forked_menu(&mut shell, three_points());
         shell.route_bytes(b"\r");
-        assert_eq!(shell.picks_up(), TurnWork::Fork { before_turn: 3 });
+        assert_eq!(shell.picks_up(), TurnWork::Fork(ForkAt::Before(3)));
         shell.work.give_back();
         shell.apply(UiEvent::ForkFailed);
         assert_eq!(

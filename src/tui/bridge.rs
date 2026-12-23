@@ -1470,11 +1470,11 @@ pub(crate) enum TurnWork {
     /// [`Self::Sessions`]' reason, and because the answer is about the
     /// conversation the queue has reached: a prompt typed before it is in it.
     ForkPoints,
-    /// Fork the conversation before its turn `before_turn` (counted from 1)
-    /// and make the fork the conversation ([`UiEvent::Forked`], or
-    /// [`UiEvent::ForkFailed`]): `crate::session::SessionStore::fork`, then
-    /// [`Self::Resume`]'s switch. Work for that one's reason.
-    Fork { before_turn: usize },
+    /// Fork the conversation there and make the fork the conversation
+    /// ([`UiEvent::Forked`], or [`UiEvent::ForkFailed`]):
+    /// `crate::session::SessionStore::fork`, then [`Self::Resume`]'s switch.
+    /// Work for that one's reason.
+    Fork(crate::session::ForkAt),
     /// Make one `/workspace` change ([`UiEvent::Workspace`]).
     ///
     /// Work rather than control because it changes the scope a turn's tools

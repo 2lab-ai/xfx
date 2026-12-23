@@ -1,4 +1,5 @@
-//! `fork`: a new session holding another's turns before one of its prompts.
+//! `fork`: a new session holding another's turns, all of them or those before
+//! one of its prompts.
 //!
 //! Upstream's `/fork` (D58, `vercel-labs/fx@481104fd
 //! tests/tla/session_manager/system-design.md:1168-1194`) is a store
@@ -7,7 +8,8 @@
 //! `openFork` (`src/core/session_manager/session.zig:1714-1759`) for a new
 //! root session whose line 1 is its own `session_created`, naming where it
 //! came from, and whose lines 2..S are the source's, where S is the line that
-//! ended the turn before the chosen prompt (`findForkPoint`, `:1780-1830`).
+//! ended the turn before the chosen prompt (`findForkPoint`, `:1780-1830`),
+//! or since v0.0.21 the last one there is ([`ForkAt`]).
 //! Then it renames the fork after its source, marked once (`forkTitle`,
 //! `session_adapter.zig:5096-5100`). The source is read without its lock and
 //! never written.
@@ -27,10 +29,14 @@
 //! it -- a listing counts every name in `sessions` that is not a session -- and
 //! the folder is renamed to `sessions/<id>` only once it is whole. A fork that
 //! fails is removed with its stage; a reader never sees one half made.
+//!
+//! **A frame at a time**: a log has no size to stop at, so the source is read
+//! and the fork written with one frame of it in hand, and the state they add
+//! up to holds what an open of the fork would.
 
 use std::collections::BTreeSet;
-use std::fs;
-use std::io::{self, Write};
+use std::fs::{self, File};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
@@ -38,13 +44,13 @@ use sha2::{Digest, Sha256};
 use super::{
     apply, create_private_dir, create_private_file, ensure_private_dir, io_error, lock_exclusive,
     read_snapshot, read_snapshots, set_private_dir_mode, sync_directory, validate_title,
-    verify_private, workspace_key, Disk, DurableState, SessionError, SessionId, SessionStore,
-    TurnStep, WritableSession, EVENTS_FILE, IMAGES_DIR, MAX_RENAMED_TITLE_BYTES,
+    verify_private, workspace_key, Disk, DurableState, Held, Load, SessionError, SessionId,
+    SessionStore, WritableSession, EVENTS_FILE, IMAGES_DIR, MAX_RENAMED_TITLE_BYTES,
 };
 use crate::permission::session_rules;
 use crate::session::event::{
-    new_identifier, EventEnvelope, ForkOrigin, SessionEvent, TitleSource, TurnConclusion,
-    EVENT_SCHEMA_VERSION,
+    new_identifier, EventEnvelope, ForkOrigin, RecordedImage, SessionEvent, TitleSource,
+    TurnConclusion, EVENT_SCHEMA_VERSION,
 };
 
 /// The folder under the profile home a fork is built in, one folder per fork
@@ -59,10 +65,23 @@ pub const FORK_STAGE_DIR: &str = "sessions.staged";
 /// `session_adapter.zig:5096-5100`).
 const FORK_MARK: &str = " (fork)";
 
+/// Where a fork ends in its source (`ForkAt`, `session_adapter.zig` v0.0.21).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForkAt {
+    /// Before the prompt that opened this turn, counted from 1.
+    Before(usize),
+    /// The session as it stands, what was set after its last turn with it.
+    /// For whoever has the session open and no turn running in it: a turn
+    /// with no end is one its process left, and is over in the fork.
+    Now,
+    /// The same of a session another process has open: a turn with no end may
+    /// be running there, and stays out (D119).
+    Settled,
+}
+
 impl SessionStore {
-    /// A new session holding every turn of `source` before turn
-    /// `before_turn` (counted from 1), open for writing, and bound to
-    /// `workspace`.
+    /// A new session holding the turns of `source` up to `at`, open for
+    /// writing, and bound to `workspace`.
     ///
     /// Upstream's `Session.fork` (`session_adapter.zig:2436-2457`):
     ///
@@ -72,7 +91,8 @@ impl SessionStore {
     ///   to have ended -- a conclusion, final or interrupted, as upstream's
     ///   point is a `turn_committed` or `turn_interrupted` line. What the
     ///   source wrote after that frame, a later preference or a later
-    ///   compaction, is not the fork's.
+    ///   compaction, is not the fork's. The other two points keep it
+    ///   ([`ForkAt`]).
     /// - **Its frames.** Line 1 is its own `session_started`: the source's
     ///   roots, model, mode and provider as the source began, a new id, and
     ///   `forked_from` naming the source and the last frame kept. Then each
@@ -110,36 +130,27 @@ impl SessionStore {
     pub fn fork(
         &self,
         source: &SessionId,
-        before_turn: usize,
+        at: ForkAt,
         workspace: &Path,
     ) -> Result<WritableSession, SessionError> {
         self.require_writable()?;
         self.verify_store_dirs()?;
-        let refused = |detail: String| SessionError::InvalidForkPoint {
-            id: source.as_str().to_string(),
-            detail,
-        };
-        let kept = before_turn
-            .checked_sub(1)
-            .ok_or_else(|| refused("there is no turn 0 to fork before".to_string()))?;
 
         let manifest = self.read_manifest(source)?;
-        let replay = self.replay(source, &manifest, self.load())?;
-        let through = fork_point(&replay.state, kept).map_err(refused)?;
+        // Where each turn ends and what the source holds now. The steps are
+        // read off the log below, so none but the newest turn's is held here.
+        let load = Load { bytes: 0, turns: 1 };
+        let theirs = self.replay(source, &manifest, load)?.state;
+        let through = fork_point(&theirs, at).map_err(|detail| SessionError::InvalidForkPoint {
+            id: source.as_str().to_string(),
+            detail,
+        })?;
+        let title = theirs.title().as_deref().and_then(fork_title);
+        let held = theirs.grants;
         let corrupt = |detail: String| SessionError::Corrupt {
             id: source.as_str().to_string(),
             detail,
         };
-        // Off the log again rather than the state, which holds the steps of
-        // the newest turns alone.
-        let mut frames = Vec::new();
-        let published = &manifest.manifest;
-        self.read_log(source, published, &mut || false, &mut |_, frame| {
-            if frame.seq <= through {
-                frames.push(frame);
-            }
-            Ok(())
-        })?;
         // Before anything is made: a store that cannot be read refuses the
         // fork, as it refuses every call the source makes -- a deny in it
         // must not lapse in the fork because its file broke.
@@ -160,11 +171,14 @@ impl SessionStore {
         ensure_private_dir(&stage_root)?;
         let stage = Stage::create(stage_root.join(id.as_str()))?;
 
-        // The log, in memory first: every frame reduced before one byte is
-        // written, so a fork that cannot be made writes nothing.
-        let mut log = Log::new(id.clone());
+        let mut log = Log::create(&stage.path, id.clone(), self.loaded_bytes)?;
+        let mut images = Vec::new();
         let now = self.clock.now_ms();
-        for frame in frames {
+        let published = &manifest.manifest;
+        self.read_log(source, published, &mut || false, &mut |_, frame| {
+            if frame.seq > through {
+                return Ok(());
+            }
             let event = match frame.event {
                 SessionEvent::SessionStarted {
                     origin_workspace_root,
@@ -185,13 +199,14 @@ impl SessionStore {
                         seq: through,
                     }),
                 },
-                SessionEvent::ImagesAttached { mut images } => {
+                SessionEvent::ImagesAttached { images: mut theirs } => {
+                    keep_images(&mut images, &theirs);
                     // A pasted image is recorded by its session's own copy;
                     // the fork's is its own, so it stands without the source.
-                    for image in &mut images {
+                    for image in &mut theirs {
                         let name = crate::image::snapshot_name(image.id, &image.sha256);
-                        let theirs = self.session_dir(source).join(IMAGES_DIR).join(&name);
-                        if image.path == theirs.display().to_string() {
+                        let saved = self.session_dir(source).join(IMAGES_DIR).join(&name);
+                        if image.path == saved.display().to_string() {
                             image.path = destination
                                 .join(IMAGES_DIR)
                                 .join(&name)
@@ -199,9 +214,14 @@ impl SessionStore {
                                 .to_string();
                         }
                     }
-                    SessionEvent::ImagesAttached { images }
+                    SessionEvent::ImagesAttached { images: theirs }
                 }
-                event => event,
+                event => {
+                    if let SessionEvent::ToolImagesAttached { images: theirs, .. } = &event {
+                        keep_images(&mut images, theirs);
+                    }
+                    event
+                }
             };
             // Line 1 is the fork's own, made now; the rest keep their times.
             let at = if frame.seq == 1 {
@@ -209,9 +229,8 @@ impl SessionStore {
             } else {
                 frame.timestamp_ms
             };
-            log.push(at, event)?;
-        }
-        let images = kept_images(&log.state, kept);
+            log.push(at, event)
+        })?;
         // A kept turn its process left is over in the fork too.
         if log.state.open_turn().is_some() {
             log.push(
@@ -225,7 +244,6 @@ impl SessionStore {
         // grants the copied frames recorded are cleared and the ones the
         // source still holds given again. Upstream copies lines 2..S as they
         // are; a withdrawn answer must not come back under a new id.
-        let held = &replay.state.grants;
         if log.state.grants.iter().any(|grant| !held.contains(grant)) {
             let kept: Vec<_> = log
                 .state
@@ -248,7 +266,7 @@ impl SessionStore {
         if log.state.goal.is_some() {
             log.push(now, SessionEvent::GoalChanged { goal: None })?;
         }
-        if let Some(title) = replay.state.title().as_deref().and_then(fork_title) {
+        if let Some(title) = title {
             log.push(
                 now,
                 SessionEvent::SessionRenamed {
@@ -314,30 +332,7 @@ impl SessionStore {
                 .map_err(|err| io_error(&session_rules::path_in(&stage.path), err))?;
         }
 
-        let log_path = stage.path.join(EVENTS_FILE);
-        let mut file = create_private_file(&log_path)?;
-        // Held from the start, as `create` holds a new session's.
-        lock_exclusive(&file, &log_path, &id)?;
-        file.write_all(&log.bytes)
-            .and_then(|()| file.flush())
-            .and_then(|()| file.sync_data())
-            .map_err(|err| io_error(&log_path, err))?;
-        let mut session = WritableSession {
-            id: id.clone(),
-            disk: Some(Disk {
-                dir: stage.path.clone(),
-                file,
-            }),
-            log_generation: log.generation,
-            written_bytes: log.bytes.len() as u64,
-            published_bytes: 0,
-            hasher: Sha256::new_with_prefix(&log.bytes),
-            next_seq: log.next_seq,
-            event_ids: log.event_ids,
-            state: log.state,
-            manifest: None,
-            poisoned: None,
-        };
+        let mut session = log.finish(&stage.path)?;
         // Published while it is still aside, so it is whole the moment it
         // has a name a reader looks for.
         self.publish(&mut session)?;
@@ -362,6 +357,7 @@ impl SessionStore {
         sync_directory(&self.sessions_dir)?;
         // A large one is held as a resume of it would be.
         if session.written_bytes > self.loaded_bytes {
+            session.state = DurableState::empty();
             let manifest = self.read_manifest(&id)?;
             session.state = self.replay(&id, &manifest, self.load())?.state;
         }
@@ -374,8 +370,20 @@ impl SessionStore {
     }
 }
 
-/// The last frame a fork before turn `kept + 1` holds, or why there is none.
-fn fork_point(state: &DurableState, kept: usize) -> Result<u64, String> {
+/// The last frame a fork at `at` holds, or why there is none.
+fn fork_point(state: &DurableState, at: ForkAt) -> Result<u64, String> {
+    let turn = match at {
+        ForkAt::Before(turn) => turn,
+        ForkAt::Now => return Ok(state.last_event_seq),
+        ForkAt::Settled => {
+            return Ok(state
+                .open_turn()
+                .map_or(state.last_event_seq, |turn| turn.seqs.opened - 1))
+        }
+    };
+    let kept = turn
+        .checked_sub(1)
+        .ok_or_else(|| "there is no turn 0 to fork before".to_string())?;
     if kept == 0 {
         // Everything set before the first prompt.
         return Ok(state
@@ -403,25 +411,16 @@ fn carried_rules(source_dir: &Path) -> Result<Option<session_rules::State>, Stri
     Ok((!held.rules.is_empty()).then_some(held))
 }
 
-/// Every image the first `kept` turns name: its copy's name, digest and size,
+/// Adds the copies of `images` to `kept`: each one's name, digest and size,
 /// each once.
-fn kept_images(state: &DurableState, kept: usize) -> Vec<(String, String, u64)> {
-    let mut seen = BTreeSet::new();
-    let mut out = Vec::new();
-    for turn in &state.turns[..kept] {
-        let tool_images = turn.steps.iter().flat_map(|step| match step {
-            TurnStep::ToolResult { images, .. } => images.iter(),
-            _ => [].iter(),
-        });
-        for image in turn.images.iter().chain(tool_images) {
-            let recorded = &image.recorded;
-            let name = crate::image::snapshot_name(recorded.id, &recorded.sha256);
-            if seen.insert((name.clone(), recorded.sha256.clone())) {
-                out.push((name, recorded.sha256.clone(), recorded.bytes));
-            }
+fn keep_images(kept: &mut Vec<(String, String, u64)>, images: &[RecordedImage]) {
+    for image in images {
+        let name = crate::image::snapshot_name(image.id, &image.sha256);
+        let image = (name, image.sha256.clone(), image.bytes);
+        if !kept.contains(&image) {
+            kept.push(image);
         }
     }
-    out
 }
 
 /// The source's title as a fork's: marked ` (fork)` once, inside the title
@@ -518,30 +517,47 @@ fn owned_and_private(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
 }
 
-/// A fork's log as it is built: its frames, encoded, and the state they
-/// reduce to.
+/// A fork's log as it is written, and the state its frames reduce to.
 struct Log {
     id: SessionId,
+    path: PathBuf,
+    file: BufWriter<File>,
     generation: String,
     next_seq: u64,
     event_ids: BTreeSet<String>,
+    written: u64,
+    hasher: Sha256,
+    /// The turns that began within the last [`Self::loaded_bytes`] written,
+    /// and the newest of all, whole; the older ones in the log alone.
     state: DurableState,
-    bytes: Vec<u8>,
+    held: Held,
+    loaded_bytes: u64,
 }
 
 impl Log {
-    fn new(id: SessionId) -> Self {
-        Self {
+    /// The log of session `id`, empty in its `stage` and locked from the
+    /// start, as `create` holds a new session's.
+    fn create(stage: &Path, id: SessionId, loaded_bytes: u64) -> Result<Self, SessionError> {
+        let path = stage.join(EVENTS_FILE);
+        let file = create_private_file(&path)?;
+        lock_exclusive(&file, &path, &id)?;
+        Ok(Self {
             id,
+            path,
+            file: BufWriter::with_capacity(64 * 1024, file),
             generation: new_identifier(),
             next_seq: 1,
             event_ids: BTreeSet::new(),
+            written: 0,
+            hasher: Sha256::new(),
             state: DurableState::empty(),
-            bytes: Vec::new(),
-        }
+            held: Held::default(),
+            loaded_bytes,
+        })
     }
 
-    /// Frames `event` as the next frame, at `timestamp_ms`, and reduces it.
+    /// Frames `event` as the next frame, at `timestamp_ms`, reduces it and
+    /// writes it.
     fn push(&mut self, timestamp_ms: i64, event: SessionEvent) -> Result<(), SessionError> {
         let corrupt = |detail: String| SessionError::Corrupt {
             id: self.id.as_str().to_string(),
@@ -560,11 +576,45 @@ impl Log {
             event,
         };
         let line = envelope.encode().map_err(|err| corrupt(err.to_string()))?;
+        if matches!(envelope.event, SessionEvent::UserMessage { .. }) {
+            let floor = self.written.saturating_sub(self.loaded_bytes);
+            self.held.begin(&mut self.state, self.written, floor, 1);
+        }
         apply(&mut self.state, &envelope).map_err(corrupt)?;
-        self.bytes.extend_from_slice(line.as_bytes());
+        self.file
+            .write_all(line.as_bytes())
+            .map_err(|err| io_error(&self.path, err))?;
+        self.hasher.update(line.as_bytes());
+        self.written += line.len() as u64;
         self.event_ids.insert(envelope.event_id);
         self.next_seq += 1;
         Ok(())
+    }
+
+    /// The session of this log, on the disk in `dir` and not published.
+    fn finish(self, dir: &Path) -> Result<WritableSession, SessionError> {
+        let written = |err| io_error(&self.path, err);
+        let file = self
+            .file
+            .into_inner()
+            .map_err(|err| written(err.into_error()))?;
+        file.sync_data().map_err(written)?;
+        Ok(WritableSession {
+            id: self.id,
+            disk: Some(Disk {
+                dir: dir.to_path_buf(),
+                file,
+            }),
+            log_generation: self.generation,
+            written_bytes: self.written,
+            published_bytes: 0,
+            hasher: self.hasher,
+            next_seq: self.next_seq,
+            event_ids: self.event_ids,
+            state: self.state,
+            manifest: None,
+            poisoned: None,
+        })
     }
 }
 

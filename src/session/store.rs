@@ -2944,15 +2944,10 @@ impl SessionStore {
         };
         let floor = manifest.event_log_bytes.saturating_sub(load.bytes);
         let mut state = DurableState::empty();
-        // Where each turn that has its steps began, oldest first.
-        let mut began: VecDeque<u64> = VecDeque::new();
+        let mut held = Held::default();
         let read = self.read_log(id, &manifest, cancelled, &mut |at, envelope| {
             if matches!(envelope.event, SessionEvent::UserMessage { .. }) {
-                while began.len() >= load.turns && began.front().is_some_and(|at| *at < floor) {
-                    began.pop_front();
-                    state.leave_in_log();
-                }
-                began.push_back(at);
+                held.begin(&mut state, at, floor, load.turns);
             }
             apply(&mut state, &envelope).map_err(corrupt)
         })?;
@@ -3111,6 +3106,22 @@ struct ReadLog {
 struct Load {
     bytes: u64,
     turns: usize,
+}
+
+/// Where in a log each turn that has its steps in a state began, oldest first.
+#[derive(Default)]
+struct Held(VecDeque<u64>);
+
+impl Held {
+    /// A turn begins at byte `at`: those that began before `floor` leave their
+    /// steps in the log, but for the newest, `turns` of them with this one.
+    fn begin(&mut self, state: &mut DurableState, at: u64, floor: u64, turns: usize) {
+        while self.0.len() >= turns && self.0.front().is_some_and(|began| *began < floor) {
+            self.0.pop_front();
+            state.leave_in_log();
+        }
+        self.0.push_back(at);
+    }
 }
 
 /// Retain which counts were absent until replay has checked the digest,
@@ -6201,7 +6212,11 @@ mod tests {
                 .resume_without_waiting(&Selector::Id(id.clone()), &workspace, Elsewhere::Refuse)
                 .expect_err("nothing to resume"),
         );
-        unavailable(store.fork(&id, 1, &workspace).expect_err("nothing to fork"));
+        unavailable(
+            store
+                .fork(&id, fork::ForkAt::Now, &workspace)
+                .expect_err("nothing to fork"),
+        );
         // Its paths name nowhere a write could land: below a file.
         assert!(store.profile_dir().starts_with("/dev/null"));
         assert!(!store.session_dir(&id).exists());
@@ -8102,6 +8117,7 @@ mod carry_tests;
 
 /// A new session that starts from an earlier prompt of another (`/fork`).
 mod fork;
+pub use fork::ForkAt;
 
 /// The folder a session works in, and what opening it from another one does.
 mod folder;

@@ -109,7 +109,7 @@ use crate::provider::model::{
 use crate::provider::setup::{setup_transaction, SetupProblem};
 use crate::provider::{Bundle, ProviderId};
 use crate::session::store::left::stopped_turn;
-use crate::session::{Elsewhere, SessionEvent, SessionId, SessionStore, WritableSession};
+use crate::session::{Elsewhere, ForkAt, SessionEvent, SessionId, SessionStore, WritableSession};
 use crate::workspace::access::{self as workspace_access, WorkspaceAccess};
 use crate::workspace::{AccessScope, ProjectContext};
 
@@ -2707,9 +2707,9 @@ impl Runtime {
 
     /// `/fork`'s Enter (`forkBeforeSelectedPrompt`,
     /// `vercel-labs/fx@481104fd src/core/app/app_session_runtime.zig:2098-2127`):
-    /// a fork of the conversation before its turn `before_turn`, made the
-    /// conversation, and what it replays as -- with the id of the session it
-    /// was forked from.
+    /// a fork of the conversation that ends at `at`, made the conversation,
+    /// and what it replays as -- with the id of the session it was forked
+    /// from.
     ///
     /// **In this order, and only in this order:**
     ///
@@ -2745,7 +2745,7 @@ impl Runtime {
     /// commands end with their calls.
     fn fork(
         &mut self,
-        before_turn: usize,
+        at: ForkAt,
         mirror: &CancelToken,
     ) -> Option<(super::hydration::Hydration, SessionId)> {
         let conversation = self.conversation.as_ref()?;
@@ -2759,7 +2759,7 @@ impl Runtime {
         let scope = conversation_scope(&self.config).ok()?;
         let fork = self
             .store
-            .fork(&source, before_turn, &self.config.workspace_root)
+            .fork(&source, at, &self.config.workspace_root)
             .ok()?;
         let replay = self.switch_to(
             Resumption {
@@ -3806,8 +3806,8 @@ async fn turn_loop(
                 bridge::send_terminal(events, UiEvent::ForkPoints(points)).await;
                 Ended::Turn
             }
-            TurnWork::Fork { before_turn } => {
-                let answer = match state.fork(before_turn, &cancel.mirror()) {
+            TurnWork::Fork(at) => {
+                let answer = match state.fork(at, &cancel.mirror()) {
                     Some((replay, source)) => UiEvent::Forked {
                         replay,
                         source: source.to_string(),
@@ -17845,7 +17845,7 @@ mod tests {
         let before = (log_of(&state, &source), folders(home.path()));
 
         assert!(
-            state.fork(2, &CancelToken::new()).is_none(),
+            state.fork(ForkAt::Before(2), &CancelToken::new()).is_none(),
             "a fork was made from a log that stopped"
         );
         assert_eq!(conversation_id(&state), source);
@@ -17888,7 +17888,7 @@ mod tests {
         std::fs::remove_dir_all(workspace.path()).expect("the workspace goes");
         assert!(conversation_scope(&state.config).is_err());
 
-        assert!(state.fork(2, &CancelToken::new()).is_none());
+        assert!(state.fork(ForkAt::Before(2), &CancelToken::new()).is_none());
         std::fs::create_dir(workspace.path()).expect("the workspace is back");
         assert_eq!(conversation_id(&state), source);
         let after = (
@@ -17923,7 +17923,9 @@ mod tests {
         let source = conversation_id(&state);
         let before = log_of(&state, &source);
 
-        let (replay, forked_from) = state.fork(2, &CancelToken::new()).expect("forked");
+        let (replay, forked_from) = state
+            .fork(ForkAt::Before(2), &CancelToken::new())
+            .expect("forked");
         assert_eq!(forked_from, source);
         let fork = conversation_id(&state);
         assert_ne!(fork, source);
@@ -17997,14 +17999,16 @@ mod tests {
         let source = conversation_id(&state);
         let before = log_of(&state, &source);
         for before_turn in [0, 3] {
-            assert!(state.fork(before_turn, &CancelToken::new()).is_none());
+            assert!(state
+                .fork(ForkAt::Before(before_turn), &CancelToken::new())
+                .is_none());
             assert_eq!(conversation_id(&state), source);
             assert_eq!(log_of(&state, &source), before);
             assert_eq!(sessions_in(home.path()), vec![source.to_string()]);
         }
         // And no conversation is no fork.
         state.conversation = None;
-        assert!(state.fork(1, &CancelToken::new()).is_none());
+        assert!(state.fork(ForkAt::Before(1), &CancelToken::new()).is_none());
     }
 
     #[test]
@@ -18065,7 +18069,7 @@ mod tests {
         state.config.permission_mode = PermissionMode::Auto;
 
         state
-            .fork(3, &CancelToken::new())
+            .fork(ForkAt::Before(3), &CancelToken::new())
             .expect("forked before the third");
         let held = |state: &Runtime| {
             let conversation = state.conversation.as_ref().expect("open");
@@ -18115,7 +18119,7 @@ mod tests {
         ));
         let source = conversation_id(&state);
         state
-            .fork(1, &CancelToken::new())
+            .fork(ForkAt::Before(1), &CancelToken::new())
             .expect("forked before the first");
         let fork = conversation_id(&state);
         assert!(state
