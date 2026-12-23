@@ -1609,16 +1609,6 @@ xfx_row = '^[~ ] (?:Working|Thinking|Generating|Running)\b'
 why = "The activity row says `Working` until the model reasons, writes or calls a tool, and keeps `Running` over the step after a tool. xfx says `Thinking` and `Generating`."
 
 [[cause]]
-id = "v21-resume-line"
-kind = "unit"
-owner = "V1-START"
-scenarios = ["*"]
-snaps = ["*"]
-fx_row = '^Resume this session with:$|^xfx --resume <session-id>$'
-xfx_row = '^Continue session with: xfx --resume '
-why = "fx leaves the resume command on a row of its own under `Resume this session with:`. xfx puts both on one row."
-
-[[cause]]
 id = "v21-label-colour"
 kind = "unit"
 owner = "V1-THEME"

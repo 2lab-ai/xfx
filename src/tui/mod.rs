@@ -105,8 +105,8 @@ pub fn run_blocking(cli: Cli) -> ExitCode {
 /// How a session that ran to its end left.
 struct Exit {
     code: ExitCode,
-    /// Upstream's way back in (`formatResumeHandoff`, `render.zig:795-810`):
-    /// the line that names the session to resume, written to standard output
+    /// Upstream's way back in (`formatResumeHandoff`, `app_entry_runtime.zig:921@v0.0.21`):
+    /// the lines that name the session to resume, written to standard output
     /// once the terminal has been given back. `None` for a session with nothing
     /// to come back to ([`worker::Worker::resumable`]).
     handoff: Option<String>,

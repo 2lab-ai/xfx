@@ -32,11 +32,9 @@ use rustix::termios::{
 ///
 /// modifyOtherKeys, the kitty keyboard push, bracketed paste, autowrap off
 /// (`terminal.zig:4-13`), the theme-change subscription, and
-/// `XTWINOPS 22 ; 2` -- the push of the terminal's own **window title** onto its
-/// title stack, so the one the band sets (`OSC 2`, `super::frame::title`) is
-/// borrowed rather than taken. The window title only, rather than the icon name
-/// with it, because that is the only one xfx sets: a push that claimed more than
-/// the pop gives back is a stack entry left behind on every exit.
+/// `XTWINOPS 22 ; 0` -- the push of the terminal's own **titles**, the window's
+/// and the icon's, onto its title stack, so the one the band sets for both
+/// (`OSC 0`, `super::frame::title`) is borrowed rather than taken.
 ///
 /// `?2031h` is the subscription upstream's live theme monitor runs on
 /// (`theme_monitor.zig`): a terminal that has it reports `CSI ? 997 ; N n` when
@@ -55,18 +53,22 @@ use rustix::termios::{
 ///
 /// Mouse reporting is deliberately absent: the wheel stays the terminal's own
 /// scrollback (`terminal.zig:135-142`).
-pub(crate) const MODE_SET: &str = "\x1b[>4;2m\x1b[>1u\x1b[?2004h\x1b[?7l\x1b[?2031h\x1b[22;2t";
+pub(crate) const MODE_SET: &str = "\x1b[>4;2m\x1b[>1u\x1b[?2004h\x1b[?7l\x1b[?2031h\x1b[22;0t";
 
 /// The same, without the kitty keyboard push, which breaks key input under
 /// tmux (`terminal.zig:29-34`).
-pub(crate) const MODE_SET_TMUX: &str = "\x1b[>4;2m\x1b[?2004h\x1b[?7l\x1b[?2031h\x1b[22;2t";
+pub(crate) const MODE_SET_TMUX: &str = "\x1b[>4;2m\x1b[?2004h\x1b[?7l\x1b[?2031h\x1b[22;0t";
+
+/// The two modes a session sets again while it runs
+/// (`super::event_loop`'s `rearm_modes`).
+pub(crate) const MODE_REARM: &str = "\x1b[?2004h\x1b[?2031h";
 
 /// The normal exit's restore sequence, with **no** `1049l`: the main surface
 /// was never on the alternate screen (`app_lifecycle.zig:39-41`).
 ///
 /// It opens by **clearing** the window title -- upstream's exit
-/// (`TerminalTitle.clear`, `ESC ] 2 ; BEL`, pinned at `render.zig:780-792`;
-/// observed as an empty `pane_title` after `/quit`) -- and then pops the one
+/// (`terminal_title_clear_sequence`, `render.zig:886@v0.0.21`; observed as an
+/// empty `pane_title` after `/quit`) -- and then pops the one
 /// it pushed. On a terminal with a title stack the pop gives the user's own
 /// title back and the clear is overwritten by it; on one without, the pop is
 /// ignored and the clear is what keeps the window from naming a session that
@@ -97,22 +99,22 @@ pub(crate) const MODE_SET_TMUX: &str = "\x1b[>4;2m\x1b[?2004h\x1b[?7l\x1b[?2031h
 /// test holds each to the constant. The restore check requires it
 /// ([`check_restore`]'s `clears_status`).
 pub(crate) const RESTORE: &str =
-    "\x1b[?2026l\x1b]2;\x07\x1b[23;2t\x1b[>4;0m\x1b[<u\x1b[?2004l\x1b]7501;state=clear\x1b\\\x1b[?2031l\x1b[?7h\x1b[?25h";
+    "\x1b[?2026l\x1b]0;\x1b\\\x1b[23;0t\x1b[>4;0m\x1b[<u\x1b[?2004l\x1b]7501;state=clear\x1b\\\x1b[?2031l\x1b[?7h\x1b[?25h";
 
 /// The same for tmux, which was never given the push to pop.
 pub(crate) const RESTORE_TMUX: &str =
-    "\x1b[?2026l\x1b]2;\x07\x1b[23;2t\x1b[>4;0m\x1b[?2004l\x1b]7501;state=clear\x1b\\\x1b[?2031l\x1b[?7h\x1b[?25h";
+    "\x1b[?2026l\x1b]0;\x1b\\\x1b[23;0t\x1b[>4;0m\x1b[?2004l\x1b]7501;state=clear\x1b\\\x1b[?2031l\x1b[?7h\x1b[?25h";
 
 /// The restore sequence for an exit that is *not* the planned one, which leads
 /// with `1049l` defensively: a crash may have happened while a surface xfx does
 /// not own was on screen (`app_lifecycle.zig:36-38`). Behind `?2026l`, in
 /// upstream's order (`app_lifecycle.zig:41`, pinned by `:2280-2282`).
 pub(crate) const ABNORMAL_RESTORE: &str =
-    "\x1b[?2026l\x1b[?1049l\x1b[23;2t\x1b[>4;0m\x1b[<u\x1b[?2004l\x1b]7501;state=clear\x1b\\\x1b[?2031l\x1b[?7h\x1b[?25h";
+    "\x1b[?2026l\x1b[?1049l\x1b[23;0t\x1b[>4;0m\x1b[<u\x1b[?2004l\x1b]7501;state=clear\x1b\\\x1b[?2031l\x1b[?7h\x1b[?25h";
 
 /// The abnormal restore for tmux.
 pub(crate) const ABNORMAL_RESTORE_TMUX: &str =
-    "\x1b[?2026l\x1b[?1049l\x1b[23;2t\x1b[>4;0m\x1b[?2004l\x1b]7501;state=clear\x1b\\\x1b[?2031l\x1b[?7h\x1b[?25h";
+    "\x1b[?2026l\x1b[?1049l\x1b[23;0t\x1b[>4;0m\x1b[?2004l\x1b]7501;state=clear\x1b\\\x1b[?2031l\x1b[?7h\x1b[?25h";
 
 // **The build refuses a restore that lost its clear**, or moved it from behind
 // `?2004l`: the four literals above cannot be concatenated from
@@ -596,14 +598,14 @@ fn check_restore(
                 // The seed below is a depth of one because that is what this
                 // segment is written to answer, so what is proved here is local
                 // and is exactly that: *this* vector pops once, and a restore
-                // that lost its `23;2t` is refused.
+                // that lost its `23;0t` is refused.
                 //
                 // It is **not** a claim about the stack's depth across a
                 // session. Unit A holds nothing between vectors by design, and
                 // the mode set is re-announced on every `SIGCONT`
                 // (`mod.rs`'s `resume`) -- each of which pushes again. A
                 // stop/continue pair is balanced, because the stop handler's
-                // own `ABNORMAL_RESTORE` carries a `23;2t` of its own; a
+                // own `ABNORMAL_RESTORE` carries a `23;0t` of its own; a
                 // `SIGCONT` with no stop in front of it is a separate lead for
                 // whoever takes session lifecycle on, and nothing here
                 // establishes it either way.
@@ -944,30 +946,30 @@ mod tests {
         // comparing a constant with itself.
         assert_eq!(
             MODE_SET,
-            "\u{1b}[>4;2m\u{1b}[>1u\u{1b}[?2004h\u{1b}[?7l\u{1b}[?2031h\u{1b}[22;2t"
+            "\u{1b}[>4;2m\u{1b}[>1u\u{1b}[?2004h\u{1b}[?7l\u{1b}[?2031h\u{1b}[22;0t"
         );
         assert_eq!(
             MODE_SET_TMUX,
-            "\u{1b}[>4;2m\u{1b}[?2004h\u{1b}[?7l\u{1b}[?2031h\u{1b}[22;2t"
+            "\u{1b}[>4;2m\u{1b}[?2004h\u{1b}[?7l\u{1b}[?2031h\u{1b}[22;0t"
         );
         assert_eq!(
             RESTORE,
-            "\u{1b}[?2026l\u{1b}]2;\u{7}\u{1b}[23;2t\u{1b}[>4;0m\u{1b}[<u\u{1b}[?2004l\
+            "\u{1b}[?2026l\u{1b}]0;\u{1b}\\\u{1b}[23;0t\u{1b}[>4;0m\u{1b}[<u\u{1b}[?2004l\
              \u{1b}]7501;state=clear\u{1b}\\\u{1b}[?2031l\u{1b}[?7h\u{1b}[?25h"
         );
         assert_eq!(
             RESTORE_TMUX,
-            "\u{1b}[?2026l\u{1b}]2;\u{7}\u{1b}[23;2t\u{1b}[>4;0m\u{1b}[?2004l\
+            "\u{1b}[?2026l\u{1b}]0;\u{1b}\\\u{1b}[23;0t\u{1b}[>4;0m\u{1b}[?2004l\
              \u{1b}]7501;state=clear\u{1b}\\\u{1b}[?2031l\u{1b}[?7h\u{1b}[?25h"
         );
         assert_eq!(
             ABNORMAL_RESTORE,
-            "\u{1b}[?2026l\u{1b}[?1049l\u{1b}[23;2t\u{1b}[>4;0m\u{1b}[<u\u{1b}[?2004l\
+            "\u{1b}[?2026l\u{1b}[?1049l\u{1b}[23;0t\u{1b}[>4;0m\u{1b}[<u\u{1b}[?2004l\
              \u{1b}]7501;state=clear\u{1b}\\\u{1b}[?2031l\u{1b}[?7h\u{1b}[?25h"
         );
         assert_eq!(
             ABNORMAL_RESTORE_TMUX,
-            "\u{1b}[?2026l\u{1b}[?1049l\u{1b}[23;2t\u{1b}[>4;0m\u{1b}[?2004l\
+            "\u{1b}[?2026l\u{1b}[?1049l\u{1b}[23;0t\u{1b}[>4;0m\u{1b}[?2004l\
              \u{1b}]7501;state=clear\u{1b}\\\u{1b}[?2031l\u{1b}[?7h\u{1b}[?25h"
         );
     }
@@ -1069,13 +1071,13 @@ mod tests {
         }
     }
 
-    /// `XTWINOPS 22 ; 2` and `23 ; 2`, spelled here rather than imported for the
+    /// `XTWINOPS 22 ; 0` and `23 ; 0`, spelled here rather than imported for the
     /// reason every needle in this module's tests is: a test that read the
     /// constant it is checking would pass for whatever the module declared.
-    const PUSH_TITLE: &str = "\u{1b}[22;2t";
-    const POP_TITLE: &str = "\u{1b}[23;2t";
-    /// `OSC 2` with nothing in it: upstream's exit (`render.zig:780-792`).
-    const CLEAR_TITLE: &str = "\u{1b}]2;\u{7}";
+    const PUSH_TITLE: &str = "\u{1b}[22;0t";
+    const POP_TITLE: &str = "\u{1b}[23;0t";
+    /// `OSC 0` with nothing in it: upstream's exit (`render.zig:886@v0.0.21`).
+    const CLEAR_TITLE: &str = "\u{1b}]0;\u{1b}\\";
 
     #[test]
     fn every_session_pushes_the_terminals_title_once_and_pops_it_once() {
@@ -1891,14 +1893,14 @@ mod tests {
         // does not stand in for it: without the pop the window is left with
         // an empty title rather than the user's, and the check says so -- the
         // first thing it finds wrong is the title, ahead of the stack's depth.
-        let damaged = RESTORE.replace("\u{1b}[23;2t", "");
+        let damaged = RESTORE.replace("\u{1b}[23;0t", "");
         let refused = check_restore(&damaged, false, false, (24, 80))
             .expect_err("a restore that kept the title it borrowed");
         assert!(
             refused.to_string().contains("title"),
             "the refusal did not name the title: {refused}"
         );
-        let unpopped = damaged.replace("\u{1b}]2;\u{7}", "");
+        let unpopped = damaged.replace("\u{1b}]0;\u{1b}\\", "");
         let refused = check_restore(&unpopped, false, false, (24, 80))
             .expect_err("a restore that neither cleared nor popped");
         assert!(
@@ -2003,7 +2005,7 @@ mod tests {
 
         let text = String::from_utf8(screen).expect("the screen bytes are utf-8");
         assert!(
-            !text.contains("\u{1b}[23;2t"),
+            !text.contains("\u{1b}[23;0t"),
             "the refused restore segment was written anyway: {text:?}"
         );
         assert_eq!(

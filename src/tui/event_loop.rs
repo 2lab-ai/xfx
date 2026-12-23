@@ -155,6 +155,10 @@ pub(crate) const PACED_BACKLOG: usize = 64 * 1024;
 /// also nothing on an exit path, so there is no cost on the other side.
 pub(crate) const FRAME_BUDGET: Duration = Duration::from_millis(500);
 
+/// How often the modes that arrive with nothing to say they went are set again
+/// (`interval_ms`, `src/ui/terminal/mode_rearm.zig:12@v0.0.21`).
+const REARM: Duration = Duration::from_secs(30);
+
 /// What a frame costs a build that was asked to be too slow to keep up.
 ///
 /// Five ticks, so a run of them is unambiguously slower than a producer that
@@ -259,6 +263,8 @@ fn session(
 
     let stdin = io::stdin();
     let mut buffer = [0u8; BURST_BYTES];
+    // The launch has just set them.
+    let mut rearm = Instant::now() + REARM;
     loop {
         match signals::wait_for_input(
             &[stdin.as_fd(), launch.wakeup.read_fd()],
@@ -301,6 +307,13 @@ fn session(
             return Ok(shell.exit_code());
         }
         turned?;
+        rearm_modes(
+            shell,
+            &mut RawTty::heard_by(stalled),
+            failures,
+            Instant::now(),
+            &mut rearm,
+        )?;
 
         // The matrix row for a UI that cannot keep up with what it asked for.
         // A frame that costs this much is what fills the `UiEvent` channel and
@@ -315,6 +328,60 @@ fn session(
             return Ok(shell.exit_code());
         }
     }
+}
+
+/// Sets bracketed paste and the theme subscription again once `due` is past,
+/// and asks which way round the terminal is, as after a stop
+/// ([`collect_facts`]).
+///
+/// A terminal reset, or another program's restore on the same terminal, turns
+/// them off under a running session and nothing says so: a paste then arrives
+/// as keys, its first line break an Enter. Setting a mode that is on changes
+/// nothing (`collectBracketedPasteFacts`, `main.zig:4659-4664@v0.0.21`;
+/// `takeRearmRequest`, `theme_monitor.zig:175-182@v0.0.21`). Not inside a
+/// paste, whose bytes the terminal's answer would land among.
+fn rearm_modes(
+    shell: &mut Shell,
+    out: &mut impl Sink,
+    failures: &mut FrameFailures,
+    now: Instant,
+    due: &mut Instant,
+) -> io::Result<()> {
+    if now < *due || shell.pasting() {
+        return Ok(());
+    }
+    *due = now + REARM;
+    shell.resync_theme();
+    let modes = super::term::MODE_REARM.as_bytes();
+    if let Err(emit) = check_rearm(modes)
+        .map_err(Emit::rejected)
+        .and_then(|()| out.emit(modes))
+    {
+        if let Some(fatal) = disposed(emit, failures, now) {
+            return Err(fatal);
+        }
+    }
+    Ok(())
+}
+
+/// What the re-arm says it does: those two modes on, and nothing else.
+fn check_rearm(bytes: &[u8]) -> io::Result<()> {
+    let plane = super::check::PlaneKind::Primary;
+    super::check::preflight(
+        &super::check::TerminalModel::seed_modes(1, 1, super::check::ModeSet::fresh(), 0, plane),
+        bytes,
+        &super::check::Declared::new(
+            super::check::Intent::Modes {
+                modes: super::check::ModeSet::rearmed(),
+                title_stack: 0,
+                plane,
+                cursor_visible: None,
+                clears_status: false,
+            },
+            super::check::Footprint::none(plane),
+        ),
+    )?;
+    Ok(())
 }
 
 /// How often the loop checks back while a folder listing is in its first
@@ -401,7 +468,7 @@ fn loop_turn(
 ///
 /// Upstream's bootstrap writes that title before its loop ever runs
 /// (`syncTerminalTitle`, `src/main.zig:728@481104fd`, and again for a fresh
-/// session, `app_bootstrap_runtime.zig:701`), so its launch is `OSC 2`, then
+/// session, `app_bootstrap_runtime.zig:701`), so its launch is the title, then
 /// the first tick's `idle`, then the first `?2026h` (`osc/w00-start`). Given
 /// to the band here, the title is one the band already owes when that tick
 /// begins, and the tick's report follows it ([`commit_tick`]); the band is
@@ -4129,14 +4196,14 @@ mod tests {
     const CLOSES: &str = "\u{1b}[?2026l\u{1b}[?25h";
 
     /// `vector` without the window title a frame writes **ahead of** its
-    /// update (`OSC 2 ; … BEL`, upstream's position: a write of its own
+    /// update (`OSC 0 ; … ST`, upstream's position: a write of its own
     /// between two frames, `syncTerminalTitleWith`,
     /// `app_session_runtime.zig:3608-3629`) -- and the vector unchanged when it
     /// has none.
     fn untitled(vector: &str) -> &str {
-        if let Some(rest) = vector.strip_prefix("\u{1b}]2;") {
-            if let Some(end) = rest.find('\u{7}') {
-                return &rest[end + 1..];
+        if let Some(rest) = vector.strip_prefix("\u{1b}]0;") {
+            if let Some(end) = rest.find("\u{1b}\\") {
+                return &rest[end + 2..];
             }
         }
         vector
@@ -5129,7 +5196,7 @@ mod tests {
             "the reset is not the first thing the update does: {text:?}"
         );
         assert!(
-            text.starts_with("\u{1b}]2;first question alpha\u{7}"),
+            text.starts_with("\u{1b}]0;first question alpha\u{1b}\\"),
             "{text:?}"
         );
         assert!(text.ends_with(CLOSES), "{text:?}");
@@ -5865,6 +5932,36 @@ mod tests {
             !text.contains(THEME_QUERY),
             "one resume put a query on every tick that followed it: {text:?}"
         );
+    }
+
+    #[test]
+    fn the_modes_are_set_again_every_thirty_seconds_and_never_inside_a_paste() {
+        let mut shell = shell();
+        let mut out = Vec::new();
+        let mut failures = FrameFailures::default();
+        let start = Instant::now();
+        let mut due = start + REARM;
+        let mut turn = |shell: &mut Shell, now: Instant| {
+            out.clear();
+            rearm_modes(shell, &mut out, &mut failures, now, &mut due).expect("a re-arm");
+            (
+                String::from_utf8(out.clone()).expect("ascii"),
+                shell.take_theme_query(),
+            )
+        };
+        let nothing = (String::new(), false);
+        let armed = ("\u{1b}[?2004h\u{1b}[?2031h".to_string(), true);
+        let late = start + REARM - Duration::from_millis(1);
+        assert_eq!(turn(&mut shell, late), nothing);
+        assert_eq!(turn(&mut shell, start + REARM), armed);
+        assert_eq!(turn(&mut shell, start + REARM + TICK), nothing);
+        // A paste holds it, and its end lets it go.
+        let next = start + REARM * 2;
+        shell.route_read(b"\x1b[200~pasted");
+        assert_eq!(turn(&mut shell, next), nothing);
+        shell.route_read(b"\x1b[201~");
+        shell.end_delivery();
+        assert_eq!(turn(&mut shell, next + TICK), armed);
     }
 
     #[test]
@@ -8017,7 +8114,7 @@ mod tests {
     /// refuses a vector made only of bells `refusals` times, taking nothing.
     ///
     /// Apart, because the byte a bell is also ends every window title a frame
-    /// writes (`OSC 2 ; … BEL`): a count over the whole stream would count
+    /// writes (`OSC 0 ; … ST`): a count over the whole stream would count
     /// titles. And the refusal is aimed, because a frame goes out in the same
     /// tick and a case about a refused bell must not be one about a refused
     /// frame.
@@ -15362,13 +15459,13 @@ mod tests {
                 if let Some(tail) = rest.strip_prefix('\n') {
                     self.linefeed();
                     rest = tail;
-                } else if let Some(tail) = rest.strip_prefix("\u{1b}]2;") {
+                } else if let Some(tail) = rest.strip_prefix("\u{1b}]0;") {
                     // The window title: a string that moves no cell, so this
                     // screen reads past it.
                     let end = tail
-                        .find('\u{7}')
+                        .find("\u{1b}\\")
                         .unwrap_or_else(|| panic!("an unterminated title: {tail:?}"));
-                    rest = &tail[end + 1..];
+                    rest = &tail[end + 2..];
                 } else if let Some(tail) = rest.strip_prefix('\u{1b}') {
                     let tail = tail.strip_prefix('[').unwrap_or_else(|| {
                         panic!("an escape this screen does not model: {tail:?}")
@@ -16120,15 +16217,15 @@ mod tests {
         );
     }
 
-    /// Where `vector` ends its `OSC 2` lead, when it leads with one.
+    /// Where `vector` ends its title's lead, when it leads with one.
     fn after_title(vector: &[u8]) -> Option<usize> {
-        if !vector.starts_with(b"\x1b]2;") {
+        if !vector.starts_with(b"\x1b]0;") {
             return None;
         }
         vector
-            .iter()
-            .position(|&byte| byte == 0x07)
-            .map(|bel| bel + 1)
+            .windows(2)
+            .position(|pair| pair == b"\x1b\\")
+            .map(|end| end + 2)
     }
 
     #[test]
@@ -16174,7 +16271,7 @@ mod tests {
         let titles = out
             .vectors
             .iter()
-            .filter(|vector| holds(vector, b"\x1b]2;"))
+            .filter(|vector| holds(vector, b"\x1b]0;"))
             .count();
         assert_eq!(titles, 1, "{:?}", out.vectors);
         assert_eq!(
@@ -17094,7 +17191,7 @@ mod tests {
                 status_tick(&mut shell, &mut band, &mut out);
             }
             let wire = out.vectors[before..].concat();
-            let title = find(&wire, b"\x1b]2;go\x07");
+            let title = find(&wire, b"\x1b]0;go\x1b\\");
             let working = find(&wire, WORKING.as_bytes());
             ahead.push((
                 one_drain,
@@ -17410,7 +17507,7 @@ mod tests {
                 status_tick(&mut shell, &mut band, &mut out);
             }
             let wire = out.vectors[before..].concat();
-            let title = find(&wire, b"\x1b]2;Named\x07");
+            let title = find(&wire, b"\x1b]0;Named\x1b\\");
             let working = find(&wire, WORKING.as_bytes());
             got.push((
                 model_first,
@@ -17470,9 +17567,9 @@ mod tests {
             status_tick(&mut shell, &mut band, &mut out);
         }
         let wire = out.vectors[before..].concat();
-        let ended = find(&wire, b"\x1b]2;go\x07");
+        let ended = find(&wire, b"\x1b]0;go\x1b\\");
         let working = find(&wire, WORKING.as_bytes());
-        let named = find(&wire, b"\x1b]2;Named\x07");
+        let named = find(&wire, b"\x1b]0;Named\x1b\\");
         assert!(
             ended.is_some()
                 && working.is_some()
@@ -17505,7 +17602,7 @@ mod tests {
         let wire = out.vectors[before..].concat();
         let idle = find(&wire, IDLE.as_bytes());
         let cancelled = find(&wire, b"Cancelled");
-        let title = find(&wire, b"\x1b]2;go\x07");
+        let title = find(&wire, b"\x1b]0;go\x1b\\");
         assert!(
             idle.is_some()
                 && cancelled.is_some()
@@ -17554,10 +17651,10 @@ mod tests {
                 |needle: &[u8]| after.windows(needle.len()).filter(|w| *w == needle).count();
             got.push((
                 case,
-                count(b"\x1b]2;go\x07"),
-                count(b"\x1b]2;Named\x07"),
+                count(b"\x1b]0;go\x1b\\"),
+                count(b"\x1b]0;Named\x1b\\"),
                 matches!(
-                    (find(after, b"\x1b]2;go\x07"), find(after, b"\x1b]2;Named\x07")),
+                    (find(after, b"\x1b]0;go\x1b\\"), find(after, b"\x1b]0;Named\x1b\\")),
                     (Some(go), Some(named)) if go < named
                 ),
             ));
@@ -17602,9 +17699,9 @@ mod tests {
         status_tick(&mut shell, &mut band, &mut out);
         let wire = out.vectors[before..].concat();
         let idle = find(&wire, IDLE.as_bytes());
-        let title = find(&wire, b"\x1b]2;go\x07");
+        let title = find(&wire, b"\x1b]0;go\x1b\\");
         assert!(
-            find(&first, b"\x1b]2;go\x07").is_none()
+            find(&first, b"\x1b]0;go\x1b\\").is_none()
                 && idle.is_some()
                 && title.is_some()
                 && idle < title,
@@ -17744,7 +17841,7 @@ mod tests {
             got.push((
                 case,
                 receiver.try_recv().is_err(),
-                find(&wire, b"\x1b]2;go\x07").is_some(),
+                find(&wire, b"\x1b]0;go\x1b\\").is_some(),
                 find(&wire, b"LATE-ANSWER").is_some(),
             ));
         }
@@ -17992,7 +18089,7 @@ mod tests {
         }
         impl Sink for RefusesOnce {
             fn emit(&mut self, bytes: &[u8]) -> Result<(), Emit> {
-                if self.armed && bytes.starts_with(b"\x1b]2;first") {
+                if self.armed && bytes.starts_with(b"\x1b]0;first") {
                     self.armed = false;
                     return Err(Emit::ZeroProgress(io::Error::new(
                         io::ErrorKind::WouldBlock,
@@ -18048,7 +18145,7 @@ mod tests {
             });
         let titled = tick
             .iter()
-            .position(|vector| vector.starts_with(b"\x1b]2;second"))
+            .position(|vector| vector.starts_with(b"\x1b]0;second"))
             .unwrap_or_else(|| panic!("no frame led with the new title: {tick:?}"));
         assert!(report < titled, "{tick:?}");
     }
@@ -18352,7 +18449,7 @@ mod tests {
         )
         .expect("a tear in the lead is recovered");
         assert!(
-            out.wire.starts_with(b"\x1b]2;"),
+            out.wire.starts_with(b"\x1b]0;"),
             "the report did not ride the title's lead: {:?}",
             String::from_utf8_lossy(&out.wire)
         );
@@ -18800,7 +18897,7 @@ mod tests {
         let mut rest: &str = &text;
         loop {
             let report = rest.find("\u{1b}]7501;");
-            let title = rest.find("\u{1b}]2;");
+            let title = rest.find("\u{1b}]0;");
             let at = match (report, title) {
                 (Some(r), Some(t)) => r.min(t),
                 (Some(r), None) => r,
@@ -18954,7 +19051,7 @@ mod tests {
                 let order = reports_and_titles(&wire);
                 let idle = find(&wire, IDLE.as_bytes());
                 let cancelled = find(&wire, b"Cancelled");
-                let title = find(&wire, b"\x1b]2;go\x07");
+                let title = find(&wire, b"\x1b]0;go\x1b\\");
                 runs.push((
                     order,
                     wire.windows(b"Cancelled".len())

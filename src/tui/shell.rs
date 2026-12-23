@@ -200,27 +200,15 @@ fn welcome_line_of(build: crate::BuildInfo, palette: Palette) -> String {
 }
 
 /// Upstream's way back into a session, written to standard output once the
-/// terminal has been given back (`formatResumeHandoff`, `render.zig:795-810`,
-/// `c1db919`; written at `app_entry_runtime.zig:424-438`).
+/// terminal has been given back (`formatResumeHandoff`,
+/// `app_entry_runtime.zig:921-923@v0.0.21`).
 ///
-/// The label, then the command: on the same row when the whole line fits the
-/// screen, and on the next one, two columns in, when it does not -- all of it
-/// in the dim grey, ended by a reset and a line feed. `xfx` where upstream says
-/// `fx`, because the command has to be one this binary answers: a bare
+/// The label, then the command on a row of its own, from its first column and
+/// in no colour, so it is copied as it stands. `xfx` where upstream says `fx`,
+/// because the command has to be one this binary answers: a bare
 /// `xfx --resume <id>` is the TUI on that session (`crate::cli`).
-pub(crate) fn resume_handoff(id: &str, bash_only: bool, columns: u16, palette: Palette) -> String {
-    let command = resume_command(id, bash_only);
-    let one_row = RESUME_LABEL.len() + 1 + command.len();
-    let separator = if one_row <= usize::from(columns) {
-        " "
-    } else {
-        "\n  "
-    };
-    format!(
-        "{}{RESUME_LABEL}{separator}{command}{}\n",
-        palette.dim(),
-        palette.reset()
-    )
+pub(crate) fn resume_handoff(id: &str, bash_only: bool) -> String {
+    format!("{RESUME_LABEL}\n{}\n", resume_command(id, bash_only))
 }
 
 /// The command that opens the session `id` as this one is run. A Bash-only one
@@ -233,8 +221,8 @@ fn resume_command(id: &str, bash_only: bool) -> String {
     }
 }
 
-/// Upstream's label for that line (`render.zig:801`).
-const RESUME_LABEL: &str = "Continue session with:";
+/// Upstream's label for that command.
+const RESUME_LABEL: &str = "Resume this session with:";
 
 /// An Enter this soon after the Enter before it answers none of `/mcp`'s
 /// questions ([`Shell::offer_to_mcp`]): a terminal's autorepeat sends one
@@ -11561,12 +11549,10 @@ impl Shell {
         self.decoder.pasting()
     }
 
-    /// The line that names `id` as the session to come back to
-    /// ([`resume_handoff`]), in this session's palette and at the width the
-    /// terminal last reported -- upstream measures it against its own layout's
-    /// columns (`resumeHandoffColumns`, `main.zig:918-920`).
+    /// The lines that name `id` as the session to come back to
+    /// ([`resume_handoff`]).
     pub(crate) fn resume_handoff(&self, id: &crate::session::SessionId) -> String {
-        resume_handoff(id.as_str(), self.bash_only, self.screen.1, self.palette)
+        resume_handoff(id.as_str(), self.bash_only)
     }
 
     /// Ends the session, keeping the first reason it was given.
@@ -34832,57 +34818,15 @@ mod tests {
     }
 
     #[test]
-    fn the_handoff_is_upstreams_dim_line_naming_the_xfx_command() {
-        // `fx-sessions-40x120-quit.ansi` row 10:
-        // `ESC[38;5;245mContinue session with: fx --resume PWuUVCd_N1-Z`, and
-        // upstream's own reset and line feed (`render.zig:806-809`).
-        let id = "1759800000000-0123456789abcdef";
+    fn the_handoff_is_upstreams_two_rows_naming_the_xfx_command() {
         assert_eq!(
-            resume_handoff(id, false, 120, PALETTE),
-            format!("\u{1b}[38;5;245mContinue session with: xfx --resume {id}\u{1b}[0m\n")
+            resume_handoff("abc", false),
+            "Resume this session with:\nxfx --resume abc\n"
         );
-        // The light theme's dim grey (`theme.zig:128`).
-        let light = Palette {
-            mode: super::super::theme::Mode::Light,
-        };
+        // A Bash-only session's command says so.
         assert_eq!(
-            resume_handoff(id, false, 120, light),
-            format!("\u{1b}[38;5;247mContinue session with: xfx --resume {id}\u{1b}[0m\n")
-        );
-    }
-
-    #[test]
-    fn the_handoff_breaks_before_the_command_when_one_row_cannot_hold_it() {
-        // `render.zig:803-804`: one row when label, space and command fit the
-        // screen exactly, and otherwise the command on the next row, two in.
-        let id = "abc";
-        let whole = "Continue session with: xfx --resume abc".len();
-        let width = u16::try_from(whole).expect("short");
-        assert_eq!(
-            resume_handoff(id, false, width, PALETTE),
-            "\u{1b}[38;5;245mContinue session with: xfx --resume abc\u{1b}[0m\n"
-        );
-        assert_eq!(
-            resume_handoff(id, false, width - 1, PALETTE),
-            "\u{1b}[38;5;245mContinue session with:\n  xfx --resume abc\u{1b}[0m\n"
-        );
-        // The flag of a Bash-only session is part of what has to fit.
-        let whole = "Continue session with: xfx --bash-only --resume abc".len();
-        let width = u16::try_from(whole).expect("short");
-        assert_eq!(
-            resume_handoff(id, true, width, PALETTE),
-            "\u{1b}[38;5;245mContinue session with: xfx --bash-only --resume abc\u{1b}[0m\n"
-        );
-        assert_eq!(
-            resume_handoff(id, true, width - 1, PALETTE),
-            "\u{1b}[38;5;245mContinue session with:\n  xfx --bash-only --resume abc\u{1b}[0m\n"
-        );
-        // Measured against the screen the session is on.
-        let shell = shell(24, 40);
-        let id = crate::session::SessionId::parse("1759800000000-0123456789abcdef").expect("an id");
-        assert_eq!(
-            shell.resume_handoff(&id),
-            format!("\u{1b}[38;5;245mContinue session with:\n  xfx --resume {id}\u{1b}[0m\n")
+            resume_handoff("abc", true),
+            "Resume this session with:\nxfx --bash-only --resume abc\n"
         );
     }
 

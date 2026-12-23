@@ -517,10 +517,10 @@ fn last_hidden_frame(text: &str) -> Option<&str> {
 /// Spelled out here rather than imported: `src/tui/term.rs` is not visible to
 /// an integration test, and a test that read the constant it is checking would
 /// pass for any sequence the module happened to declare.
-const MODE_SET: &str = "\u{1b}[>4;2m\u{1b}[>1u\u{1b}[?2004h\u{1b}[?7l\u{1b}[?2031h\u{1b}[22;2t";
+const MODE_SET: &str = "\u{1b}[>4;2m\u{1b}[>1u\u{1b}[?2004h\u{1b}[?7l\u{1b}[?2031h\u{1b}[22;0t";
 
 /// The same under tmux, with no kitty keyboard push (`terminal.zig:29-34`).
-const MODE_SET_TMUX: &str = "\u{1b}[>4;2m\u{1b}[?2004h\u{1b}[?7l\u{1b}[?2031h\u{1b}[22;2t";
+const MODE_SET_TMUX: &str = "\u{1b}[>4;2m\u{1b}[?2004h\u{1b}[?7l\u{1b}[?2031h\u{1b}[22;0t";
 
 /// The whole normal-exit restore, in order (`app_lifecycle.zig:39-41`): an
 /// update a torn frame may have left open closed first, as upstream's restores
@@ -531,11 +531,11 @@ const MODE_SET_TMUX: &str = "\u{1b}[>4;2m\u{1b}[?2004h\u{1b}[?7l\u{1b}[?2031h\u{
 /// And the program status records cleared (`OSC 7501 ; state=clear`) right
 /// after bracketed paste goes off, where upstream's four restores clear them
 /// (`app_lifecycle.zig:43-48@481104fd`).
-const RESTORE: &str = "\u{1b}[?2026l\u{1b}]2;\u{7}\u{1b}[23;2t\u{1b}[>4;0m\u{1b}[<u\
+const RESTORE: &str = "\u{1b}[?2026l\u{1b}]0;\u{1b}\\\u{1b}[23;0t\u{1b}[>4;0m\u{1b}[<u\
                        \u{1b}[?2004l\u{1b}]7501;state=clear\u{1b}\\\u{1b}[?2031l\u{1b}[?7h\u{1b}[?25h";
 
 /// The same under tmux, with no kitty pop.
-const RESTORE_TMUX: &str = "\u{1b}[?2026l\u{1b}]2;\u{7}\u{1b}[23;2t\u{1b}[>4;0m\u{1b}[?2004l\
+const RESTORE_TMUX: &str = "\u{1b}[?2026l\u{1b}]0;\u{1b}\\\u{1b}[23;0t\u{1b}[>4;0m\u{1b}[?2004l\
                             \u{1b}]7501;state=clear\u{1b}\\\u{1b}[?2031l\u{1b}[?7h\u{1b}[?25h";
 
 /// The restore an exit that is **not** the planned one writes, which leads with
@@ -544,7 +544,7 @@ const RESTORE_TMUX: &str = "\u{1b}[?2026l\u{1b}]2;\u{7}\u{1b}[23;2t\u{1b}[>4;0m\
 ///
 /// Response-only, like `READY`: no test types these bytes, so waiting for them
 /// cannot be satisfied by the pty echoing the suite's own keystrokes.
-const ABNORMAL_RESTORE: &str = "\u{1b}[?2026l\u{1b}[?1049l\u{1b}[23;2t\u{1b}[>4;0m\u{1b}[<u\
+const ABNORMAL_RESTORE: &str = "\u{1b}[?2026l\u{1b}[?1049l\u{1b}[23;0t\u{1b}[>4;0m\u{1b}[<u\
                                \u{1b}[?2004l\u{1b}]7501;state=clear\u{1b}\\\u{1b}[?2031l\u{1b}[?7h\
                                \u{1b}[?25h";
 
@@ -575,8 +575,8 @@ const TUI_BYTES: [&str; 8] = [
     // The title stack push, and the window title itself: the line-oriented
     // shell borrows no title and sets none, so a route that is not the TUI's
     // must leave the terminal's own title alone.
-    "\u{1b}[22;2t",
-    "\u{1b}]2;",
+    "\u{1b}[22;0t",
+    "\u{1b}]0;",
     // The program status: a line-oriented shell, a subcommand and `ask` tell
     // the terminal nothing about what they are doing, as upstream's reports
     // come from its interactive shell alone (`program_status` has no other
@@ -891,9 +891,9 @@ fn the_session_reports_its_status_between_frames_and_clears_it_on_the_way_out() 
         text[idle + STATUS_IDLE.len()..].starts_with("\u{1b}[?2026h"),
         "the first frame does not follow the launch's report: {text:?}"
     );
-    let title = text[..idle].rfind("\u{1b}]2;");
+    let title = text[..idle].rfind("\u{1b}]0;");
     assert!(
-        title > text.find(READY) && text[..idle].ends_with('\u{7}'),
+        title > text.find(READY) && text[..idle].ends_with("\u{1b}\\"),
         "the launch's report does not follow its title: {text:?}"
     );
     assert_eq!(text.matches(STATUS).count(), 1, "{text:?}");
@@ -976,32 +976,21 @@ fn quit_after_a_conversation_names_the_session_and_resume_continues_it() {
     let ids = sandbox.session_ids();
     assert_eq!(ids.len(), 1, "one conversation is one session: {ids:?}");
     let id = &ids[0];
-    let line = format!("Continue session with: xfx --resume {id}");
+    let line = format!("Resume this session with:\r\nxfx --resume {id}\r\n");
     let text = first.settled_text();
     let after = after_the_restore(&text);
     let named = after
         .find(&line)
         .unwrap_or_else(|| panic!("the exit did not name the session: {after:?}"));
-    // On a terminal that is the user's again: after the band's erase, in the
-    // dim grey, ended by a reset and its own line.
+    // On a terminal that is the user's again: after the band's erase, and in
+    // no colour.
     let erased = after.find("\u{1b}[J").expect("the band's erase");
     assert!(
         erased < named,
         "the line was written before the band came down: {after:?}"
     );
-    // The grey is the dim one at whichever depth the terminal has -- `245`,
-    // or its truecolor spelling (`theme.rs`) -- and the line is one run.
-    assert!(
-        ["\u{1b}[38;5;245m", "\u{1b}[38;2;138;138;138m"]
-            .iter()
-            .any(|dim| after.contains(&format!("{dim}{line}\u{1b}[0m\r\n"))),
-        "the line is not upstream's dim row: {after:?}"
-    );
-    assert_eq!(
-        after.matches("Continue session with").count(),
-        1,
-        "{after:?}"
-    );
+    assert!(!after[erased..named].contains("\u{1b}[38"), "{after:?}");
+    assert_eq!(after.matches("--resume").count(), 1, "{after:?}");
 
     // The command it names really continues it: the next prompt carries the
     // saved turn, and no second session is made.
@@ -1116,7 +1105,7 @@ fn quitting_a_bash_only_session_names_the_command_that_continues_it_bash_only() 
     };
     let after = quit(&["--bash-only"], "MARKER-FIRST", 1);
     let id = sandbox.session_ids().remove(0);
-    let named = format!("Continue session with: xfx --bash-only --resume {id}");
+    let named = format!("Resume this session with:\r\nxfx --bash-only --resume {id}\r\n");
     assert!(after.contains(&named), "{after:?}");
     // The line is a command: given its own arguments, the same session goes
     // on with the one tool.
@@ -1139,7 +1128,7 @@ fn quit_before_any_prompt_names_nothing_and_keeps_no_session() {
         assert_eq!(session.wait_exit().code(), Some(0), "{quit}");
         let text = session.settled_text();
         assert!(
-            !text.contains("Continue session with"),
+            !text.contains("Resume this session with"),
             "{quit} named a session nobody asked anything in: {text:?}"
         );
         assert_eq!(sandbox.session_ids(), Vec::<String>::new(), "{quit}");
@@ -2410,18 +2399,18 @@ fn sigtstp_really_stops_the_process_with_the_terminal_given_back() {
 /// Response-only, like [`READY`]: no test types these bytes, so counting them
 /// counts what xfx wrote. Spelled out rather than imported for the reason
 /// [`MODE_SET`] is.
-const TITLE: &str = "\u{1b}]2;xfx v";
+const TITLE: &str = "\u{1b}]0;xfx v";
 
-/// `XTWINOPS 22 ; 2` and `23 ; 2`: the push of the terminal's own window title
+/// `XTWINOPS 22 ; 0` and `23 ; 0`: the push of the terminal's own titles
 /// onto its stack, and the pop that gives it back.
-const PUSH_TITLE: &str = "\u{1b}[22;2t";
-const POP_TITLE: &str = "\u{1b}[23;2t";
+const PUSH_TITLE: &str = "\u{1b}[22;0t";
+const POP_TITLE: &str = "\u{1b}[23;0t";
 
 #[test]
 fn a_resumed_session_says_its_title_again_and_leaves_the_stack_balanced() {
     // The title is **borrowed**, and a stop gives it back. The restore written
     // by the stop handler pops the title stack, so the window is the shell's
-    // again; the resume pushes a fresh entry and the band owes a fresh `OSC 2`.
+    // again; the resume pushes a fresh entry and the band owes a fresh title.
     // A band that went on remembering it had already told *this terminal* its
     // title would send no second one, and the window would carry the shell's
     // title for the rest of the session -- with the session none the wiser,
@@ -2676,7 +2665,10 @@ fn a_launch_at_the_bottom_of_the_screen_scrolls_only_what_the_welcome_needs() {
     session.type_bytes(b"\x1b[24;1R");
     let (launch, document) = first_screen(&session);
     // To the bottom row first: a linefeed from anywhere else scrolls nothing.
-    assert!(launch.contains("\u{1b}[24;1H\n\n\n\n\u{1b}"), "{launch:?}");
+    assert!(
+        launch.contains("\u{1b}[24;1H\r\n\r\n\r\n\r\n\u{1b}"),
+        "{launch:?}"
+    );
     assert_eq!(launch.matches('\n').count(), 4, "{launch:?}");
     assert!(document.contains("\u{1b}[20;1H"), "{document:?}");
 }
@@ -3254,7 +3246,7 @@ fn the_band_is_painted_under_the_welcome_inside_one_synchronized_frame() {
     // session has a title of its own. Then the launch's program status, which
     // upstream writes after the title its bootstrap set and ahead of the
     // first frame (`osc/w00-start`), and nothing else.
-    let title_at = text[..begins].rfind("\u{1b}]2;").expect("a window title");
+    let title_at = text[..begins].rfind("\u{1b}]0;").expect("a window title");
     let title = text[title_at..begins]
         .strip_suffix(STATUS_IDLE)
         .unwrap_or_else(|| {
@@ -3264,14 +3256,14 @@ fn the_band_is_painted_under_the_welcome_inside_one_synchronized_frame() {
             )
         });
     assert!(
-        title.starts_with(&format!("\u{1b}]2;xfx v{} | ", env!("CARGO_PKG_VERSION")))
-            && title.ends_with('\u{7}')
-            && title.matches('\u{1b}').count() == 1,
+        title.starts_with(&format!("\u{1b}]0;xfx v{} | ", env!("CARGO_PKG_VERSION")))
+            && title.ends_with("\u{1b}\\")
+            && title.matches('\u{1b}').count() == 2,
         "the window title is not the write right ahead of the first update: {:?}",
         &text[..begins]
     );
     assert!(
-        !frame.contains("\u{1b}]2;"),
+        !frame.contains("\u{1b}]0;"),
         "the window title was written inside the update: {frame:?}"
     );
     for (row, what) in [
@@ -8935,7 +8927,7 @@ fn ctrl_o_reads_its_headers_in_the_local_zone_and_never_prints_a_zone_files_esca
     let pty = Pty::open();
     std::fs::write(sandbox.workspace.join("notes.txt"), "a line\n").expect("write the fixture");
     let zone = sandbox.workspace.join("hostile-zone");
-    std::fs::write(&zone, zone_file(b"\x1b]2;XQZ\x07", 5 * 3600 + 30 * 60))
+    std::fs::write(&zone, zone_file(b"\x1b]0;XQZ\x1b\\", 5 * 3600 + 30 * 60))
         .expect("write the zone file");
     let gateway = FakeGateway::start(vec![
         Reply::Sse(sse_body(&[
@@ -11662,7 +11654,7 @@ fn a_prompt_typed_behind_a_provider_switch_is_titled_by_the_provider_switched_to
     // that the switch was made.
     session.type_bytes(b"/setup gateway\rfix the renderer after the switch\r");
     session.wait_for("MARKER-AFTER-THE-SWITCH");
-    session.wait_for("\u{1b}]2;Renderer After Switch\u{7}");
+    session.wait_for("\u{1b}]0;Renderer After Switch\u{1b}\\");
     let asked = gateway.title_requests();
     assert_eq!(asked.len(), 1, "{asked:?}");
     assert_eq!(
@@ -12060,10 +12052,10 @@ fn bells(text: &str) -> usize {
 #[test]
 fn the_bell_counter_skips_the_titles_terminator() {
     assert_eq!(
-        bells("\u{1b}]2;a title\u{7}text\u{7}\u{1b}[1;1H\u{7}\u{7}"),
+        bells("\u{1b}]0;a title\u{1b}\\text\u{7}\u{1b}[1;1H\u{7}\u{7}"),
         3
     );
-    assert_eq!(bells("\u{1b}]2;a title\u{7}"), 0);
+    assert_eq!(bells("\u{1b}]0;a title\u{1b}\\"), 0);
 }
 
 #[test]
@@ -12577,7 +12569,7 @@ fn slash_copy_puts_the_reply_on_the_clipboard_as_the_model_wrote_it() {
     // The turn is over once the session is titled by its first prompt, which
     // happens on the turn's conclusion -- and the reply is published before
     // the conclusion is sent (`worker::run_turn`).
-    session.wait_for("\u{1b}]2;copy this answer\u{7}");
+    session.wait_for("\u{1b}]0;copy this answer\u{1b}\\");
     session.type_bytes(b"/copy\r");
     session.wait_for("Copied to clipboard.");
     assert_eq!(
@@ -13647,7 +13639,7 @@ fn slash_trace_writes_a_private_report_and_copies_the_file_rather_than_its_text(
     // fifth of a second, `pacer::DRAIN_TARGET`), and the report holds what
     // the screen was given at the keystroke. Red before on Linux, whose
     // `/trace` was read inside that drain every time: no `] assistant` entry.
-    session.wait_for("\u{1b}]2;render the trace fixture\u{7}");
+    session.wait_for("\u{1b}]0;render the trace fixture\u{1b}\\");
     session.wait_for("TRACE_RENDER_DONE");
     session.type_bytes(b"/trace\r");
     session.wait_for(if cfg!(target_os = "macos") {
@@ -15536,7 +15528,7 @@ fn a_copy_running_at_the_end_is_given_up_after_the_last_frame_and_before_the_res
     // A reply to copy: the turn is over once the session is titled by its
     // first prompt (as `slash_copy_puts_the_reply_on_the_clipboard_as_the_model_wrote_it`).
     session.type_bytes(b"say the marker\r");
-    session.wait_for("\u{1b}]2;say the marker\u{7}");
+    session.wait_for("\u{1b}]0;say the marker\u{1b}\\");
     session.type_bytes(b"/copy\r");
     let asked = Instant::now();
     let tool = loop {
@@ -15719,7 +15711,7 @@ fn a_fresh_sessions_first_prompt_is_titled_by_a_model_in_the_window_and_the_log(
     session.wait_for(READY);
     session.type_bytes(b"fix the renderer please\r");
     session.wait_for("MARKER-TITLED");
-    session.wait_for("\u{1b}]2;Fix the renderer\u{7}");
+    session.wait_for("\u{1b}]0;Fix the renderer\u{1b}\\");
 
     let asked = gateway.title_requests();
     assert_eq!(asked.len(), 1, "{asked:?}");
@@ -15789,7 +15781,7 @@ fn with_session_titles_off_nothing_is_asked_and_the_prompt_titles_the_session() 
     session.wait_for(READY);
     session.type_bytes(b"keep my own words\r");
     session.wait_for("MARKER-UNTITLED");
-    session.wait_for("\u{1b}]2;keep my own words\u{7}");
+    session.wait_for("\u{1b}]0;keep my own words\u{1b}\\");
     session.type_bytes(&[0x04]);
     assert_eq!(session.wait_exit().code(), Some(0));
     assert!(
@@ -15835,7 +15827,7 @@ fn a_title_the_gateway_is_slow_to_name_never_holds_up_the_turn() {
     }
     assert_eq!(gateway.title_requests().len(), 1, "no title was asked for");
     release.store(true, std::sync::atomic::Ordering::SeqCst);
-    session.wait_for("\u{1b}]2;Held Then Given\u{7}");
+    session.wait_for("\u{1b}]0;Held Then Given\u{1b}\\");
     session.type_bytes(&[0x04]);
     assert_eq!(session.wait_exit().code(), Some(0));
 }
