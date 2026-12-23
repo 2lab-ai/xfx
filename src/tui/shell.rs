@@ -18318,7 +18318,7 @@ impl Shell {
     /// given or relieved of the blank row above a panel that has taken the
     /// composer's, by how the document now ends ([`Self::placed`]): rows that
     /// landed under a panel are the document's new tail.
-    fn refloat(&mut self) {
+    pub(crate) fn refloat(&mut self) {
         let geometry = self.placed(self.geometry);
         self.unplaced_preview_gone(&geometry);
         if geometry != self.geometry {

@@ -2686,6 +2686,10 @@ fn commit_document(
             }
         }
     }
+    // The band as it stands under the rows this is about to write: an answer
+    // that begins takes a blank row at its top, and the document makes room for
+    // that before it grows.
+    shell.refloat();
     // Rows the open block gives back go before the carry: a review that opens
     // takes the row its change had in the tool group, and only then scrolls
     // the document for what it still needs.
@@ -11823,6 +11827,53 @@ mod tests {
         it.now += Duration::from_secs(3600);
         it.frame();
         assert!(it.out.written.len() > quiet + 100);
+    }
+
+    #[test]
+    fn a_first_paragraph_that_comes_whole_leaves_the_blank_row_over_it() {
+        // On a screen the document fills: under a prompt, and under a group of
+        // calls.
+        for calls in [false, true] {
+            let mut it = Streamed::new(24, 80);
+            it.stream(&numbered(20), usize::MAX);
+            it.shell.apply(UiEvent::TurnEnded { failure: None });
+            it.frame();
+            it.shell.route_bytes(b"next\r");
+            it.frame();
+            it.shell.start_turn();
+            it.frame();
+            if calls {
+                it.shell.apply(UiEvent::ToolStart {
+                    call_id: "1".to_string(),
+                    tool: "read_file".to_string(),
+                    shown: crate::tools::read::READ_FILE
+                        .shown(&serde_json::json!({ "path": "a.txt" })),
+                });
+                it.frame();
+                it.shell.apply(UiEvent::ToolResult {
+                    call_id: "1".to_string(),
+                    tool: "read_file".to_string(),
+                    ok: true,
+                    detail: String::new(),
+                    outcome: crate::tools::Outcome::Finished,
+                    changes: None,
+                    file: None,
+                });
+                it.frame();
+            }
+            it.shell.apply(UiEvent::Delta("Whole.\n\n".to_string()));
+            it.frame();
+            it.frame();
+            let screen = it.screen();
+            let at = screen.iter().position(|row| row == "  Whole.").expect("it");
+            assert_eq!(screen[at - 1], "", "{calls}: {screen:#?}");
+            assert_ne!(screen[at - 2], "", "{calls}: {screen:#?}");
+            assert_eq!(
+                lost_and_twice(&it.terminal, 20),
+                (vec![], vec![]),
+                "{calls}"
+            );
+        }
     }
 
     #[test]
