@@ -46781,6 +46781,19 @@ mod tests {
     }
 
     #[test]
+    fn under_the_full_transcript_the_copy_list_takes_no_row_key() {
+        let mut shell = harness_shell();
+        shell.work.replied(&["# one\n\n# two\n\n# three\n"]);
+        shell.route_bytes(b"/copy ");
+        row_keys_reach_the_composer_under_the_full_transcript(
+            &mut shell,
+            &|shell: &Fixture| shell.offer.as_ref().and_then(Offer::completion),
+            false,
+            false,
+        );
+    }
+
+    #[test]
     fn under_the_full_transcript_the_mcp_arguments_take_no_row_key() {
         let (mut shell, runtime, _home) = mcp_args_shell();
         shell.route_bytes(b"/mcp ");

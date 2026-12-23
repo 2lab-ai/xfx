@@ -580,6 +580,10 @@ impl Clipboard {
             command.args(["-selection", "clipboard", "-o"]);
         }
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        // The image read before it may have ended because the session did.
+        if stop.stopped() {
+            return Err(TextReadError::Failed);
+        }
         let mut child = start(&mut command).map_err(|_| TextReadError::Failed)?;
         let (mut out, mut err) = (child.stdout.take(), child.stderr.take());
         let waits = out
@@ -1152,6 +1156,18 @@ mod tests {
                 clipboard.read_text_until(&Default::default()).err(),
                 Some(TextReadError::Failed)
             );
+        }
+
+        #[test]
+        fn a_read_given_up_before_its_turn_starts_no_tool() {
+            // The image read before it ends with the session, and the text is
+            // next.
+            let tool = FakeTool::running(": > \"${0%/*}/ran\"");
+            let stop = super::super::Stop::default();
+            stop.stop();
+            let read = tool.clipboard().read_text_until(&stop);
+            assert_eq!(read.err(), Some(super::super::TextReadError::Failed));
+            assert!(!tool.path("ran").exists(), "the tool ran");
         }
 
         #[test]
