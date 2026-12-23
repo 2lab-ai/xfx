@@ -1546,7 +1546,7 @@ fn every_folder_a_fork_makes_is_made_private_from_creation() {
 }
 
 // ---------------------------------------------------------------------------
-// saved-session rules: the source's denies, and nothing wider
+// saved-session rules: the source's own, and nothing wider
 // ---------------------------------------------------------------------------
 
 /// A store with `rules` remembered in order, each a new rule, then the rule
@@ -1594,15 +1594,19 @@ fn with_rules(bench: &Bench, store: Option<&crate::permission::session_rules::St
     source
 }
 
+/// The store beside session `id`'s log, as a decision reads it.
+fn rules_of(bench: &Bench, id: &SessionId) -> crate::permission::session_rules::State {
+    use crate::permission::session_rules;
+    session_rules::load(&session_rules::path_in(&bench.store.session_dir(id))).expect("the rules")
+}
+
 #[test]
-fn a_fork_carries_the_sources_remembered_denies_and_no_allow() {
-    // fx v0.0.16 keeps the rules as `set permissions` lines its fork copies
-    // with lines 2..S (`session_adapter.zig:2205-2208`, `session.zig:
-    // 1744-1747@481104fd`), so its fork holds them as of the cut. xfx's file
-    // says only what they are now: the fork takes every deny -- which can
-    // only narrow it -- and no allow, which nothing shows was in force at
-    // the cut. Red before: the fork had no `permissions.json`, so a deny the
-    // source remembered decided nothing in it.
+fn a_fork_carries_every_rule_its_source_holds_and_nothing_wider() {
+    // fx v0.0.21 (D116): "the source's saved permissions as they stand now",
+    // wherever the fork is cut (`openForkWithChildren`,
+    // `src/core/session_manager/session.zig`). Red before: only the denies
+    // were carried, so the fork asked again about what the person had
+    // answered for good.
     use crate::permission::session_rules::{self, Decision, KeyKind, RuleKey, Verdict};
     let bench = bench();
     // ids 1-4; `rm` (id 3) revoked, which spends generation 5.
@@ -1610,7 +1614,7 @@ fn a_fork_carries_the_sources_remembered_denies_and_no_allow() {
         &[
             ("git push", Decision::Deny),
             ("ls", Decision::Allow),
-            ("rm -rf build", Decision::Deny),
+            ("rm -rf build", Decision::Allow),
             ("cat notes.txt", Decision::Deny),
         ],
         Some(3),
@@ -1624,31 +1628,19 @@ fn a_fork_carries_the_sources_remembered_denies_and_no_allow() {
         let fork = bench.fork(&source, before_turn).expect("forked");
         let ours = session_rules::path_in(&bench.store.session_dir(fork.id()));
         let held = session_rules::load(&ours).expect("the fork's rules");
+        // Every rule as it is, its id and generation with it, and the next
+        // generation, so a rule the fork remembers takes no id the source gave.
+        assert_eq!(held, source_rules, "before turn {before_turn}");
         let key = |command: &str| {
             RuleKey::new(KeyKind::Command, command.as_bytes().to_vec()).expect("a key")
         };
+        assert_eq!(held.decide(&key("ls")), Verdict::Allow);
         assert_eq!(held.decide(&key("git push")), Verdict::Deny);
-        assert_eq!(held.decide(&key("cat notes.txt")), Verdict::Deny);
-        assert_eq!(held.decide(&key("ls")), Verdict::Unresolved, "an allow");
-        assert_eq!(held.decide(&key("rm -rf build")), Verdict::Unresolved);
-        // Each deny as the source holds it, and the next generation, so a
-        // rule the fork remembers takes no id the source gave.
-        let ids: Vec<(u64, u64)> = held
-            .rules
-            .iter()
-            .map(|rule| (rule.id, rule.generation))
-            .collect();
-        assert_eq!(ids, [(1, 1), (4, 4)]);
-        assert_eq!(held.next_generation, 6);
-        assert_eq!(
-            held.rules,
-            source_rules
-                .rules
-                .iter()
-                .filter(|rule| rule.decision == Decision::Deny)
-                .cloned()
-                .collect::<Vec<_>>()
-        );
+        // What the source took back is not in the fork, and what it never
+        // answered is asked about there as here.
+        for asked in ["rm -rf build", "ls ", "ls -a", "l"] {
+            assert_eq!(held.decide(&key(asked)), Verdict::Unresolved, "{asked}");
+        }
         #[cfg(unix)]
         {
             let meta = fs::symlink_metadata(&ours).expect("stat");
@@ -1686,16 +1678,82 @@ fn a_fork_carries_the_sources_remembered_denies_and_no_allow() {
 }
 
 #[test]
-fn a_fork_of_a_session_with_no_deny_has_no_rules_file() {
+fn a_command_a_fork_may_run_is_the_one_its_source_may_in_that_folder_and_shell() {
+    use crate::permission::session_rules::{Applied, Decision, Event, RuleKey, State, Verdict};
+    let bench = bench();
+    let here = bench.workspace.clone();
+    let command = |text: &str, cwd: &Path| RuleKey::command(text, cwd, "macos");
+    let test = command("cargo test", &here).in_shell("/bin/sh -c");
+    // Kept before a rule named its shell: it decides nothing, here or there.
+    let unnamed = command("cargo build", &here);
+    let mut rules = State::default();
+    for key in [&test, &unnamed] {
+        let event = Event::Set {
+            key: key.clone(),
+            display: "shown".to_string(),
+            decision: Decision::Allow,
+            expected: None,
+        };
+        rules = match rules.apply(&event) {
+            Applied::Applied(next) => next,
+            other => panic!("not applied: {other:?}"),
+        };
+    }
+    let source = with_rules(&bench, Some(&rules));
+    // Made for another folder too, as a fork of another folder's session is.
+    let elsewhere = bench.root.path().join("elsewhere");
+    fs::create_dir(&elsewhere).expect("a folder");
+    for bound in [&here, &elsewhere] {
+        let fork = bench.store.fork(&source, 2, bound).expect("forked");
+        let held = rules_of(&bench, fork.id());
+        assert_eq!(held, rules);
+        assert_eq!(held.decide(&test), Verdict::Allow);
+        for other in [
+            command("cargo test", &elsewhere).in_shell("/bin/sh -c"),
+            command("cargo test", &here).in_shell("/bin/zsh -c"),
+            command("cargo test", &here),
+            command("cargo test --release", &here).in_shell("/bin/sh -c"),
+            command("cargo build", &here).in_shell("/bin/sh -c"),
+        ] {
+            assert_eq!(held.decide(&other), Verdict::Unresolved, "{other:?}");
+        }
+    }
+}
+
+#[test]
+fn a_rule_taken_back_in_a_fork_or_its_source_stays_in_the_other() {
+    use crate::permission::session_rules::{self, Applied, Decision, Event};
+    let bench = bench();
+    let rules = remembered(&[("ls", Decision::Allow), ("rm", Decision::Deny)], None);
+    let source = with_rules(&bench, Some(&rules));
+    let fork = bench.fork(&source, 2).expect("forked");
+    let revoke = |id: &SessionId, rule: u64| {
+        let path = session_rules::path_in(&bench.store.session_dir(id));
+        let event = Event::Revoke {
+            id: rule,
+            expected: rule,
+        };
+        assert!(matches!(
+            session_rules::update(&path, &event),
+            Ok(Applied::Applied(_))
+        ));
+    };
+    revoke(&source, 1);
+    assert_eq!(rules_of(&bench, fork.id()), rules);
+    revoke(fork.id(), 2);
+    let ids = |id: &SessionId| -> Vec<u64> {
+        let rules = rules_of(&bench, id).rules;
+        rules.iter().map(|rule| rule.id).collect()
+    };
+    assert_eq!((ids(&source), ids(fork.id())), (vec![2], vec![1]));
+}
+
+#[test]
+fn a_fork_of_a_session_with_no_rule_has_no_rules_file() {
     use crate::permission::session_rules::{self, Decision};
     let bench = bench();
-    let allows = remembered(&[("ls", Decision::Allow)], None);
     let revoked = remembered(&[("git push", Decision::Deny)], Some(1));
-    for (what, store) in [
-        ("no store", None),
-        ("allows only", Some(&allows)),
-        ("every deny revoked", Some(&revoked)),
-    ] {
+    for (what, store) in [("no store", None), ("every rule revoked", Some(&revoked))] {
         let source = with_rules(&bench, store);
         let fork = bench.fork(&source, 2).expect("forked");
         assert!(

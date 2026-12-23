@@ -91,20 +91,16 @@ impl SessionStore {
     ///   private file of this account ([`carry_image`]); each is checked
     ///   against what its frame recorded first. One missing or damaged refuses
     ///   the fork, as upstream stops at a missing blob (`session.zig:1803-1809`).
-    /// - **Its saved-session rules: the source's remembered denies, and no
-    ///   allow.** Upstream's rules are `set permissions` lines in its log
-    ///   (`setPermissions`, `session_adapter.zig:2205-2208`), so its fork holds
-    ///   them as they stood at the cut, allows and denies, among the lines
-    ///   2..S it copies (`session.zig:1744-1747`). xfx keeps them beside the
-    ///   log in `permissions.json` ([`session_rules`]), which says only what
-    ///   they are now. So the fork carries what never widens what it may do:
-    ///   each deny the source holds now, with its id and generation, and the
-    ///   source's next generation, so no id is given twice. An allow is not
-    ///   carried, since nothing shows it was in force at the cut -- as an
-    ///   "always" given after the cut is not the fork's -- and the fork asks
-    ///   again. Read not through a link ([`session_rules::load_not_through_a_link`])
-    ///   and written into the stage owner-only with the rest; a store that
-    ///   cannot be read refuses the fork.
+    /// - **Its saved-session rules: the source's, every one as it stands now**,
+    ///   wherever the cut is: a rule the person saved or took back holds in
+    ///   the fork as it does in the source (D116, `openForkWithChildren`,
+    ///   `src/core/session_manager/session.zig` v0.0.21). Never one more, and
+    ///   none changed: each keeps the exact action it is about, its id and its
+    ///   generation, so the fork may do by itself what the source may and
+    ///   nothing else. From here each has its own file. Read not through a
+    ///   link ([`session_rules::load_not_through_a_link`]) and written into the
+    ///   stage owner-only with the rest; a store that cannot be read refuses
+    ///   the fork.
     /// - **The source is never written.** It is read as `detail` reads it --
     ///   its published boundary, cross-checked, without its lock, which the
     ///   session being forked is normally holding.
@@ -399,21 +395,12 @@ fn fork_point(state: &DurableState, kept: usize) -> Result<u64, String> {
     }
 }
 
-/// The saved-session rules a fork of the session in `source_dir` holds: each
-/// deny of its store as it stands, its id and generation kept, under its next
-/// generation; `None` when it has no store or no deny in it, and why when its
-/// store cannot be read or is a link.
+/// The saved-session rules a fork of the session in `source_dir` holds: its
+/// store as it stands, or `None` when there is no rule in it, and why when it
+/// cannot be read or is a link.
 fn carried_rules(source_dir: &Path) -> Result<Option<session_rules::State>, String> {
     let held = session_rules::load_not_through_a_link(&session_rules::path_in(source_dir))?;
-    let denies: Vec<_> = held
-        .rules
-        .into_iter()
-        .filter(|rule| rule.decision == session_rules::Decision::Deny)
-        .collect();
-    Ok((!denies.is_empty()).then_some(session_rules::State {
-        next_generation: held.next_generation,
-        rules: denies,
-    }))
+    Ok((!held.rules.is_empty()).then_some(held))
 }
 
 /// Every image the first `kept` turns name: its copy's name, digest and size,
