@@ -15985,92 +15985,138 @@ mod tests {
         assert_eq!(shell.band_rows(), before, "the band came back different");
     }
 
+    /// A frame the check refuses when it carries `/mcp`'s Remove question.
+    fn refusing_the_mcp_question(bytes: &mut Vec<u8>) {
+        refusing_rows_with(bytes, b"Remove keep");
+    }
+
+    /// A screen that takes every write -- but, while `refuses`, none of one
+    /// carrying `/mcp`'s Remove question.
+    struct QuestionScreen {
+        refuses: bool,
+    }
+
+    impl Sink for QuestionScreen {
+        fn emit(&mut self, bytes: &[u8]) -> Result<(), Emit> {
+            if self.refuses && bytes.windows(11).any(|window| window == b"Remove keep") {
+                return Err(Emit::ZeroProgress(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "the screen took nothing",
+                )));
+            }
+            Ok(())
+        }
+    }
+
     #[test]
-    fn ctrl_o_over_a_menu_question_leaves_it_on_the_screen_and_answerable() {
-        // A menu that searches with the composer takes the plane back before
-        // the frame (`footerMenuTakesFrame`, `app_render_runtime.zig` v0.0.21),
-        // so `/mcp`'s question never leaves the screen under Ctrl-O, and an
-        // Enter after the frame answers what the person still reads.
+    fn a_menu_question_no_frame_painted_takes_no_answer_and_ctrl_o_leaves_it_up() {
+        // opus-B (b): the menu marks `/mcp`'s question drawn as its row is
+        // composed. Refused -- by the frame's own check, or by the screen --
+        // that frame was never painted, so an Enter answers nothing until one
+        // that lands draws it again. And a menu that searches with the
+        // composer takes the plane back before the frame
+        // (`footerMenuTakesFrame`, `app_render_runtime.zig` v0.0.21), so under
+        // Ctrl-O the question never leaves the screen, and an Enter answers
+        // what the person still reads.
         let fixture =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/mcp_fixture.sh");
-        let home = tempfile::tempdir().expect("a home");
-        let root = home.path().join("work");
-        std::fs::create_dir(&root).expect("the workspace directory");
-        let xfx = home.path().join(".xfx");
-        std::fs::create_dir(&xfx).expect("~/.xfx");
-        let profile = xfx.join("mcp.json");
-        let entry = serde_json::json!({"command": "/bin/sh", "args": [&fixture]});
-        let written = serde_json::json!({"mcpServers": {"keep": entry}}).to_string();
-        std::fs::write(&profile, &written).expect("the profile");
-        let runtime = crate::mcp::McpRuntime::new(crate::mcp::Paths {
-            profile: Some(profile.clone()),
-            settings: Some(xfx.join("settings.json")),
-            workspace: root.clone(),
-        });
-        runtime.start_and_wait(Duration::from_secs(60));
-        let config = RuntimeConfig::load_with(
-            &Environment::new(Some(home.path().to_path_buf()), BTreeMap::new()),
-            &root,
-        )
-        .expect("load a configuration");
-        let (work, _sent, _control) = crate::tui::worker::WorkHandle::detached();
-        let mut shell = Shell::new(
-            &config,
-            crate::tui::layout::solve(24, 80, 1).expect("a band"),
-            crate::tui::theme::Palette {
-                mode: crate::tui::theme::Mode::Dark,
-            },
-            false,
-            work.with_mcp(std::sync::Arc::clone(&runtime)),
-        )
-        .anchored();
-        let mut band = Band::new();
-        let mut failures = FrameFailures::default();
-        let mut frame = |shell: &mut Shell, band: &mut Band| {
-            shell.settle_band(Instant::now());
-            let mut out: Vec<u8> = Vec::new();
-            commit_frame(
-                shell,
-                band,
-                &mut out,
-                &mut failures,
-                Instant::now(),
-                Reconciled,
+        for screen_refuses in [false, true] {
+            let home = tempfile::tempdir().expect("a home");
+            let root = home.path().join("work");
+            std::fs::create_dir(&root).expect("the workspace directory");
+            let xfx = home.path().join(".xfx");
+            std::fs::create_dir(&xfx).expect("~/.xfx");
+            let profile = xfx.join("mcp.json");
+            let entry = serde_json::json!({"command": "/bin/sh", "args": [&fixture]});
+            let written = serde_json::json!({"mcpServers": {"keep": entry}}).to_string();
+            std::fs::write(&profile, &written).expect("the profile");
+            let saved = || std::fs::read_to_string(&profile).expect("the profile");
+            let runtime = crate::mcp::McpRuntime::new(crate::mcp::Paths {
+                profile: Some(profile.clone()),
+                settings: Some(xfx.join("settings.json")),
+                workspace: root.clone(),
+            });
+            runtime.start_and_wait(Duration::from_secs(60));
+            let config = RuntimeConfig::load_with(
+                &Environment::new(Some(home.path().to_path_buf()), BTreeMap::new()),
+                &root,
             )
-            .expect("a refused frame is counted, not fatal on its own");
-        };
-        // An Enter more than `MCP_ENTER_HELD` after the one before it.
-        let enter = |shell: &mut Shell| {
-            std::thread::sleep(Duration::from_millis(600));
-            shell.route_read(b"\r");
-        };
-        frame(&mut shell, &mut band);
-        shell.route_read(b"/mcp\r");
-        shell.settle_band(Instant::now() + Duration::from_secs(1));
-        enter(&mut shell);
-        enter(&mut shell);
-        frame(&mut shell, &mut band);
-        let asked = super::super::mcp_menu::Screen::Confirm(super::super::mcp_menu::Choice::Remove);
-        assert_eq!(
-            shell.mcp_screen(),
-            Some(asked),
-            "the question was never asked"
-        );
-        shell.route_read(b"\x0f");
-        assert_eq!(shell.screen_owner(), ScreenOwner::Alternate);
-        frame(&mut shell, &mut band);
-        assert!(!band.on_alternate(), "the full transcript took the plane");
-        assert_eq!(shell.mcp_screen(), Some(asked));
-        assert_eq!(
-            std::fs::read_to_string(&profile).expect("the profile"),
-            written
-        );
-        enter(&mut shell);
-        assert_ne!(
-            shell.mcp_screen(),
-            Some(asked),
-            "a painted question took no answer"
-        );
+            .expect("load a configuration");
+            let (work, _sent, _control) = crate::tui::worker::WorkHandle::detached();
+            let mut shell = Shell::new(
+                &config,
+                crate::tui::layout::solve(24, 80, 1).expect("a band"),
+                crate::tui::theme::Palette {
+                    mode: crate::tui::theme::Mode::Dark,
+                },
+                false,
+                work.with_mcp(std::sync::Arc::clone(&runtime)),
+            )
+            .anchored();
+            let mut band = Band::new();
+            let mut failures = FrameFailures::default();
+            let mut frame = |shell: &mut Shell, band: &mut Band, refuses: bool| {
+                shell.settle_band(Instant::now());
+                let mut out = QuestionScreen { refuses };
+                commit_frame(
+                    shell,
+                    band,
+                    &mut out,
+                    &mut failures,
+                    Instant::now(),
+                    Reconciled,
+                )
+                .expect("a refused frame is counted, not fatal on its own");
+            };
+            // An Enter more than `MCP_ENTER_HELD` after the one before it.
+            let enter = |shell: &mut Shell| {
+                std::thread::sleep(Duration::from_millis(600));
+                shell.route_read(b"\r");
+            };
+            frame(&mut shell, &mut band, false);
+            shell.route_read(b"/mcp\r");
+            shell.settle_band(Instant::now() + Duration::from_secs(1));
+            enter(&mut shell);
+            enter(&mut shell);
+            let asked =
+                super::super::mcp_menu::Screen::Confirm(super::super::mcp_menu::Choice::Remove);
+            assert_eq!(
+                shell.mcp_screen(),
+                Some(asked),
+                "the question was never asked"
+            );
+            // The frame that would paint it is refused.
+            if screen_refuses {
+                frame(&mut shell, &mut band, true);
+            } else {
+                band.tamper_with(refusing_the_mcp_question);
+                frame(&mut shell, &mut band, false);
+                band.untamper();
+            }
+            enter(&mut shell);
+            // Read without composing a frame: `band_rows` would mark the
+            // question drawn, and the rest would prove nothing (opus-Y).
+            assert_eq!(
+                shell.mcp_screen(),
+                Some(asked),
+                "a question no frame painted was answered (screen refuses: {screen_refuses})"
+            );
+            assert_eq!(saved(), written);
+            // The next frame lands and draws it, and Ctrl-O leaves it there.
+            frame(&mut shell, &mut band, false);
+            shell.route_read(b"\x0f");
+            assert_eq!(shell.screen_owner(), ScreenOwner::Alternate);
+            frame(&mut shell, &mut band, false);
+            assert!(!band.on_alternate(), "the full transcript took the plane");
+            assert_eq!(shell.mcp_screen(), Some(asked));
+            assert_eq!(saved(), written);
+            enter(&mut shell);
+            assert_ne!(
+                shell.mcp_screen(),
+                Some(asked),
+                "a painted question took no answer"
+            );
+        }
     }
 
     /// A screen that keeps every vector apart, and refuses a vector that is
