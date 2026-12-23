@@ -568,6 +568,19 @@ impl Session {
         })
     }
 
+    /// Waits for `needle`, the TUI's answer, and then for the turn that wrote
+    /// it to end on the screen. An answer shows while it is being written, and
+    /// a key typed under a turn that still runs is another key: a prompt is
+    /// a steer, and Ctrl-D leaves nothing.
+    pub fn wait_for_answer(&self, needle: &str) -> String {
+        self.wait_until(&format!("{needle:?} and the end of its turn"), |text| {
+            text.contains(needle)
+                && text
+                    .rsplit_once("\u{1b}]7501;state=")
+                    .is_some_and(|(_, last)| !last.starts_with("working"))
+        })
+    }
+
     /// Waits until `needle` has been received `count` times.
     pub fn wait_for_count(&self, needle: &str, count: usize) -> String {
         self.wait_until(&format!("{count} x {needle:?} on the terminal"), |text| {

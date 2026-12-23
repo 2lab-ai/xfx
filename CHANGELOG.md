@@ -18,6 +18,8 @@ upstream `fx`.** What is and is not implemented lives in
 - `/rename` with no title has a model name the session from its newest messages.
 - Sessions on llmux get a title from a model too: one request to the session's own
   model at its lowest effort. `/settings` turns it off with `Session titles`.
+- An answer shows word by word, with its bold, code and links, while the line is
+  still being written. A paragraph appeared only when it ended.
 - `/goal` and `xfx goal` keep working on a task until the model closes it, needs
   input or stops making progress, and say which it was. `xfx goal` takes the
   permission flags of `xfx ask`: `--auto`, `--full-access`, `--yolo`, `--add-dir`.
