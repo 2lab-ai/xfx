@@ -1198,6 +1198,7 @@ pub(crate) async fn read_bounded(response: reqwest::Response, limit: usize, toke
             body = format!("{}[redacted]", &partial.0[..at]);
         }
     }
+    let mut body = crate::secret::without_foreign_keys(body);
     body.truncate(body.floor_char_boundary(limit.min(body.len())));
     body
 }

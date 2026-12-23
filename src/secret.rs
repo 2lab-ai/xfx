@@ -85,6 +85,14 @@ impl Drop for Json {
     }
 }
 
+/// What a provider said of a failure, without a key in it that is not xfx's:
+/// one that stands before another can quote that one's. xfx's own is looked for
+/// by its value ([`error_detail`]), these by their shape.
+pub(crate) fn without_foreign_keys(said: String) -> String {
+    let said = Secret(said);
+    crate::trace::mask_secrets(&said.0).into_owned()
+}
+
 /// Normalize JSON before masking. Otherwise a later JSON decode, e.g.
 /// in /credits, can restore a credential written with Unicode escapes.
 /// See vercel-labs/fx@1da8221ca src/gateway/chat_completions_protocol.zig:165-190.
