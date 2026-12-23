@@ -5,8 +5,8 @@ Status: done. Measured 2026-12-23 on macOS 26.7.1 arm64, release builds, against
 
 | | xfx |
 |---|---|
-| Before | the 1.0 line at `c4c564e27` |
-| After | this branch at `b3235cf76` |
+| Before | the 1.0 line at `c4c564e27` (`ddaf600582cf`) |
+| After | this branch at `5cc071db7` (`6da49fb8f34c`) |
 
 The local set at `8b6292874` kept its scoreboards and not its screens, so the 57 scenarios that open Ctrl+O were
 captured again at the base of this branch, and once more after it.
@@ -15,13 +15,16 @@ captured again at the base of this branch, and once more after it.
 
 | | Before | After |
 |---|---:|---:|
-| **Pairs matched** | **166 of 355** | **194 of 355** |
+| **Pairs matched** | **166 of 355** | **196 of 355** |
 
-No pair that matched before differs now. Nothing failed or timed out.
+No pair that matched before differs now. Nothing failed or timed out. Two of the 30 new ones, `rec-2.4` and `rec-3.2` of
+`interrupt-recovered`, depend on the second a snap lands in: in a run an hour before they differed.
 
 72 more pairs are pages of Ctrl+O on which every line is the same but these: the size of the system prompt and the names of
 the tools, which the page says first, and `action: run` and `yield_time_ms`, two arguments that the script gives fx's
-`shell` and not xfx's `terminal`. They push a page's edge by two rows for each command on it.
+`shell` and not xfx's `terminal`. They push a page's edge by two rows for each command on it. That those rows are only pushed was checked: of the 100
+rows that one side alone has at the edge of a page, 96 stand on another page of the other side, and four are line 1 of a
+file whose other lines are there.
 
 | Scenario | Before | After | Pairs | What still differs |
 |---|---:|---:|---:|---|
@@ -45,12 +48,16 @@ the tools, which the page says first, and `action: run` and `yield_time_ms`, two
 | `p5-transcript-cancel` | 0 | 0 | 7 | The text of a line still arriving (V1-STREAM), on every screen after it |
 | `p5-transcript-safe`, `-safetab`, `-diffodd`, `-diffwide2` | 7 | 7 | 12 | Marks that xfx names, a skin tone's cells, a carriage return at the end of a line that was read |
 | `toolrows` | 3 | 3 | 4 | A failed edit (below), the two arguments |
-| `interrupt-recovered`, `interrupt-recovery` | 5 | 5 | 11 | A line still arriving; the two pages differ only in the prompt, the tools and the two arguments |
+| `interrupt-recovered`, `interrupt-recovery` | 5 | 7 | 11 | A line still arriving; the two pages differ only in the prompt, the tools and the two arguments |
 | `p5-ctrlo-*`, `provider-ctrlo` | | | | Menus, `/fork`, and characters that a terminal draws wider |
 
 The [ledger](../../../../scripts/fxcap/parity-ledger.toml) has no cause left that excuses a line of this page, and
-`test_no_cause_excuses_a_line_of_the_transcript_page` holds it to that. Seven causes that excused whole pages or their
-edges are gone. What is left is named row by row.
+`test_no_cause_excuses_a_line_of_the_transcript_page` holds it to that. Eight causes that excused whole pages or their
+edges are gone. What is left is named row by row, but for the edges of the 11 scenarios with a command on the page.
+
+That uncovered rows no cause names, none of them a line of this page: the words of an approval (`fulltranscript`,
+`resume-tools`, `p5-transcript-diffask`), and the `✗` that fx puts on a failed call after a resume
+(`p5-question-resume`).
 
 ## One pair
 
@@ -58,25 +65,25 @@ edges are gone. What is left is named row by row.
 
 ```text
 ┃ run it
-  Dec 23 16:26:56
+  Dec 23 18:35:41
 
-  16:26:56 · Gateway error · retrying (try 2)
+  18:35:41 · Gateway error · retrying (try 2)
     gateway · model-a · server error
 
-  16:26:57 · model-a · 0.0 s · in 1,200 · out 40 · recovered on try 2
+  18:35:42 · model-a · 0.0 s · in 1,200 · out 40 · recovered on try 2
 
 ● Ran sleep 4
-    16:26:57
+    18:35:42
 
   after recovery.
-  16:27:02 · model-a · 0.1 s · in 1,200 · out 40
+  18:35:47 · model-a · 0.1 s · in 1,200 · out 40
 
-  Turn · 16:27:02 · 5s (↑2 ↓80)
+  Turn · 18:35:47 · 5s (↑2 ↓80)
 
   esc close · pgup/pgdn scroll
 ```
 
-xfx before had a header with a full date over every entry (`2026-12-23 07:34:28.120 UTC · Tool`), a rail beside a call's
+xfx before had a header with a full date over every entry (`2026-10-06 14:43:50.620 UTC · Tool`), a rail beside a call's
 detail, and no line for a request.
 
 ## Behaviour
@@ -112,6 +119,18 @@ masked where it is shown.
 - Half an answer that a retry replaced is taken off the page when the whole one begins, as it is off the document.
 - What a provider said of a failure is in `/trace`. The page has the kind of the failure, as in fx.
 - A tab that a wrap moves to the next row goes to that row's next stop, as in fx v0.0.21.
+
+## Checks
+
+Unit tests of the modules touched (2,311, and 325 again after the last change to them), and `gateway` 104,
+`permissions` 199, `tool_loop` 129, `sessions` 88, `session_compat` 9, `ledger_compat` 5. Of the terminal tests, the 52
+that a request, a question, a resume, a compaction, `/trace` or Ctrl+O names: one of them,
+`a_goal_left_at_its_question_keeps_the_question_the_draft_and_the_goal`, waits for a word that the row unit had
+replaced at this base, and the 1.0 line has corrected it since. The whole suite and the whole smoke did not run.
+
+An earlier form of this change wrote an answer's last line when its request settled, a moment before the turn was over,
+and three compaction tests that pass at the base then typed `/compact` too soon. A request's line now waits for the
+words the document has not been given yet (`a_requests_line_waits_for_the_words_the_presenter_holds_and_writes_none_of_them`).
 
 ## Not verified
 

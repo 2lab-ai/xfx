@@ -14797,7 +14797,9 @@ fn compact_replaces_the_older_turn_in_every_later_request_and_a_resume_keeps_it(
             "{word:?} on the full transcript: {full:?}"
         );
     }
-    assert_eq!(full.matches(COMPACTED).count(), 1, "{full:?}");
+    // The page has no marks before its lines, but the time.
+    let compacted = COMPACTED.trim_start_matches("\u{2713} ");
+    assert_eq!(full.matches(compacted).count(), 1, "{full:?}");
     session.type_bytes(&[0x0f]);
     session.wait_until("the band back on the primary plane", |text| {
         text.rfind(LEAVES_ALTERNATE)
