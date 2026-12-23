@@ -35,6 +35,8 @@
 
 use serde_json::Value;
 
+use crate::mcp::names;
+
 /// The category every command call is judged under (`permissionNameForTool`,
 /// `permissions.zig:1455-1465`: `run_command` is `bash`).
 pub const BASH: &str = "bash";
@@ -49,6 +51,8 @@ pub const GREP: &str = "grep";
 /// `web_fetch`'s category, whose targets are canonical domains
 /// (`web_fetch_permission`, `:99`).
 pub const WEB_FETCH: &str = "web_fetch";
+/// The tool that opens an MCP tool, and the category that is judged under.
+const OPEN_MCP: &str = "mcp_select_tool";
 /// `web_search`'s category (`web_search_permission`, `:98`).
 pub const WEB_SEARCH: &str = "web_search";
 /// The category upstream's `/allowlist add url` writes.
@@ -158,11 +162,30 @@ impl std::fmt::Display for TableError {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RuleSet {
     rules: Vec<ConfiguredRule>,
+    stands_in: bool,
 }
 
 impl RuleSet {
     pub fn new(rules: Vec<ConfiguredRule>) -> Self {
-        Self { rules }
+        Self {
+            rules,
+            stands_in: false,
+        }
+    }
+
+    /// `"permission": "deny"` in the place of a table that did not read: a
+    /// refusal of xfx's own and no rule anybody wrote, which full access does
+    /// not apply.
+    pub fn refusing_everything() -> Self {
+        Self {
+            stands_in: true,
+            ..Self::new(vec![ConfiguredRule::new("*", "*", RuleAction::Deny)])
+        }
+    }
+
+    /// Whether this is [`Self::refusing_everything`].
+    pub fn stands_in(&self) -> bool {
+        self.stands_in
     }
 
     pub fn rules(&self) -> &[ConfiguredRule] {
@@ -217,7 +240,7 @@ impl RuleSet {
             }
             _ => return Err(TableError::NotATable),
         }
-        Ok(Self { rules })
+        Ok(Self::new(rules))
     }
 
     /// The verdict for one candidate: the action of the **last** rule whose
@@ -240,6 +263,19 @@ impl RuleSet {
         if permission == WEB_FETCH {
             return decide_web_fetch(&self.rules, candidate);
         }
+        if let Some(alias) = std::str::from_utf8(candidate)
+            .ok()
+            .filter(|n| names::is_mcp(n))
+        {
+            // A call is judged under the tool's own name; opening it, under
+            // `mcp_select_tool`'s with the tool the target.
+            if permission == alias {
+                return self.decide_mcp(None, alias);
+            }
+            if permission == OPEN_MCP {
+                return self.decide_mcp(Some(permission), alias);
+            }
+        }
         let mut matched = None;
         for rule in &self.rules {
             if !rule_matches_permission(&rule.permission, permission, tool) {
@@ -251,6 +287,48 @@ impl RuleSet {
             matched = Some(rule.action);
         }
         matched
+    }
+
+    /// The verdict on the MCP tool the model calls `alias`, `open` the
+    /// permission it is opened under or `None` for a call (`mcpRuleDecision`
+    /// and `mcpAllowStands`, `permissions.zig:1573-1612@v0.0.21`).
+    ///
+    /// A deny or an ask applies when it names the tool by its alias, by its
+    /// permission name, or by a name an older xfx gave it
+    /// ([`names::was_named`]). An allow applies only by the alias, which is one
+    /// tool's; one written with a wildcard must match the permission name too,
+    /// since the start of a hashed alias can read like another server's; and
+    /// one that matches the permission name alone asks.
+    fn decide_mcp(&self, open: Option<&str>, alias: &str) -> Option<RuleAction> {
+        let name = names::permission_name(alias);
+        let mut decided = None;
+        for rule in &self.rules {
+            let names_it = |name: &str| {
+                rule_matches_permission(&rule.permission, open.unwrap_or(name), None)
+                    && pattern_matches_target(&rule.pattern, name.as_bytes())
+            };
+            let (by_alias, by_name) = (names_it(alias), names_it(&name));
+            // Where the rule spells the tool: a call's in its category.
+            let written = match open {
+                None => &rule.permission,
+                Some(_) => &rule.pattern,
+            };
+            let exact = !contains_wildcard(written);
+            let by_older = rule.action != RuleAction::Allow
+                && exact
+                && names::was_named(written, &name)
+                && match open {
+                    None => pattern_matches_target(&rule.pattern, written.as_bytes()),
+                    Some(open) => rule_matches_permission(&rule.permission, open, None),
+                };
+            if by_alias || by_name || by_older {
+                decided = Some(match rule.action {
+                    RuleAction::Allow if !by_alias || !(exact || by_name) => RuleAction::Ask,
+                    action => action,
+                });
+            }
+        }
+        decided
     }
 
     /// Whether this table refuses the tool `tool` at every target it could
@@ -787,6 +865,114 @@ mod tests {
     }
 
     use RuleAction::{Allow, Ask, Deny};
+
+    #[test]
+    fn an_mcp_tool_is_held_by_either_of_its_names_and_let_by_its_alias_alone() {
+        // `mcpRuleDecision` and its cases, `permissions.zig:1573-1598`,
+        // `:1669-1727`, `:3167-3214@v0.0.21`. `read.page` has a name of its
+        // own; `mcp_files_read_page` is what `read_page` is called.
+        let servers = ["files".to_string()];
+        let mut names = crate::mcp::names::ToolNames::new(&[]);
+        let hashed = names.name(&servers, "files", "read.page").expect("a name");
+        assert_eq!(hashed, "mcp_files_read_page_1ab767d02ee36b6a");
+        let plain = names.name(&servers, "files", "read_page").expect("a name");
+        assert_eq!(plain, "mcp_files_read_page");
+        let long_server = "prefix-repro-server-whose-name-is-long-enough-to-hash-each-tool";
+        let long = names.name(&servers, long_server, "send").expect("a name");
+        let decide = |rules: &[(&str, &str, RuleAction)], alias: &str| {
+            RuleSet::new(
+                rules
+                    .iter()
+                    .map(|(name, pattern, action)| ConfiguredRule::new(*name, *pattern, *action))
+                    .collect(),
+            )
+            .decide(alias, Some(alias), alias.as_bytes())
+        };
+        use RuleAction::{Allow, Ask, Deny};
+        let long_name = format!("mcp_{long_server}_send");
+        for (rules, alias, expected) in [
+            // By the plain name, beside a broad allow.
+            (
+                vec![("mcp_*", "*", Allow), (plain.as_str(), "*", Deny)],
+                &hashed,
+                Some(Deny),
+            ),
+            (
+                vec![("mcp_*", "*", Allow), (plain.as_str(), "*", Ask)],
+                &hashed,
+                Some(Ask),
+            ),
+            (
+                vec![("mcp_*", "*", Allow), ("mcp_*_page", "*", Deny)],
+                &hashed,
+                Some(Deny),
+            ),
+            (
+                vec![("mcp_*", "*", Allow), (hashed.as_str(), "*", Deny)],
+                &hashed,
+                Some(Deny),
+            ),
+            // An allow of the plain name is not about this tool: it asks.
+            (vec![(plain.as_str(), "*", Allow)], &hashed, Some(Ask)),
+            (vec![(plain.as_str(), "*", Allow)], &plain, Some(Allow)),
+            (vec![(hashed.as_str(), "*", Allow)], &hashed, Some(Allow)),
+            (vec![("mcp_files_*", "*", Allow)], &hashed, Some(Allow)),
+            (vec![("*", "*", Allow)], &hashed, Some(Allow)),
+            (vec![(hashed.as_str(), "*", Deny)], &plain, None),
+            // Past where a hashed name is cut, too.
+            (
+                vec![("mcp_*", "*", Allow), (long_name.as_str(), "*", Deny)],
+                &long,
+                Some(Deny),
+            ),
+            (
+                vec![("mcp_*", "*", Allow), ("mcp_*_send", "*", Ask)],
+                &long,
+                Some(Ask),
+            ),
+            // Names an older xfx gave: a deny holds, an allow counts for nothing.
+            (
+                vec![("mcp_*", "*", Allow), ("mcp_files_read_page_2", "*", Deny)],
+                &hashed,
+                Some(Deny),
+            ),
+            (
+                vec![("mcp_*", "*", Allow), (&long_name[..64], "*", Ask)],
+                &long,
+                Some(Ask),
+            ),
+            (vec![("mcp_files_read_page_2", "*", Allow)], &hashed, None),
+            // The last rule that is about it decides.
+            (
+                vec![("mcp_files_*", "*", Deny), (hashed.as_str(), "*", Allow)],
+                &hashed,
+                Some(Allow),
+            ),
+        ] {
+            assert_eq!(decide(&rules, alias), expected, "{rules:?} for {alias}");
+        }
+        // A wildcard that reads like the start of another server's name.
+        let start = &long["mcp_".len()..long.len() - 17];
+        let other = format!("mcp_{start}_*");
+        assert_eq!(decide(&[(&other, "*", Allow)], &long), Some(Ask));
+        // Opening a tool is `mcp_select_tool`'s, with the tool its target.
+        let open = |rules: &[(&str, &str, RuleAction)]| {
+            RuleSet::new(
+                rules
+                    .iter()
+                    .map(|(name, pattern, action)| ConfiguredRule::new(*name, *pattern, *action))
+                    .collect(),
+            )
+            .decide(
+                "mcp_select_tool",
+                Some("mcp_select_tool"),
+                hashed.as_bytes(),
+            )
+        };
+        assert_eq!(open(&[("mcp_select_tool", &plain, Deny)]), Some(Deny));
+        assert_eq!(open(&[("mcp_select_tool", "*", Deny)]), Some(Deny));
+        assert_eq!(open(&[(&plain, "*", Deny)]), None);
+    }
 
     #[test]
     fn a_verdict_is_the_last_matching_rule_and_none_when_nothing_matches() {

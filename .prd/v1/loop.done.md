@@ -43,3 +43,26 @@ First units of the slice that #129 carries. Each was reviewed on its own branch 
 ### Round section
 
 These three close the slice that #129 carries. The hosted result at its head is recorded with V1-MERGE.
+
+## R5 — closed units, second slice
+
+### Closed rows
+
+| ID | Status | Scope | Verification Evidence | Last Measured |
+|---|---|---|---|---|
+| V1-DRAFT | ✅ | [Draft contract](../08-v1.md#draft-contract): unsent text over a crash, a quit and a session move | `44de8a102`, `6cfc302a9`, `c76c6052f`. Driven on the built binary: `kill -9`, hang-up, a second window, `/new`, `/resume`, a link, a wrong mode, bad JSON, a pipe. A disk that never answers held no key: median 2.4 ms, longest 20 ms. Two security reviews. One found that text was lost when the new session's folder could not be opened, which is fixed. Its later point about a text saved twice did not reproduce, and the test that shows it stays. | 2026-12-23 |
+| V1-PROMPT | ✅ | [Base instructions](../08-v1.md#base-instructions) and a context block, the user's own `~/.xfx/AGENTS.md` | `0368bced8` and the order fix after review. On the wire, a branch switched in the middle of a turn changed one line and left the 3,428 bytes before it as they were, also after a resume. Compared on two live models with one run per cell, which is weak evidence: both used the macOS form of `sed`, one answered branch and date without a command, and one model announced a commit and push that only a project file asked for without the text, and not with it. About 610 tokens per request. Not taken from the review: a check of access lists, because `settings.json` is trusted on the same terms and only the owner can add one. | 2026-12-23 |
+| V1-NOTICE | ✅ | Notices of v0.0.21, a changed setting at the right of the status line | [Receipt](receipts/notice/README.md): 47 of 265 pairs before, 96 after, none lost. Smoke 1,183 checks, 0 failures. Not taken from the review: a lasting notice for full access, because the status line names the mode at all times and cannot hide it. | 2026-12-23 |
+| V1-REPIN | ✅ | fx v0.0.21 as the reference | [Receipt](receipts/repin-v0.0.21/README.md). Full sweep at `8b6292874`: 700 of 2,536 pairs, 27.6%, no scenario failed or timed out ([run](https://github.com/2lab-ai/xfx/actions/runs/51111453561)). This is the floor of 1.0. | 2026-12-23 |
+| V1-RETRY | ✅ | [Retry contract](../08-v1.md#retry-contract) | [Receipt](receipts/retry/README.md): `retry-resend` 9 of 9 pairs where it was 0. A stop reaches a request before its first header, which it did not. Review: that finding fixed, the half answer kept with typed words is fx's own rule and is in the contract now, an empty answer went to V1-ISSUES. | 2026-12-23 |
+| V1-GUARD | ✅ | File tools outside the workspace in full access, control files ask in every mode, more secret forms | `1c1baf4d3` to `24ba960f7`, 183 permission tests. Two security reviews. Not taken: a race by a program that already runs as the same user, which could read the file itself, and an MCP server's own writes, which the README says are not covered. A reported leak of keys cut short with three dots did not reproduce, and the test that shows it stays. | 2026-12-23 |
+| V1-LONGCMD | ✅ | A command outlasts its call; wait, stop and quit leave no process behind | `a_command_ends_with_xfx_even_when_none_of_xfxs_code_runs`: close, stop and `kill -9` of xfx end every process of the command, also one that stopped its own group. Driven with two background `xfx ask` and a grandchild. Words sent during a wait reach the model after one second. Two security reviews: the reported deadlock at 16 commands and the stopped group did not reproduce, and tests hold both. Left: a process that moved to its own session, or a command that kills its guard. | 2026-12-23 |
+| V1-MCP | ✅ | Servers that fail say so; stable names; outside edits; left-out reasons | `1ce3e751b`. A deny holds under any name a tool had. The `/mcp` menu matches fx row for row but for the marker's phase and `/trust`. `Mcp-Param-*` headers for a 2026-07-28 server. Two security reviews without a must-fix. Not taken: a `${VAR}` in a project server is shown by name when it is approved, and an "always" stays when the person changes their own server. | 2026-12-23 |
+
+### Round section
+
+First units of the slice after #129.
+
+#129 reached `main` as `ad5840111`. Hosted CI passed on all four targets at `8b6292874`
+([run](https://github.com/2lab-ai/xfx/actions/runs/51111453615)), the preview of that commit was published
+([run](https://github.com/2lab-ai/xfx/actions/runs/51111453816)), installed from Homebrew and driven on a live model.

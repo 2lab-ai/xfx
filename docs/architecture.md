@@ -65,15 +65,18 @@ which is why the whole suite runs with no credential and no network.
 4. **Open the session.** Unless `--no-save`, `session::SessionStore` creates or
    resumes a session and takes an exclusive advisory lock on its log. A resume
    that names a session that does not exist fails before a token is spent.
-5. **Read project context.** `workspace::ProjectContext::discover` reads bounded
-   `AGENTS.md` files from the filesystem root down to the workspace. It is
+5. **Read the instructions.** `workspace::ProjectContext::discover` reads the
+   user's own `~/.xfx/AGENTS.md`, then bounded `AGENTS.md` files from the
+   filesystem root down to the workspace. It is
    rediscovered every turn, never restored from a session, so editing the file
    takes effect on the next prompt.
 6. **Build the turn.** `agent::TurnRequest` carries the model, the prompt, the
-   restored history, the step and attempt bounds, a cancellation token, and the
+   restored history, the step bound and how long a failed request may be sent
+   again, a cancellation token, and the
    tool context. A turn owns its limits rather than reading global state.
-7. **Step.** For each step the machine builds a `CompletionRequest` -- stable
-   context, refreshed overlays, durable history, the current user message, then
+7. **Step.** For each step the machine builds a `CompletionRequest` -- xfx's own
+   text, stable context, the context block as of now (`agent::instructions`),
+   refreshed overlays, durable history, the current user message, then
    this turn's own assistant and tool suffix -- and hands it to the provider.
 8. **Stream.** `gateway::GatewayProvider` POSTs with bearer auth over rustls and
    decodes the SSE body with a bounded reader. `text-delta` fragments reach the
@@ -214,10 +217,11 @@ The shell is the same pipeline with a loop around it.
 - **No sandbox.** xfx reports `sandbox=none` because it does not confine
   commands. `ask` and `auto` bound what xfx agrees to start, which is a policy
   boundary and not confinement.
-- **No blind retry.** The transport performs exactly one attempt per call and
-  reports whether a failed attempt provably delivered nothing. The turn owns the
-  retry decision, because only the turn knows whether an answer already reached
-  the user.
+- **No hidden retry.** The transport performs exactly one attempt per call and
+  says what went wrong with it (`ProviderError::trouble`). The turn decides
+  whether the request goes again and tells whoever shows it. One that does goes
+  whole: nothing of a cut answer is recorded, and a tool call runs only from a
+  step the provider completed.
 - **No ambient TLS.** rustls, pinned in `Cargo.lock`, never a system OpenSSL.
 
 ## Testing model

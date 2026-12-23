@@ -19,9 +19,9 @@ pub mod path;
 
 pub use context::{
     ContextLimits, ContextOmission, ContextScopeKind, ContextSection, OmissionReason,
-    ProjectContext, CONTEXT_FILE_NAME, CONTEXT_GUIDANCE,
+    ProjectContext, CONTEXT_FILE_NAME, CONTEXT_GUIDANCE, PROJECT_NOTE,
 };
 pub use path::{
-    fold_case, is_ignored_directory, is_protected_write_directory, AccessScope, PathError,
-    ResolvedPath, IGNORED_DIRECTORY_NAMES, PROTECTED_WRITE_DIRECTORY_NAMES,
+    fold_case, is_ignored_directory, is_protected_write_directory, AccessScope, PathError, Reach,
+    ResolvedPath, IGNORED_DIRECTORY_NAMES, OUTSIDE_HELP, PROTECTED_WRITE_DIRECTORY_NAMES,
 };

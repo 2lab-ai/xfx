@@ -153,15 +153,15 @@ impl PermissionTables {
     /// What a launch in `mode` says while a table did not read: one line, safe
     /// for a terminal.
     ///
-    /// Full access consults no table at all (`PermissionSession::evaluate_with`
-    /// returns before the rules), so there the line says the table is not
-    /// applied rather than that anything is refused -- and that every other
+    /// Full access keeps only a deny somebody wrote (`PermissionSession::
+    /// evaluate_with`), which this is not, so there the line says it goes on
+    /// without the table rather than that anything is refused -- and that every other
     /// mode, the one a Shift-Tab or `/permissions` moves to included, refuses
     /// every tool.
     pub fn refusal(&self, mode: PermissionMode) -> Option<String> {
         self.unreadable.as_ref().map(|reason| {
             let head = if mode == PermissionMode::Yolo {
-                "full access consults no table, so it is not applied; every other mode refuses every tool"
+                "full access goes on without it; every other mode refuses every tool"
             } else {
                 "every tool is refused"
             };
@@ -180,10 +180,9 @@ impl PermissionTables {
 
 /// `"permission": "deny"`: one rule refusing every tool at every target.
 fn refuse_every_tool() -> &'static crate::permission::rules::RuleSet {
-    use crate::permission::rules::{ConfiguredRule, RuleAction, RuleSet};
-    static TABLE: std::sync::LazyLock<RuleSet> = std::sync::LazyLock::new(|| {
-        RuleSet::new(vec![ConfiguredRule::new("*", "*", RuleAction::Deny)])
-    });
+    use crate::permission::rules::RuleSet;
+    static TABLE: std::sync::LazyLock<RuleSet> =
+        std::sync::LazyLock::new(RuleSet::refusing_everything);
     &TABLE
 }
 
@@ -4488,12 +4487,12 @@ mod tests {
                 Some(format!("every tool is refused: {reason}"))
             );
         }
-        // Full access consults no table, so nothing is refused there; the
+        // Full access goes on without the table, so nothing is refused; the
         // line says so rather than claim a refusal that does not happen.
         assert_eq!(
             broken.permission.refusal(PermissionMode::Yolo),
             Some(format!(
-                "full access consults no table, so it is not applied; every other mode refuses every tool: {reason}"
+                "full access goes on without it; every other mode refuses every tool: {reason}"
             ))
         );
         assert_eq!(
@@ -4540,9 +4539,11 @@ mod tests {
     #[test]
     fn the_table_a_launch_refuses_with_is_the_one_permission_deny_means() {
         assert_eq!(
-            Ok(refuse_every_tool().clone()),
+            Ok(refuse_every_tool().rules().to_vec()),
             crate::permission::rules::RuleSet::parse(&serde_json::json!("deny"))
+                .map(|table| table.rules().to_vec())
         );
+        assert!(refuse_every_tool().stands_in());
     }
 
     #[test]

@@ -10,7 +10,7 @@ fn words(line: &str) -> Vec<String> {
 }
 
 /// What `/mcp <line>` said: each notice, `!` before a warning and `*` before
-/// a neutral one, as the transcript marks them.
+/// a neutral one.
 fn said(runtime: &Arc<McpRuntime>, line: &str) -> Vec<String> {
     handle(runtime, line);
     runtime
@@ -208,28 +208,37 @@ fn every_mistake_is_fxs_sentence() {
         ),
         (
             "add --transport http web http://127.0.0.1:9/web",
-            "/mcp add has no --transport flag.",
+            "/mcp add: unknown flag --transport",
         ),
         (
+            "remove --project --global x",
+            "Use --project or --global, not both.",
+        ),
+        // `--profile`, the older name of `--global`, is still taken.
+        (
             "remove --project --profile x",
-            "Use --project or --profile, not both.",
+            "Use --project or --global, not both.",
+        ),
+        (
+            "add --global --project web https://w.test/mcp",
+            "Use --project or --global, not both.",
         ),
         (
             "approve --all x",
             "/mcp approve takes a NAME or --all, not both.",
         ),
-        ("logout --json x", "/mcp logout has no --json flag."),
+        ("logout --json x", "/mcp logout: unknown flag --json"),
         ("show x -- y", "/mcp show takes no command after --."),
-        ("list --json", "/mcp list has no --json flag."),
+        ("list --json", "/mcp list: unknown flag --json"),
         ("list fixture", "/mcp list takes no server name."),
         ("approve", "/mcp approve needs one server NAME."),
         ("reject", "/mcp reject needs one server NAME."),
-        ("reject --all", "/mcp reject has no --all flag."),
+        ("reject --all", "/mcp reject: unknown flag --all"),
         ("login", "/mcp login needs one server NAME."),
-        ("login --open x", "/mcp login has no --open flag."),
+        ("login --open x", "/mcp login: unknown flag --open"),
         ("logout", "/mcp logout needs one server NAME."),
         ("remove", "/mcp remove needs one server NAME."),
-        ("remove --all x", "/mcp remove has no --all flag."),
+        ("remove --all x", "/mcp remove: unknown flag --all"),
     ] {
         assert_eq!(usage_of(line), message, "{line}");
     }
@@ -237,7 +246,7 @@ fn every_mistake_is_fxs_sentence() {
     assert_eq!(usage_of("'\u{1b}[2J'"), "'\\x1b[2J' isn't a /mcp command.");
     assert_eq!(
         usage_of("show --\u{202e}x"),
-        "/mcp show has no --\\u{202e}x flag."
+        "/mcp show: unknown flag --\\u{202e}x"
     );
 }
 
@@ -261,7 +270,7 @@ fn every_verb_fx_v1_had_says_where_it_went() {
         ),
         (
             "reload",
-            "/mcp reload is gone: xfx reloads after add, remove, approve, and reject.",
+            "/mcp reload is gone: xfx loads MCP config changes at your next prompt or /mcp command.",
         ),
         (
             "resource list x",
@@ -343,7 +352,7 @@ fn every_verb_reads_its_flags_before_the_dash_and_its_command_after_it() {
         })
     );
     assert_eq!(
-        parse(&words("remove --profile x")),
+        parse(&words("remove --global x")),
         Parsed::Command(Command::Remove {
             name: "x".into(),
             file: Some(File::Profile)
@@ -389,7 +398,7 @@ fn the_overview_and_each_usage_are_fxs_rows() {
     assert_eq!(
         usage(None),
         "usage: /mcp COMMAND\n\n\
-         \x20 list                        configured servers; never connects\n\
+         \x20 list                        configured servers; starts none\n\
          \x20 show NAME                   connect to NAME: status, version, tools\n\
          \x20 add NAME URL                add an HTTP server\n\
          \x20 add NAME -- CMD [ARGS...]   add a stdio server\n\
@@ -403,15 +412,16 @@ fn the_overview_and_each_usage_are_fxs_rows() {
     );
     assert_eq!(
         usage(Some(Verb::Add)),
-        "usage: /mcp add [--project] [--header K=V]... NAME URL\n\
-         \x20      /mcp add [--project] [--env K=V]... NAME -- COMMAND [ARGS...]\n\
-         \x20      /mcp add [--project] slack\n\
-         \x20 --project  write ./.mcp.json instead of ~/.xfx/mcp.json\n"
+        "usage: /mcp add [--global | --project] [--header K=V]... NAME URL\n\
+         \x20      /mcp add [--global | --project] [--env K=V]... NAME -- COMMAND [ARGS...]\n\
+         \x20      /mcp add [--global | --project] slack\n\
+         \x20 --global    write ~/.xfx/mcp.json, the default\n\
+         \x20 --project   write ./.mcp.json\n"
     );
     for (verb, text) in [
         (Verb::List, "usage: /mcp list\n"),
         (Verb::Show, "usage: /mcp show NAME\n"),
-        (Verb::Remove, "usage: /mcp remove [--project | --profile] NAME\n"),
+        (Verb::Remove, "usage: /mcp remove [--global | --project] NAME\n"),
         (
             Verb::Login,
             "usage: /mcp login [--no-browser] NAME\n  --no-browser  print the address instead of opening it\n",
@@ -548,14 +558,14 @@ fn add_and_remove_write_through_the_config_writer_and_say_fxs_sentences() {
     );
     assert_eq!(
         said(&runtime, "remove web2"),
-        ["! web2 is in both ~/.xfx/mcp.json and .mcp.json. Add --profile or --project."]
+        ["! web2 is in both ~/.xfx/mcp.json and .mcp.json. Add --global or --project."]
     );
     assert_eq!(
         said(&runtime, "remove --project web2"),
         ["* Removed web2 from .mcp.json."]
     );
     assert_eq!(
-        said(&runtime, "remove web2"),
+        said(&runtime, "remove --global web2"),
         ["* Removed web2 from ~/.xfx/mcp.json."]
     );
     assert!(runtime.server("web2").is_none());
@@ -1096,8 +1106,8 @@ fn a_reload_over_choices_that_stop_loading_retires_only_the_workspace_server() {
         )
     };
     let header = "* NAME  SOURCE           TRANSPORT  STATUS";
-    let p_row = "p     ~/.xfx/mcp.json  stdio      ready, 1 tool";
-    let s_row = "s     .mcp.json        stdio      ready, 1 tool";
+    let p_row = "p     ~/.xfx/mcp.json  stdio      ready \u{b7} 1 tool";
+    let s_row = "s     .mcp.json        stdio      ready \u{b7} 1 tool";
     let both = [format!("{header}\n{p_row}\n{s_row}")];
 
     // Approved: both run.
@@ -1312,7 +1322,7 @@ fn list_show_login_and_logout_over_a_stdio_a_remote_and_a_project_server() {
         said(&runtime, "list"),
         [
             "* NAME     SOURCE           TRANSPORT  STATUS\n\
-             fixture  ~/.xfx/mcp.json  stdio      ready, 1 tool\n\
+             fixture  ~/.xfx/mcp.json  stdio      ready \u{b7} 1 tool\n\
              remote   ~/.xfx/mcp.json  http       disabled\n\
              proj     .mcp.json        stdio      waiting for approval",
             note,
@@ -1322,7 +1332,7 @@ fn list_show_login_and_logout_over_a_stdio_a_remote_and_a_project_server() {
         said(&runtime, "show fixture"),
         [
             format!(
-                "* fixture\n  status     ready, 1 tool\n  version    2025-06-18\n  transport  stdio\n  command    /bin/sh {}\n  source     ~/.xfx/mcp.json\n  tools      1\n    echo  Echo text back through the test fixture",
+                "* fixture\n  status     ready \u{b7} 1 tool\n  version    2025-06-18\n  transport  stdio\n  command    /bin/sh {}\n  source     ~/.xfx/mcp.json\n  tools      1\n    echo  Echo text back through the test fixture",
                 fixture()
             ),
             note.to_string(),

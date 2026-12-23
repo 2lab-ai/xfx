@@ -16,21 +16,17 @@ wait 2
 until gone Full access
 type run it
 key Enter
-# The v0.0.20 retry ends where the command starts. The recovered attempt
-# moves to the model call in Ctrl+O (full_transcript_metadata.zig:118
-# @1da8221ca). xfx still shows its 1.5 s notice. Assert both observations.
-fx: until shown retrying in
-xfx: until shown recovered · attempt 2
+# The retry's row ends where the answer starts, on both. fx names the try that
+# got through on the model call in Ctrl+O (full_transcript_metadata.zig:118
+# @1da8221ca). xfx keeps the failure there and has no line per call (V1-CALLS).
+until shown retrying in
 until shown Running sleep 4
 snap rec-0.5
-xfx: expect rec-0.5 recovered · attempt 2
 expect rec-0.5 Running sleep 4
 wait 0.4
 snap rec-1.4
-xfx: expect rec-1.4 recovered · attempt 2
-fx: expect rec-1.4 Running sleep 4
-xfx: until gone recovered · attempt 2
-fx: wait 1.2
+expect rec-1.4 Running sleep 4
+wait 1.2
 snap rec-1.8
 wait 0.6
 snap rec-2.4

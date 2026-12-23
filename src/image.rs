@@ -45,7 +45,8 @@ use crate::permission::{RuleAction, RuleSet};
 /// The most bytes one attached image may hold (`max_image_bytes`,
 /// `image_attachments.zig:14`). llmux takes the same ceiling for a decoded
 /// image (`2lab-ai/llmux@4b3d4a4 src/provider/responses_request.rs:44`).
-pub const MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
+pub const MAX_IMAGE_BYTES: u64 = 20 * MIB;
+const MIB: u64 = 1024 * 1024;
 
 /// The topic every attachment notice is filed under
 /// (`image_commands.zig:42`, `:56`).
@@ -62,9 +63,23 @@ pub const NOT_FOUND: &str = "image file not found";
 /// (`image_commands.zig:36`).
 pub const UNSUPPORTED: &str = "unsupported image type";
 
-/// What a file over [`MAX_IMAGE_BYTES`] is told (`image_too_large_notice`,
-/// `image_attachments.zig:16`).
-pub const TOO_LARGE: &str = "image exceeds the 20 MiB limit";
+/// What a picture over [`MAX_IMAGE_BYTES`] is told: which one, its size when
+/// it is known, the limit and what to do (`writeTooLargeNotice`,
+/// `image_attachments.zig:384-405@1790ba8e6`). Upstream shrinks a PNG over the
+/// limit and says for one it cannot read that it could not; xfx makes no
+/// smaller copy, so every picture is told the limit it is over.
+fn too_large(which: &str, size: Option<u64>) -> String {
+    let limit = MAX_IMAGE_BYTES / MIB;
+    let size = size.map_or_else(String::new, |bytes| {
+        // In 128 bits: a sparse file's length can fill the 64.
+        let tenths = (u128::from(bytes) * 10 + u128::from(MIB / 2)) / u128::from(MIB);
+        format!("{}.{} MiB, ", tenths / 10, tenths % 10)
+    });
+    format!(
+        "{which} is {size}more than the {limit} MiB xfx reads, so xfx did not attach it. \
+         Attach a smaller copy."
+    )
+}
 
 /// What a composer at its byte budget answers an attachment with: neutral,
 /// because nothing failed -- there is no room (`writeInputFullNotice`,
@@ -220,12 +235,11 @@ impl Image {
     }
 
     /// The last component of [`Self::path`]: what a notice and `/images` call
-    /// it (`std.fs.path.basename`, `image_commands.zig:54`, `:76`).
+    /// it (`std.fs.path.basename`, `image_commands.zig:54`, `:76`), with every
+    /// character a terminal would obey spelled out (`:84,106@1790ba8e6`).
     pub fn name(&self) -> String {
-        self.path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| self.path.display().to_string())
+        let name = self.path.file_name().unwrap_or(self.path.as_os_str());
+        crate::mcp::terminal_safe(&name.to_string_lossy())
     }
 
     /// The file a session keeps its copy in, inside its `images/` directory:
@@ -299,7 +313,12 @@ pub fn digest(bytes: &[u8]) -> String {
 pub enum AttachError {
     NotFound,
     Unsupported,
-    TooLarge,
+    /// Over [`MAX_IMAGE_BYTES`]: the file's name, made safe to paint, and its
+    /// size -- unknown for one that grew past the limit while it was read.
+    TooLarge {
+        name: String,
+        size: Option<u64>,
+    },
     /// Anything else, by upstream's name for it -- `InvalidPath`,
     /// `PathOutsideWorkspace`, `NotRegularFile`, `AccessDenied` -- which is
     /// what its notice prints (`failed to attach image: {s}`,
@@ -319,9 +338,19 @@ impl AttachError {
         match self {
             Self::NotFound => "FileNotFound",
             Self::Unsupported => "UnsupportedImageType",
-            Self::TooLarge => "ImageTooLarge",
+            Self::TooLarge { .. } => "ImageTooLarge",
             Self::Other(name) => name,
             Self::Denied(_) => "PermissionRuleDenied",
+        }
+    }
+
+    /// What the user is told, for a picture that would have been number `id`:
+    /// one over the limit says its number too (`writeImageSubject`,
+    /// `image_attachments.zig:362-371@1790ba8e6`).
+    pub fn said(&self, id: u32) -> String {
+        match self {
+            Self::TooLarge { name, size } => too_large(&format!("Image #{id} ({name})"), *size),
+            other => other.to_string(),
         }
     }
 
@@ -338,7 +367,7 @@ impl fmt::Display for AttachError {
         match self {
             Self::NotFound => f.write_str(NOT_FOUND),
             Self::Unsupported => f.write_str(UNSUPPORTED),
-            Self::TooLarge => f.write_str(TOO_LARGE),
+            Self::TooLarge { name, size } => f.write_str(&too_large(name, *size)),
             Self::Other(name) => write!(f, "failed to attach image: {name}"),
             Self::Denied(path) => write!(
                 f,
@@ -520,12 +549,19 @@ fn read_admitted(
     path: &Path,
     admit: impl FnOnce(&File) -> Result<(), AttachError>,
 ) -> Result<(MediaType, Vec<u8>), AttachError> {
+    let too_large = |size| {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        AttachError::TooLarge {
+            name: crate::mcp::terminal_safe(&name),
+            size,
+        }
+    };
     let judge = |metadata: &std::fs::Metadata| {
         if !metadata.is_file() {
             return Err(AttachError::Other("NotRegularFile"));
         }
         if metadata.len() > MAX_IMAGE_BYTES {
-            return Err(AttachError::TooLarge);
+            return Err(too_large(Some(metadata.len())));
         }
         Ok(())
     };
@@ -540,7 +576,7 @@ fn read_admitted(
         .read_to_end(&mut bytes)
         .map_err(|err| AttachError::from_io(&err))?;
     if bytes.len() as u64 > MAX_IMAGE_BYTES {
-        return Err(AttachError::TooLarge);
+        return Err(too_large(None));
     }
     let media_type = MediaType::sniff(&bytes).ok_or(AttachError::Unsupported)?;
     Ok((media_type, bytes))
@@ -1921,7 +1957,39 @@ mod tests {
             .open(&huge)
             .and_then(|mut file| std::io::Write::write_all(&mut file, &SHOT_PNG[..8]))
             .expect("a signature");
-        assert_eq!(refused("huge.png"), "image exceeds the 20 MiB limit");
+        assert_eq!(
+            refused("huge.png"),
+            "huge.png is 20.0 MiB, more than the 20 MiB xfx reads, so xfx did not attach it. \
+             Attach a smaller copy."
+        );
+        // With the number it would have had, and without a size nobody knows.
+        assert_eq!(
+            AttachError::TooLarge {
+                name: "photo.jpg".into(),
+                size: Some(31 * MIB + MIB / 2),
+            }
+            .said(4),
+            "Image #4 (photo.jpg) is 31.5 MiB, more than the 20 MiB xfx reads, so xfx did not \
+             attach it. Attach a smaller copy."
+        );
+        assert_eq!(
+            AttachError::TooLarge {
+                name: "grew.png".into(),
+                size: None,
+            }
+            .said(2),
+            "Image #2 (grew.png) is more than the 20 MiB xfx reads, so xfx did not attach it. \
+             Attach a smaller copy."
+        );
+        let evil = tree.workspace.join("evil\u{1b}]0;x\u{7}.png");
+        std::fs::File::create(&evil)
+            .and_then(|file| file.set_len(80 * MIB))
+            .expect("sparse");
+        assert_eq!(
+            refused("evil\u{1b}]0;x\u{7}.png"),
+            "evil\\x1b]0;x\\x07.png is 80.0 MiB, more than the 20 MiB xfx reads, so xfx did not \
+             attach it. Attach a smaller copy."
+        );
         // And exactly at it, accepted.
         file.set_len(MAX_IMAGE_BYTES).expect("sparse");
         assert!(load(&tree.workspace, Some(&tree.home), "huge.png").is_ok());

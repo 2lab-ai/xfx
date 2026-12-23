@@ -896,6 +896,9 @@ mod tests {
             tool_count: tools,
             tools_held: tools.unwrap_or(0),
             listed: Default::default(),
+            dropped: Default::default(),
+            command_missing: false,
+            keeps_failing: false,
             failure: None,
             entry: None,
         }

@@ -510,6 +510,7 @@ fn status_text_reports_the_same_facts_as_status_json() {
         "history_turns",
         "session_permission_grants",
         "agent_step_limit",
+        "instruction_tokens",
     ] {
         let value = match &json[key] {
             Value::String(s) => s.clone(),
@@ -987,7 +988,7 @@ fn full_access_is_said_in_fxs_word_and_recorded_in_the_wire_word() {
         "[ok] startup: resolved model=",
         ", permission_mode=full access, agent_step_limit=",
         // xfx's own check, in the same word as the two lines beside it.
-        "[warn] permissions: mode=full access: no permission check runs at all",
+        "[warn] permissions: mode=full access: no permission check runs but the file tools' two: your deny rules",
     ] {
         assert!(doctor.stdout.contains(line), "{line:?}: {}", doctor.stdout);
     }

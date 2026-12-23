@@ -27,7 +27,7 @@ use crate::agent::{run_turn_with_skills, TurnRequest};
 use crate::app::{spawn_interrupt_thread, AppError, INTERRUPT_NOTICE};
 use crate::clipboard::{last_reply, Clipboard, COPIED, COPY_FAILED, NO_REPLY};
 use crate::config::{Environment, PermissionMode, RuntimeConfig, StatusLineItem};
-use crate::gateway::{CancelToken, Provider, DEFAULT_MAX_ATTEMPTS};
+use crate::gateway::{CancelToken, Provider, UNWATCHED_RETRIES};
 use crate::output::{
     safe_one_line, Event, EventSink, OutputFormat, SessionFacts, StatusSnapshot, TextSink,
     SANDBOX_LABEL,
@@ -1274,9 +1274,11 @@ pub(crate) fn status_snapshot(
     conversation: Option<&Conversation>,
 ) -> StatusSnapshot {
     let facts = conversation.map(Conversation::facts).unwrap_or_default();
-    let mut snapshot = StatusSnapshot::new(config, crate::build_info(), facts);
-    snapshot.model = model.to_string();
-    snapshot
+    let config = RuntimeConfig {
+        model: model.to_string(),
+        ..config.clone()
+    };
+    StatusSnapshot::new(&config, crate::build_info(), facts)
 }
 
 /// Creates the session this shell records into, and the authority its tools run
@@ -1889,7 +1891,7 @@ async fn one_turn(
 ) -> io::Result<()> {
     // Project instructions are read now rather than remembered, so editing
     // `AGENTS.md` in another window takes effect on the next prompt.
-    let context = ProjectContext::discover(conversation.tools.scope());
+    let context = ProjectContext::discover(conversation.tools.scope(), config.home());
     conversation
         .recorder
         .commit(SessionEvent::ProjectContextRecorded {
@@ -1943,7 +1945,7 @@ async fn one_turn(
         prompt,
         history: replay.messages,
         max_steps: config.max_agent_steps,
-        max_attempts: DEFAULT_MAX_ATTEMPTS,
+        resend_for: Some(UNWATCHED_RETRIES),
         cancel: conversation.tools.cancel().clone(),
         tools,
     };
@@ -1991,6 +1993,10 @@ async fn one_turn(
     }
     if carried {
         say_goal_stopped(conversation)?;
+    }
+    let left = conversation.tools.commands().left_running();
+    if let Some(said) = crate::tui::running_commands::left_behind(&left) {
+        writeln!(io::stdout(), "[still running] {said}")?;
     }
     Ok(())
 }

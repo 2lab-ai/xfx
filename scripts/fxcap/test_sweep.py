@@ -667,8 +667,12 @@ class Ledger(unittest.TestCase):
             ("p5-panels-sweep-a", "provider", "            google", "left out of 1.0 (.prd/09-v1-scope.md): sign-in"),
             ("interrupt-recovered", "rec-transcript", "  XXXXXXXX · model-a · <ms> · in 1,200 · out 40 · recovered on try 2 · no gen ID returned", "V1-RETRY"),
             ("settings-toggle", "usage", "✗ usage: /settings", "V1-SLASH"),
-            ("p5-mcp-verbs", "list", "  fixture  ~/.xfx/mcp.json  stdio      connecting", "V1-MCP"),
-            ("p5-mcp-verbs", "show-fixture", "auto · model-a      2 MCP need attention · /mcp", "V1-MCP"),
+            ("p5-mcp-verbs", "list", "  fixture  ~/.xfx/mcp.json  stdio      connecting",
+             "decided for 1.0 (docs/parity.md, MCP client runtime): servers start at launch"),
+            ("p5-mcp-verbs", "list", "» This repo contains .mcp.json – it's ignored until you trust this folder. Run /trust.",
+             "left out of 1.0 (.prd/09-v1-scope.md): `xfx mcp call`, `/trust`, `XFX_HOME` and sign-in"),
+            ("p5-mcp-menu-new", "list", "  remote                  • connecting            profile", "V1-MCP"),
+            ("p5-ctrlo-mcp-args", "open", "       ↓ 3 more", "V1-MENUS"),
             ("alias", "bare", "✗ command: Unknown command. Try /help.", "V1-SLASH"),
             ("help", "open", "  /fork           fork the session as it is, or before a prompt", "V1-SLASH"),
             ("theme", "down1", "  Some bold text and code.", "V1-THEME"),
@@ -685,8 +689,8 @@ class Ledger(unittest.TestCase):
             ("toolrows", "pending", "● Preparing to read a.txt, b.txt, missing.txt", "V1-ROWS"),
             ("toolgroup", "end", "● Edited files, ran commands, read files ✗", "V1-ROWS"),
             ("toolgroup", "end", "  2 files changed +3 -1 · ran 2 commands · <wall> (↑5 ↓160)", "V1-ROWS"),
-            ("undo", "undone", "» undo: nothing to undo", "V1-NOTICE"),
-            ("sound", "on", "ask · model-a                 sound: on", "V1-NOTICE"),
+            ("image", "images-empty", "auto · model-a                 no pending images",
+             "unowned (V1-NOTICE moved the changed settings; these answers are left)"),
             ("fulltranscript", "open", "  XXXXXXXX · model-a · <ms> · in 1,200 · out 40", "V1-CALLS"),
         ):
             with self.subTest(name=name, label=label, text=text):
@@ -1016,6 +1020,45 @@ class Capfile(unittest.TestCase):
         menu = self.YOLO + "until shown Full access\nwait 1\ntype /model\nkey Escape\nabsent Full access\nwait 9\nsnap a\n"
         self.assertEqual(self.raced(menu), snap_a)
 
+    def test_a_changed_setting_is_on_the_status_line_for_five_seconds(self):
+        # fx v0.0.21, and xfx since V1-NOTICE: 5 s, 8 s for full access.
+        both = [("fx", "snap a"), ("xfx", "snap a")]
+        for cap, want in (
+            ("type /fast\nkey Enter\nwait 1\nsnap a\n", []),
+            ("type /fast\nkey Enter\nwait 4.5\nsnap a\n", both),
+            ("type /fast\nkey Enter\nwait 8\nsnap a\n", []),
+            ("type /ultrafast on\nkey Enter\nwait 5\nsnap a\n", both),
+            ("type /ultrafast\nkey Enter\nwait 5\nsnap a\n", both),
+            ("type /sound off\nkey Enter\nwait 5\nsnap a\n", both),
+            ("type /statusline context\nkey Enter\nwait 5\nsnap a\n", both),
+            ("type /permissions AUTO\nkey Enter\nwait 5\nsnap a\n", both),
+            ("type /theme off\nkey Enter\nwait 5\nsnap a\n", both),
+            # Full access is a warning: eight seconds.
+            ("type /permissions full-access\nkey Enter\nwait 5\nsnap a\n", []),
+            ("type /permissions full-access\nkey Enter\nwait 8\nsnap a\n", both),
+            ("type /permissions yolo\nkey Enter\nwait 11\nsnap a\n", []),
+            # A newer note takes the older one's place, and its own time.
+            ("type /fast\nkey Enter\nwait 3\ntype /fast\nkey Enter\nwait 2\nsnap a\n", []),
+            ("type /permissions yolo\nkey Enter\nwait 6\ntype /sound\nkey Enter\nwait 2\nsnap a\n", []),
+            ("type /fast\nkey Enter\nwait 3\ntype /permissions yolo\nkey Enter\nwait 2\nsnap a\n", []),
+            # Seen gone, by its own words and no shorter ones.
+            ("type /fast\nkey Enter\nwait 1.5\nuntil gone fast: on\nwait 3\nsnap a\n", []),
+            ("type /fast\nkey Enter\nwait 1.5\nuntil gone fast\nwait 3\nsnap a\n", both),
+            ("type /fast\nkey Enter\nuntil gone fast: on\nwait 4.5\nsnap a\n", both),
+            # A key in a menu changes a setting too, but only the screen says so.
+            ("key Right\nwait 5\nsnap a\n", []),
+            ("key Right\nuntil shown sound: on\nwait 4.5\nsnap a\n", both),
+            # None of these answers there.
+            ("type /fast\nwait 5\nsnap a\n", []),
+            ("type /fast\nkey C-u\nkey Enter\nwait 5\nsnap a\n", []),
+            ("type is /fast on\nkey Enter\nwait 5\nsnap a\n", []),
+            ("type /statusline\nkey Enter\nwait 5\nsnap a\n", []),
+            ("type /permissions remember allow shell ls\nkey Enter\nwait 5\nsnap a\n", []),
+            ("keep\ntype /fast\nkey Enter\nrelaunch\nwait 5\nsnap a\n", []),
+        ):
+            with self.subTest(cap=cap):
+                self.assertEqual(self.raced(cap), want)
+
     def test_settle_is_an_allowance_for_a_key_only(self):
         # A row a key arms may not be drawn yet just after the key: an
         # `absent` that soon says nothing. The allowance is measured, and well
@@ -1023,7 +1066,7 @@ class Capfile(unittest.TestCase):
         # `absent` speaks for it (above).
         for timer in capfile.TIMERS:
             with self.subTest(timer=timer.name):
-                if timer.keys:
+                if timer.keys or timer.runs:
                     self.assertIsInstance(timer.settle, float)
                     self.assertLess(timer.settle, timer.seconds)
                 else:
@@ -1065,7 +1108,7 @@ class Capfile(unittest.TestCase):
             path, line = timer.xfx.rsplit(":", 1)
             with open(os.path.join(REPO, path), encoding="utf-8") as f:
                 self.assertIn("%g" % (timer.seconds * 1000), f.read().split("\n")[int(line) - 1], timer.xfx)
-            self.assertRegex(timer.fx, r"^src/\S+\.zig:\d+@481104fd$")
+            self.assertRegex(timer.fx, r"^src/\S+\.zig:\d+@(?:481104fd|1790ba8e6)$")
 
 
 HELP = """<banner>

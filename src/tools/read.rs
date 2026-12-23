@@ -28,13 +28,14 @@ use ignore::gitignore::Gitignore;
 use ignore::WalkBuilder;
 use serde_json::Value;
 
-use crate::workspace::{is_ignored_directory, PathError};
+use crate::workspace::path::{folded, is_own_process};
+use crate::workspace::{is_ignored_directory, PathError, OUTSIDE_HELP};
 
 use super::spec::{
     access_denied, clip, execution_failure, is_access_denied, nonblank, object, optional_bool,
-    optional_enum, optional_integer, optional_string, required_string, zig_error_name, Activity,
-    InputSchema, PermissionKind, Presentation, Property, PropertyKind, Syscall, ToolContext,
-    ToolInput, ToolLimits, ToolResult, ToolSpec,
+    optional_enum, optional_integer, optional_path, optional_string, required_string,
+    zig_error_name, Activity, InputSchema, PermissionKind, Presentation, Property, PropertyKind,
+    Syscall, ToolContext, ToolInput, ToolLimits, ToolResult, ToolSpec,
 };
 
 /// Appended to a line that was clipped by `read_file`
@@ -46,21 +47,19 @@ const LINE_TRUNCATED_SUFFIX: &str = "... (line truncated)";
 // ---------------------------------------------------------------------------
 //
 // These are xfx's own words, in upstream's shape: what the tool does, when to
-// use it, when not to. They describe what *this* build does -- there is no
-// mention of `~`, of external paths, or of a permission prompt, because xfx
-// reads the primary workspace and explicitly added directories and nothing
-// else.
+// use it, when not to. They describe what *this* build does: the workspace and
+// the added directories, and any path in full access.
 
-const LIST_FILES_DESCRIPTION: &str = "List the entries of one directory, one level deep, without reading file contents. Paths are relative to the workspace root, or absolute inside an authorized root; anything else is refused. Directories end in /, symlinks in @. Entries named .git, node_modules, dist, build, coverage, .next, zig-out, or .zig-cache are always omitted; everything else, including dotfiles, is listed. When to use: inspect a known folder, confirm a name, or choose the next path to read. When NOT to use: recursive discovery, content search, or a shell ls.";
+const LIST_FILES_DESCRIPTION: &str = "List the entries of one directory, one level deep, without reading file contents. Paths are relative to the workspace root, or absolute inside an authorized root; in full access, absolute, ~/ and ../ paths anywhere. Directories end in /, symlinks in @. Entries named .git, node_modules, dist, build, coverage, .next, zig-out, or .zig-cache are always omitted; everything else, including dotfiles, is listed. When to use: inspect a known folder, confirm a name, or choose the next path to read. When NOT to use: recursive discovery, content search, or a shell ls.";
 
-const GLOB_FILES_DESCRIPTION: &str = "Find file paths matching a glob pattern below one directory, with mode=count for an exact count without listing. Paths are relative to the workspace root, or absolute inside an authorized root. The search does not see everything: symlinks are not followed, build directories such as .git and node_modules are pruned, paths excluded by .gitignore are skipped, and hidden dot-paths are skipped unless the pattern itself names one (for example .github/**/*.yml). Results are sorted, and a capped or incomplete search says so on its own ... line. When to use: locate files by name, extension, or directory shape. When NOT to use: search file contents, read a file, or count non-file things.";
+const GLOB_FILES_DESCRIPTION: &str = "Find file paths matching a glob pattern below one directory, with mode=count for an exact count without listing. Paths are relative to the workspace root, or absolute inside an authorized root; in full access, absolute, ~/ and ../ paths anywhere. The search does not see everything: symlinks are not followed, build directories such as .git and node_modules are pruned, paths excluded by .gitignore are skipped, and hidden dot-paths are skipped unless the pattern itself names one (for example .github/**/*.yml). Results are sorted, and a capped or incomplete search says so on its own ... line. When to use: locate files by name, extension, or directory shape. When NOT to use: search file contents, read a file, or count non-file things.";
 
-const GREP_FILES_DESCRIPTION: &str = "Search text files for a literal substring, optionally narrowed by path and include glob, with modes for matching lines, files with matches, or counts, plus head_limit/offset paging and bounded context_lines. Paths are relative to the workspace root, or absolute inside an authorized root. Regular expressions are not supported: the pattern is matched literally. The search does not see every file: symlinks are not followed, build directories such as .git and node_modules are pruned, paths excluded by .gitignore are skipped, hidden dot-paths are skipped unless the include glob itself names one, and files that are not UTF-8 text or are above the size cap are not searched. Any file skipped for the last two reasons is counted on a ... skipped line, so no matches means no matches among the files actually searched. When to use: find an exact symbol, string, or usage site. When NOT to use: filename lookup, reading a known path, or regex search.";
+const GREP_FILES_DESCRIPTION: &str = "Search text files for a literal substring, optionally narrowed by path and include glob, with modes for matching lines, files with matches, or counts, plus head_limit/offset paging and bounded context_lines. Paths are relative to the workspace root, or absolute inside an authorized root; in full access, absolute, ~/ and ../ paths anywhere. Regular expressions are not supported: the pattern is matched literally. The search does not see every file: symlinks are not followed, build directories such as .git and node_modules are pruned, paths excluded by .gitignore are skipped, hidden dot-paths are skipped unless the include glob itself names one, and files that are not UTF-8 text or are above the size cap are not searched. Any file skipped for the last two reasons is counted on a ... skipped line, so no matches means no matches among the files actually searched. When to use: find an exact symbol, string, or usage site. When NOT to use: filename lookup, reading a known path, or regex search.";
 
-const READ_FILE_DESCRIPTION: &str = "Read one UTF-8 text file as bounded, line-numbered output, with an optional start_line/line_count range; image files (PNG, JPEG, GIF, WebP up to 3.9MB) attach to the result so you can see them. Paths are relative to the workspace root, or absolute inside an authorized root. Output states how many of the file's lines it showed, so a partial read is never mistaken for the whole file. When to use: inspect an exact known path, or view an image file. When NOT to use: list a directory, search many files, or read non-image binary data.";
+const READ_FILE_DESCRIPTION: &str = "Read one UTF-8 text file as bounded, line-numbered output, with an optional start_line/line_count range; image files (PNG, JPEG, GIF, WebP up to 3.9MB) attach to the result so you can see them. Paths are relative to the workspace root, or absolute inside an authorized root; in full access, absolute, ~/ and ../ paths anywhere. Output states how many of the file's lines it showed, so a partial read is never mistaken for the whole file. When to use: inspect an exact known path, or view an image file. When NOT to use: list a directory, search many files, or read non-image binary data.";
 
 const PATH_DESCRIPTION: &str =
-    "Path relative to the workspace root, or an absolute path inside an authorized root.";
+    "Path relative to the workspace root, or an absolute path inside an authorized root. In full access, any absolute, ~/ or ../ path.";
 
 // ---------------------------------------------------------------------------
 // specs
@@ -243,7 +242,7 @@ pub struct ListFilesInput {
 fn decode_list_files(input: &Value) -> Result<ToolInput, String> {
     let object = object("list_files", input)?;
     Ok(ToolInput::ListFiles(ListFilesInput {
-        path: optional_string("list_files", object, "path")?,
+        path: optional_path("list_files", object)?,
     }))
 }
 
@@ -268,12 +267,13 @@ fn list_files(input: &ToolInput, context: &ToolContext, said: &mut Option<String
         return ToolResult::failure(mismatched("list_files"));
     };
     let requested = input.path.as_deref().unwrap_or(".");
-    let resolved = match context.scope().resolve_existing(requested) {
+    let resolved = match context.scope().resolve(requested, context.reach()) {
         Ok(resolved) => resolved,
         Err(err) => return unresolved("list_files", requested, err),
     };
     let asked = Asked {
         tool: "list_files",
+        requested,
         argument: requested,
         binding,
     };
@@ -346,7 +346,7 @@ fn decode_glob_files(input: &Value) -> Result<ToolInput, String> {
     let object = object("glob_files", input)?;
     Ok(ToolInput::GlobFiles(GlobFilesInput {
         pattern: required_string("glob_files", object, "pattern")?,
-        path: optional_string("glob_files", object, "path")?,
+        path: optional_path("glob_files", object)?,
         count_only: optional_enum("glob_files", object, "mode", &["matches", "count"])?
             .is_some_and(|mode| mode == "count"),
     }))
@@ -379,10 +379,11 @@ fn glob_files(input: &ToolInput, context: &ToolContext, said: &mut Option<String
     };
     let asked = Asked {
         tool: "glob_files",
+        requested: input.path.as_deref().unwrap_or("."),
         argument: &input.pattern,
         binding,
     };
-    let root = match search_root(&asked, context, input.path.as_deref(), said) {
+    let root = match search_root(&asked, context, said) {
         Ok(SearchRoot::Directory(root)) => root,
         // Pointed at something that is not a directory, upstream matches
         // the pattern against its name and answers it or nothing
@@ -487,7 +488,7 @@ fn decode_grep_files(input: &Value) -> Result<ToolInput, String> {
     };
     Ok(ToolInput::GrepFiles(GrepFilesInput {
         pattern: required_string("grep_files", object, "pattern")?,
-        path: optional_string("grep_files", object, "path")?,
+        path: optional_path("grep_files", object)?,
         include: optional_string("grep_files", object, "include")?,
         case_insensitive: optional_bool("grep_files", object, "case_insensitive")?,
         mode,
@@ -538,12 +539,13 @@ fn grep_files(input: &ToolInput, context: &ToolContext, said: &mut Option<String
     };
     let asked = Asked {
         tool: "grep_files",
+        requested: input.path.as_deref().unwrap_or("."),
         argument: &input.pattern,
         binding,
     };
     let limits = context.limits();
     let (mut candidates, walk_notes, single): (Vec<(String, PathBuf)>, String, bool) =
-        match search_root(&asked, context, input.path.as_deref(), said) {
+        match search_root(&asked, context, said) {
             Ok(SearchRoot::Directory(root)) => {
                 let hidden = input.include.as_deref().is_some_and(wants_hidden);
                 let walk = walk_files(&root, limits, hidden);
@@ -974,7 +976,7 @@ fn read_file(input: &ToolInput, context: &ToolContext, said: &mut Option<String>
         return ToolResult::failure(mismatched("read_file"));
     };
     let limits = context.limits();
-    let resolved = match context.scope().resolve_existing(&input.path) {
+    let resolved = match context.scope().resolve(&input.path, context.reach()) {
         Ok(resolved) => resolved,
         Err(err @ PathError::NotFound { .. }) => {
             let said = unresolved("read_file", &input.path, err).output;
@@ -984,6 +986,7 @@ fn read_file(input: &ToolInput, context: &ToolContext, said: &mut Option<String>
     };
     let asked = Asked {
         tool: "read_file",
+        requested: &input.path,
         argument: &input.path,
         binding,
     };
@@ -1326,7 +1329,8 @@ fn walk_files(root: &Path, limits: &ToolLimits, hidden: bool) -> WalkResult {
         .sort_by_file_name(Ord::cmp)
         .filter_entry(|entry| {
             !entry.file_type().is_some_and(|kind| kind.is_dir())
-                || !is_ignored_directory(&entry.file_name().to_string_lossy())
+                || !(is_ignored_directory(&entry.file_name().to_string_lossy())
+                    || is_own_process(entry.path()))
         });
 
     let mut files = Vec::new();
@@ -1376,14 +1380,12 @@ enum SearchRoot {
 fn search_root(
     asked: &Asked<'_>,
     context: &ToolContext,
-    requested: Option<&str>,
     said: &mut Option<String>,
 ) -> Result<SearchRoot, ToolResult> {
-    let tool = asked.tool;
-    let requested = requested.unwrap_or(".");
+    let (tool, requested) = (asked.tool, asked.requested);
     let resolved = context
         .scope()
-        .resolve_existing(requested)
+        .resolve(requested, context.reach())
         .map_err(|err| unresolved(tool, requested, err))?;
     admitted(asked, context, resolved.absolute(), said)?;
     let absolute = resolved.absolute().to_path_buf();
@@ -1420,6 +1422,8 @@ fn search_root(
 /// A read call as policy is asked about it, before its path is resolved.
 struct Asked<'a> {
     tool: &'static str,
+    /// The path it names, as the model wrote it.
+    requested: &'a str,
     /// The call's label argument as the model wrote it: a path, or a
     /// search's pattern ([`crate::permission::ApprovalSubject::Call`]).
     argument: &'a str,
@@ -1432,14 +1436,21 @@ impl Asked<'_> {
     /// and for `/permissions remember` ([`prepare_read`]), so the two cannot
     /// key one read two ways.
     fn plan(&self, context: &ToolContext, canonical: &Path) -> crate::permission::ReadPlan {
-        crate::permission::ReadPlan::new(
+        use crate::permission::rules::rule_path;
+        let scope = context.scope();
+        let plan = crate::permission::ReadPlan::new(
             self.tool,
             canonical.to_path_buf(),
-            context.scope().display_path(canonical),
-            crate::permission::rules::rule_path(context.scope().primary(), canonical),
+            scope.display_path(canonical),
+            rule_path(scope.primary(), canonical),
             self.argument.to_string(),
             self.binding.clone(),
-        )
+        );
+        if scope.root_for(canonical).is_some() {
+            return plan;
+        }
+        let written = folded(&scope.anchored(self.requested.trim(), context.home()));
+        plan.outside(rule_path(scope.primary(), &written))
     }
 }
 
@@ -1473,10 +1484,11 @@ pub(crate) fn prepare_read(
     };
     let resolved = context
         .scope()
-        .resolve_existing(requested)
+        .resolve(requested, context.reach())
         .map_err(|err| unresolved(tool, requested, err).output)?;
     let asked = Asked {
         tool,
+        requested,
         argument,
         binding: binding(input),
     };
@@ -1684,7 +1696,8 @@ fn read_failure(target: &str, name: &str) -> ToolResult {
 /// one that does not with `permissionTargetResolutionFailureMessage`
 /// (`vercel-labs/fx@c1db9191 src/core/tooling/tool_admission.zig:2465-2495`) --
 /// `Path not found: <path>` for one that is absent (`:2471`), `Path is outside
-/// the workspace: <path>` for one past every root (`:2474`), and
+/// the workspace: <path>` for one past every root (`:2474`), with what opens
+/// it said after, and
 /// `Cannot resolve path "<path>": <why>` otherwise (`:2492-2493`, which names
 /// the error; this names it as the system did). The path is the argument as
 /// the model wrote it, spaces and all, as upstream's is
@@ -1695,7 +1708,9 @@ fn read_failure(target: &str, name: &str) -> ToolResult {
 fn unresolved(tool: &str, requested: &str, err: PathError) -> ToolResult {
     let said = match err {
         PathError::NotFound { .. } => format!("Path not found: {requested}"),
-        PathError::OutsideScope { .. } => format!("Path is outside the workspace: {requested}"),
+        PathError::OutsideScope { .. } => {
+            format!("Path is outside the workspace: {requested}. To open it, {OUTSIDE_HELP}")
+        }
         PathError::Unresolvable { detail, .. } => {
             format!("Cannot resolve path \"{requested}\": {detail}")
         }
@@ -1757,9 +1772,9 @@ const MAX_SIMILAR_BYTES: usize = 512;
 /// The files in the folder of `requested`, a path nothing is at, whose names
 /// are close to its own, closest first (`suggestPermittedSiblings`,
 /// `read_file_suggestions.zig:66-151`). `None` when they may not be named: the
-/// folder is outside every root, reached through a link or `..`, hidden,
-/// ignored or crowded, or a rule stands before listing it or before `tool` at
-/// `requested`.
+/// folder is outside every root -- in full access too, as upstream's --
+/// reached through a link or `..`, hidden, ignored or crowded, or a rule
+/// stands before listing it or before `tool` at `requested`.
 fn similar_files(
     tool: &'static str,
     requested: &str,
@@ -1788,6 +1803,7 @@ fn similar_files(
     let may = |tool: &'static str, target: &Path| {
         let asked = Asked {
             tool,
+            requested,
             argument: requested,
             binding: Vec::new(),
         };

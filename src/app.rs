@@ -13,7 +13,7 @@ use std::time::Duration;
 use crate::agent::{run_turn_with_skills, TurnRequest};
 use crate::cli::{Cli, Command};
 use crate::config::{ConfigError, Environment, PermissionMode, RuntimeConfig, SettingSource};
-use crate::gateway::{CancelToken, DEFAULT_MAX_ATTEMPTS};
+use crate::gateway::{CancelToken, UNWATCHED_RETRIES};
 use crate::output::{
     CheckStatus, DoctorCheck, DoctorSnapshot, Event, EventSink, JsonlSink, OutputFormat,
     SessionDetailSnapshot, SessionFacts, SessionsSnapshot, SetupSnapshot, StatusSnapshot, TextSink,
@@ -614,7 +614,7 @@ async fn run_ask(
     // Project instructions, read now rather than restored: they are a fact about
     // the working tree as it is, and a resumed session must not carry a stale
     // copy that outranks the file on disk.
-    let context = ProjectContext::discover(&scope);
+    let context = ProjectContext::discover(&scope, config.home());
     if let Some(recorder) = opened.recorder.as_mut() {
         recorder.commit(SessionEvent::ProjectContextRecorded {
             sources: context
@@ -705,7 +705,7 @@ async fn run_ask(
             SettingSource::CompiledDefault if carried => crate::goal::UNWATCHED_STEPS,
             _ => config.max_agent_steps,
         },
-        max_attempts: DEFAULT_MAX_ATTEMPTS,
+        resend_for: Some(UNWATCHED_RETRIES),
         cancel,
         // Cloned rather than moved: a context shares one permission ledger and
         // one set of read proofs with the turn, so the grants it accumulates are
@@ -764,6 +764,16 @@ async fn run_ask(
         // failed would be a lie in the other direction.
         warnings.extend(recorder.failure().map(|failure| format!("xfx: {failure}")));
     }
+
+    // What the answer left running ends with this process, which is not what
+    // its text may say.
+    warnings.extend(tools.commands().left_running().iter().map(|left| {
+        format!(
+            "xfx: still running after {}, ended with this run: {}",
+            crate::tui::running_commands::spoken(left.elapsed),
+            left.command
+        )
+    }));
 
     Ok((
         if finished {
@@ -848,22 +858,16 @@ impl EventSink for CopyErrorNamed<'_> {
         }
     }
 
-    fn retrying(
-        &mut self,
-        error: &crate::gateway::ProviderError,
-        attempt: u32,
-        limit: u32,
-        delay: std::time::Duration,
-    ) {
-        self.inner.retrying(error, attempt, limit, delay);
-    }
-
-    fn retry_started(&mut self, attempt: u32, limit: u32) {
-        self.inner.retry_started(attempt, limit);
-    }
-
-    fn recovered(&mut self, attempt: u32, limit: u32) {
-        self.inner.recovered(attempt, limit);
+    /// On the diagnostic stream in every mode, as upstream's `ask` says it
+    /// (`pushRouteRecoveryStatus`, `cli_ask.zig` at v0.0.21): the JSON stream is
+    /// what the turn produced, and a wait is not.
+    fn resending(&mut self, resend: &crate::output::Resend<'_>) {
+        if self.json {
+            let line = crate::output::resend_line(&resend.cause(), resend.delay, resend.attempt);
+            let _ = writeln!(io::stderr(), "[notice] {line}");
+        } else {
+            self.inner.resending(resend);
+        }
     }
 
     fn steered(&mut self, steers: &[crate::agent::Steer]) {
@@ -1343,7 +1347,9 @@ fn permissions_check(mode: PermissionMode) -> DoctorCheck {
             "permissions",
             CheckStatus::Warn,
             // xfx's own check (fx's doctor has none); its word is the lines' beside it.
-            format!("mode=full access: no permission check runs at all; sandbox={sandbox}"),
+            format!(
+                "mode=full access: no permission check runs but the file tools' two: your deny rules, and a question before a change to xfx's own settings, its MCP servers or your ~/.xfx/AGENTS.md; sandbox={sandbox}"
+            ),
         ),
     }
 }

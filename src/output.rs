@@ -200,6 +200,15 @@ pub struct StatusSnapshot {
     pub history_turns: u64,
     pub session_permission_grants: u64,
     pub agent_step_limit: u32,
+    /// How large the instructions ahead of the conversation are: xfx's own
+    /// text, the user's file, the project's files and the context block, by
+    /// the estimate compaction decides with
+    /// ([`crate::agent::instructions::measured`]). Not the skills, the MCP
+    /// servers or the tools.
+    pub instruction_tokens: usize,
+    /// Why the user's own `~/.xfx/AGENTS.md` is there and not among them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instructions_help: Option<String>,
     /// Whether the next turn asks for Ultra mode (`/ultrafast`), which the
     /// serving model may still not grant. Only the TUI's `/status` panel shows
     /// it (`Ultrafast`, `output_contracts.zig:773@481104fd`); the `status`
@@ -247,6 +256,7 @@ impl StatusSnapshot {
     /// Builds the snapshot from resolved configuration and build metadata.
     pub fn new(config: &RuntimeConfig, build: crate::BuildInfo, session: SessionFacts) -> Self {
         let auth = AuthSnapshot::for_config(config);
+        let (instruction_tokens, instructions_help) = crate::agent::instructions::measured(config);
         Self {
             kind: "status",
             model: config.model.clone(),
@@ -268,6 +278,8 @@ impl StatusSnapshot {
             history_turns: session.history_turns,
             session_permission_grants: session.permission_grants,
             agent_step_limit: config.max_agent_steps,
+            instruction_tokens,
+            instructions_help,
             ultrafast_requested: config.ultrafast_mode,
             session: None,
         }
@@ -286,7 +298,8 @@ impl StatusSnapshot {
     /// that is not the Gateway -- the llmux daemon, or a selection xfx could
     /// not read -- and no `Connected` row, which lists signed-in providers xfx
     /// has none of; a `Sandbox` row after `Permissions`, the confinement in
-    /// force being a safety fact; and no `Updates` row, xfx having no updater.
+    /// force being a safety fact; an `Instructions` row, how much xfx says
+    /// ahead of the conversation; and no `Updates` row, xfx having no updater.
     ///
     /// The values are not made terminal-safe here: the panel's rows are, at
     /// the door, whoever builds them (`crate::tui`'s `info_panel::Row`).
@@ -335,6 +348,11 @@ impl StatusSnapshot {
         rows.push(("Workspace", self.workspace.clone()));
         rows.push(("Turns", self.history_turns.to_string()));
         rows.push(("Session grants", self.session_permission_grants.to_string()));
+        let mut instructions = format!("~{} tokens", self.instruction_tokens);
+        if let Some(help) = &self.instructions_help {
+            instructions.push_str(&format!(" \u{b7} {help}"));
+        }
+        rows.push(("Instructions", instructions));
         rows.push((
             "Step limit",
             match self.agent_step_limit {
@@ -370,7 +388,7 @@ impl StatusSnapshot {
 
     /// The same facts in the same order, one bare `key=value` row each.
     ///
-    /// The body of the TUI's `* status:` notice, which is upstream's shape for
+    /// The body of the TUI's `» status:` notice, which is upstream's shape for
     /// the same report (`StatusSnapshot.renderInteractiveBody`,
     /// `vercel-labs/fx@c1db9191 src/core/output/output_contracts.zig:554-584`):
     /// the notice's glyph and topic say what `[status] ` says on a line of its
@@ -420,6 +438,10 @@ impl StatusSnapshot {
             &self.session_permission_grants.to_string(),
         );
         line("agent_step_limit", &self.agent_step_limit.to_string());
+        line("instruction_tokens", &self.instruction_tokens.to_string());
+        if let Some(help) = &self.instructions_help {
+            line("instructions_help", help);
+        }
         out
     }
 
@@ -1251,6 +1273,9 @@ fn render_json_document<T: Serialize>(value: &T) -> String {
 pub enum Event {
     /// A fragment of assistant text, in arrival order.
     AssistantDelta { text: String },
+    /// The answer was cut and starts over. `discarded` is what had arrived of
+    /// it, the last fragments before this event, and is no part of the answer.
+    AssistantRestarted { discarded: String },
     /// A tool call was admitted and is about to run.
     ToolStart {
         call_id: String,
@@ -1311,6 +1336,50 @@ pub enum Event {
 /// at v0.0.21).
 pub const CUT_SHORT: &str = "The response hit the provider's length limit and may be incomplete.";
 
+/// The answer that was cut is gone, and this one is another (upstream's words,
+/// `beginRecoveryAttempt`, `assistant_stream.zig` at v0.0.21).
+pub const RESTARTED: &str = "\u{21bb} Restarted the answer";
+
+/// A request that failed and will be sent again ([`EventSink::resending`]).
+#[derive(Debug)]
+pub struct Resend<'a> {
+    pub error: &'a crate::gateway::ProviderError,
+    /// Which send the wait is for, counted from 1.
+    pub attempt: u32,
+    pub delay: std::time::Duration,
+    /// The model, when it has refused the same way often enough, and never
+    /// answered, that waiting is not going to change it.
+    pub refused: Option<&'a str>,
+}
+
+/// The most of a provider's own words one line of a wait quotes.
+const CAUSE_BYTES: usize = 512;
+
+impl Resend<'_> {
+    /// What failed, in upstream's words for it (`causeName`,
+    /// `vercel-labs/fx@v0.0.21 src/core/recovery/recovery.zig`) with the
+    /// provider's own name in them -- or, for a model that is not going to
+    /// answer, the provider's words.
+    pub fn cause(&self) -> String {
+        let words = match self.refused {
+            Some(model) => format!("{model} refused: {}", self.error.words()),
+            None => self.error.trouble_name().to_string(),
+        };
+        safe_one_line(&words, CAUSE_BYTES)
+    }
+}
+
+/// `Gateway error \u{b7} retrying in 2s (try 3)`, the wait left out once it is
+/// over (`waitingStatus` and `retryingStatus`, in the same file).
+pub fn resend_line(cause: &str, wait: std::time::Duration, attempt: u32) -> String {
+    let seconds = wait.as_millis().div_ceil(1_000);
+    let wait = match seconds {
+        0 => String::new(),
+        seconds => format!(" in {seconds}s"),
+    };
+    format!("{cause} \u{b7} retrying{wait} (try {attempt})")
+}
+
 /// Where turn events go.
 ///
 /// The trait exists so the agent loop can be driven by a deterministic recorder
@@ -1320,39 +1389,16 @@ pub trait EventSink {
     /// the event now, because a stream that arrives after the turn is useless.
     fn emit(&mut self, event: &Event) -> io::Result<()>;
 
-    /// A model step's transport attempt failed in a way the turn will replay,
-    /// and the turn is about to wait `delay` before attempt `attempt + 1` of at
-    /// most `limit`.
+    /// A request failed in a way that can pass, and the turn is about to wait
+    /// before it sends it again.
     ///
     /// **A hook, not an [`Event`]**, and that is the whole of why it is a
     /// method with a body: the event set is a published wire (`xfx ask --json`
-    /// writes every one of them), and a retry the turn recovered from is not
-    /// part of what the turn produced. The full-screen session is the one
-    /// consumer that shows it -- as the row that counts down to the next
-    /// attempt (`crate::tui::retry`) -- and every other sink says nothing, as
-    /// they always have. What it reports changes nothing: the turn decided to
-    /// retry before it called this, and waits the same whatever this returns.
-    fn retrying(
-        &mut self,
-        error: &crate::gateway::ProviderError,
-        attempt: u32,
-        limit: u32,
-        delay: std::time::Duration,
-    ) {
-        let _ = (error, attempt, limit, delay);
-    }
-
-    /// Attempt `attempt` of at most `limit` is starting, after the wait
-    /// [`Self::retrying`] announced. A hook for the same reason, and with the
-    /// same promise: what it reports changes nothing.
-    fn retry_started(&mut self, attempt: u32, limit: u32) {
-        let _ = (attempt, limit);
-    }
-
-    /// Attempt `attempt` of at most `limit` got through after at least one
-    /// retry. A hook for the same reason, and with the same promise.
-    fn recovered(&mut self, attempt: u32, limit: u32) {
-        let _ = (attempt, limit);
+    /// writes every one of them), and a wait is not part of what the turn
+    /// produced. What it reports changes nothing: the turn has decided before
+    /// it calls this, and waits the same whatever this does.
+    fn resending(&mut self, resend: &Resend<'_>) {
+        let _ = resend;
     }
 
     /// The turn took these prompts the person sent into it while it ran
@@ -1677,6 +1723,13 @@ impl<W: Write, D: Write> EventSink for TextSink<W, D> {
                 "[you] {}",
                 safe_one_line(text, MAX_AMENDMENT_NOTICE)
             )),
+            // In the answer's own stream, where the half answer already is:
+            // whoever captured it reads where the whole one begins (upstream's
+            // raw output, `cli_ask.zig` at v0.0.21).
+            Event::AssistantRestarted { .. } => {
+                self.end_line()?;
+                writeln!(self.writer, "\n{RESTARTED}\n")
+            }
             // The final output is the concatenation of the deltas already
             // written, so repeating it would duplicate the answer. Upstream
             // likewise emits only a closing newline
@@ -1723,6 +1776,12 @@ impl<W: Write, D: Write> EventSink for TextSink<W, D> {
                 self.diagnostics.flush()
             }
         }
+    }
+
+    fn resending(&mut self, resend: &Resend<'_>) {
+        let line = resend_line(&resend.cause(), resend.delay, resend.attempt);
+        // Nothing waits on it: a diagnostic stream that has gone costs a line.
+        let _ = self.notice(&format!("[notice] {line}"));
     }
 }
 
@@ -1877,11 +1936,12 @@ mod tests {
     }
 
     #[test]
-    fn the_status_panel_rows_are_upstreams_in_its_order_with_xfxs_sandbox_and_no_updates() {
+    fn the_status_panel_rows_are_upstreams_in_its_order_with_xfxs_two_and_no_updates() {
         // `cap/panels/new/fx-p5-panels-status-40x120-open`: Session, Model,
         // Auth, Permissions, Workspace, Turns, Session grants, Step limit,
-        // Ultrafast, Updates, Build -- with xfx's Sandbox after Permissions
-        // and no Updates (`docs/parity.md`, `/status`).
+        // Ultrafast, Updates, Build -- with xfx's Sandbox after Permissions,
+        // its Instructions after Session grants, and no Updates
+        // (`docs/parity.md`, `/status`).
         let (_workspace, config) = keyed_config();
         let mut snapshot = StatusSnapshot::new(
             &config,
@@ -1894,6 +1954,7 @@ mod tests {
         snapshot.model = "fake/model-a".to_string();
         snapshot.workspace = "/w/work".to_string();
         snapshot.agent_step_limit = 0;
+        snapshot.instruction_tokens = 640;
         snapshot.build_channel = "stable".to_string();
         snapshot.build_revision = Some("481104fdbc24".to_string());
         snapshot.session = Some(ShellSession::Open {
@@ -1911,6 +1972,7 @@ mod tests {
                 "Workspace=/w/work",
                 "Turns=2",
                 "Session grants=1",
+                "Instructions=~640 tokens",
                 "Step limit=unlimited",
                 "Ultrafast=not requested",
                 "Build=stable \u{b7} 481104fdbc24",

@@ -49,7 +49,7 @@ use xfx::tools::{Registry, ToolContext, ToolLimits, ToolResult, ADVERTISED_TOOLS
 use xfx::workspace::{AccessScope, PathError, ProjectContext};
 
 use support::fake_gateway::{
-    content_only, finish, sse_body, text_delta, tool_call, FakeGateway, Reply,
+    content_only, conversation, finish, sse_body, text_delta, tool_call, FakeGateway, Reply,
 };
 
 /// A test secret that must never appear on stdout or stderr.
@@ -715,10 +715,17 @@ fn a_missing_file_outside_every_root_is_answered_with_no_name_and_one_in_an_adde
     let other = Tree::new();
     other.write("site_config.toml", "x\n");
     let missing = other.root().join("config.toml").display().to_string();
-    assert_eq!(
-        fails(&context(&tree), "read_file", json!({ "path": missing })),
-        format!("Path not found: {missing}")
-    );
+    // Outside, whether anything is there or not.
+    let there = other.root().join("site_config.toml").display().to_string();
+    for path in [&missing, &there] {
+        assert_eq!(
+            fails(&context(&tree), "read_file", json!({ "path": path })),
+            format!(
+                "Path is outside the workspace: {path}. To open it, {}",
+                xfx::workspace::OUTSIDE_HELP
+            )
+        );
+    }
     let added = context_with(&tree, &[other.root()]);
     assert_eq!(
         fails(&added, "read_file", json!({ "path": missing })),
@@ -860,7 +867,11 @@ fn read_file_refuses_in_upstreams_words() {
         ),
         (
             json!({ "path": outside_path }),
-            format!("Path is outside the workspace: {outside_path}"),
+            // Upstream's sentence, and what opens the path.
+            format!(
+                "Path is outside the workspace: {outside_path}. To open it, {}",
+                xfx::workspace::OUTSIDE_HELP
+            ),
         ),
         (
             json!(["path"]),
@@ -1745,7 +1756,7 @@ fn turn(prompt: &str, tools: ToolContext) -> TurnRequest {
         prompt: prompt.to_string(),
         history: Vec::new(),
         max_steps: 4,
-        max_attempts: 1,
+        resend_for: Some(std::time::Duration::ZERO),
         cancel: CancelToken::new(),
         tools,
     }
@@ -1756,6 +1767,7 @@ fn kinds(sink: &RecordingSink) -> Vec<&'static str> {
         .iter()
         .map(|event| match event {
             Event::AssistantDelta { .. } => "assistant_delta",
+            Event::AssistantRestarted { .. } => "assistant_restarted",
             Event::ToolStart { .. } => "tool_start",
             Event::ToolResult { .. } => "tool_result",
             Event::ToolFeedback { .. } => "tool_feedback",
@@ -1814,10 +1826,9 @@ async fn one_tool_call_becomes_one_execution_and_one_correlated_result() {
 
     // Request 2 carries the user message, exactly one assistant tool call, and
     // exactly one correlated tool result.
-    let prompt = &requests[1].messages;
-    assert_eq!(prompt.len(), 3);
     let body: Value = serde_json::from_str(&requests[1].body().expect("serializable")).unwrap();
-    let wire = body["prompt"].as_array().unwrap();
+    let wire = conversation(&body);
+    assert_eq!(wire.len(), 3);
     assert_eq!(wire[1]["role"], "assistant");
     let assistant_calls: Vec<&Value> = wire[1]["content"]
         .as_array()
@@ -1878,7 +1889,7 @@ async fn two_calls_in_one_step_each_run_once_and_answer_in_provider_order() {
 
     let requests = provider.requests();
     let body: Value = serde_json::from_str(&requests[1].body().expect("serializable")).unwrap();
-    let wire = body["prompt"].as_array().unwrap();
+    let wire = conversation(&body);
     // user, assistant(2 calls), tool(b), tool(a): results follow the order the
     // provider named the calls in.
     assert_eq!(wire.len(), 4);
@@ -1978,7 +1989,7 @@ async fn malformed_arguments_are_answered_with_a_failed_result_and_the_turn_cont
     let requests = provider.requests();
     assert_eq!(requests.len(), 2);
     let body: Value = serde_json::from_str(&requests[1].body().unwrap()).unwrap();
-    let value = body["prompt"][2]["content"][0]["output"]["value"]
+    let value = conversation(&body)[2]["content"][0]["output"]["value"]
         .as_str()
         .unwrap();
     assert!(value.contains("read_file"), "{value}");
@@ -2270,7 +2281,7 @@ fn asking_turn(prompt: &str, tools: ToolContext, cancel: CancelToken) -> TurnReq
         prompt: prompt.to_string(),
         history: Vec::new(),
         max_steps: 4,
-        max_attempts: 1,
+        resend_for: Some(std::time::Duration::ZERO),
         cancel,
         tools,
     }
@@ -2552,7 +2563,7 @@ async fn feedback_reaches_the_prompt_after_the_result_it_was_about() {
     .await
     .expect("the turn completes");
 
-    let prompt = &provider.requests()[1].messages;
+    let prompt = &said(&provider.requests()[1].messages);
     assert_eq!(
         roles(prompt),
         [Role::User, Role::Assistant, Role::Tool, Role::User],
@@ -2597,7 +2608,7 @@ async fn a_multi_call_batch_puts_every_result_before_every_sentence() {
     let tree = Tree::new();
     let (requests, events) = amended_batch(&tree).await;
 
-    let prompt = &requests[1].messages;
+    let prompt = &said(&requests[1].messages);
     assert_eq!(
         roles(prompt),
         [
@@ -2690,7 +2701,7 @@ async fn a_resumed_session_replays_the_same_order_with_no_orphan_calls() {
 
     // Message for message, the prompt the turn actually sent -- results then
     // sentences, in call order, with no orphan call and no orphan sentence.
-    let live = &requests[1].messages;
+    let live = said(&requests[1].messages);
     assert_eq!(
         &replay.messages[..live.len()],
         live.as_slice(),
@@ -3014,7 +3025,7 @@ async fn an_output_limit_does_not_clip_a_sentence_into_the_result() {
         .await
         .expect("the turn completes");
 
-        let prompt = provider.requests()[1].messages.clone();
+        let prompt = said(&provider.requests()[1].messages);
         outputs.push(tool_output(&prompt[2]).to_string());
         if feedback.is_some() {
             amended_prompt = prompt;
@@ -3517,6 +3528,16 @@ async fn steered_turn(
     (provider.inner.requests(), journal, sink.events().to_vec())
 }
 
+/// The conversation of a request, without what xfx says ahead of it
+/// (`tests/sessions.rs`).
+fn said(messages: &[Message]) -> Vec<Message> {
+    messages
+        .iter()
+        .filter(|message| message.role != Role::System)
+        .cloned()
+        .collect()
+}
+
 /// Each message as `role: text`, results by their call, for a case about the
 /// order the model is told things in.
 fn told(messages: &[Message]) -> Vec<String> {
@@ -3552,7 +3573,7 @@ async fn a_steer_cuts_a_tool_free_answer_and_the_turn_goes_on_with_it() {
         steered_turn(&tree, vec![final_step("steered answer.")], 0, true).await;
     assert_eq!(requests.len(), 2);
     assert_eq!(
-        told(&requests[1].messages),
+        told(&said(&requests[1].messages)),
         [
             "user: go".to_string(),
             "assistant: PARTIAL ".to_string(),
@@ -3606,7 +3627,7 @@ async fn a_steer_sent_while_a_tool_runs_is_told_after_its_results() {
     .await;
     assert_eq!(requests.len(), 2);
     assert_eq!(
-        told(&requests[1].messages),
+        told(&said(&requests[1].messages)),
         [
             "user: go".to_string(),
             "assistant: call c1".to_string(),
@@ -3636,7 +3657,7 @@ async fn a_steer_that_arrives_with_the_answer_is_told_after_it_and_the_turn_goes
     .await;
     assert_eq!(requests.len(), 2);
     assert_eq!(
-        told(&requests[1].messages),
+        told(&said(&requests[1].messages)),
         [
             "user: go".to_string(),
             "assistant: first answer.".to_string(),
@@ -3745,7 +3766,7 @@ async fn a_call_the_previous_answer_already_granted_carries_no_second_sentence()
         [("c1".to_string(), "keep it short".to_string())],
         "a sentence outlived the call it was typed at"
     );
-    let prompt = &provider.requests()[1].messages;
+    let prompt = &said(&provider.requests()[1].messages);
     assert_eq!(
         roles(prompt),
         [
@@ -3919,7 +3940,7 @@ fn ask_reads_a_workspace_file_and_reports_the_call_between_the_deltas() {
     let requests = gateway.requests();
     assert_eq!(requests.len(), 2);
     let second = requests[1].json();
-    let wire = second["prompt"].as_array().unwrap();
+    let wire = conversation(&second);
     assert_eq!(wire.len(), 3);
     assert_eq!(wire[2]["content"][0]["toolCallId"], "c1");
     let value = wire[2]["content"][0]["output"]["value"].as_str().unwrap();
@@ -3994,7 +4015,7 @@ fn ask_reads_a_file_from_an_explicitly_added_directory() {
     assert_eq!(run.code, Some(0), "stderr={:?}", run.stderr);
     assert_eq!(run.events()[1]["ok"], json!(true));
     let second = gateway.requests()[1].json();
-    let value = second["prompt"][2]["content"][0]["output"]["value"]
+    let value = conversation(&second)[2]["content"][0]["output"]["value"]
         .as_str()
         .unwrap();
     assert!(value.contains("shared knowledge"), "{value}");
@@ -4038,7 +4059,7 @@ fn ask_reads_from_a_directory_workspace_add_saved_and_skips_one_that_is_gone() {
     assert_eq!(run.code, Some(0), "stderr={:?}", run.stderr);
     assert_eq!(run.events()[1]["ok"], json!(true), "{:?}", run.events());
     let second = gateway.requests()[1].json();
-    let value = second["prompt"][2]["content"][0]["output"]["value"]
+    let value = conversation(&second)[2]["content"][0]["output"]["value"]
         .as_str()
         .unwrap();
     assert!(value.contains("saved root knowledge"), "{value}");
@@ -4617,14 +4638,13 @@ async fn a_request_with_no_usage_counts_the_estimate_of_all_it_streamed() {
     assert_eq!((turn, answering), (Some(10), None));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_retried_attempt_counts_what_it_streamed_before_it_failed() {
     // Upstream opens a token request per attempt and settles a failed one at
-    // its estimate (`orchestrator.zig:7493`, `:7577`). Reasoning is not an
-    // answer the user saw, so the attempt is still replayed.
+    // its estimate (`orchestrator.zig:7493`, `:7577`).
     let tree = Tree::new();
     let mut request = turn("hi", context(&tree));
-    request.max_attempts = 2;
+    request.resend_for = None;
     let provider = StreamingProvider::new(vec![
         (
             vec![Chunk::Reasoning("thinking hard")],
@@ -4976,6 +4996,97 @@ fn nothing_in_xfxs_environment_reaches_the_shell_a_command_runs_in() {
             ],
             "{mode:?}"
         );
+    }
+}
+
+/// A process the case started through a command, killed when the case is over
+/// if xfx did not end it.
+struct Stray(rustix::process::Pid);
+
+impl Stray {
+    /// The process whose id a command wrote to `file`, once it has.
+    fn written_to(file: &Path) -> Self {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            let text = fs::read_to_string(file).unwrap_or_default();
+            if let Some(pid) = text.strip_suffix('\n').and_then(|pid| pid.parse().ok()) {
+                return Self(rustix::process::Pid::from_raw(pid).expect("a pid"));
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the command never started: no {}",
+                file.display()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    fn gone_within(&self, limit: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + limit;
+        while rustix::process::test_kill_process(self.0).is_ok() {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        true
+    }
+}
+
+impl Drop for Stray {
+    fn drop(&mut self) {
+        let _ = rustix::process::kill_process(self.0, rustix::process::Signal::KILL);
+    }
+}
+
+#[test]
+fn a_command_ends_with_xfx_even_when_none_of_xfxs_code_runs() {
+    // A closed pane is `SIGHUP`, a stop from outside `SIGTERM`, and `SIGKILL`
+    // is every end nobody can answer: a crash, `kill -9`, out of memory. The
+    // second process ignores what it can, and neither is the one xfx forked.
+    use rustix::process::Signal;
+    let stubborn = "sleep 60 & echo $! > one.pid; (trap '' HUP TERM; sleep 60 & echo $! > two.pid; wait) & wait";
+    // One that stops its whole group stops what waits for xfx's end too. The
+    // system wakes a stopped group that nobody is left to wake.
+    let stopped = "sleep 60 & echo $! > one.pid; sleep 60 & echo $! > two.pid; kill -STOP 0; wait";
+    for (signal, command_line) in [
+        (Signal::HUP, stubborn),
+        (Signal::TERM, stubborn),
+        (Signal::KILL, stubborn),
+        (Signal::KILL, stopped),
+    ] {
+        let gateway = FakeGateway::start(vec![Reply::Sse(sse_body(&[
+            tool_call(
+                "c",
+                "terminal",
+                json!({"action": "exec", "command": command_line}),
+            ),
+            finish("tool-calls"),
+        ]))]);
+        let sandbox = Sandbox::new();
+        let mut command = support::command(env!("CARGO_BIN_EXE_xfx"));
+        command.current_dir(&sandbox.workspace);
+        support::sandbox::clear_env(&mut command);
+        command
+            .env("HOME", &sandbox.home)
+            .env("AI_GATEWAY_API_KEY", TEST_KEY)
+            .env("XFX_GATEWAY_URL", gateway.chat_url())
+            .args(["ask", "--yolo", "--no-save", "run it"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let mut running = xfx::process::spawn(&mut command).expect("spawn xfx");
+        let strays =
+            ["one.pid", "two.pid"].map(|file| Stray::written_to(&sandbox.workspace.join(file)));
+        let xfx = rustix::process::Pid::from_raw(running.id() as i32).expect("a pid");
+        rustix::process::kill_process(xfx, signal).expect("signal xfx");
+        running.wait().expect("reap xfx");
+        for stray in &strays {
+            assert!(
+                stray.gone_within(std::time::Duration::from_secs(20)),
+                "{signal:?}: a process of `{command_line}` outlived xfx"
+            );
+        }
     }
 }
 

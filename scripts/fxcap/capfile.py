@@ -139,6 +139,12 @@ class Timer:
     own key elsewhere, so a scenario that means it takes its snaps by
     `until`, and the check counts the warning from that `until shown`.
 
+    `runs` matches a command whose answer is the row: a `type` or `paste` of
+    exactly that and the `key Enter` after it arm it. `replaced` matches one
+    whose answer takes its place, with a clock of its own. `says` matches the
+    texts the row can have, for a row that does not always say `text`: an
+    `until` or `absent` speaks of it when it names one of them whole.
+
     `pauses` matches a line that can take the row from it while it is up --
     a Ctrl-C or an Escape arms a cue that owns the row, a typed `/` opens the
     command menu, Ctrl-O opens the full transcript -- and its clock stops
@@ -146,7 +152,7 @@ class Timer:
     lasts. Such a line inside the window is refused as a snap is; one before
     it stops the check's clock too (`races`).
 
-    `settle`, for a timer `keys` arm, is how long after the key an `until
+    `settle`, for a timer `keys` or `runs` arm, is how long after the key an `until
     gone` or an `absent` must wait before its word counts: sooner, the binary
     may not have drawn the row yet. It is a measured allowance (the longest
     key-to-row time seen, with room for a loaded machine), not a bound either
@@ -156,11 +162,26 @@ class Timer:
     the screen showing the row (`until shown`) and then not counts it gone
     (`races`)."""
 
-    def __init__(self, name, seconds, text, xfx, fx, launch=None, keys=(), disarms=False, pauses=None, settle=None):
+    def __init__(self, name, seconds, text, xfx, fx, launch=None, keys=(), disarms=False, pauses=None, settle=None,
+                 runs=None, replaced=None, says=None):
         self.name, self.seconds, self.text, self.xfx, self.fx = name, seconds, text, xfx, fx
         self.launch, self.keys, self.disarms, self.pauses = launch, keys, disarms, pauses
-        self.settle = settle
+        self.settle, self.runs, self.replaced, self.says = settle, runs, replaced, says
 
+    def named(self, said):
+        """Whether an `until` or `absent` text is this row's own."""
+        return bool(self.says.fullmatch(said)) if self.says else said == self.text
+
+
+# The commands that answer in the status line whatever the model and the
+# profile are (`showNamedOn`'s callers, src/core/output/status_note.zig:98
+# @1790ba8e6; xfx `Shell::note`). `/effort` is not one: a level the model has
+# is answered in the transcript. A key in the settings menu changes a setting
+# too, and a scenario that means one says so with `until shown`.
+SETTINGS = re.compile(
+    r"/(?:fast(?: on| off)?|ultrafast(?: status| on| off)?|sound(?: on| off| max)?"
+    r"|statusline (?:context|session|workspace)|(?i:permissions (?:ask|auto|reset))|theme \S+)")
+FULL_ACCESS = re.compile(r"(?i)/permissions (?:yolo|full[- ]access)")
 
 # Every timer a snap must not race, in one place.
 TIMERS = (
@@ -210,6 +231,28 @@ TIMERS = (
         # (receipts/launch-settle/README.md, "settle"); the rest of the second
         # is room for a loaded machine.
         settle=1.0,
+    ),
+    # Its clock runs whatever has the row, so nothing pauses it.
+    Timer(
+        "a changed setting's note",
+        5.0,
+        "<topic>: <value>",
+        "src/tui/status_note.rs:20",
+        "src/core/output/status_note.zig:14@1790ba8e6",
+        settle=1.0,
+        runs=SETTINGS,
+        replaced=FULL_ACCESS,
+        says=re.compile(r"(?:fast|ultrafast|sound|statusline|effort|permissions|theme): (?!mode set to full access$)\S.*"),
+    ),
+    Timer(
+        "the note of full access",
+        8.0,
+        "permissions: mode set to full access",
+        "src/tui/status_note.rs:22",
+        "src/core/output/status_note.zig:16@1790ba8e6",
+        settle=1.0,
+        runs=FULL_ACCESS,
+        replaced=SETTINGS,
     ),
 )
 
@@ -296,15 +339,22 @@ def races(reading):
         seen = by_key = False
         # The seconds since the binary was last handed input, or launched.
         since_input = (0.0, 0.0)
+        # What the composer holds as far as the .cap says.
+        typed = ""
         for line in reading.lines:
             verb, _, rest = line.partition(" ")
             cond, _, said = rest.partition(" ")
-            names = (verb == "until" and said == timer.text) or (verb == "absent" and rest == timer.text)
+            names = (verb == "until" and timer.named(said)) or (verb == "absent" and timer.named(rest))
+            ran = typed.strip() if verb == "key" and rest == "Enter" else ""
+            typed = typed + rest if verb in ("type", "paste") else "" if verb in ("key", "relaunch") else typed
             pauses = bool(timer.pauses and timer.pauses.search(line))
             if verb == "relaunch":
                 clock, frozen, seen, by_key = (0.0, 0.0) if at_launch else None, False, False, False
-            elif verb == "key" and any(k in timer.keys for k in rest.split()):
+            elif verb == "key" and any(k in timer.keys for k in rest.split()) or \
+                    timer.runs and timer.runs.fullmatch(ran):
                 clock, frozen, seen, by_key = (0.0, 0.0), False, False, True
+            elif timer.replaced and timer.replaced.fullmatch(ran):
+                clock = None
             elif timer.disarms and (verb == "type" or (verb == "key" and not rest.startswith("-H "))):
                 clock = None
             elif names and verb == "until" and cond == "shown":

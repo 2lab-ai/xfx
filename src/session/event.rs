@@ -87,7 +87,9 @@ pub enum ToolEnding {
     Exited { code: i32 },
     /// A command a signal stopped.
     Signalled { signal: i32 },
-    /// A command stopped for running past its ceiling.
+    /// A command that was still running when the call came back.
+    Running,
+    /// A command stopped for running past its deadline.
     TimedOut,
     /// Stopped because the turn was.
     Cancelled,

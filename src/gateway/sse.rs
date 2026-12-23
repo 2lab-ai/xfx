@@ -26,7 +26,7 @@ use std::io;
 
 use serde_json::{Map, Value};
 
-use super::{CancelToken, DeltaSink};
+use super::{CancelToken, DeltaSink, Trouble};
 use crate::gateway::protocol::{Billing, Completion, FinishReason, ServiceTier, ToolCall, Usage};
 use crate::provider::Wire;
 use crate::secret::{error_detail, Json, Secret};
@@ -78,18 +78,36 @@ pub enum SseError {
     DuplicateToolCallId { call_id: String },
     /// The provider reported its own failure and never finished.
     ProviderFailure {
+        /// Whose stream it was, as the other errors name it.
+        subject: &'static str,
         detail: String,
-        /// Whether the condition is transient, so the turn may replay the
-        /// attempt when nothing was delivered.
-        ///
-        /// Anthropic delivers `overloaded_error` and `rate_limit_error` inside
-        /// an HTTP 200, where the Gateway would deliver the same upstream
-        /// condition as a 429. Without this the two backends disagree about how
-        /// many attempts the identical failure is worth.
-        retryable: bool,
+        /// What can pass about it, when its code says so
+        /// ([`super::trouble_of_code`]): an overload arrives inside an HTTP
+        /// 200 as often as it does as a 429 or a 529.
+        trouble: Option<Trouble>,
     },
     /// The consumer of the assistant text could not accept it.
     Sink(io::Error),
+}
+
+impl SseError {
+    /// What can pass about it ([`super::ProviderError::trouble`]).
+    pub(crate) fn trouble(&self) -> Option<Trouble> {
+        match self {
+            Self::MissingFinish => Some(Trouble::Dropped),
+            Self::ProviderFailure { trouble, .. } => *trouble,
+            Self::InvalidFinishReason { .. }
+            | Self::InvalidToolCall { .. }
+            | Self::DuplicateToolCallId { .. } => Some(Trouble::Unreadable),
+            // The same request would meet xfx's own bound, or a reason this
+            // version does not know, again.
+            Self::EventTooLarge { .. }
+            | Self::CompletionTooLarge { .. }
+            | Self::UnknownFinishReason { .. }
+            | Self::Cancelled
+            | Self::Sink(_) => None,
+        }
+    }
 }
 
 impl fmt::Display for SseError {
@@ -154,6 +172,8 @@ pub struct SseReader {
     finish_reason: Option<FinishReason>,
     usage: Usage,
     provider_detail: Option<String>,
+    /// What can pass about it ([`trouble_of`]).
+    provider_trouble: Option<Trouble>,
     /// What the response's `response-metadata` said it was billed at, or
     /// [`Stamp::Unreadable`] once two of them disagreed or one could not be
     /// read (`client.zig:3647-3670`).
@@ -197,6 +217,7 @@ impl SseReader {
             finish_reason: None,
             usage: Usage::default(),
             provider_detail: None,
+            provider_trouble: None,
             stamp: Stamp::Unseen,
             generation_id: None,
             generation_invalid: false,
@@ -335,12 +356,9 @@ impl SseReader {
             // generic truncation.
             None => match self.provider_detail {
                 Some(detail) => Err(SseError::ProviderFailure {
+                    subject: super::GATEWAY_SUBJECT,
                     detail,
-                    // The Vercel wire carries no error taxonomy this decoder
-                    // could classify, and upstream records the detail and
-                    // decides nothing (`client.zig:2902-2903`). An unclassified
-                    // failure is not replayed.
-                    retryable: false,
+                    trouble: self.provider_trouble,
                 }),
                 None => Err(SseError::MissingFinish),
             },
@@ -414,9 +432,7 @@ impl SseReader {
             }
             "tool-call" => self.on_tool_call(event),
             "error" => {
-                if let Some(detail) = failure_detail(event, self.token()) {
-                    self.provider_detail = Some(detail);
-                }
+                self.on_failure(event);
                 Ok(())
             }
             "finish" => self.on_finish(event),
@@ -565,8 +581,15 @@ impl SseReader {
             Stamp::Unseen | Stamp::Unreadable => None,
         };
         if finish_reason == FinishReason::ProviderError {
-            if let Some(detail) = failure_detail(event, self.token()) {
-                self.provider_detail = Some(detail);
+            self.on_failure(event);
+            // A finish that says the provider failed, for a reason that can
+            // pass, is no answer: the turn sends the request again.
+            if let Some(trouble) = self.provider_trouble {
+                return Err(SseError::ProviderFailure {
+                    subject: super::GATEWAY_SUBJECT,
+                    detail: self.provider_detail.take().unwrap_or_default(),
+                    trouble: Some(trouble),
+                });
             }
         }
         self.finish_reason = Some(finish_reason);
@@ -576,6 +599,14 @@ impl SseReader {
 }
 
 impl SseReader {
+    /// Keeps what a failure the provider reports says of itself.
+    fn on_failure(&mut self, event: &Map<String, Value>) {
+        if let Some(detail) = failure_detail(event, self.token()) {
+            self.provider_detail = Some(detail);
+            self.provider_trouble = event.get("error").and_then(trouble_of);
+        }
+    }
+
     /// Reads the time a `response-metadata` event says the response was billed
     /// at. A second one that disagrees, or one that cannot be read, leaves the
     /// response with no time at all, and so with no billing.
@@ -850,6 +881,24 @@ fn normalize_input(value: &Value) -> Value {
         Value::String(text) => serde_json::from_str(text).unwrap_or_else(|_| value.clone()),
         other => other.clone(),
     }
+}
+
+/// What can pass about an error event, by its code or by the HTTP status it
+/// carries in place of one (`providerErrorEventClass`,
+/// `vercel-labs/fx@v0.0.21 src/gateway/client.zig`).
+fn trouble_of(error: &Value) -> Option<Trouble> {
+    let named = super::error_codes(error).find_map(super::trouble_of_code);
+    named.or_else(|| {
+        let status = |object: &Value| {
+            let status = object.get("statusCode").or_else(|| object.get("status"))?;
+            u16::try_from(status.as_u64()?).ok()
+        };
+        let status = status(error).or_else(|| status(error.get("param")?))?;
+        super::is_retryable_status(status).then_some(match status {
+            429 => Trouble::RateLimited,
+            _ => Trouble::Server,
+        })
+    })
 }
 
 /// The provider's own description of a failure, if it gave one

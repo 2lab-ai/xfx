@@ -3,7 +3,8 @@
 # `config_runtime.zig:1691`); then `/permissions` with fx's other spellings
 # (`session_commands.zig:468`) and what each one saves (`@tagName`,
 # `settings_store.zig:1053`). Each snap after a full-access change waits for
-# the warning's four seconds to end.
+# the warning's four seconds and its note's eight to end, or comes a second
+# after it.
 fx: env FX_AUTO_UPGRADE=0
 seed p5-mode-case-upper.json
 wait 2
@@ -11,7 +12,7 @@ snap start
 type /permissions FULL-ACCESS
 key Enter
 until shown Full access
-until gone Full access
+wait 11
 snap full-access-upper
 home full-access-upper
 type /permissions Auto

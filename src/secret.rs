@@ -110,9 +110,39 @@ pub(crate) fn error_detail(raw: &str, token: &str) -> String {
         let encoded = Secret(serde_json::to_string(token).expect("string encodes as JSON"));
         let encoded = &encoded.0[1..encoded.0.len() - 1];
         let clean = Secret(text.replace(encoded, HIDDEN));
-        return clean.0.replace(token, HIDDEN);
+        return without_start(&clean.0.replace(token, HIDDEN), token);
     }
-    text.replace(token, HIDDEN)
+    without_start(&text.replace(token, HIDDEN), token)
+}
+
+/// `text` without the start of `token` where a provider quotes it cut short,
+/// by the `...`, `…` or `*` after it: too little for its shape to tell, and of
+/// a key with no known shape there is no other sign.
+fn without_start(text: &str, token: &str) -> String {
+    const LEAST: usize = 8;
+    let Some(lead) = token.get(..LEAST) else {
+        return text.to_owned();
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(lead) {
+        let same = rest[at..]
+            .bytes()
+            .zip(token.bytes())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let end = (0..=at + same)
+            .rev()
+            .find(|&end| rest.is_char_boundary(end))
+            .unwrap_or(at + LEAST);
+        let cut = ["...", "\u{2026}", "*"]
+            .iter()
+            .any(|mark| rest[end..].starts_with(mark));
+        out.push_str(&rest[..at]);
+        out.push_str(if cut { "[redacted]" } else { &rest[at..end] });
+        rest = &rest[end..];
+    }
+    out + rest
 }
 
 #[cfg(test)]
@@ -155,6 +185,28 @@ mod tests {
         clean.store(false, Ordering::SeqCst);
         assert!(sensitive_header(owner("Bearer bad\nkey")).is_err());
         assert!(clean.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_key_an_error_quotes_cut_short_is_hidden_with_the_whole_one() {
+        let key = "local-daemon-key-0042";
+        for (raw, shown) in [
+            ("no key local-daemon-key-0042.", "no key [redacted]."),
+            ("no key local-daemon...", "no key [redacted]..."),
+            (
+                "no key local-daemon-k\u{2026} here",
+                "no key [redacted]\u{2026} here",
+            ),
+            ("no key local-da****0042", "no key [redacted]****0042"),
+            (
+                "local-daemon is not running...",
+                "local-daemon is not running...",
+            ),
+            ("no local... key", "no local... key"),
+        ] {
+            assert_eq!(error_detail(raw, key), shown);
+        }
+        assert_eq!(error_detail("a short... one", "short1"), "a short... one");
     }
 
     #[test]

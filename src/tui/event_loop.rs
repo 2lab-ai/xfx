@@ -2367,6 +2367,10 @@ fn commit_document(
     let geometry = shell.geometry;
     let mut document = shell.document_rows();
     while let Some(landed) = shell.emit_document_front(|append| {
+        // Finished rows go only while the screen holds every one of them.
+        if append.takes_back() && u32::try_from(append.release).is_ok_and(|rows| rows > document) {
+            return Landed::Kept;
+        }
         let before = geometry.floated(document);
         let reached = document.saturating_add(u32::try_from(append.scroll).unwrap_or(u32::MAX));
         let after = geometry.floated(reached);
@@ -4656,6 +4660,100 @@ mod tests {
         assert_eq!(shell.document_rows(), before - 2 + 2);
     }
 
+    /// The words on `band`'s screen, a row each, as the terminal holds them.
+    fn on_the_screen(band: &Band) -> Vec<String> {
+        use super::super::grid::Cell;
+        let grid = band.shadow();
+        (1..=grid.rows())
+            .map(|line| {
+                let row: String = (1..=grid.cols())
+                    .filter_map(|column| match grid.cell(line, column) {
+                        Some(Cell::Lead { grapheme, .. }) => Some(grapheme.to_string()),
+                        Some(Cell::Empty) => Some(" ".to_string()),
+                        _ => None,
+                    })
+                    .collect();
+                row.trim_end().to_string()
+            })
+            .collect()
+    }
+
+    /// The screen after an answer of `rows` paragraphs was cut and the whole
+    /// one took its place, and everything that was written for it.
+    fn restarted(rows: usize) -> (Vec<String>, String) {
+        let mut shell = floating();
+        let mut band = Band::new();
+        // The record of the screen begins with the first frame.
+        committed(&mut shell, &mut band);
+        shell.route_bytes(b"question\r");
+        committed(&mut shell, &mut band);
+        shell.start_turn();
+        let half: Vec<String> = (1..=rows).map(|row| format!("half row {row}")).collect();
+        shell.apply(UiEvent::Delta(half.join("\n\n")));
+        shell.apply(UiEvent::Output(crate::agent::tokens::Progress::Settled(9)));
+        shell.apply(UiEvent::Retrying {
+            cause: "Connection lost".to_string(),
+            attempt: 2,
+            wants_model: false,
+            delay: Duration::from_secs(1),
+        });
+        shell.flush_paced();
+        shell.settle_band(Instant::now());
+        let mut written = committed(&mut shell, &mut band);
+        assert!(
+            on_the_screen(&band).contains(&format!("  half row {rows}")),
+            "the unfinished line is not shown while the turn waits"
+        );
+        shell.apply(UiEvent::Restarted);
+        shell.apply(UiEvent::Delta("WHOLE answer\n".to_string()));
+        shell.apply(UiEvent::TurnEnded { failure: None });
+        shell.flush_paced();
+        shell.settle_band(Instant::now());
+        written.push_str(&committed(&mut shell, &mut band));
+        (on_the_screen(&band), written)
+    }
+
+    #[test]
+    fn a_half_answer_still_on_the_screen_is_gone_and_leaves_no_gap() {
+        let (screen, _) = restarted(3);
+        let shown: Vec<&str> = screen.iter().map(String::as_str).collect();
+        let card = shown
+            .iter()
+            .position(|row| row.contains("question"))
+            .unwrap_or_else(|| panic!("no card: {screen:#?}"));
+        assert_eq!(
+            shown[card + 1..card + 3],
+            ["", "  WHOLE answer"],
+            "{screen:#?}"
+        );
+        assert!(
+            !shown.iter().any(|row| row.contains("half row")),
+            "{screen:#?}"
+        );
+        assert_eq!(shown[card + 3], "", "{screen:#?}");
+        assert!(
+            shown[card + 4].contains("0s"),
+            "rows stand between the answer and its summary: {screen:#?}"
+        );
+    }
+
+    #[test]
+    fn a_half_answer_that_has_begun_to_scroll_away_stays_whole_above_the_new_one() {
+        // The terminal's own scrollback holds its first rows, and nothing
+        // takes those back: half of a half answer would be worse than all of
+        // it (fx's e2e, `a half answer that scrolled into history stays`).
+        let (screen, written) = restarted(80);
+        let at = |words: &str| {
+            screen
+                .iter()
+                .position(|row| row == words)
+                .unwrap_or_else(|| panic!("no `{words}`: {screen:#?}"))
+        };
+        assert!(at("  half row 80") < at("  \u{21bb} Restarted the answer"));
+        assert!(at("  \u{21bb} Restarted the answer") < at("  WHOLE answer"));
+        assert!(written.contains("half row 1"), "the first rows were lost");
+    }
+
     #[test]
     fn rows_an_append_scrolled_off_the_screen_are_not_counted_as_on_it() {
         // `settings-collapse`'s `running` screen, on 24 rows: a command's group
@@ -4818,11 +4916,11 @@ mod tests {
 
     #[test]
     fn a_reset_hands_to_scrollback_what_a_held_speed_save_said_before_it() {
-        // Upstream saves on the command's own thread and then says `* fast:
-        // on` (`applyFastMode`, `session_commands.zig:781-797`), so a `/clear`
-        // typed after `/fast` hands a screen that already holds it. Here the
-        // write is the band's writer's; the reset waits for it, writes what it
-        // held, and hands the old screen off only once those rows have
+        // Upstream saves on the command's own thread (`applyFastMode`,
+        // `session_commands.zig:781-797`), so a `/clear` typed after `/fast`
+        // hands off a screen that already holds what the save had to say. Here
+        // the write is the band's writer's; the reset waits for it, writes what
+        // it said, and hands the old screen off only once those rows have
         // landed -- the handoff's scroll carries them.
         let mut shell = floating();
         let mut band = Band::new();
@@ -4859,14 +4957,12 @@ mod tests {
         // The first frame lands the old screen's last rows and hands off
         // nothing yet.
         let landed = committed(&mut shell, &mut band);
-        let shadow_at = landed
-            .find("higher-precedence model=process_override")
-            .unwrap_or_else(|| panic!("the save's line was dropped: {landed:?}"));
-        // The notice's words are painted piece by piece.
-        let on_at = landed
-            .find("fast:\u{1b}[0m\u{1b}[38;5;250m on\u{1b}[0m")
-            .unwrap_or_else(|| panic!("the change was dropped: {landed:?}"));
-        assert!(shadow_at < on_at, "{landed:?}");
+        assert!(
+            landed.contains("higher-precedence model=process_override"),
+            "the save's line was dropped: {landed:?}"
+        );
+        // The change itself is in the status line.
+        assert!(landed.contains("\u{1b}[38;5;245mfast: on"), "{landed:?}");
         let welcome = super::super::shell::welcome_line(shell.palette());
         assert!(!landed.contains(&welcome), "{landed:?}");
         assert!(shell.owes_handoff());
@@ -4883,7 +4979,7 @@ mod tests {
             .find(&format!("\u{1b}[1;1H{welcome}"))
             .unwrap_or_else(|| panic!("no welcome line: {handed:?}"));
         assert!(scroll_at < welcome_at, "{handed:?}");
-        assert!(!handed.contains("fast:"), "written again: {handed:?}");
+        assert!(!handed.contains("saved to"), "written again: {handed:?}");
     }
 
     #[test]
@@ -6071,9 +6167,9 @@ mod tests {
             "xfx's own line kept the palette the session started in: {written:?}"
         );
         // And the notice's label -- glyph and topic, upstream's 252 on dark --
-        // in the light theme's 238 (`theme.zig:129-131`), one run of it.
+        // in the light theme's 238 (`theme.zig:129-131`), the glyph still bold.
         assert!(
-            written.contains("\u{1b}[38;5;238m⚠ tool:"),
+            written.contains("\u{1b}[38;5;238m\u{1b}[1m! \u{1b}[0m\u{1b}[38;5;238mtool:\u{1b}[0m"),
             "the notice's label kept the palette the session started in: {written:?}"
         );
         assert!(
@@ -6810,8 +6906,8 @@ mod tests {
             on_screen(band, line, " 42 "),
             on_screen(band, line, "\"hi"),
             on_screen(band, line, "# note"),
-            on_screen(band, "⚠ tool:", "tool:"),
-            on_screen(band, "⚠ tool:", "read_file ok"),
+            on_screen(band, "! tool:", "tool:"),
+            on_screen(band, "! tool:", "read_file ok"),
             on_screen(band, "\u{2503} keep the header", "\u{2503}"),
         ]
     }

@@ -92,7 +92,7 @@ use crate::agent::{Steer, Steering, TurnJournal, TurnMachine, TurnRequest};
 use crate::clipboard::last_reply;
 use crate::config::PermissionMode;
 use crate::config::{Environment, RuntimeConfig};
-use crate::gateway::{CancelToken, DEFAULT_MAX_ATTEMPTS};
+use crate::gateway::CancelToken;
 #[cfg(test)]
 use crate::interactive::open_conversation;
 use crate::interactive::{
@@ -342,6 +342,9 @@ pub(crate) struct StatusBoard(Arc<Mutex<Board>>);
 
 /// What one publication holds.
 struct Board {
+    /// The commands of the conversation a turn last ran in: live, so what runs
+    /// is asked for and not published.
+    commands: std::sync::Weak<crate::tools::commands::Commands>,
     goal: Option<crate::goal::Goal>,
     status: StatusSnapshot,
     trace: TraceFacts,
@@ -363,6 +366,7 @@ pub(crate) struct TraceFacts {
 impl StatusBoard {
     fn new(snapshot: StatusSnapshot) -> Self {
         Self(Arc::new(Mutex::new(Board {
+            commands: std::sync::Weak::new(),
             goal: None,
             status: snapshot,
             trace: TraceFacts::default(),
@@ -383,11 +387,10 @@ impl StatusBoard {
         trace: TraceFacts,
         goal: Option<crate::goal::Goal>,
     ) {
-        *self.lock() = Board {
-            goal,
-            status: snapshot,
-            trace,
-        };
+        let mut board = self.lock();
+        board.goal = goal;
+        board.status = snapshot;
+        board.trace = trace;
     }
 
     /// The snapshot the runtime last published.
@@ -521,6 +524,12 @@ impl WorkHandle {
         self.steering.drop_pending();
     }
 
+    /// Tells the running turn that the model change just sent is for the
+    /// request it is waiting to send again ([`Steering::choose_model`]).
+    pub(crate) fn choose_model(&self) {
+        self.steering.choose_model();
+    }
+
     /// The steering this handle sends into, as the runtime holds it.
     #[cfg(test)]
     pub(crate) fn steering(&self) -> Steering {
@@ -572,8 +581,24 @@ impl WorkHandle {
         self.status.lock().goal.clone()
     }
 
+    /// The commands that go on after the call that started them.
+    pub(crate) fn running_commands(&self) -> Vec<crate::tools::commands::Live> {
+        let commands = self.status.lock().commands.upgrade();
+        commands.map(|commands| commands.live()).unwrap_or_default()
+    }
+
     pub(crate) fn status(&self) -> StatusSnapshot {
         self.status.read()
+    }
+
+    /// The session the conversation is saved in, once it is: whose folder
+    /// keeps the composer's unsent text. The launch says a resumed one before
+    /// the runtime has published anything.
+    pub(crate) fn saved_session(&self) -> Option<SessionId> {
+        match &self.status.lock().status.session {
+            Some(ShellSession::Open { id, saved: true }) => SessionId::parse(id).ok(),
+            _ => None,
+        }
     }
 
     /// What `/trace` reads of the runtime: the same snapshot, and the facts
@@ -1738,6 +1763,10 @@ struct Runtime {
     /// machine, closed when it ends. The band holds the same one
     /// ([`WorkHandle::steer`]).
     steering: Steering,
+    /// The models that have answered in this process, on each provider: one
+    /// that has and then refuses is having a bad moment, and one that never has
+    /// may not be this account's to use ([`crate::output::Resend::refused`]).
+    answered: std::collections::HashSet<(ProviderId, String)>,
     /// The configured table the UI writes and every conversation's authority
     /// reads ([`WorkHandle::rules`]). Read here, never written.
     rules: LiveRules,
@@ -1870,6 +1899,7 @@ impl Runtime {
             overwrote: Overwrote::default(),
             applying_held: false,
             steering: Steering::new(),
+            answered: Default::default(),
             rules: LiveRules::new(config_rules),
             usage: UsageBoard::default(),
             credits: CreditsBoard::default(),
@@ -2373,6 +2403,18 @@ impl Runtime {
         }
     }
 
+    /// Says which commands the turn that just ended leaves running, each once.
+    async fn say_commands_left(&self, events: &Sender<UiEvent>) {
+        let Some(open) = &self.conversation else {
+            return;
+        };
+        let left = open.tools.commands().left_running();
+        if let Some(said) = super::running_commands::left_behind(&left) {
+            let notice = UiEvent::Notice(Notice::neutral("still running", said));
+            bridge::send_terminal(events, notice).await;
+        }
+    }
+
     /// Says, once, that the session just opened has an unfinished goal.
     async fn say_goal_unfinished(&self, events: &Sender<UiEvent>) {
         let state = self.conversation.as_ref().map(|open| open.recorder.state());
@@ -2400,6 +2442,7 @@ impl Runtime {
             .scope(&self.config.workspace_root)
             .map_err(|err| err.to_string())?;
         if let Some(conversation) = self.conversation.as_mut() {
+            self.board.lock().commands = Arc::downgrade(conversation.tools.commands());
             conversation.tools.set_scope(scope);
             // Every conversation of this session calls its MCP servers,
             // however it was opened -- a first prompt, a `/rename`, a resume.
@@ -4056,45 +4099,70 @@ async fn run_turn(
     };
     let _ = bridge::send_ui(events, &turn.token, started).await;
     let carried = state.begins_goal();
-    // The title answers, held by the turn while it holds the runtime: the
-    // first prompt's question is asked as it is submitted, and an answer that
-    // waited for the turn to end would keep the window on the workspace's
-    // name for as long as the turn took.
-    let mut answers = state.title_answers.take();
-    let desk = state.titles.clone();
-    let shown = desk.lineage();
-    let asks = Arc::new(CatalogAsks::reading(state, events));
-    let body = AssertUnwindSafe(ReportedByTheCatcher::around(one_turn(
-        state, prompt, attached, events, &turn, control,
-    )))
-    .catch_unwind();
-    let body = titled_while(body, answers.as_mut(), &desk, shown, control, events);
-    // Both halves of one keystroke, and they have to happen **together, at the
-    // moment the cancellation arrives**: the turn stops, and everything queued
-    // behind it is dropped. Doing the second half after the body finished would
-    // be too late for the case that matters most -- a provider that has gone
-    // quiet without hanging up never lets the body finish at all, and the queue
-    // would sit there claiming a place the band is still announcing.
-    let ((caught, titled), ended) = raced_against_control(body, control, &asks, |through| {
-        turn.cancel();
-        queue.abandon(through, events);
-    })
-    .await;
-    asks.finish(&mut state.selector);
+    let mut left = None;
+    let mut ended = Ended::Turn;
+    let caught = loop {
+        // The title answers, held by the turn while it holds the runtime: the
+        // first prompt's question is asked as it is submitted, and an answer that
+        // waited for the turn to end would keep the window on the workspace's
+        // name for as long as the turn took.
+        let mut answers = state.title_answers.take();
+        let desk = state.titles.clone();
+        let shown = desk.lineage();
+        let asks = Arc::new(CatalogAsks::reading(state, events));
+        let body = AssertUnwindSafe(ReportedByTheCatcher::around(one_turn(
+            state,
+            prompt.clone(),
+            attached.clone(),
+            &mut left,
+            events,
+            &turn,
+            control,
+        )))
+        .catch_unwind();
+        let body = titled_while(body, answers.as_mut(), &desk, shown, control, events);
+        // Both halves of one keystroke, and they have to happen **together, at the
+        // moment the cancellation arrives**: the turn stops, and everything queued
+        // behind it is dropped. Doing the second half after the body finished would
+        // be too late for the case that matters most -- a provider that has gone
+        // quiet without hanging up never lets the body finish at all, and the queue
+        // would sit there claiming a place the band is still announcing.
+        let ((caught, titled), raced) = raced_against_control(body, control, &asks, |through| {
+            turn.cancel();
+            queue.abandon(through, events);
+        })
+        .await;
+        asks.finish(&mut state.selector);
+        if answers.is_some() {
+            state.title_answers = answers;
+        }
+        // The titles that came back while the turn ran, written down now that the
+        // turn has let go of the log -- into the conversation they are about,
+        // when it is still the one the band shows. A `/new` typed during the turn
+        // moved the lineage on at the keystroke: a title about the conversation
+        // it let go of is dropped here, and one a prompt typed after it asked
+        // waits for the conversation that `/new` starts, and the band is told of
+        // it after the fence ([`drop_conversation`]).
+        for titled in &titled {
+            let _ = state.title_arrived(titled, true);
+        }
+        if raced != Ended::Turn {
+            ended = raced;
+        }
+        // Another model was chosen over one that would not answer: the same
+        // turn goes on in it, once the change is in force. One that has been
+        // stopped by then goes on too, to send nothing and be concluded.
+        if left.is_none() {
+            break caught;
+        }
+        if ended == Ended::Turn {
+            ended = apply_deferred(state, ended, events, cancel, control, queue).await;
+        }
+        if ended != Ended::Turn {
+            turn.cancel();
+        }
+    };
     steering.close();
-    if answers.is_some() {
-        state.title_answers = answers;
-    }
-    // The titles that came back while the turn ran, written down now that the
-    // turn has let go of the log -- into the conversation they are about,
-    // when it is still the one the band shows. A `/new` typed during the turn
-    // moved the lineage on at the keystroke: a title about the conversation
-    // it let go of is dropped here, and one a prompt typed after it asked
-    // waits for the conversation that `/new` starts, and the band is told of
-    // it after the fence ([`drop_conversation`]).
-    for titled in &titled {
-        let _ = state.title_arrived(titled, true);
-    }
     // **Before the conclusion goes**, so that a `/copy` typed once the UI has
     // shown this turn ending copies this turn's reply. Published again after
     // the work is over ([`turn_loop`]), which is the copy that covers every
@@ -4110,6 +4178,7 @@ async fn run_turn(
             if carried {
                 state.say_goal_stopped(events).await;
             }
+            state.say_commands_left(events).await;
             ended
         }
         Err(payload) => {
@@ -5673,7 +5742,7 @@ async fn apply_deferred(
 /// again, saying nothing.
 ///
 /// **The band has saved it and said how that went** already, above its
-/// `* fast: on`, as upstream persists before it announces
+/// `» fast: on`, as upstream persists before it announces
 /// ([`super::speed_save`]). The write here is the file's order rather than a
 /// second report: this thread writes the model changes, and one put aside
 /// behind a turn is saved when the turn ends, with the switches as they then
@@ -6294,10 +6363,12 @@ async fn one_turn(
     state: &mut Runtime,
     prompt: String,
     attached: Attached,
+    left: &mut Option<crate::agent::Left>,
     events: &Sender<UiEvent>,
     turn: &TurnCancel,
     control: &ControlChannel,
 ) -> Option<String> {
+    let going_on = left.take();
     let (images, bindings) = attached;
     // The matrix row for a panic on the thread that owns nothing. It is taken
     // here, inside the caught body, because what is being measured is that a
@@ -6307,8 +6378,11 @@ async fn one_turn(
         panic!("a turn panicked");
     }
 
+    // The servers this turn has are the ones the files name now: a change made
+    // outside the session comes in here, between turns.
+    state.mcp.refresh();
     if let Err(message) = state.ready(&turn.mirror) {
-        return Some(message);
+        return not_sent(events, turn, message).await;
     }
     let carries_images = !images.is_empty()
         || state.conversation.as_ref().is_some_and(|conversation| {
@@ -6317,7 +6391,7 @@ async fn one_turn(
                 .state()
                 .turns
                 .iter()
-                .any(|turn| !turn.images.is_empty())
+                .any(|turn| !turn.images.is_empty() && !turn.answered_nothing())
         });
     // **The catalog the request is planned from, before anything reads it**:
     // a first load the window waits for, and the retry behind a failed
@@ -6396,6 +6470,7 @@ async fn one_turn(
             .expect("the conversation was just opened")
             .tools
             .scope(),
+        state.config.home(),
     );
     // The skills this workspace has now -- one added in another window is in
     // this prompt's catalog -- and the ones the prompt or its `$` tokens name,
@@ -6419,7 +6494,9 @@ async fn one_turn(
             state.context_window(),
         )
     };
-    say_skills(&skills, events, turn).await;
+    if going_on.is_none() {
+        say_skills(&skills, events, turn).await;
+    }
     let options = match state.request_options() {
         Ok(options) => options,
         // Stopped: nothing will be sent, so nothing is asked for, and the
@@ -6453,6 +6530,8 @@ async fn one_turn(
     // applied, whatever the configuration said at launch.
     let model = state.model().to_string();
     let provider_id = state.config.provider;
+    let answers = (provider_id, model.clone());
+    let answered = state.answered.contains(&answers);
     // Two fields of one struct rather than one method returning both: the
     // provider is read and the conversation is written, and the borrow checker
     // is what keeps that honest. The selector is a third: the tool-image gate
@@ -6476,21 +6555,28 @@ async fn one_turn(
         state.config.permission_mode,
         provider_id,
     );
-    conversation
-        .recorder
-        .commit(SessionEvent::ProjectContextRecorded {
-            sources: context
-                .sources()
-                .iter()
-                .map(|path| path.display().to_string())
-                .collect(),
-            bytes: context.total_bytes() as u64,
-        });
+    if going_on.is_none() {
+        conversation
+            .recorder
+            .commit(SessionEvent::ProjectContextRecorded {
+                sources: context
+                    .sources()
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect(),
+                bytes: context.total_bytes() as u64,
+            });
+    }
 
-    let replay = conversation
-        .recorder
-        .state()
-        .history_messages(state.config.provider.wire(), &model);
+    let wire = state.config.provider.wire();
+    let log = conversation.recorder.state();
+    let replay = match going_on {
+        None => log.history_messages(wire, &model),
+        // The turn's own messages are the machine's.
+        Some(_) => log.history_messages_before_open(wire, &model),
+    };
+    // An earlier run of this session may have heard from the model.
+    let answered = answered || log.answered_by(&model);
     let replay_copies = replay.copies;
 
     let request = TurnRequest {
@@ -6499,7 +6585,8 @@ async fn one_turn(
         prompt,
         history: replay.messages,
         max_steps: state.config.max_agent_steps,
-        max_attempts: DEFAULT_MAX_ATTEMPTS,
+        // The person watches the wait and can stop it.
+        resend_for: None,
         // The same token the tools were given when the conversation was
         // opened, reset by `Cancellation::turn` for this turn.
         cancel: turn.mirror.clone(),
@@ -6530,7 +6617,7 @@ async fn one_turn(
         inner: &mut teed,
         control,
     };
-    // And each request the turn settles, as the full transcript's `* network:`
+    // And each request the turn settles, as the full transcript's `» network:`
     // record (`super::full_transcript::Networked`).
     let provider = super::full_transcript::Networked::new(
         provider,
@@ -6559,13 +6646,34 @@ async fn one_turn(
     let served = ServedUltra::new(&provider, ultrafast, events.clone(), turn.token.clone());
     // `run_turn_saved`'s machine, taking the person's steers as it runs, and
     // compacting before any step that needs it.
-    let outcome = TurnMachine::new(request)
+    let mut machine = TurnMachine::new(request)
         .with_context(context)
         .with_skills(&skills)
         .with_steering(state.steering.clone())
         .with_compactor(Box::new(compactor))
+        .answered_before(answered);
+    if let Some(going_on) = going_on {
+        machine = machine.going_on(going_on);
+    }
+    let outcome = machine
         .run_journaled(&served, &mut sink, &mut journal)
         .await;
+    let asked = machine.steps() > 0;
+    if machine.answered() {
+        state.answered.insert(answers);
+    }
+    if matches!(outcome, Err(crate::agent::TurnError::ModelChanged)) {
+        *left = Some(machine.left());
+        return None;
+    }
+
+    // Refused before a byte of it was written: the person's, to put right and
+    // send again.
+    if let Err(crate::agent::TurnError::Provider(err)) = &outcome {
+        if !asked && err.never_left() {
+            let _ = not_sent(events, turn, err.to_string()).await;
+        }
+    }
 
     // Approvals the user gave in the band become durable after the turn, once,
     // so an "always" answered here survives to the next resume -- the same step
@@ -6608,6 +6716,16 @@ async fn one_turn(
             .failure()
             .map(|problem| format!("xfx: {problem}")),
     )
+}
+
+/// Tells the band that the turn's prompt never left this process and why, ahead
+/// of the turn's end, and hands the reason back as that end's failure.
+async fn not_sent(events: &Sender<UiEvent>, turn: &TurnCancel, cause: String) -> Option<String> {
+    let said = UiEvent::NotSent {
+        cause: cause.trim_end_matches('.').to_string(),
+    };
+    let _ = bridge::send_ui(events, &turn.token, said).await;
+    Some(cause)
 }
 
 /// What a turn's end says it came to ([`UiEvent::TurnEnded`]'s `failure`),
@@ -8509,8 +8627,8 @@ mod tests {
         let (_home, _workspace, mut state) = recording();
         // The premise, proven rather than assumed: this turn concludes without
         // opening a socket, because the sandbox has no credential for the
-        // configured provider. `one_turn` therefore returns the refusal and
-        // sends nothing of its own, so the only events in flight are the two
+        // configured provider. `one_turn` therefore says so and returns the
+        // refusal, so the only events in flight are that word and the two
         // `run_turn` owes.
         assert!(
             Bundle::select(&state.config, &CancelToken::new()).is_err(),
@@ -8518,9 +8636,9 @@ mod tests {
              would not be deterministic"
         );
 
-        // One permit, which `TurnStarted` takes. The channel is then full for
-        // exactly as long as nobody receives.
-        let (events, mut seen) = mpsc::channel::<UiEvent>(1);
+        // Two permits, which `TurnStarted` and that word take. The channel is
+        // then full for exactly as long as nobody receives.
+        let (events, mut seen) = mpsc::channel::<UiEvent>(2);
         let (_work_tx, mut work_rx) = mpsc::channel::<TurnWork>(1);
         let (_control_tx, control_rx) = mpsc::unbounded_channel::<TurnControl>();
         let control = ControlChannel::new(control_rx);
@@ -8565,6 +8683,7 @@ mod tests {
                 Some(UiEvent::TurnStarted { submission: 1 }),
                 "the event the drain frees a permit by taking"
             );
+            assert!(matches!(seen.recv().await, Some(UiEvent::NotSent { .. })));
 
             // The drain has freed a permit. The conclusion is owed and nothing
             // else can produce it.
@@ -8625,7 +8744,7 @@ mod tests {
         answered(&mut state, "the reply,\twith its tab");
         assert_eq!(reply.get(), None, "published before any work ran");
 
-        let (events, mut seen) = mpsc::channel::<UiEvent>(1);
+        let (events, mut seen) = mpsc::channel::<UiEvent>(2);
         let (_work_tx, mut work_rx) = mpsc::channel::<TurnWork>(1);
         let (_control_tx, control_rx) = mpsc::unbounded_channel::<TurnControl>();
         let control = ControlChannel::new(control_rx);
@@ -8654,12 +8773,14 @@ mod tests {
                 .await;
                 assert!(pending, "poll {poll}: the conclusion was not parked");
             }
-            // `TurnStarted` holds the one permit: the conclusion is not sent.
+            // `TurnStarted` and the word that the prompt never left hold both
+            // permits: the conclusion is not sent.
             let published = reply.get();
             assert_eq!(
                 seen.recv().await,
                 Some(UiEvent::TurnStarted { submission: 1 })
             );
+            assert!(matches!(seen.recv().await, Some(UiEvent::NotSent { .. })));
             turn.await;
             (published, seen.try_recv())
         });
@@ -14558,7 +14679,7 @@ mod tests {
     fn a_speed_written_again_after_a_model_change_says_nothing_of_a_save_that_landed() {
         // `change_speed` says only a failure of its write. Under a model a
         // process override pins, a write that lands reports the shadowing
-        // layer -- the band's write said that already, above its `* fast:
+        // layer -- the band's write said that already, above its `» fast:
         // on` -- so a corrective write after a held model change (which is
         // when a failure would be said) still says nothing when it lands: the
         // `Tone::Error` filter.
@@ -14687,7 +14808,7 @@ mod tests {
                                "fast_mode": true, "ultrafast_mode": false,
                                "fast_mode_model_bound": true})
         );
-        // What the band's write of the same change says, above its `* fast:
+        // What the band's write of the same change says, above its `» fast:
         // on` (`super::speed_save`).
         assert_eq!(
             state.save_speed("fast"),
@@ -15982,7 +16103,7 @@ mod tests {
             prompt: "write two files".to_string(),
             history: Vec::new(),
             max_steps: 4,
-            max_attempts: 1,
+            resend_for: Some(std::time::Duration::ZERO),
             cancel: turn.mirror.clone(),
             tools,
         };
@@ -16146,7 +16267,7 @@ mod tests {
                 prompt: "anything".to_string(),
                 history: Vec::new(),
                 max_steps: 4,
-                max_attempts: 1,
+                resend_for: Some(std::time::Duration::ZERO),
                 cancel: turn.mirror.clone(),
                 tools: self.tools.clone(),
             };
@@ -16218,7 +16339,7 @@ mod tests {
                 prompt: "and now".to_string(),
                 history: Vec::new(),
                 max_steps: 4,
-                max_attempts: 1,
+                resend_for: Some(std::time::Duration::ZERO),
                 cancel: turn.mirror.clone(),
                 tools: self.tools.clone(),
             };
