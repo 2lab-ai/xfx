@@ -52,6 +52,8 @@ upstream `fx`.** What is and is not implemented lives in
   links stay. `xfx ask` takes `--no-color`; its answer is plain text either way.
 - A command the model runs is told by `COLORFGBG` whether your terminal is light
   or dark, when the terminal said so.
+- `/fast on` and `/fast off` set Fast mode. A bare `/fast` still switches it.
+- `/help` finds a command by the arguments it takes: `llmux` finds `/provider`.
 - `/copy ` lists the commands, code blocks, tables and other blocks of the last three
   answers, and copies the one you pick. A command is copied without its `$ ` prompt
   and its output. A bare `/copy` still copies the whole last answer.
@@ -65,6 +67,12 @@ upstream `fx`.** What is and is not implemented lives in
   it came before the session was ready.
 - `/rename name` names the session `name`. Enter used to drop what followed a
   command when every word of it was found in the command's name.
+- `/fast` and `/ultrafast` in a session started with `XFX_MODEL` no longer write
+  that model into your settings.
+- The footer shows `⚡︎` when your turns run in Fast mode, after a resume too, and
+  not when the model has none.
+- `/skills` and the list after `/allowlist add tool ` and `/sound ` no longer offer
+  what xfx refuses.
 - Closing a menu gives back what you had typed, with its pictures and pasted
   text. Escape and Ctrl+C close every menu, and so does Ctrl+D when nothing is
   typed in it. None of them quits xfx any more, and Ctrl+O no longer hides a menu.
@@ -142,6 +150,11 @@ upstream `fx`.** What is and is not implemented lives in
 
 ### Changed
 
+- `/allowlist` calls its two tables `workspace` and `global`, and a saved setting
+  says `global settings`. They were `local` and `user`, which `/allowlist` still
+  reads. No rule moves.
+- Enter on `/image` in the command list writes it and waits for the path.
+- The command list says what `/copy` and `/stats` do as they are now.
 - On `TERM=dumb` a bare `xfx` says that it needs a terminal that moves its cursor
   and exits 1. It drew a session there that nobody could read.
 - `auto`, the default mode, asks you instead of refusing. What it does not run by
@@ -171,6 +184,12 @@ upstream `fx`.** What is and is not implemented lives in
   says otherwise. A `restart_limit` above 0 no longer limits anything.
 - In `.mcp.json`, a variable that is set to nothing is its value and no longer
   takes the default after `:-`. In both files `$${` is a literal `${`.
+
+### Removed
+
+- `/setup`. It says to use `/provider`, which takes the same words. `xfx setup`
+  stays.
+- `/alias`, which only said that aliases cannot be set.
 
 ### Security
 

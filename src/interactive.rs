@@ -3266,6 +3266,114 @@ mod tests {
     }
 
     #[test]
+    fn the_commands_fx_has_too_stand_in_its_order_with_its_words_and_categories() {
+        // fx v0.0.21's rows (`slash_specs_src`,
+        // `src/builtins/commands.zig:1053-1112@v0.0.21`) for the commands xfx
+        // has, `fx` read as `xfx`. What `docs/parity.md` says is xfx's own:
+        // `/goal`, and `/trace`, whose words end `as JSONL` there.
+        let fx = [
+            ("/help", "show available slash commands", "General"),
+            (
+                "/clear",
+                "start a fresh conversation while keeping managed processes",
+                "General",
+            ),
+            ("/new", "start a fresh session", "Session"),
+            ("/reset", "reset the current session context", "Session"),
+            ("/resume", "resume a saved session", "Session"),
+            (
+                "/rename",
+                "rename the session, or name it again from recent messages",
+                "Session",
+            ),
+            (
+                "/fork",
+                "fork the session as it is, or before a prompt",
+                "Session",
+            ),
+            (
+                "/provider",
+                "choose the model provider and how it signs in",
+                "Account",
+            ),
+            ("/stats", "show terminal rendering counters", "Account"),
+            ("/usage", "show your provider's usage and spend", "Account"),
+            (
+                "/status",
+                "show runtime configuration and the session ID",
+                "General",
+            ),
+            ("/image", "attach an image by path", "Media"),
+            ("/images", "manage pending image attachments", "Media"),
+            (
+                "/model",
+                "choose what model and reasoning effort to use",
+                "Model",
+            ),
+            (
+                "/effort",
+                "choose the reasoning effort for the current model",
+                "Model",
+            ),
+            (
+                "/permissions",
+                "choose what xfx is allowed to do",
+                "Security",
+            ),
+            (
+                "/allowlist",
+                "manage trusted commands, tools, and URLs",
+                "Security",
+            ),
+            ("/undo", "undo the latest tracked file operation", "Session"),
+            ("/mcp", "manage MCP servers and their logins", "Extensions"),
+            ("/skills", "browse and manage skills", "Extensions"),
+            (
+                "/copy",
+                "copy the latest reply or a named target from recent replies",
+                "Session",
+            ),
+            ("/trace", "copy a private diagnostic trace", "Product"),
+            (
+                "/compact",
+                "summarize context into a fresh window",
+                "Session",
+            ),
+            ("/settings", "browse and update settings", "Appearance"),
+            ("/credits", "show gateway credits balance", "Account"),
+            (
+                "/paste",
+                "attach an image from the clipboard when supported",
+                "Media",
+            ),
+            ("/fast", "toggle Fast mode when supported", "Model"),
+            (
+                "/ultrafast",
+                "request Ultrafast mode when supported",
+                "Model",
+            ),
+            ("/statusline", "toggle status line segments", "Appearance"),
+            ("/sound", "toggle sounds and terminal bells", "Appearance"),
+            (
+                "/workspace",
+                "manage additional workspace directories",
+                "Workspace",
+            ),
+            ("/version", "show the xfx version", "General"),
+            ("/quit", "exit the interactive shell", "General"),
+        ];
+        let shared: Vec<_> = SLASH_REGISTRY
+            .iter()
+            .filter(|spec| spec.command != Slash::Goal)
+            .map(|spec| (spec.name, spec.summary, spec.category))
+            .collect();
+        for (ours, theirs) in shared.iter().zip(&fx) {
+            assert_eq!(ours, theirs);
+        }
+        assert_eq!(shared.len(), fx.len());
+    }
+
+    #[test]
     fn every_canonical_name_has_exactly_one_spec() {
         for name in SLASH_COMMANDS {
             let command = Slash::parse(name).expect("a canonical name parses");
