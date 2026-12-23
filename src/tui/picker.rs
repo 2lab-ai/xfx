@@ -162,9 +162,9 @@ fn names_with_words(registry: &[SlashSpec], prefix: &str) -> bool {
 
 /// The trigger whose menu the user closed, while it is still the trigger.
 ///
-/// Held by the shell across keystrokes. The whole of its job is that a menu
-/// dismissed by Escape does not come back on the next letter of the same word,
-/// and that it *does* come back once the word it belonged to is gone.
+/// Held by the shell until the text changes, whatever the change
+/// (`dismissInlinePicker`, `picker_state.zig:333-339@1790ba8e6`): a caret move
+/// does not bring back a menu that Escape closed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Dismissed(Option<Trigger>);
 

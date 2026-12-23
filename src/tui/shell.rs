@@ -18404,6 +18404,10 @@ impl Shell {
         self.fork_prompt_held = None;
         self.history.leave();
         self.recalled_slash = false;
+        // Escape closes a list until the text changes, whatever the change
+        // (`dismissInlinePicker`, `picker_state.zig:333-339@1790ba8e6`).
+        self.dismissed.forget();
+        self.provider_dismissed = false;
         self.edited(delta);
     }
 
@@ -41991,28 +41995,35 @@ mod tests {
     }
 
     #[test]
-    fn a_dismissal_survives_query_growth_until_the_draft_stops_being_a_command() {
-        let mut shell = shell(24, 80);
-        shell.route_bytes(b"/he");
-        shell.route_bytes(&[0x1b]);
-        shell.settle_input(Instant::now() + Decoder::ESC_TIMEOUT);
-        assert_eq!(shell.geometry.panel, 0);
-
-        shell.route_bytes(b"l");
-        assert_eq!(
-            shell.geometry.panel, 0,
-            "the menu came back on the next letter of the word it was dismissed for"
-        );
-        assert_eq!(shell.editor.text(), "/hel");
-
-        // The word goes, and the dismissal with it.
-        shell.route_bytes(&[0x15]);
-        assert!(shell.editor.is_empty());
-        shell.route_bytes(b"/h");
-        assert!(
-            shell.geometry.panel > 0,
-            "a new slash word inherited the old one's dismissal"
-        );
+    fn escape_closes_a_list_until_the_text_changes_whatever_the_change() {
+        // `Esc hides a picker list until the next edit, whatever the edit`
+        // (`picker_state.zig:1026-1066@1790ba8e6`): a caret move is no edit; a
+        // letter, a letter taken away and a blank are. One draft for each kind
+        // of list a line of commands has.
+        for (draft, more) in [
+            (&b"/he"[..], &b"l"[..]),
+            (b"/hel", b"\x7f"),
+            (b"  /he", b"l"),
+            (b"/provider ", b"ll"),
+            (b"/pro", b"vider "),
+            (b"/statusline ", b"\x7f"),
+            (b"/stat", b"usline "),
+        ] {
+            let what = String::from_utf8_lossy(draft).into_owned();
+            let mut shell = shell(24, 80);
+            shell.route_bytes(draft);
+            assert!(shell.geometry.panel > 0, "{what:?} opened no list");
+            shell.route_bytes(&[0x1b]);
+            shell.settle_input(Instant::now() + Decoder::ESC_TIMEOUT);
+            assert_eq!(shell.geometry.panel, 0, "{what:?}: Escape left it up");
+            shell.route_bytes(b"\x1b[D\x1b[C");
+            assert_eq!(shell.geometry.panel, 0, "{what:?}: a caret move opened it");
+            shell.route_bytes(more);
+            assert!(
+                shell.geometry.panel > 0,
+                "{what:?}: an edit did not open it"
+            );
+        }
     }
 
     #[test]
@@ -42046,97 +42057,6 @@ mod tests {
         said.route_bytes(b"say /he");
         assert!(said.picker.is_none());
         assert_eq!(said.geometry.panel, 0);
-    }
-
-    #[test]
-    fn a_dismissal_lasts_while_the_draft_still_begins_with_a_slash() {
-        // `suppressionAfterEdit` keeps a dismissal while the kind is `.slash`
-        // (`picker_state.zig:520-532@481104fd`), and the kind is a draft whose
-        // first byte past the blanks is `/` (`:293-294`): a space after the
-        // word, and the word back, is not a new menu
-        // (`fx-p5-slash-leading-ws-40x120-esc-space-back`); nor are blanks
-        // before it (`-spaces-esc-grow`).
-        let mut plain = shell(24, 80);
-        plain.route_bytes(b"/he");
-        plain.route_bytes(&[0x1b]);
-        plain.settle_input(Instant::now() + Decoder::ESC_TIMEOUT);
-        assert_eq!(plain.geometry.panel, 0);
-        plain.route_bytes(b" ");
-        plain.route_bytes(&[0x7f]);
-        assert_eq!(plain.editor.text(), "/he");
-        assert_eq!(plain.geometry.panel, 0, "the menu came back after a space");
-
-        let mut spaced = shell(24, 80);
-        spaced.route_bytes(b"  /he");
-        assert!(spaced.geometry.panel > 0);
-        spaced.route_bytes(&[0x1b]);
-        spaced.settle_input(Instant::now() + Decoder::ESC_TIMEOUT);
-        spaced.route_bytes(b"l");
-        assert_eq!(spaced.editor.text(), "  /hel");
-        assert_eq!(spaced.geometry.panel, 0, "the menu came back on a letter");
-        // Upstream's `/provider ` line is the `.provider` kind, not `.slash`
-        // (`:287-289`): a dismissal made over `/pro` is forgotten once the
-        // draft is that line, and the menu is back for `/provider` again.
-        let mut provider = shell(24, 80);
-        provider.route_bytes(b"/pro");
-        assert!(provider.geometry.panel > 0);
-        provider.route_bytes(&[0x1b]);
-        provider.settle_input(Instant::now() + Decoder::ESC_TIMEOUT);
-        provider.route_bytes(b"vid");
-        assert_eq!(provider.geometry.panel, 0, "the menu came back on a letter");
-        provider.route_bytes(b"er x");
-        provider.route_bytes(&[0x7f, 0x7f]);
-        assert_eq!(provider.editor.text(), "/provider");
-        assert!(
-            provider.picker.is_some(),
-            "a dismissal outlived the `/provider ` line"
-        );
-    }
-
-    #[test]
-    fn a_dismissal_lasts_across_a_mcp_line_whose_kind_is_still_slash() {
-        // `rawFilePickerQuery` refuses a `/mcp` line
-        // (`picker_state.zig:279-285@481104fd`), so `/mcp x` is the `.slash`
-        // kind (`:293-294`) and a dismissal made over `/mc` lasts across it
-        // (`suppressionAfterEdit`, `:520-532`): back at `/mcp`, no menu.
-        let mut shell = shell(24, 80);
-        shell.route_bytes(b"/mc");
-        assert!(shell.picker.is_some());
-        shell.route_bytes(&[0x1b]);
-        shell.settle_input(Instant::now() + Decoder::ESC_TIMEOUT);
-        shell.route_bytes(b"p x");
-        assert_eq!(shell.editor.text(), "/mcp x");
-        shell.route_bytes(&[0x7f, 0x7f]);
-        assert_eq!(shell.editor.text(), "/mcp");
-        assert!(
-            shell.picker.is_none(),
-            "a dismissal made over `/mc` was forgotten at `/mcp x`"
-        );
-        // A draft that stops beginning with `/` forgets it.
-        shell.route_bytes(&[0x15]);
-        shell.route_bytes(b"/mc");
-        assert!(shell.picker.is_some());
-    }
-
-    #[test]
-    fn a_dismissed_slash_line_shows_no_ghost_while_it_is_still_one() {
-        // The ghost asks for the `.slash` kind and an unsuppressed query
-        // (`visibleInlineSlashCompletion`, `input_completion_runtime.zig:653-661`;
-        // `activeInlineSlashQuery`, `picker_state.zig:274-277@481104fd`), and
-        // `/he x /ve` is still that kind (`:293-294`): the dismissal made over
-        // `/he` hides the ghost of `/ve` after it.
-        let mut shell = shell(24, 80);
-        shell.route_bytes(b"/he");
-        shell.route_bytes(&[0x1b]);
-        shell.settle_input(Instant::now() + Decoder::ESC_TIMEOUT);
-        shell.route_bytes(b" x /ve");
-        assert_eq!(shell.editor.text(), "/he x /ve");
-        assert!(shell.ghost().is_none(), "the ghost outlived the dismissal");
-        // A draft that does not begin with `/` is another kind: the ghost is
-        // back.
-        shell.route_bytes(&[0x15]);
-        shell.route_bytes(b"say /ve");
-        assert!(shell.ghost().is_some());
     }
 
     #[test]
@@ -44972,7 +44892,7 @@ mod tests {
     }
 
     #[test]
-    fn escape_closes_the_list_until_the_caret_leaves_the_word() {
+    fn escape_closes_the_file_list_until_the_next_edit() {
         let (_workspace, mut shell) = in_ws2(24, 80);
         shell.route_bytes(b"@sch");
         listed(&mut shell);
@@ -44984,13 +44904,6 @@ mod tests {
         assert_eq!(shell.editor.text(), "@sch");
         assert_eq!(shell.hint(), IDLE_HINT);
         shell.route_bytes(b"e");
-        assert!(
-            shell.file_picker.is_none(),
-            "the next letter of the word opened it again"
-        );
-        // A new `@` word is a new trigger.
-        shell.route_bytes(&[0x15]);
-        shell.route_bytes(b"@");
         assert!(shell.file_picker.is_some());
     }
 
@@ -46559,9 +46472,9 @@ mod tests {
         listed(&mut shell);
         shell.dismiss_picker();
         assert!(shell.file_picker.is_none());
-        // Dismissed, not dropped: the same word does not bring it back.
+        // Dismissed, as Escape dismisses it: the next letter brings it back.
         shell.route_bytes(b"s");
-        assert!(shell.file_picker.is_none());
+        assert!(shell.file_picker.is_some());
     }
 
     // -----------------------------------------------------------------------
@@ -49124,56 +49037,6 @@ mod tests {
     }
 
     #[test]
-    fn one_dismissal_closes_the_slash_menu_and_every_argument_list_for_the_line() {
-        // fx's one `.slash` kind (`visibleInlinePickerKind`,
-        // `input_completion_runtime.zig:142-169`; `suppressionAfterEdit`,
-        // `picker_state.zig:520-532`): Escape over an argument list lasts
-        // while the draft is a slash line -- back to the bare name, where the
-        // slash menu stays closed, and on to another command's list.
-        let (mut shell, runtime, _home) = mcp_args_shell();
-        shell.route_bytes(b"/mcp ");
-        assert_eq!(menu(&shell).len(), 6);
-        escape(&mut shell);
-        shell.route_bytes(&[0x7f]);
-        assert_eq!(shell.editor.text(), "/mcp");
-        assert!(shell.picker.is_none(), "the slash menu came back");
-        assert!(menu(&shell).is_empty());
-        shell.route_bytes(&[0x15]);
-        shell.route_bytes(b"/sound ");
-        assert_eq!(menu(&shell).len(), 6);
-        escape(&mut shell);
-        shell.route_bytes(&[0x7f, 0x7f]);
-        assert!(shell.picker.is_none(), "the slash menu came back");
-        shell.route_bytes(b"d ");
-        assert!(menu(&shell).is_empty(), "the list came back");
-        // A dismissal of the slash menu holds over the list the name grows into,
-        // `/mcp `'s servers included.
-        shell.route_bytes(&[0x15]);
-        shell.route_bytes(b"/stat");
-        assert!(shell.picker.is_some());
-        escape(&mut shell);
-        shell.route_bytes(b"usline ");
-        assert!(
-            menu(&shell).is_empty(),
-            "the list opened under the dismissal"
-        );
-        shell.route_bytes(&[0x15]);
-        shell.route_bytes(b"/mc");
-        assert!(shell.picker.is_some());
-        escape(&mut shell);
-        shell.route_bytes(b"p ");
-        assert!(
-            menu(&shell).is_empty(),
-            "/mcp's list opened under the dismissal"
-        );
-        // An empty draft ends the line, and the dismissal with it.
-        shell.route_bytes(&[0x15]);
-        shell.route_bytes(b"/statusline ");
-        assert_eq!(menu(&shell).len(), 6);
-        runtime.shutdown();
-    }
-
-    #[test]
     fn the_prefix_typed_with_its_space_keeps_its_spelling_and_its_column() {
         // Typed rather than run, `/Provider ` stays as it is and the column
         // sits under its argument, column 12. A session with no credential has
@@ -49279,10 +49142,9 @@ mod tests {
     }
 
     #[test]
-    fn escape_closes_the_column_until_the_draft_stops_being_its() {
+    fn escape_closes_the_column_until_the_next_edit() {
         // `fx-provider-40x120-esc` and `arg-esc`: the text stays and the band
-        // gives the rows back; editing the argument does not bring the column
-        // back, and leaving the command does forget the dismissal.
+        // gives the rows back.
         let mut shell = shell(40, 120);
         shell.route_bytes(b"/provider ");
         escape(&mut shell);
@@ -49290,9 +49152,6 @@ mod tests {
         assert!(shell.provider_picker.is_none());
         assert_eq!(shell.geometry.panel, 0);
         shell.route_bytes(b"ll");
-        assert!(shell.provider_picker.is_none(), "an edit reopened it");
-        shell.route_bytes(&[0x15]);
-        shell.route_bytes(b"/provider ");
         assert!(shell.provider_picker.is_some(), "the dismissal outlived it");
     }
 
@@ -60003,7 +59862,7 @@ mod tests {
     }
 
     #[test]
-    fn escape_dismisses_the_skill_ghost_until_the_word_stops_being_one() {
+    fn escape_dismisses_the_skill_ghost_until_the_next_edit() {
         // `app_input_runtime Escape dismisses an idle inline skill completion`.
         let mut shell = skilled();
         dollar_word_without_a_menu(&mut shell, "de");
@@ -60015,11 +59874,7 @@ mod tests {
             !shell.gestures.escape_armed(Instant::now()),
             "Escape armed the clear"
         );
-        // The same word, grown: still dismissed.
         shell.route_bytes(b"m");
-        assert!(shell.ghost().is_none());
-        // A word that stopped being one forgets it.
-        shell.route_bytes(b" \x7f");
         assert_eq!(shell.band_rows()[0], ghosted("explain $dem", "o"));
         // Escape on the `$` menu takes its word's ghost with it
         // (`cancelSkillsMenu`), and a `$` typed again forgets that.
@@ -60077,13 +59932,13 @@ mod tests {
             shell.picks_up(),
             TurnWork::Submit("explain /he".to_string())
         );
-        // Escape dismisses it, the draft kept; the next letter keeps it so.
+        // Escape dismisses it, the draft kept, until the next letter.
         shell.route_bytes(b"explain /he");
         escape(&mut shell);
         assert_eq!(shell.editor.text(), "explain /he");
         assert!(shell.ghost().is_none());
         shell.route_bytes(b"l");
-        assert!(shell.ghost().is_none());
+        assert_eq!(shell.band_rows()[0], ghosted("explain /hel", "p"));
         // A draft that is one slash word is the popup's and has no ghost.
         shell.clear_composer();
         shell.route_bytes(b"/he");
@@ -60475,26 +60330,6 @@ mod tests {
         shell.route_bytes(b"\r");
         assert_eq!(shell.editor.text(), "pointer ");
         assert_eq!(shell.editor.entities().skills().len(), 1);
-    }
-
-    #[test]
-    fn escape_over_the_skills_past_a_blank_lasts_while_the_line_is_a_slash_line() {
-        // One `.slash` kind (`visibleInlinePickerKind`,
-        // `input_completion_runtime.zig:133-169@481104fd`): `-git-log-esc`,
-        // `-git-log-esc-x`.
-        let mut shell = mixed();
-        shell.route_bytes(b"/git log");
-        assert!(shell.picker.is_some());
-        escape(&mut shell);
-        assert!(shell.picker.is_none());
-        shell.route_bytes(b" x");
-        assert!(shell.picker.is_none(), "the menu came back");
-        shell.route_bytes(&[0x7f, 0x7f]);
-        assert_eq!(shell.editor.text(), "/git log");
-        assert!(shell.picker.is_none(), "the menu came back");
-        shell.route_bytes(&[0x15]);
-        shell.route_bytes(b"/git log");
-        assert_eq!(slash_rows(&shell), ["release-notes"]);
     }
 
     // -----------------------------------------------------------------------
