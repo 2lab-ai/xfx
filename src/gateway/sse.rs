@@ -27,7 +27,9 @@ use std::io;
 use serde_json::{Map, Value};
 
 use super::{CancelToken, DeltaSink, Trouble};
-use crate::gateway::protocol::{Billing, Completion, FinishReason, ServiceTier, ToolCall, Usage};
+use crate::gateway::protocol::{
+    Billing, Completion, FinishReason, ServiceTier, ToolCall, Usage, MALFORMED_CALL,
+};
 use crate::provider::Wire;
 use crate::secret::{error_detail, Json, Secret};
 
@@ -170,6 +172,8 @@ pub struct SseReader {
     /// finish says whether the output limit cut it ([`Self::finish`]).
     unreadable: Option<SseError>,
     finish_reason: Option<FinishReason>,
+    /// [`Completion::malformed_call`].
+    malformed_call: bool,
     usage: Usage,
     provider_detail: Option<String>,
     /// What can pass about it ([`trouble_of`]).
@@ -216,6 +220,7 @@ impl SseReader {
             unreadable: None,
             finish_reason: None,
             usage: Usage::default(),
+            malformed_call: false,
             provider_detail: None,
             provider_trouble: None,
             stamp: Stamp::Unseen,
@@ -304,9 +309,10 @@ impl SseReader {
             self.consume_line(&line.0, &mut discard)?;
         }
 
-        if self.finish_reason == Some(FinishReason::Length) {
+        if self.finish_reason == Some(FinishReason::Length) || self.malformed_call {
             // The limit cut a call the Gateway started and never finished
-            // handing over, so it is named and never run
+            // handing over, or the provider could not read it, so it is named
+            // and never run
             // (`StreamedToolStarts.unfinished`, `assistant_stream.zig:125` at
             // v0.0.21).
             for started in self.streamed {
@@ -580,7 +586,12 @@ impl SseReader {
             Stamp::Read(at_ms) => parse_billing(event, at_ms),
             Stamp::Unseen | Stamp::Unreadable => None,
         };
-        if finish_reason == FinishReason::ProviderError {
+        let word = reason.get("raw").and_then(Value::as_str).unwrap_or("");
+        self.malformed_call =
+            finish_reason == FinishReason::ProviderError && word == MALFORMED_CALL;
+        if self.malformed_call || finish_reason == FinishReason::Other {
+            self.provider_detail = own_word(word);
+        } else if finish_reason == FinishReason::ProviderError {
             self.on_failure(event);
             // A finish that says the provider failed, for a reason that can
             // pass, is no answer: the turn sends the request again.
@@ -901,6 +912,14 @@ fn trouble_of(error: &Value) -> Option<Trouble> {
     })
 }
 
+/// The provider's own word for a stop, bounded and printable
+/// (`ProviderFinishRaw`, `src/core/shared/types.zig` at v0.0.21).
+fn own_word(raw: &str) -> Option<String> {
+    let printable = |byte: u8| char::from(if byte.is_ascii_graphic() { byte } else { b'?' });
+    let word: String = raw.bytes().take(48).map(printable).collect();
+    (!word.is_empty()).then_some(word)
+}
+
 /// The provider's own description of a failure, if it gave one
 /// (`src/gateway/client.zig:2902-2903`).
 fn failure_detail(event: &Map<String, Value>, token: &str) -> Option<String> {
@@ -1193,6 +1212,54 @@ mod tests {
             completion.expect("finish").finish_reason,
             FinishReason::Stop
         );
+    }
+
+    #[test]
+    fn the_providers_own_word_for_a_stop_is_kept_where_the_unified_one_says_nothing() {
+        let finish = |unified: &str, raw: &str| {
+            let raw = serde_json::to_string(raw).unwrap();
+            decode(&format!(
+                "data: {{\"type\":\"finish\",\"finishReason\":{{\"unified\":\"{unified}\",\"raw\":{raw}}}}}\n\n"
+            ))
+            .0
+            .expect("a finish")
+        };
+        let word = |unified: &str, raw: &str| finish(unified, raw).provider_detail;
+        assert_eq!(
+            word("other", "UNEXPECTED_TOOL_CALL").as_deref(),
+            Some("UNEXPECTED_TOOL_CALL")
+        );
+        assert_eq!(word("other", ""), None);
+        assert_eq!(word("stop", "STOP"), None);
+        // Bounded, and nothing in it a terminal would act on.
+        assert_eq!(word("other", "A\u{7}B C\u{e9}").as_deref(), Some("A?B?C??"));
+        assert_eq!(word("other", &"X".repeat(100)), Some("X".repeat(48)));
+
+        assert!(finish("error", "MALFORMED_FUNCTION_CALL").malformed_call());
+        assert!(!finish("other", "MALFORMED_FUNCTION_CALL").malformed_call());
+        assert!(!finish("error", "malformed_function_call").malformed_call());
+        assert!(!finish("error", "").malformed_call());
+    }
+
+    #[test]
+    fn a_call_the_provider_could_not_read_is_named_whatever_else_the_stream_said() {
+        // A half-written call, and an error that would have the request sent
+        // again as it was: the provider answered, and it is the call that has
+        // to change.
+        let (completion, _) = decode(
+            "data: {\"type\":\"tool-input-start\",\"id\":\"c1\",\"toolName\":\"read_file\"}\n\n\
+             data: {\"type\":\"tool-input-delta\",\"id\":\"c1\",\"delta\":\"{\\\"pa\"}\n\n\
+             data: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"error\",\"raw\":\"MALFORMED_FUNCTION_CALL\"},\
+             \"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}\n\n",
+        );
+        let completion = completion.expect("an answer");
+        assert!(completion.malformed_call());
+        let named: Vec<&str> = completion
+            .tool_calls
+            .iter()
+            .map(|call| call.name.as_str())
+            .collect();
+        assert_eq!(named, ["read_file"]);
     }
 
     #[test]

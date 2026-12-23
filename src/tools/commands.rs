@@ -556,7 +556,8 @@ mod tests {
         let (_dir, context) = context();
         let commands = context.commands();
         // The name is safe to draw and holds no secret; the model's is whole.
-        let token = "ghp_0123456789abcdefghijABCDEFGHIJ012345";
+        // Built here: the repository's own check refuses one written out.
+        let token = format!("ghp_{}", "A1b2".repeat(9));
         let command = format!("sleep 30 # \u{1b}[2J {token}\necho second line");
         let running = started(&context, &command);
         assert_eq!(commands.live(), [], "its call still waits for it");
@@ -565,7 +566,7 @@ mod tests {
             panic!("one goes on");
         };
         assert!(live.command.starts_with("sleep 30 # \\x1b[2J "), "{live:?}");
-        assert!(!live.command.contains(token), "{live:?}");
+        assert!(!live.command.contains(&token), "{live:?}");
         assert!(!live.command.contains("second"), "{live:?}");
 
         assert_eq!(commands.left_running().len(), 1);

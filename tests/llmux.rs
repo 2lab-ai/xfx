@@ -2022,12 +2022,29 @@ fn setup_keeps_a_configured_model_the_catalog_actually_has() {
     sandbox.write_user_settings("{\"model\":\"vendor/not-here\"}");
     let run = sandbox.run(&["setup", "llmux", "--url", &daemon.url(), "--json"], &[]);
     assert_eq!(run.json()["model"], "a");
+    assert_eq!(
+        run.json()["model_reason"],
+        "`vendor/not-here` is not in this daemon's catalog, so xfx chose `a`, the first \
+         entry in this daemon's catalog; /model changes it"
+    );
+}
+
+#[test]
+fn setup_blames_no_model_nobody_chose() {
+    // A new profile names no model, and the one xfx is compiled with is the
+    // Gateway's.
+    let daemon =
+        FakeLlmux::start(Vec::new()).with_catalog(catalog(&[("a-id", &["a"]), ("b-id", &["b"])]));
+    let sandbox = Sandbox::new();
+    let run = sandbox.run(&["setup", "llmux", "--url", &daemon.url()], &[]);
+    assert_eq!(run.code, Some(0), "stderr={:?}", run.stderr);
     assert!(
-        run.json()["model_reason"]
-            .as_str()
-            .is_some_and(|reason| !reason.is_empty()),
-        "setup must say why it chose: {:?}",
-        run.json()
+        run.stdout.contains(
+            "[setup] model=a\n[setup] model_reason=no model was chosen before, so xfx chose `a`, \
+             the first entry in this daemon's catalog; /model changes it\n"
+        ),
+        "{}",
+        run.stdout
     );
 }
 
@@ -2458,6 +2475,28 @@ fn setup_refuses_a_server_that_does_not_identify_itself_as_the_daemon() {
     assert_eq!(run.code, Some(1), "stdout={:?}", run.stdout);
     assert!(!sandbox.settings_path().exists());
     assert!(run.stderr.contains("llmux"), "got {:?}", run.stderr);
+}
+
+#[test]
+fn setup_does_not_call_a_daemon_that_stopped_partway_another_server() {
+    // It answered some of what it was asked, so what it is stays open: sent to
+    // look for another program on the port, a person would find llmux.
+    for (catalog, named) in [(false, "`GET /`"), (true, "`GET /models`")] {
+        let daemon = FakeLlmux::start(Vec::new()).with_cut_probe(catalog);
+        let sandbox = Sandbox::new();
+        let run = sandbox.run(&["setup", "llmux", "--url", &daemon.url()], &[]);
+        assert_eq!(run.code, Some(1), "stdout={:?}", run.stdout);
+        assert!(
+            run.stderr.contains(&format!(
+                "`{}` gave no whole answer to {named}",
+                daemon.url()
+            )) && run.stderr.contains("run this again"),
+            "{}",
+            run.stderr
+        );
+        assert!(!run.stderr.contains("as an llmux daemon"), "{}", run.stderr);
+        assert!(!sandbox.settings_path().exists());
+    }
 }
 
 #[test]

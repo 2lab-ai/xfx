@@ -979,7 +979,9 @@ pub struct Completion {
     pub tool_calls: Vec<ToolCall>,
     pub finish_reason: FinishReason,
     pub usage: Usage,
-    /// The provider's own failure description, when it sent one.
+    /// The provider's own failure description, when it sent one, or its own
+    /// word for a stop [`FinishReason`] has none for: Gemini's
+    /// `UNEXPECTED_TOOL_CALL` behind `other`, [`MALFORMED_CALL`] behind `error`.
     pub provider_detail: Option<String>,
     /// Every content block the provider sent, in arrival order, in the shape a
     /// follow-up request has to send back.
@@ -1008,7 +1010,21 @@ pub struct Completion {
     pub service_tier: Option<ServiceTier>,
 }
 
+/// Gemini's word for a tool call it could not write, which the AI SDK reports
+/// as the finish `error` (`malformed_function_call_reason`,
+/// `src/core/shared/types.zig:3270` at v0.0.21).
+pub const MALFORMED_CALL: &str = "MALFORMED_FUNCTION_CALL";
+
 impl Completion {
+    /// Whether the reply ended because the provider could not read the model's
+    /// tool call. It answered, so the same request can fail the same way: the
+    /// model is told rather than the request sent again
+    /// (`isMalformedToolCallFinish`, in the same file).
+    pub fn malformed_call(&self) -> bool {
+        self.finish_reason == FinishReason::ProviderError
+            && self.provider_detail.as_deref() == Some(MALFORMED_CALL)
+    }
+
     /// The ids of the calls the output limit cut, when it cut this reply, each
     /// left with arguments a wire can take back.
     ///

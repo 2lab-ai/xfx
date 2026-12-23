@@ -1354,6 +1354,7 @@ mod tests {
             summary: "replace `alpha` with `beta` in notes.txt".into(),
             always_scope:
                 "allow every future edit_file to `notes.txt` for the rest of this session".into(),
+            why: None,
             diff: None,
             subject,
         }
@@ -1451,6 +1452,59 @@ mod tests {
                 Intent::capture(ApprovalId(1), Surface::Inline, 80, 24, composed.disclosure)
                     .is_some(),
                 "durable={durable}: an ordinary screen could not disclose an ordinary request"
+            );
+        }
+    }
+
+    #[test]
+    fn a_question_auto_puts_says_why_and_an_ordinary_screen_can_grant_it() {
+        use crate::permission::{
+            CommandPlan, MutationKind, MutationPlan, PermissionMode, PermissionSession, Preimage,
+            ProposedAction, TargetScope,
+        };
+        struct Recording(Arc<Mutex<Vec<ApprovalRequest>>>);
+        impl ApprovalPrompter for Recording {
+            fn request(&mut self, request: &ApprovalRequest) -> io::Result<ApprovalAnswer> {
+                self.0.guarded().push(request.clone());
+                Ok(ApprovalAnswer::Deny)
+            }
+        }
+        let dir = tempfile::tempdir().expect("a workspace");
+        let scope = crate::workspace::AccessScope::primary_only(dir.path()).expect("a root");
+        let limits = crate::tools::ToolLimits::default();
+        let tests = CommandPlan::prepare("python3 -m unittest", &scope, None, &limits)
+            .expect("a plannable command");
+        let startup = MutationPlan::new(
+            MutationKind::Write,
+            dir.path().join(".zshrc"),
+            ".zshrc".to_string(),
+            TargetScope::PrimaryWorkspace,
+            Preimage::Absent,
+            b"echo hi\n".to_vec(),
+        );
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let mut session = PermissionSession::new(PermissionMode::Auto)
+            .with_durable_session("01K5Z8QF3V6TQ7B2N4H9J0XWRC")
+            .with_prompter(Box::new(Recording(Arc::clone(&asked))));
+        session.decide_with_feedback(ProposedAction::Command(&tests));
+        session.decide_with_feedback(ProposedAction::Mutation(&startup));
+        let whys = [
+            "Auto mode asks because xfx does not know this command to be read-only.",
+            "Auto mode asks because `.zshrc` decides what runs later.",
+        ];
+        assert_eq!(asked.guarded().len(), whys.len());
+        for (asked, why) in asked.guarded().drain(..).zip(whys) {
+            let composed = Panel::new(asked).compose(80, 24, 1);
+            assert!(
+                composed.rows.iter().any(|row| row.trim() == why),
+                "one row says it: {:?}",
+                composed.rows
+            );
+            assert!(
+                Intent::capture(ApprovalId(1), Surface::Inline, 80, 24, composed.disclosure)
+                    .is_some(),
+                "{:?}",
+                composed.rows
             );
         }
     }
