@@ -8,7 +8,8 @@ the pinned fx v0.0.21 (`1e1110a90e22`).
 | Floor | the debug build of `8b6292874`, the full sweep before the 1.0 units |
 | Base | the release build of `d81995a88`, where this branch began (`e0ba5e2134ad`) |
 | After | the release build of `3e1f0fa38` (`f17df9162fc5`) |
-| After, last fixes | the debug build of `40ca4345d` (`aea6f005aea2`), for `menu-leave`, `p5-effort-fork-effort-backtab`, `p5-mcp-verbs`, `p5-panels-keys`, `quit` |
+| After, one more | the debug build of `40ca4345d` (`aea6f005aea2`), for `p5-mcp-verbs` |
+| After, joined with the 1.0 line | the debug build of `8b924e3f6` (`d84c844776af`), for the sixteen under **Measured again** |
 
 `/usage` reads a pinned clock from a file in a debug build alone. On a release build a scenario with that clock asks for
 today's report and proves nothing, so those ran on the debug build of `29b3845bd` (`ef4b83715bd1`).
@@ -53,16 +54,17 @@ the menu now, as in fx.
 
 | | Scenarios | Floor | Base | After | Pairs |
 |---|---:|---:|---:|---:|---:|
-| All | 73 | 139 | | **363** | 565 |
-| Those the base was measured on | 45 | 102 | 151 | **237** | 310 |
+| All | 75 | 149 | | **374** | 615 |
+| Those the base was measured on | 47 | 112 | 157 | **248** | 360 |
 
 40 scenarios match on every pair. `menu-leave` is new and in neither row.
 
-No scenario matches fewer pairs than the floor or the base.
+No scenario matches fewer pairs than the floor or the base, and none failed or timed out.
 
-Two that the ledger or the base names have no number here. `p5-panels-sweep-a` ran to its end on xfx, but the fx side
-passed its time limit on a busy machine. Read by hand, `/ultrafast` says the same in both. `p5-panels-help` did not run
-again.
+**Measured again** after the launch, question, compaction and table units were in: `fast-unconfirmed`,
+`interrupt-help`, `menu-leave`, `model`, `model-effort`, `model-speed`, `p5-ctrlo-mcp-args`,
+`p5-effort-fork-effort-backtab`, `p5-effort-fork-effort-ctrlc`, `p5-page-keys-mcp`, `p5-panels-help`,
+`p5-panels-keys`, `p5-panels-sweep-a`, `quit`, `settings`, `usage`.
 
 The base column is empty where only the floor was measured. V1-NOTICE landed between the two, so what the base has over
 the floor is its work.
@@ -119,6 +121,7 @@ the floor is its work.
 | `model-parked` | 1 | 1 | 2 | 5 |
 | `model-reask` | 1 | 1 | 2 | 4 |
 | `p5-effort-fork-effort-backtab` | 1 | 1 | 2 | 2 |
+| `p5-panels-help` | 6 | 6 | 7 | 17 |
 | `p5-panels-keys` | 0 |  | 1 | 10 |
 | `settings-model` | 0 | 0 | 1 | 3 |
 | `skills` | 5 |  | 6 | 18 |
@@ -127,10 +130,10 @@ the floor is its work.
 
 The same count before and after: `fast-override` 1 of 3, `help` 4 of 19, `model-column-reask` 1 of 4,
 `p5-ctrlo-burst-help` 0 of 3, `p5-ctrlo-burst-settings` 0 of 3, `p5-ctrlo-help` 2 of 9, `p5-input-model-swap` 3 of 4,
-`p5-mcp-verbs` 0 of 28, `p5-page-keys-settings` 0 of 19, `p5-usage-nokey` 0 of 4, `p5-usage-turns` 0 of 20,
-`settings-cats` 0 of 4, `settings-effort` 0 of 8, `settings-history` 5 of 9, `settings-model-list` 0 of 5,
-`settings-speed` 0 of 4, `statusline` 4 of 8. `p5-ctrlo-effort`, `p5-ctrlo-sessions`, `p5-effort-fork-effort-short`
-matched already on every pair.
+`p5-mcp-verbs` 0 of 28, `p5-page-keys-settings` 0 of 19, `p5-panels-sweep-a` 4 of 33, `p5-usage-nokey` 0 of 4,
+`p5-usage-turns` 0 of 20, `settings-cats` 0 of 4, `settings-effort` 0 of 8, `settings-history` 5 of 9,
+`settings-model-list` 0 of 5, `settings-speed` 0 of 4, `statusline` 4 of 8. `p5-ctrlo-effort`, `p5-ctrlo-sessions`,
+`p5-effort-fork-effort-short` matched already on every pair.
 
 | Why | Where |
 |---|---|
@@ -140,6 +143,7 @@ matched already on every pair.
 | fx draws the line being written, xfx waits for its end (V1-STREAM) | `model-reask`, `model-column-reask`, `p5-effort-fork-effort-menu` |
 | The labels of a panel are another grey (V1-THEME) | `p5-panels-keys` |
 | `tab questions` in the keys of a single question (V1-QUESTION) | `model-parked` |
+| Units still open: the words of `/copy`, `/shell reload`, `/statusline` and the panels' greys. xfx sends `/shell reload` as a prompt | `p5-panels-sweep-a`, `p5-panels-help` |
 | fx starts MCP servers later and points to `/trust`, both decided otherwise for 1.0 | `p5-mcp-verbs` |
 | Sign-in and Token Pass are left out of 1.0 | `p5-usage-nokey`, one screen each of `p5-usage-cached` and `p5-usage-budget` |
 | fx cuts a long session title at its end, xfx in its middle. V1-RESUME is changing that file | `resume` |
