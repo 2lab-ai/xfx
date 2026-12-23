@@ -566,9 +566,10 @@ fn unescaped(text: &str) -> String {
                     }
                 }
             }
+            // To its end, a BEL or `ESC \`.
             Some(']') => {
-                for next in chars.by_ref() {
-                    if next == '\u{7}' {
+                while let Some(next) = chars.next() {
+                    if next == '\u{7}' || (next == '\u{1b}' && chars.next_if_eq(&'\\').is_some()) {
                         break;
                     }
                 }

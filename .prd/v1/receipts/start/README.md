@@ -35,8 +35,8 @@ Same script, same machine, release build. The number is when the process was gon
 | SIGTERM, idle session, leads / job | 0 | 0.3 s / 0.03 s, by SIGTERM |
 | SIGTERM, frame half out, leads / job | 512 | 0.6 s / 0.3 s, by SIGTERM |
 | SIGHUP, frame half out, leads / job | 512 | 0.6 s / 0.3 s, by SIGHUP |
-| Ctrl+C twice, frame half out, leads / job | 512 | 0.7 s / 0.5 s, exit 130 |
-| Ctrl+C a third time, leads | 512 | 0.3 s |
+| Ctrl+C twice, frame half out, leads / job | 512 | 0.6 s / 0.3 s, exit 130 |
+| Ctrl+C a third time, leads | 512 | 0.3 s, by SIGINT (130 to a shell as well) |
 | SIGTERM to a stopped job | 0 | 0.01 s, by SIGTERM |
 | the terminal closes, output pending | 512 | 0.01 s, by SIGHUP |
 | `/quit` or Ctrl+D, frame half out | 512 | **waits for the terminal**, see below |
@@ -67,3 +67,32 @@ xfx in a 24x90 tmux pane of its own, under 6 and under 40 lines printed by a she
 
 An idle session writes 16 bytes, `?2004h` and `?2031h`, and the theme question at 30.5 s and 60 s after the launch, and
 nothing else in that minute.
+
+## 3. Against fx v0.0.21
+
+Matched pairs, 40x120, `cmp.sh`. Before is main at `8b6292874`; after is this unit, on its base `c35499df8`. What else
+that base brought since main is in the numbers too.
+
+| Scenario | Before | After | What still differs |
+|---|---:|---:|---|
+| `quit` | 1/4 | 4/4 | |
+| `resume-launch` | 0/4 | 4/4 | |
+| `draft-relaunch` | 2/5 | 5/5 | |
+| `settings-scrollback` | 2/5 | 5/5 | |
+| `resume` | 2/13 | 7/13 | how a long title is cut (six pairs) |
+| `links` | 3/6 | 5/6 | a transcript row |
+| `startup`, `quit-pristine`, `titles` | 1/1, 1/1, 3/3 | the same | |
+| `provider-carry`, `provider-resume` | 1/8, 1/6 | the same | tool rows (V1-ROWS); the exit's rows match |
+| `not-sent`, `rename`, `notices` | 0/6, 0/5, 0/4 | the same | other words |
+| `p5-lifecycle-osc` | 0/9 | the same | other words and the failure card, which move the rows under them |
+| `p5-panels-sweep-a` | 4/33 | none taken | the fixture answers 500 and xfx asks again, as the retry contract says, so the scenario does not end |
+| `p5-effort-fork-*` (3), `p5-image-loss-gone`, `p5-lifecycle-relhome-unsaved`, `p5-panels-sweep-b` | 11/56 | the same | rows of other units |
+
+The ledger's cause for this unit, `v21-resume-line`, covered seven pairs and is removed: fx writes the label and the
+command on two rows, in the dim grey, from the row the band began on, and so does xfx. One pair it covered still differs:
+in `not-sent`, fx names a session whose only prompts never left, and xfx makes no session for them.
+
+## Not verified
+
+- Linux. Its pty holds no output back, so the waits above should not arise there; the tests run on both.
+- A real SSH link that drops. The cases here stop reading a pty, which is what the program sees of it.
