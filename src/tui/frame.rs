@@ -240,6 +240,9 @@ pub(crate) struct Band {
     /// nothing else -- for the same reason the shadow is: a surface that was
     /// only built is on no screen.
     alternate: Option<(Vec<String>, Caret)>,
+    /// The look those rows were written in (`super::theme::turn`): they name
+    /// slots, so a change of theme leaves them equal and the screen wrong.
+    alternate_turn: u64,
     /// The screen [`Self::painted`] is a row of: the geometry it was recorded
     /// from, kept beside it so the exit cannot measure one against the other.
     painted_on: Option<(u16, u16)>,
@@ -408,6 +411,7 @@ impl Band {
             // it comes back to.
             showing: super::shell::ScreenOwner::Primary,
             alternate: None,
+            alternate_turn: 0,
             painted_on: None,
             #[cfg(test)]
             tamper: None,
@@ -538,7 +542,8 @@ impl Band {
         };
         let mut bytes = Vec::new();
         let mut surface = None;
-        if self.alternate.as_ref() != Some(&(rows.to_vec(), cursor)) {
+        let recoloured = self.alternate_turn != super::theme::turn();
+        if recoloured || self.alternate.as_ref() != Some(&(rows.to_vec(), cursor)) {
             self.paint_alternate(&mut bytes, rows, geometry, cursor);
             surface = Some((rows.to_vec(), cursor));
         }
@@ -842,6 +847,7 @@ impl Band {
             self.landed(geometry, cursor);
         } else if let Some(surface) = &frame.surface {
             self.alternate = Some(surface.clone());
+            self.alternate_turn = super::theme::turn();
         }
     }
 

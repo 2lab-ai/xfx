@@ -8046,6 +8046,30 @@ mod tests {
     }
 
     #[test]
+    fn a_report_recolours_the_page_on_the_other_plane_once() {
+        // `p5-toolgroup-ctrlo` `full-light`: Ctrl-O's page is up while the
+        // terminal goes light. Its rows name their slots, so they are the same
+        // rows, and only the theme says that the screen does not hold them.
+        let mut shell = shell();
+        let mut band = Band::new();
+        let mut failures = FrameFailures::default();
+        let mut out = screen();
+        let now = Instant::now();
+        a_turn_under_way(&mut shell, &mut band, &mut out, &mut failures, now);
+        shell.route_bytes(b"\x0f");
+        let page = tick(&mut shell, &mut band, &mut out, &mut failures, now);
+        assert!(band.on_alternate(), "Ctrl-O did not take the plane");
+        assert_eq!(fg_of(&page, "esc close"), Some(245), "{page:?}");
+        for (report, grey) in [(WENT_LIGHT, 241), (WENT_DARK, 245)] {
+            shell.route_bytes(report);
+            let page = tick(&mut shell, &mut band, &mut out, &mut failures, now);
+            assert_eq!(fg_of(&page, "esc close"), Some(grey), "{page:?}");
+            let again = tick(&mut shell, &mut band, &mut out, &mut failures, now);
+            assert_eq!(again, "", "the page was written twice");
+        }
+    }
+
+    #[test]
     fn a_theme_that_is_picked_repaints_what_is_on_the_screen() {
         // Each kind of row the document holds: prose, a table's cell and its
         // rules, a quote, a list, code, and a tool group's rows.
