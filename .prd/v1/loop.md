@@ -22,12 +22,10 @@ machine-wide lock, and at most one of them owns `src/tui/shell.rs`.
 
 | ID | Status | Branch | Scope and next evidence |
 |---|---|---|---|
-| V1-LONGCMD | 🟡 | v1/longcmd | A three-minute command finishes. Wait, stop, quit and hang-up leave no process behind. |
 | V1-RESUME | 🟡 | v1/resume | Folder question, question asked again, note on calls that may have run, 100 MB log. |
 | V1-FORK | 🔴 | v1/fork | Fork after the last turn, title on demand, titles on llmux. |
-| V1-MCP | 🟡 | v1/mcp | Connecting row, left-out reasons, missing command, outside edits, five-minute limit. |
 | V1-AUTO | 🟡 | v1/auto | `auto` asks where a person can answer instead of refusing. Security review. |
-| V1-ISSUES | 🔴 | v1/issues | #6, #14, #16, #27 by code and test. `doctor` exit code. Also: a blank line between the answers of two steps in plain and `--json` output, as in fx. An answer with nothing in it is asked for once more and then said. |
+| V1-ISSUES | 🟡 | v1/issues | #6, #14, #16, #27 by code and test. `doctor` exit code. Also: a blank line between the answers of two steps in plain and `--json` output, as in fx. An answer with nothing in it is asked for once more and then said. |
 | V1-MENUS | 🟡 | v1/menus | Esc, Ctrl+C, Ctrl+D and Ctrl+O on every menu with a draft and an image. |
 | V1-ROWS | 🟡 | v1/rows | v0.0.21 row corpus and paired captures. |
 | V1-STREAM | 🔴 | v1/stream | Partial lines formatted, no flicker, bounded frames. |
@@ -40,7 +38,7 @@ machine-wide lock, and at most one of them owns `src/tui/shell.rs`.
 | V1-COPY | 🔴 | v1/copy | Targets and picker. Text paste. |
 | V1-SLASH | 🔴 | v1/slash | Registry, arguments, retired aliases, help entries. |
 | V1-CALLS | 🔴 | v1/calls | One line per call with model, time and tokens. |
-| V1-CRASH | 🔴 | v1/crash | Forced panic leaves a 0600 masked record. |
+| V1-CRASH | 🟡 | v1/crash | Forced panic leaves a 0600 masked record. |
 | V1-LONGTURN | 🔴 | v1/longturn | Key-to-frame time with 500 tool rows, resize pairs. Build only what the numbers ask. |
 | V1-QA | 🔴 | — | Paired screens, journeys 1 to 5, full v0.0.21 sweep at the release head against the V1-REPIN floor. |
 | V1-MERGE | 🔴 | #129 | Hosted CI green at the exact head. Reviews closed. |
