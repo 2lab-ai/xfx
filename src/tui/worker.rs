@@ -4292,9 +4292,6 @@ async fn compact_between_turns(
     if !state.has_context_to_compact() {
         return Feedback::NoOp;
     }
-    if let Some(open) = state.conversation.as_mut() {
-        open.recorder.conclude_left_turn();
-    }
     // A compaction admitted as work takes the next turn id, as upstream's does
     // (`queued.turn_id = debug_trace.nextTurnId()`, `worker_runtime.zig:989`).
     let context = Context {
@@ -4320,6 +4317,9 @@ async fn compact_between_turns(
             "ContextCompactionUnavailable",
         );
         return Feedback::NotStarted;
+    }
+    if let Some(open) = state.conversation.as_mut() {
+        open.recorder.conclude_left_turn();
     }
     let size = state.compaction_size();
     compact_conversation(state, size, Origin::Manual, context, events, turn).await
@@ -6464,11 +6464,6 @@ async fn one_turn(
     if let Err(message) = state.ready(&turn.mirror) {
         return not_sent(events, turn, message).await;
     }
-    if fresh {
-        if let Some(open) = state.conversation.as_mut() {
-            open.recorder.conclude_left_turn();
-        }
-    }
     let carries_images = !images.is_empty()
         || state.conversation.as_ref().is_some_and(|conversation| {
             conversation
@@ -6633,6 +6628,10 @@ async fn one_turn(
         .as_mut()
         .expect("the conversation was just opened");
 
+    // Past every refusal, which writes nothing.
+    if fresh {
+        conversation.recorder.conclude_left_turn();
+    }
     record_resumed_selection(
         conversation,
         &mut state.unrecorded_resume,
@@ -10118,16 +10117,18 @@ mod tests {
             .iter()
             .filter_map(|event| event["kind"].as_str())
             .collect();
+        // The saved session's one turn has no end of its own.
         assert_eq!(
-            kinds[..3],
+            kinds[..4],
             [
+                "turn_concluded",
                 "preferences_changed",
                 "project_context_recorded",
                 "user_message"
             ],
             "{kinds:?}"
         );
-        assert_eq!(appended[0]["permission_mode"], "yolo", "{}", appended[0]);
+        assert_eq!(appended[1]["permission_mode"], "yolo", "{}", appended[1]);
         assert_eq!(
             kinds
                 .iter()
