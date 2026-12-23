@@ -1666,9 +1666,13 @@ mod tests {
         }
     }
 
-    /// The record's rows as text, without what each is.
-    fn texts(rows: Vec<(String, DocumentRow)>) -> Vec<String> {
-        rows.into_iter().map(|(row, _)| row).collect()
+    /// The rows the document keeps for `answers`, as text.
+    fn kept(panel: &QuestionPanel, answers: &[&str], cols: u16) -> Vec<String> {
+        let answers: Vec<String> = answers.iter().map(|answer| answer.to_string()).collect();
+        resolution_rows(&panel.resolved(&answers), cols, &ANY)
+            .iter()
+            .map(|(row, _)| unpainted(row))
+            .collect()
     }
 
     /// One bracketed paste of `text`, byte by byte, as the decoder hands it on.
@@ -2022,7 +2026,8 @@ mod tests {
         // `fx-p5-input-question20-40x120-q20-answered.full`).
         let panel = batch(20);
         let answers: Vec<String> = (1..=20).map(|index| format!("Keep {index}")).collect();
-        let rows = texts(panel.answered_with(&answers, 120, "", ""));
+        let answers: Vec<&str> = answers.iter().map(String::as_str).collect();
+        let rows = kept(&panel, &answers, 120);
         assert_eq!(rows.len(), 40);
         assert_eq!(rows[0], "  1) Pick 1?");
         assert_eq!(rows[1], "     Keep 1");
@@ -2161,11 +2166,7 @@ mod tests {
                 }
                 // And the rows the document keeps once it is answered, the
                 // question and the answer the user gave.
-                let answered: Vec<String> = panel
-                    .answered_with(std::slice::from_ref(&text), 120, "", "")
-                    .into_iter()
-                    .map(|(row, _)| row)
-                    .collect();
+                let answered = kept(&panel, &[&text], 120);
                 if let Some(why) = hides(&answered, 120, character, cells, tail) {
                     hidden.push(format!("{what}, answered: {why}"));
                 }
@@ -2196,7 +2197,7 @@ mod tests {
         });
         super::super::approval_view::wider_terminal::assert_shown_whole(
             "question label",
-            &panel.rows(40, 60),
+            &panel.rows(40, 120),
             40,
             "\u{915}",
             201,
@@ -2513,7 +2514,7 @@ mod tests {
         // `fx-question-markdown-40x120-panel` and `-panel-60`, on v0.0.21.
         let panel = markdown(
             "Pick a **plan**:\n\n- *Fast* cuts today\n- **Safe** waits for the soak run to end \
-             and for a second reading\n  - nested\n\n```sh\ngit tag v1\n```\n\n\
+             and for a second reading of every screen\n  - nested\n\n```sh\ngit tag v1\n```\n\n\
              | Plan | Days |\n|---|---:|\n| Fast | 0 |",
             "Ships **today**\n- no soak",
         );
@@ -2523,8 +2524,8 @@ mod tests {
                 "  Pick a plan:",
                 "",
                 "  • Fast cuts today",
-                "  • Safe waits for the soak run to end and for a second",
-                "    reading",
+                "  • Safe waits for the soak run to end and for a second ",
+                "    reading of every screen",
                 "    • nested",
                 "",
                 "  ─ sh ─────",
@@ -2545,7 +2546,8 @@ mod tests {
             ]
         );
         assert!(panel.rows(120, 40).contains(
-            &"  • Safe waits for the soak run to end and for a second reading".to_string()
+            &"  • Safe waits for the soak run to end and for a second reading of every screen"
+                .to_string()
         ));
     }
 
@@ -2675,7 +2677,7 @@ mod tests {
         assert_eq!(
             captured().painted(120, 40, &DARK),
             vec![
-                "  \u{1b}[1mWhich database should I use?\u{1b}[0m".to_string(),
+                "\u{1b}[1m  Which database should I use?\u{1b}[0m".to_string(),
                 String::new(),
                 "\u{1b}[1;38;5;255m    1) Postgres\u{1b}[0m                      \
                  \u{1b}[38;5;245mRelational, strong consistency\u{1b}[0m"
@@ -3089,7 +3091,7 @@ mod tests {
         // column on every row -- or a cell after a label that reached it.
         assert_eq!(
             rows[2],
-            "    1) Run the complete verification Keep the entire explanation visible even"
+            "    1) Run the complete verification Keep the entire explanation visible even "
         );
         assert_eq!(
             rows[3],
@@ -3272,7 +3274,7 @@ mod tests {
         let panel = captured();
         let answers = vec!["SQLite".to_string(), "Yes".to_string()];
         assert_eq!(
-            texts(panel.answered_with(&answers, 120, "", "")),
+            kept(&panel, &["SQLite", "Yes"], 120),
             vec![
                 "  1) Which database should I use?",
                 "     SQLite",
@@ -3283,7 +3285,7 @@ mod tests {
         // And each row says what it is, so a theme report repaints the
         // answer's grey as the answer's (`DocumentRow::Answer`).
         assert_eq!(
-            panel.answered_rows(&answers, 120, &DARK),
+            resolution_rows(&panel.resolved(&answers), 120, &DARK),
             vec![
                 (
                     "  1) Which database should I use?".to_string(),
@@ -3305,22 +3307,19 @@ mod tests {
     #[test]
     fn a_long_question_and_answer_hang_under_the_question_text() {
         // e2e `tui-decision-prompts.test.ts:2625-2694`: no ellipsis, every
-        // continuation five columns in.
+        // continuation five columns in. The question wraps as an answer does,
+        // which gives a line's last word company.
         let panel = QuestionPanel::new(one_entry(
             "When you ask fx to ask a question the question text must remain fully visible",
         ));
-        let rows = texts(panel.answered_with(
-            &["a freeform answer that is much too long for one row".to_string()],
-            40,
-            "",
-            "",
-        ));
+        let answer = "a freeform answer that is much too long for one row";
+        let rows = kept(&panel, &[answer], 40);
         assert_eq!(
             rows,
             vec![
-                "  1) When you ask fx to ask a question",
-                "     the question text must remain fully",
-                "     visible",
+                "  1) When you ask fx to ask a question ",
+                "     the question text must remain ",
+                "     fully visible",
                 "     a freeform answer that is much too",
                 "     long for one row",
             ]
@@ -3333,55 +3332,53 @@ mod tests {
         // (`crate::tools::question`'s `bounded`), and the record shows the
         // encoding rather than an invisible character the model was told about.
         let panel = QuestionPanel::new(one_entry("Proceed?"));
-        assert_eq!(
-            texts(panel.answered_with(&["a\u{200b}b".to_string()], 80, "", ""))[1],
-            "     a\\u{200b}b"
-        );
-        // An empty freeform answer is still a row.
-        assert_eq!(
-            texts(panel.answered_with(&[String::new()], 80, "", "")),
-            vec!["  1) Proceed?", "     "]
-        );
+        assert_eq!(kept(&panel, &["a\u{200b}b"], 80)[1], "     a\\u{200b}b");
+        // An empty answer, which an older session can hold, is still a row.
+        assert_eq!(kept(&panel, &[""], 80), vec!["  1) Proceed?", "     "]);
         // A line break in an answer is a row break in the record, hung like
         // the rest (`writeResolutionField`, `question_ui.zig:478-496`).
         assert_eq!(
-            texts(panel.answered_with(&["one\ntwo".to_string()], 80, "", "")),
+            kept(&panel, &["one\ntwo"], 80),
             vec!["  1) Proceed?", "     one", "     two"]
         );
     }
 
     #[test]
-    fn the_height_the_window_is_chosen_by_is_the_height_that_is_painted() {
-        // `shape` counts the open field as one row without wrapping the draft
-        // (`option_height`); the paint wraps it. The two have to agree on every
-        // kind of choice, or the band is solved for a block of one height and
-        // painted with another.
-        let mut panel = captured();
-        let counted = |panel: &QuestionPanel, cols: u16, rows: u16| {
-            let entry = panel.entry().expect("a question");
-            let shape = panel.shape(cols, rows);
-            title_rows(&entry.question, cols, Pens::PLAIN).len()
-                + 2
-                + (shape.top..shape.top + shape.visible)
-                    .map(|index| option_height(entry, index, cols, rows))
-                    .sum::<usize>()
-        };
-        for cols in [20, 40, 51, 60, 80, 120] {
-            assert_eq!(counted(&panel, cols, 40), panel.rows(cols, 40).len());
+    fn the_marked_choice_is_on_the_screen_at_every_size_the_batch_is_put_on() {
+        let long = markdown(
+            "Pick:\n\n- one\n- two\n\n| a | b |\n|---|---|\n| c | d |\n\nwords words words",
+            "A description\n- of three\n- lines",
+        );
+        for mut panel in [captured(), six(), long] {
+            let slot = panel.entry().expect("a question").freeform();
+            panel.entry_mut().selected = slot;
+            paste(&mut panel, &"typed ".repeat(30), 40, 24);
+            for selected in 0..=slot {
+                panel.entry_mut().selected = selected;
+                for (cols, terminal_rows) in (20..90)
+                    .step_by(7)
+                    .flat_map(|c| (8..40).map(move |r| (c, r)))
+                {
+                    let height = panel.height(cols, terminal_rows);
+                    if !panel.presents_choices(cols, terminal_rows) {
+                        assert!(terminal_rows < 10, "{cols}x{terminal_rows}: refused");
+                        continue;
+                    }
+                    assert!(super::super::layout::fits_approval(
+                        terminal_rows,
+                        cols,
+                        height
+                    ));
+                    let rows = panel.rows(cols, terminal_rows);
+                    let row = &rows[usize::from(panel.caret_row(cols, terminal_rows))];
+                    let own = format!("{}) ", selected + 1);
+                    assert!(
+                        row.contains(&own) || selected == slot && row.starts_with("       "),
+                        "{cols}x{terminal_rows}, choice {selected}: {row:?} in {rows:#?}"
+                    );
+                }
+            }
         }
-        panel.apply(Act::Text('4'), 120, 40);
-        for _ in 0..300 {
-            panel.apply(Act::Text('w'), 120, 40);
-        }
-        for cols in [20, 40, 51, 60, 80, 120] {
-            assert_eq!(counted(&panel, cols, 40), panel.rows(cols, 40).len());
-        }
-        // Unmarked, the slot reads as the draft and wraps like a label.
-        panel.apply(Act::Up, 120, 40);
-        for cols in [20, 40, 51, 60, 80, 120] {
-            assert_eq!(counted(&panel, cols, 40), panel.rows(cols, 40).len());
-        }
-        assert!(panel.rows(40, 40).len() > captured().rows(40, 40).len());
     }
 
     #[test]
