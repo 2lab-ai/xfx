@@ -2335,7 +2335,8 @@ fn a_turn_that_ends_in_any_way_leaves_the_terminal_marking_no_paste() {
             "two Ctrl-C" => {
                 turn.session.type_bytes(&[0x03]);
                 turn.session.wait_for("interrupted");
-                turn.session.type_bytes(&[0x03]);
+                // The first one ends it too, and may have by now.
+                let _ = rustix::io::write(&*turn.session.master, &[0x03]);
             }
             _ => {
                 turn.asks.store(true, Ordering::SeqCst);
