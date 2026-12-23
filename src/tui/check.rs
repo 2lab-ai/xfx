@@ -681,6 +681,9 @@ pub(crate) struct TerminalModel {
     /// cell and no caret, so without a record of its own it would be the one
     /// sequence a frame could carry unnoticed.
     statuses: Vec<StatusRecord>,
+    /// The `OSC 10`, `11`, `110` and `111` this vector wrote, in order: the
+    /// same again.
+    colours: Vec<super::theme::ColourOrder>,
     /// What the last SGR left switched on, and therefore what the next cell is
     /// painted in.
     pen: Color,
@@ -773,6 +776,7 @@ impl TerminalModel {
             queries: Vec::new(),
             bells: 0,
             statuses: Vec::new(),
+            colours: Vec::new(),
             pen: Color::Default,
             link: None,
             effects: Vec::new(),
@@ -1080,6 +1084,9 @@ pub(crate) enum Intent<'a> {
     /// `commit_or_hold`), as fx writes its title outside any frame
     /// (`syncTerminalTitleWith`, `app_session_runtime.zig:2965-2987@481104fd`).
     Title(&'a str),
+    /// The terminal's own text and background, set to a theme's or given back
+    /// to its user (`super::theme::colour_orders`), and nothing else.
+    Colours(&'a [super::theme::ColourOrder]),
     /// `/sound`'s terminal bells, exactly this many and nothing else: no cell,
     /// no caret, no mode -- the byte a multiplexer marks a pane for, and the
     /// one every other intent declares none of.
@@ -1822,6 +1829,7 @@ struct Metadata {
     saved_cursor: Option<(u16, u16)>,
     bells: u16,
     statuses: Vec<StatusRecord>,
+    colours: Vec<super::theme::ColourOrder>,
 }
 
 impl Metadata {
@@ -1838,6 +1846,7 @@ impl Metadata {
             saved_cursor: model.saved_cursor,
             bells: model.bells,
             statuses: model.statuses.clone(),
+            colours: model.colours.clone(),
         }
     }
 
@@ -1885,6 +1894,9 @@ impl Metadata {
                 "a program status that is not the one declared"
             });
         }
+        if self.colours != other.colours {
+            return Some("a terminal colour this vector did not declare");
+        }
         None
     }
 }
@@ -1910,6 +1922,7 @@ fn expected_metadata(seed: &TerminalModel, declared: &Declared<'_>) -> Metadata 
         saved_cursor,
         bells: 0,
         statuses: Vec::new(),
+        colours: Vec::new(),
     };
     match &declared.intent {
         Intent::Primary {
@@ -1974,6 +1987,10 @@ fn expected_metadata(seed: &TerminalModel, declared: &Declared<'_>) -> Metadata 
             shown_title: Some((*title).to_string()),
             ..unchanged(None)
         },
+        Intent::Colours(orders) => Metadata {
+            colours: orders.to_vec(),
+            ..unchanged(None)
+        },
     }
 }
 
@@ -2025,7 +2042,8 @@ fn check_cells(
         | Intent::Queries(_)
         | Intent::Bell { .. }
         | Intent::ProgramStatus(_)
-        | Intent::Title(_) => {
+        | Intent::Title(_)
+        | Intent::Colours(_) => {
             if !model.effects.is_empty() {
                 return Err(Reject::new(
                     "a vector that moved a cell it did not declare",
@@ -2876,8 +2894,8 @@ fn private_mode(
     Ok(())
 }
 
-/// `OSC 0`, the background query, an `OSC 8` hyperlink and an `OSC 7501`
-/// program status, and nothing else.
+/// `OSC 0`, the background query, the terminal's own two colours, an `OSC 8`
+/// hyperlink and an `OSC 7501` program status, and nothing else.
 fn operating_system_command(
     model: &mut TerminalModel,
     bytes: &[u8],
@@ -2921,6 +2939,14 @@ fn operating_system_command(
             ));
         }
         model.queries.push(QueryId::Background);
+    } else if let Some(order) = colour_order(body) {
+        if terminator != 2 {
+            return Err(Reject::new(
+                "a terminal colour this crate does not spell that way",
+                at,
+            ));
+        }
+        model.colours.push(order);
     } else if let Some(report) = body.strip_prefix("7501;") {
         if terminator != 2 {
             return Err(Reject::new(
@@ -2944,6 +2970,25 @@ fn operating_system_command(
         return Err(Reject::new("a string sequence outside the alphabet", at));
     }
     Ok(end + terminator - at)
+}
+
+/// The one an `OSC 10`, `11`, `110` or `111` gives: six lower-case hexadecimal
+/// digits behind a `#`, or nothing at all. A parser of its own, for
+/// [`wire_link`]'s reason.
+fn colour_order(body: &str) -> Option<super::theme::ColourOrder> {
+    match body {
+        "110" => return Some((10, None)),
+        "111" => return Some((11, None)),
+        _ => {}
+    }
+    let (which, colour) = body.split_once(";#")?;
+    let which = ["10", "11"].iter().position(|name| *name == which)?;
+    let hex = |byte: u8| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte);
+    if colour.len() != 6 || !colour.bytes().all(hex) {
+        return None;
+    }
+    let [_, r, g, b] = u32::from_str_radix(colour, 16).ok()?.to_be_bytes();
+    Some((10 + which as u8, Some([r, g, b])))
 }
 
 /// What one `OSC 7501` on the wire did to the terminal's program status
@@ -4063,6 +4108,44 @@ mod tests {
 
         let ordered = b"\x1b]11;?\x1b\\\x1b[6n".to_vec();
         preflight(&model, &ordered, &declared).expect("the order the fence needs");
+    }
+
+    #[test]
+    fn a_terminal_colour_is_one_order_and_only_inside_its_own_vector() {
+        let seed = TerminalModel::seed_modes(1, 1, ModeSet::fresh(), 0, PlaneKind::Primary);
+        let holds = |bytes: &str, orders: &[(u8, Option<[u8; 3]>)]| {
+            let declared =
+                Declared::new(Intent::Colours(orders), Footprint::none(PlaneKind::Primary));
+            preflight(&seed, bytes.as_bytes(), &declared).map(|_| ())
+        };
+        let both = [
+            (10, Some([0xc8, 0x0d, 0xf5])),
+            (11, Some([0x0b, 0x3d, 0x0b])),
+        ];
+        holds("\u{1b}]10;#c80df5\u{1b}\\\u{1b}]11;#0b3d0b\u{1b}\\", &both)
+            .expect("the two colours");
+        let back = [(10, None), (11, None)];
+        holds("\u{1b}]110\u{1b}\\\u{1b}]111\u{1b}\\", &back).expect("the two resets");
+        // What was declared, in that order, and nothing beside it.
+        holds("\u{1b}]10;#c80df5\u{1b}\\", &both).expect_err("one of the two");
+        holds("\u{1b}]110\u{1b}\\", &[]).expect_err("a reset nobody declared");
+        holds("\u{1b}]110\u{1b}\\\u{1b}[1;1Hx", &back[..1]).expect_err("a cell beside it");
+        // And of the family, these four spellings.
+        for other in [
+            "\u{1b}]10;#c80df5\u{7}",
+            "\u{1b}]10;?\u{1b}\\",
+            "\u{1b}]10;red\u{1b}\\",
+            "\u{1b}]10;#C80DF5\u{1b}\\",
+            "\u{1b}]10;#c80df\u{1b}\\",
+            "\u{1b}]10;#c80df5ff\u{1b}\\",
+            "\u{1b}]10;#+80df5\u{1b}\\",
+            "\u{1b}]12;#c80df5\u{1b}\\",
+            "\u{1b}]4;1;#c80df5\u{1b}\\",
+            "\u{1b}]112\u{1b}\\",
+            "\u{1b}]104\u{1b}\\",
+        ] {
+            decoded(other.as_bytes()).expect_err(other);
+        }
     }
 
     #[test]

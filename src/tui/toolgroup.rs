@@ -2982,6 +2982,7 @@ mod tests {
     /// palette, so a palette that drifted is caught here rather than agreed
     /// with.
     const HINT: &str = Slot::Hint.tag();
+    const CARD: &str = Slot::CardMarker.tag();
     const TEXT: &str = Slot::Statusline.tag();
     const WORD: &str = Slot::Function.tag();
     const RESET: &str = "\u{1b}[0m";
@@ -3253,7 +3254,7 @@ mod tests {
         let rows = painted(&calls().did(reads("a.txt")).ran("ls").closed().group, DARK);
         assert_eq!(
             rows[0],
-            format!("{HINT}\u{25cf}{RESET} {TEXT}Ran a command, read a file \u{2713}{RESET}")
+            format!("{CARD}\u{25cf}{RESET} {TEXT}Ran a command, read a file \u{2713}{RESET}")
         );
         assert_eq!(rows[1], format!("{TEXT}\u{251c} Read a.txt{RESET}"));
         assert!(
@@ -4745,7 +4746,7 @@ mod tests {
         let rows = painted(&calls().did(mcp_call("mcp_web_echo")).group, DARK);
         assert_eq!(
             rows[0],
-            format!("{HINT}\u{25cf}{RESET} {TEXT}Used Web to echo{RESET}")
+            format!("{CARD}\u{25cf}{RESET} {TEXT}Used Web to echo{RESET}")
         );
         let group = calls().running(mcp_call("mcp_web_echo"));
         assert!(!group.group.running_command() || group.group.running());

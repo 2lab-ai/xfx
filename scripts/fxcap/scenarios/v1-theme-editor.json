@@ -1,0 +1,19 @@
+{
+  "name": "Editor",
+  "colors": {
+    "editor.background": "#1e1e1e",
+    "editor.foreground": "#d4d4d4",
+    "editorLineNumber.foreground": "#85858580",
+    "textLink.foreground": "#3794ff",
+    "terminal.ansiCyan": "#11a8cd",
+    "terminal.ansiRed": "#cd3131",
+    "focusBorder": "#007fd4",
+    "editor.lineHighlightBackground": "#ffffff20"
+  },
+  "tokenColors": [
+    { "scope": ["keyword", "storage.type"], "settings": { "foreground": "#569cd6" } },
+    { "scope": "string", "settings": { "foreground": "#ce9178", "fontStyle": "italic" } },
+    { "scope": "entity.name.function, support.function", "settings": { "foreground": "#dcdcaa" } },
+    { "scope": "source punctuation", "settings": { "foreground": "#ff0000" } }
+  ]
+}

@@ -976,6 +976,8 @@ fn adopt_resume(shell: &mut Shell, band: &mut Band, plane_restored: bool) {
         // cleared nothing, and the record still says what it said. Owed to
         // this tick's frame, and written after it ([`commit_tick`]).
         shell.owe_program_status_resume();
+        // And with it the terminal's own colours.
+        shell.colours_given_back();
     }
     // Through the shell's own door rather than by asking for the reason
     // directly: a resume is not only a frame the band owes, it is the moment
@@ -1141,38 +1143,39 @@ fn commit_frame_led(
     // stops being worth anything.
     if shell.take_theme_query() {
         let query = super::theme::MODE_QUERY.as_bytes();
-        if let Err(emit) = check_theme_query(query, band.on_alternate())
-            .map_err(Emit::rejected)
-            .and_then(|()| out.emit(query))
-        {
-            // The same disposal `/clear` gets, for the same reasons.
-            // `Rejected` and `ZeroProgress` moved no byte, so the question is
-            // handed back and offered again next tick under the existing
-            // budget. A prefix asked nothing either, and moved no cell: the
-            // cleanup's `CAN` ends the sequence it left open, and the whole
-            // query goes once more in this same call ([`recover_tear`]). The
-            // cleanup shows the caret too, so a frame is owed.
-            //
-            // **And a query that lands does not mend the budget.** A frame is
-            // what proves the screen is taking bytes; seven bytes with no cells
-            // behind them are not, and calling `succeeded` here would let a
-            // session that has refused every frame for `FRAME_BUDGET` reset the
-            // run each time a resync happened to slip through.
-            if matches!(emit, Emit::Partial { .. }) {
-                shell.render.request(Reason::Footer);
-                return recover_tear(emit, failures, now, "theme query", || {
-                    write_cleanup(out)?;
-                    out.emit(query)
-                });
-            }
-            return match disposed(emit, failures, now) {
-                Some(fatal) => Err(fatal),
-                None => {
-                    shell.restore_theme_query();
-                    Ok(())
-                }
-            };
+        let checked = check_aside(
+            query,
+            super::check::Intent::Queries(&[super::check::QueryId::ThemeMode]),
+            band.on_alternate(),
+        );
+        if let Err(emit) = checked.and_then(|()| out.emit(query)) {
+            return aside_refused(shell, out, failures, now, emit, query, "theme query", |s| {
+                s.restore_theme_query();
+            });
         }
+    }
+    // The terminal's own text and background, where the theme sets them, for
+    // the same reasons in the same place: ahead of the frame that is painted
+    // for them. Said before they are written, because a signal that lands
+    // between the two has to give them back (`super::term::abnormal_restore`).
+    if let Some((was, orders)) = shell.take_colour_orders() {
+        super::term::recoloured(true);
+        let bytes = super::theme::spelled_orders(&orders);
+        let intent = super::check::Intent::Colours(&orders);
+        let checked = check_aside(bytes.as_bytes(), intent, band.on_alternate());
+        if let Err(emit) = checked.and_then(|()| out.emit(bytes.as_bytes())) {
+            return aside_refused(
+                shell,
+                out,
+                failures,
+                now,
+                emit,
+                bytes.as_bytes(),
+                "terminal colours",
+                |shell| shell.restore_colour_orders(was),
+            );
+        }
+        super::term::recoloured(shell.coloured_terminal());
     }
     // `/resume`'s terminal reset is not written here: it is the first part of
     // the primary plane's update ([`commit_primary`]), ahead of the replay it
@@ -1717,23 +1720,25 @@ fn check_bells(bytes: &[u8], rings: u16) -> io::Result<()> {
     Ok(())
 }
 
-/// What the theme query says it does: **nothing at all** except ask.
+/// A vector ahead of the frame that moves no cell, no caret and no mode -- the
+/// theme query, the terminal's own colours -- against `intent`, which is the
+/// whole of what it does.
 ///
-/// One query, no cell, no caret and no mode. The screen is one cell because a
-/// vector with no footprint needs no more: a query that moved a cell is refused
-/// by the emptiness check whatever size the model is, which is the same
-/// argument [`super::probe`]'s launch queries make.
+/// The screen is one cell because a vector with no footprint needs no more: one
+/// that moved a cell is refused by the emptiness check whatever size the model
+/// is, which is the same argument [`super::probe`]'s launch queries make.
 ///
-/// **The plane is the one the terminal is really on, and this is the one vector
-/// where that cannot be proved by anything being refused.** `Intent::Queries`
-/// licenses no row on *either* buffer and holds the caret to the one the seed
-/// had, so seven bytes that touch neither are accepted against either seed --
-/// the plane is passed because it is the true statement about where these bytes
-/// land, not because a wrong one would be caught here. Stated rather than left
-/// implied, and asserted as independence rather than as a guard
-/// (`a_theme_query_is_accepted_on_either_plane_and_moves_no_cell_on_either`), so
-/// that nobody reads a passing check as proof the plane was considered.
-fn check_theme_query(bytes: &[u8], on_alternate: bool) -> io::Result<()> {
+/// **The plane is the one the terminal is really on, and nothing here proves
+/// that.** These intents license no row on *either* buffer and hold the caret
+/// to the one the seed had, so bytes that touch neither are accepted against
+/// either seed; it is passed because it is the true statement about where they
+/// land, not because a wrong one would be caught
+/// (`a_theme_query_is_accepted_on_either_plane_and_moves_no_cell_on_either`).
+fn check_aside(
+    bytes: &[u8],
+    intent: super::check::Intent<'_>,
+    on_alternate: bool,
+) -> Result<(), Emit> {
     let plane = if on_alternate {
         super::check::PlaneKind::Alternate
     } else {
@@ -1742,12 +1747,51 @@ fn check_theme_query(bytes: &[u8], on_alternate: bool) -> io::Result<()> {
     super::check::preflight(
         &super::check::TerminalModel::seed_modes(1, 1, super::check::ModeSet::fresh(), 0, plane),
         bytes,
-        &super::check::Declared::new(
-            super::check::Intent::Queries(&[super::check::QueryId::ThemeMode]),
-            super::check::Footprint::none(plane),
-        ),
-    )?;
-    Ok(())
+        &super::check::Declared::new(intent, super::check::Footprint::none(plane)),
+    )
+    .map(|_| ())
+    .map_err(Emit::rejected)
+}
+
+/// What becomes of such a vector the terminal did not take whole.
+///
+/// The same disposal `/clear` gets, for the same reasons. `Rejected` and
+/// `ZeroProgress` moved no byte, so what it said is handed back (`owed`) and
+/// offered again next tick under the existing budget. A prefix said nothing
+/// either, and moved no cell: the cleanup's `CAN` ends the sequence it left
+/// open, and the whole vector goes once more in this same call
+/// ([`recover_tear`]). The cleanup shows the caret too, so a frame is owed.
+///
+/// **And one that lands does not mend the budget.** A frame is what proves the
+/// screen is taking bytes; a few bytes with no cells behind them are not, and
+/// calling `succeeded` for them would let a session that has refused every
+/// frame for `FRAME_BUDGET` reset the run each time one happened to slip
+/// through.
+#[allow(clippy::too_many_arguments)]
+fn aside_refused(
+    shell: &mut Shell,
+    out: &mut impl Sink,
+    failures: &mut FrameFailures,
+    now: Instant,
+    emit: Emit,
+    bytes: &[u8],
+    what: &'static str,
+    owed: impl FnOnce(&mut Shell),
+) -> io::Result<()> {
+    if matches!(emit, Emit::Partial { .. }) {
+        shell.render.request(Reason::Footer);
+        return recover_tear(emit, failures, now, what, || {
+            write_cleanup(out)?;
+            out.emit(bytes)
+        });
+    }
+    match disposed(emit, failures, now) {
+        Some(fatal) => Err(fatal),
+        None => {
+            owed(shell);
+            Ok(())
+        }
+    }
 }
 
 /// The band's own frame on the **primary** plane: the rows the session wants
@@ -6141,21 +6185,29 @@ mod tests {
         // What the declaration can and cannot prove, asserted rather than
         // implied. These bytes touch no cell on the primary buffer and none on
         // the borrowed one, so the output check accepts them against a seed
-        // that names either -- which is why `check_theme_query`'s plane is a
+        // that names either -- which is why `check_aside`'s plane is a
         // true statement about where the bytes land rather than a guard. A
         // future edit that gave this vector a cell would find exactly one of
         // these two accepting it.
         for on_alternate in [false, true] {
-            check_theme_query(THEME_QUERY.as_bytes(), on_alternate)
-                .unwrap_or_else(|err| panic!("on_alternate={on_alternate}: {err}"));
+            check_aside(
+                THEME_QUERY.as_bytes(),
+                super::super::check::Intent::Queries(&[super::super::check::QueryId::ThemeMode]),
+                on_alternate,
+            )
+            .unwrap_or_else(|err| panic!("on_alternate={on_alternate}: {err}"));
         }
         // And the emptiness is what carries it: a vector that placed a cell is
         // refused on both, so "accepted on either" is a statement about *this*
         // vector and not about the intent being lax.
         for on_alternate in [false, true] {
             let with_a_cell = format!("{THEME_QUERY}\u{1b}[1;1Hx");
-            check_theme_query(with_a_cell.as_bytes(), on_alternate)
-                .expect_err("a query vector that wrote a cell");
+            check_aside(
+                with_a_cell.as_bytes(),
+                super::super::check::Intent::Queries(&[super::super::check::QueryId::ThemeMode]),
+                on_alternate,
+            )
+            .expect_err("a query vector that wrote a cell");
         }
     }
 
@@ -6245,6 +6297,116 @@ mod tests {
             1,
             "the query was forgotten, or asked twice: {text:?}"
         );
+    }
+
+    /// A session whose `/theme night` sets the terminal's own two colours, and
+    /// what that is on the wire.
+    fn a_session_with_a_night_theme() -> (tempfile::TempDir, Fixture) {
+        let home = tempfile::tempdir().expect("a home");
+        let themes = home.path().join(".xfx/themes");
+        std::fs::create_dir_all(&themes).expect("a folder");
+        let night = r##"{"background": "#0B3D0B", "colors": {"foreground": "#c80df5"}}"##;
+        std::fs::write(themes.join("night.json"), night).expect("a theme");
+        let config = crate::config::RuntimeConfig::load_with(
+            &crate::config::Environment::new(
+                Some(home.path().to_path_buf()),
+                std::collections::BTreeMap::new(),
+            ),
+            home.path(),
+        )
+        .expect("a configuration");
+        let dark = Some(super::super::theme::Mode::Dark);
+        let (themes, _) = super::super::theme_command::Themes::launch(&config, None, dark, true);
+        let mut shell = shell();
+        shell.dress(themes);
+        (home, shell)
+    }
+
+    const NIGHT: &str = "\u{1b}]10;#c80df5\u{1b}\\\u{1b}]11;#0b3d0b\u{1b}\\";
+    const DAY: &str = "\u{1b}]110\u{1b}\\\u{1b}]111\u{1b}\\";
+
+    #[test]
+    fn a_themes_text_and_background_are_set_once_ahead_of_its_frame_and_given_back() {
+        let (_home, mut shell) = a_session_with_a_night_theme();
+        let mut band = Band::new();
+        let first = vectors_of(&mut shell, &mut band);
+        assert!(
+            !first.iter().any(|vector| vector.contains("\u{1b}]1")),
+            "a theme with no colours for it told the terminal some: {first:?}"
+        );
+        shell.route_bytes(b"/theme night\r");
+        let vectors = vectors_of(&mut shell, &mut band);
+        assert_eq!(vectors[0], NIGHT);
+        assert!(vectors[1].starts_with(OPENS), "{vectors:?}");
+        assert!(shell.coloured_terminal());
+        assert!(super::super::term::abnormal_restore(false).ends_with(DAY));
+        // Not again for a frame that follows.
+        shell.route_bytes(b"x");
+        let next = vectors_of(&mut shell, &mut band);
+        assert!(!next.concat().contains("\u{1b}]1"), "{next:?}");
+        // Another stop's restore gave them back: set again.
+        adopt_resume(&mut shell, &mut band, true);
+        assert_eq!(vectors_of(&mut shell, &mut band)[0], NIGHT);
+        shell.route_bytes(b"\x15/theme fx\r");
+        assert_eq!(vectors_of(&mut shell, &mut band)[0], DAY);
+        assert_eq!(
+            super::super::term::abnormal_restore(false),
+            super::super::term::ABNORMAL_RESTORE,
+            "a terminal with its user's colours is told to reset them"
+        );
+    }
+
+    #[test]
+    fn a_preview_sets_the_terminals_colours_and_its_end_gives_them_back() {
+        let (_home, mut shell) = a_session_with_a_night_theme();
+        let mut band = Band::new();
+        let _ = vectors_of(&mut shell, &mut band);
+        shell.route_bytes(b"/theme ni");
+        shell.settle_band(Instant::now());
+        assert_eq!(vectors_of(&mut shell, &mut band)[0], NIGHT);
+        shell.route_bytes(b"\x15");
+        shell.settle_band(Instant::now());
+        assert_eq!(vectors_of(&mut shell, &mut band)[0], DAY);
+    }
+
+    #[test]
+    fn refused_terminal_colours_are_still_owed_and_a_signal_would_give_them_back() {
+        let (_home, mut shell) = a_session_with_a_night_theme();
+        let mut band = Band::new();
+        let mut failures = FrameFailures::default();
+        let start = Instant::now();
+        let _ = vectors_of(&mut shell, &mut band);
+        shell.route_bytes(b"/theme night\r");
+        shell.settle_band(start);
+        let mut out = FlakyScreen {
+            refusals: 1,
+            kind: io::ErrorKind::BrokenPipe,
+            written: Vec::new(),
+        };
+        commit_frame(
+            &mut shell,
+            &mut band,
+            &mut out,
+            &mut failures,
+            start,
+            Reconciled,
+        )
+        .expect("a refusal is not fatal");
+        assert!(out.written.is_empty());
+        // Nobody can say what the terminal took of it.
+        assert!(super::super::term::abnormal_restore(false).ends_with(DAY));
+        let retried = at(start, 8);
+        commit_frame(
+            &mut shell,
+            &mut band,
+            &mut out,
+            &mut failures,
+            retried,
+            Reconciled,
+        )
+        .expect("the retry");
+        let text = String::from_utf8_lossy(&out.written).to_string();
+        assert!(text.starts_with(NIGHT), "{text:?}");
     }
 
     #[test]
@@ -7862,6 +8024,53 @@ mod tests {
         assert_eq!(fg_of(&written, "zig build"), Some(235), "{written:?}");
         assert_eq!(fg_of(&written, "# build it"), Some(243), "{written:?}");
         assert_eq!(fg_of(&written, "0s ("), Some(247), "{written:?}");
+    }
+
+    #[test]
+    fn a_theme_that_is_picked_repaints_what_is_on_the_screen() {
+        // Each kind of row the document holds: prose, a table's cell and its
+        // rules, a quote, a list, code, and a tool group's rows.
+        let mut shell = shell();
+        let mut band = Band::new();
+        let mut failures = FrameFailures::default();
+        let mut out = screen();
+        let now = Instant::now();
+        a_turn_under_way(&mut shell, &mut band, &mut out, &mut failures, now);
+        shell.apply(UiEvent::Delta(
+            "Run `zig build`.\n\n| Step | Command |\n|---|---|\n| test | `zig test` |\n\n\
+             > quoted\n\n- item\n\n"
+                .to_string(),
+        ));
+        shell.apply(UiEvent::TurnEnded { failure: None });
+        shell.flush_paced();
+        let _ = tick(&mut shell, &mut band, &mut out, &mut failures, now);
+        let picks = |name: &str| format!("/theme {name}\r").into_bytes();
+        shell.route_bytes(&picks("geist"));
+        let written = tick(&mut shell, &mut band, &mut out, &mut failures, now);
+        // `geist-dark.json`: inline_code, divider (a rule and a quote's rail),
+        // list_marker, statusline (a call's row) and user_card_marker (a
+        // group's mark).
+        for (ink, text) in [
+            ("161;161;161", "zig build"),
+            ("161;161;161", "zig test"),
+            ("135;135;135", "\u{250c}"),
+            ("135;135;135", "\u{2502} \u{1b}"),
+            ("161;161;161", "\u{2022} "),
+            ("10;199;180", "\u{25cf}"),
+        ] {
+            // Behind the last colour before it, whatever moved between them.
+            let at = written.find(text).expect(text);
+            let colour = written[..at].rfind("\u{1b}[38;").expect("a colour");
+            assert!(
+                written[colour..].starts_with(&format!("\u{1b}[38;2;{ink}m")),
+                "{text:?} is not in {ink}: {written:?}"
+            );
+        }
+        // And back: nothing of it stays.
+        shell.route_bytes(&picks("fx"));
+        let written = tick(&mut shell, &mut band, &mut out, &mut failures, now);
+        assert_eq!(fg_of(&written, "zig test"), Some(255), "{written:?}");
+        assert!(!written.contains("38;2;"), "{written:?}");
     }
 
     #[test]

@@ -3390,7 +3390,7 @@ mod tests {
             mode: super::super::theme::Mode::Light,
         };
         assert_eq!(
-            cancelled_row(&light),
+            crate::tui::theme::under(light.mode, cancelled_row(&light)).drawn(),
             "\u{1b}[38;5;238m▪\u{1b}[0m Cancelled"
         );
     }

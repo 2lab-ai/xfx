@@ -51,6 +51,8 @@ use super::theme::Palette;
 
 /// The command the completions are for (`runtimeArgCommand`).
 const COMMAND: &str = "/mcp";
+/// The one [`McpArgs::themes`] is for.
+pub(crate) const THEME: &str = "/theme";
 
 /// The most rows it shows (`list_window.default_max_picker_rows`,
 /// `list_window.zig:3`).
@@ -101,7 +103,8 @@ pub(crate) struct McpArgs {
     token_start: usize,
     /// Where each line's label starts: past `/mcp `, or a table's head.
     label_at: usize,
-    /// A table's ([`Self::fixed`]): which lines Tab follows by a space. `None`
+    /// A table's ([`Self::fixed`], [`Self::themes`]): which lines Tab follows
+    /// by a space. `None`
     /// for the servers' list, which is matched here and read again.
     spaced: Option<Vec<bool>>,
     /// Every completion, the whole line and its description, as last read.
@@ -118,6 +121,17 @@ pub(crate) struct McpArgs {
     /// changes, so Enter submits what was typed rather than a line nobody
     /// marked.
     lost: bool,
+    /// It lists the themes ([`Self::themes`]).
+    themes: bool,
+}
+
+/// What a `/theme ` line's list is asked for, if `text` is one: the command's
+/// line up to its argument, blanks before it skipped, and the argument as it
+/// is matched (`themeArgCompletionPrefix`, `command_specs.zig@v0.0.21`).
+pub(crate) fn theme_query(text: &str) -> Option<&str> {
+    let line = text.trim_start_matches(super::picker::BLANKS);
+    let rest = line.strip_prefix(THEME)?.strip_prefix([' ', '\t'])?;
+    Some(rest.trim_matches([' ', '\t']))
 }
 
 impl McpArgs {
@@ -137,6 +151,7 @@ impl McpArgs {
             selected: 0,
             window_start: 0,
             lost: false,
+            themes: false,
         };
         args.rematch();
         Some(args)
@@ -165,9 +180,52 @@ impl McpArgs {
             selected: 0,
             window_start: 0,
             lost: false,
+            themes: false,
         };
         args.rematch();
         Some(args)
+    }
+
+    /// The themes under a `/theme ` line ([`theme_query`]): the rows its query
+    /// found, each a name and what it looks like, marked at `start`.
+    pub(crate) fn themes(
+        text: &str,
+        rows: Vec<(String, String)>,
+        start: usize,
+        now: Instant,
+    ) -> Option<Self> {
+        theme_query(text)?;
+        let lead = text.len() - text.trim_start_matches(super::picker::BLANKS).len();
+        let label_at = THEME.len() + 1;
+        let mut args = Self {
+            text: text.to_string(),
+            token_start: lead + label_at,
+            label_at,
+            spaced: Some(vec![false; rows.len()]),
+            entries: rows
+                .into_iter()
+                .map(|(name, about)| (format!("{THEME} {name}"), about))
+                .collect(),
+            matching: Vec::new(),
+            read_at: now,
+            selected: start,
+            window_start: 0,
+            lost: false,
+            themes: true,
+        };
+        args.rematch();
+        Some(args)
+    }
+
+    /// The theme the marked line names, in the themes' list.
+    pub(crate) fn theme(&self) -> Option<&str> {
+        let line = self.chosen().filter(|_| self.themes)?;
+        Some(&line[self.label_at..])
+    }
+
+    /// Whether it lists the themes.
+    pub(crate) fn lists_themes(&self) -> bool {
+        self.themes
     }
 
     fn rematch(&mut self) {

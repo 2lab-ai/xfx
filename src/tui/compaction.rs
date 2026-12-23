@@ -366,7 +366,7 @@ mod tests {
     use super::*;
 
     const PLAIN: Colours = Colours {
-        mark: "",
+        mark: "<",
         label: "<",
         dim: "~",
         reset: ">",

@@ -131,6 +131,7 @@ use super::skills_menu::{self, Origin as SkillsOrigin, SkillsMenu};
 use super::sound::Sound;
 use super::statusline::{self, MenuAction as StatuslineAction};
 use super::theme::{self, DocumentRow, Mode, Palette, Redraw, CANCELLED_MARK};
+use super::theme_command::Themes;
 use super::toolgroup::{Finished, Recap, ToolGroup};
 use super::trace::{Job, Traces};
 use super::transcript::{Append, Gutter, Landed, Role, Transcript};
@@ -815,20 +816,13 @@ pub(crate) struct Shell {
     /// ([`Self::retint`]). Held here rather than consulted per frame for the
     /// reason [`Self::model`] is -- one field, not a borrow of the launch.
     palette: Palette,
-    /// Whether the user fixed the palette themselves, in which case no report
-    /// may move it.
+    /// The theme the session is in, and what `/theme` has to do with it.
     ///
-    /// Decided at launch and never again: it is exactly "`XFX_THEME` named one
-    /// of the two modes" (`super::theme::decided`), which is the one source
-    /// that outranks the terminal. Carried in rather than read here, so that
-    /// nothing in this module touches the process environment and a case about
-    /// a locked session is a constructor argument rather than a global.
-    ///
-    /// **`COLORFGBG` is not a lock.** It is a guess a terminal exports once and
-    /// never updates, and it is consulted only when the terminal would not
-    /// answer at all; a session that started from it must still follow the
-    /// terminal when the terminal finally says something.
-    theme_locked: bool,
+    /// Carried in ([`Self::dress`]) rather than read here, so that nothing in
+    /// this module touches the process environment.
+    themes: Themes,
+    /// What the terminal was last told of its own text and background.
+    told_colours: theme::TerminalColours,
     /// Whether the terminal owes an answer to [`super::theme::MODE_QUERY`] that
     /// nothing has written yet.
     ///
@@ -2636,11 +2630,8 @@ impl Shell {
         // writes what is there already, and a handle a test built starts where
         // the test's configuration says.
         work.set_session_titles(config.session_titles);
-        theme::show(theme::Look::of(
-            &theme::Theme::own(palette.mode),
-            false,
-            true,
-        ));
+        let themes = Themes::plain(palette.mode, theme_locked);
+        theme::show(themes.look());
         // The user's clipboard -- except in a shell a test built, which
         // reaches none unless the test hands it a fake one: typing `/copy`
         // in a case about something else must not be able to write the
@@ -2699,7 +2690,8 @@ impl Shell {
             geometry: geometry.floated(0),
             screen: (geometry.rows, geometry.cols),
             palette,
-            theme_locked,
+            themes,
+            told_colours: [None; 2],
             // Nothing is owed at launch: the probe already asked
             // ([`super::probe::CursorProbe::ask`]), and asking again from the
             // first frame would be a second query on a terminal that is still
@@ -9416,6 +9408,13 @@ impl Shell {
                 self.complete(name);
                 true
             }
+            // `/theme` waits for its argument, so that its list opens
+            // (`enterOpensArgumentList`, `app_input_runtime.zig:4618-4626
+            // @v0.0.21`).
+            PickerOutcome::Run(name) if name == mcp_args::THEME => {
+                self.complete(name);
+                true
+            }
             PickerOutcome::Run(name) => {
                 // Closed before the word is replaced, so the name written in
                 // its place does not open a menu of its own on the way to
@@ -9807,7 +9806,14 @@ impl Shell {
             self.picker = None;
             return;
         }
-        self.mcp_args = McpArgs::fixed(text, Instant::now());
+        self.mcp_args = match mcp_args::theme_query(text) {
+            Some(query) => {
+                let opens = !self.mcp_args.as_ref().is_some_and(McpArgs::lists_themes);
+                let (rows, start) = self.themes.rows(query, opens);
+                McpArgs::themes(text, rows, start, Instant::now())
+            }
+            None => McpArgs::fixed(text, Instant::now()),
+        };
         if self.mcp_args.is_some() {
             self.picker = None;
             return;
@@ -11709,6 +11715,7 @@ impl Shell {
         self.settle_mcp();
         self.settle_mcp_menu(now);
         self.settle_mcp_args(now);
+        self.settle_theme(now);
         if self.status_note.as_mut().is_some_and(|note| note.over(now)) {
             self.status_note = None;
             self.render.request(Reason::Footer);
@@ -13007,9 +13014,8 @@ impl Shell {
     /// Two ways this changes nothing, and each of them is a decision rather
     /// than an omission:
     ///
-    /// * **A locked session.** `XFX_THEME` outranks the terminal at launch
-    ///   (`super::theme::detect`), so it outranks it here too -- a user who
-    ///   named a palette is not overruled by the terminal they named it on.
+    /// * **A theme fixed to one mode**, `light` or `dark`: a user who named a
+    ///   palette is not overruled by the terminal they named it on.
     /// * **The mode it already has.** A terminal may re-report the same mode,
     ///   and an answer to [`super::theme::MODE_QUERY`] after a resume usually
     ///   is one; repainting the band for it would be a frame per report.
@@ -13026,16 +13032,59 @@ impl Shell {
     /// still owed ([`Self::handoff`]) is the same: the rows are on their way
     /// into scrollback, which is never recoloured.
     fn retint(&mut self, mode: Mode) {
-        if self.theme_locked {
+        // Kept either way, for a theme that follows the terminal again.
+        let refused = self.themes.terminal_is(mode);
+        if self.themes.locked() {
             return;
         }
         // The terminal's own word, even when it says what was only assumed.
-        crate::process::terminal_background(mode == Mode::Light);
-        if self.palette.mode == mode {
+        self.tell_background();
+        self.wear();
+        if let Some(refused) = refused {
+            self.announce(refused);
+        }
+    }
+
+    /// Takes the theme the launch settled on.
+    pub(crate) fn dress(&mut self, themes: Themes) {
+        self.themes = themes;
+        self.tell_background();
+        self.wear();
+    }
+
+    /// Tells the commands the agent runs what they are read on
+    /// ([`Themes::background`]).
+    fn tell_background(&self) {
+        if let Some(mode) = self.themes.background() {
+            crate::process::terminal_background(mode == Mode::Light);
+        }
+    }
+
+    /// Shows the theme `/theme`'s list marks while it marks one, and follows
+    /// the files.
+    fn settle_theme(&mut self, now: Instant) {
+        // A screen of its own is drawn in the theme in use.
+        let covered = self.full.is_open() || self.owner == ScreenOwner::Alternate;
+        let marked = match self.slot() {
+            Some(Slot::McpArgs(args)) if !covered => args.theme().map(str::to_string),
+            _ => None,
+        };
+        self.themes.preview(marked.as_deref());
+        let said = self.themes.follow(now);
+        self.wear();
+        for notice in said {
+            self.announce(notice);
+        }
+    }
+
+    /// Paints everything in the theme the session shows now, when that is
+    /// another than the screen has.
+    fn wear(&mut self) {
+        if !theme::show(self.themes.look()) {
             return;
         }
-        self.palette.mode = mode;
-        theme::show(theme::Look::of(&theme::Theme::own(mode), false, true));
+        self.palette.mode = self.themes.mode();
+        self.tell_background();
         if !self.damage_untold && self.handoff.is_none() {
             self.retint_debt = true;
         }
@@ -13046,6 +13095,7 @@ impl Shell {
     }
 
     /// The palette the band and the document are painted in now.
+    #[cfg(test)]
     pub(crate) fn palette(&self) -> Palette {
         self.palette
     }
@@ -13140,10 +13190,39 @@ impl Shell {
     /// answer it would act on, and a query is a sequence written onto a user's
     /// terminal.
     pub(crate) fn resync_theme(&mut self) {
-        if self.theme_locked {
+        if self.themes.locked() {
             return;
         }
         self.theme_query = true;
+    }
+
+    /// What the terminal is owed of its own text and background, and what it
+    /// was last told; taken so it is written once.
+    pub(crate) fn take_colour_orders(
+        &mut self,
+    ) -> Option<(theme::TerminalColours, Vec<theme::ColourOrder>)> {
+        let wanted = theme::terminal_colours();
+        let orders = theme::colour_orders(self.told_colours, wanted);
+        if orders.is_empty() {
+            return None;
+        }
+        Some((std::mem::replace(&mut self.told_colours, wanted), orders))
+    }
+
+    /// Hands them back when the write moved no byte.
+    pub(crate) fn restore_colour_orders(&mut self, told: theme::TerminalColours) {
+        self.told_colours = told;
+    }
+
+    /// Whether the terminal shows a colour of this session's.
+    pub(crate) fn coloured_terminal(&self) -> bool {
+        self.told_colours != [None; 2]
+    }
+
+    /// Records that a stop gave them back (`super::term::ABNORMAL_RESTORE`),
+    /// so the next frame sets them again.
+    pub(crate) fn colours_given_back(&mut self) {
+        self.told_colours = [None; 2];
     }
 
     /// Whether a theme query is owed, taken so it is written once.
@@ -15932,6 +16011,22 @@ impl CommandHandlers for Shell {
             return;
         };
         self.set_statusline(item, !self.statusline.get(item), true);
+    }
+
+    /// `/theme [name]` ([`Themes::choose`]).
+    fn theme(&mut self, argument: &str) {
+        let said = self.themes.choose(argument);
+        self.wear();
+        // One that follows a terminal nobody has asked yet.
+        if self.themes.unsure() {
+            self.resync_theme();
+        }
+        for notice in &said.notices {
+            self.write_notice(notice);
+        }
+        if let Some(note) = said.note {
+            self.note(note);
+        }
     }
 
     /// `/fast` (`toggleFastForModel`, `session_commands.zig:733-751`): Fast
@@ -18860,17 +18955,30 @@ mod tests {
     /// case that streams inline code has to read [`Fixture::take_pending`]
     /// instead.
     fn unpainted(row: &str) -> String {
-        row.replace(&notice::Tone::Neutral.mark(PALETTE), "")
-            .replace(&notice::Tone::Error.mark(PALETTE), "")
-            .replace(&notice::Tone::Cancelled.mark(PALETTE), "")
-            .replace(PALETTE.hint(), "")
-            .replace(PALETTE.notice(), "")
-            .replace(PALETTE.danger(), "")
-            .replace(PALETTE.notice_heading(), "")
-            .replace(PALETTE.dim(), "")
-            .replace(PALETTE.warning(), "")
-            .replace(PALETTE.answer(), "")
-            .replace(PALETTE.reset(), "")
+        use notice::Tone;
+        // What a notice, a card and a resolution are painted in, and nothing
+        // else: a colour that is not one of them stays to be seen.
+        let tones = [
+            Tone::Neutral,
+            Tone::Success,
+            Tone::Warning,
+            Tone::Error,
+            Tone::Cancelled,
+        ];
+        let marks = tones.map(|tone| tone.mark(PALETTE));
+        let marks = marks.iter().map(String::as_str);
+        let labels = tones.map(|tone| tone.label(PALETTE));
+        marks
+            .chain(labels)
+            .chain([
+                PALETTE.card(),
+                PALETTE.hint(),
+                PALETTE.notice(),
+                PALETTE.notice_heading(),
+                PALETTE.answer(),
+                PALETTE.reset(),
+            ])
+            .fold(row.to_string(), |row, sgr| row.replace(sgr, ""))
     }
 
     /// The words of a notice that wrapped, as one line: each row's two-column
@@ -30396,6 +30504,14 @@ mod tests {
                     "/model wrote to the document: {document:?}"
                 );
                 assert!(!shell.leaving(), "{name} ended the session");
+            } else if *name == "/theme" {
+                // Its argument is waited for, under which the list hangs.
+                assert_eq!(shell.editor.text(), "/theme ");
+                assert!(matches!(shell.slot(), Some(Slot::McpArgs(_))));
+                assert!(
+                    document.is_empty(),
+                    "/theme wrote to the document: {document:?}"
+                );
             } else if *name == "/help" {
                 assert!(shell.help_menu.is_some(), "/help opened no catalog");
                 assert!(
@@ -34166,7 +34282,7 @@ mod tests {
             welcome_line_of(preview, PALETTE),
             format!(
                 "{}x\u{1d487}x{}{} v{v} (preview 2026-11-10-0019-ec40c7ad2e50) \u{b7} Run /help for commands{}",
-                PALETTE.subtitle(),
+                PALETTE.bold(),
                 PALETTE.reset(),
                 PALETTE.dim(),
                 PALETTE.reset()
@@ -34179,7 +34295,7 @@ mod tests {
                 welcome_line_of(crate::BuildInfo { channel, id: None }, PALETTE),
                 format!(
                     "{}x\u{1d487}x{}{} v{v} {label} \u{b7} Run /help for commands{}",
-                    PALETTE.subtitle(),
+                    PALETTE.bold(),
                     PALETTE.reset(),
                     PALETTE.dim(),
                     PALETTE.reset()
@@ -47150,6 +47266,137 @@ mod tests {
         }
     }
 
+    // -----------------------------------------------------------------------
+    // `/theme`
+    // -----------------------------------------------------------------------
+
+    /// A session at `/theme`'s list, one row down from fx's own theme, which
+    /// it is in: `geist` is marked, and shown.
+    fn previewing() -> (Fixture, Instant) {
+        let mut shell = shell(40, 120);
+        let now = Instant::now();
+        shell.route_bytes(b"/theme ");
+        shell.settle_band(now);
+        assert_eq!(
+            theme::drawn(PALETTE.dim()),
+            "\u{1b}[38;5;245m",
+            "it opened on another"
+        );
+        shell.route_bytes(b"\x1b[B");
+        shell.settle_band(now);
+        assert_eq!(
+            theme::drawn(PALETTE.dim()),
+            GEIST_DIM,
+            "nothing is previewed"
+        );
+        (shell, now)
+    }
+
+    const GEIST_DIM: &str = "\u{1b}[38;2;161;161;161m";
+
+    #[test]
+    fn the_theme_list_hangs_under_the_argument_and_marks_the_theme_in_use() {
+        // `fx-theme-40x120-open`: column 9, six rows.
+        let (mut shell, _) = previewing();
+        assert!(shell.picker.is_none(), "the slash menu is up too");
+        let rows: Vec<String> = menu(&shell).iter().map(|row| uncoloured(row)).collect();
+        assert_eq!(
+            rows,
+            [
+                "         off        the terminal's own colors",
+                "         fx         fx's own colors, the default \u{b7} current",
+                "         geist      grays and teal, only colors from the Geist palette",
+                "         breadbin   light blue and lavender, like an 8-bit home computer",
+                "         dotmatrix  olive greens, like a handheld game screen",
+                "         beige      cream, brown, and olive, like a beige PC",
+            ]
+        );
+        assert!(menu(&shell)[2].contains(&format!("{}geist", PALETTE.subtitle())));
+        shell.route_bytes(b"\x15/theme BE");
+        assert_eq!(menu(&shell).len(), 6);
+        assert!(uncoloured(&menu(&shell)[0]).contains("beige"));
+    }
+
+    #[test]
+    fn enter_on_the_bare_name_opens_the_list_and_after_escape_asks_what_is_in_use() {
+        let mut shell = shell(40, 120);
+        let now = Instant::now();
+        shell.route_bytes(b"/theme\r");
+        assert_eq!(shell.editor.text(), "/theme ");
+        assert!(matches!(shell.slot(), Some(Slot::McpArgs(args)) if args.theme() == Some("fx")));
+        shell.route_bytes(b"\x7f\x1b");
+        shell.settle_input(now + Duration::from_millis(100));
+        assert_eq!(shell.editor.text(), "/theme");
+        let _ = shell.document();
+        shell.route_bytes(b"\r");
+        assert_eq!(
+            joined(&shell.document()),
+            "\u{bb} theme: fx (follows the terminal) \u{b7} choose off, fx, light, dark, geist, \
+             breadbin, dotmatrix, or beige"
+        );
+    }
+
+    #[test]
+    fn however_the_theme_list_goes_away_the_theme_in_use_is_back() {
+        type Leave = fn(&mut Fixture, Instant);
+        let leaves: [(&str, Leave); 9] = [
+            ("Escape", |shell, now| {
+                shell.route_bytes(b"\x1b");
+                shell.settle_input(now + Duration::from_millis(100));
+            }),
+            ("Ctrl-C", |shell, _| shell.route_bytes(b"\x03")),
+            ("Ctrl-U", |shell, _| shell.route_bytes(b"\x15")),
+            ("an edit nothing matches", |shell, _| {
+                shell.route_bytes(b"zz")
+            }),
+            ("back out of the argument", |shell, _| {
+                shell.route_bytes(b"\x7f")
+            }),
+            ("Ctrl-O", |shell, _| shell.route_bytes(b"\x0f")),
+            ("a question", |shell, _| {
+                let _ = asking_question(shell, a_batch());
+            }),
+            ("another menu", |shell, _| shell.route_bytes(b"\x15/help\r")),
+            ("up to its own row", |shell, _| shell.route_bytes(b"\x1b[A")),
+        ];
+        for (name, leave) in leaves {
+            let (mut shell, now) = previewing();
+            leave(&mut shell, now);
+            shell.settle_band(now + Duration::from_millis(200));
+            assert_eq!(
+                theme::drawn(PALETTE.dim()),
+                "\u{1b}[38;5;245m",
+                "{name} left the preview on the screen"
+            );
+            // And nothing was chosen.
+            assert_eq!(shell.themes.look(), Themes::plain(Mode::Dark, false).look());
+        }
+    }
+
+    #[test]
+    fn escape_leaves_the_line_and_enter_takes_the_marked_theme() {
+        let (mut shell, now) = previewing();
+        shell.route_bytes(b"\x1b");
+        shell.settle_input(now + Duration::from_millis(100));
+        assert_eq!(shell.editor.text(), "/theme ");
+        assert!(!matches!(shell.slot(), Some(Slot::McpArgs(_))));
+
+        let (mut shell, now) = previewing();
+        let _ = shell.take_pending();
+        shell.route_bytes(b"\r");
+        shell.settle_band(now);
+        assert_eq!(theme::drawn(PALETTE.dim()), GEIST_DIM);
+        assert_eq!(shell.editor.text(), "");
+        assert!(shell.hint().ends_with("theme: geist"), "{:?}", shell.hint());
+        assert!(
+            shell.owes_retint(),
+            "the rows on the screen keep the old one"
+        );
+        // This one has no home to keep it in.
+        let said = shell.document().join(" ");
+        assert!(said.contains("not saved to user settings"), "{said}");
+    }
+
     /// A shell over an MCP runtime whose profile has one server it never
     /// connects -- switched off -- so `/mcp `'s completions have a name.
     fn mcp_args_shell() -> (Fixture, Arc<crate::mcp::McpRuntime>, tempfile::TempDir) {
@@ -57856,7 +58103,7 @@ mod tests {
         assert!(
             card.contains(&format!(
                 "{BOLD}{}demo{RESET}{BOLD} run it",
-                PALETTE.danger()
+                PALETTE.card_accent()
             )),
             "{card:?}"
         );

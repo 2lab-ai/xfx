@@ -1,36 +1,43 @@
-//! Which of two palettes the band paints in, decided once at start-up.
+//! What a colour is called, what a theme makes of it, and which way round the
+//! terminal is.
 //!
 //! A band drawn at the bottom of the terminal's *normal* buffer shares the
 //! screen with the user's shell, so its rows have to read against a background
-//! this process did not choose and cannot see. Three things can say what that
+//! this process did not choose and cannot see. Two things can say what that
 //! background is, and they are consulted in the order of how much each one
 //! knows (`theme_detection.zig:22-37`):
 //!
-//! 1. [`ENV`] -- the user said so. Exactly `light` or `dark`, case-insensitively
-//!    (`theme_detection.zig:15-20`); anything else is not an answer and is
-//!    ignored rather than guessed at.
-//! 2. The terminal's own answer to an `OSC 11` background query ([`QUERY`]),
+//! 1. The terminal's own answer to an `OSC 11` background query ([`QUERY`]),
 //!    read back off standard input before [`super::probe::DEADLINE`].
-//! 3. `COLORFGBG`, which some terminals export and most do not.
+//! 2. `COLORFGBG`, which some terminals export and most do not.
 //!
-//! and when none of them says anything, **dark** -- the assumption the terminal
+//! and when neither says anything, **dark** -- the assumption the terminal
 //! world defaults to, and the one upstream falls back on
-//! (`theme_detection.zig:36`).
+//! (`theme_detection.zig:36`). The query is not asked at all of a terminal
+//! whose user picked `light` or `dark` ([`super::theme_command`]). When it *is*
+//! asked it shares one read with the launch's cursor report ([`super::probe`])
+//! rather than opening a second one: see [`QUERY`] for why that is exact
+//! rather than merely cheaper.
 //!
-//! The query is not asked at all when [`ENV`] already decided, because a
-//! terminal that will not answer costs the deadline and there is nothing left
-//! for the answer to change. When it *is* asked it shares one read with the
-//! launch's cursor report ([`super::probe`]) rather than opening a second one:
-//! see [`QUERY`] for why that is exact rather than merely cheaper.
+//! The mode a session **starts** in does not stay: a terminal whose user
+//! switches their system theme mid-session says so, and this module carries
+//! that half of the protocol too -- mode 2031 asks to be told
+//! ([`super::term::MODE_SET`]), [`MODE_QUERY`] asks outright, and
+//! [`notification`] reads the answer either arrives as. What is *not* here is
+//! upstream's live RGB monitor (`theme_monitor.zig`): a notification carries a
+//! [`Mode`] and nothing else, so a session following one is following which way
+//! round the terminal is rather than re-reading its background colour.
 //!
-//! The palette a session **starts** in is decided that way, and it does not
-//! stay decided: a terminal whose user switches their system theme mid-session
-//! says so, and this module carries that half of the protocol too -- mode 2031
-//! asks to be told ([`super::term::MODE_SET`]), [`MODE_QUERY`] asks outright,
-//! and [`notification`] reads the answer either arrives as. What is *not* here
-//! is upstream's live RGB monitor (`theme_monitor.zig`): a notification carries
-//! a [`Mode`] and nothing else, so a session following one is following which
-//! way round the terminal is rather than re-reading its background colour.
+//! # Slots
+//!
+//! A painter writes the **name** of a colour ([`Slot::tag`], through
+//! [`Palette`]), and [`Pen`] puts the shown theme's style in its place where a
+//! row is written ([`super::frame::row_text`]), the one door every row leaves
+//! by. So a row drawn once is right under every theme after it, whatever keeps
+//! it -- the document, a table, a tool group, Ctrl-O -- and a change of theme
+//! is [`show`] and a repaint. fx writes its colours into the row and rewrites
+//! them there (`theme_retint.zig`), which is why some of what fx leaves in the
+//! old colours follows here (`docs/parity.md`).
 
 use std::cell::RefCell;
 use std::ffi::OsStr;
@@ -67,7 +74,7 @@ fn wants_colours(no_color: Option<&OsStr>) -> bool {
     no_color.is_none_or(OsStr::is_empty)
 }
 
-/// The variable that fixes the palette without asking the terminal.
+/// The variable that names the theme over the setting.
 ///
 /// Upstream's `FX_THEME` (`theme_detection.zig:16`), under xfx's own prefix.
 pub(crate) const ENV: &str = "XFX_THEME";
@@ -389,6 +396,11 @@ impl Slot {
         matches!(self, Self::Quote | Self::ListMarker | Self::Rule)
     }
 
+    /// Whether it is what a list draws its chosen row in.
+    fn marks_the_chosen(self) -> bool {
+        matches!(self, Self::Bar | Self::Selected | Self::Tag)
+    }
+
     /// The slot a tag's number names.
     fn of(code: &str) -> Option<Self> {
         Self::ALL.get(code.parse::<usize>().ok()?).copied()
@@ -558,6 +570,45 @@ impl Theme {
 pub(crate) struct Look {
     styles: [Option<Style>; SLOTS],
     truecolor: bool,
+    terminal: TerminalColours,
+}
+
+/// The terminal's own text colour and background, where a theme sets them:
+/// `None` leaves the one its user gave it.
+pub(crate) type TerminalColours = [Option<[u8; 3]>; 2];
+
+/// What to tell a terminal of one of the two: `10` or `11` with a colour, or
+/// without one the reset that gives its user's back, `110` or `111`.
+pub(crate) type ColourOrder = (u8, Option<[u8; 3]>);
+
+/// The terminal's own colours as the shown theme wants them: its user's own
+/// where colours are off (`screen_colors`, `terminal_diff.zig:173-181@v0.0.21`).
+pub(crate) fn terminal_colours() -> TerminalColours {
+    if !colours_on() {
+        return [None; 2];
+    }
+    SHOWN.with_borrow(|shown| shown.look.terminal)
+}
+
+/// What takes a terminal that was told `was` to `wanted`.
+pub(crate) fn colour_orders(was: TerminalColours, wanted: TerminalColours) -> Vec<ColourOrder> {
+    [10, 11]
+        .into_iter()
+        .zip(was.into_iter().zip(wanted))
+        .filter(|(_, (was, wanted))| was != wanted)
+        .map(|(which, (_, wanted))| (which, wanted))
+        .collect()
+}
+
+/// The orders on the wire.
+pub(crate) fn spelled_orders(orders: &[ColourOrder]) -> String {
+    orders
+        .iter()
+        .map(|(which, colour)| match colour {
+            Some([r, g, b]) => format!("\u{1b}]{which};#{r:02x}{g:02x}{b:02x}\u{1b}\\"),
+            None => format!("\u{1b}]1{which}\u{1b}\\"),
+        })
+        .collect()
 }
 
 impl Look {
@@ -587,7 +638,25 @@ impl Look {
                 }
             }
         }
-        Self { styles, truecolor }
+        Self {
+            styles,
+            truecolor,
+            terminal: [theme.foreground, theme.background],
+        }
+    }
+
+    /// `shown` in the place of `used`, for as long as a list marks it: a slot
+    /// `used` leaves out stays out, because fx recolours what is on the screen
+    /// and has nothing there to recolour (`tokens`, `theme_retint.zig`).
+    pub(crate) fn over(used: &Theme, picked: bool, shown: &Theme, truecolor: bool) -> Self {
+        let used = Self::of(used, picked, truecolor);
+        let mut look = Self::of(shown, picked, truecolor);
+        for (style, used) in look.styles.iter_mut().zip(used.styles) {
+            if used.is_none() {
+                *style = None;
+            }
+        }
+        look
     }
 
     fn style(&self, slot: Slot) -> Option<&Style> {
@@ -681,7 +750,10 @@ impl Pen {
                     parameters = rest;
                     if kind == "9" {
                         if let Some(slot) = values.first().and_then(|code| Slot::of(code)) {
-                            let style = look.style(slot).copied().unwrap_or_default();
+                            let mut style = look.style(slot).copied().unwrap_or_default();
+                            // With no colours a chosen row is told by its
+                            // weight. fx has nothing there for the `@` list's.
+                            style.bold |= !colours && slot.marks_the_chosen();
                             self.enter(slot, style, colours, look.truecolor, out);
                         }
                         continue;
@@ -1208,54 +1280,10 @@ pub(crate) fn from_colorfgbg(value: &str) -> Option<Mode> {
     })
 }
 
-/// What [`ENV`] says, when it says one of the two things it may say
-/// (`theme_detection.zig:15-20`).
-///
-/// Case-insensitive, and `None` for everything else. A variable set to
-/// `Light`, `DARK` or `1` is three different situations and only the first two
-/// are answers; the third is a user who meant something this program does not
-/// implement, and guessing at it would be worse than asking the terminal.
-fn from_env(value: &str) -> Option<Mode> {
-    if value.eq_ignore_ascii_case("light") {
-        Some(Mode::Light)
-    } else if value.eq_ignore_ascii_case("dark") {
-        Some(Mode::Dark)
-    } else {
-        None
-    }
-}
-
-/// Whether the palette is already decided without asking the terminal.
-///
-/// The launch consults this *before* it writes anything, because the query it
-/// would otherwise write is the one thing here that costs time.
-pub(crate) fn decided(env_theme: Option<&str>) -> bool {
-    env_theme.and_then(from_env).is_some()
-}
-
-/// The mode, from every source in the order they outrank each other
-/// (`theme_detection.zig:22-37`).
-pub(crate) fn detect(env_theme: Option<&str>, osc: Option<Mode>, colorfgbg: Option<&str>) -> Mode {
-    env_theme
-        .and_then(from_env)
-        .or(osc)
-        .or_else(|| colorfgbg.and_then(from_colorfgbg))
-        .unwrap_or(Mode::Dark)
-}
-
-/// The mode the terminal **said** it is in, by its answer or by its
-/// environment: [`detect`] without the user's pin and without the dark that is
-/// only assumed (`Detection.known`, `theme_detection.zig:16-19,33-52@v0.0.21`).
-///
-/// What a command may be told ([`crate::process::terminal_background`]).
-pub(crate) fn measured(
-    env_theme: Option<&str>,
-    osc: Option<Mode>,
-    colorfgbg: Option<&str>,
-) -> Option<Mode> {
-    if decided(env_theme) {
-        return None;
-    }
+/// The mode the terminal **said** it is in: its answer before what it exported
+/// when it started, and `None` for one that said neither, which is drawn dark
+/// (`Detection.known`, `theme_detection.zig:16-19,33-52@v0.0.21`).
+pub(crate) fn measured(osc: Option<Mode>, colorfgbg: Option<&str>) -> Option<Mode> {
     osc.or_else(|| colorfgbg.and_then(from_colorfgbg))
 }
 
@@ -1264,21 +1292,24 @@ pub(crate) fn measured(
 /// `c1db919`), `38;2;255;204;0` where upstream believes in truecolor and
 /// `38;5;220` where it does not.
 ///
-/// **Upstream's own rule** (`truecolorSupportedForValues`,
-/// `theme_protocol.zig:84-93@481104fd`): a `COLORTERM` claim, else anything but Apple
-/// Terminal -- so a terminal that claims nothing gets the 24-bit yellow, as
-/// upstream's capture shows beside its 256-colour greys
-/// (`fx-fast-astra-40x120-uf-on`). The one thing a claim of truecolor
-/// changes, as upstream's builtins are (`render.zig:92-104,395@481104fd`): the
-/// greys are `38;5` at every depth ([`Palette`]).
-pub(crate) fn ultra_marker(colorterm: Option<&str>, term_program: Option<&str>) -> &'static str {
-    let claimed =
-        colorterm.is_some_and(|value| value.contains("truecolor") || value.contains("24bit"));
-    if claimed || term_program != Some("Apple_Terminal") {
+/// So a terminal that claims nothing gets the 24-bit yellow ([`truecolor`]),
+/// as upstream's capture shows beside its 256-colour greys
+/// (`fx-fast-astra-40x120-uf-on`): fx's own theme is `38;5` at every depth.
+pub(crate) fn ultra_marker(truecolor: bool) -> &'static str {
+    if truecolor {
         ULTRA_TRUECOLOR
     } else {
         "\u{1b}[38;5;220m"
     }
+}
+
+/// Whether the terminal takes a direct colour, by upstream's own rule
+/// (`truecolorSupportedForValues`, `theme_protocol.zig:84-93@481104fd`): a
+/// `COLORTERM` claim, else anything but Apple Terminal.
+pub(crate) fn truecolor(colorterm: Option<&str>, term_program: Option<&str>) -> bool {
+    let claimed =
+        colorterm.is_some_and(|value| value.contains("truecolor") || value.contains("24bit"));
+    claimed || term_program != Some("Apple_Terminal")
 }
 
 /// [`ultra_marker`]'s answer for a terminal that claims nothing.
@@ -1291,16 +1322,12 @@ mod tests {
     #[test]
     fn the_ultra_marker_follows_upstreams_truecolor_rule() {
         // `theme_protocol.zig:95-106`.
-        assert_eq!(ultra_marker(None, None), ULTRA_TRUECOLOR);
-        assert_eq!(ultra_marker(None, Some("ghostty")), ULTRA_TRUECOLOR);
-        assert_eq!(
-            ultra_marker(Some("truecolor"), Some("Apple_Terminal")),
-            ULTRA_TRUECOLOR
-        );
-        assert_eq!(
-            ultra_marker(None, Some("Apple_Terminal")),
-            "\u{1b}[38;5;220m"
-        );
+        assert!(truecolor(None, None));
+        assert!(truecolor(None, Some("ghostty")));
+        assert!(truecolor(Some("truecolor"), Some("Apple_Terminal")));
+        assert!(!truecolor(None, Some("Apple_Terminal")));
+        assert_eq!(ultra_marker(true), ULTRA_TRUECOLOR);
+        assert_eq!(ultra_marker(false), "\u{1b}[38;5;220m");
     }
 
     #[test]
@@ -1330,19 +1357,6 @@ mod tests {
     }
 
     #[test]
-    fn the_precedence_is_the_environment_then_the_query_then_colorfgbg_then_dark() {
-        // theme_detection.zig:22-37
-        assert_eq!(
-            detect(Some("light"), Some(Mode::Dark), Some("15;0")),
-            Mode::Light
-        );
-        assert_eq!(detect(None, Some(Mode::Light), Some("15;0")), Mode::Light);
-        assert_eq!(detect(None, None, Some("0;15")), Mode::Light);
-        assert_eq!(detect(None, None, None), Mode::Dark);
-        assert_eq!(detect(Some("nonsense"), None, None), Mode::Dark);
-    }
-
-    #[test]
     fn no_color_counts_only_when_it_holds_something() {
         // `terminal_env.zig` "NO_COLOR counts only when it is set to something".
         let wants = |value: Option<&str>| wants_colours(value.map(OsStr::new));
@@ -1358,12 +1372,10 @@ mod tests {
     fn a_mode_is_measured_only_when_the_terminal_gave_it() {
         // `theme_detection.zig:33-52@v0.0.21`, its `known`.
         let light = Some(Mode::Light);
-        assert_eq!(measured(None, light, Some("15;0")), light);
-        assert_eq!(measured(None, None, Some("0;15")), light);
-        assert_eq!(measured(None, None, Some("nonsense")), None);
-        assert_eq!(measured(None, None, None), None, "dark is only assumed");
-        assert_eq!(measured(Some("light"), light, Some("0;15")), None);
-        assert_eq!(measured(Some("nonsense"), light, None), light);
+        assert_eq!(measured(light, Some("15;0")), light);
+        assert_eq!(measured(None, Some("0;15")), light);
+        assert_eq!(measured(None, Some("nonsense")), None);
+        assert_eq!(measured(None, None), None, "dark is only assumed");
     }
 
     /// The style `slot` has under `look`, as the bytes a row opens with.
@@ -1544,6 +1556,47 @@ mod tests {
         assert_eq!(
             drawn(&row),
             "\u{1b}[2m\u{1b}[22m\u{1b}[38;2;9;9;9m--\u{1b}[39m\u{1b}[2m\u{1b}[22m x"
+        );
+    }
+
+    #[test]
+    fn without_colours_the_chosen_row_of_every_list_is_bold() {
+        // fx v0.0.21 draws the `@` list's bar in two colours and nothing else,
+        // so under `NO_COLOR` nobody can see what Enter takes.
+        let plain = |theme: &Theme, row: &str| {
+            let look = Look::of(theme, true, true);
+            let (mut pen, mut out) = (Pen::default(), String::new());
+            for piece in row.split_inclusive('m') {
+                let at = piece.find('\u{1b}').unwrap_or(piece.len());
+                out.push_str(&piece[..at]);
+                if at < piece.len() {
+                    pen.write_in(&piece[at..], false, &look, &mut out);
+                }
+            }
+            out
+        };
+        // One that says its chosen row is not bold is overruled too.
+        let thin = with(Slot::Selected, Style::ink(Ink::Rgb(1, 2, 3)));
+        for theme in [Theme::own(Mode::Dark), Theme::off(Mode::Dark), thin] {
+            for slot in [Slot::Bar, Slot::Selected, Slot::Tag] {
+                let row = plain(&theme, &format!("{}row{RESET}", slot.tag()));
+                assert!(
+                    ["\u{1b}[1mrow\u{1b}[0m", "\u{1b}[1;7mrow\u{1b}[0m"].contains(&row.as_str()),
+                    "{slot:?}: {row:?}"
+                );
+            }
+            // The rows beside it are not.
+            let row = plain(&theme, &format!("{}row{RESET}", Slot::Dim.tag()));
+            assert_eq!(row, "row\u{1b}[0m");
+        }
+        // The letters an `@` query found end their own bold and not the row's.
+        let bar = Slot::Bar.tag();
+        assert_eq!(
+            plain(
+                &Theme::own(Mode::Dark),
+                &format!("{bar}a\u{1b}[1mb\u{1b}[22mc{RESET}")
+            ),
+            "\u{1b}[1ma\u{1b}[1mb\u{1b}[22m\u{1b}[1mc\u{1b}[0m"
         );
     }
 

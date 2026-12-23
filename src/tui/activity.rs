@@ -349,7 +349,7 @@ mod tests {
 
     /// Upstream's dark activity greys, spelled out.
     const PLAIN: Colours = Colours {
-        mark: "",
+        mark: "\u{1b}[38;5;252m",
         label: "\u{1b}[38;5;252m",
         dim: "\u{1b}[38;5;245m",
         reset: "\u{1b}[0m",

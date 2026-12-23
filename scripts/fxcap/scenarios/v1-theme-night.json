@@ -1,0 +1,24 @@
+{
+  "type": "dark",
+  "name": "Night",
+  "background": "#0b1020",
+  "colors": {
+    "foreground": "#d0d8ff",
+    "hint": "#8be9fd",
+    "statusline": "#6272a4",
+    "dim": "#5f6b94",
+    "selected_completion": { "fg": "#ffb86c", "bold": true },
+    "user_card_marker": "#ff79c6",
+    "inline_code": { "fg": "#50fa7b", "italic": true },
+    "rule": "#44475a",
+    "permission_auto": "#bd93f9",
+    "red": "#ff5555",
+    "later": "#123456"
+  },
+  "syntax": {
+    "keyword": { "fg": "#ff79c6", "bold": true },
+    "function": "#50fa7b",
+    "string": "#f1fa8c",
+    "punctuation": "#6272a4"
+  }
+}

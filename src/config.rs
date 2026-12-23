@@ -2765,6 +2765,26 @@ fn read_user_layer(
     }
 }
 
+/// What the settings at `path` name as the theme now, in the workspace's own
+/// entry first as at launch: `Some(None)` where they name none, and `None` for
+/// a file that is there and does not read, which says nothing.
+pub(crate) fn saved_theme(path: &Path, workspace_root: &Path) -> Option<Option<String>> {
+    let mut unsaid = Vec::new();
+    let layer = read_layer(path, ConfigLayer::User, &mut unsaid);
+    if layer.present && layer.object.is_none() {
+        return None;
+    }
+    let object = layer.object.unwrap_or_default();
+    let named = |object: &Layer| {
+        let theme = object.get(THEME_KEY)?.as_str()?;
+        (!theme.is_empty()).then(|| theme.to_string())
+    };
+    let entry = exact_workspace_entry(&object, workspace_root, &mut unsaid)
+        .ok()
+        .flatten();
+    Some(entry.and_then(named).or_else(|| named(&object)))
+}
+
 /// Reads one settings file, recording why it was rejected and whether it was
 /// there at all: looked at first, following a link, so only a regular file
 /// is opened (fx's `readOptionalFile`, `config_runtime.zig:1415-1429`), then
