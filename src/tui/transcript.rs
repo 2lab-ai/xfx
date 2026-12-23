@@ -74,6 +74,8 @@ pub(crate) enum Role {
     /// One of xfx's own lines about the session: a notice's body, and the
     /// lines that are not notices yet (the tool rows).
     Notice,
+    /// An address inside a notice's body: its colour, underlined.
+    Address,
     /// A notice's topic and its colon, in the colour of its tone at the normal
     /// weight ([`Tone::label`]). The glyph in front of it is the line's gutter
     /// ([`Gutter::Head`]), painted in the same colour and bold.
@@ -93,10 +95,22 @@ impl Role {
     fn paint(self, palette: Palette) -> Option<&'static str> {
         match self {
             Role::Plain => None,
-            Role::Notice => Some(palette.notice()),
+            Role::Notice | Role::Address => Some(palette.notice()),
             Role::Label(tone) => Some(tone.label(palette)),
             Role::Dim => Some(palette.dim()),
         }
+    }
+
+    /// `text` as a run of this role, opened and closed.
+    fn run(self, text: &str, palette: Palette) -> String {
+        let Some(open) = self.paint(palette) else {
+            return text.to_string();
+        };
+        let line = match self {
+            Role::Address => crate::markdown::ansi::UNDERLINE_OPEN,
+            _ => "",
+        };
+        format!("{open}{line}{text}{}", palette.reset())
     }
 }
 
@@ -1891,10 +1905,7 @@ fn paint(text: &str, roles: &Roles, at: usize, drawn: usize, palette: Palette) -
         return text.to_string();
     }
     if let Some(role) = roles.only(at..at + painted.len()) {
-        return match role.paint(palette) {
-            None => text.to_string(),
-            Some(open) => format!("{open}{painted}{}{past}", palette.reset()),
-        };
+        return role.run(painted, palette) + past;
     }
     // More than one role on this row. The runs are found by **grapheme
     // cluster** rather than by byte, so a combining mark that arrived in a
@@ -1920,16 +1931,8 @@ fn paint(text: &str, roles: &Roles, at: usize, drawn: usize, palette: Palette) -
 
 /// One run of one role onto the row being built.
 fn push_run(row: &mut String, text: &str, role: Role, palette: Palette) {
-    if text.is_empty() {
-        return;
-    }
-    match role.paint(palette) {
-        None => row.push_str(text),
-        Some(open) => {
-            row.push_str(open);
-            row.push_str(text);
-            row.push_str(palette.reset());
-        }
+    if !text.is_empty() {
+        row.push_str(&role.run(text, palette));
     }
 }
 

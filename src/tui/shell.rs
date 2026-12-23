@@ -2095,7 +2095,7 @@ pub(crate) fn queue_notice(transcript: &mut Transcript, notice: &notice::Notice)
         owed |= push_notice_text(transcript, &mut headed, &label, gap, &pending, notice.tone);
         pending.clear();
         owed |= transcript.queue_gutter(Gutter::Branch(branch));
-        owed |= transcript.queue_push(rest, Role::Notice);
+        owed |= transcript.queue_push_runs(&body_runs(rest));
     }
     owed |= push_notice_text(transcript, &mut headed, &label, gap, &pending, notice.tone);
     owed |= transcript.queue_end_line();
@@ -2128,14 +2128,24 @@ fn push_notice_text(
     text: &str,
     tone: notice::Tone,
 ) -> bool {
-    if std::mem::replace(headed, true) {
-        return !text.is_empty() && transcript.queue_push(text, Role::Notice);
+    let mut runs = body_runs(text);
+    if !std::mem::replace(headed, true) {
+        runs.splice(0..0, [(label, Role::Label(tone)), (gap, Role::Notice)]);
     }
-    transcript.queue_push_runs(&[
-        (label, Role::Label(tone)),
-        (gap, Role::Notice),
-        (text, Role::Notice),
-    ])
+    transcript.queue_push_runs(&runs)
+}
+
+/// A notice's body in runs: its words, and each address in them, underlined as
+/// an answer's is.
+fn body_runs(mut text: &str) -> Vec<(&str, Role)> {
+    let mut runs = Vec::new();
+    while let Some(address) = markdown::next_bare_url(text) {
+        runs.push((&text[..address.start], Role::Notice));
+        runs.push((&text[address.clone()], Role::Address));
+        text = &text[address.end..];
+    }
+    runs.push((text, Role::Notice));
+    runs
 }
 
 /// The images a card's prompt sent, by the number the prompt names each by,
@@ -34745,6 +34755,35 @@ mod tests {
     }
 
     #[test]
+    fn an_address_in_a_notice_is_underlined_as_an_answers_is() {
+        // `allowlist2 after-reset` and `p5-mcp-discover-http-modern show`: the
+        // quote that follows without a blank is part of it, as in an answer.
+        let mut transcript = Transcript::new(120);
+        queue_notice(
+            &mut transcript,
+            &notice::Notice::neutral("mcp", "at \"https://e.x/*\" now\n  http://e.x/mcp."),
+        );
+        let mut rows = String::new();
+        while transcript
+            .emit_front(PALETTE, |append| {
+                rows.push_str(&append.rows.join("\n"));
+                super::super::transcript::Landed::<std::convert::Infallible>::All
+            })
+            .is_some()
+        {}
+        let underlined: Vec<&str> = rows
+            .split("\u{1b}[4m")
+            .skip(1)
+            .filter_map(|rest| rest.split('\u{1b}').next())
+            .collect();
+        assert_eq!(
+            underlined,
+            ["https://e.x/*\"", "http://e.x/mcp"],
+            "{rows:?}"
+        );
+    }
+
+    #[test]
     fn status_and_stats_take_nothing_after_their_names() {
         // `fx-stats-40x120-extra.txt`: `/stats extra` is an unknown command,
         // and neither row accepts a payload upstream (`commands.zig:473,475`).
@@ -48769,8 +48808,9 @@ mod tests {
             ),
         ] {
             shell.route_bytes(format!("/allowlist {line}\r").as_bytes());
+            let shown: Vec<String> = shell.document().iter().map(|r| visible_text(r)).collect();
             assert_eq!(
-                shell.document(),
+                shown,
                 said(notice::Notice::neutral("allowlist", body)),
                 "{line:?}"
             );
