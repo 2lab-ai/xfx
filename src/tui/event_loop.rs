@@ -1968,6 +1968,9 @@ fn landed_band(shell: &mut Shell, failures: &mut FrameFailures, ready: &BandAtte
     if ready.damaged {
         shell.metrics.redraws += 1;
     }
+    if ready.built == Built::Frame {
+        shell.metrics.footer_updates += 1;
+    }
     // Only a frame that actually went out re-verifies the screen. An unchanged
     // frame wrote nothing -- on an ordinary tick that is fine, the screen
     // already held this, but on the tick `pending_recovery` forced
@@ -9085,6 +9088,7 @@ mod tests {
             "the first frame wrote nothing, so this proves nothing"
         );
         assert_eq!(shell.metrics.ansi_bytes, first);
+        assert_eq!(shell.metrics.footer_updates, 1);
 
         // A frame the terminal refuses: owed again, and nothing counted.
         shell.route_bytes(b"x");
@@ -9097,7 +9101,8 @@ mod tests {
             "the refusal wrote something"
         );
         assert_eq!(
-            shell.metrics.ansi_bytes, first,
+            (shell.metrics.ansi_bytes, shell.metrics.footer_updates),
+            (first, 1),
             "a refused frame was counted"
         );
 
@@ -9108,6 +9113,15 @@ mod tests {
             "the owed frame never landed"
         );
         assert_eq!(shell.metrics.ansi_bytes, out.written.len() as u64);
+        assert_eq!(shell.metrics.footer_updates, 2);
+        // A tick with nothing to change writes no frame, and counts none.
+        counted_tick(&mut shell, &mut band, &mut out, &mut failures).expect("a quiet tick");
+        assert_eq!(shell.metrics.footer_updates, 2);
+        shell.start_turn();
+        for piece in ["one ", "two"] {
+            shell.apply(UiEvent::Delta(piece.to_string()));
+        }
+        assert_eq!(shell.metrics.stream_chunks, 2);
     }
 
     #[test]

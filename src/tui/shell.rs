@@ -1892,9 +1892,8 @@ pub(crate) struct Shell {
 /// What `/stats` reports: the terminal writer's counters.
 ///
 /// Upstream's `Metrics` (`vercel-labs/fx@c1db9191
-/// src/core/shared/types.zig:15-21`), less the two it never increments
-/// ([`Metrics::body`]). Each counter is one named event and nothing else, so
-/// the three cannot count the same thing twice.
+/// src/core/shared/types.zig:15-21`). Each counter is one named event and
+/// nothing else, so no two count the same thing.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Metrics {
     /// Bytes the terminal took, as the kernel counted them
@@ -1919,21 +1918,25 @@ pub(crate) struct Metrics {
     /// counts nothing, as upstream's returns before counting
     /// (`src/ui/resize_runtime.zig:275-283`).
     pub(crate) debounced_resizes: u64,
+    /// Frames of the band that landed and changed something. Upstream counts
+    /// the footer's rows its writer wrote; this writer's unit is the frame.
+    pub(crate) footer_updates: u64,
+    /// Pieces of an answer the provider sent (`app_worker_runtime.zig:2695-2698
+    /// @1790ba8e6`).
+    pub(crate) stream_chunks: u64,
 }
 
 impl Metrics {
     /// The `/stats` body, in upstream's words and order
-    /// (`commandShowStats`, `src/core/app/app_commands.zig:1009-1022`).
-    ///
-    /// `footer_updates` and `stream_chunks` are written as `0` because that is
-    /// what upstream prints for them, always: nothing in it increments either
-    /// (their only assignment outside the formatter is a test fixture,
-    /// `app_input_runtime.zig:7775-7776`). Kept so the line reads the same on
-    /// both, and literal so nobody mistakes them for something xfx measures.
+    /// (`src/core/app/app_commands.zig:1126@1790ba8e6`).
     pub(crate) fn body(&self) -> String {
         format!(
-            "ansi_bytes={}, redraws={}, debounced_resizes={}, footer_updates=0, stream_chunks=0",
-            self.ansi_bytes, self.redraws, self.debounced_resizes
+            "ansi_bytes={}, redraws={}, debounced_resizes={}, footer_updates={}, stream_chunks={}",
+            self.ansi_bytes,
+            self.redraws,
+            self.debounced_resizes,
+            self.footer_updates,
+            self.stream_chunks
         )
     }
 }
@@ -4870,6 +4873,7 @@ impl Shell {
             // ([`Self::cancel_turn`]) -- unless the turn's end, read in the
             // same drain, says it came to something else ([`Self::late`]).
             UiEvent::Delta(text) => {
+                self.metrics.stream_chunks += 1;
                 if !self.cancelling {
                     self.answering();
                     if std::mem::take(&mut self.request_over) {
@@ -16257,7 +16261,7 @@ impl CommandHandlers for Shell {
     }
 
     /// Upstream's `» stats: ansi_bytes=…, redraws=…, debounced_resizes=…,
-    /// footer_updates=0, stream_chunks=0` (`app_commands.zig:1009-1022`): the
+    /// footer_updates=…, stream_chunks=…` (`app_commands.zig:1126@1790ba8e6`): the
     /// counters as they stand **before** this notice is written, as upstream's
     /// are -- its own bytes are counted by the frame that delivers them.
     fn stats(&mut self) {
@@ -34708,20 +34712,22 @@ mod tests {
     #[test]
     fn stats_is_upstreams_five_counters_as_they_stand_before_it_is_written() {
         // `fx-stats-40x120-after.txt`: one neutral row, upstream's five keys in
-        // upstream's order, the last two always nought.
+        // upstream's order.
         let mut shell = shell(40, 120);
         shell.metrics = Metrics {
             ansi_bytes: 1732,
             redraws: 2,
             debounced_resizes: 1,
+            footer_updates: 9,
+            stream_chunks: 4,
         };
         shell.route_bytes(b"/stats\r");
         assert_eq!(
             shell.document(),
             said(notice::Notice::neutral(
                 "stats",
-                "ansi_bytes=1732, redraws=2, debounced_resizes=1, footer_updates=0, \
-                 stream_chunks=0"
+                "ansi_bytes=1732, redraws=2, debounced_resizes=1, footer_updates=9, \
+                 stream_chunks=4"
             ))
         );
         assert!(shell.sent.try_recv().is_err(), "/stats reached the runtime");

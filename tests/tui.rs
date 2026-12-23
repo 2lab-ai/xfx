@@ -7662,8 +7662,10 @@ fn status_counts_the_turn_the_live_conversation_just_held() {
     session.type_bytes(&[0x1b]);
     on_screen(&session, (40, 120), &["glm-5.2"], &["esc close"]);
     session.type_bytes(b"/stats\r");
-    let text = session.wait_for("stream_chunks=0");
-    assert!(text.contains("footer_updates=0"), "{text:?}");
+    let text = session.wait_for("stream_chunks=");
+    for unmoved in ["footer_updates=0", "stream_chunks=0"] {
+        assert!(!text.contains(unmoved), "{text:?}");
+    }
 
     session.type_bytes(&[0x04]);
     assert_eq!(session.wait_exit().code(), Some(0));
