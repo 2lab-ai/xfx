@@ -432,8 +432,8 @@ fn notice_row(text: &str, start: usize, cols: u16) -> (Row, usize) {
 
 /// The rows a submitted prompt's **card** occupies on a screen `cols` wide:
 /// upstream's `wrapCut`, looped over each line
-/// (`vercel-labs/fx@c1db9191 src/ui/assistant/user_message_card.zig:45-77`,
-/// `:358-382`), which is neither [`wrap`]'s nor [`wrap_notice`]'s.
+/// (`vercel-labs/fx@1790ba8e6 src/ui/assistant/user_message_card.zig:277-320`,
+/// `:755-850`), which is neither [`wrap`]'s nor [`wrap_notice`]'s.
 ///
 /// Each row is cut from what is left of its line, and the cut is one rule:
 ///
@@ -442,100 +442,109 @@ fn notice_row(text: &str, start: usize, cols: u16) -> (Row, usize) {
 ///   cell carried along wherever they fall, the ones in front of the cluster
 ///   that does not fit included. When that is the rest of the line, it is the
 ///   row.
-/// * **Otherwise the row ends at the last space or tab inside that run**, and
-///   the next row begins one byte after it: exactly one blank is dropped per
-///   break, so of a run of spaces the others stay where they fell -- at the end
-///   of the row, or at the start of the next one, the row's bold over them.
-///   The run stops *before* a space that would cross the margin, so a word that
-///   ends at the margin is not followed by a space inside it: the break is at
-///   an earlier space, which takes the word down with it, or, with none, the
-///   word is the row and the next one begins **on** the space -- whose cut
-///   finds it as its last blank when nothing after it fits beside it, keeps
-///   nothing before it, and leaves a row with nothing on it.
-/// * **With no blank inside it, the run is the row**, a word longer than a
+/// * **Otherwise the row ends at a blank**: the one right after that run, so a
+///   word that ends at the margin stays, else the last space or tab inside it.
+///   The blanks at a break are on neither row.
+/// * **With no blank to break at, the run is the row**, a word longer than a
 ///   whole row broken at the cluster that would cross; and a single cluster
 ///   wider than the whole row is a row of its own.
 ///
+/// The blanks a line begins with are its indentation and stay, also where the
+/// word after them has to be cut. Wider than the row, they are a break.
+///
 /// A hard line break ends a row and is on neither; an empty line is one empty
-/// row, and so is an empty text. The rows do **not** tile the text.
+/// row, and so are an empty text and a line of blanks wider than the row. The
+/// rows do **not** tile the text.
 ///
 /// A **tab** is a blank the cut may break at and takes no cell in its
 /// measurement ([`card_cells`]), as upstream's; a row's `width` counts it the
 /// same way, and what it paints is the caller's (the screen's tab stops).
 ///
 /// A blank is found among the clusters rather than the bytes, so a space inside
-/// an escape sequence -- an OSC 8 target -- is never a break; upstream scans
-/// the bytes, and the only sequences a card carries (its bold, a badge's link,
-/// whose target is percent-encoded, `super::hyperlink`) have no space in them,
-/// so the two read the same breaks.
+/// an escape sequence -- an OSC 8 target -- is never a break.
 pub(crate) fn wrap_card(text: &str, cols: u16) -> Vec<Row> {
     let cols = cols.max(1);
     let mut rows = Vec::new();
     let mut line_start = 0usize;
     for line in text.split('\n') {
         let line_end = line_start + line.len();
-        if line.is_empty() {
+        let above = rows.len();
+        let mut left = line;
+        while !left.is_empty() {
+            let start = line_end - left.len();
+            let (keep, skip) = card_cut(left, cols);
+            let row = &left[..keep];
+            // What is left after the line's last character -- the sequence
+            // that ends its bold -- draws nothing, and is no row.
+            if !row.is_empty() && (rows.len() == above || draws(row)) {
+                rows.push(Row {
+                    start,
+                    end: start + keep,
+                    width: card_width(row),
+                });
+            }
+            // `skip > 0` always, so this ends: a cut keeps a cluster, or drops
+            // a blank, or both.
+            left = left[skip..].trim_start_matches(BLANKS);
+        }
+        if rows.len() == above {
             rows.push(Row {
                 start: line_start,
                 end: line_start,
                 width: 0,
             });
         }
-        let mut start = line_start;
-        while start < line_end {
-            let (keep, skip) = card_cut(&text[start..line_end], cols);
-            let end = start + keep;
-            rows.push(Row {
-                start,
-                end,
-                width: card_width(&text[start..end]),
-            });
-            // `skip > 0` always, so this ends: a cut keeps a cluster, or drops
-            // a blank, or both.
-            start += skip;
-        }
         line_start = line_end + 1;
     }
     rows
 }
 
+/// What a card's row may break at.
+const BLANKS: [char; 2] = [' ', '\t'];
+
+/// Whether `row` has more in it than escape sequences.
+fn draws(row: &str) -> bool {
+    painting(row).next().is_some()
+}
+
 /// One card row's cut of `text` at `cols`: how many bytes the row keeps, and
-/// how many it consumes (`wrapCut`'s `keep_bytes` and `skip_bytes`,
-/// `user_message_card.zig:57-77`).
+/// how many it consumes (`wrapCut`'s `keep_bytes` and `skip_bytes`). Nothing
+/// kept is an indentation wider than the row, which draws none.
 fn card_cut(text: &str, cols: u16) -> (usize, usize) {
     let mut used = 0u16;
-    // Where the longest run that fits ends, the last blank inside it, and
-    // where the first cluster ends.
-    let mut fits = text.len();
+    // The last blank the row may break at, whether a word fits on it, and where
+    // the first cluster ends.
     let mut blank: Option<usize> = None;
+    let mut worded = false;
     let mut first: Option<usize> = None;
     for painted in painting(text) {
         let at = painted.end - painted.cluster.len();
-        first.get_or_insert(painted.end);
+        let first = *first.get_or_insert(painted.end);
+        let is_blank = painted.cluster.starts_with(BLANKS);
         let cells = card_cells(painted.cluster);
-        // `used` never passes `cols`: a cluster is only counted when it fits.
-        if cells > cols - used {
-            fits = at;
-            break;
-        }
-        used += cells;
-        if matches!(painted.cluster.as_bytes().first(), Some(b' ' | b'\t')) {
+        if is_blank {
             blank = Some(at);
         }
+        // `used` never passes `cols`: a cluster is only counted when it fits.
+        if cells <= cols - used {
+            used += cells;
+            worded |= !is_blank;
+            continue;
+        }
+        // The longest run that fits ends here.
+        if let Some(blank) = blank {
+            let kept = text[..blank].trim_end_matches(BLANKS);
+            if draws(kept) {
+                return (kept.len(), blank + 1);
+            }
+        }
+        if first == painted.end {
+            // Not even the first cluster fits: it is the row on its own.
+            return (first, first);
+        }
+        return (if worded { at } else { 0 }, at);
     }
-    if fits == text.len() {
-        return (fits, fits);
-    }
-    if let Some(blank) = blank {
-        return (blank, blank + 1);
-    }
-    if fits == 0 {
-        // Not even the first cluster fits, and nothing is in front of it: it
-        // is the row on its own, so the cut moves (`:66-75`).
-        let unit = first.unwrap_or(text.len());
-        return (unit, unit);
-    }
-    (fits, fits)
+    (text.len(), text.len())
 }
 
 /// One cluster's cells as the card's cut counts them: [`cluster_width`], but
@@ -1310,18 +1319,38 @@ mod tests {
 
     #[test]
     fn a_card_row_is_wrap_cuts_keep_and_the_next_begins_at_its_skip() {
-        // `wrapCut` (`user_message_card.zig:57-77`), row by row: fx's
-        // `card-wrap` receipt at 118 cells, `A-R2b` -- a word that fills the
-        // row, then a space and a token as wide as the row: the word, an
-        // empty row, the token, and the tail that starts with its blank.
+        // `wrapCut` (`user_message_card.zig:277-320@1790ba8e6`), row by row:
+        // fx's `card-wrap` receipt at 118 cells. A word that fills the row
+        // stays on it, and the blank after it is on neither row.
         let word = "=".repeat(118);
         let token = "p".repeat(118);
         let text = format!("{word} {token} end");
         let rows = wrap_card(&text, 118);
-        assert_eq!(texts(&text, &rows), [&word[..], "", &token[..], " end"]);
+        assert_eq!(texts(&text, &rows), [&word[..], &token[..], "end"]);
         assert_eq!(
             rows.iter().map(|row| row.width).collect::<Vec<_>>(),
-            [118, 0, 118, 4]
+            [118, 118, 3]
+        );
+        // No blank of a break is on a row: upstream's own three cases.
+        for (text, cols, want) in [
+            ("aaaa  bbbb", 5, ["aaaa", "bbbb"]),
+            ("aa  bbbbbb", 7, ["aa", "bbbbbb"]),
+            ("aaaa\t bbbb", 5, ["aaaa", "bbbb"]),
+        ] {
+            assert_eq!(texts(text, &wrap_card(text, cols)), want, "{text:?}");
+        }
+        // The blanks a line begins with are its indentation. One narrower
+        // than the row stays, also where the word after it has to be cut, and
+        // a wider one is a break. A line of blanks alone is one empty row.
+        assert_eq!(
+            texts("  abcdef", &wrap_card("  abcdef", 4)),
+            ["  ab", "cdef"]
+        );
+        assert_eq!(texts("      ab", &wrap_card("      ab", 4)), ["ab"]);
+        assert_eq!(texts("      ", &wrap_card("      ", 4)), [""]);
+        assert_eq!(
+            texts("a\n  \nb", &wrap_card("a\n  \nb", 4)),
+            ["a", "  ", "b"]
         );
         // An escape in front of the cluster that does not fit stays on the
         // row before it, as upstream's prefix takes it; the row's own text is

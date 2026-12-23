@@ -2911,39 +2911,23 @@ mod tests {
     }
 
     #[test]
-    fn a_card_word_that_ends_at_the_margin_before_a_space_leaves_an_empty_row() {
-        // The width's prefix stops before the space that would cross, so with
-        // no space inside it the row is the word; the next cut begins on that
-        // space, finds it as its last, keeps nothing before it and drops it --
-        // a row with the rail and nothing on it (`:59-64`, `:369-381`).
-        assert_eq!(
-            card_rows(6, "aaaa bbbb"),
-            railed_rows(&["aaaa", "", "bbbb"])
-        );
-    }
-
-    #[test]
-    fn a_card_word_that_ends_at_the_margin_goes_down_when_a_space_before_it_fits() {
-        // The same prefix with an earlier space in it: the cut is at that
-        // space, so the word that filled the row starts the next one.
+    fn a_card_word_that_ends_at_the_margin_stays_and_takes_its_blanks_off_both_rows() {
+        // `wrapCut` (`user_message_card.zig:277-292@1790ba8e6`): the blank
+        // right after the row's last column is a break too, whether or not an
+        // earlier one fits, and the rows on each side of a break have none of
+        // its blanks.
+        assert_eq!(card_rows(6, "aaaa bbbb"), railed_rows(&["aaaa", "bbbb"]));
         assert_eq!(
             card_rows(11, "aaaa bbbb cccc"),
-            railed_rows(&["aaaa", "bbbb cccc"])
+            railed_rows(&["aaaa bbbb", "cccc"])
         );
-    }
-
-    #[test]
-    fn a_card_keeps_every_space_but_the_one_it_breaks_at() {
-        // Only one space is dropped per break (`skip_bytes = sp + 1`): the
-        // rest of a run stays where it fell, the row's bold over it, and a
-        // continuation row can begin with blanks or be nothing but them.
-        assert_eq!(card_rows(6, "aa   bb"), railed_rows(&["aa ", " bb"]));
+        assert_eq!(card_rows(6, "aa   bb"), railed_rows(&["aa", "bb"]));
         assert_eq!(
             card_rows(6, &format!("a{}b", " ".repeat(10))),
-            railed_rows(&["a  ", "   ", "   b"])
+            railed_rows(&["a", "b"])
         );
-        // A space after a word that fills the row is a row of its own.
-        assert_eq!(card_rows(6, "aaaa "), railed_rows(&["aaaa", " "]));
+        // What the person typed at the end of a line is on no row of its own.
+        assert_eq!(card_rows(6, "aaaa "), railed_rows(&["aaaa"]));
     }
 
     #[test]
