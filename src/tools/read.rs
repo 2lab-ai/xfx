@@ -1066,6 +1066,9 @@ fn read_file(input: &ToolInput, context: &ToolContext, said: &mut Option<String>
         // when a request can carry it, and refused in words when it cannot
         // (`imageToolResult`, `read_file.zig:157`, `:228-278`).
         Ok(_) | Err(_) => {
+            if snapshot_complete {
+                super::mutate::record_unshown(context, resolved.absolute(), &metadata, &bytes);
+            }
             return match crate::image::read_file_image(
                 &display,
                 if snapshot_complete { &bytes } else { snapshot },
