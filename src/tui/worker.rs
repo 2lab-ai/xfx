@@ -17405,7 +17405,7 @@ mod tests {
         assert_eq!(named(&mut state), [UiEvent::NamedAgain(Ok(title))]);
         assert_eq!(
             rename_frames(&state),
-            [r#""event":{"kind":"session_renamed","title":"Renderer loop","source":"user"}}"#]
+            [r#""event":{"kind":"session_renamed","title":"Renderer loop"}}"#]
         );
     }
 

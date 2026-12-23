@@ -36684,7 +36684,7 @@ mod tests {
         // `fx-basic-40x120-rename-empty.txt` and `-rename-title.txt`.
         let mut shell = shell(24, 120);
         let _ = shell.take_title();
-        shell.route_bytes(b"/rename \"\"\r");
+        CommandHandlers::rename(&mut *shell, "\"\"");
         assert_eq!(
             shell.document(),
             said(notice::Notice::error("", "usage: /rename [title]"))
@@ -36758,6 +36758,7 @@ mod tests {
                 "already named \"My Title\""
             ))
         );
+        let _ = shell.take_title();
         // A store that refused: the title stays this process's, and the
         // warning says so (`app_commands.zig:3833-3846`).
         shell.apply(UiEvent::RenameUnsaved(
@@ -37056,15 +37057,11 @@ mod tests {
     }
 
     #[test]
-    fn a_prompt_steered_into_the_first_turn_asks_when_no_title_came_back() {
-        // Upstream's steer is admitted through the same `snapshotPrompt` that
-        // asks for every prompt (`snapshotAndAdmitInteractivePromptWithSkillBindings`,
-        // `src/main.zig:1407-1420`, `:1479-1481`; then `admitInteractivePrompt`
-        // -> `admitPrompt(.., steer_if_active = true)`,
-        // `worker_runtime.zig:966-968`, `:1064-1104`), and its history is
-        // empty until the first turn ends: while the first prompt's question
-        // is out nothing more is asked, and once it came back with no title,
-        // a prompt steered into the first turn asks again.
+    fn a_prompt_steered_into_the_first_turn_asks_for_no_second_title() {
+        // `title_started`, `session_title_generation.zig` v0.0.21: a session
+        // asks once. While the first prompt's question is out nothing more is
+        // asked, nor once it came back with no title, though the history is
+        // still empty and the session still untitled then.
         let mut shell = shell(24, 120);
         let mut answers = asking_desk_answered(
             &mut shell,
@@ -37099,19 +37096,9 @@ mod tests {
             "the second prompt was not steered"
         );
         assert!(
-            shell.work.title_desk().running(),
-            "a prompt steered into a still-untitled first turn asked nothing"
+            !shell.work.title_desk().running(),
+            "a second title was asked for"
         );
-        let second = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("a runtime")
-            .block_on(async {
-                tokio::time::timeout(Duration::from_secs(10), answers.next())
-                    .await
-                    .expect("an answer")
-            });
-        assert!(shell.work.title_desk().settle(&second));
     }
 
     #[test]

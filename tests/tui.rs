@@ -16833,8 +16833,8 @@ fn a_llmux_session_is_titled_by_its_own_model_and_named_again_by_a_bare_rename()
         &["MARKER-ANSWERED"],
     ))])
     .with_catalog(described_catalog(&[CatalogModel {
-        id: "claude-fable-5[1m]",
-        aliases: &["fable"],
+        id: "m-1",
+        aliases: &[],
         efforts: &["low", "high"],
         max_context: Some(1_000_000),
     }]))
@@ -16882,19 +16882,14 @@ fn a_llmux_session_is_titled_by_its_own_model_and_named_again_by_a_bare_rename()
     );
     // The catalog has answered by the end of a turn.
     assert_eq!(again["output_config"]["effort"], "low", "{again}");
-    // The second is the person's own.
-    let written = |source: &str| {
-        serde_json::json!({
-            "kind": "session_renamed", "title": "Fix the renderer", "source": source
-        })
-    };
+    // The second is the person's own, which a log says with no source.
+    let named = serde_json::json!({"kind": "session_renamed", "title": "Fix the renderer"});
+    let mut generated = named.clone();
+    generated["source"] = "generated".into();
     while renames_on_disk(&sandbox).len() < 2 && Instant::now() < deadline {
         std::thread::sleep(IDLE_POLL);
     }
-    assert_eq!(
-        renames_on_disk(&sandbox),
-        [written("generated"), written("user")]
-    );
+    assert_eq!(renames_on_disk(&sandbox), [generated, named]);
     session.type_bytes(&[0x04]);
     assert_eq!(session.wait_exit().code(), Some(0));
 }
@@ -17594,6 +17589,70 @@ fn a_remembered_allow_runs_its_command_in_a_fork_without_a_question() {
         made, "ran\nran\n",
         "once in the source and once in the fork"
     );
+}
+
+#[test]
+fn a_session_another_window_is_working_in_is_forked_with_f_and_goes_on_there() {
+    use support::fake_gateway::{content_only, Reply};
+    let (still_running, release) = Reply::held(Reply::Sse(content_only(&["MARKER-THEIRS"])));
+    let gateway = FakeGateway::start(vec![
+        Reply::Sse(content_only(&["MARKER-ONE"])),
+        still_running,
+        Reply::Sse(content_only(&["MARKER-MINE"])),
+    ]);
+    let sandbox = Sandbox::new();
+    let size = (40, 120);
+    let open = || {
+        let pty = Pty::open();
+        pty.resize(40, 120);
+        let command = tui_with(&sandbox, &gateway);
+        let session = Session::spawn_without_taking_the_terminal(&pty, command);
+        session.wait_for(READY);
+        (pty, session)
+    };
+    let (_theirs, mut first) = open();
+    first.type_bytes(b"first question\r");
+    first.wait_for("MARKER-ONE");
+    wait_for_conclusions(&sandbox, 1);
+    first.type_bytes(b"their next question\r");
+    let deadline = Instant::now() + WAIT;
+    while gateway.request_count() < 2 && Instant::now() < deadline {
+        std::thread::sleep(IDLE_POLL);
+    }
+    let [source] = sandbox.session_ids().try_into().expect("one session");
+
+    let (_mine, mut second) = open();
+    second.type_bytes(b"/resume\r");
+    on_screen(&second, size, &["Sessions 1", "first question"], &[]);
+    second.type_bytes(b"\r");
+    let busy = "This session is open in another xfx. Fork it, or close it there and retry.";
+    let keys = "enter retry     f fork     esc back";
+    on_screen(&second, size, &[busy, keys], &[]);
+    second.type_bytes(b"f");
+    on_screen(
+        &second,
+        size,
+        &[
+            "MARKER-ONE",
+            "session forked: first question (fork)",
+            "Resume the original session with:",
+            &format!("xfx --resume {source}"),
+        ],
+        &["their next question", busy],
+    );
+    let ids = sandbox.session_ids();
+    let made = ids.iter().find(|id| **id != source).expect("a fork");
+    assert_eq!(forked_from(&sandbox, made).as_deref(), Some(&*source));
+    // The other window's turn ends as if nothing had happened.
+    release.store(true, std::sync::atomic::Ordering::SeqCst);
+    first.wait_for("MARKER-THEIRS");
+    second.type_bytes(b"my question\r");
+    second.wait_for("MARKER-MINE");
+    let asked = gateway.requests()[2].json().to_string();
+    assert!(asked.contains("first question"), "{asked}");
+    assert!(!asked.contains("their next question"), "{asked}");
+    assert_eq!(second.quit().code(), Some(0));
+    assert_eq!(first.quit().code(), Some(0));
 }
 
 #[test]

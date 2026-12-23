@@ -278,7 +278,7 @@ pub(crate) fn recent_excerpt(turns: &[HistoryTurn]) -> Option<String> {
     };
     let answer = |turn: &HistoryTurn| {
         turn.steps.iter().rev().find_map(|step| match step {
-            TurnStep::Assistant { text, .. } => piece("Assistant", text),
+            TurnStep::Assistant { text, .. } => piece("Assistant", turn.shown(text)),
             _ => None,
         })
     };
