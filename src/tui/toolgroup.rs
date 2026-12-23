@@ -281,7 +281,7 @@ impl Kind {
     /// What a call of this kind failed to do: `Couldn't read`.
     fn verb(self) -> &'static str {
         match self {
-            Self::Read | Self::Skill | Self::SkillFile => "read",
+            Self::Read | Self::SkillFile => "read",
             Self::Glob => "match",
             Self::Grep | Self::Find => "search",
             Self::List => "list",
@@ -290,7 +290,7 @@ impl Kind {
             Self::Folder => "create",
             Self::Command => "run",
             Self::Mcp => "use",
-            Self::Load => "load",
+            Self::Skill | Self::Load => "load",
         }
     }
 }
@@ -448,7 +448,11 @@ impl Call {
         self.name.get_or_init(|| {
             let default = self.shown.presentation.default_target;
             match (self.kind, self.target()) {
-                (Kind::Command, Some(command)) => spelled(command, self.shown.presentation),
+                // The blanks after it are no part of it, nor of its length.
+                (Kind::Command, Some(command)) => {
+                    let command = command.trim_end_matches([' ', '\t', '\r', '\n']);
+                    spelled(command, self.shown.presentation)
+                }
                 (Kind::Read | Kind::Write | Kind::Edit, Some(path)) => inline(base_name(path)),
                 (Kind::Find, Some(query)) => format!("{default} for {}", inline(query)),
                 (_, Some(target)) => inline(target),
@@ -5182,6 +5186,53 @@ mod tests {
             calls().running(reads("a\nb\rc")).text(),
             r"● Reading a\x0ab\x0dc"
         );
+    }
+
+    #[test]
+    fn a_space_after_a_command_is_not_part_of_its_row() {
+        let sixty = "grep -rn createWindow desktop/src/main.ts desktop/src/win.ts";
+        assert_eq!(sixty.len(), 60);
+        for (group, row) in [
+            (
+                calls().ran(&format!("{sixty} ")).closed(),
+                format!("Ran {sixty} \u{2713}"),
+            ),
+            (
+                calls().exited("ls missing-file ", 1, "").closed(),
+                "Exited 1 ls missing-file".to_string(),
+            ),
+            (
+                calls().ran("ls").ran("grep x a | wc -l; ").closed(),
+                "Ran ls, grep \u{b7} 2 calls \u{2713}".to_string(),
+            ),
+        ] {
+            assert_eq!(group.text(), format!("\u{25cf} {row}"));
+        }
+    }
+
+    #[test]
+    fn skills_share_a_row_while_they_are_read_and_after() {
+        let skill = |name: &str| shown(&skill::SKILL, json!({ "name": name }));
+        let first = || calls().did(skill("ship-gate"));
+        for (group, row) in [
+            (first(), "\u{25cf} Read skill ship-gate"),
+            (
+                first().running(skill("ci")),
+                "\u{25cf} Reading skills ship-gate, ci",
+            ),
+            (
+                first().did(skill("ci")).closed(),
+                "\u{25cf} Read skills ship-gate, ci",
+            ),
+            (
+                first().failed(skill("ci"), "").closed(),
+                "\u{25cf} Read a skill\n\
+                 \u{251c} Read skill ship-gate\n\
+                 \u{2514} Couldn't load ci",
+            ),
+        ] {
+            assert_eq!(group.text(), row);
+        }
     }
 
     #[test]
