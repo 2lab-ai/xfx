@@ -373,8 +373,8 @@ xfx 안에서 `/settings`, `/model`, `/permissions`, `/theme` 등을 쓰면 `~/.
   줍니다.
 - xfx를 쓰는 동안 파일이 망가지면 full access가 아닌 모드에서는 모든 도구를 거부합니다. 거부 규칙이
   들어 있을 수 있는 파일이기 때문입니다.
-- `provider`나 `backend`의 값이 xfx가 모르는 것이면 보내는 말을 모두 거부합니다. 다른 곳을
-  골랐다가는 원하지 않는 곳으로 보낼 수 있기 때문입니다.
+- `provider`나 `backend`의 값이 xfx가 모르는 것이면 보내는 말을 모두 거부합니다. 짐작해서
+  고르면 원하지 않는 곳으로 보낼 수 있기 때문입니다.
 
 ## xfx가 쓰는 파일
 
@@ -384,7 +384,7 @@ xfx 안에서 `/settings`, `/model`, `/permissions`, `/theme` 등을 쓰면 `~/.
 | 경로 | 내용 |
 |---|---|
 | `settings.json`, `mcp.json` | 설정과 MCP 서버. |
-| `sessions/<id>/` | 대화 하나. 기록, 보내지 않은 글, 첨부한 그림, 기억한 권한이 있습니다. 대화를 지우려면 이 폴더를 지웁니다. |
+| `sessions/<id>/` | 대화 하나. 기록, 보내지 않은 글, 첨부한 그림, 저장한 권한이 있습니다. 대화를 지우려면 이 폴더를 지웁니다. |
 | `index.jsonl` | 제목이 있는 대화 목록. |
 | `history.jsonl` | 전체 화면에서 보낸 줄. |
 | `drafts/` | 대화를 시작하기 전에 입력한 글. |
@@ -495,7 +495,7 @@ cargo build --locked --release
 ## 기여와 문서
 
 [`CONTRIBUTING.md`](CONTRIBUTING.md)부터 읽어 주세요. 문서는 모두 영어입니다. 특별한 규칙이 하나
-있습니다. **이름을 내걸면 약속한 것입니다.** `--help`, `/help`, 도구 설명에 이름을 올리려면 같은
+있습니다. **이름을 올리면 약속한 것입니다.** `--help`, `/help`, 도구 설명에 이름을 올리려면 같은
 변경에 실제 동작과 테스트, 그리고 [`docs/parity.md`](docs/parity.md)의 `implemented` 행이 있어야
 합니다.
 
