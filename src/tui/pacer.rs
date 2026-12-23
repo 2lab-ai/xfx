@@ -602,7 +602,7 @@ fn is_palette_sgr(text: &str) -> bool {
 /// ([`super::theme::colours_on`]): `CSI 1;38;5;255 m` is `CSI 1 m`.
 ///
 /// Nothing at all once nothing is left, never a bare `CSI m`, which is a reset
-/// (`writeSgrWithoutColors`, `engine.zig:3940-3984@v0.0.21`).
+/// (`writeSgrWithoutColors`, `engine.zig:3908-3944@v0.0.21`).
 pub(crate) fn sgr_without_colour(sgr: &str) -> String {
     let body = &sgr["\u{1b}[".len()..sgr.len() - "m".len()];
     if body.is_empty() {
@@ -1511,7 +1511,7 @@ mod tests {
 
     #[test]
     fn a_sequence_without_its_colours_keeps_the_rest_and_never_becomes_a_reset() {
-        // `engine.zig:3986-4026@v0.0.21`, in the shapes a row may carry and the
+        // `engine.zig:3946-3984@v0.0.21`, in the shapes a row may carry and the
         // sixteen colours a theme will.
         for (whole, plain) in [
             ("\u{1b}[38;5;255m", ""),

@@ -223,7 +223,7 @@ const LIGHT: u8 = 2;
 
 /// Records that the terminal said it is `light`, or not: its answer, its
 /// environment or its report, never a theme the user pinned and never the dark
-/// a launch assumes (`noteTerminalMode`, `theme.zig:636-645@v0.0.21`).
+/// a launch assumes (`noteTerminalMode`, `theme.zig:637-645@v0.0.21`).
 pub(crate) fn terminal_background(light: bool) {
     TERMINAL_BACKGROUND.store(if light { LIGHT } else { DARK }, Ordering::Release);
 }
