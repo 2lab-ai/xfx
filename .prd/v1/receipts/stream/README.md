@@ -15,38 +15,40 @@ The local set at `8b6292874` kept its scoreboards and not its screens, and there
 named this unit, covered one pair. So every scenario that takes a screen while a turn runs, 49 of them, was captured at
 the base of this branch and once more after it.
 
-| | Before | After |
-|---|---:|---:|
-| **Pairs matched** | **106 of 218** | **168 of 218** |
+| | Main | Before | After |
+|---|---:|---:|---:|
+| **Pairs matched** | 52 of 218 | **106 of 218** | **168 of 218** |
+
+"Main" is the hosted full sweep at `8b6292874`. What it lacks against "before" is the work of other units.
 
 No pair that matched before differs now. The cause is out of the
 [ledger](../../../../scripts/fxcap/parity-ledger.toml).
 
-| Scenario | Before | After | Pairs | What still differs |
-|---|---:|---:|---:|---|
-| `streaming` | 1 | 2 | 2 | |
-| `interrupt2` | 0 | 9 | 9 | |
-| `p5-cancel-double-escape-turn` | 0 | 5 | 5 | |
-| `model-column-reask` | 1 | 4 | 4 | |
-| `p5-rule-confirm-keys-turn` | 0 | 3 | 3 | |
-| `p5-submit-preview-full` | 5 | 8 | 8 | |
-| `p5-submit-preview-fresh` | 3 | 5 | 5 | |
-| `model-reask` | 2 | 4 | 4 | |
-| `p5-submit-preview-first`, `-notice`, `-oneread` | 6 | 9 | 9 | |
-| `p5-transcript-submit`, `-submit-multi` | 7 | 9 | 9 | |
-| `model-busy`, `model-busy-known` | 2 | 4 | 4 | |
-| `rename-midturn` | 2 | 3 | 3 | |
-| `interrupt` | 2 | 9 | 12 | fx had not taken its second Escape in time; 12 of 12 on the last build |
-| `p5-transcript-cancel` | 0 | 6 | 7 | The Ctrl+O page |
-| `interrupt-recovered` | 5 | 9 | 10 | The Ctrl+O page |
-| `interrupt-retry` | 3 | 7 | 8 | Which try a snap catches; 3 of 8 on the last build, where the third try came after the 2.5 s snap |
-| `p5-lifecycle-retry` | 1 | 4 | 7 | The words of a refused request |
-| `p5-effort-fork-effort-menu` | 16 | 17 | 18 | The hint row beside a long message |
-| `notice-midstream` | 0 | 1 | 4 | The grey of a notice's version |
-| 21 more with pairs | 50 | 50 | 87 | The notices of `/fork`, `/resume`, `/credits`, `/statusline`, `/trace` and a steer, the grey of a version, the approval's words, the Ctrl+O page |
+| Scenario | Main | Before | After | Pairs | What still differs |
+|---|---:|---:|---:|---:|---|
+| `streaming` | 1 | 1 | 2 | 2 | |
+| `interrupt2` | 0 | 0 | 9 | 9 | |
+| `p5-cancel-double-escape-turn` | 0 | 0 | 5 | 5 | |
+| `model-column-reask` | 1 | 1 | 4 | 4 | |
+| `p5-rule-confirm-keys-turn` | 0 | 0 | 3 | 3 | |
+| `p5-submit-preview-full` | 3 | 5 | 8 | 8 | |
+| `p5-submit-preview-fresh` | 3 | 3 | 5 | 5 | |
+| `model-reask` | 1 | 2 | 4 | 4 | |
+| `p5-submit-preview-first`, `-notice`, `-oneread` | 5 | 6 | 9 | 9 | |
+| `p5-transcript-submit`, `-submit-multi` | 7 | 7 | 9 | 9 | |
+| `model-busy`, `model-busy-known` | 0 | 2 | 4 | 4 | |
+| `rename-midturn` | 0 | 2 | 3 | 3 | |
+| `interrupt` | 2 | 2 | 9 | 12 | fx had not taken its second Escape in time; 12 of 12 on the last build |
+| `p5-transcript-cancel` | 0 | 0 | 6 | 7 | The Ctrl+O page |
+| `interrupt-recovered` | 0 | 5 | 9 | 10 | The Ctrl+O page |
+| `interrupt-retry` | 1 | 3 | 7 | 8 | Which try a snap catches. The last build had 3 of 8 once, its third try after the 2.5 s snap, and 7 of 8 when it was run again |
+| `p5-lifecycle-retry` | 0 | 1 | 4 | 7 | The words of a refused request |
+| `p5-effort-fork-effort-menu` | 7 | 16 | 17 | 18 | The hint row beside a long message |
+| `notice-midstream` | 0 | 0 | 1 | 4 | The grey of a notice's version |
+| 21 more with pairs | 21 | 50 | 50 | 87 | The notices of `/fork`, `/resume`, `/credits`, `/statusline`, `/trace` and a steer, the grey of a version, the approval's words, the Ctrl+O page |
 
-Three xfx captures of the after side (`retry-resend`, `p5-submit-preview-fresh`, `p5-transcript-md`) did not start on a
-loaded machine (`the fake gateway never listened`) and were taken again once. fx's inventory timed out in that run; the
+Three xfx captures of the after side (`retry-resend`, `p5-submit-preview-fresh`, `p5-transcript-md`) failed in the
+harness on a loaded machine (in two of them its fake gateway never listened) and were taken again once. fx's inventory timed out in that run; the
 one of an earlier run of the same fx was used, and it counts surfaces, not pairs. The 8 scenarios taken again on the
 last build are `streaming`, `interrupt`, `interrupt2`, `interrupt-retry`, `retry-resend`, `notice-midstream`, `links` and
 `p5-transcript-cancel`: the other six matched as in the table.

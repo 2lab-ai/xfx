@@ -7859,6 +7859,7 @@ def scenario_15(run):
     # Waited for on the **whole** answer rather than on its first cells: a line
     # shows while it is still arriving, so a grid snapshotted at the marker may
     # be a screen with a third of the line on it.
+    trial.wait_for_answer(wide_marker)
     trial.wait_until(
         "the whole of the second answer on one row of the new screen",
         lambda _t: any(
@@ -9134,10 +9135,7 @@ def scenario_18(run):
 
     # --- and the next prompt goes to exactly one of them --------------------
     trial.send("say the marker\r")
-    trial.wait_until(
-        "the new provider's answer on the screen",
-        lambda _t: daemon_marker in trial.peek().text(),
-    )
+    trial.wait_for_answer(daemon_marker)
     answered = trial.grid("answered")
     run.require(
         daemon_marker in answered.text(),
@@ -9359,10 +9357,7 @@ def scenario_19(run):
 
     # --- one completed turn supplies the numerator -------------------------
     trial.send("say the marker\r")
-    trial.wait_until(
-        "the answer, and the usage that comes with it",
-        lambda _t: marker in trial.peek().text(),
-    )
+    trial.wait_for_answer(marker)
     trial.wait_until(
         "the context meter on the hint row",
         lambda _t: meters(hint_text(trial.peek())),
@@ -9394,6 +9389,7 @@ def scenario_19(run):
     )
     trial.grid("plain-model-chosen")
     trial.send("say the other marker\r")
+    trial.wait_for_answer(plain_marker)
     trial.wait_until(
         "the second answer, and its usage",
         lambda _t: plain_marker in trial.peek().text()
