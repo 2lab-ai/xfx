@@ -2875,7 +2875,8 @@ pub(crate) fn cup(buffer: &mut Vec<u8>, row: u16, column: u16) {
 /// that reached the painter by any other road.
 pub(crate) fn row_text(row: &str, cols: u16) -> Cow<'_, str> {
     if row.chars().any(obeyed) {
-        return Cow::Owned(closed(clip(&tamed(row), cols)));
+        let row = tamed(row, super::theme::colours_on());
+        return Cow::Owned(closed(clip(&row, cols)));
     }
     Cow::Borrowed(clip(row, cols))
 }
@@ -2910,9 +2911,10 @@ fn obeyed(character: char) -> bool {
     character.is_control()
 }
 
-/// `row` with every control sequence removed except the colours and the links
+/// `row` with every control sequence removed except the colours -- or, with
+/// `colours` off, what else a colour's sequence switches on -- and the links
 /// [`super::hyperlink::link_at`] admits.
-fn tamed(row: &str) -> String {
+fn tamed(row: &str, colours: bool) -> String {
     let mut out = String::with_capacity(row.len());
     let mut rest = row;
     // Whether a link this function kept is open, so a close with nothing to
@@ -2920,8 +2922,13 @@ fn tamed(row: &str) -> String {
     let mut linked = false;
     while !rest.is_empty() {
         if let Some(len) = super::pacer::colour_at(rest) {
-            out.push_str(&rest[..len]);
-            rest = &rest[len..];
+            let (sequence, after) = rest.split_at(len);
+            if colours {
+                out.push_str(sequence);
+            } else {
+                out.push_str(&super::pacer::sgr_without_colour(sequence));
+            }
+            rest = after;
             continue;
         }
         if let Some((len, link)) = super::hyperlink::link_at(rest) {
@@ -3512,6 +3519,25 @@ mod tests {
 
     /// Upstream's link around `docs`, with the answer's link colour and
     /// underline inside it (`inline_render.zig:535-560`).
+    #[test]
+    fn a_row_without_colours_keeps_its_emphasis_its_links_and_its_width() {
+        let row = format!(
+            "\u{1b}[1;38;5;255mbold\u{1b}[0m \u{1b}[48;5;239m\u{1b}[38;5;255mbar\u{1b}[0m \
+             \u{1b}[7m \u{1b}[0m{DOCS_OPEN}\u{1b}[38;5;75m\u{d55c}\u{1b}[39m{LINK_CLOSE}\u{1b}[2J"
+        );
+        assert_eq!(
+            tamed(&row, false),
+            format!(
+                "\u{1b}[1mbold\u{1b}[0m bar\u{1b}[0m \u{1b}[7m \u{1b}[0m\
+                 {DOCS_OPEN}\u{d55c}{LINK_CLOSE}"
+            )
+        );
+        assert_eq!(
+            super::super::wrap::width(&tamed(&row, false)),
+            super::super::wrap::width(&tamed(&row, true))
+        );
+    }
+
     const DOCS_OPEN: &str = "\u{1b}]8;id=fx-1;https://example.com/docs\u{1b}\\";
     const LINK_CLOSE: &str = "\u{1b}]8;;\u{1b}\\";
 

@@ -3228,6 +3228,222 @@ fn a_notification_that_answers_the_launch_decides_the_palette_the_first_frame_pa
 }
 
 // ---------------------------------------------------------------------------
+// colours off, a terminal without cursor movement, and what a command is told
+// ---------------------------------------------------------------------------
+
+/// Whether one attribute of an SGR ([`sgr_attributes`]) names a colour, a
+/// default one included: `30`-`49`, `58`, `59`, `90`-`107`.
+fn is_a_colour(attribute: &str) -> bool {
+    let code: u16 = attribute
+        .split([';', ':'])
+        .next()
+        .and_then(|code| code.parse().ok())
+        .unwrap_or(0);
+    matches!(code, 30..=49 | 58 | 59 | 90..=107)
+}
+
+/// One session on a black terminal, with `set` on top of the ordinary
+/// environment: a prompt, a Markdown answer, the `@` list, `/help`, the
+/// terminal gone light, and `/quit`. Everything it wrote, to the last byte.
+fn a_whole_session(set: &[(&str, &str)]) -> String {
+    let gateway = FakeGateway::start(vec![support::fake_gateway::Reply::Sse(
+        support::fake_gateway::content_only(&[
+            "# Heading\n\nsome **bold-words** *slanted* and `code`, ",
+            "[a link](https://example.com/x)\n\n",
+            "```sh\necho \"hi\" # note\n```\n\n| a | b |\n|---|---|\n| `1` | **2** |\n\nMARKER-DONE\n",
+        ]),
+    )]);
+    let sandbox = Sandbox::new();
+    std::fs::write(sandbox.workspace.join("a-file.txt"), "x").expect("a file to pick");
+    let pty = Pty::open_silent();
+    pty.resize(40, 100);
+    let mut command = tui_with(&sandbox, &gateway);
+    command.envs(set.iter().copied());
+    let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
+    session.wait_for(THEME_PROBE);
+    session.type_bytes(b"\x1b]11;rgb:0000/0000/0000\x1b\\\x1b[2;1R");
+    session.wait_for(FRAME_END);
+    session.type_bytes(b"say it\r");
+    session.wait_for("MARKER-DONE");
+    wait_for_the_turn_to_conclude(&sandbox);
+    let size = (40, 100);
+    session.type_bytes(b"@a-f");
+    on_screen(&session, size, &["a-file.txt"], &[]);
+    session.type_bytes(&[0x1b]);
+    on_screen(&session, size, &["@a-f"], &["a-file.txt"]);
+    session.type_bytes(&[0x15]);
+    session.type_bytes(b"\x1b[?997;2n");
+    session.type_bytes(b"/help\r");
+    on_screen(&session, size, &["/status"], &[]);
+    session.type_bytes(&[0x1b]);
+    on_screen(&session, size, &[], &["/status"]);
+    session.type_bytes(b"/quit\r");
+    assert_eq!(session.wait_exit().code(), Some(0));
+    session.settled_text()
+}
+
+#[test]
+fn no_color_keeps_the_session_and_its_emphasis_and_writes_no_colour() {
+    // fx v0.0.21: `NO_COLOR` set to anything but nothing (`noColorValue`,
+    // `terminal_env.zig:11-13`) keeps the session and drops every colour, while
+    // bold, italic, reverse and links stay (`colors_enabled`,
+    // `engine.zig:3804-3809`). The same session with it set to nothing is the
+    // other half: it is drawn in colours, so the first half cannot pass on a
+    // session that had none.
+    let coloured = a_whole_session(&[("NO_COLOR", "")]);
+    assert!(
+        sgr_attributes(&coloured)
+            .iter()
+            .any(|attribute| is_a_colour(attribute)),
+        "an empty NO_COLOR counts as unset: {coloured:?}"
+    );
+
+    let plain = a_whole_session(&[("NO_COLOR", "1")]);
+    let attributes = sgr_attributes(&plain);
+    let colours: Vec<&String> = attributes
+        .iter()
+        .filter(|attribute| is_a_colour(attribute))
+        .collect();
+    assert_eq!(colours, Vec::<&String>::new(), "colours went out");
+    for kept in ["1", "3"] {
+        assert!(attributes.iter().any(|attribute| attribute == kept));
+    }
+    assert!(plain.contains("\u{1b}]8;"), "the answer's link is gone");
+
+    // The way back in goes out after the last frame, and is plain text
+    // (`exitLineStyle`, `render.zig:956-960`).
+    let after = after_the_restore(&plain);
+    let handoff = after
+        .find("Resume this session with:\r\nxfx --resume ")
+        .unwrap_or_else(|| panic!("the exit named no session: {after:?}"));
+    assert!(!after[handoff..].contains('\u{1b}'), "{after:?}");
+    assert_eq!(sgr_runs(after), Vec::<String>::new(), "{after:?}");
+}
+
+#[test]
+fn a_dumb_terminal_is_refused_before_it_is_taken_and_told_of_ask() {
+    // `ensureInteractive` (`shell_runtime.zig:203-210@v0.0.21`) and the line it
+    // is said in (`app_entry_runtime.zig:227-230`).
+    let sandbox = Sandbox::new();
+    let pty = Pty::open();
+    let before = modes(&pty);
+    let mut command = tui(&sandbox);
+    command.env("TERM", "dumb");
+    let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
+    assert_eq!(session.wait_exit().code(), Some(1));
+    assert_eq!(
+        session.settled_text(),
+        "xfx: TERM=dumb can't show the interactive session; use xfx ask, or run xfx in a \
+         terminal that supports cursor movement\r\n"
+    );
+    assert_eq!(before, modes(&pty), "a refused launch touched the terminal");
+
+    // The line shell moves no cursor, so it still opens there.
+    let pty = Pty::open();
+    let mut command = sandbox.command();
+    command.env("TERM", "dumb");
+    let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
+    session.wait_for("> ");
+    session.type_line("/quit");
+    assert_eq!(session.wait_exit().code(), Some(0));
+}
+
+#[test]
+fn a_command_learns_whether_the_terminal_is_light_only_when_the_terminal_said_so() {
+    // fx v0.0.21 (`detectTheme`, `theme_detection.zig:33-52`; `programIdentity`,
+    // `tool_runtime.zig:342-348`; e2e `tui-startup.test.ts:462`): what the
+    // terminal answered or reported reaches a command as `COLORFGBG`; a dark
+    // screen nobody confirmed, and a theme the user pinned, do not.
+    use support::fake_gateway::{content_only, finish, sse_body, tool_call, Reply};
+    const WHITE: &[u8] = b"\x1b]11;rgb:ffff/ffff/ffff\x1b\\";
+    const BLACK: &[u8] = b"\x1b]11;rgb:0000/0000/0000\x1b\\";
+    const NOTHING: &[u8] = b"";
+    const TURNED_LIGHT: &[u8] = b"\x1b[?997;2n";
+    for (answer, set, reported, told) in [
+        (WHITE, None, NOTHING, "0;15"),
+        (BLACK, None, NOTHING, "15;0"),
+        (BLACK, None, TURNED_LIGHT, "0;15"),
+        (NOTHING, None, NOTHING, "unset"),
+        (NOTHING, Some(("COLORFGBG", "0;15")), NOTHING, "0;15"),
+        (WHITE, Some(("NO_COLOR", "1")), NOTHING, "0;15"),
+        (NOTHING, Some(("XFX_THEME", "light")), TURNED_LIGHT, "unset"),
+    ] {
+        let gateway = FakeGateway::start(vec![
+            Reply::Sse(sse_body(&[
+                tool_call(
+                    "call-0",
+                    "terminal",
+                    serde_json::json!({
+                        "action": "exec",
+                        "command": "printf %s \"${COLORFGBG-unset}\" > told.txt",
+                    }),
+                ),
+                finish("tool-calls"),
+            ])),
+            Reply::Sse(content_only(&["MARKER-TOLD"])),
+        ]);
+        let sandbox = Sandbox::new();
+        let pty = Pty::open_silent();
+        pty.resize(24, 80);
+        let mut command = tui_with(&sandbox, &gateway);
+        command.env("XFX_PERMISSION_MODE", "yolo");
+        command.envs(set);
+        let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
+        session.wait_for(PROBE);
+        session.type_bytes(answer);
+        session.type_bytes(b"\x1b[2;1R");
+        session.wait_for(FRAME_END);
+        session.type_bytes(reported);
+        session.type_bytes(b"probe\r");
+        session.wait_for("MARKER-TOLD");
+        wait_for_the_turn_to_conclude(&sandbox);
+        let said = std::fs::read_to_string(sandbox.workspace.join("told.txt"))
+            .expect("the command ran and wrote what it was told");
+        assert_eq!(said, told, "{answer:?} {set:?} {reported:?}");
+        session.type_bytes(&[0x04]);
+        assert_eq!(session.wait_exit().code(), Some(0));
+    }
+}
+
+#[test]
+fn an_ask_on_a_terminal_writes_no_colour_and_no_link_however_it_is_told() {
+    // fx's `ask` draws its answer in colours unless `--no-color`, `NO_COLOR`
+    // or `TERM=dumb` says not to (`cli_ask.zig:2037-2038@v0.0.21`). xfx's
+    // prints the answer as text, so the flag is taken and holds.
+    for (flag, name, value) in [
+        (None, "NO_COLOR", ""),
+        (None, "NO_COLOR", "1"),
+        (None, "TERM", "dumb"),
+        (Some("--no-color"), "NO_COLOR", ""),
+    ] {
+        let gateway = FakeGateway::start(vec![support::fake_gateway::Reply::Sse(
+            support::fake_gateway::content_only(&[
+                "**bold** and `code`, [x](https://example.com) ok",
+            ]),
+        )]);
+        let sandbox = Sandbox::new();
+        let pty = Pty::open();
+        let mut command = tui_with(&sandbox, &gateway);
+        command.env(name, value);
+        command.args(["ask", "--no-save"]).args(flag).arg("hello");
+        let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
+        assert_eq!(
+            session.wait_exit().code(),
+            Some(0),
+            "{flag:?} {name}={value}"
+        );
+        let text = session.settled_text();
+        assert!(text.contains("**bold** and `code`"), "{text:?}");
+        assert_eq!(
+            sgr_runs(&text),
+            Vec::<String>::new(),
+            "{flag:?} {name}={value}"
+        );
+        assert!(!text.contains("\u{1b}]8;"), "{text:?}");
+    }
+}
+
+// ---------------------------------------------------------------------------
 // the band
 // ---------------------------------------------------------------------------
 //
