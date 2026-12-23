@@ -4516,7 +4516,7 @@ these notes.";
     }
 
     /// A counter for `calls`, after `reply`.
-    fn counted(calls: std::ops::RangeInclusive<usize>, reply: &str) -> Counter {
+    fn counted(calls: std::ops::Range<usize>, reply: &str) -> Counter {
         let mut counter = Counter::new(calls.collect());
         counter.feed(reply);
         counter
@@ -4546,9 +4546,9 @@ these notes.";
         let notes = "Turn 1\nT1 (shell) - ran it\nT2\u{2013}T3 (a:b): read it\n\
                      In between: none\n- **T4**: fixed\n\n**Rules:**\nnone\nFacts of the session:\n\
                      F1 (T1): x\nDecisions\nnone\nStatus: none\nOpen:";
-        assert_eq!(counted(1..=4, notes).percent(), 100);
+        assert_eq!(counted(1..5, notes).percent(), 100);
         for (at, _) in notes.char_indices() {
-            let mut counter = counted(1..=4, &notes[..at]);
+            let mut counter = counted(1..5, &notes[..at]);
             counter.feed(&notes[at..]);
             assert_eq!(counter.percent(), 100, "split at {at}");
         }
@@ -4563,18 +4563,18 @@ these notes.";
             // past the start of its line.
             "Earlier: before\nThe section Rules: is empty\n",
         ] {
-            assert_eq!(counted(1..=3, reply).percent(), 0, "{reply:?}");
+            assert_eq!(counted(1..4, reply).percent(), 0, "{reply:?}");
         }
         // A call named twice, and a range wider than the calls asked for.
         assert_eq!(
-            counted(11..=15, "T1\u{2014}T999: all\nT12: again\n").percent(),
+            counted(11..16, "T1\u{2014}T999: all\nT12: again\n").percent(),
             50
         );
         // With no tool calls the sections are the whole.
-        assert_eq!(counted(1..=0, "Rules:\nnone\nFacts:\n").percent(), 40);
+        assert_eq!(counted(1..1, "Rules:\nnone\nFacts:\n").percent(), 40);
         // In a large compaction they weigh a quarter of it.
         assert_eq!(
-            counted(1..=300, "Rules:\nFacts:\nDecisions:\nStatus:\nOpen:\n").percent(),
+            counted(1..301, "Rules:\nFacts:\nDecisions:\nStatus:\nOpen:\n").percent(),
             25
         );
     }
