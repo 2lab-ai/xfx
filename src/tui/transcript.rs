@@ -681,9 +681,10 @@ pub(crate) struct Transcript {
     /// owed exactly as a refused append always did ([`Landed::None`]).
     staged: Option<Staged>,
     /// What the terminal has been given, for a screen of another size
-    /// ([`Self::lay_again`]), and the part of it that call last began with.
+    /// ([`Self::lay_again`]), and the part of it that call last began with and
+    /// how many of its rows were for the scrollback.
     written: Written,
-    laid_from: usize,
+    laid: (usize, usize),
     /// The long rows the last write of a block cut, and the ones this write
     /// has cut so far, each with the width it was cut for and what it was cut
     /// to ([`Self::cut_for_screen`]).
@@ -766,7 +767,7 @@ struct Staged {
     block: bool,
     block_frozen: usize,
     since_anchor: Option<usize>,
-    laid_from: usize,
+    laid: (usize, usize),
     taken: Vec<Op>,
 }
 
@@ -796,7 +797,7 @@ impl Transcript {
             block_open: false,
             staged: None,
             written: Written::new(),
-            laid_from: usize::MAX,
+            laid: (usize::MAX, 0),
             kept_rows: RefCell::default(),
             #[cfg(test)]
             cut_long: std::cell::Cell::new(0),
@@ -1495,7 +1496,7 @@ impl Transcript {
             block: self.block,
             block_frozen: self.block_frozen,
             since_anchor: self.since_anchor,
-            laid_from: self.laid_from,
+            laid: self.laid,
             taken: Vec::new(),
         });
     }
@@ -1526,7 +1527,7 @@ impl Transcript {
         self.block = staged.block;
         self.block_frozen = staged.block_frozen;
         self.since_anchor = staged.since_anchor;
-        self.laid_from = staged.laid_from;
+        self.laid = staged.laid;
         for op in staged.taken.into_iter().rev() {
             self.queue.push_front(op);
         }
@@ -1590,12 +1591,19 @@ impl Transcript {
         };
         let first = match slip {
             None => first,
-            Some(over) => before
-                .iter()
-                .take(first)
-                .position(|row| row.part >= self.laid_from)
-                .unwrap_or(first)
-                .saturating_sub(over),
+            Some(over) => {
+                let (from, gone) = self.laid;
+                let begins = before.iter().position(|row| row.part >= from);
+                // What a taller screen has over them, where it was not asked.
+                let given = match held {
+                    Held::Written { grown, .. } => grown,
+                    Held::Measured(_) => 0,
+                };
+                first
+                    .saturating_sub(gone + given)
+                    .min(begins.unwrap_or(first))
+                    .saturating_sub(over)
+            }
         };
         let first = self.written.find(&before, first, &after, from, to);
         let since_anchor = written.since_anchor(&after);
@@ -1623,7 +1631,10 @@ impl Transcript {
         (self.tail, self.roles, self.painted) = (text, roles, rows);
         (self.block, self.kind, self.since_anchor) = (block, kind, since_anchor);
         let rows = after.split_off(first.min(after.len().saturating_sub(room)));
-        self.laid_from = rows.first().map_or(usize::MAX, |row| row.part);
+        self.laid = (
+            rows.first().map_or(usize::MAX, |row| row.part),
+            rows.len().saturating_sub(room),
+        );
         Again {
             foreign,
             append: Append {

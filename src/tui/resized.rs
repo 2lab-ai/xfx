@@ -127,6 +127,11 @@ impl Resized {
         !matches!(self.cursor, Cursor::Told(_))
     }
 
+    /// Whether the question has been written and not been answered.
+    pub(crate) fn asked(&self) -> bool {
+        matches!(self.cursor, Cursor::Asked(_))
+    }
+
     /// Whether the question is to be written now, which it then is.
     pub(crate) fn asks(&mut self, now: Instant) -> bool {
         let asks = self.cursor == Cursor::Ask;

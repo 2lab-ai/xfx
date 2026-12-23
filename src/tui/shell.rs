@@ -807,6 +807,7 @@ pub(crate) struct StagedDocument {
     /// What a resume's reset staged into the update moves ([`Shell::wiped`]).
     wipe: bool,
     resized: Option<Resized>,
+    proof: Option<Proof>,
     slip: Option<usize>,
     handoff: Option<u16>,
     tail_unknown: bool,
@@ -18255,6 +18256,7 @@ impl Shell {
             reword_debt: self.reword_debt.clone(),
             wipe: self.wipe,
             resized: self.resized.clone(),
+            proof: self.proof,
             slip: self.slip,
             handoff: self.handoff,
             tail_unknown: self.tail_unknown,
@@ -18280,6 +18282,7 @@ impl Shell {
         self.reword_debt = staged.reword_debt;
         self.wipe = staged.wipe;
         self.resized = staged.resized;
+        self.proof = staged.proof;
         self.slip = staged.slip;
         self.handoff = staged.handoff;
         self.tail_unknown = staged.tail_unknown;
@@ -19129,7 +19132,13 @@ impl Shell {
         if self.render.resize_pending() {
             return;
         }
-        let Some(mut resized) = self.resized.take().filter(Resized::waits) else {
+        // One that is owed to the screen already, or whose question is still to
+        // be written, is not what this answers.
+        let about = |resized: &mut Resized| match said {
+            Some(_) => resized.asked(),
+            None => resized.waits(),
+        };
+        let Some(mut resized) = self.resized.take_if(about) else {
             return;
         };
         if said.and_then(|said| said.screen).unwrap_or(self.screen) != self.screen {
@@ -19180,7 +19189,8 @@ impl Shell {
         };
         let room = usize::from(self.geometry.floated(u32::MAX).content_bottom);
         let held = resized.held(self.geometry.rows, to.cols);
-        let slip = self.slip.take();
+        // What the terminal has not said of the last ones may be so.
+        let slip = self.slip.take().or(self.proof.take().map(|_| 0));
         let again = self.transcript.lay_again(held, slip, from, to, room);
         // In the colours and the words of now.
         self.retint_debt = false;

@@ -10836,6 +10836,16 @@ mod tests {
         }
 
         fn resize(&mut self, rows: u16, cols: u16) {
+            // The screen under the other buffer is the one with a history.
+            if let Some((screen, row, col)) = self.saved.take() {
+                self.lines = screen;
+                (self.row, self.col) = (row, col);
+                self.resize(rows, cols);
+                let screen = std::mem::replace(&mut self.lines, vec![Vec::new(); self.rows]);
+                self.saved = Some((screen, self.row, self.col));
+                (self.row, self.col) = (0, 0);
+                return;
+            }
             let (rows, cols) = (usize::from(rows), usize::from(cols));
             if rows < self.rows {
                 let mut cut = self.rows - rows;
@@ -10880,13 +10890,16 @@ mod tests {
             self.cols = cols;
         }
 
-        /// Answers how large it is and where its cursor is, if `written` ends
-        /// on that question.
+        /// How large it is and where its cursor is, as it says it.
+        fn says(&self) -> String {
+            let (rows, cols, row, col) = (self.rows, self.cols, self.row + 1, self.col + 1);
+            format!("\x1b[8;{rows};{cols}t\x1b[{row};{col}R")
+        }
+
+        /// Answers that, if `written` ends on the question.
         fn say_where(&self, shell: &mut Fixture, written: &[u8]) {
             if written.ends_with(super::super::resized::QUERY.as_bytes()) {
-                let (rows, cols, row, col) = (self.rows, self.cols, self.row + 1, self.col + 1);
-                let said = format!("\x1b[8;{rows};{cols}t\x1b[{row};{col}R");
-                shell.route_bytes(said.as_bytes());
+                shell.route_bytes(self.says().as_bytes());
             }
         }
 
@@ -11810,6 +11823,142 @@ mod tests {
         it.now += Duration::from_secs(3600);
         it.frame();
         assert!(it.out.written.len() > quiet + 100);
+    }
+
+    #[test]
+    fn a_late_answer_is_not_taken_for_a_later_questions() {
+        // The one to the question behind the rows, withheld until after the next
+        // size: before that one's question, before its answer, once that has
+        // been waited for in vain, and once another size has come after it.
+        let turn = |rows, cols| {
+            let mut it = Streamed::new(rows, cols);
+            it.shell.says_cursor = true;
+            it.stream(&numbered(20), usize::MAX);
+            it.shell.apply(UiEvent::TurnEnded { failure: None });
+            it.frame();
+            it
+        };
+        let asks = |it: &Streamed, from: usize| {
+            let query = super::super::resized::QUERY.as_bytes();
+            it.out.written[from..].ends_with(query)
+        };
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Comes {
+            BeforeTheQuestion,
+            BeforeTheAnswer,
+            AfterTheWait,
+            AfterTheNextSize,
+        }
+        for comes in [
+            Comes::BeforeTheQuestion,
+            Comes::BeforeTheAnswer,
+            Comes::AfterTheWait,
+            Comes::AfterTheNextSize,
+        ] {
+            // And whether the rows met another size, which that answer says.
+            for met in [(18, 80), (24, 80)] {
+                let what = format!("{comes:?}, met {met:?}");
+                let whole = |it: &Streamed, rows, cols, step: &str| {
+                    assert_eq!(it.screen(), turn(rows, cols).screen(), "{what}: {step}");
+                    let (lost, _) = lost_and_twice(&it.terminal, 20);
+                    assert_eq!(lost, [0; 0], "{what}: {step}");
+                };
+                let mut it = turn(24, 80);
+                it.terminal.resize(18, 80);
+                adopt_resize(&mut it.shell, &mut it.band, || (18, 80));
+                it.answer();
+                it.terminal.resize(met.0, met.1);
+                it.frame();
+                let from = it.out.written.len();
+                assert!(asks(&it, 0), "{what}: not asked behind the rows");
+                let late = it.terminal.says();
+                let mut deliver = |it: &mut Streamed, late: &str| {
+                    it.shell.route_bytes(late.as_bytes());
+                };
+
+                it.terminal.resize(30, 80);
+                adopt_resize(&mut it.shell, &mut it.band, || (30, 80));
+                if comes == Comes::BeforeTheQuestion {
+                    deliver(&mut it, &late);
+                }
+                it.frame();
+                assert!(asks(&it, from), "{what}: not asked of the next size");
+                let next = it.terminal.says();
+                match comes {
+                    Comes::BeforeTheQuestion => deliver(&mut it, &next),
+                    Comes::BeforeTheAnswer => {
+                        deliver(&mut it, &late);
+                        deliver(&mut it, &next);
+                    }
+                    Comes::AfterTheWait | Comes::AfterTheNextSize => {
+                        it.now += Duration::from_secs(3600);
+                    }
+                }
+                it.answer();
+                whole(&it, 30, 80, "the next size");
+                if comes == Comes::AfterTheNextSize {
+                    it.terminal.resize(20, 80);
+                    adopt_resize(&mut it.shell, &mut it.band, || (20, 80));
+                    deliver(&mut it, &late);
+                    it.answer();
+                    deliver(&mut it, &next);
+                    it.answer();
+                    it.answer();
+                    whole(&it, 20, 80, "a size before the late ones");
+                } else if comes == Comes::AfterTheWait {
+                    deliver(&mut it, &late);
+                    deliver(&mut it, &next);
+                    it.frame();
+                    whole(&it, 30, 80, "the late ones");
+                }
+
+                // And from then on it is asked as ever, before and behind.
+                let from = it.out.written.len();
+                it.terminal.resize(26, 80);
+                adopt_resize(&mut it.shell, &mut it.band, || (26, 80));
+                it.answer();
+                assert!(asks(&it, from), "{what}: not asked again");
+                let from = it.out.written.len();
+                it.answer();
+                assert!(asks(&it, from), "{what}: not asked behind the rows again");
+                whole(&it, 26, 80, "the last size");
+            }
+        }
+    }
+
+    #[test]
+    fn a_late_answer_does_not_take_a_size_that_is_still_owed_to_the_screen() {
+        // The size changes while the full transcript has the other buffer, and
+        // the answer to an earlier question comes before it is given back.
+        let turn = |rows, cols| {
+            let mut it = Streamed::new(rows, cols);
+            it.shell.says_cursor = true;
+            it.stream(&numbered(20), usize::MAX);
+            it.shell.apply(UiEvent::TurnEnded { failure: None });
+            it.frame();
+            it
+        };
+        let mut it = turn(24, 80);
+        it.terminal.resize(20, 80);
+        adopt_resize(&mut it.shell, &mut it.band, || (20, 80));
+        it.frame();
+        let late = it.terminal.says();
+        it.now += Duration::from_secs(3600);
+        it.frame();
+        it.shell.route_bytes(b"\x0f");
+        it.frame();
+        assert!(it.band.on_alternate(), "no other buffer, no case");
+        it.terminal.resize(24, 60);
+        adopt_resize(&mut it.shell, &mut it.band, || (24, 60));
+        it.shell.route_bytes(late.as_bytes());
+        it.frame();
+        it.shell.route_bytes(b"\x0f");
+        it.answer();
+        it.answer();
+        it.answer();
+        assert!(!it.band.on_alternate(), "the buffer was not given back");
+        assert_eq!(it.screen(), turn(24, 60).screen());
+        assert_eq!(lost_and_twice(&it.terminal, 20).0, [0; 0]);
     }
 
     #[test]
