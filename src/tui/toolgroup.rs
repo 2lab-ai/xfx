@@ -2576,8 +2576,9 @@ impl ToolGroup {
 }
 
 impl Call {
-    /// The call's own line in the full transcript: everything its row leaves
-    /// out -- the whole path, the whole command, the whole reason.
+    /// The call's own line in the full transcript: what its row leaves out --
+    /// the whole path, the whole command, why it failed whatever came after.
+    /// The whole answer is under the line.
     fn heading(&self, paint: &Paint<'_>, palette: Palette) -> String {
         let presentation = self.shown.presentation;
         let (mark, colour) = match &self.state {
@@ -4515,11 +4516,28 @@ mod tests {
             plain(&group)[4],
             "\u{25aa} Cancelled d.txt \u{b7} What can xfx do differently?"
         );
+        // One that stopped several names none of them: their rows do.
+        let group = calls()
+            .running(command("sleep 71"))
+            .running(mcp_call("mcp_fixture_echo"))
+            .stopped()
+            .group;
+        assert_eq!(
+            plain(&group)[1..],
+            [
+                "\u{251c} Cancelled sleep 71",
+                "\u{2514} Cancelled using Fixture to echo",
+                "",
+                "\u{25aa} Cancelled \u{b7} What can xfx do differently?",
+                "",
+            ]
+        );
         // Not under a group that is its header alone.
         let group = calls().running(command("sleep 30")).stopped().collapsed();
         assert_eq!(plain(&group.group), ["\u{25cf} Cancelled sleep 30", ""]);
         // Nor wider than the screen.
         let group = calls().running(edits(&"n".repeat(90))).stopped().at(24);
+        assert_eq!(plain(&group.group).len(), 4);
         for row in painted(&group.group, DARK) {
             assert!(wrap::width(&row) <= 24, "{row:?}");
         }

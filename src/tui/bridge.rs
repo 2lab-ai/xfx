@@ -593,7 +593,7 @@ impl UiEvent {
                 changes,
                 // Only ever a link, which is made of it percent-encoded and
                 // not at all where a control is in it.
-                file,
+                file: file.filter(|file| !file.chars().any(char::is_control)),
             },
             // The topic is this crate's word and the body may quote a file, a
             // daemon or a settings layer; both are made inert, because a rule
@@ -2657,7 +2657,16 @@ mod tests {
                 detail: "\x1b[2Jd".into(),
                 outcome: Outcome::Denied,
                 changes: None,
-                file: None,
+                file: Some("/w/\x1b[2Jf.txt".into()),
+            },
+            // A call the model is still writing, and the name of a server's
+            // tool, which its row says in the server's own words.
+            UiEvent::ToolWritten {
+                call_id: "\x1b[2Jc".into(),
+                shown: Shown {
+                    about: crate::tools::row::About::Mcp("\x1b[2Jm".into()),
+                    ..crate::tools::read::READ_FILE.shown(&serde_json::json!({"path": "\x1b[2Jp"}))
+                },
             },
             UiEvent::Notice(super::super::notice::Notice::warning(
                 "\x1b[2Jtopic",
@@ -2729,7 +2738,19 @@ mod tests {
                 detail: "\\x1b[2Jd".into(),
                 outcome: Outcome::Denied,
                 changes: None,
+                // Only a link can be made of it, and none is of this one.
                 file: None,
+            })
+        );
+        assert_eq!(
+            next(&mut rx).await,
+            Some(UiEvent::ToolWritten {
+                call_id: " [2Jc".into(),
+                shown: Shown {
+                    about: crate::tools::row::About::Mcp("\\x1b[2Jm".into()),
+                    target: Some("\\x1b[2Jp".into()),
+                    presentation: crate::tools::read::READ_FILE.presentation(),
+                },
             })
         );
         assert_eq!(

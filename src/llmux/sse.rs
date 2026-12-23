@@ -1081,6 +1081,8 @@ mod tests {
         struct Streams {
             reasoning: Vec<String>,
             tool_input: Vec<String>,
+            /// A call as far as it is written, and whole.
+            calls: Vec<String>,
         }
         impl DeltaSink for Streams {
             fn text_delta(&mut self, _text: &str) -> std::io::Result<()> {
@@ -1091,6 +1093,12 @@ mod tests {
             }
             fn tool_input_delta(&mut self, text: &str) {
                 self.tool_input.push(text.to_string());
+            }
+            fn tool_input(&mut self, id: &str, name: &str, so_far: &str) {
+                self.calls.push(format!("{id} {name} {so_far}"));
+            }
+            fn tool_call(&mut self, id: &str, name: &str, input: &serde_json::Value) {
+                self.calls.push(format!("{id} {name} = {input}"));
             }
         }
         let delta = |index: u64, delta: serde_json::Value| json!({ "type": "content_block_delta", "index": index, "delta": delta });
@@ -1136,6 +1144,14 @@ mod tests {
         assert_eq!(completion.tool_calls[0].input, json!({ "path": "a.md" }));
         assert_eq!(streams.reasoning, ["let me look"]);
         assert_eq!(streams.tool_input, ["{\"path\":", "\"a.md\"}"]);
+        assert_eq!(
+            streams.calls,
+            [
+                r#"c1 read_file {"path":"#,
+                r#"c1 read_file {"path":"a.md"}"#,
+                r#"c1 read_file = {"path":"a.md"}"#,
+            ]
+        );
     }
 
     #[test]

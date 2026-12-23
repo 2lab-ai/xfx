@@ -1330,6 +1330,8 @@ mod tests {
         text: Vec<String>,
         reasoning: Vec<String>,
         tool_input: Vec<String>,
+        /// A call as far as it is written, and whole.
+        calls: Vec<String>,
     }
 
     impl DeltaSink for Streams {
@@ -1344,6 +1346,14 @@ mod tests {
 
         fn tool_input_delta(&mut self, text: &str) {
             self.tool_input.push(text.to_string());
+        }
+
+        fn tool_input(&mut self, id: &str, name: &str, so_far: &str) {
+            self.calls.push(format!("{id} {name} {so_far}"));
+        }
+
+        fn tool_call(&mut self, id: &str, name: &str, input: &serde_json::Value) {
+            self.calls.push(format!("{id} {name} = {input}"));
         }
     }
 
@@ -1377,6 +1387,14 @@ mod tests {
         assert!(completion.text.is_empty() && streams.text.is_empty());
         assert_eq!(streams.reasoning, ["let me look"]);
         assert_eq!(streams.tool_input, ["{\"path\":", "\"a.md\"}"]);
+        assert_eq!(
+            streams.calls,
+            [
+                r#"c1 read_file {"path":"#,
+                r#"c1 read_file {"path":"a.md"}"#,
+                r#"c1 read_file = {"path":"a.md"}"#,
+            ]
+        );
     }
 
     #[test]

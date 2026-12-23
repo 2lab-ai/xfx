@@ -11276,7 +11276,7 @@ def scenario_25(run):
         "the refused call wrote its file anyway",
     )
     run.require(
-        grid.find("Denied ") is not None,
+        grid.find("Denied " + os.path.basename(fixtures.AMENDMENT_PATH)) is not None,
         "the call Ctrl-C refused says so in its row: %r" % grid.text(),
     )
     body = amended_request(cancelled_fixture, "call-0")
