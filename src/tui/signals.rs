@@ -511,6 +511,21 @@ pub(crate) fn release() {
     POKE.store(-1, Ordering::Release);
 }
 
+/// After [`release`], for what is left of a process that is ending: a death by
+/// signal still lets the terminal go first ([`term::let_go`]). A third Ctrl+C,
+/// which the terminal makes a signal of again by now, comes ahead of the
+/// exit's own.
+pub(crate) fn let_go_on_death() {
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        if signal == libc::SIGINT && launcher_ignored(signal) {
+            continue;
+        }
+        // SAFETY: the handler makes async-signal-safe calls alone. One that
+        // cannot be installed leaves the default, which ends the process too.
+        let _ = unsafe { handler(signal, let_go_and_reraise) };
+    }
+}
+
 /// Whether `signal` is ignored right now -- before [`install_handlers`], the
 /// disposition this process was started with; after it, for `SIGINT`, the same
 /// one, since nothing here sets an ignore on it.
@@ -618,25 +633,64 @@ unsafe fn handler(signal: libc::c_int, func: extern "C" fn(libc::c_int)) -> io::
 }
 
 extern "C" fn restore_and_reraise(signal: libc::c_int) {
+    limit_the_end();
     term::restore_pair();
+    die_by(signal);
+}
+
+/// The end of a process whose terminal has been given back.
+extern "C" fn let_go_and_reraise(signal: libc::c_int) {
+    limit_the_end();
+    die_by(signal);
+}
+
+fn die_by(signal: libc::c_int) {
+    term::let_go();
     // SAFETY: both calls are async-signal-safe, and the disposition being
     // restored is the default one, so the re-raise terminates this process with
-    // the signal rather than re-entering this function.
+    // the signal rather than re-entering its handler.
     unsafe {
         libc::signal(signal, libc::SIG_DFL);
         libc::raise(signal);
     }
 }
 
+/// Ends the process in a second and a half whatever the handler that called
+/// this is still doing.
+///
+/// Each step of the restore has a limit of its own ([`term::restore_pair`],
+/// [`term::let_go`]), so this is for the one nobody thought of: a signal that
+/// asks a process to end has to end it, and a terminal left as it was is the
+/// smaller loss. The kernel keeps the time and `SIGALRM`'s default does it, so
+/// a process that ends this way says `SIGALRM` rather than the signal it was
+/// sent.
+fn limit_the_end() {
+    // SAFETY: every argument is owned here and lives across its call, and each
+    // call is a bare system call, which allocates nothing and takes no lock.
+    unsafe {
+        libc::signal(libc::SIGALRM, libc::SIG_DFL);
+        let mut alarm: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut alarm);
+        libc::sigaddset(&mut alarm, libc::SIGALRM);
+        libc::pthread_sigmask(libc::SIG_UNBLOCK, &alarm, std::ptr::null_mut());
+        let mut limit: libc::itimerval = std::mem::zeroed();
+        limit.it_value.tv_sec = 1;
+        limit.it_value.tv_usec = 500_000;
+        libc::setitimer(libc::ITIMER_REAL, &limit, std::ptr::null_mut());
+    }
+}
+
 extern "C" fn stop_for_job_control(_signal: libc::c_int) {
-    term::restore_pair();
+    let restored = term::restore_pair();
     // Those bytes carry `1049l` ([`term::abnormal_restore`]), so a session
     // that was reviewing a change on the alternate screen is on the normal
     // buffer now. Recorded **here**, where the restore is really written,
     // rather than inferred from the resume that follows: an uncatchable
     // `SIGSTOP` never reaches this function and a bare `kill -CONT` never
     // follows a stop at all, and both of those set the resume flag too.
-    flag_plane_restored();
+    if restored {
+        flag_plane_restored();
+    }
     // SAFETY: as above. `SIGSTOP` is raised rather than `SIGTSTP` re-raised
     // because only an unblockable stop is a *genuine* stop; the disposition
     // reset is what keeps `install_tstp` honest work rather than ceremony.
@@ -651,7 +705,7 @@ extern "C" fn stop_for_job_control(_signal: libc::c_int) {
 ///
 /// A plain relaxed-ordering store on a lock-free atomic, which is what makes it
 /// usable from a handler -- the same shape [`flag_resumed`] uses. Written
-/// **after** [`term::restore_pair`] returns, because what it records is that
+/// **after** [`term::restore_pair`] says so, because what it records is that
 /// those bytes went out.
 fn flag_plane_restored() {
     PLANE_RESTORED.store(true, Ordering::Release);

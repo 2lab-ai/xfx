@@ -10,7 +10,7 @@
 //!    (`theme_detection.zig:15-20`); anything else is not an answer and is
 //!    ignored rather than guessed at.
 //! 2. The terminal's own answer to an `OSC 11` background query ([`QUERY`]),
-//!    read back off standard input with a [`DEADLINE`].
+//!    read back off standard input before [`super::probe::DEADLINE`].
 //! 3. `COLORFGBG`, which some terminals export and most do not.
 //!
 //! and when none of them says anything, **dark** -- the assumption the terminal
@@ -31,8 +31,6 @@
 //! is upstream's live RGB monitor (`theme_monitor.zig`): a notification carries
 //! a [`Mode`] and nothing else, so a session following one is following which
 //! way round the terminal is rather than re-reading its background colour.
-
-use std::time::Duration;
 
 use super::check::Color;
 
@@ -57,7 +55,7 @@ pub(crate) const ENV: &str = "XFX_THEME";
 /// written.
 ///
 /// The cost is therefore paid only by a terminal that answers *neither*, which
-/// waits [`DEADLINE`] once -- not once per query.
+/// waits [`super::probe::DEADLINE`] once -- not once per query.
 pub(crate) const QUERY: &str = "\u{1b}]11;?\u{1b}\\";
 
 /// What every answer to [`QUERY`] begins with, and nothing else does.
@@ -116,13 +114,6 @@ pub(crate) fn notification(params: &[u8]) -> Option<Mode> {
         _ => None,
     }
 }
-
-/// How long the terminal has to answer before the launch stops waiting
-/// (`theme_detection.zig:45`).
-///
-/// Longer than [`super::probe::DEADLINE`], and the launch waits the longer of
-/// the two because the two queries share one read.
-pub(crate) const DEADLINE: Duration = Duration::from_millis(200);
 
 /// Which way round the terminal's colours are.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

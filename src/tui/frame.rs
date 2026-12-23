@@ -880,7 +880,7 @@ impl Band {
     /// particular terminal, and a terminal that was given back may have had the
     /// title taken back with it -- a stop's restore pops the title stack
     /// (`super::term::RESTORE`), so the window is the shell's again. Clearing
-    /// it is what makes the next frame re-assert `OSC 2`.
+    /// it is what makes the next frame re-assert the title.
     ///
     /// The callers that did not lose the title pay one sequence for it, on a
     /// frame that is a whole repaint anyway; none of them can grow the title
@@ -1402,7 +1402,7 @@ impl Band {
     /// Puts the window title in the frame's buffer, when it is not the one
     /// the terminal was last told.
     ///
-    /// `OSC 2 ; <title> BEL`, **ahead of the frame's `?2026h`**: upstream sets
+    /// `OSC 0 ; <title> ST`, **ahead of the frame's `?2026h`**: upstream sets
     /// the title by a write of its own, outside any update, the moment it
     /// changes and before the next frame (`syncTerminalTitleWith`,
     /// `app_session_runtime.zig:3608-3629`). It moves no cell, so ahead of the
@@ -1430,7 +1430,7 @@ impl Band {
         self.title.as_deref()
     }
 
-    /// Writes [`Self::title_owed`] as `OSC 2` into `buffer`: the lead of an
+    /// Writes [`Self::title_owed`] as `OSC 0` into `buffer`: the lead of an
     /// update the caller assembles itself (`super::event_loop`'s
     /// `commit_primary`), whose band frame was built `opened` and so carries
     /// none -- recorded as told by the same landing as the rest of the frame
@@ -1439,9 +1439,11 @@ impl Band {
         let Some(title) = self.title_owed() else {
             return;
         };
-        buffer.extend_from_slice(b"\x1b]2;");
+        // Both titles, the window's and the icon's, which is the one a tab
+        // shows (`terminal_title_osc_prefix`, `render.zig:880-885@v0.0.21`).
+        buffer.extend_from_slice(b"\x1b]0;");
         buffer.extend_from_slice(title.as_bytes());
-        buffer.push(0x07);
+        buffer.extend_from_slice(b"\x1b\\");
     }
 
     /// Records [`Self::title_owed`] as told by a write of its own: the title
@@ -2353,7 +2355,7 @@ impl Band {
     /// ends on an explicit `CUP` -- so the rebuild below is a full repaint by
     /// construction rather than an equality against a screen nobody can vouch
     /// for. The title the terminal was told is forgotten too: it is one window
-    /// title for both buffers, and forgetting it costs only the `OSC 2` the
+    /// title for both buffers, and forgetting it costs only the title the
     /// restore re-asserts anyway. What is **not** touched is every record of the
     /// normal buffer -- its shadow, `damaged`, `painted` and the caret the last
     /// primary frame left. The terminal saved that buffer and its cursor at
@@ -5631,7 +5633,7 @@ mod tests {
             .expect("the first frame");
         let text = String::from_utf8(screen.clone()).expect("utf-8");
         assert!(
-            text.contains("\u{1b}]2;first title\u{7}"),
+            text.contains("\u{1b}]0;first title\u{1b}\\"),
             "the title was never set: {text:?}"
         );
 
@@ -5670,7 +5672,7 @@ mod tests {
         );
         assert_eq!(
             String::from_utf8(screen).expect("utf-8"),
-            format!("\u{1b}]2;second title\u{7}{BEGIN_FRAME}\u{1b}[23;3H{END_FRAME}"),
+            format!("\u{1b}]0;second title\u{1b}\\{BEGIN_FRAME}\u{1b}[23;3H{END_FRAME}"),
             "a title-only change cost more than the title and the caret"
         );
     }

@@ -366,7 +366,9 @@ fn turn(turn: &HistoryTurn) -> HydratedTurn {
             let timing = turn.timing;
             let elapsed = timing
                 .concluded_at_ms
-                .map_or(0, |end| end.saturating_sub(timing.started_at_ms).max(0));
+                .map_or(0, |end| end.saturating_sub(timing.started_at_ms))
+                .saturating_sub(timing.compacted_ms)
+                .max(0);
             Ending::Concluded {
                 seconds: u64::try_from(elapsed / 1_000).unwrap_or(0),
                 output: timing.output_tokens,
@@ -571,7 +573,9 @@ mod tests {
             ],
             TurnTiming {
                 started_at_ms: 10_000,
-                concluded_at_ms: Some(12_999),
+                concluded_at_ms: Some(52_999),
+                // `2s`, as its live summary said: the compaction is left out.
+                compacted_ms: 40_000,
                 output_tokens: Some(40),
             },
         );
@@ -620,7 +624,7 @@ mod tests {
         // with the turn (`super::super::full_transcript`'s `turn_over`).
         assert_eq!(
             (replayed.started_at_ms, replayed.concluded_at_ms),
-            (10_000, Some(12_999))
+            (10_000, Some(52_999))
         );
         let ids: Vec<&str> = replayed.details.iter().map(|(id, _)| id.as_str()).collect();
         assert_eq!(ids, ["c1", "c2", "c1"]);

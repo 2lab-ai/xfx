@@ -192,7 +192,7 @@ over the user's document, and would report a restore that never happened as a
 band that came back.
 * `CSI 6 n` (the launch's cursor query) and the three `>`/`<` keyboard-protocol
   sequences of `term.rs:56-113`
-* `OSC 2` (the window title, remembered rather than drawn; `BEL`-terminated and
+* `OSC 0` (the window title, remembered rather than drawn; `ST`-terminated and
   free of control characters, as `check.rs` spells one), `OSC 11` (the
   background query, `11;?` and `ST`-terminated -- the reply is the terminal's
   and never on this wire) and `OSC 8` (a hyperlink, `ST`-terminated, by
@@ -206,13 +206,13 @@ band that came back.
   `program_status_command`: `state=clear` alone, or one of the state words --
   `idle`, `working`, `done`, `error`, `blocked:kind=permission`,
   `blocked:kind=question` -- then `:app=xfx`, and on a blocked state only an
-  optional `:msg=` of canonical standard base64, at most 344 characters,
-  decoding to at most 256 bytes of UTF-8 with no control character). Each is
+  optional `:msg=` of canonical standard base64, at most 2732 characters,
+  decoding to at most 2048 bytes of UTF-8 with no control character). Each is
   kept in `statuses`; one written inside an open synchronized update is a
   finding, since `check.rs` refuses a frame that carries one. **Every other
   `OSC` is a finding**, `OSC 52` first among them -- a band that started writing
   the user's clipboard would otherwise be an escape sequence nobody looked at
-* `XTWINOPS` `CSI 22 ; 2 t` / `CSI 23 ; 2 t`, the title stack xfx pushes at
+* `XTWINOPS` `CSI 22 ; 0 t` / `CSI 23 ; 0 t`, the title stack xfx pushes at
   entry and pops on every restore path
 * `CR`, `LF` with a scroll at the bottom margin, and `BEL` -- counted in
   `bells` and moving nothing, `/sound`'s bell (`check.rs`'s `Intent::Bell`)
@@ -256,11 +256,11 @@ KNOWN_MODES = {"?2026", "?25", "?7", "?2004", "?1049", "?2031"}
 
 # The `OSC` strings xfx is allowed to write, each with the one terminator it is
 # written with (`src/tui/check.rs`'s `operating_system_command`): the window
-# title (`src/tui/frame.rs`, `BEL`), the background query it asks the terminal
+# title (`src/tui/frame.rs`, `ST`), the background query it asks the terminal
 # (`src/tui/theme.rs:55`, `ST`), and a hyperlink (`src/tui/hyperlink.rs`,
 # `ST`). `OSC 52` is deliberately **not** here -- a build that started writing
 # the clipboard must fail this run rather than be shrugged at.
-KNOWN_OSC = {"2": b"\x07", "11": b"\x1b\\", "8": b"\x1b\\", "7501": b"\x1b\\"}
+KNOWN_OSC = {"0": b"\x1b\\", "11": b"\x1b\\", "8": b"\x1b\\", "7501": b"\x1b\\"}
 
 # The program status (`src/tui/program_status.rs`, `check.rs`'s
 # `program_status_command`), restated rather than imported: the state words,
@@ -274,8 +274,8 @@ STATUS_STATES = (
     "blocked:kind=question",
 )
 STATUS_APP = "xfx"
-STATUS_MAX_ENCODED = 344
-STATUS_MAX_MESSAGE = 256
+STATUS_MAX_ENCODED = 2732
+STATUS_MAX_MESSAGE = 2048
 BASE64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 
 # What a hyperlink may carry (`check.rs`'s `wire_link`, `hyperlink.rs`'s
@@ -286,7 +286,7 @@ MAX_URI_BYTES = 2083
 
 # The window operations xfx is allowed to write: push and pop of the title
 # stack, so a session gives the terminal's title back the way it found it.
-KNOWN_WINDOW_OPS = {"22;2", "23;2"}
+KNOWN_WINDOW_OPS = {"22;0", "23;0"}
 
 # The keyboard-protocol sequences of `src/tui/term.rs:56-113`, spelled out:
 # `>4;2m`/`>4;0m` are modifyOtherKeys on and off, `>1u` pushes the kitty
@@ -467,7 +467,7 @@ class Grid:
         # push. Bounded, because a paced stream can produce a great many rows
         # and nothing here asserts on more than the recent past.
         self.scrollback = []
-        # The last window title `OSC 2` asked for, and `None` while none has
+        # The last window title `OSC 0` asked for, and `None` while none has
         # been asked for. Remembered rather than drawn: a title changes no cell,
         # and a scenario that wants to assert one needs somewhere to read it.
         self.title = None
@@ -696,7 +696,7 @@ class Grid:
         if number not in KNOWN_OSC or not separator or match.group("end") != KNOWN_OSC[number]:
             self.unknown.append(match.group(0))
             return
-        if number == "2":
+        if number == "0":
             if any(unicodedata.category(c) == "Cc" for c in argument):
                 self.unknown.append(match.group(0))
                 return
@@ -1137,7 +1137,7 @@ PALETTE_SGR = ("\x1b[38;5;250m", "\x1b[38;2;255;204;0m", "\x1b[0m", "\x1b[m")
 # The background query and the window title (`src/tui/theme.rs:55`,
 # `src/tui/frame.rs`), each in the one terminator the product spells it with
 # (`src/tui/check.rs`'s `operating_system_command`), and the exit's clear.
-PRODUCT_OSC = ("\x1b]11;?\x1b\\", "\x1b]2;\x07", "\x1b]2;xfx \u00b7 glm-5.2\x07")
+PRODUCT_OSC = ("\x1b]11;?\x1b\\", "\x1b]0;\x1b\\", "\x1b]0;xfx \u00b7 glm-5.2\x1b\\")
 
 # A hyperlink as `src/tui/hyperlink.rs` writes one -- open with upstream's `id=`,
 # the text, the close -- and the cells it covers.
@@ -1145,7 +1145,7 @@ PRODUCT_LINK = "\x1b]8;id=xfx-1;https://example.com/a\x1b\\docs\x1b]8;;\x1b\\ x"
 
 # The title stack xfx pushes at entry and pops on every restore path
 # (`src/tui/term.rs`).
-TITLE_STACK = ("\x1b[22;2t", "\x1b[23;2t")
+TITLE_STACK = ("\x1b[22;0t", "\x1b[23;0t")
 
 problems = []
 checks = 0
@@ -1218,7 +1218,7 @@ def the_osc_the_product_emits_is_accepted():
     require(not grid.unknown, "the product's own OSC was rejected: %r" % (grid.unknown,))
     require(
         grid.title == "xfx \u00b7 glm-5.2",
-        "the window title was not read off OSC 2: %r" % (grid.title,),
+        "the window title was not read off OSC 0: %r" % (grid.title,),
     )
 
 
@@ -1231,11 +1231,11 @@ def an_osc_in_the_other_terminator_or_with_another_body_is_a_finding():
     input.
     """
     for sequence in (
-        "\x1b]2;title\x1b\\",
+        "\x1b]0;title\x07",
         "\x1b]11;?\x07",
         "\x1b]11;rgb:0000/0000/0000\x1b\\",
-        "\x1b]2;tab\there\x07",
-        "\x1b]2\x07",
+        "\x1b]0;tab\there\x1b\\",
+        "\x1b]0\x1b\\",
     ):
         require(fed(sequence).unknown, "%r passed the oracle unremarked" % sequence)
 
@@ -1287,8 +1287,8 @@ def the_program_status_the_product_writes_is_accepted_and_kept():
         "state=blocked:kind=question:app=xfx:msg=V2hpY2ggYnJhbmNoPw==",
         # U+202E then `evil`: a bidi mark is text, kept inside the encoding.
         "state=blocked:kind=permission:app=xfx:msg=4oCuZXZpbA==",
-        # 256 bytes, the message's bound.
-        "state=blocked:kind=question:app=xfx:msg=" + "YWFh" * 85 + "YQ==",
+        # 2048 bytes, the message's bound.
+        "state=blocked:kind=question:app=xfx:msg=" + "YWFh" * 682 + "YWE=",
         "state=clear",
     )
     grid = fed("".join("\x1b]7501;%s\x1b\\" % report for report in reports) + "x")
@@ -1316,12 +1316,12 @@ def a_program_status_in_any_other_shape_is_a_finding():
         ("a decoded C1", "\x1b]7501;state=blocked:kind=permission:app=xfx:msg=wps=\x1b\\"),
         ("a decoded non-UTF-8 byte", "\x1b]7501;state=blocked:kind=permission:app=xfx:msg=/w==\x1b\\"),
         (
-            "past 256 decoded bytes",
-            "\x1b]7501;state=blocked:kind=permission:app=xfx:msg=%s\x1b\\" % ("QUFB" * 86),
+            "past 2048 decoded bytes",
+            "\x1b]7501;state=blocked:kind=permission:app=xfx:msg=%s\x1b\\" % ("QUFB" * 683),
         ),
         (
-            "past 344 characters",
-            "\x1b]7501;state=blocked:kind=permission:app=xfx:msg=%s\x1b\\" % ("QUFB" * 87),
+            "past 2732 characters",
+            "\x1b]7501;state=blocked:kind=permission:app=xfx:msg=%s\x1b\\" % ("QUFB" * 684),
         ),
         ("inside an update", "\x1b[?2026h\x1b]7501;state=idle:app=xfx\x1b\\x\x1b[?2026l"),
         ("an unterminated report", "\x1b]7501;state=idle:app=xfx"),
@@ -2609,16 +2609,16 @@ FRAME_END = FRAME_CLOSE + "\x1b[?25h"
 # The whole interactive mode sequence and the two restores, in order
 # (`src/tui/term.rs:56-101`). Spelled out rather than imported: a harness that
 # read the constant it is checking would pass for whatever the module declared.
-# The title push (`22;2t`) is the last thing in the mode set and its pop
-# (`23;2t`) leads every restore's own modes -- the only last/first pair here.
+# The title push (`22;0t`) is the last thing in the mode set and its pop
+# (`23;0t`) leads every restore's own modes -- the only last/first pair here.
 # `?2031h`/`?2031l` (`src/tui/term.rs:56,65`), the theme-change subscription,
 # sits the other way round it: set *before* the push and unset *after* the pop,
 # so the subscription is taken and given back inside the title the session
 # borrows, never outside it.
 #
-# **The planned exit clears the title first** (`ESC ] 2 ; BEL`, upstream's
-# `TerminalTitle.clear`, `render.zig:780-792`; `.prd/tui-phase4/receipts/c5`,
-# "Both write `ESC]2;BEL` on the way out") and the abnormal restores do not
+# **The planned exit clears the title first** (`ESC ] 0 ; ST`, upstream's
+# `terminal_title_clear_sequence`, `render.zig:886@v0.0.21`) and the abnormal
+# restores do not
 # (`term.rs`'s `ABNORMAL_RESTORE`). So the two share a tail and differ in what
 # leads it, and a search for the normal restore has to start at the clear: one
 # that started at the pop would count the clear as the last bytes of whatever
@@ -2632,14 +2632,14 @@ FRAME_END = FRAME_CLOSE + "\x1b[?25h"
 # back holding one would keep every later byte, the user's shell included,
 # unpresented. So a restore is searched for from that byte, and what a torn
 # frame put on the wire ends where it starts.
-MODE_SET = "\x1b[>4;2m\x1b[>1u\x1b[?2004h\x1b[?7l\x1b[?2031h\x1b[22;2t"
-CLEAR_TITLE = "\x1b]2;\x07"
+MODE_SET = "\x1b[>4;2m\x1b[>1u\x1b[?2004h\x1b[?7l\x1b[?2031h\x1b[22;0t"
+CLEAR_TITLE = "\x1b]0;\x1b\\"
 # **And every restore includes the program status clear right after `?2004l`**
 # (`OSC 7501 ; state=clear`, `src/tui/term.rs`; fx v0.0.16's four restores,
 # `app_lifecycle.zig:43-48@481104fd`).
 PROGRAM_STATUS_CLEAR = "\x1b]7501;state=clear\x1b\\"
 RESTORE_MODES = (
-    "\x1b[23;2t\x1b[>4;0m\x1b[<u\x1b[?2004l" + PROGRAM_STATUS_CLEAR + "\x1b[?2031l\x1b[?7h\x1b[?25h"
+    "\x1b[23;0t\x1b[>4;0m\x1b[<u\x1b[?2004l" + PROGRAM_STATUS_CLEAR + "\x1b[?2031l\x1b[?7h\x1b[?25h"
 )
 RESTORE = FRAME_CLOSE + CLEAR_TITLE + RESTORE_MODES
 ABNORMAL_RESTORE = FRAME_CLOSE + "\x1b[?1049l" + RESTORE_MODES
@@ -3275,8 +3275,11 @@ from vt_grid import Grid, cluster_width, clusters  # noqa: E402
 
 # The dark background reply and the cursor report, in the order they were asked
 # for -- which is the order one read serves them in. Answering both keeps every
-# launch on the same palette and off the 200 ms deadline a silent terminal pays.
-PROBE_ANSWERS = "\x1b]11;rgb:0000/0000/0000\x1b\\\x1b[2;1R"
+# launch on the same palette, at the top of a terminal nothing else is on, and
+# off the second a silent terminal costs.
+PROBE_ANSWERS = "\x1b]11;rgb:0000/0000/0000\x1b\\\x1b[1;1R"
+# The same under the one line a trial's shell printed (`prior`).
+PROBE_ANSWERS_BELOW = PROBE_ANSWERS.replace("\x1b[1;1R", "\x1b[2;1R")
 
 # What a session says while a turn is waiting to be told whether it may act.
 PERMISSION_TITLE = "Permission needed"
@@ -3547,7 +3550,7 @@ class Trial:
         self.snapshots = 0
         if answer_probes:
             self.session.wait_for(pty.PROBE)
-            self.session.send(PROBE_ANSWERS)
+            self.session.send(PROBE_ANSWERS if prior is None else PROBE_ANSWERS_BELOW)
 
     # -- driving ----------------------------------------------------------
 
@@ -3734,7 +3737,7 @@ def from_a_known_composer(run, trial, label):
     """Puts `trial` in the one state two sessions can be compared from.
 
     The launch answers the terminal's `OSC 11` and `CSI 6n` on a deadline
-    (`theme::DEADLINE`, `probe::DEADLINE`). This harness writes the replies as
+    (`probe::DEADLINE`). This harness writes the replies as
     soon as it sees the query, but on a loaded machine the child's deadline can
     close first -- and then the reply is not an answer, it is **typing**: the
     session hands it to the input decoder, exactly as `12-theme-detection`
@@ -3833,10 +3836,11 @@ SUMMARY_ROW = re.compile(
 )
 
 
-# The line a session with a conversation leaves under its document on the way
-# out, naming the command that resumes it (`src/tui/shell.rs`'s `RESUME_LABEL`;
-# `.prd/tui-phase4/receipts/c5`: `Continue session with: xfx --resume <id>`).
-RESUME_HANDOFF = re.compile(r"^Continue session with: xfx --resume \S+$")
+# The two rows a session with a conversation leaves under its document on the
+# way out, the second the command that resumes it (`src/tui/shell.rs`'s
+# `RESUME_LABEL`; fx v0.0.21, `app_entry_runtime.zig:922`).
+RESUME_LABEL = "Resume this session with:"
+RESUME_HANDOFF = re.compile(r"^xfx --resume \S+$")
 
 
 def grid_row_blank(grid, row):
@@ -4191,36 +4195,28 @@ def scenario_1(run):
         hint_text(grid) == HINT_AUTO,
         "the hint row says what a turn would run with: %r" % hint_text(grid),
     )
-    # The push is the claim, and it is exact: the terminal reported the cursor
-    # on row 2, so the launch moves to the bottom row and writes **one**
-    # linefeed -- which carries exactly the shell's own line off the top of the
-    # screen and into the terminal's native scrollback, where the user still
-    # has it. Anything else is either a band painted over the shell's output or
-    # a scroll by a number nobody measured.
-    run.require(
-        grid.scrollback == [prior],
-        "the shell's output was pushed into scrollback, whole and by exactly one row: %r"
-        % (grid.scrollback,),
-    )
-    run.require(prior not in grid.text(), "and nothing repainted a fragment of it on the screen")
+    # The terminal reported the cursor on row 2, so the session starts there,
+    # under the shell's own line, and scrolls nothing.
+    run.require(grid.scrollback == [], "nothing was pushed off the screen: %r" % (grid.scrollback,))
     document = rows_above_band(grid, band) if band is not None else None
     run.require(
         document is not None
-        and len(document) == 2
-        and is_welcome(document[0])
-        and document[1] == "",
-        "the document above the band is the welcome line and its blank row, and nothing else: %r"
+        and len(document) == 3
+        and document[0] == prior
+        and is_welcome(document[1])
+        and document[2] == "",
+        "above the band are the shell's line, the welcome line and its blank row, and nothing else: %r"
         % (document,),
     )
     run.require(
         band is not None
         and (band.composer, band.divider, band.hint, band.activity, band.panel)
-        == ([2], 3, 4, None, []),
-        "the band floats right under it: composer on row 3, the blank rule row 4, the hint row 5 (%r)"
+        == ([3], 4, 5, None, []),
+        "the band floats right under it: composer on row 4, the blank rule row 5, the hint row 6 (%r)"
         % (band,),
     )
     painted_below = [
-        row + 1 for row in range(5, grid.rows) if grid.row_text(row).strip() != ""
+        row + 1 for row in range(6, grid.rows) if grid.row_text(row).strip() != ""
     ]
     run.require(
         not painted_below,
@@ -4257,12 +4253,12 @@ def scenario_1(run):
 
 
 # ---------------------------------------------------------------------------
-# 2. cursor probe and scrollback push
+# 2. cursor probe and the launch under it
 # ---------------------------------------------------------------------------
 
 
 def scenario_2(run):
-    """`6n` is asked, and what the shell printed is still readable above the band."""
+    """`6n` is asked, and what the shell printed stays on the screen above the band."""
     marker = run.marker("push")
     fixture = start_fixture(run, [fixtures.content_only(marker)])
     prior = "PRIOR-OUTPUT-" + run.nonce
@@ -4274,34 +4270,20 @@ def scenario_2(run):
     run.require(
         pty.THEME_PROBE in trial.text(), "the launch asked the terminal for its background"
     )
-    trial.send(PROBE_ANSWERS)
+    # Under the line the shell printed.
+    trial.send(PROBE_ANSWERS_BELOW)
     trial.settled()
 
     text = trial.text()
     announced = text.index(pty.READY)
     launch = text[announced : text.index(pty.FRAME_BEGIN, announced)]
+    run.require("\n" not in launch, "the launch scrolled nothing: %r" % launch)
+    grid = trial.grid("under-the-shell")
+    run.require(grid.scrollback == [], "nothing left the screen: %r" % (grid.scrollback,))
     run.require(
-        "\x1b[%d;1H" % trial.rows in launch,
-        "the push moved the cursor to the bottom margin, so a linefeed scrolls",
-    )
-    to_bottom = launch.find("\x1b[%d;1H" % trial.rows)
-    first_newline = launch.find("\n")
-    run.require(
-        to_bottom >= 0 and first_newline >= 0 and to_bottom < first_newline,
-        "the move to the bottom came before the newline that scrolls",
-    )
-    run.require(
-        launch.count("\n") == 1,
-        "the push was exactly the rows the terminal reported (%d newlines)" % launch.count("\n"),
-    )
-    grid = trial.grid("after-the-push")
-    run.require(
-        grid.scrollback == [prior],
-        "the shell's own line is in the terminal's scrollback, whole: %r" % (grid.scrollback,),
-    )
-    run.require(
-        prior in grid.document_text(),
-        "so it is still readable above the band rather than painted over",
+        grid.row_text(0).strip() == prior and is_welcome(grid.row_text(1)),
+        "the shell's own line is where it was and the session starts under it: %r"
+        % ([grid.row_text(row) for row in range(3)],),
     )
     run.require(not grid.unknown, "xfx emitted only the sequences it declares: %r" % grid.unknown)
 
@@ -4764,11 +4746,11 @@ def first_frame(captured):
     return captured[begins : ends + len(FRAME_END_BYTES)]
 
 
-# The window title a write leads with: `OSC 2`, its text, `BEL`.
+# The window title a write leads with: `OSC 0`, its text, `ST`.
 # The title, and the launch's program status report when it rides the lead
-# after it (`event_loop.rs`'s `commit_tick`: fx's launch is `OSC 2`, then
+# after it (`event_loop.rs`'s `commit_tick`: fx's launch is its title, then
 # `idle`, then the first `?2026h`).
-TITLE_LEAD = re.compile(rb"\x1b\]2;[^\x07\x1b]*\x07(?:\x1b\]7501;[\x20-\x7e]*\x1b\\)?\Z")
+TITLE_LEAD = re.compile(rb"\x1b\]0;[^\x07\x1b]*\x1b\\(?:\x1b\]7501;[\x20-\x7e]*\x1b\\)?\Z")
 
 
 def write_start(captured, begins):
@@ -6487,20 +6469,20 @@ def scenario_8(run):
     # answer, a truncated one, a lost card or a band row left behind fails.
     #
     # **And the session's own name, last** (`.prd/tui-phase4/receipts/c5`,
-    # `quit`: the band's top row erased and `Continue session with: … --resume
-    # <id>` on the row after it, upstream's `render.zig:801-802`): a session
-    # that had a conversation names itself on the way out, Ctrl-D as much as
-    # `/quit`. One row, after everything the turn left.
+    # `quit`: the band's top row erased, the label on the row after it and the
+    # command on the next): a session that had a conversation names itself on
+    # the way out, Ctrl-D as much as `/quit`, after everything the turn left.
     remaining = [
         text for text in (grid.row_text(row) for row in range(grid.rows)) if text.strip()
     ]
     run.require(
-        len(remaining) == 5
+        len(remaining) == 6
         and is_welcome(remaining[0])
         and remaining[1] == RAIL + " " + ordinary_prompt
         and remaining[2] == "  answer: " + ordinary_marker
         and SUMMARY_ROW.match(remaining[3]) is not None
-        and RESUME_HANDOFF.match(remaining[4]) is not None,
+        and remaining[4] == RESUME_LABEL
+        and RESUME_HANDOFF.match(remaining[5]) is not None,
         "a completed turn left the welcome line, its card, its answer once, its summary and "
         "the session's name: %r" % (remaining,),
     )
@@ -6707,7 +6689,7 @@ def scenario_9(run):
         "thinking-light", gateway=bright, env_extra={"XFX_THEME": "light"}, answer_probes=False
     )
     lit.wait_for(pty.PROBE)
-    lit.send("\x1b[2;1R")
+    lit.send("\x1b[1;1R")
     lit.settled()
     lit.send("think about " + run.nonce + "\r")
     # A raw `wait_for` only proves the needle reached the wire, not that a
@@ -7272,7 +7254,7 @@ def scenario_12(run):
     light = run.trial("light", gateway=light_fixture, answer_probes=False)
     light.wait_for(pty.THEME_PROBE)
     run.require(pty.THEME_PROBE in light.text(), "the launch asked the terminal its background")
-    light.send("\x1b]11;rgb:ffff/ffff/ffff\x1b\\\x1b[2;1R")
+    light.send("\x1b]11;rgb:ffff/ffff/ffff\x1b\\\x1b[1;1R")
     light.settled()
     light_attrs = band_attributes(light)
     discriminate(run, light, light_fixture, marker)
@@ -7283,7 +7265,7 @@ def scenario_12(run):
     # A dark one.
     dark = run.trial("dark", answer_probes=False)
     dark.wait_for(pty.THEME_PROBE)
-    dark.send("\x1b]11;rgb:0000/0000/0000\x1b\\\x1b[2;1R")
+    dark.send("\x1b]11;rgb:0000/0000/0000\x1b\\\x1b[1;1R")
     dark.settled()
     dark_attrs = band_attributes(dark)
     run.require(
@@ -7309,7 +7291,7 @@ def scenario_12(run):
     # the malformed reply is consumed.
     malformed = run.trial("malformed-reply", answer_probes=False)
     malformed.wait_for(pty.THEME_PROBE)
-    malformed.send("\x1b]11;NOT-A-COLOUR\x1b\\\x1b[2;1Rk")
+    malformed.send("\x1b]11;NOT-A-COLOUR\x1b\\\x1b[1;1Rk")
     malformed.settled()
     malformed.wait_until(
         "the deferred keystroke to reach the composer",
@@ -7341,7 +7323,7 @@ def scenario_12(run):
     # here -- see the report's open findings.
     foreign = run.trial("foreign-osc", answer_probes=False)
     foreign.wait_for(pty.THEME_PROBE)
-    foreign.send("\x1b]10;rgb:1111/2222/3333\x1b\\\x1b]11;rgb:0000/0000/0000\x1b\\\x1b[2;1R")
+    foreign.send("\x1b]10;rgb:1111/2222/3333\x1b\\\x1b]11;rgb:0000/0000/0000\x1b\\\x1b[1;1R")
     foreign.settled()
     run.require(
         band_attributes(foreign) == dark_attrs,
@@ -7362,7 +7344,7 @@ def scenario_12(run):
     # And a session told what the palette is asks nothing.
     fixed = run.trial("fixed-by-environment", env_extra={"XFX_THEME": "dark"}, answer_probes=False)
     fixed.wait_for(pty.PROBE)
-    fixed.send("\x1b[2;1R")
+    fixed.send("\x1b[1;1R")
     fixed.settled()
     fixed.send(b"\x04")
     run.require(fixed.session.wait_exit() == ("exited", 0), "the fixed-palette session left at 0")
@@ -8963,7 +8945,7 @@ def concluded_turns(home):
 
 
 def resume_handoff(trial):
-    """The id the exit's `Continue session with: xfx --resume <id>` row names, or `None`."""
+    """The id the exit's `xfx --resume <id>` row names, or `None`."""
     grid = trial.grid("left")
     for row in range(grid.rows):
         text = grid.row_text(row).strip()
@@ -8977,8 +8959,7 @@ def scenario_17b(run):
 
     The restart half of the program's behaviour list
     (`.prd/07-fx-parity-program.md` § Phase 4 close-out, Receipt). The exit
-    names the session (`receipts/c5`, `quit`: `Continue session with: xfx
-    --resume <id>`), and the command it names is the one this row runs: the
+    names the session (`xfx --resume <id>` under its label), and the command it names is the one this row runs: the
     saved turn comes back on the screen -- its card and its answer, under the
     resume notice and with no welcome line, as upstream replays one
     (`replayHistoryToSinkIncremental`, `app_session_runtime.zig:4753-4810`) --
@@ -12305,7 +12286,7 @@ def scenario_27(run):
         answer_probes=False,
     )
     locked.wait_for(pty.PROBE)
-    locked.send("\x1b[2;1R")
+    locked.send("\x1b[1;1R")
     locked.settled()
     run.require(
         pty.THEME_PROBE not in locked.text(),
