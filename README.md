@@ -4,10 +4,10 @@
 Not affiliated with or endorsed by Vercel. Apache-2.0, like the original.
 
 xfx is a small terminal coding agent. You ask it something; it streams an answer
-from Vercel AI Gateway or from a local llmux daemon, and it can read your
-workspace, change files in it, and
-run a bounded set of commands to answer you -- under a permission mode you choose
-and a session log you can resume.
+from Vercel AI Gateway, its default connection, or from a local llmux daemon,
+which is optional. It can read your workspace, change files in it, and run a
+bounded set of commands to answer you -- under a permission mode you choose and a
+session log you can resume.
 
 [한국어 README](README.ko.md)
 
