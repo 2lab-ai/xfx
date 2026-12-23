@@ -1,6 +1,6 @@
 # Colours off, a dumb terminal, and what a command is told
 
-Status: done. Measured 2026-12-23 on macOS 26.7.1 arm64, release build, against the pinned fx v0.0.21
+Status: done. Measured 2026-12-23 on macOS 26.7.1 arm64, release build of `26939544f`, against the pinned fx v0.0.21
 (`1e1110a90e22`). "Before" is `8baedaaac`, the line this unit started from.
 
 ## What went out
@@ -11,10 +11,10 @@ link, an approval amended and given, the `@` list, `/help`, Ctrl+O, the terminal
 
 | TUI | Exit | SGR sequences | With a colour, before | Now |
 |---|---:|---:|---:|---:|
-| nothing set | 0 | 487 | 14 kinds | 14 kinds |
-| `NO_COLOR=` | 0 | 491 | 14 kinds | 14 kinds |
+| nothing set | 0 | 524 | 14 kinds | 14 kinds |
+| `NO_COLOR=` | 0 | 520 | 14 kinds | 14 kinds |
 | `NO_COLOR=1` | 0 | 121 | 14 kinds | **0** |
-| `NO_COLOR=0` | 0 | 109 | 14 kinds | **0** |
+| `NO_COLOR=0` | 0 | 121 | 14 kinds | **0** |
 | `TERM=dumb` | 1 | 0 | a session was drawn | refused |
 | `xfx --no-color` | 1 | 0 | refused | refused, as in fx |
 
@@ -31,7 +31,7 @@ left on the terminal before a person is asked (`src/permission/policy.rs`, `QUES
 ## Against fx
 
 `v1-no-color`, new: welcome, answer, `@` list, light, dark and exit are the same in **6 of 6** screens, at 40x120.
-fx writes 9,443 bytes and the kinds `0 1 2 22`; xfx writes 4,657 and the same kinds.
+fx writes 9,369 bytes and the kinds `0 1 2 22`; xfx writes 4,570 and the same kinds.
 
 ```text
 $ TERM=dumb xfx
