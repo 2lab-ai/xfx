@@ -24,21 +24,18 @@ machine-wide lock, and at most one of them owns `src/tui/shell.rs`.
 |---|---|---|---|
 | V1-RESUME | 🟡 | v1/resume | Folder question, question asked again, note on calls that may have run, 100 MB log. |
 | V1-FORK | 🔴 | v1/fork | Fork after the last turn, title on demand, titles on llmux. |
-| V1-AUTO | 🟡 | v1/auto | `auto` asks where a person can answer instead of refusing. Security review. |
-| V1-ISSUES | 🟡 | v1/issues | #6, #14, #16, #27 by code and test. `doctor` exit code. Also: a blank line between the answers of two steps in plain and `--json` output, as in fx. An answer with nothing in it is asked for once more and then said. |
 | V1-MENUS | 🟡 | v1/menus | Esc, Ctrl+C, Ctrl+D and Ctrl+O on every menu with a draft and an image. |
 | V1-ROWS | 🟡 | v1/rows | v0.0.21 row corpus and paired captures. |
 | V1-STREAM | 🔴 | v1/stream | Partial lines formatted, no flicker, bounded frames. |
 | V1-START | 🟡 | v1/start | Shell output above the launch stays. Late cursor answer. Title. |
-| V1-COMPACT | 🔴 | v1/compact | Percentage, own clock and final time, manual and automatic. |
-| V1-QUESTION | 🔴 | v1/question | Markdown, line breaks, resize, blank answer. |
+| V1-COMPACT | 🟡 | v1/compact | Percentage, own clock and final time, manual and automatic. |
+| V1-QUESTION | 🟡 | v1/question | Markdown, line breaks, resize, blank answer. |
 | V1-TABLES | 🟡 | v1/tables | Boxed, borderless and card layouts. `9.` and `10.` aligned. |
 | V1-COLOR | 🔴 | v1/color | `NO_COLOR`, `--no-color`, `TERM=dumb`, child `COLORFGBG`. |
 | V1-THEME | 🔴 | v1/theme | Shipped and user themes, live preview, rollback, tables repainted. |
 | V1-COPY | 🔴 | v1/copy | Targets and picker. Text paste. |
 | V1-SLASH | 🔴 | v1/slash | Registry, arguments, retired aliases, help entries. |
 | V1-CALLS | 🔴 | v1/calls | One line per call with model, time and tokens. |
-| V1-CRASH | 🟡 | v1/crash | Forced panic leaves a 0600 masked record. |
 | V1-LONGTURN | 🔴 | v1/longturn | Key-to-frame time with 500 tool rows, resize pairs. Build only what the numbers ask. |
 | V1-QA | 🔴 | — | Paired screens, journeys 1 to 5, full v0.0.21 sweep at the release head against the V1-REPIN floor. |
 | V1-MERGE | 🔴 | #129 | Hosted CI green at the exact head. Reviews closed. |
