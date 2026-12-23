@@ -80,11 +80,11 @@ from 3 to 120, compared byte for byte.
 
 ## Behaviour
 
-- A word of up to 16 cells is whole at every width xfx runs at. The one exception is fx's too: a blank after a `<br>` takes a
+- In a table, a word of up to 16 cells is whole at every width xfx runs at. The one exception is fx's too: a blank after a `<br>` takes a
   cell that no column makes room for, so a word there can lose its last letter to the next line.
 - `/trace` on a table with four invented keys shows none of them, before and after. A reply is masked before it is
   Markdown, so where a table wraps cannot uncover a key.
-- With the 16 cells set to 8 on purpose, seven tests failed. The new tests on the old code: 15 failed.
+- With the 16 cells set to 8 on purpose, seven tests failed. The tests of this change on the old code: 15 failed.
 
 ## Not changed
 
