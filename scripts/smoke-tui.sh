@@ -11861,12 +11861,10 @@ def scenario_26b(run):
 
 # The six greys the document's own three roles are painted in, spelled out here
 # rather than read off anything the product shares with this file. They are
-# `src/tui/theme.rs`'s `DARK`/`LIGHT` tables at the roles `BODY` (index 4, the
-# grey a card's rail and the welcome line's brand are in), `NOTICE` (index 2)
-# and `DIM` (index 6, a turn's summary and the welcome line's version) -- the
-# three `Palette::document_retint` moves -- spelt `38;5;N`, the one spelling
-# the palette has whatever the terminal claims (`src/tui/theme.rs` `Palette`,
-# as upstream's builtins are).
+# `src/tui/theme.rs`'s built-in greys for the slots `BODY` (the grey a card's
+# rail is in), `NOTICE` and `DIM` (a turn's summary and the welcome line's
+# version), which `Shell::retint` moves -- spelt `38;5;N`, whatever the
+# terminal claims, as upstream's builtins are.
 #
 # A literal, because the question this scenario asks is *which* grey a cell
 # ended up in. A harness that built the expectation from a palette helper would
@@ -11907,7 +11905,7 @@ NOTICE_COMMAND = "/version"
 NOTICE_PREFIX = "» version: "
 
 # The warning grey a cancelled line's `▪` is painted in, in each palette
-# (`src/tui/theme.rs`'s `WARNING`, `DARK`/`LIGHT` at index 9).
+# (`src/tui/theme.rs`'s `Slot::Warning`).
 RETINT_DARK_WARNING = "\x1b[38;5;252m"
 RETINT_LIGHT_WARNING = "\x1b[38;5;238m"
 
@@ -12099,7 +12097,7 @@ def scenario_27(run):
     is its notices (`NOTICE`), a card's rail and the welcome line's brand
     (`BODY`, the hint grey) and the quiet rows, a turn's summary and the
     welcome line's version (`DIM`): exactly the three roles
-    `Palette::document_retint` moves. So the report must move all three, leave
+    `Shell::retint` moves. So the report must move all three, leave
     the answer plain (a re-tint that painted text it never coloured fails), and
     leave the user's own words in the card uncoloured.
 
