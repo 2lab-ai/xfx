@@ -125,7 +125,7 @@ use super::render_request::{Reason, RenderRequest};
 use super::retry;
 use super::router::{self, CommandHandlers};
 use super::rule_confirm::RuleConfirm;
-use super::session_picker::{self, FolderAnswer, SessionAction, SessionPicker};
+use super::session_picker::{self, RowAnswer, SessionAction, SessionPicker};
 use super::settings::{self, Setting, SettingsAction, SettingsMenu};
 use super::skills_menu::{self, Origin as SkillsOrigin, SkillsMenu};
 use super::sound::Sound;
@@ -7198,7 +7198,7 @@ impl Shell {
     /// marked session. Anything else is an edit of the search.
     fn offer_to_sessions(&mut self, event: &Input) -> bool {
         if let Some((id, answer)) = self.sessions.as_ref().and_then(|open| open.answers(event)) {
-            self.answer_folder(id, answer);
+            self.answer_session(id, answer);
             return true;
         }
         let Input::Action(action) = event else {
@@ -7413,15 +7413,16 @@ impl Shell {
         self.ask_for_session(id.clone(), TurnWork::Resume(id));
     }
 
-    /// The answer to the picker's question where to open session `id`.
-    fn answer_folder(&mut self, id: String, answer: FolderAnswer) {
+    /// The answer to the picker's row about session `id`.
+    fn answer_session(&mut self, id: String, answer: RowAnswer) {
         match answer {
-            FolderAnswer::Restart => {
+            RowAnswer::Restart => {
                 self.restart = Some(id);
                 self.leave();
             }
-            FolderAnswer::Here => self.ask_for_session(id.clone(), TurnWork::ResumeHere(id)),
-            FolderAnswer::None => {}
+            RowAnswer::Here => self.ask_for_session(id.clone(), TurnWork::ResumeHere(id)),
+            RowAnswer::Fork => self.ask_for_session(id.clone(), TurnWork::ForkSaved(id)),
+            RowAnswer::None => {}
         }
     }
 
@@ -7758,8 +7759,8 @@ impl Shell {
             Some(Slot::Mcp(menu)) if escape && menu.screen() != super::mcp_menu::Screen::List => {
                 self.mcp_key(super::mcp_menu::Key::Escape);
             }
-            // The question where to open a session goes back to its list.
-            Some(Slot::Sessions(sessions)) if escape && sessions.asks_folder() => {
+            // A row that waits for an answer goes back to its list.
+            Some(Slot::Sessions(sessions)) if escape && sessions.waits_for_an_answer() => {
                 if let Some(sessions) = self.sessions.as_mut() {
                     sessions.drop_question();
                 }
@@ -36266,14 +36267,13 @@ mod tests {
             .collect();
         assert!(
             band.contains(
-                &"  This session is open in another xfx. Close it there, then press enter to retry."
+                &"  This session is open in another xfx. Fork it, or close it there and retry."
                     .to_string()
             ),
             "{band:?}"
         );
         // Enter retries; the runtime answers with the session, and the picker,
         // its search and the old screen go.
-        shell.route_bytes(b"first");
         shell.route_bytes(b"\r");
         assert_eq!(shell.picks_up(), TurnWork::Resume("a".to_string()));
         shell.apply(UiEvent::Resumed(replay(
@@ -36284,6 +36284,64 @@ mod tests {
         assert!(shell.editor.is_empty(), "the search outlived the picker");
         assert!(shell.owes_wipe());
         assert_eq!(shell.geometry.panel, 0);
+    }
+
+    #[test]
+    fn f_in_the_picker_forks_a_session_open_elsewhere_and_escape_goes_back_to_the_list() {
+        use super::super::session_picker::{ListedSession, Listing, ResumeFailure};
+        let id = "1793751463125-512691a6e5611d2f";
+        let mut shell = shell(40, 120);
+        shell.route_bytes(b"/resume\r");
+        taken_up(&mut shell);
+        shell.apply(UiEvent::Sessions(Some(Listing {
+            current: vec![ListedSession {
+                id: id.to_string(),
+                title: Some("first question alpha".to_string()),
+                workspace: "/x/work".to_string(),
+                updated_at_ms: 0,
+                turns: 1,
+            }],
+            all: Vec::new(),
+            now_ms: 0,
+        })));
+        shell.route_bytes(b"alp");
+        let busy = |shell: &mut Fixture| {
+            shell.route_bytes(b"\r");
+            assert_eq!(shell.picks_up(), TurnWork::Resume(id.to_string()));
+            shell.work.give_back();
+            shell.apply(UiEvent::ResumeFailed {
+                id: id.to_string(),
+                failure: ResumeFailure::OpenElsewhere,
+            });
+            assert_eq!(
+                shell.band_rows().last().map(|row| visible_text(row)),
+                Some("enter retry     f fork     esc back".to_string())
+            );
+        };
+        busy(&mut shell);
+        // Other text does nothing, and Escape goes back to the list, its
+        // search as it was; there `f` is a letter of the search.
+        shell.route_bytes(b"xyz");
+        assert_eq!(shell.editor.text(), "alp");
+        escape(&mut shell);
+        assert!(shell.sessions.is_some(), "the picker closed");
+        assert_eq!(shell.editor.text(), "alp");
+        shell.route_bytes(b"f\x7f");
+        assert!(shell.sent.try_recv().is_err(), "forked from the list");
+        busy(&mut shell);
+        shell.route_bytes(b"f");
+        assert_eq!(shell.picks_up(), TurnWork::ForkSaved(id.to_string()));
+        shell.work.give_back();
+        shell.apply(UiEvent::Forked {
+            replay: replay(Some("first question alpha (fork)"), Vec::new()),
+            source: id.to_string(),
+        });
+        assert!(shell.sessions.is_none());
+        assert!(shell.editor.is_empty(), "the search outlived the picker");
+        assert_eq!(
+            shell.document(),
+            forked_lines("first question alpha (fork)", id)
+        );
     }
 
     #[test]

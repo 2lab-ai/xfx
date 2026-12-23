@@ -1526,6 +1526,11 @@ pub(crate) enum TurnWork {
     /// `crate::session::SessionStore::fork`, then [`Self::Resume`]'s switch.
     /// Work for that one's reason.
     Fork(crate::session::ForkAt),
+    /// Fork the saved session with this id, which another xfx has open, and
+    /// make the fork the conversation: [`UiEvent::Forked`], or
+    /// [`UiEvent::ResumeFailed`] naming the session, or the fork when that one
+    /// works in another folder. Work for [`Self::Resume`]'s reason.
+    ForkSaved(String),
     /// Make one `/workspace` change ([`UiEvent::Workspace`]).
     ///
     /// Work rather than control because it changes the scope a turn's tools

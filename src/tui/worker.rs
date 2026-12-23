@@ -2765,6 +2765,41 @@ impl Runtime {
         Some((replay, source))
     }
 
+    /// `f` in the picker, on a session another xfx has open
+    /// (`forkSelectedSession`, `app_session_runtime.zig` v0.0.21): a fork of it
+    /// made the conversation, and what it replays as, with the id it is of --
+    /// or the session the picker is to answer about, and why.
+    ///
+    /// The other xfx keeps the session, its lock and the turn it may be
+    /// running, which is not in the fork. The fork works where the session
+    /// does and is opened as any session is ([`Self::resume_by_id`]), so one
+    /// of another folder is asked about, by its own id. It is saved by then,
+    /// and stays in the list whatever the answer.
+    fn fork_saved(
+        &mut self,
+        id: &str,
+        mirror: &CancelToken,
+    ) -> Result<
+        (super::hydration::Hydration, SessionId),
+        (String, super::session_picker::ResumeFailure),
+    > {
+        use super::session_picker::ResumeFailure;
+        let unavailable = || (id.to_string(), ResumeFailure::Unavailable);
+        // Settled before anything is made, as [`Self::fork`] settles it.
+        conversation_scope(&self.config).map_err(|_| unavailable())?;
+        let source = SessionId::parse(id).map_err(|_| unavailable())?;
+        let fork = self
+            .store
+            .folder(&source)
+            .and_then(|folder| self.store.fork(&source, ForkAt::Settled, &folder))
+            .map(|fork| fork.id().to_string())
+            .map_err(|_| unavailable())?;
+        match self.resume_by_id(&fork, Elsewhere::Refuse, mirror) {
+            Ok(replay) => Ok((replay, source)),
+            Err(failure) => Err((fork, failure)),
+        }
+    }
+
     /// Makes `resumption` the conversation, and answers what it replays as:
     /// the second half of every switch to a saved session -- `/resume`'s
     /// ([`Self::resume_by_id`]) and `/fork`'s ([`Self::fork`]).
@@ -3806,6 +3841,17 @@ async fn turn_loop(
                         source: source.to_string(),
                     },
                     None => UiEvent::ForkFailed,
+                };
+                bridge::send_terminal(events, answer).await;
+                Ended::Turn
+            }
+            TurnWork::ForkSaved(id) => {
+                let answer = match state.fork_saved(&id, &cancel.mirror()) {
+                    Ok((replay, source)) => UiEvent::Forked {
+                        replay,
+                        source: source.to_string(),
+                    },
+                    Err((id, failure)) => UiEvent::ResumeFailed { id, failure },
                 };
                 bridge::send_terminal(events, answer).await;
                 Ended::Turn
@@ -9683,6 +9729,105 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![before.to_string()]
         );
+    }
+
+    /// Every byte of session `id`'s folder that a writer of it owns.
+    fn on_disk(home: &std::path::Path, id: &str) -> [Vec<u8>; 2] {
+        let dir = home.join(".xfx/sessions").join(id);
+        ["events.jsonl", "session.json"].map(|name| std::fs::read(dir.join(name)).expect(name))
+    }
+
+    #[test]
+    fn a_session_another_window_works_in_is_forked_from_the_picker_and_stays_its_own() {
+        use super::super::session_picker::ResumeFailure;
+        // The other window, in the middle of its second turn.
+        let (home, workspace, mut other) = recording();
+        assert!(matches!(
+            one_turn_of(&mut other, "first question alpha", "A"),
+            Ended::Turn
+        ));
+        let theirs = conversation_id(&other);
+        let recorder = &mut other.conversation.as_mut().expect("open").recorder;
+        recorder.commit(SessionEvent::UserMessage {
+            text: "still running".to_string(),
+        });
+        let before = on_disk(home.path(), theirs.as_str());
+
+        let config = config(home.path(), workspace.path());
+        let store = open_store(&config).expect("a store");
+        let mut state = a_runtime(config, store, a_prompter(), a_questioner());
+        let none = CancelToken::new();
+        assert_eq!(
+            state.resume_by_id(theirs.as_str(), Elsewhere::Refuse, &none),
+            Err(ResumeFailure::OpenElsewhere)
+        );
+        let (replay, source) = state.fork_saved(theirs.as_str(), &none).expect("forked");
+        assert_eq!(source, theirs);
+        assert_eq!(replay.title.as_deref(), Some("first question alpha (fork)"));
+        let sent: Vec<&str> = replay.turns.iter().map(|turn| turn.sent.as_str()).collect();
+        assert_eq!(sent, ["first question alpha"]);
+        let fork = conversation_id(&state);
+        assert_ne!(fork, theirs);
+        // The other window has its session, its lock and its turn.
+        assert_eq!(on_disk(home.path(), theirs.as_str()), before);
+        assert!(held_here(&state, &theirs), "its lock was let go");
+        let recorder = &mut other.conversation.as_mut().expect("open").recorder;
+        recorder.commit(SessionEvent::TurnConcluded {
+            outcome: TurnConclusion::left(),
+        });
+        assert_eq!(recorder.failure(), None);
+        // And the fork goes on by itself.
+        assert!(matches!(one_turn_of(&mut state, "mine", "B"), Ended::Turn));
+        assert_eq!(other.fork_points(), {
+            use super::super::fork_menu::{ForkPoint, ForkPoints};
+            let prompts = ["first question alpha", "still running"];
+            ForkPoints::Points(
+                (1..)
+                    .zip(prompts)
+                    .map(|(turn, prompt)| ForkPoint {
+                        turn,
+                        prompt: prompt.to_string(),
+                    })
+                    .collect(),
+            )
+        });
+        // What is no session makes nothing.
+        let made = sessions_in(home.path()).len();
+        for gone in ["not a session id!", "1793751463125-512691a6e5611d2f"] {
+            let refused = state.fork_saved(gone, &none).err();
+            assert_eq!(
+                refused,
+                Some((gone.to_string(), ResumeFailure::Unavailable))
+            );
+        }
+        assert_eq!(sessions_in(home.path()).len(), made);
+    }
+
+    #[test]
+    fn a_fork_of_another_folders_session_works_in_that_folder_and_is_asked_about() {
+        use super::super::session_picker::ResumeFailure;
+        let (home, theirs, mut other) = recording();
+        assert!(matches!(one_turn_of(&mut other, "alpha", "A"), Ended::Turn));
+        let source = conversation_id(&other);
+        let here = tempfile::tempdir().expect("a workspace");
+        let config = config(home.path(), here.path());
+        let store = open_store(&config).expect("a store");
+        let mut state = a_runtime(config, store, a_prompter(), a_questioner());
+        let none = CancelToken::new();
+        let (fork, failure) = state
+            .fork_saved(source.as_str(), &none)
+            .expect_err("asked about");
+        assert_eq!(failure, ResumeFailure::OtherFolder);
+        assert!(state.conversation.is_none(), "opened without an answer");
+        let named = SessionId::parse(&fork).expect("an id");
+        assert_ne!(named, source);
+        let folder = state.store.folder(&named).expect("it is saved");
+        assert_eq!(folder, theirs.path());
+        let replay = state
+            .resume_by_id(&fork, Elsewhere::OpenHere, &none)
+            .expect("opened here, as the person said");
+        assert_eq!(replay.title.as_deref(), Some("alpha (fork)"));
+        assert_eq!(state.store.folder(&source).expect("reads"), theirs.path());
     }
 
     #[test]
