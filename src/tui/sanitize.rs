@@ -10,6 +10,8 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt::Write;
 
+use crate::trace::{field_at, Field, Line};
+
 pub(super) const REDACTED: &str = "[redacted]";
 const BAD_URL: &str = "[redacted URL]";
 
@@ -74,6 +76,11 @@ const ISSUERS: &[&str] = &[
     "xoxa-",
     "xoxr-",
     "xoxs-",
+    "vck_",
+    "vca_",
+    "ya29.",
+    "1//0",
+    "xai-",
     "eyJ",
     "Bearer ",
     "bearer ",
@@ -115,6 +122,30 @@ impl SecretValues {
             .or_else(|| value.strip_prefix("bearer "))
         {
             self.keep(token);
+        }
+    }
+
+    /// What a field found by the words around it ([`field_at`]) holds. Of a
+    /// cookie header, the cookies: an attribute's `Path=/; HttpOnly` is made
+    /// of words a reply has elsewhere.
+    fn add_field(&mut self, before: &str, value: &str) {
+        let named = before.to_ascii_lowercase();
+        if !named.contains("cookie") {
+            return self.add(value);
+        }
+        let cookies = if named.contains("set-cookie") {
+            1
+        } else {
+            usize::MAX
+        };
+        for (_, cookie) in value
+            .split(';')
+            .take(cookies)
+            .filter_map(|pair| pair.split_once('='))
+        {
+            if cookie.trim().len() >= 8 {
+                self.add(cookie.trim());
+            }
         }
     }
 
@@ -732,14 +763,36 @@ fn token_end(text: &str) -> Option<usize> {
     if matches!(*prefix, "Bearer " | "bearer " | "Bearer\t" | "bearer\t") && len > prefix.len() {
         return Some(len);
     }
-    // Reuse the log scanner's issuer lengths and xfx credential shapes.
-    // A Bearer header, above, can carry a token shorter than these minima.
-    (!matches!(crate::trace::mask_secrets(&text[..len]), Cow::Borrowed(_))).then_some(len)
+    // Reuse the log scanner's issuer lengths and xfx credential shapes, with
+    // the mark that cut one short. A Bearer header, above, can carry a token
+    // shorter than these minima.
+    let marked = len
+        + if text[len..].starts_with('\u{2026}') {
+            '\u{2026}'.len_utf8()
+        } else {
+            0
+        };
+    match crate::trace::mask_secrets(&text[..marked]) {
+        Cow::Borrowed(_) => None,
+        // The dots a sentence or a cut ends with are not the token's.
+        Cow::Owned(_) => Some(text[..len].trim_end_matches('.').len()),
+    }
+}
+
+/// `text` after what came before it on its line, and how long that is.
+fn on_its_line<'t>(before: &str, text: &'t str) -> (Cow<'t, str>, usize) {
+    if before.is_empty() {
+        return (Cow::Borrowed(text), 0);
+    }
+    (Cow::Owned([before, text].concat()), before.len())
 }
 
 /// The first pass sees complete values. In the second, use the exact bytes
 /// seen on other lines to cover wrapped cells, including borderless grids.
-fn mask_values<'r>(text: &'r str, values: &mut SecretValues) -> Cow<'r, str> {
+/// `before` is what is already shown of the line `text` goes on with.
+fn mask_values<'r>(before: &str, text: &'r str, values: &mut SecretValues) -> Cow<'r, str> {
+    let (whole, base) = on_its_line(before, text);
+    let mut line = Line::default();
     let mut out = String::new();
     let mut at = 0;
     let mut copied = 0;
@@ -757,6 +810,20 @@ fn mask_values<'r>(text: &'r str, values: &mut SecretValues) -> Cow<'r, str> {
             } else {
                 end
             };
+            copied = at;
+            continue;
+        }
+        if let Field::Secret { start, end, .. } =
+            field_at(whole.as_bytes(), base + at, &mut line, false)
+        {
+            let (start, end) = (start - base, end - base);
+            out.push_str(&text[copied..start]);
+            out.push_str(REDACTED);
+            values.add_field(
+                &whole[(base + at).saturating_sub(4)..base + start],
+                &text[start..end],
+            );
+            at = end;
             copied = at;
             continue;
         }
@@ -831,6 +898,9 @@ fn mask_values<'r>(text: &'r str, values: &mut SecretValues) -> Cow<'r, str> {
 
 const PIECE_BUDGET: usize = 4 * 1024 * 1024;
 
+/// How much of an unfinished line is kept for the rules that read it.
+const MAX_LINE: usize = 4 * 1024;
+
 impl SecretValues {
     fn rows(&self, text: &str, budget: &mut usize) -> String {
         let mut lines = String::with_capacity(text.len());
@@ -847,7 +917,7 @@ impl SecretValues {
 
 pub(crate) fn mask(text: &str) -> Cow<'_, str> {
     let mut values = SecretValues::default();
-    let masked = mask_values(text, &mut values);
+    let masked = mask_values("", text, &mut values);
     if (!values.values.is_empty() || values.overflow) && text.contains('\n') {
         let mut budget = PIECE_BUDGET;
         Cow::Owned(values.rows(&masked, &mut budget))
@@ -868,12 +938,27 @@ pub(super) fn reply(raw: &str) -> String {
 /// start in one event and acquire its value, '@' or closing quote in the
 /// next. Do not emit a possibly secret prefix and try to erase it later.
 pub(crate) fn ready(text: &str) -> usize {
+    ready_after("", text)
+}
+
+/// [`ready`], of a fragment that goes on with the line `before` started.
+fn ready_after(before: &str, text: &str) -> usize {
+    let (whole, base) = on_its_line(before, text);
+    let mut line = Line::default();
     let bytes = text.as_bytes();
     let mut at = 0;
     while at < text.len() {
         let rest = &text[at..];
         if rest == "\r" || rest == "\\" || rest == "\"" || rest == "\\\"" {
             return at;
+        }
+        match field_at(whole.as_bytes(), base + at, &mut line, false) {
+            Field::None => {}
+            Field::Open | Field::Secret { ended: false, .. } => return at,
+            Field::Secret { end, .. } => {
+                at = end - base;
+                continue;
+            }
         }
         if rest.starts_with(['h', 'H']) {
             if scheme(rest).is_some() {
@@ -1018,9 +1103,35 @@ pub(crate) fn ready(text: &str) -> usize {
     text.len()
 }
 
+/// Where a text whose start was cut off at `at` begins, so that it shows no
+/// field only the part cut off tells of -- the password of a `mysql` that is
+/// gone: `at`, or the end of the last such field on that line.
+pub(crate) fn past_fields(text: &str, at: usize) -> usize {
+    let bytes = text.as_bytes();
+    let (mut whole, mut alone) = (Line::default(), Line::default());
+    let (mut from, mut here) = (at, at);
+    while here < bytes.len() && (bytes[here] != b'\n' || (here > at && bytes[here - 1] == b'\\')) {
+        let Field::Secret { start, end, .. } = field_at(bytes, here, &mut whole, false) else {
+            here += 1;
+            continue;
+        };
+        let kept = field_at(&bytes[from..], here - from, &mut alone, false);
+        if !matches!(kept, Field::Secret { start: s, end: e, .. } if (s + from, e + from) == (start, end))
+        {
+            from = end;
+            alone = Line::default();
+        }
+        here = end;
+    }
+    from
+}
+
 #[derive(Default)]
 pub(super) struct ReplyStream {
     pending: String,
+    /// The line `pending` goes on with, as it came: what a rule about a whole
+    /// line reads of the part already shown.
+    line: String,
     next_check: usize,
     closed: bool,
     values: SecretValues,
@@ -1042,7 +1153,7 @@ impl ReplyStream {
         {
             return String::new();
         }
-        let end = ready(&self.pending);
+        let end = ready_after(&self.line, &self.pending);
         let mut safe = self.take(end, false);
         if self.pending.len() > super::bridge::DELTA_SLICE {
             // A provider can leave a quote or authority open indefinitely.
@@ -1057,7 +1168,22 @@ impl ReplyStream {
     }
 
     fn take(&mut self, end: usize, last: bool) -> String {
-        let masked = mask_values(&self.pending[..end], &mut self.values);
+        let masked = mask_values(&self.line, &self.pending[..end], &mut self.values);
+        self.line.push_str(&self.pending[..end]);
+        // A line a backslash joins to the next is one with it.
+        let from = self
+            .line
+            .rmatch_indices('\n')
+            .find(|(at, _)| {
+                let line = &self.line[..*at];
+                (line.len() - line.trim_end_matches('\\').len()).is_multiple_of(2)
+            })
+            .map_or(0, |(at, _)| at + 1);
+        let over = self.line.len().saturating_sub(MAX_LINE).max(from);
+        let from = (over..self.line.len())
+            .find(|&at| self.line.is_char_boundary(at))
+            .unwrap_or(self.line.len());
+        self.line.drain(..from);
         if self.values.values.is_empty() && !self.values.overflow {
             let text = spelled(&masked, true).into_owned();
             self.pending.drain(..end);
@@ -1104,6 +1230,18 @@ impl ReplyStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_key_cut_short_is_masked_by_either_mark() {
+        for mark in ["...", "\u{2026}"] {
+            for key in ["sk-proj-Wq7x2Lm", "ghp_Zt81kQvN", "Bearer Wq7x2Lm9"] {
+                let shown = mask(&format!("the key is {key}{mark} as it was")).into_owned();
+                let hidden = key.strip_prefix("Bearer ").unwrap_or(key);
+                assert!(!shown.contains(hidden), "{shown}");
+                assert!(shown.ends_with(" as it was"), "{shown}");
+            }
+        }
+    }
 
     #[test]
     fn labels_guarantee_printable_controls_and_prose_keeps_emoji() {
@@ -1324,6 +1462,63 @@ mod tests {
             seen.push_str(&stream.finish());
             assert_eq!(seen, expected, "character stream of {raw}");
         }
+    }
+
+    #[test]
+    fn the_screen_masks_every_field_and_token_the_report_does_however_a_reply_is_cut() {
+        use crate::trace::tests::{tokens, FIELDS, ORDINARY};
+        let streamed = |pieces: &mut dyn Iterator<Item = &str>| {
+            let mut stream = ReplyStream::default();
+            let mut seen = String::new();
+            for piece in pieces {
+                seen.push_str(&stream.push(piece));
+            }
+            seen + &stream.finish()
+        };
+        let cases = FIELDS
+            .iter()
+            .map(|(text, shown)| (text.to_string(), Some(shown.to_string())))
+            .chain(tokens().into_iter().map(|(token, shown)| {
+                (format!("see {token} now"), Some(format!("see {shown} now")))
+            }))
+            .chain(ORDINARY.iter().map(|text| (text.to_string(), None)));
+        for (text, shown) in cases {
+            let text = format!("first line\n{text}");
+            let whole = reply(&text);
+            match shown {
+                // The screen's own rules may hide more of a field than the
+                // report's, and never less.
+                Some(shown) if !text.contains("password: ") && !text.contains("PASSWORD: ") => {
+                    assert_eq!(whole, format!("first line\n{shown}"), "{text}");
+                }
+                Some(_) => assert!(!whole.contains("wint3r"), "{text}: {whole}"),
+                None => assert_eq!(whole, text),
+            }
+            for split in (0..=text.len()).filter(|at| text.is_char_boundary(*at)) {
+                let (head, tail) = text.split_at(split);
+                assert_eq!(
+                    streamed(&mut [head, tail].into_iter()),
+                    whole,
+                    "cut {split} in {text}"
+                );
+            }
+            let mut ends: Vec<usize> = text.char_indices().map(|(at, _)| at).collect();
+            ends.push(text.len());
+            let mut each = ends.windows(2).map(|ends| &text[ends[0]..ends[1]]);
+            assert_eq!(streamed(&mut each), whole, "character by character: {text}");
+        }
+    }
+
+    #[test]
+    fn a_line_with_a_client_or_a_header_word_in_it_is_shown_as_it_comes() {
+        let mut stream = ReplyStream::default();
+        assert_eq!(
+            stream.push("Use mysql to look, and "),
+            "Use mysql to look, and "
+        );
+        assert_eq!(stream.push("bake cookies, "), "bake cookies, ");
+        assert_eq!(stream.push("machine "), "machine ");
+        assert_eq!(stream.finish(), "");
     }
 
     #[test]

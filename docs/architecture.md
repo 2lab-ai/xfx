@@ -190,11 +190,15 @@ The shell is the same pipeline with a loop around it.
 - It requires a terminal on both stdin and stdout, and a place to record, and
   refuses precisely when either is missing.
 - It reads a line through the terminal's own canonical mode. On this path xfx
-  never enters raw mode and never takes the alternate screen, so there is no
-  terminal state to restore -- a property the acceptance tests assert by
-  comparing `termios` before and after, on a real pseudoterminal. The TUI above
-  is the one surface that does take the terminal, and it is therefore the one
-  that has to give it back on every exit path.
+  never edits a line itself and never takes the alternate screen. The
+  acceptance tests compare `termios` before and after, on a real
+  pseudoterminal.
+- Only a line typed after a question showed answers it, there and in `xfx ask`
+  and `xfx goal` (`src/permission/decision_line.rs`). What waits when it is asked
+  is dropped, with line editing off for that instant, and the terminal is asked
+  to mark pastes while a turn runs, because a paste never answers. An exit and a
+  signal that ends xfx ask it to stop. The TUI above is the one surface that
+  takes the terminal whole, and gives it back on every exit path.
 - The first prompt lazily creates the session and the tool authority bound to
   it. `/new`, `/clear` and `/reset` drop both, as upstream's three names for
   one reset do.

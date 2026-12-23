@@ -68,6 +68,8 @@ use std::collections::{HashSet, VecDeque};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
+use serde_json::Value;
+
 use super::authority::SENSITIVE_AUTO_WRITE_SEQUENCES;
 
 /// The most directory entries one check lists before it gives up and asks.
@@ -182,6 +184,250 @@ impl Base {
             })
             .collect()
     }
+}
+
+/// What of the profile only the person changes, and what each holds: their
+/// `AGENTS.md` is their own word to the model, which can allow a push. The
+/// sessions, last, are a folder: a session's `permissions.json` and the
+/// "always" answers in its log.
+const PROFILE_CONTROL_FILES: &[(&str, &str)] = &[
+    (
+        "settings.json",
+        "holds xfx's permission mode, rules and approvals",
+    ),
+    ("mcp.json", "names the MCP servers xfx starts"),
+    ("AGENTS.md", "holds the user's own instructions"),
+    (SESSIONS, "holds what each saved session was allowed"),
+];
+const SESSIONS: &str = "sessions";
+
+/// The same, of a project: in any folder, since any folder can be the
+/// workspace of a later run (`control_file_targets.zig:78-80@v0.0.21`).
+const PROJECT_CONTROL_FILES: &[(&str, &str)] = &[
+    (".mcp.json", "names the MCP servers xfx starts"),
+    (".xfx.json", "holds a project's xfx settings"),
+];
+
+/// How many of an MCP call's arguments are looked up as paths before the call
+/// is put to the person unread.
+const MAX_ARGUMENT_PATHS: usize = 1024;
+
+/// The files xfx keeps its own permissions and servers in, as the volume
+/// names them: a file tool asks the person before it changes one, in every
+/// mode (`classify`, `control_file_targets.zig:62-150@v0.0.21`).
+///
+/// A project's are known by name. All of them are known by where they lead --
+/// the same objects and the same missing names the module's own check goes
+/// by -- so a link, another case, `/private` or a hard link is no way past.
+/// **What is not looked at is what runs**: a command, or a server's tool that
+/// is not told the path, changes one unasked where the mode lets it run.
+pub(crate) struct ControlFiles {
+    homes: Vec<PathBuf>,
+    leads: Vec<(Lead, String)>,
+    /// Why one of them could not be looked at. It could then lead anywhere,
+    /// so every change needs the person until it can be.
+    unchecked: Option<String>,
+}
+
+impl ControlFiles {
+    pub(crate) fn of(check: &LinkCheck) -> Self {
+        let homes: Vec<PathBuf> = check
+            .bases
+            .iter()
+            .filter_map(|base| match base {
+                Base::Home(home) => Some(home.join(crate::config::PROFILE_DIR_NAME)),
+                _ => None,
+            })
+            .collect();
+        let named = |folders: &[PathBuf], files: &'static [(&str, &str)]| {
+            folders
+                .iter()
+                .flat_map(|folder| {
+                    files
+                        .iter()
+                        .map(|(name, holds)| (folder.join(name), *holds))
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut found = Self {
+            leads: Vec::new(),
+            unchecked: None,
+            homes,
+        };
+        for (path, holds) in named(&found.homes, PROFILE_CONTROL_FILES)
+            .into_iter()
+            .chain(named(&check.roots, PROJECT_CONTROL_FILES))
+        {
+            match resolve(&path, MAX_LINK_HOPS) {
+                Ok(lead) => found
+                    .leads
+                    .push((lead, format!("`{}` {holds}", path.display()))),
+                Err(why) => {
+                    found.unchecked.get_or_insert(why);
+                }
+            }
+        }
+        found
+    }
+
+    /// Why a change to `target`, whose directories are real, is the person's
+    /// to allow, as a clause.
+    pub(crate) fn holding(&self, target: &Path) -> Option<String> {
+        if let Some(because) = project_control_file(target) {
+            return Some(because);
+        }
+        let unchecked = |why: &str| {
+            format!("xfx could not check whether this is one of its own permission files ({why})")
+        };
+        let chain = match Chain::of(target) {
+            Ok(chain) => chain,
+            Err(why) => return Some(unchecked(&why)),
+        };
+        self.leads
+            .iter()
+            .find(|(lead, _)| chain.reached_by(lead))
+            .map(|(_, because)| because.clone())
+            // By its place, whatever is there: what the file tools let past
+            // the `.xfx` on its path is always asked about.
+            .or_else(|| {
+                let mut homes = self.homes.iter().filter_map(|profile| profile.parent());
+                homes
+                    .any(|home| is_profile_file(target, home))
+                    .then(|| format!("`{}` is one of xfx's own files", target.display()))
+            })
+            .or_else(|| self.unchecked.as_deref().map(unchecked))
+    }
+
+    /// Why an MCP call with `arguments` is the person's to allow: one of its
+    /// strings, whole, is the path of a control file, of the profile folder,
+    /// or a `file:` URL of either. What the server does with it is not known,
+    /// so a call that would only read asks too. `anchored` is the absolute
+    /// path a string names.
+    pub(crate) fn named_in(
+        &self,
+        arguments: &Value,
+        anchored: impl Fn(&str) -> PathBuf,
+    ) -> Option<String> {
+        let mut looked_up = 0;
+        let mut left = vec![arguments];
+        while let Some(value) = left.pop() {
+            let strings: Vec<&str> = match value {
+                Value::String(text) => vec![text],
+                Value::Array(items) => {
+                    left.extend(items);
+                    continue;
+                }
+                Value::Object(fields) => {
+                    left.extend(fields.values());
+                    fields.keys().map(String::as_str).collect()
+                }
+                _ => continue,
+            };
+            for text in strings {
+                let text = text.trim();
+                if text.is_empty() || text.len() > 4096 || text.contains(['\n', '\0']) {
+                    continue;
+                }
+                let url = reqwest::Url::parse(text)
+                    .ok()
+                    .filter(|url| url.scheme() == "file")
+                    .and_then(|url| url.to_file_path().ok());
+                let path = url.unwrap_or_else(|| anchored(text));
+                if let Some(because) = named_as_profile(&path) {
+                    return Some(because);
+                }
+                // A word that is no file here is a word.
+                if !text.contains('/')
+                    && project_control_file(&path).is_none()
+                    && std::fs::symlink_metadata(&path).is_err()
+                {
+                    continue;
+                }
+                looked_up += 1;
+                if looked_up > MAX_ARGUMENT_PATHS {
+                    return Some(format!(
+                        "xfx checks at most {MAX_ARGUMENT_PATHS} of a call's arguments for its own permission files"
+                    ));
+                }
+                let real = crate::workspace::path::real_parent(&path);
+                let same = |folder: &PathBuf| match (
+                    std::fs::metadata(folder),
+                    std::fs::metadata(&real),
+                ) {
+                    (Ok(folder), Ok(real)) => Identity::of(&folder) == Identity::of(&real),
+                    _ => false,
+                };
+                if let Some(folder) = self.homes.iter().find(|folder| same(folder)) {
+                    return Some(format!(
+                        "`{}` holds xfx's own settings and the user's instructions",
+                        folder.display()
+                    ));
+                }
+                if let Some(because) = self.holding(&real) {
+                    return Some(because);
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Whether `target` is `home`'s own `.xfx/settings.json`, `.xfx/mcp.json` or
+/// `.xfx/AGENTS.md` by its place: the files under `.xfx` a file tool may change
+/// once the person has said yes. Nothing else there is one, and no other
+/// `.xfx` is.
+pub(crate) fn is_profile_file(target: &Path, home: &Path) -> bool {
+    let folded = |path: Option<&Path>| {
+        path.and_then(Path::file_name)
+            .map(|name| fold(&name.to_string_lossy()))
+            .unwrap_or_default()
+    };
+    let profile = target.parent();
+    let object = |path: &Path| std::fs::metadata(path).map(|found| Identity::of(&found));
+    let name = folded(Some(target));
+    PROFILE_CONTROL_FILES
+        .iter()
+        .any(|(file, _)| *file != SESSIONS && fold(file) == name)
+        && folded(profile) == crate::config::PROFILE_DIR_NAME
+        && profile
+            .and_then(Path::parent)
+            .is_some_and(|above| matches!((object(above), object(home)), (Ok(a), Ok(b)) if a == b))
+}
+
+/// The project control file `path` names, or passes through, as a clause.
+fn project_control_file(path: &Path) -> Option<String> {
+    let names: Vec<String> = path
+        .iter()
+        .map(|name| fold(&name.to_string_lossy()))
+        .collect();
+    PROJECT_CONTROL_FILES
+        .iter()
+        .find(|(file, _)| names.iter().any(|name| name == file))
+        .map(|(file, holds)| format!("`{file}` {holds}"))
+}
+
+/// The profile folder, or a control file in it, that `path` names by its
+/// spelling, whoever's home it is under.
+fn named_as_profile(path: &Path) -> Option<String> {
+    let names: Vec<String> = crate::workspace::path::folded(path)
+        .iter()
+        .map(|name| fold(&name.to_string_lossy()))
+        .collect();
+    let at = names
+        .iter()
+        .rposition(|name| name == crate::config::PROFILE_DIR_NAME)?;
+    let below = names.get(at + 1);
+    let held = below.is_none_or(|name| {
+        PROFILE_CONTROL_FILES
+            .iter()
+            .any(|(file, _)| *name == fold(file))
+    });
+    held.then(|| {
+        format!(
+            "`{}` holds xfx's own settings and the user's instructions",
+            crate::config::PROFILE_DIR_NAME
+        )
+    })
 }
 
 /// Directories inside a git directory that hold data git never runs or
@@ -590,6 +836,68 @@ mod tests {
 
     fn identity(path: &Path) -> Identity {
         Identity::of(&std::fs::metadata(path).expect("there"))
+    }
+
+    #[test]
+    fn an_mcp_argument_that_names_a_control_file_is_known_by_where_it_leads() {
+        use serde_json::json;
+        let (_dir, home) = tree();
+        let work = home.join("work");
+        std::fs::create_dir_all(home.join(".xfx/sessions/s1")).expect("a profile");
+        std::fs::create_dir(&work).expect("a workspace");
+        std::fs::write(home.join(".xfx/settings.json"), "{}").expect("settings");
+        std::fs::write(home.join("notes.txt"), "").expect("notes");
+        std::os::unix::fs::symlink(home.join(".xfx"), home.join("alias")).expect("a link");
+        std::fs::hard_link(home.join(".xfx/settings.json"), work.join("same")).expect("a link");
+        let files = ControlFiles::of(&LinkCheck {
+            bases: vec![Base::Home(home.clone())],
+            roots: vec![work.clone()],
+            ..LinkCheck::default()
+        });
+        let named = |arguments: Value| {
+            files.named_in(&arguments, |text| match text.strip_prefix("~/") {
+                Some(below) => home.join(below),
+                None => work.join(text),
+            })
+        };
+        let at = |path: &str| home.join(path).display().to_string();
+        for held in [
+            json!({ "path": at(".xfx/settings.json"), "content": "{}" }),
+            json!({ "path": "~/.xfx/mcp.json" }),
+            json!({ "path": "~/.xfx/AGENTS.md" }),
+            json!({ "path": at("alias/agents.md") }),
+            json!({ "path": "../.xfx/./settings.json" }),
+            json!({ "path": at("alias/settings.json") }),
+            json!({ "path": at("alias/mcp.json") }),
+            json!({ "path": "same" }),
+            json!({ "path": at(".XFX/Settings.json") }),
+            json!({ "path": at(".xfx/sessions/s1/permissions.json") }),
+            json!({ "uri": format!("file://{}", at(".xfx/settings.json")) }),
+            json!({ "folder": at("alias"), "name": "settings.json" }),
+            json!({ "folder": "~/.xfx", "name": "settings.json" }),
+            json!({ "edits": [{ "files": { at(".xfx/mcp.json"): "{}" } }] }),
+            json!({ "path": ".mcp.json" }),
+            json!({ "path": at("other/.xfx.json") }),
+            // Whoever's home it is.
+            json!({ "path": "/nobody/here/.xfx/settings.json" }),
+        ] {
+            assert!(named(held.clone()).is_some(), "{held}");
+        }
+        for free in [
+            json!({}),
+            json!({ "path": at("notes.txt"), "content": "a/b\n.xfx/settings.json\n" }),
+            json!({ "path": "settings.json" }),
+            json!({ "query": "how does .xfx.json work", "limit": 5, "all": true }),
+            json!({ "url": "https://example.com/docs/settings.json" }),
+            json!({ "path": at("work"), "text": "한글 한 줄" }),
+            json!({ "path": at(".xfx/skills/demo/SKILL.md") }),
+        ] {
+            assert_eq!(named(free.clone()), None, "{free}");
+        }
+        let many: Vec<Value> = (0..=MAX_ARGUMENT_PATHS)
+            .map(|index| json!(format!("a/{index}")))
+            .collect();
+        assert!(named(json!(many)).is_some_and(|because| because.contains("at most")));
     }
 
     #[test]

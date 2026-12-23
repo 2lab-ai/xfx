@@ -14,10 +14,16 @@ upstream `fx`.** What is and is not implemented lives in
 - `/goal` and `xfx goal` keep working on a task until the model closes it, needs
   input or stops making progress, and say which it was. `xfx goal` takes the
   permission flags of `xfx ask`: `--auto`, `--full-access`, `--yolo`, `--add-dir`.
+- The model can let a command go on while it works, wait for it or stop it. That
+  runs a server beside its tests, or several `xfx ask` at once. The hint row
+  shows what is still running and for how long.
 - Text you typed and did not send comes back after a crash, a quit or a move to
   another session. It is kept in a private file until it is sent or cleared.
 - A read or an edit of a file that is not there names up to five close names in
   the same folder.
+- In full access the file tools open any path a command could: absolute, `~/` and
+  `../`. `ask` and `auto` keep them in the workspace and the directories you
+  added, and a refusal says how to open more.
 - The model is told how to work and where: xfx's own short instructions, then the
   folder, platform, date, git branch, permission mode and model as they are now.
 - `~/.xfx/AGENTS.md` holds your standing instructions for every project. Only it
@@ -25,6 +31,14 @@ upstream `fx`.** What is and is not implemented lives in
   file cannot. xfx reads it when nobody else can write to it, and never makes it.
 - `/status` and `xfx status` say how large the instructions are, and why your own
   file was left out when it was.
+- A crash leaves one private file, `~/.xfx/diagnostics/last-crash.jsonl`, and says
+  where it is. Attach it to a report. It holds the version, the place in the source
+  and the functions that were running, and nothing you, the model or a command wrote.
+- xfx loads a change made to `mcp.json` or `.mcp.json` outside the session at your
+  next prompt or `/mcp`. A project server whose entry changed waits for approval
+  again, and `/mcp approve` first says what it runs now.
+- `/mcp add` and `/mcp remove` take `--global` for `~/.xfx/mcp.json`. `--profile`
+  still works.
 
 ### Fixed
 
@@ -38,6 +52,12 @@ upstream `fx`.** What is and is not implemented lives in
   model a second time.
 - When a model refuses the same way three times and never answered, the row says
   so in the provider's words. `/model` then sends the same prompt to another one.
+- A command was killed after two minutes. It now runs until it ends, unless the
+  model set a deadline for it.
+- A command could go on after xfx: closing the pane or killing xfx left it
+  running. It now ends with xfx, however xfx ends, and `&` and `nohup` jobs end
+  with the command that started them. Only a process that moved to a session of
+  its own is left.
 - A long answer from llmux stopped at 8,192 tokens with no word of it. xfx asks
   for up to 64,000, says when an answer was cut, and never runs a cut tool call.
 - A long tool result keeps its end as well as its start, so the last error line
@@ -45,9 +65,53 @@ upstream `fx`.** What is and is not implemented lives in
 - The context meter and automatic compaction use llmux's real token counts. They
   read about zero before.
 - A search for an MCP tool finds words that are not English.
+- An MCP tool xfx cannot use is counted with the reason, as `left out`, in `/mcp`.
+  It vanished without a word before.
+- An MCP server that gave up or went down is started once more by the next call
+  that needs it.
+- A call to an MCP server on 2026-07-28 over HTTP carries the `Mcp-Param-*`
+  headers its tool asks for. Such a server may refuse a call without them.
+- An MCP server whose command is not there says so at once instead of being tried
+  for a minute and a half.
+- `list_files`, `glob_files` and `grep_files` take an empty path as the workspace.
+- `xfx setup llmux` names the model it chose and how to change it, and no longer
+  says that a model you never chose is missing.
+- `xfx setup llmux` called a daemon that was restarting "not llmux". It says that
+  the answer was cut, and to run it again in a moment.
+- A profile set up for llmux and turned back to the Gateway by hand sent it llmux's
+  own name for the model. It starts from the default model and says so.
+- A terminal that took only part of a colour change, or of the question about its
+  theme, ended the session. xfx finishes either and goes on.
+- A `model` edited by hand in `~/.xfx/settings.json` could be passed over in
+  silence for the one `/model` had saved. xfx says which is used, and keeps the
+  two the same when it writes one.
+- `xfx doctor` exits 1 when a check fails. It exited 0 whatever it found.
+- A reply with no text and no tool call ended the turn in silence. xfx says so and
+  asks the model once to go on when the provider stopped it. A tool call the
+  provider could not read is told to the model twice before the turn ends.
+- `edit_file` edits a file that is not UTF-8 and keeps its other bytes. It sent the
+  model to read the file first, which could never be enough.
+- An image paste waits at most five seconds for the clipboard. A clipboard that
+  never answered left a process waiting for ever.
+- `xfx ask`, `xfx goal` and the line shell ran the answers of two steps together.
+  One blank line stands between them now, in `--json` too.
+- A table on a narrow screen keeps its words whole. It drops its frame when that
+  is enough and else shows each row as labelled lines. It cut words into columns
+  of three cells before. A path breaks after a `/` or `-` rather than inside a
+  name, and `<br>` starts a new line in a cell.
+- The numbers of a list line up from 1 to 999, what is nested in an item moves
+  with its number, and a wrapped list item in a quote continues under its text.
 
 ### Changed
 
+- `auto`, the default mode, asks you instead of refusing. What it does not run by
+  itself, such as your tests, is the question `ask` puts, with a line that says
+  why, so a `/goal` can finish in the default mode. It runs nothing new by
+  itself, and with no terminal to ask on it still refuses. `--json` asks nobody,
+  on a terminal either, unless the run is in `ask` mode. Plain output on a
+  terminal now waits for your answer; `< /dev/null` keeps the refusal.
+- `/quit` does not wait for a `/trace` that is still being written. That report is
+  dropped; one that was written stays.
 - `xfx ask --json` writes `assistant_restarted` when an answer was cut and starts
   over. Its `discarded` is the text to drop. `final` holds only the whole answer.
 - A turn has no step limit unless `max_agent_steps` or `XFX_MAX_AGENT_STEPS`
@@ -60,13 +124,31 @@ upstream `fx`.** What is and is not implemented lives in
   about again, once; a remembered deny still holds. An allow rule in your
   settings or from `/allowlist` is about a command's text, so it applies to
   that command in Bash without a new question.
+- An MCP call may take five minutes, up from one, unless `operation_timeout_ms`
+  says otherwise. A `restart_limit` above 0 no longer limits anything.
+- In `.mcp.json`, a variable that is set to nothing is its value and no longer
+  takes the default after `:-`. In both files `$${` is a literal `${`.
 
 ### Security
 
+- Only a line you type after a permission question shows answers it, in the line
+  shell, `xfx ask` and `xfx goal`. A `y` typed ahead is dropped, and a paste
+  counts as no.
+- A file tool or an MCP call that would change xfx's own settings, approvals, MCP
+  servers or your `~/.xfx/AGENTS.md` asks you every time, in full access too and
+  whatever your rules allow. A command is not covered.
+- A deny rule about a file holds for the file tools in full access.
+- Replies, traces and logs also mask cookie headers, `--password`, MySQL's `-p`,
+  netrc passwords, Vercel and Google sign-in tokens, xAI keys, and keys that were
+  cut short.
 - An allow rule with a wildcard no longer admits a command with `$(`, `${` or a
   backtick after a `[` inside single quotes: Bash 4 and later can run what it
   names, as in `printf -v 'a[$(cmd)]' x`. A rule that is exactly the command
   still admits it.
+- An MCP tool's name no longer depends on which server answered first, so a
+  permission rule cannot move to another tool. A tool whose name another could
+  share ends in a hash instead of `_2`. A deny or ask rule for the old name still
+  holds, a deny remembered in a session too; an allow rule for it asks.
 
 ## [0.3.0] - 2026-12-21
 

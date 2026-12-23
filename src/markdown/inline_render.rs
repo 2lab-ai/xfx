@@ -13,7 +13,7 @@
 //!    outer span of the same style.
 
 use super::ansi::{self, Styles};
-use super::payload::FootnoteSink;
+use super::payload::{FootnoteSink, TABLE_CELL_LINE_BREAK};
 use super::text_util as tu;
 use super::theme;
 use super::unicode_classes;
@@ -46,6 +46,7 @@ pub(super) fn write_inline_no_bold(
         InlineOptions {
             restore_underline_after_link,
             suppress_bold: true,
+            table_cell: false,
         },
     );
 }
@@ -63,6 +64,23 @@ pub(super) fn write_inline(
         InlineOptions {
             restore_underline_after_link,
             suppress_bold: false,
+            table_cell: false,
+        },
+    );
+}
+
+/// A table's cell, in which a `<br>` starts a new line
+/// ([`TABLE_CELL_LINE_BREAK`]). A row of a table is one line of source, so a
+/// model that wants two lines in a cell writes the tag.
+pub(super) fn write_table_cell_inline(cx: &mut RenderContext<'_>, text: &[u8], out: &mut Vec<u8>) {
+    render_inline(
+        cx,
+        text,
+        out,
+        InlineOptions {
+            restore_underline_after_link: false,
+            suppress_bold: false,
+            table_cell: true,
         },
     );
 }
@@ -71,6 +89,7 @@ pub(super) fn write_inline(
 struct InlineOptions {
     restore_underline_after_link: bool,
     suppress_bold: bool,
+    table_cell: bool,
 }
 
 fn render_inline(
@@ -80,7 +99,7 @@ fn render_inline(
     options: InlineOptions,
 ) {
     let mut tokens = Vec::new();
-    tokenize(cx, text, &mut tokens);
+    tokenize(cx, text, options.table_cell, &mut tokens);
 
     let mut matches = Vec::new();
     match_delimiters(&mut tokens, &mut matches);
@@ -102,6 +121,19 @@ impl Style {
             Style::Italic => 1,
             Style::Strike => 2,
         }
+    }
+
+    /// What opens it and what closes it.
+    fn sequences(self) -> (&'static str, &'static str) {
+        match self {
+            Style::Bold => (ansi::BOLD_OPEN, ansi::BOLD_CLOSE),
+            Style::Italic => (ansi::ITALIC_OPEN, ansi::ITALIC_CLOSE),
+            Style::Strike => (ansi::STRIKE_OPEN, ansi::STRIKE_CLOSE),
+        }
+    }
+
+    fn is_visible(self, options: InlineOptions) -> bool {
+        !(self == Style::Bold && options.suppress_bold)
     }
 }
 
@@ -134,6 +166,8 @@ enum Token<'t> {
     },
     Footnote(usize),
     Delimiter(Delimiter),
+    /// A `<br>` in a table's cell.
+    LineBreak,
 }
 
 struct Match {
@@ -142,7 +176,12 @@ struct Match {
     next_close: Option<u32>,
 }
 
-fn tokenize<'t>(cx: &mut RenderContext<'_>, text: &'t [u8], tokens: &mut Vec<Token<'t>>) {
+fn tokenize<'t>(
+    cx: &mut RenderContext<'_>,
+    text: &'t [u8],
+    table_cell: bool,
+    tokens: &mut Vec<Token<'t>>,
+) {
     let mut i = 0;
     let mut literal_start = 0;
     let mut link_admission_suppressed_until = 0;
@@ -276,6 +315,16 @@ fn tokenize<'t>(cx: &mut RenderContext<'_>, text: &'t [u8], tokens: &mut Vec<Tok
             }
         }
 
+        if table_cell && c == b'<' {
+            if let Some(end) = line_break_tag_end(text, i) {
+                flush_literal(text, tokens, literal_start, i);
+                tokens.push(Token::LineBreak);
+                i = end;
+                literal_start = i;
+                continue;
+            }
+        }
+
         if i >= link_admission_suppressed_until && c == b'<' {
             if let Some(link) = parse_angle_autolink(text, i) {
                 flush_literal(text, tokens, literal_start, i);
@@ -327,6 +376,20 @@ fn flush_literal<'t>(text: &'t [u8], tokens: &mut Vec<Token<'t>>, start: usize, 
     if end > start {
         tokens.push(Token::Text(&text[start..end]));
     }
+}
+
+/// The end of a `<br>` that starts at `start`: `br` in any case, then blanks,
+/// then a `/` or nothing. One with an attribute is text.
+fn line_break_tag_end(text: &[u8], start: usize) -> Option<usize> {
+    let name = text.get(start + 1..start + 3)?;
+    if !name.eq_ignore_ascii_case(b"br") {
+        return None;
+    }
+    let mut i = skip_inline_spaces(text, start + 3);
+    if text.get(i) == Some(&b'/') {
+        i += 1;
+    }
+    (text.get(i) == Some(&b'>')).then_some(i + 1)
 }
 
 /// End of the run of `text[i]` bytes starting at `i`.
@@ -586,6 +649,7 @@ fn emit_tokens(
                 *visible_prefix,
             ),
             Token::Footnote(number) => write_footnote_marker(out, *number),
+            Token::LineBreak => emit_line_break(out, &depth, options),
             Token::Delimiter(delimiter) => {
                 let mut close = delimiter.close_head;
                 while let Some(index) = close {
@@ -613,6 +677,22 @@ fn take_link_id(link_id: &mut u32) -> u32 {
     id
 }
 
+/// A cell's line break, with the styles open across it closed in front of it
+/// and opened again after it, so each line of the cell stands on its own.
+fn emit_line_break(out: &mut Vec<u8>, depth: &[usize; 3], options: InlineOptions) {
+    let styles = [Style::Bold, Style::Italic, Style::Strike];
+    let open = styles
+        .into_iter()
+        .filter(|style| depth[style.slot()] > 0 && style.is_visible(options));
+    for style in open.clone() {
+        out.extend_from_slice(style.sequences().1.as_bytes());
+    }
+    out.push(TABLE_CELL_LINE_BREAK);
+    for style in open {
+        out.extend_from_slice(style.sequences().0.as_bytes());
+    }
+}
+
 fn emit_style(
     out: &mut Vec<u8>,
     style: Style,
@@ -621,12 +701,8 @@ fn emit_style(
     options: InlineOptions,
 ) {
     let slot = style.slot();
-    let (open_seq, close_seq) = match style {
-        Style::Bold => (ansi::BOLD_OPEN, ansi::BOLD_CLOSE),
-        Style::Italic => (ansi::ITALIC_OPEN, ansi::ITALIC_CLOSE),
-        Style::Strike => (ansi::STRIKE_OPEN, ansi::STRIKE_CLOSE),
-    };
-    let visible = !(style == Style::Bold && options.suppress_bold);
+    let (open_seq, close_seq) = style.sequences();
+    let visible = style.is_visible(options);
     if opening {
         depth[slot] += 1;
         if visible {

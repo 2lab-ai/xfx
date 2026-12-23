@@ -4,10 +4,10 @@
 Not affiliated with or endorsed by Vercel. Apache-2.0, like the original.
 
 xfx is a small terminal coding agent. You ask it something; it streams an answer
-from Vercel AI Gateway or from a local llmux daemon, and it can read your
-workspace, change files in it, and
-run a bounded set of commands to answer you -- under a permission mode you choose
-and a session log you can resume.
+from Vercel AI Gateway, its default connection, or from a local llmux daemon,
+which is optional. It can read your workspace, change files in it, and run a
+bounded set of commands to answer you -- under a permission mode you choose and a
+session log you can resume.
 
 [한국어 README](README.ko.md)
 
@@ -17,9 +17,9 @@ Facts as of [v0.3.0](https://github.com/2lab-ai/xfx/releases/tag/v0.3.0), releas
 |---|---|
 | **Runs on** | macOS (Apple Silicon and Intel) and Linux (arm64 and x86_64). No Windows build. The Linux arm64 build needs glibc 2.39 or newer, as in Ubuntu 24.04 or Debian 13. ([Status](#status)) |
 | **Asks before changes** | In `ask` mode, xfx asks before every file change and every command, and reads files without asking. Rules you saved and earlier "always" answers still apply. Without a terminal to ask on, it refuses the change. Turn it on with `XFX_PERMISSION_MODE=ask`, or type `/permissions ask` inside xfx, which saves it. ([Safety](#safety-in-plain-terms)) |
-| **Other modes** | `auto`, the default, edits ordinary workspace files and runs reporting-only commands without asking, and refuses the rest, unless one of your rules says otherwise. `yolo` skips the permission checks. There is no OS sandbox in any mode. ([Safety](#safety-in-plain-terms)) |
+| **Other modes** | `auto`, the default, edits ordinary workspace files and runs reporting-only commands without asking, and asks about the rest, unless one of your rules says otherwise. With no terminal to ask on it refuses the rest. `yolo` skips the permission checks. There is no OS sandbox in any mode. ([Safety](#safety-in-plain-terms)) |
 | **Model backends** | Two: Vercel AI Gateway in the cloud, the default, with your own key or token; or [llmux](https://github.com/2lab-ai/llmux), a model proxy running on your own computer. llmux is optional. `xfx setup gateway` and `xfx setup llmux` switch between them. ([Backends](#backends)) |
-| **JSON output** | `xfx ask --json "..."` prints one JSON event per line (JSONL) and ends with a `final` or an `error` event. ([event list](docs/parity.md#output-and-ui)) |
+| **JSON output** | `xfx ask --json "..."` prints one JSON event per line (JSONL) and ends with a `final` or an `error` event. It asks nobody, on a terminal either, unless the run is in `ask` mode: what needs an answer is refused. ([event list](docs/parity.md#output-and-ui)) |
 | **Resuming** | `xfx ask --resume last "..."` continues the latest session of this workspace; `xfx --resume last` opens it in the full-screen interface. ([Run](#run)) |
 | **Size** | One executable, written in Rust: 12.0 to 13.6 MB depending on the platform, from a 5.7 to 6.1 MB download. ([release files](https://github.com/2lab-ai/xfx/releases/tag/v0.3.0)) |
 | **Cost** | [Apache-2.0](LICENSE), free to install. Model use is billed by the provider you connect. |
@@ -69,10 +69,10 @@ are running can be tied back to a source revision; a build from a tag answers
 | **TUI** | A bare `xfx` with a terminal on both ends opens a full-screen band: a divider, the composer and a status row at the bottom of the terminal's **normal** buffer, with a slash-completion menu, an `@` file picker, prompt history, framed paste and all thirty-four commands, their menus and panels among them. It borrows the alternate screen for two things only -- reviewing a change too large for the band, and the full transcript Ctrl-O opens -- and gives it straight back. `XFX_TUI=0` opts out to the line shell. Subcommands never open the TUI (what changed in their output is in [`CHANGELOG.md`](CHANGELOG.md)'s Breaking items), and a bare `xfx` with a pipe on either end opens neither shell and points at `xfx ask`. The default, and narrower than upstream's: [`docs/parity.md`](docs/parity.md)'s `full-screen TUI` row is the whole contract. |
 | **Models** | `/model` opens a menu of the provider's models -- the Gateway's catalog or a llmux daemon's -- with their context window, output ceiling and Fast/Ultra facts; `/model <query>` switches to the model the query names best (or to the id as typed) from the next turn on, records it in the session and saves it as the provider's model in `~/.xfx/settings.json`. `/setup <gateway\|llmux>` switches which backend a prompt goes to. |
 | **Tools** | `list_files`, `glob_files`, `grep_files`, `read_file`, `write_file`, `edit_file`, `create_folder`, `terminal` (one action: `exec`), `capability_search`, `skill`, `mcp_select_tool` and `ask_user_question`. The two MCP tools are offered only where an MCP client runs, the TUI, and `ask_user_question` is answered only there. Reads are bounded; writes are canonicalized inside the workspace, staged in the same directory, and renamed atomically. |
-| **Permissions** | `ask` asks you on the terminal, `auto` admits bounded reversible changes and a reporting-only command grammar, `yolo` skips the checks and says so on stderr. |
+| **Permissions** | `ask` asks you on the terminal, `auto` asks only about what is not a bounded reversible change or a reporting-only command, `yolo` skips the checks and says so on stderr. |
 | **Sessions** | Every turn is recorded to an append-only log under `~/.xfx/sessions/<id>/`, with an atomically published manifest. `xfx sessions`, `xfx session <id>`, and `xfx ask --resume last` read it back. `--no-save` writes nothing at all. |
 | **Context** | xfx's own short working instructions, your `~/.xfx/AGENTS.md` for every project, and bounded `AGENTS.md` files from the filesystem root down to your workspace, refreshed every turn rather than remembered; then the folder, platform, date, branch, permission mode and model. Only you can ask for a commit, a push or a pull request, in the conversation or in your own file. |
-| **Diagnostics** | `xfx status [--json]` and `xfx doctor [--json]` report what xfx resolved, without needing a credential and without creating anything. |
+| **Diagnostics** | `xfx status [--json]` and `xfx doctor [--json]` report what xfx resolved, without needing a credential and without creating anything. `doctor` exits 1 when a check fails. |
 
 ## What it does not do
 
@@ -114,7 +114,8 @@ Read this before using `--auto` or `--yolo` on a repository you care about.
   (`/bin/sh` where there is none). It sees your `PATH` and `HOME` and nothing
   else of xfx's environment. The permission modes decide *what xfx agrees to
   start*; they cannot constrain what a started process then does.
-- **Your own rules come first, in every mode but `yolo`.** An allow rule from
+- **Your own rules come first.** In `yolo` only your deny rules hold, and only
+  for the file tools. In the other modes, an allow rule from
   `/allowlist`, a saved session's rule from `/permissions remember`, and a
   resumed session's "always" grants admit a call before the mode is asked; a
   deny rule refuses it, and a rule that asks makes even `auto` ask. Only your
@@ -124,24 +125,38 @@ Read this before using `--auto` or `--yolo` on a repository you care about.
   command that no rule of yours has decided. With no terminal -- in a pipe, in
   CI -- it refuses instead of asking, so a scripted `xfx ask` with no matching
   rule fails closed.
-- **`auto` (the default)**, after your rules, runs reads directly, runs
-  bounded reversible workspace writes after structural validation, and admits
-  only a narrow reporting command grammar: no `&&`, no shell, no
+- **`auto` (the default)**, after your rules, runs three things by itself:
+  reads, bounded reversible workspace writes after structural validation, and
+  a narrow grammar of reporting commands -- no `&&`, no shell, no
   package-manager build or test families, nothing that compiles or runs your
-  project's code. A directory added
+  project's code. **It asks you about the rest**, with the question `ask` puts
+  and a line that says why. With no terminal it refuses the rest, as `ask`
+  does, and with `--json` too. No other model reviews a command and no sandbox holds it, so read what
+  you approve. A directory added
   with `--add-dir` or `/workspace add` is a root like the workspace, and `auto`
   writes there as it does in the workspace -- except the files that decide what
   runs later (`.zshrc`, `.zshenv` and the other shell startup files, all of
-  `.ssh`, launch agents and systemd user units, `.git/hooks`, `.git/config`,
-  `~/.gitconfig` and every file it includes, `~/.xfx`, a project's `.mcp.json`, the vim, neovim, emacs
-  and tmux startup files, `~/.aws/config`, `~/.kube/config`, Claude Code's
-  settings), which it leaves to `ask`. That holds in any root,
+  `.ssh`, launch agents and systemd user units, `~/.gitconfig` and every file it
+  includes, the vim, neovim, emacs and tmux startup files, `~/.aws/config`, `~/.kube/config`, Claude Code's
+  settings), which it asks about. That holds in any root,
   in any spelling a case-insensitive volume folds onto those names, and
   through a link: a dotfiles file that `~/.zshenv`, or a link inside `~/.ssh`
   or `~/.vim`, leads to is that file, and when xfx cannot finish checking for
   such links, `auto` asks.
-- **`yolo` runs no permission check at all.** It prints a warning to stderr
-  every time. Use it in a container you are willing to lose.
+- **The file tools stay in the workspace** and the directories you add, in `ask`
+  and `auto`. In `yolo` they open any path a command could: absolute, `~/` and
+  `../`.
+- **`yolo` runs no permission check** but two, both for the file tools: your deny
+  rules, and the question below about xfx's own files. It prints a warning to
+  stderr every time. Use it in a container you are willing to lose.
+- **Changing xfx's own control files asks you, every time and in every mode**:
+  `~/.xfx/settings.json`, `~/.xfx/mcp.json`, your own `~/.xfx/AGENTS.md`, what a
+  saved session was allowed, and any project's `.xfx.json` and `.mcp.json`, by
+  whatever name the path reaches them -- `..`, another case, a symbolic or a hard link. No rule and no
+  "always" answers for you, and with nobody to ask the change is refused. An MCP
+  call that names one of them asks too. **This does not cover commands**: one
+  that xfx runs, in `yolo` or because you allowed it, can write any file you can,
+  and so can an MCP server on its own.
 - **Approvals are scoped.** Answering "always" grants exactly one tool and one
   target -- the target being the file's absolute path, so an approval cannot
   follow a resumed session into another workspace, or a command with its folder
@@ -152,9 +167,10 @@ Read this before using `--auto` or `--yolo` on a repository you care about.
   and sends it to one endpoint. **What the model reads is a different question,
   and the answer is that it is saved.** Every file's contents and every
   command's output that a tool returns is written verbatim to
-  `~/.xfx/sessions/<id>/events.jsonl` as owner-only (`0600`) plaintext, so if
-  you have the model read a file holding your own secrets, that secret is on
-  disk in the session log. Use `--no-save` for a turn that must leave nothing
+  `~/.xfx/sessions/<id>/events.jsonl` as owner-only (`0600`) plaintext, and so
+  are the model's answers and, on llmux, its reasoning, which the provider wants
+  back with the next request. So if you have the model read a file holding your
+  own secrets, that secret is on disk in the session log until you delete it. Use `--no-save` for a turn that must leave nothing
   behind.
 - **What you submit at the full-screen shell's composer is kept too.** Every
   prompt and command line -- a collapsed paste as the text it stands for -- is
@@ -162,9 +178,10 @@ Read this before using `--auto` or `--yolo` on a repository you care about.
   session's recall, as upstream keeps `~/.fx/history.jsonl`. `/settings`'
   `Prompt history` off keeps nothing there from then on; lines already kept
   stay until you delete the file.
-- **The file tools never write `.git` or `.xfx`.** Refused structurally, before
-  any permission check and in every mode including `--yolo`, because a
-  `.git/config` entry decides what the commands xfx may then run will execute.
+- **The file tools never write `.git` or `.xfx`**, your profile's `settings.json`,
+  `mcp.json` and `AGENTS.md` aside, which ask. Refused structurally, before any permission
+  check and in every mode including `--yolo`, because a `.git/config` entry
+  decides what the commands xfx may then run will execute.
 
 ## Install
 

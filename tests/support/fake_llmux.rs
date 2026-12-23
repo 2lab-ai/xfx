@@ -43,6 +43,8 @@ struct Probes {
     catalog: (u16, String),
     /// When set, `GET /models` answers this redirect instead of the catalog.
     catalog_redirect: Option<(u16, String)>,
+    /// The path whose answer ends early.
+    cut: Option<&'static str>,
 }
 
 struct State {
@@ -79,6 +81,7 @@ impl FakeLlmux {
                     catalog(&[("claude-fable-5[1m]", &["fable"])]).to_string(),
                 ),
                 catalog_redirect: None,
+                cut: None,
             },
         )
     }
@@ -122,6 +125,15 @@ impl FakeLlmux {
     /// Answers `GET /` with something other than the daemon's own word.
     pub fn with_root_body(self, status: u16, body: &str) -> Self {
         self.state.probes.lock().expect("probes lock").root = (status, body.to_string());
+        self
+    }
+
+    /// Ends `GET /`, or `GET /models` for `catalog`, before the last byte its
+    /// head promised: a daemon that restarts under a probe.
+    pub fn with_cut_probe(self, catalog: bool) -> Self {
+        let mut probes = self.state.probes.lock().expect("probes lock");
+        probes.cut = Some(if catalog { "/models" } else { "/" });
+        drop(probes);
         self
     }
 
@@ -219,7 +231,12 @@ fn serve(state: &Arc<State>, shutdown: &Arc<AtomicBool>, stream: TcpStream) {
         .push(request.clone());
 
     let mut writer = stream;
+    let cut = state.probes.lock().expect("probes lock").cut;
     match request.path.as_str() {
+        path if cut == Some(path) => {
+            use std::io::Write;
+            let _ = writer.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 99\r\n\r\nllm");
+        }
         MESSAGES_PATH => {
             let reply = state.script.lock().expect("script lock").pop_front();
             write_reply(&mut writer, reply, shutdown);

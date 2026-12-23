@@ -87,12 +87,15 @@ pub fn run_blocking(cli: Cli) -> ExitCode {
     if let Some(refusal) = config.launch_refusal(crate::config::Launch::Interactive) {
         return fail(refusal);
     }
-    match session(&config, resume.as_ref()) {
-        Ok(Exit {
-            restart: Some(id), ..
-        }) => start_over(&config, &id),
-        Ok(exit) => exit.code,
-        Err(err) => fail(&format!("{err}")),
+    let (code, restart) = match session(&config, resume.as_ref()) {
+        Ok(exit) => (exit.code, exit.restart),
+        Err(err) => (fail(&format!("{err}")), None),
+    };
+    // A panic the session outlived: its line waited for the terminal.
+    crate::crash::say();
+    match restart {
+        Some(id) => start_over(&config, &id),
+        None => code,
     }
 }
 
@@ -925,6 +928,7 @@ mod render_request;
 mod retry;
 mod router;
 mod rule_confirm;
+pub(crate) mod running_commands;
 pub(crate) mod sanitize;
 mod session_picker;
 mod settings;

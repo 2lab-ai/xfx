@@ -24,6 +24,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::Duration;
 
 use crate::clipboard::Clipboard;
 use crate::output::StatusSnapshot;
@@ -97,12 +98,11 @@ impl Job {
 
 /// The reports this session has started, and how each of them went.
 ///
-/// A session that ends with one still in hand joins its thread
-/// ([`super::copy::Errands`]): the report is written whole -- the build and the
-/// write are not stopped, and are bounded by the disk -- and the file copy, the
-/// one wait that is not, is given a moment and then given up. So a `/trace`
-/// followed at once by a quit leaves its whole report, and no thread of xfx's
-/// outlives the terminal's restore.
+/// A session that ends does not wait for one still in hand, as fx's does not
+/// (`leaveForExit`, `app_trace_job_runtime.zig`, v0.0.21): a report that is
+/// not written yet is dropped, one that is stays without its copy, and a
+/// thread a slow disk holds is left to the end of the process
+/// ([`super::copy::Errands::leave`]).
 #[derive(Debug)]
 pub(crate) struct Traces {
     clipboard: Clipboard,
@@ -113,6 +113,16 @@ pub(crate) struct Traces {
     /// Cloned into each report's thread, which sends one outcome and ends.
     done: Sender<Disposition>,
     outcomes: Receiver<Disposition>,
+}
+
+/// How long a session that ends lets a report's thread take its unfinished
+/// file away.
+const LEAVING: Duration = Duration::from_millis(100);
+
+impl Drop for Traces {
+    fn drop(&mut self) {
+        self.errands.leave(LEAVING);
+    }
 }
 
 impl Traces {
@@ -154,7 +164,7 @@ impl Traces {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     use crate::clipboard::fake::FakeTool;
     use crate::config::{Environment, RuntimeConfig};
@@ -303,32 +313,36 @@ mod tests {
     }
 
     #[test]
-    fn an_ending_session_joins_a_report_whole_and_gives_its_copy_up() {
-        // Quit at once after `/trace`, with a clipboard tool that answers
-        // only once its gate is opened, which nothing does: the shell's drop
-        // joins the report's thread, the report is on disk whole, and the
-        // tool is given up rather than waited for. An end that waited for it
-        // would wait until the gate gave up, and fail on that -- so the
-        // copy's own deadline is set past the gate's, or an end that never
-        // stopped it would be saved by the deadline. No clock: the end's time
-        // holds the report's write and the copy's wait for another start
-        // (`SPAWNING`), which a bound of GRACE + 10 s counted (FLAKE-COPYEND
-        // r2).
+    fn an_ending_session_keeps_a_report_that_is_written_and_gives_its_copy_up() {
+        // Quit while the clipboard tool has the report, a tool that answers
+        // only once its gate is opened, which nothing does: the report stays,
+        // whole, and the tool is killed rather than waited for. An end that
+        // waited would wait until the gate gave up, and fail on that -- so
+        // the copy's own deadline is set past the gate's.
         let tool = FakeTool::keeping();
         tool.gate_file_copies();
         let dir = tempfile::tempdir().expect("a report directory");
         let clipboard = tool.clipboard().waiting(Duration::from_secs(3600));
         let traces = Traces::new(clipboard, dir.path().to_path_buf());
         assert!(traces.start(job(TraceFacts::default())));
+        let written = || -> Vec<PathBuf> {
+            std::fs::read_dir(dir.path())
+                .expect("the directory")
+                .map(|entry| entry.expect("an entry").path())
+                .filter(|path| path.extension().is_some_and(|kind| kind == "md"))
+                .collect()
+        };
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while written().is_empty() || (cfg!(target_os = "macos") && tool.hung().is_none()) {
+            assert!(Instant::now() < deadline, "the report was never copied");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         drop(traces);
         assert!(
             !tool.gave_up(),
             "the end waited on the tool until its gate gave up"
         );
-        let written: Vec<PathBuf> = std::fs::read_dir(dir.path())
-            .expect("the directory")
-            .map(|entry| entry.expect("an entry").path())
-            .collect();
+        let written = written();
         assert_eq!(written.len(), 1, "{written:?}");
         let report = std::fs::read_to_string(&written[0]).expect("the report");
         assert!(report.starts_with("# xfx trace\n"), "{report}");
@@ -336,10 +350,10 @@ mod tests {
             report.ends_with("\n## Transcript Timeline\n(empty)\n"),
             "not the whole report: {report}"
         );
-        // A tool that got as far as saying who it is was killed; one the
-        // stop reached sooner never got that far.
-        if let Some(pid) = tool.hung() {
-            assert!(!FakeTool::alive(pid), "the tool outlived the session");
+        // Killed by the end, and collected by a thread it did not wait for.
+        while tool.hung().is_some_and(FakeTool::alive) {
+            assert!(Instant::now() < deadline, "the tool outlived the session");
+            std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(tool.copied_file(), None, "a copy given up landed");
     }

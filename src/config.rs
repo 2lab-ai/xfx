@@ -153,15 +153,15 @@ impl PermissionTables {
     /// What a launch in `mode` says while a table did not read: one line, safe
     /// for a terminal.
     ///
-    /// Full access consults no table at all (`PermissionSession::evaluate_with`
-    /// returns before the rules), so there the line says the table is not
-    /// applied rather than that anything is refused -- and that every other
+    /// Full access keeps only a deny somebody wrote (`PermissionSession::
+    /// evaluate_with`), which this is not, so there the line says it goes on
+    /// without the table rather than that anything is refused -- and that every other
     /// mode, the one a Shift-Tab or `/permissions` moves to included, refuses
     /// every tool.
     pub fn refusal(&self, mode: PermissionMode) -> Option<String> {
         self.unreadable.as_ref().map(|reason| {
             let head = if mode == PermissionMode::Yolo {
-                "full access consults no table, so it is not applied; every other mode refuses every tool"
+                "full access goes on without it; every other mode refuses every tool"
             } else {
                 "every tool is refused"
             };
@@ -180,10 +180,9 @@ impl PermissionTables {
 
 /// `"permission": "deny"`: one rule refusing every tool at every target.
 fn refuse_every_tool() -> &'static crate::permission::rules::RuleSet {
-    use crate::permission::rules::{ConfiguredRule, RuleAction, RuleSet};
-    static TABLE: std::sync::LazyLock<RuleSet> = std::sync::LazyLock::new(|| {
-        RuleSet::new(vec![ConfiguredRule::new("*", "*", RuleAction::Deny)])
-    });
+    use crate::permission::rules::RuleSet;
+    static TABLE: std::sync::LazyLock<RuleSet> =
+        std::sync::LazyLock::new(RuleSet::refusing_everything);
     &TABLE
 }
 
@@ -586,6 +585,9 @@ pub enum DiagnosticCause {
     InvalidValue,
     /// Two keys select a provider and they disagree.
     ConflictingProviderSelection,
+    /// The flat `model` is not the one used: the provider's own entry in
+    /// `models` names another, or it was set up for another provider.
+    UnusedModel,
 }
 
 impl DiagnosticCause {
@@ -597,6 +599,7 @@ impl DiagnosticCause {
             Self::IgnoredProjectProfileSetting => "ignored_project_profile_setting",
             Self::InvalidValue => "invalid_value",
             Self::ConflictingProviderSelection => "conflicting_provider_selection",
+            Self::UnusedModel => "unused_model",
         }
     }
 }
@@ -1356,7 +1359,58 @@ impl RuntimeConfig {
         // directory's model must not stop working when the global file grows a
         // `models` object. Comparing the two sources is the whole rule.
         let tag = provider.label();
+
+        // `xfx setup llmux` keeps the flat `model` in step for an xfx that reads
+        // no other key, and what it holds then is llmux's own name for a model
+        // (`fable`). The Gateway serves no such name, so a profile turned back
+        // to it by hand starts from the default and says so.
+        let llmux = ProviderId::Llmux.label();
+        let from_the_flats_layer = |source: Option<SettingSource>| source == Some(sources.model);
+        let set_up_for_llmux = (settings.backend == Some(ProviderId::Llmux)
+            && from_the_flats_layer(settings.backend_source))
+            || (settings.models.get(llmux) == settings.model.as_ref()
+                && from_the_flats_layer(settings.models_sources.get(llmux).copied()));
+        if provider == ProviderId::Gateway
+            && provider_rejected.is_none()
+            && !settings.models.contains_key(tag)
+            && set_up_for_llmux
+        {
+            if let Some(flat) = settings.model.take() {
+                sources.model = SettingSource::CompiledDefault;
+                diagnostics.push(Diagnostic::with_note(
+                    ConfigLayer::User,
+                    DiagnosticCause::UnusedModel,
+                    "model",
+                    format!(
+                        "model={flat} was set up for {llmux}, so {DEFAULT_MODEL} is used; \
+                         /model settles it"
+                    ),
+                ));
+            }
+        }
         let flat_source = sources.model;
+
+        // xfx writes the two keys together, so a difference in one layer is an
+        // edit by hand or by an xfx that knew only `model`. Nothing in the file
+        // says which came last, so the rule stands and the person is told.
+        let flat_speaks_for = settings.backend.unwrap_or(provider);
+        if let (Some(flat), Some(entry), None) = (
+            &settings.model,
+            settings.models.get(tag),
+            &provider_rejected,
+        ) {
+            if settings.models_sources.get(tag) == Some(&flat_source)
+                && flat_speaks_for == provider
+                && flat != entry
+            {
+                diagnostics.push(Diagnostic::with_note(
+                    ConfigLayer::User,
+                    DiagnosticCause::UnusedModel,
+                    "model",
+                    format!("models.{tag}={entry} is used, not model={flat}; /model settles it"),
+                ));
+            }
+        }
 
         // Seed the flat model into the models map if it was explicitly set by a layer.
         // Update the entry if the flat source is newer; keep it if sources are equal.
@@ -4488,12 +4542,12 @@ mod tests {
                 Some(format!("every tool is refused: {reason}"))
             );
         }
-        // Full access consults no table, so nothing is refused there; the
+        // Full access goes on without the table, so nothing is refused; the
         // line says so rather than claim a refusal that does not happen.
         assert_eq!(
             broken.permission.refusal(PermissionMode::Yolo),
             Some(format!(
-                "full access consults no table, so it is not applied; every other mode refuses every tool: {reason}"
+                "full access goes on without it; every other mode refuses every tool: {reason}"
             ))
         );
         assert_eq!(
@@ -4540,9 +4594,11 @@ mod tests {
     #[test]
     fn the_table_a_launch_refuses_with_is_the_one_permission_deny_means() {
         assert_eq!(
-            Ok(refuse_every_tool().clone()),
+            Ok(refuse_every_tool().rules().to_vec()),
             crate::permission::rules::RuleSet::parse(&serde_json::json!("deny"))
+                .map(|table| table.rules().to_vec())
         );
+        assert!(refuse_every_tool().stands_in());
     }
 
     #[test]

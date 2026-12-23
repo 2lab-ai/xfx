@@ -2,8 +2,10 @@
 //!
 //! A behavioral port of upstream's `src/core/agent/assistant_presentation.zig`
 //! and its `presentation/` helpers, plus `src/core/shared/display_width.zig`,
-//! at vercel-labs/fx `c1db9191`. Upstream's tests are ported beside the code
-//! with their inputs and expected bytes unchanged.
+//! at vercel-labs/fx `c1db9191`. The numbers of a list end in one column and a
+//! `<br>` starts a line in a table's cell, as in v0.0.21 (`1790ba8e6`).
+//! Upstream's tests are ported beside the code with their inputs and expected
+//! bytes unchanged.
 //!
 //! [`MarkdownProcessor`] takes model text in whatever chunks it arrives and
 //! turns it into terminal bytes: ANSI styling for emphasis, headings, lists,
@@ -41,6 +43,7 @@ mod unicode_display_data;
 pub use ansi::{write_horizontal_rule, Styles};
 pub use block_render::{render_code_block_payload, render_table_payload, write_table_header_cell};
 pub use display_width::{visible_width, visible_width_ignoring_ansi};
+pub(crate) use payload::TABLE_CELL_LINE_BREAK;
 pub use payload::{
     CodeBlockCompletion, CodeBlockPayload, MarkdownCompletions, TableColumnAlign, TableCompletion,
     TablePayload, TableRow, ThematicRuleCompletion,
@@ -49,4 +52,4 @@ pub use processor::{parse_table_payload, Event, MarkdownProcessor};
 pub use theme::Theme;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -86,8 +86,8 @@ fn ordered_list_accepts_paren_markers_and_rejects_long_numbers() {
     assert_eq!(
         text(&out),
         concat!(
-            "\x1b[2m1)\x1b[22m first\n",
-            "\x1b[2m12)\x1b[22m twelfth\n",
+            "  \x1b[2m1)\x1b[22m first\n",
+            " \x1b[2m12)\x1b[22m twelfth\n",
             "1234567890. too long\n",
         )
     );
@@ -165,7 +165,7 @@ fn fenced_code_inside_a_list_item_drops_the_item_indentation() {
     assert_eq!(
         text(&out),
         concat!(
-            "\x1b[2m1.\x1b[22m step\n",
+            "  \x1b[2m1.\x1b[22m step\n",
             "\x1b[2m\u{2502} \x1b[22mls -la\n",
             "\x1b[2m\u{2502} \x1b[22m  nested\n",
             "\x1b[2m\u{2022} \x1b[22mnext\n",
@@ -182,7 +182,7 @@ fn tab_indented_fence_inside_a_list_item_closes_on_a_tab_indented_fence() {
     assert_eq!(
         text(&out),
         concat!(
-            "\x1b[2m1.\x1b[22m item\n",
+            "  \x1b[2m1.\x1b[22m item\n",
             "\x1b[2m\u{2502} \x1b[22mcode\n",
             "\tprose after\n",
         )
@@ -270,7 +270,101 @@ fn ordered_list_keeps_number_marker() {
     let mut out = Vec::new();
 
     processor.push("1. step one\n", &mut out);
-    assert_eq!(text(&out), "\x1b[2m1.\x1b[22m step one\n");
+    assert_eq!(text(&out), "  \x1b[2m1.\x1b[22m step one\n");
+}
+
+/// fx v0.0.21 (`assistant_presentation.zig:3735-3752@1790ba8e6`).
+#[test]
+fn ordered_list_markers_end_in_one_column_through_999() {
+    let mut processor = MarkdownProcessor::new();
+    let mut out = Vec::new();
+
+    processor.push("9. nine\n10. ten\n100. hundred\n1000. thousand\n", &mut out);
+    assert_eq!(
+        text(&out),
+        concat!(
+            "  \x1b[2m9.\x1b[22m nine\n",
+            " \x1b[2m10.\x1b[22m ten\n",
+            "\x1b[2m100.\x1b[22m hundred\n",
+            "\x1b[2m1000.\x1b[22m thousand\n",
+        )
+    );
+}
+
+/// fx v0.0.21 (`:3754-3792`).
+#[test]
+fn content_nested_in_an_ordered_item_moves_with_its_padded_marker() {
+    let mut processor = MarkdownProcessor::new();
+    let mut out = Vec::new();
+
+    processor.push(
+        concat!(
+            "1. Parent\n",
+            "   - child\n",
+            "   continuation\n",
+            "   > quoted\n",
+            "   lazy\n",
+            "\n",
+            "   after blank\n",
+            "   1. nested\n",
+            "      - grandchild\n",
+            "after list\n",
+            "   indented prose\n",
+        ),
+        &mut out,
+    );
+    assert_eq!(
+        text(&out),
+        concat!(
+            "  \x1b[2m1.\x1b[22m Parent\n",
+            "     \x1b[2m\u{2022} \x1b[22mchild\n",
+            "     continuation\n",
+            "     \x1b[2m\u{2502} \x1b[22mquoted\n",
+            "     \x1b[2m\u{2502} \x1b[22m   lazy\n",
+            "\n",
+            "     after blank\n",
+            "       \x1b[2m1.\x1b[22m nested\n",
+            "          \x1b[2m\u{2022} \x1b[22mgrandchild\n",
+            "after list\n",
+            "   indented prose\n",
+        )
+    );
+}
+
+/// fx v0.0.21 (`:3705-3719`): a quote does not follow which item a line is
+/// nested in, so its numbers stay where they were written.
+#[test]
+fn ordered_lists_inside_a_quote_keep_their_markers_as_written() {
+    let mut processor = MarkdownProcessor::new();
+    let mut out = Vec::new();
+
+    processor.push("> 9. nine\n>    - child\n> 10. ten\n", &mut out);
+    assert_eq!(
+        text(&out),
+        concat!(
+            "\x1b[2m\u{2502} \x1b[22m\x1b[2m9.\x1b[22m nine\n",
+            "\x1b[2m\u{2502} \x1b[22m   \x1b[2m\u{2022} \x1b[22mchild\n",
+            "\x1b[2m\u{2502} \x1b[22m\x1b[2m10.\x1b[22m ten\n",
+        )
+    );
+}
+
+/// An answer that ends, or is given up, leaves no item open for the next one
+/// (`:3794-3804`).
+#[test]
+fn an_answer_that_ends_closes_its_open_ordered_items() {
+    for end in [
+        (|processor, out| MarkdownProcessor::flush(processor, out))
+            as fn(&mut MarkdownProcessor, &mut Vec<u8>),
+        |processor, _| processor.reset(),
+    ] {
+        let mut processor = MarkdownProcessor::new();
+        let mut out = Vec::new();
+        processor.push("1. item\n", &mut out);
+        end(&mut processor, &mut out);
+        processor.push("   prose\n", &mut out);
+        assert_eq!(text(&out), "  \x1b[2m1.\x1b[22m item\n   prose\n");
+    }
 }
 
 #[test]
@@ -307,8 +401,8 @@ fn ordered_task_list_items_retain_their_number_markers() {
     assert_eq!(
         text(&out),
         concat!(
-            "\x1b[2m1.\x1b[22m \x1b[2m\u{2610} \x1b[22mfirst\n",
-            "\x1b[2m2.\x1b[22m \x1b[38;5;252m\u{2713}\x1b[39m done\n",
+            "  \x1b[2m1.\x1b[22m \x1b[2m\u{2610} \x1b[22mfirst\n",
+            "  \x1b[2m2.\x1b[22m \x1b[38;5;252m\u{2713}\x1b[39m done\n",
         )
     );
 }

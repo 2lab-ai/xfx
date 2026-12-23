@@ -1,14 +1,13 @@
 //! The interactive shell: what a bare `xfx` runs.
 //!
 //! It is deliberately not a full-screen TUI. It never takes the alternate
-//! screen, never puts the terminal in raw mode, and never repaints anything it
-//! has already written, so the transcript above it stays exactly where the user
-//! left it and every line xfx prints is scrollback afterwards. Line editing is
-//! the terminal's own: the kernel's canonical mode already provides backspace,
-//! word erase, and line kill, and a shell that took those over would have to
-//! restore a terminal it had changed. This one has nothing to restore
-//! (`vercel-labs/fx@580a0c5d src/core/app/app_entry_runtime.zig:224` is the
-//! upstream refusal to run without a terminal at all).
+//! screen and never repaints anything it has already written, so the transcript
+//! above it stays exactly where the user left it and every line xfx prints is
+//! scrollback afterwards. Line editing is the terminal's own: the kernel's
+//! canonical mode already provides backspace, word erase, and line kill. What
+//! it sets around a question, it puts back (`crate::permission::decision_line`).
+//! `vercel-labs/fx@580a0c5d src/core/app/app_entry_runtime.zig:224` is the
+//! upstream refusal to run without a terminal at all.
 //!
 //! Everything below the prompt is the same product as the command line: one
 //! [`crate::agent::TurnMachine`] per prompt, a bundle from the same
@@ -19,7 +18,7 @@
 //! second place that decides which backend a prompt goes to.
 
 use std::fmt::Write as _;
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 
@@ -1124,7 +1123,10 @@ impl Interrupts {
             }
             // Asked twice: the first request is still being honored somewhere
             // and the user has decided not to wait for it.
-            Activity::Running { cancelled: true } => std::process::exit(INTERRUPTED_EXIT_CODE),
+            Activity::Running { cancelled: true } => {
+                crate::permission::decision_line::leave_paste_marks();
+                std::process::exit(INTERRUPTED_EXIT_CODE)
+            }
             Activity::Idle { consecutive } if consecutive >= 1 => {
                 let _ = writeln!(io::stderr(), "{LEAVING_NOTICE}");
                 std::process::exit(INTERRUPTED_EXIT_CODE)
@@ -1970,6 +1972,7 @@ async fn one_turn(
 
     let carried = carries_goal(conversation);
     interrupts.begin_turn();
+    let marks = crate::permission::decision_line::mark_pastes();
     // Awaited here, on this thread: when this returns there is no work left
     // running anywhere, which is what makes the next prompt safe to print.
     let _ = run_turn_with_skills(
@@ -1981,6 +1984,7 @@ async fn one_turn(
         &mut conversation.recorder,
     )
     .await;
+    drop(marks);
     interrupts.end_turn();
 
     // Approvals given during the turn become durable once, after it, so an
@@ -1995,6 +1999,10 @@ async fn one_turn(
     }
     if carried {
         say_goal_stopped(conversation)?;
+    }
+    let left = conversation.tools.commands().left_running();
+    if let Some(said) = crate::tui::running_commands::left_behind(&left) {
+        writeln!(io::stdout(), "[still running] {said}")?;
     }
     Ok(())
 }
@@ -2041,17 +2049,18 @@ fn report_turn_failure(message: String) -> io::Result<()> {
 /// a turn: two buffers over one descriptor would let one of them swallow the
 /// other's answer.
 fn read_line() -> io::Result<Option<String>> {
-    let mut line = String::new();
-    match io::stdin().read_line(&mut line) {
-        Ok(0) => Ok(None),
-        Ok(_) => Ok(Some(line)),
+    let mut line = Vec::new();
+    if io::stdin().lock().read_until(b'\n', &mut line)? == 0 {
+        return Ok(None);
+    }
+    match crate::permission::decision_line::submitted(line) {
+        Some(line) => Ok(Some(line)),
         // Not fatal: the bytes that were not text are gone, and the shell says
         // so and reads the next line rather than exiting on a stray paste.
-        Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+        None => {
             writeln!(io::stderr(), "xfx: that line was not valid UTF-8; ignored")?;
             Ok(Some(String::new()))
         }
-        Err(err) => Err(err),
     }
 }
 

@@ -715,10 +715,17 @@ fn a_missing_file_outside_every_root_is_answered_with_no_name_and_one_in_an_adde
     let other = Tree::new();
     other.write("site_config.toml", "x\n");
     let missing = other.root().join("config.toml").display().to_string();
-    assert_eq!(
-        fails(&context(&tree), "read_file", json!({ "path": missing })),
-        format!("Path not found: {missing}")
-    );
+    // Outside, whether anything is there or not.
+    let there = other.root().join("site_config.toml").display().to_string();
+    for path in [&missing, &there] {
+        assert_eq!(
+            fails(&context(&tree), "read_file", json!({ "path": path })),
+            format!(
+                "Path is outside the workspace: {path}. To open it, {}",
+                xfx::workspace::OUTSIDE_HELP
+            )
+        );
+    }
     let added = context_with(&tree, &[other.root()]);
     assert_eq!(
         fails(&added, "read_file", json!({ "path": missing })),
@@ -860,7 +867,11 @@ fn read_file_refuses_in_upstreams_words() {
         ),
         (
             json!({ "path": outside_path }),
-            format!("Path is outside the workspace: {outside_path}"),
+            // Upstream's sentence, and what opens the path.
+            format!(
+                "Path is outside the workspace: {outside_path}. To open it, {}",
+                xfx::workspace::OUTSIDE_HELP
+            ),
         ),
         (
             json!(["path"]),
@@ -3938,6 +3949,53 @@ fn ask_reads_a_workspace_file_and_reports_the_call_between_the_deltas() {
 }
 
 #[test]
+fn ask_parts_the_answers_of_two_steps_by_one_blank_line() {
+    let script = || {
+        FakeGateway::start(vec![
+            Reply::Sse(sse_body(&[
+                text_delta("a0", "I will read the note."),
+                tool_call("c1", "read_file", json!({ "path": "notes.md" })),
+                finish("tool-calls"),
+            ])),
+            read_file_reply("c2", "notes.md"),
+            Reply::Sse(sse_body(&[
+                text_delta("a1", "\n"),
+                text_delta("a1", "It says hi."),
+                finish("stop"),
+            ])),
+        ])
+    };
+    let answer = "I will read the note.\n\nIt says hi.";
+    let sandbox = Sandbox::new();
+    sandbox.write("notes.md", "hi\n");
+    let ask = |format: &[&str]| {
+        let gateway = script();
+        let args = [&["ask", "--no-save"], format, &["read it"]].concat();
+        let run = sandbox.run(
+            &args,
+            &[
+                ("AI_GATEWAY_API_KEY", TEST_KEY),
+                ("XFX_GATEWAY_URL", &gateway.chat_url()),
+            ],
+        );
+        assert_eq!(run.code, Some(0), "stderr={:?}", run.stderr);
+        let sent = gateway.requests()[2].json().to_string();
+        assert!(!sent.contains("note.\\n"), "the model was sent it: {sent}");
+        run
+    };
+
+    assert_eq!(ask(&[]).stdout, format!("{answer}\n"));
+    let events = ask(&["--json"]).events();
+    assert_eq!(events.last().expect("a final event")["output"], answer);
+    let said: String = events
+        .iter()
+        .filter(|event| event["kind"] == "assistant_delta")
+        .filter_map(|event| event["text"].as_str())
+        .collect();
+    assert_eq!(said, answer, "the fragments are not the final answer");
+}
+
+#[test]
 fn ask_refuses_a_path_outside_the_workspace_when_no_directory_was_added() {
     let outside = TempDir::new().expect("outside directory");
     let secret = outside.path().join("secret.txt");
@@ -4990,6 +5048,97 @@ fn nothing_in_xfxs_environment_reaches_the_shell_a_command_runs_in() {
             ],
             "{mode:?}"
         );
+    }
+}
+
+/// A process the case started through a command, killed when the case is over
+/// if xfx did not end it.
+struct Stray(rustix::process::Pid);
+
+impl Stray {
+    /// The process whose id a command wrote to `file`, once it has.
+    fn written_to(file: &Path) -> Self {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            let text = fs::read_to_string(file).unwrap_or_default();
+            if let Some(pid) = text.strip_suffix('\n').and_then(|pid| pid.parse().ok()) {
+                return Self(rustix::process::Pid::from_raw(pid).expect("a pid"));
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the command never started: no {}",
+                file.display()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    fn gone_within(&self, limit: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + limit;
+        while rustix::process::test_kill_process(self.0).is_ok() {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        true
+    }
+}
+
+impl Drop for Stray {
+    fn drop(&mut self) {
+        let _ = rustix::process::kill_process(self.0, rustix::process::Signal::KILL);
+    }
+}
+
+#[test]
+fn a_command_ends_with_xfx_even_when_none_of_xfxs_code_runs() {
+    // A closed pane is `SIGHUP`, a stop from outside `SIGTERM`, and `SIGKILL`
+    // is every end nobody can answer: a crash, `kill -9`, out of memory. The
+    // second process ignores what it can, and neither is the one xfx forked.
+    use rustix::process::Signal;
+    let stubborn = "sleep 60 & echo $! > one.pid; (trap '' HUP TERM; sleep 60 & echo $! > two.pid; wait) & wait";
+    // One that stops its whole group stops what waits for xfx's end too. The
+    // system wakes a stopped group that nobody is left to wake.
+    let stopped = "sleep 60 & echo $! > one.pid; sleep 60 & echo $! > two.pid; kill -STOP 0; wait";
+    for (signal, command_line) in [
+        (Signal::HUP, stubborn),
+        (Signal::TERM, stubborn),
+        (Signal::KILL, stubborn),
+        (Signal::KILL, stopped),
+    ] {
+        let gateway = FakeGateway::start(vec![Reply::Sse(sse_body(&[
+            tool_call(
+                "c",
+                "terminal",
+                json!({"action": "exec", "command": command_line}),
+            ),
+            finish("tool-calls"),
+        ]))]);
+        let sandbox = Sandbox::new();
+        let mut command = support::command(env!("CARGO_BIN_EXE_xfx"));
+        command.current_dir(&sandbox.workspace);
+        support::sandbox::clear_env(&mut command);
+        command
+            .env("HOME", &sandbox.home)
+            .env("AI_GATEWAY_API_KEY", TEST_KEY)
+            .env("XFX_GATEWAY_URL", gateway.chat_url())
+            .args(["ask", "--yolo", "--no-save", "run it"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let mut running = xfx::process::spawn(&mut command).expect("spawn xfx");
+        let strays =
+            ["one.pid", "two.pid"].map(|file| Stray::written_to(&sandbox.workspace.join(file)));
+        let xfx = rustix::process::Pid::from_raw(running.id() as i32).expect("a pid");
+        rustix::process::kill_process(xfx, signal).expect("signal xfx");
+        running.wait().expect("reap xfx");
+        for stray in &strays {
+            assert!(
+                stray.gone_within(std::time::Duration::from_secs(20)),
+                "{signal:?}: a process of `{command_line}` outlived xfx"
+            );
+        }
     }
 }
 

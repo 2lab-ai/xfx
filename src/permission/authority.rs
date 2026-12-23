@@ -170,6 +170,10 @@ pub struct ReadRecord {
     /// it. A windowed or clipped read hashes the whole file but shows part of
     /// it, and only the second fact can authorize a rewrite.
     pub complete_view: bool,
+    /// The file is not text `read_file` shows, so the model saw none of it: no
+    /// read of it is ever complete. An edit can still rest on this one, because
+    /// the text it replaces has to stand in the file exactly once.
+    pub unshown: bool,
 }
 
 /// Which files this session has read, and what they looked like.
@@ -327,6 +331,9 @@ impl MutationKind {
 pub enum TargetScope {
     PrimaryWorkspace,
     AdditionalRoot,
+    /// In no root: a path full access alone opens
+    /// ([`crate::workspace::Reach`]), which policy refuses in any other mode.
+    Outside,
 }
 
 /// The component runs auto will not write without the user, wherever they sit:
@@ -351,7 +358,7 @@ pub enum TargetScope {
 /// or git's own configuration -- so a write there is not "reversible" in the
 /// sense the rest of a root is: by the time anybody reverses it, it has run.
 /// Upstream sends these to its classifier; xfx's auto has no reviewer to send
-/// them to, so it refuses them and leaves the decision to `ask`.
+/// them to, so it asks the person, and refuses them with nobody to ask.
 ///
 /// The additions, and what each one runs:
 ///
@@ -562,6 +569,12 @@ pub fn scalar_token(character: char) -> String {
     format!("\\u{{{:04X}}}", character as u32)
 }
 
+/// A byte that is not UTF-8, spelled as upstream's diff spells it
+/// (`dupeValidUtf8`, `src/core/shared/text_utils.zig:611` at v0.0.21).
+fn byte_token(byte: u8) -> String {
+    format!("\\x{byte:02x}")
+}
+
 /// What one character of foreign text becomes when a prompt quotes it.
 ///
 /// One answer for both bounded renderings, so the band's summary and the
@@ -575,6 +588,8 @@ enum Escaped {
     /// A control character with no name, written as its **code point**
     /// ([`scalar_token`]).
     Scalar(char),
+    /// A byte that is no part of a character, as `\xNN`.
+    Byte(u8),
     /// Everything else: the character itself.
     Char(char),
 }
@@ -641,6 +656,7 @@ impl Escaped {
         match self {
             Self::Token(token) => token.len(),
             Self::Scalar(character) => scalar_token(*character).len(),
+            Self::Byte(byte) => byte_token(*byte).len(),
             Self::Char(character) => character.len_utf8(),
         }
     }
@@ -649,6 +665,7 @@ impl Escaped {
         match self {
             Self::Token(token) => out.push_str(token),
             Self::Scalar(character) => out.push_str(&scalar_token(*character)),
+            Self::Byte(byte) => out.push_str(&byte_token(*byte)),
             Self::Char(character) => out.push(*character),
         }
     }
@@ -734,13 +751,21 @@ pub fn bounded_excerpt(text: &str) -> String {
 /// 3. The mark is paid for **inside** the bound rather than appended after it,
 ///    which is why the room for it is remembered as the loop goes: only the loop
 ///    knows where the boundaries were.
-pub fn bounded_diff_side(text: &str) -> String {
+///
+/// Text or a file's own bytes ([`byte_token`]).
+pub fn bounded_diff_side(text: &(impl AsRef<[u8]> + ?Sized)) -> String {
     let mut out = String::new();
     // The longest prefix, at a token boundary, that still leaves room for the
     // mark.
     let mut with_room_to_mark = 0usize;
-    for character in text.chars() {
-        let escaped = Escaped::of(character, Breaks::Kept);
+    let escaped = text.as_ref().utf8_chunks().flat_map(|chunk| {
+        let text = chunk
+            .valid()
+            .chars()
+            .map(|character| Escaped::of(character, Breaks::Kept));
+        text.chain(chunk.invalid().iter().copied().map(Escaped::Byte))
+    });
+    for escaped in escaped {
         if out.len() + escaped.len() > MAX_APPROVAL_DIFF_SIDE_BYTES {
             out.truncate(with_room_to_mark);
             out.push(CLIPPED);
@@ -835,9 +860,10 @@ impl ApprovalDiff {
     /// at the start and at the end, which is exactly the change for an edit --
     /// it replaces the one place its `old_string` matched -- and the smallest
     /// span holding every change for a write.
-    pub fn around_change(before: &str, after: &str) -> Self {
-        let old: Vec<&str> = before.split_inclusive('\n').collect();
-        let new: Vec<&str> = after.split_inclusive('\n').collect();
+    pub fn around_change<Text: AsRef<[u8]> + ?Sized>(before: &Text, after: &Text) -> Self {
+        let lines = |byte: &u8| *byte == b'\n';
+        let old: Vec<&[u8]> = before.as_ref().split_inclusive(lines).collect();
+        let new: Vec<&[u8]> = after.as_ref().split_inclusive(lines).collect();
         let prefix = old
             .iter()
             .zip(&new)
@@ -902,6 +928,10 @@ pub struct MutationPlan {
     /// ([`super::links`]). Set by the executor, which knows them; not part of
     /// the fingerprint, as it is a reading of the same target, for policy.
     link_check: Option<super::LinkCheck>,
+    /// Why the change is the person's to allow in every mode, when the target
+    /// is, or leads to, one of xfx's control files ([`super::links::ControlFiles`]).
+    /// Set by the executor, which looked; for policy, like the fields above.
+    control_file: Option<String>,
     fingerprint: ContentHash,
 }
 
@@ -926,6 +956,7 @@ impl MutationPlan {
         hasher.update([match scope {
             TargetScope::PrimaryWorkspace => 1u8,
             TargetScope::AdditionalRoot => 2,
+            TargetScope::Outside => 3,
         }]);
         preimage.absorb(&mut hasher);
         hasher.update((after.len() as u64).to_le_bytes());
@@ -943,15 +974,24 @@ impl MutationPlan {
             rule_targets: None,
             state_binding: None,
             link_check: None,
+            control_file: None,
             fingerprint,
         }
     }
 
     /// The same plan, checked for protected links below `bases`
-    /// ([`Self::sensitive_auto_write_target`]).
+    /// ([`Self::sensitive_auto_write_target`]), and for being one of xfx's
+    /// own control files ([`Self::control_file`]).
     pub fn with_link_check(mut self, check: super::LinkCheck) -> Self {
+        self.control_file = super::links::ControlFiles::of(&check).holding(&self.target);
         self.link_check = Some(check);
         self
+    }
+
+    /// Why only the person may allow this change, in every mode, as a clause:
+    /// the target holds xfx's permissions, approvals or MCP servers.
+    pub fn control_file(&self) -> Option<&str> {
+        self.control_file.as_deref()
     }
 
     /// The same plan, bound to `binding` for a saved-session rule's key
@@ -1744,6 +1784,7 @@ mod tests {
                 identity,
                 hash: ContentHash::of(b"one"),
                 complete_view: false,
+                unshown: false,
             },
         );
         tracker.record(
@@ -1752,6 +1793,7 @@ mod tests {
                 identity,
                 hash: ContentHash::of(b"two"),
                 complete_view: true,
+                unshown: false,
             },
         );
         assert_eq!(tracker.len(), 1);

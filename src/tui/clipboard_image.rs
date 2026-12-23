@@ -14,7 +14,7 @@
 
 use std::sync::mpsc::{self, Receiver, Sender};
 
-use crate::clipboard::{Clipboard, ImageReadError};
+use crate::clipboard::{Clipboard, ImageReadError, Stop};
 use crate::image::MediaType;
 
 /// The name each read's thread is given, for a debugger or a panic message.
@@ -30,6 +30,15 @@ pub(crate) struct ClipboardReads {
     /// Cloned into each read's thread, which sends one answer and ends.
     done: Sender<Read>,
     answers: Receiver<Read>,
+    /// How each read is given up, for the session's end: the thread that would
+    /// kill a tool at its deadline goes with the process.
+    stops: std::cell::RefCell<Vec<Stop>>,
+}
+
+impl Drop for ClipboardReads {
+    fn drop(&mut self) {
+        self.stops.get_mut().iter().for_each(Stop::stop);
+    }
 }
 
 impl ClipboardReads {
@@ -39,6 +48,7 @@ impl ClipboardReads {
             clipboard,
             done,
             answers,
+            stops: Default::default(),
         }
     }
 
@@ -49,9 +59,11 @@ impl ClipboardReads {
     pub(crate) fn start(&self) -> bool {
         let clipboard = self.clipboard.clone();
         let done = self.done.clone();
+        let stop = Stop::default();
+        self.stops.borrow_mut().push(stop.clone());
         super::signals::spawn_unsignalled(THREAD_NAME, move || {
             // Nobody left to tell is a session that has ended.
-            let _ = done.send(clipboard.read_image());
+            let _ = done.send(clipboard.read_image_until(&stop));
         })
         .is_ok()
     }
@@ -271,6 +283,33 @@ mod tests {
             Ok((MediaType::Png, crate::image::fixture::SHOT_PNG.to_vec()))
         );
         assert_eq!(reads.finished(), None, "one read answered twice");
+    }
+
+    #[test]
+    fn a_read_still_out_when_the_session_ends_leaves_no_tool_behind() {
+        let tool = FakeTool::running("echo $$ > \"${0%/*}/hung\"\nexec sleep 30");
+        tool.hang();
+        let reads = ClipboardReads::new(tool.clipboard());
+        assert!(reads.start());
+        let patience = std::time::Instant::now() + crate::process::START_PATIENCE;
+        let pid = loop {
+            if let Some(pid) = tool.hung() {
+                break pid;
+            }
+            assert!(
+                std::time::Instant::now() < patience,
+                "the tool never started"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        drop(reads);
+        while FakeTool::alive(pid) {
+            assert!(
+                std::time::Instant::now() < patience,
+                "the tool was left running"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 
     #[test]

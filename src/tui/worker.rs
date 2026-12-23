@@ -343,6 +343,9 @@ pub(crate) struct StatusBoard(Arc<Mutex<Board>>);
 
 /// What one publication holds.
 struct Board {
+    /// The commands of the conversation a turn last ran in: live, so what runs
+    /// is asked for and not published.
+    commands: std::sync::Weak<crate::tools::commands::Commands>,
     goal: Option<crate::goal::Goal>,
     status: StatusSnapshot,
     trace: TraceFacts,
@@ -364,6 +367,7 @@ pub(crate) struct TraceFacts {
 impl StatusBoard {
     fn new(snapshot: StatusSnapshot) -> Self {
         Self(Arc::new(Mutex::new(Board {
+            commands: std::sync::Weak::new(),
             goal: None,
             status: snapshot,
             trace: TraceFacts::default(),
@@ -384,11 +388,10 @@ impl StatusBoard {
         trace: TraceFacts,
         goal: Option<crate::goal::Goal>,
     ) {
-        *self.lock() = Board {
-            goal,
-            status: snapshot,
-            trace,
-        };
+        let mut board = self.lock();
+        board.goal = goal;
+        board.status = snapshot;
+        board.trace = trace;
     }
 
     /// The snapshot the runtime last published.
@@ -577,6 +580,12 @@ impl WorkHandle {
     /// ([`StatusBoard`]). Never waits for the runtime.
     pub(crate) fn goal(&self) -> Option<crate::goal::Goal> {
         self.status.lock().goal.clone()
+    }
+
+    /// The commands that go on after the call that started them.
+    pub(crate) fn running_commands(&self) -> Vec<crate::tools::commands::Live> {
+        let commands = self.status.lock().commands.upgrade();
+        commands.map(|commands| commands.live()).unwrap_or_default()
     }
 
     pub(crate) fn status(&self) -> StatusSnapshot {
@@ -2419,6 +2428,18 @@ impl Runtime {
         }
     }
 
+    /// Says which commands the turn that just ended leaves running, each once.
+    async fn say_commands_left(&self, events: &Sender<UiEvent>) {
+        let Some(open) = &self.conversation else {
+            return;
+        };
+        let left = open.tools.commands().left_running();
+        if let Some(said) = super::running_commands::left_behind(&left) {
+            let notice = UiEvent::Notice(Notice::neutral("still running", said));
+            bridge::send_terminal(events, notice).await;
+        }
+    }
+
     /// Says, once, that the session just opened has an unfinished goal.
     async fn say_goal_unfinished(&self, events: &Sender<UiEvent>) {
         let state = self.conversation.as_ref().map(|open| open.recorder.state());
@@ -2446,6 +2467,7 @@ impl Runtime {
             .scope(&self.config.workspace_root)
             .map_err(|err| err.to_string())?;
         if let Some(conversation) = self.conversation.as_mut() {
+            self.board.lock().commands = Arc::downgrade(conversation.tools.commands());
             conversation.tools.set_scope(scope);
             // Every conversation of this session calls its MCP servers,
             // however it was opened -- a first prompt, a `/rename`, a resume.
@@ -4232,6 +4254,7 @@ async fn run_turn(
             if carried {
                 state.say_goal_stopped(events).await;
             }
+            state.say_commands_left(events).await;
             ended
         }
         Err(payload) => {
@@ -6461,6 +6484,9 @@ async fn one_turn(
         panic!("a turn panicked");
     }
 
+    // The servers this turn has are the ones the files name now: a change made
+    // outside the session comes in here, between turns.
+    state.mcp.refresh();
     if let Err(message) = state.ready(&turn.mirror) {
         return not_sent(events, turn, message).await;
     }
@@ -12581,6 +12607,7 @@ mod tests {
                             target: "notes.txt".into(),
                             summary: "replace `alpha` with `beta` in notes.txt".into(),
                             always_scope: "allow every future edit_file to `notes.txt`".into(),
+                            why: None,
                             diff: None,
                             subject: crate::permission::ApprovalSubject::Path("notes.txt".into()),
                         })

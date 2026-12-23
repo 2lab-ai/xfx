@@ -122,6 +122,10 @@ const FILE_SCRIPT: &str = r#"function run(argv) {
 /// failure (`copy_file_to_clipboard`'s five seconds, `native.zig:201-205`).
 const FILE_DEADLINE: Duration = Duration::from_secs(5);
 
+/// How long the tool may take to write the clipboard's image
+/// (`default_timeout`, `src/core/images/clipboard_read.zig:39` at v0.0.21).
+const IMAGE_DEADLINE: Duration = Duration::from_secs(5);
+
 /// The system clipboard, reached through the tool on `PATH`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Clipboard {
@@ -132,8 +136,9 @@ pub struct Clipboard {
     /// fake `pbcopy` first without touching the environment every other test
     /// in the process is reading.
     search: Option<OsString>,
-    /// How long [`Self::copy_file`] waits, when it is not [`FILE_DEADLINE`]:
-    /// a test of the deadline should not cost five seconds.
+    /// How long [`Self::copy_file`] and [`Self::read_image`] wait, when it is
+    /// not [`FILE_DEADLINE`] or [`IMAGE_DEADLINE`]: a test of the deadline
+    /// should not cost five seconds.
     deadline: Option<Duration>,
 }
 
@@ -151,8 +156,8 @@ impl Clipboard {
         }
     }
 
-    /// The same clipboard, giving a file copy `deadline` rather than five
-    /// seconds.
+    /// The same clipboard, giving a file copy or an image `deadline` rather
+    /// than five seconds.
     #[cfg(test)]
     pub(crate) fn waiting(mut self, deadline: Duration) -> Self {
         self.deadline = Some(deadline);
@@ -311,7 +316,7 @@ impl Stop {
         if let Some(child) = self.lock().as_mut() {
             // Not reaped yet -- only `settle` reaps, under this lock -- so the
             // id is still this tool's.
-            let _ = child.kill();
+            end(child);
         }
     }
 
@@ -325,7 +330,7 @@ impl Stop {
     fn hold(&self, mut child: Child) -> bool {
         let mut slot = self.lock();
         if self.stopped() {
-            let _ = child.kill();
+            end(&mut child);
             let _ = child.wait();
             return false;
         }
@@ -345,7 +350,7 @@ impl Stop {
             // Given up, past its deadline, or a wait that failed: either way
             // the tool is not answering, and it is not left running.
             _ => {
-                let _ = child.kill();
+                end(child);
                 let _ = child.wait();
                 Some(false)
             }
@@ -361,11 +366,30 @@ impl Stop {
     }
 }
 
+/// Starts the tool that reads an image at the head of a process group of its
+/// own, for [`end`].
+fn start(command: &mut Command) -> std::io::Result<Child> {
+    use std::os::unix::process::CommandExt;
+    crate::process::spawn(command.process_group(0))
+}
+
+/// Kills a tool nobody has reaped, and with one of [`start`]'s whatever it
+/// started: what is on the path can be a script around the tool, and the tool
+/// itself would then go on, and go on writing.
+fn end(tool: &mut Child) {
+    if let Some(group) = rustix::process::Pid::from_raw(tool.id() as i32) {
+        let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+    }
+    let _ = tool.kill();
+}
+
 /// Why the clipboard gave no image.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImageReadError {
     /// It holds none: the tool said so by its exit status.
     NoImage,
+    /// The tool did not exit in time and was killed.
+    TimedOut,
     /// This system has no way to read one that xfx knows of. Upstream says
     /// nothing at all here (`image_commands.zig:91`).
     Unsupported,
@@ -415,22 +439,29 @@ fn applescript_string(path: &std::path::Path) -> Option<String> {
 impl Clipboard {
     /// The image on the clipboard, as its format and bytes.
     ///
-    /// **Blocks until the tool exits**, as [`Self::copy`] does, so the TUI
-    /// never calls it on its UI thread (`crate::tui`'s `clipboard_image`).
+    /// **Blocks until the tool exits**, as [`Self::copy`] does, or
+    /// [`IMAGE_DEADLINE`] passes, so the TUI never calls it on its UI thread
+    /// (`crate::tui`'s `clipboard_image`).
     ///
     /// On macOS, upstream's way: `osascript` found on the path writes the
-    /// clipboard as PNG into a directory of this read's own under the real
-    /// `/tmp`, owner-only, and removed again before this returns; an exit status other than 0 is a
-    /// clipboard with no image. On Linux, the copy tool's other half: `xclip
-    /// -selection clipboard -t image/png -o`, its standard output read up to the
-    /// ceiling -- where upstream has nothing (`error.Unsupported`), and a
-    /// command that answered nothing at all would be one that did not work.
-    /// Elsewhere, [`ImageReadError::Unsupported`].
+    /// clipboard as PNG. On Linux, the copy tool's other half: `xclip
+    /// -selection clipboard -t image/png -o`, its standard output the file --
+    /// where upstream has nothing (`error.Unsupported`), and a command that
+    /// answered nothing at all would be one that did not work. Elsewhere,
+    /// [`ImageReadError::Unsupported`].
     pub fn read_image(&self) -> Result<(crate::image::MediaType, Vec<u8>), ImageReadError> {
+        self.read_image_until(&Stop::default())
+    }
+
+    /// [`Self::read_image`], given up -- the tool killed -- once `stop` is.
+    pub fn read_image_until(
+        &self,
+        stop: &Stop,
+    ) -> Result<(crate::image::MediaType, Vec<u8>), ImageReadError> {
         if cfg!(target_os = "macos") {
-            self.read_image_with_osascript()
+            self.read_image_through(Self::osascript, stop)
         } else if cfg!(target_os = "linux") {
-            self.read_image_with_xclip()
+            self.read_image_through(Self::xclip, stop)
         } else {
             Err(ImageReadError::Unsupported)
         }
@@ -448,66 +479,84 @@ impl Clipboard {
         command
     }
 
-    fn read_image_with_osascript(
+    fn osascript(&self, path: &Path) -> std::io::Result<Command> {
+        let script = clipboard_script(path).ok_or(std::io::ErrorKind::InvalidInput)?;
+        let mut command = self.command("osascript");
+        command.arg("-e").arg(script);
+        Ok(command)
+    }
+
+    fn xclip(&self, path: &Path) -> std::io::Result<Command> {
+        let mut command = self.command("xclip");
+        command
+            .args(["-selection", "clipboard", "-t", "image/png", "-o"])
+            .stdout(std::fs::File::create_new(path)?);
+        Ok(command)
+    }
+
+    /// Runs the `tool` that writes the clipboard's image to the file it is
+    /// given, and reads that file. An exit status other than 0 is a clipboard
+    /// with no image.
+    ///
+    /// The file is in a directory of this read's own under the real `/tmp`,
+    /// owner-only, and removed again before this returns.
+    fn read_image_through(
         &self,
+        tool: fn(&Self, &Path) -> std::io::Result<Command>,
+        stop: &Stop,
     ) -> Result<(crate::image::MediaType, Vec<u8>), ImageReadError> {
+        let failed =
+            |err: std::io::Error| ImageReadError::Failed(crate::image::io_name(err.kind()));
         // Under upstream's root, the real `/tmp` (`createTempSnapshotDir`,
         // `image_attachments.zig:1990@481104fd`), and not `$TMPDIR`: a relative
         // one would put the read in the working tree, and what it names is
         // not xfx's to put in a script.
         let dir = snapshot_root()
             .and_then(|root| private_directory_in(&root, "xfx-clipboard"))
-            .map_err(|err| ImageReadError::Failed(crate::image::io_name(err.kind())))?;
+            .map_err(failed)?;
         let path = dir.join("clipboard.png");
-        let Some(script) = clipboard_script(&path) else {
-            let _ = std::fs::remove_dir_all(&dir);
-            return Err(ImageReadError::Failed(crate::image::io_name(
-                std::io::ErrorKind::InvalidInput,
-            )));
-        };
-        let mut command = self.command("osascript");
-        command.arg("-e").arg(script);
-        let outcome = crate::process::status(&mut command);
-        let read = match outcome {
-            Err(err) => Err(ImageReadError::Failed(crate::image::io_name(err.kind()))),
-            Ok(status) if !status.success() => Err(ImageReadError::NoImage),
-            Ok(_) => crate::image::read(&path).map_err(|err| ImageReadError::Failed(err.name())),
-        };
+        let read = tool(self, &path)
+            .and_then(|mut command| start(&mut command))
+            .map_err(failed)
+            .and_then(|child| self.image_written(child, &path, stop));
         // Gone whichever way it went: what the clipboard held is the session's
         // to keep, in its own copy, and not this directory's.
         let _ = std::fs::remove_dir_all(&dir);
         read
     }
 
-    fn read_image_with_xclip(&self) -> Result<(crate::image::MediaType, Vec<u8>), ImageReadError> {
-        use std::io::Read;
-        let mut command = self.command("xclip");
-        command
-            .args(["-selection", "clipboard", "-t", "image/png", "-o"])
-            .stdout(Stdio::piped());
-        let mut child = crate::process::spawn(&mut command)
-            .map_err(|err| ImageReadError::Failed(crate::image::io_name(err.kind())))?;
-        let mut bytes = Vec::new();
-        let read = child.stdout.take().map(|stdout| {
-            stdout
-                .take(crate::image::MAX_IMAGE_BYTES + 1)
-                .read_to_end(&mut bytes)
-        });
-        // Over the ceiling, the tool may still be writing: it is not waited
-        // on to finish what will not be read.
-        if bytes.len() as u64 > crate::image::MAX_IMAGE_BYTES {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(ImageReadError::Failed("ImageTooLarge"));
+    /// The image `child` wrote to `path`, once it has exited. One that is not
+    /// done in time, or has written more than an image may hold, is killed.
+    fn image_written(
+        &self,
+        child: Child,
+        path: &Path,
+        stop: &Stop,
+    ) -> Result<(crate::image::MediaType, Vec<u8>), ImageReadError> {
+        let too_large = || {
+            let written = std::fs::metadata(path).map_or(0, |file| file.len());
+            written > crate::image::MAX_IMAGE_BYTES
+        };
+        let until = Instant::now() + self.deadline.unwrap_or(IMAGE_DEADLINE);
+        let mut late = false;
+        let wrote = stop.hold(child)
+            && loop {
+                let ended = stop.settle(|| {
+                    late = Instant::now() >= until;
+                    late || too_large()
+                });
+                match ended {
+                    Some(exited) => break exited,
+                    None => std::thread::sleep(Duration::from_millis(10)),
+                }
+            };
+        if wrote || too_large() {
+            crate::image::read(path).map_err(|err| ImageReadError::Failed(err.name()))
+        } else if late {
+            Err(ImageReadError::TimedOut)
+        } else {
+            Err(ImageReadError::NoImage)
         }
-        let status = child.wait();
-        if !status.is_ok_and(|status| status.success()) || !matches!(read, Some(Ok(_))) {
-            return Err(ImageReadError::NoImage);
-        }
-        let media_type = crate::image::MediaType::sniff(&bytes).ok_or(ImageReadError::Failed(
-            crate::image::AttachError::Unsupported.name(),
-        ))?;
-        Ok((media_type, bytes))
     }
 }
 
@@ -859,6 +908,51 @@ mod tests {
             );
         }
 
+        #[test]
+        fn a_tool_that_never_gives_the_image_is_killed_at_the_deadline_or_when_given_up() {
+            // Both systems' tools, on whichever this runs: a clipboard whose
+            // owner does not answer leaves either waiting for ever.
+            use super::super::{Clipboard, ImageReadError, Stop};
+            let tool = FakeTool::running("echo $$ > \"${0%/*}/hung\"\nexec sleep 30");
+            tool.hang();
+            for with in [Clipboard::osascript as fn(&_, &_) -> _, Clipboard::xclip] {
+                let clipboard = tool.clipboard();
+                let soon = clipboard
+                    .clone()
+                    .waiting(std::time::Duration::from_millis(50));
+                let read = soon.read_image_through(with, &Stop::default());
+                assert_eq!(read, Err(ImageReadError::TimedOut));
+
+                let _ = std::fs::remove_file(tool.path("hung"));
+                let stop = Stop::default();
+                let reading = std::thread::spawn({
+                    let stop = stop.clone();
+                    move || clipboard.read_image_through(with, &stop)
+                });
+                until(|| tool.hung().is_some());
+                let pid = tool.hung().expect("the tool said who it is");
+                stop.stop();
+                assert!(reading.join().expect("the read's thread").is_err());
+                assert!(!FakeTool::alive(pid), "the tool was left running");
+            }
+        }
+
+        #[test]
+        fn a_tool_that_writes_more_than_an_image_holds_is_not_waited_for() {
+            // A script around the tool, which must not outlive it either: it
+            // writes for as long as it lives.
+            let tool = FakeTool::running("cat /dev/zero &\necho $! > \"${0%/*}/hung\"\nwait");
+            let read = tool
+                .clipboard()
+                .read_image_through(super::super::Clipboard::xclip, &Default::default());
+            assert_eq!(
+                read,
+                Err(super::super::ImageReadError::Failed("ImageTooLarge"))
+            );
+            let pid = tool.hung().expect("the tool said who it is");
+            until(|| !FakeTool::alive(pid));
+        }
+
         /// The capture harness's shim: `osascript` that exits 0 and writes
         /// nothing. Upstream then fails to load the file it was promised, and
         /// says so by that name (`fx-paste-40x120-paste.ansi`).
@@ -872,7 +966,8 @@ mod tests {
             std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755))
                 .expect("executable");
             let clipboard =
-                super::super::Clipboard::searching(format!("{}:/bin", dir.path().display()));
+                super::super::Clipboard::searching(format!("{}:/bin", dir.path().display()))
+                    .waiting(std::time::Duration::from_secs(60));
             assert_eq!(
                 clipboard.read_image(),
                 Err(super::super::ImageReadError::Failed("FileNotFound"))
@@ -1480,7 +1575,7 @@ pub(crate) mod fake {
                 .is_some_and(|pid| rustix::process::test_kill_process(pid).is_ok())
         }
 
-        fn path(&self, name: &str) -> PathBuf {
+        pub(crate) fn path(&self, name: &str) -> PathBuf {
             self.dir.path().join(name)
         }
     }

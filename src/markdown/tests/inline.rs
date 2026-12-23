@@ -496,3 +496,70 @@ fn headings_use_level_specific_ansi_styles() {
         assert!(!contains(&out, "\x1b[1;4m"));
     }
 }
+
+/// The body cell of a table of one column that holds `cell`.
+fn rendered_cell(cell: &str) -> String {
+    let source = format!("| h |\n|---|\n| {cell} |\n");
+    let mut table = parse_table_payload(&source, &Styles::default(), &mut 1);
+    table.rows[1].cells.remove(0)
+}
+
+/// fx v0.0.21 (`inline_render.zig:2288-2326@1790ba8e6`).
+#[test]
+fn a_table_cell_starts_a_line_at_each_form_of_br_and_keeps_the_rest_literal() {
+    for (cell, expected) in [
+        ("a<br>b", "a\nb"),
+        ("a<br/>b", "a\nb"),
+        ("a<br />b", "a\nb"),
+        ("a<BR>b", "a\nb"),
+        ("a<Br \t/>b", "a\nb"),
+        ("a<br><br>b", "a\n\nb"),
+        ("a\\<br>b", "a<br>b"),
+        ("a<br class=\"x\">b", "a<br class=\"x\">b"),
+        ("a<br/ >b", "a<br/ >b"),
+        ("a</br>b", "a</br>b"),
+        ("a<b>b", "a<b>b"),
+        ("a<bra>b", "a<bra>b"),
+        ("a &lt;br&gt; b", "a <br> b"),
+        ("a<br", "a<br"),
+        ("a<", "a<"),
+        ("**a<br>b**", "\x1b[1ma\x1b[22m\n\x1b[1mb\x1b[22m"),
+        (
+            "***a<br>b***",
+            "\x1b[3m\x1b[1ma\x1b[22m\x1b[23m\n\x1b[1m\x1b[3mb\x1b[22m\x1b[23m",
+        ),
+        ("`a<br>b`", "\x1b[38;5;255ma<br>b\x1b[39m"),
+    ] {
+        assert_eq!(rendered_cell(cell), expected, "{cell}");
+    }
+    // A link stays on one line, so a tag in its label is text.
+    let link = rendered_cell("[a<br>b](https://example.com)");
+    assert!(link.contains("a<br>b"), "{link:?}");
+    assert!(!link.contains('\n'), "{link:?}");
+}
+
+#[test]
+fn a_br_outside_a_table_stays_literal() {
+    let mut processor = MarkdownProcessor::new();
+    let mut out = Vec::new();
+    processor.push("a<br>b\n- c<br>d\n", &mut out);
+    assert_eq!(text(&out), "a<br>b\n\x1b[2m\u{2022} \x1b[22mc<br>d\n");
+}
+
+/// The presenter's own table gives a row the lines of its tallest cell.
+#[test]
+fn an_inline_table_row_is_as_tall_as_its_tallest_cell() {
+    let mut processor = MarkdownProcessor::new();
+    let mut out = Vec::new();
+    processor.push("| k | v |\n|---|--:|\n| a<br>bc | 1 |\nend\n", &mut out);
+    assert_eq!(
+        text(&out),
+        concat!(
+            "\x1b[1mk\x1b[22m  \u{2502} \x1b[1mv\x1b[22m\n",
+            "\u{2500}\u{2500}\u{2500}\u{253c}\u{2500}\u{2500}\n",
+            "a  \u{2502} 1\n",
+            "bc \u{2502}  \n",
+            "end\n",
+        )
+    );
+}

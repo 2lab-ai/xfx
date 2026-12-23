@@ -784,6 +784,7 @@ impl UiEvent {
                     },
                     // Where the window sits is two numbers this crate counted,
                     // so it crosses as it was.
+                    why: asked.request.why.map(inert_owned),
                     diff: asked.request.diff.map(|diff| ApprovalDiff {
                         before: inert_owned(diff.before),
                         after: inert_owned(diff.after),
@@ -1951,6 +1952,19 @@ impl EventSink for UiEventSink {
         Ok(())
     }
 
+    /// Upstream's operational text, a line of the answer's block.
+    fn remark(&mut self, sentence: &str) {
+        let _ = self.send(UiEvent::Operational(format!("{sentence}\n")));
+    }
+
+    /// The two answers are one run of deltas here, with nothing drawn between
+    /// them, so their paragraphs are parted by one of its own.
+    fn answer_follows(&mut self) -> io::Result<()> {
+        self.emit(&Event::AssistantDelta {
+            text: crate::goal::BETWEEN_ANSWERS.to_string(),
+        })
+    }
+
     /// The row that counts down to the next try, told as the event it is drawn
     /// from, and the full transcript's record of the failure behind it.
     ///
@@ -2604,6 +2618,7 @@ mod tests {
                     // policy has to hold for a payload built by a caller that
                     // did not escape it -- the permission boundary's own
                     // bounding is the first seam, and this is the second.
+                    why: Some("`\x1b[2Ja` leads".into()),
                     diff: Some(ApprovalDiff {
                         before: "\x1b[2Jold".into(),
                         after: "\x1b]0;new\x07".into(),
@@ -2672,6 +2687,7 @@ mod tests {
                     // A command's grant quotes the command, so it is spelled
                     // as the command is.
                     always_scope: "\\x1b[2Jsrc".into(),
+                    why: Some("` [2Ja` leads".into()),
                     diff: Some(ApprovalDiff {
                         before: " [2Jold".into(),
                         after: " ]0;new ".into(),
@@ -2868,6 +2884,7 @@ mod tests {
                     target: "t".into(),
                     summary: "s".into(),
                     always_scope: "allow `a\x1b[2Jb\r`".into(),
+                    why: None,
                     diff: None,
                     subject,
                 },
