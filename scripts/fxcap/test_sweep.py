@@ -327,6 +327,9 @@ class Normalize(unittest.TestCase):
             ("  Dec 9 13:04:47 · model-a via host · 2m 44s · recovered on try 2 · no gen ID returned",
              "  Jan 12 03:05:56 · model-a via host · 1h 3m · recovered on try 2 · no gen ID returned"),
             ("• Compacting 23% (53s)", "  Compacting 23% (5s)"),
+            ("  13:04:47 · model-a · 5.1 s · cancelled", "  03:05:56 · model-a · 4.9 s · cancelled"),
+            ("  13:04:47 · Connection lost · retrying (try 2)", "  03:05:56 · Connection lost · retrying (try 2)"),
+            ("  13:04:47 · version: 0.0.21", "  03:05:56 · version: 1.0.0 (release)"),
         ):
             with self.subTest(fx=fx):
                 self.assertEqual(compare(fx, xfx, self.led), [])
@@ -352,6 +355,10 @@ class Normalize(unittest.TestCase):
             ("  33:04:47 · session: provider: gateway", "  16:12:04 · session: provider: gateway"),
             ("  Dec 32 13:04:47", "  Jan 12 03:05:56"),
             ("  13:04:47 · a · 1.0 s · a line", "  13:04:47 · a · 2.0 s · a line"),
+            ("  13:04:47 · a · 1.0 s · cancelled", "  13:04:47 · b · 1.0 s · cancelled"),
+            ("  13:04:47 · a · 1.0 s · cancelled the rest", "  13:04:47 · a · 2.0 s · cancelled the rest"),
+            ("  13:04:47 · Connection lost · retrying (try 2)", "  13:04:47 · Offline · retrying (try 2)"),
+            ("  13:04:47 · version: next", "  03:05:56 · version: next"),
             ("• Compacting 23% (5s)", "• Compacting 24% (5s)"),
         ):
             with self.subTest(fx=fx):
@@ -666,7 +673,6 @@ class Ledger(unittest.TestCase):
             ("retry-resend", "cut", "⚠ Connection lost · retrying in <s> (try 2)", "V1-RETRY"),
             ("not-sent", "asked", "! Not sent: invalid e2e gateway url", "V1-RETRY"),
             ("p5-panels-sweep-a", "provider", "            google", "left out of 1.0 (.prd/09-v1-scope.md): sign-in"),
-            ("interrupt-recovered", "rec-transcript", "  XXXXXXXX · model-a · <ms> · in 1,200 · out 40 · recovered on try 2 · no gen ID returned", "V1-RETRY"),
             ("settings-toggle", "usage", "✗ usage: /settings", "V1-SLASH"),
             ("p5-mcp-verbs", "list", "  fixture  ~/.xfx/mcp.json  stdio      connecting",
              "decided for 1.0 (docs/parity.md, MCP client runtime): servers start at launch"),
@@ -680,10 +686,10 @@ class Ledger(unittest.TestCase):
             ("rename-generate", "generated", '» session: renamed to "Fix the renderer loop"', "V1-FORK"),
             ("draft-relaunch", "resumed", "┃ unsent words, kept", "V1-DRAFT"),
             ("statusline-turn", "all-on", "» statusline: saved to global settings (scope=global)", "V1-SLASH"),
-            ("toolrows", "ctrlo", "● Couldn't edit b.txt: old_string not found in file. Re-read the file", "V1-CALLS"),
+            ("toolrows", "ctrlo", "● Couldn't edit b.txt: old_string not found in file. Re-read the file",
+             "decided for 1.0 (docs/parity.md, the full transcript): the line says the row's few words and the whole answer stands under it"),
             ("image", "images-empty", "auto · model-a                 no pending images",
              "unowned (V1-NOTICE moved the changed settings; these answers are left)"),
-            ("fulltranscript", "open", "  XXXXXXXX · model-a · <ms> · in 1,200 · out 40", "V1-CALLS"),
         ):
             with self.subTest(name=name, label=label, text=text):
                 hits = ledgermod.covering(causes, name, label, 5, "fx", text)
@@ -722,6 +728,27 @@ class Ledger(unittest.TestCase):
         for side in ("fx", "xfx"):
             with self.subTest(side=side):
                 self.assertEqual(ledgermod.covering(causes, "streaming", "mid", 5, side, "  MARKER-HEAD word0"), [])
+
+    def test_no_cause_excuses_a_line_of_the_transcript_page(self):
+        """V1-CALLS built these, so a page they differ on is a defect again."""
+        causes = ledgermod.live_causes(ledgermod.load(LEDGER, REPO))
+        for name, label, text in (
+            ("fulltranscript", "full", "  XXXXXXXX · model-a · <ms> · in 1,200 · out 40"),
+            ("fulltranscript", "full", "  <date> XXXXXXXX"),
+            ("fulltranscript", "full", "    XXXXXXXX"),
+            ("fulltranscript", "full", "  Turn · XXXXXXXX · <wall> (↑3 ↓200)"),
+            ("fulltranscript", "full", "  esc close · pgup/pgdn scroll"),
+            ("fulltranscript", "full-pgup", "    skills: still loading"),
+            ("fulltranscript", "full-pgup", "  XXXXXXXX · session: provider: gateway · model: fake/model-a · effort: auto"),
+            ("resume-tools", "ctrl-o-up1", "⊘ Denied c.txt"),
+            ("resume-tools", "ctrl-o", "▪ Cancelled sleep 4"),
+            ("fulltranscript-notice", "full", "  Error · XXXXXXXX · command: Unknown command. Try /help."),
+            ("p5-transcript-cancel", "full", "  XXXXXXXX · model-a · <ms> · cancelled"),
+            ("p5-input-question21", "asked", "● Asked"),
+        ):
+            for side in ("fx", "xfx"):
+                with self.subTest(name=name, label=label, text=text, side=side):
+                    self.assertEqual(ledgermod.covering(causes, name, label, 20, side, text), [])
 
     def test_the_repos_ledger_loads_and_every_source_it_cites_exists(self):
         led = ledgermod.load(LEDGER, REPO)

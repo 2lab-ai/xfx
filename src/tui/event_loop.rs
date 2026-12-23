@@ -16603,9 +16603,8 @@ mod tests {
         assert!(written.starts_with(ENTERS_ALTERNATE), "{written:?}");
         assert!(band.on_alternate(), "the loop forgot which plane it is on");
         for needle in [
-            super::super::full_transcript::FOOTER,
+            super::super::full_transcript::KEYS,
             "boom-from-the-command",
-            " UTC \u{b7} Tool",
             "fn",
         ] {
             assert!(

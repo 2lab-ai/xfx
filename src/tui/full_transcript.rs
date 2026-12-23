@@ -1,27 +1,31 @@
 //! The full transcript: the screen `C-o` opens over the conversation
-//! (`vercel-labs/fx@c1db9191 src/ui/full_transcript_screen.zig`; its keys,
-//! `src/core/app/input_full_transcript_runtime.zig:147-198`).
+//! (`src/ui/full_transcript_screen.zig`, its lines' words
+//! `src/core/output/full_transcript_metadata.zig`, its keys
+//! `src/core/app/input_full_transcript_runtime.zig`, `vercel-labs/fx`
+//! v0.0.21).
 //!
 //! The inline transcript is the conversation as it is read; this is the same
-//! conversation as it was **recorded**: every entry under a dim timestamp
-//! header in the local time zone (`full_transcript_metadata.zig:28-38@481104fd`,
-//! [`stamp`]), and under each tool call what
-//! it was called with and what it returned -- a command's output, a file's
-//! lines, the change it was asked to make -- which the inline group never shows
-//! (`tool_group_projection.zig:1150-1158`; upstream's e2e
-//! `tui-command-permissions.test.ts:1118`, "keeps command output exclusive to
-//! Ctrl-O").
+//! conversation as it was **recorded**: when each thing happened, a line for
+//! every request to a model with its time and tokens, and under each tool call
+//! what it was called with and what it returned -- a command's output, a file's
+//! lines, the change it made -- which the inline group never shows (upstream's
+//! e2e `tui-command-permissions.test.ts:1118`, "keeps command output exclusive
+//! to Ctrl-O").
 //!
 //! ```text
-//!   2026-10-06 23:43:50.639 KST · Tool
-//! ├ Exited 3 echo boom; echo err >&2; exit 3
-//! │ boom
-//! │ err
-//! │ exit code 3
+//! ┃ run the checks
+//!   Dec 23 14:05:52
 //!
-//! ┃ full detail · ctrl+o close · pgup/pgdn scroll · esc close
+//!   Reading first.
+//!   14:05:52 · model-a · 0.0 s · in 1,200 · out 40
 //!
-//! auto · model-a
+//! ● Exited 3 echo boom; echo err >&2; exit 3
+//!     14:05:52
+//!     boom
+//!     err
+//!     exit code 3
+//!
+//!   esc close · pgup/pgdn scroll
 //! ```
 //!
 //! # Where the record comes from
@@ -32,18 +36,17 @@
 //! completes it, a notice, a tool call's row, a question's resolution, the
 //! turn's summary -- so the entries are in
 //! the document's own order and say what the document says. What the document
-//! is never given -- a call's arguments and its whole result -- comes from the
-//! session's journal: [`Teed`] stands between the turn and the recorder on the
-//! runtime thread and hands each of those to the UI as a [`Detail`] as it is
-//! written down. The UI thread never waits on the runtime for any of it, and
-//! never reads the log back. A change's diff comes the same way
+//! is never given -- a call's arguments and its whole result, and the requests
+//! themselves -- comes from the session's journal: [`Teed`] stands between the
+//! turn and the recorder on the runtime thread and hands each of those to the
+//! UI as it is written down. The UI thread never waits on the runtime for any
+//! of it, and never reads the log back. A change's diff comes the same way
 //! (`TurnJournal::change_made`), for every change, reviewed or not.
 //!
-//! Upstream's full-detail records -- `» session:` for a fresh launch and
-//! `» network:` for each provider request a turn settles -- are shown here and
-//! never in the document, above every entry, as upstream's are
-//! ([`session_record`], [`Networked`]). A resumed session is recorded by the
-//! writes that replay it, its calls' details read off the log
+//! What only this screen says stands among them where it happened: the session
+//! a launch assembled ([`session_record`]), what a turn's skills left out, and
+//! each request to the model ([`FullTranscript::called`]). A resumed session is
+//! recorded by the writes that replay it, its calls' details read off the log
 //! ([`details_of`]) and its entries stamped with the log's times
 //! ([`FullTranscript::stamp_with`]).
 //!
@@ -52,48 +55,38 @@
 //! The terminal's alternate buffer, through the machinery the approval review
 //! uses (`super::frame`'s `enter_alternate`, `repaint_alternate`,
 //! `restore_primary`), so the primary document is exactly as it was when the
-//! screen closes. Rows above a footer of four: a blank row, `┃ full detail ·
-//! …`, a blank row and the hint row (`paint_plan.zig:993-1048`). It opens at
+//! screen closes. The record, a blank row and the keys. It opens at
 //! the tail and follows it while it is there. While it is not, it keeps the
 //! entry it shows, and how far into it, across a page that rebuilds or a
-//! width that changes ([`position`], v0.0.16's 026a8f4e and b1a53b01).
-//!
-//! A tool group's header and each call's row wrap under their tree rail
-//! rather than being cut at the screen's edge ([`tool_status`], v0.0.16's
-//! 427d481f).
+//! width that changes ([`position`]). It has every entry of the session at
+//! once, where upstream lays out a page of them at a time and reads the ones
+//! before a compaction back from the log: so nothing is skipped at a page's
+//! edge, and a compaction takes nothing off the screen.
 //!
 //! # What differs from upstream's screen, and why
 //!
-//! * A request that failed and goes again leaves a `! recovery:` record with
-//!   the failure in full ([`super::retry::record`]). Upstream's is a line of
-//!   the failed call's own (v0.0.21), which this screen does not have yet.
-//! * The `» session:` record has no `system prompt:` or `skills:` line
-//!   ([`session_record`]): `/status` says how large the instructions are, and
-//!   xfx has no skill catalog at launch.
-//! * A change made before a resume has no diff: the log keeps what the model
-//!   was told, and the diff is handed to the screen alone
-//!   (`TurnJournal::change_made`), where upstream persists its file
-//!   presentation (`writeCommittedFilePresentation`,
-//!   `app_session_runtime.zig:4978`).
+//! * A call the Gateway routed to another model than the one it was asked for
+//!   does not say so: xfx has no aliases.
+//! * A change made before the log kept changes has no diff.
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 use tokio::sync::mpsc::Sender;
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::TurnJournal;
-use crate::gateway::protocol::{Completion, CompletionRequest, FinishReason};
-use crate::gateway::{DeltaSink, Provider, ProviderError};
+use crate::gateway::protocol::Completion;
+use crate::gateway::ProviderError;
 use crate::markdown;
 use crate::permission::ApprovalDiff;
-use crate::session::{SessionEvent, TurnStep};
+use crate::session::event::system_now_ms;
+use crate::session::{CallEnd, ModelCall, SessionEvent, ToolEnding, TurnStep};
 use crate::tools::head_tail::HeadTail;
-use crate::tools::question::SavedAnswer;
+use crate::tools::question::{SavedAnswer, ASK_USER_QUESTION};
 use crate::tools::{Activity, LineChanges, Outcome, Registry, Shown};
 
 use super::approval_view::{Line as ReviewLine, Review};
@@ -102,26 +95,34 @@ use super::bridge::{self, UiEvent};
 use super::frame::clip;
 use super::input::Action;
 use super::notice::{Notice, Tone};
+use super::status_note::StatusNote;
 use super::theme::{DocumentRow, Mode, Palette};
 use super::toolgroup::ToolGroup;
 use super::transcript::{ellipsized, recoloured, Gutter, Landed, Role, Transcript};
 use super::wrap;
 
+pub(crate) mod call;
 mod position;
 mod tool_status;
 
-use position::{ItemRow, Reading, RECORD};
+use position::{ItemRow, Reading};
 
-/// The footer's one line of text (`paint_plan.zig:1003`).
-pub(crate) const FOOTER: &str =
-    "full detail \u{b7} ctrl+o close \u{b7} pgup/pgdn scroll \u{b7} esc close";
+/// The keys, on the screen's last row (`composeTranscriptViewerFooterFrame`,
+/// `paint_plan.zig`).
+pub(crate) const KEYS: &str = "esc close \u{b7} pgup/pgdn scroll";
 
-/// The welcome line's id on a page ([`FullTranscript::measure`]): after the
-/// records' [`RECORD`] and before every entry's.
-const WELCOME: usize = 1;
+/// The rows under the record: a blank one and the keys
+/// (`transcript_viewer_gap_rows`, `transcript_viewer_rows`,
+/// `footer_layout.zig`).
+const FOOTER_ROWS: usize = 2;
 
-/// The document's first entry's id on a page.
-const FIRST_ENTRY: usize = 2;
+/// What every row under a call's own line starts with, and every row after an
+/// entry's first: no rails here (`detail_indent`,
+/// `full_transcript_screen.zig`).
+const DETAIL: &str = "    ";
+
+/// The welcome line's id on a page ([`FullTranscript::measure`]).
+const WELCOME: usize = 0;
 
 /// How many rows an arrow key moves the screen
 /// (`transcript/runtime.zig:6876`, `full_transcript_wheel_rows`).
@@ -135,72 +136,36 @@ const ARROW_ROWS: usize = 3;
 /// Upstream pages a large result out of its result store instead.
 const RESULT_BYTES: usize = 256 * 1024;
 
-/// What a header names an entry as (`full_transcript_metadata.zig:3-25`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Kind {
-    Prompt,
-    Response,
-    Tool,
-    Notice,
-    Error,
-    Usage,
-}
-
-impl Kind {
-    fn label(self) -> &'static str {
-        match self {
-            Kind::Prompt => "Prompt",
-            Kind::Response => "Response",
-            Kind::Tool => "Tool",
-            Kind::Notice => "Notice",
-            Kind::Error => "Error",
-            Kind::Usage => "Usage",
-        }
-    }
-}
-
-/// `YYYY-MM-DD HH:MM:SS.mmm <zone>`, read in the local zone in effect at that
-/// moment -- `KST`, or `+0545` for a zone without a plain abbreviation
-/// ([`crate::local_time`], v0.0.16's c9bc4876) -- or nothing for a moment
-/// upstream will not print either (`formatHeader`,
-/// `full_transcript_metadata.zig:28-38@481104fd`: zero, negative, or past the
-/// year 9999).
-pub(crate) fn stamp(at_ms: i64) -> Option<String> {
-    if at_ms <= 0 {
-        return None;
-    }
-    crate::local_time::local(at_ms).map(|reading| reading.to_string())
-}
-
 // ---------------------------------------------------------------------------
 // The full-detail records
 // ---------------------------------------------------------------------------
 
 /// How many tool names the session record lists before `+N more`
-/// (`session_tool_name_preview_max`, `app_bootstrap_runtime.zig:57`).
+/// (`session_tool_name_preview_max`, `app_bootstrap_runtime.zig`).
 const SESSION_TOOLS_SHOWN: usize = 8;
 
 /// The record of the session a fresh launch assembled
-/// (`writeSessionAssemblyBody`, `app_bootstrap_runtime.zig:61-111`).
+/// (`writeSessionAssemblyBody`, `app_bootstrap_runtime.zig`).
 ///
-/// Only the lines xfx has a fact for. `system prompt:` is the size of
-/// upstream's own text; what xfx says ahead of a conversation is read again at
-/// each turn (`crate::agent::instructions`), and `/status` says its size as it
-/// is, not as it was at launch. `skills:`
-/// counts upstream's skill catalog, and xfx has no catalog to count.
-/// `effort: auto` is upstream's word for an effort nobody chose -- what it
-/// writes for an app with no effort of its own (`:378-381`) -- and xfx sends
-/// none. `mcp:` names the configured servers as upstream's does, each with
+/// The instructions are xfx's own text; a project's are read again at each
+/// turn, and `/status` says how large both are then. The skills are being
+/// looked for as this is written (`super::held_skills`). `effort: auto` is
+/// upstream's word for an effort nobody chose. The servers are named each with
 /// its connection and, once it is ready, its tools, the first ten and a count
-/// of the rest (`:92-111`), or `none`.
+/// of the rest, or `none`.
 pub(crate) fn session_record(
     provider: &str,
     model: &str,
     tools: &[&str],
     mcp: &[crate::mcp::runtime::ServerView],
+    instructions: usize,
 ) -> Notice {
-    let mut body = format!("provider: {provider} \u{b7} model: {model} \u{b7} effort: auto\n");
-    body.push_str(&format!("tools: {} advertised", tools.len()));
+    let mut body = format!(
+        "provider: {provider} \u{b7} model: {model} \u{b7} effort: auto\n\
+         system prompt: {instructions} bytes\n\
+         tools the model can use: {}",
+        tools.len()
+    );
     if !tools.is_empty() {
         let shown = tools.len().min(SESSION_TOOLS_SHOWN);
         body.push_str(&format!(" ({}", tools[..shown].join(", ")));
@@ -209,23 +174,18 @@ pub(crate) fn session_record(
         }
         body.push(')');
     }
-    body.push('\n');
-    body.push_str(&mcp_record(mcp));
+    body.push_str("\nskills: still loading\nMCP servers: ");
+    body.push_str(&servers(mcp));
     Notice::neutral("session", body)
 }
 
-/// The session record's `mcp:` line (`app_bootstrap_runtime.zig:92-111`).
-fn mcp_record(servers: &[crate::mcp::runtime::ServerView]) -> String {
+/// The configured servers, as the session record names them.
+fn servers(servers: &[crate::mcp::runtime::ServerView]) -> String {
     use crate::mcp::runtime::Connection;
     const SHOWN: usize = 10;
     if servers.is_empty() {
-        return "mcp: none".to_string();
+        return "none".to_string();
     }
-    let mut line = format!(
-        "mcp: {} server{}: ",
-        servers.len(),
-        if servers.len() == 1 { "" } else { "s" }
-    );
     let named: Vec<String> = servers
         .iter()
         .take(SHOWN)
@@ -244,136 +204,11 @@ fn mcp_record(servers: &[crate::mcp::runtime::ServerView]) -> String {
             }
         })
         .collect();
-    line.push_str(&named.join(", "));
+    let mut line = named.join(", ");
     if servers.len() > SHOWN {
         line.push_str(&format!(", +{} more", servers.len() - SHOWN));
     }
     line
-}
-
-/// The record of one settled provider request (`writeNetworkRecordBody` and
-/// `pushNetworkRecord`, `orchestrator.zig:4194-4280`): neutral for one that
-/// completed, a warning for one the provider refused.
-///
-/// `None` for an attempt that ended any other way -- a connection that never
-/// opened, a broken stream, a cancellation -- because upstream's stream call
-/// returns those as errors before the record is pushed (`:7966`, `:8000`).
-/// A completion's `generation:` and `served-by:` are left out because xfx's
-/// completion carries neither, as upstream leaves them out when its does not.
-pub(crate) fn network_record(
-    provider: &str,
-    model: &str,
-    elapsed_ms: u64,
-    settled: &Result<Completion, ProviderError>,
-) -> Option<Notice> {
-    let head = format!("provider: {provider} \u{b7} model: {model} \u{b7} {elapsed_ms}ms\n");
-    match settled {
-        Ok(completion) => {
-            let reason = match completion.finish_reason {
-                FinishReason::Stop => "stop",
-                FinishReason::Length => "length",
-                FinishReason::ContentFilter => "content_filter",
-                FinishReason::ToolCalls => "tool_calls",
-                FinishReason::ProviderError => "provider_error",
-                FinishReason::Other => "other",
-            };
-            let mut body = format!("{head}finish: {reason}");
-            // Only what the provider reported, as upstream writes it
-            // (`writeUsageTokens`): zero included, an absent count left out.
-            let counts: Vec<String> = [
-                ("in", completion.usage.input_tokens),
-                ("out", completion.usage.output_tokens),
-            ]
-            .into_iter()
-            .filter_map(|(name, count)| count.map(|count| format!("{count} {name}")))
-            .collect();
-            if !counts.is_empty() {
-                body.push_str(&format!("\ntokens: {}", counts.join(" \u{b7} ")));
-            }
-            Some(Notice::neutral("network", body))
-        }
-        Err(ProviderError::Status {
-            status,
-            retry_after,
-            ..
-        }) => {
-            // Upstream's names for a refusing status (`failureKind`,
-            // `host_stream_provider.zig:435-447`).
-            let kind = match status {
-                400 => "invalid_request",
-                401 => "unauthorized",
-                403 => "forbidden",
-                413 => "request_too_large",
-                429 => "rate_limited",
-                500 => "server_error",
-                502 => "bad_gateway",
-                503 => "unavailable",
-                504 => "gateway_timeout",
-                _ => "provider_error",
-            };
-            let mut body = format!("{head}failed: {kind}");
-            if let Some(after) = retry_after {
-                body.push_str(&format!(" \u{b7} retry after: {}s", after.as_secs()));
-            }
-            Some(Notice::warning("network", body))
-        }
-        Err(_) => None,
-    }
-}
-
-/// The provider a turn streams from, with a [`network_record`] handed to the
-/// UI for every attempt it settles -- one call is one attempt
-/// (`crate::gateway::Provider`), as upstream pushes one per stream it settles.
-pub(crate) struct Networked<'a> {
-    provider: &'a dyn Provider,
-    label: &'static str,
-    events: Sender<UiEvent>,
-    cancel: CancellationToken,
-}
-
-impl<'a> Networked<'a> {
-    pub(crate) fn new(
-        provider: &'a dyn Provider,
-        label: &'static str,
-        events: Sender<UiEvent>,
-        cancel: CancellationToken,
-    ) -> Self {
-        Self {
-            provider,
-            label,
-            events,
-            cancel,
-        }
-    }
-}
-
-#[async_trait::async_trait(?Send)]
-impl Provider for Networked<'_> {
-    async fn stream(
-        &self,
-        request: &CompletionRequest,
-        deltas: &mut dyn DeltaSink,
-    ) -> Result<Completion, ProviderError> {
-        let started = std::time::Instant::now();
-        let settled = self.provider.stream(request, deltas).await;
-        let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        if let Some(record) = network_record(self.label, &request.model, elapsed, &settled) {
-            // Best effort, as upstream's is ("publication failure never fails
-            // the turn"): a turn already cancelled, or a UI already gone,
-            // loses a record nobody would see.
-            let _ = bridge::send_ui(&self.events, &self.cancel, UiEvent::FullDetail(record)).await;
-        }
-        settled
-    }
-}
-
-/// Now, as the milliseconds a header is stamped with.
-fn system_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|since| i64::try_from(since.as_millis()).ok())
-        .unwrap_or(0)
 }
 
 // ---------------------------------------------------------------------------
@@ -402,6 +237,9 @@ pub(crate) enum Detail {
     /// keeps one per change for this screen (`diff_block` entries,
     /// `full_transcript_screen.zig:5731-5760`).
     Change(ApprovalDiff),
+    /// When a replayed call's result was written, in Unix milliseconds: a live
+    /// one is of the moment it began.
+    At(i64),
 }
 
 /// One argument of a call: `name: value`, the value as the model sent it.
@@ -409,14 +247,11 @@ pub(crate) enum Detail {
 pub(crate) struct Argument {
     pub(crate) name: String,
     pub(crate) value: String,
-    /// Whether the value was a JSON string the heading could show as the model
-    /// wrote it: the only kind upstream leaves out when the call's own row
-    /// already shows it (`argumentVisibleInToolHeading`,
-    /// `full_transcript_screen.zig:6594-6619@481104fd`), which looks for the
-    /// value as written in a heading fx spelled -- so one holding anything
-    /// the heading spells, a control or a mark, is never found there -- and
-    /// in its status phrase, whose command is its first 120 bytes: judged here,
-    /// on the raw call, before anything is spelled (`super::toolgroup::status`).
+    /// Whether the value was a JSON string the call's own line could show as the
+    /// model wrote it: the only kind left out when the line already shows it
+    /// (`argumentVisibleInToolHeading`, `full_transcript_screen.zig`). One
+    /// holding anything the line spells, a control or a mark, is never found
+    /// there, which is judged here, before anything is spelled.
     pub(crate) text: bool,
 }
 
@@ -443,11 +278,12 @@ impl Detail {
                     .collect(),
             ),
             Detail::Command { output, status } => Detail::Command {
-                // The tab is the row's to draw to its stop (`railed`).
+                // The tab is the row's to draw to its stop (`indented`).
                 output: detail_spelled(&output, "\t"),
                 status: status.map(spelled),
             },
             Detail::Result(text) => Detail::Result(spelled(text)),
+            Detail::At(at_ms) => Detail::At(at_ms),
             Detail::Change(change) => {
                 let inert = |text: String| bridge::inert(&text).into_owned();
                 Detail::Change(ApprovalDiff {
@@ -547,10 +383,10 @@ fn details(event: &SessionEvent) -> Vec<(String, Detail)> {
 /// The entry point a resumed session's record is filled from
 /// (`super::hydration`): the details go to [`FullTranscript::observe`] as
 /// [`UiEvent::ToolDetail`]s before the turn's rows are replayed, and wait for
-/// them there.
-pub(crate) fn details_of(steps: &[TurnStep]) -> Vec<(String, Detail)> {
+/// them there. `at_ms` is when each step was written.
+pub(crate) fn details_of(steps: &[TurnStep], at_ms: &[i64]) -> Vec<(String, Detail)> {
     let mut found = Vec::new();
-    for step in steps {
+    for (index, step) in steps.iter().enumerate() {
         match step {
             TurnStep::Assistant { tool_calls, .. } => {
                 found.extend(tool_calls.iter().map(|call| {
@@ -564,10 +400,20 @@ pub(crate) fn details_of(steps: &[TurnStep]) -> Vec<(String, Detail)> {
                 call_id,
                 tool,
                 output,
+                ending,
                 change,
                 ..
             } => {
-                found.push((call_id.clone(), result(tool, output)));
+                // What the log has of a stopped call is what the model is told
+                // of it, which is what its line says.
+                if *ending != Some(ToolEnding::Cancelled) {
+                    found.push((call_id.clone(), result(tool, output)));
+                }
+                found.extend(
+                    at_ms
+                        .get(index)
+                        .map(|at| (call_id.clone(), Detail::At(*at))),
+                );
                 // After the result, where a live turn's journal hands it over
                 // ([`TurnJournal::change_made`] follows the result's record).
                 if let Some(change) = change {
@@ -621,25 +467,15 @@ fn arguments(tool: &str, input: &Value) -> Vec<Argument> {
         .collect();
     names.sort_by_key(|name| declared.iter().position(|declared| declared == name));
     names.extend(map.keys().filter(|name| !declared.contains(&name.as_str())));
-    let status = Registry::builtin()
-        .spec(tool)
-        .and_then(|spec| super::toolgroup::status(&spec.shown(input)));
     names
         .into_iter()
         .map(|name| {
             let value = &map[name];
             let (value, text) = match value {
-                // Shown by the heading only as written, never once it spelled
-                // a control or a mark (`super::toolgroup::spelled`), and only
-                // where fx's status phrase holds it as written
-                // (`super::toolgroup::status`, made from the raw call).
                 Value::String(text) => (
                     text.clone(),
                     crate::tools::question::terminal_safe(text).len() == text.len()
-                        && !text.contains('\u{061c}')
-                        && status
-                            .as_deref()
-                            .is_none_or(|status| status.contains(text.as_str())),
+                        && !text.contains('\u{061c}'),
                 ),
                 other => (other.to_string(), false),
             };
@@ -955,6 +791,8 @@ fn bounded(text: &str) -> String {
 /// view and nothing else.
 pub(crate) struct Teed<'a> {
     journal: &'a mut dyn TurnJournal,
+    /// What a request's line calls the provider the turn asks.
+    provider: &'static str,
     events: Sender<UiEvent>,
     cancel: CancellationToken,
 }
@@ -962,11 +800,13 @@ pub(crate) struct Teed<'a> {
 impl<'a> Teed<'a> {
     pub(crate) fn new(
         journal: &'a mut dyn TurnJournal,
+        provider: &'static str,
         events: Sender<UiEvent>,
         cancel: CancellationToken,
     ) -> Self {
         Self {
             journal,
+            provider,
             events,
             cancel,
         }
@@ -1019,6 +859,21 @@ impl TurnJournal for Teed<'_> {
         self.hand_over(call_id.to_string(), result(tool, text));
     }
 
+    /// A stopped turn's too, whose token refuses every other event: the
+    /// screen goes on showing the turn.
+    fn called(&mut self, call: &ModelCall) {
+        self.journal.called(call);
+        let event = UiEvent::Called(ModelCall {
+            provider: self.provider.to_string(),
+            ..call.clone()
+        });
+        if self.cancel.is_cancelled() {
+            bridge::try_send_terminal(&self.events, event);
+        } else {
+            let _ = bridge::park_on(bridge::send_ui(&self.events, &self.cancel, event));
+        }
+    }
+
     /// The log's alone: a prompt's images are on its card already.
     fn attach_images(&mut self, images: &[crate::image::Image]) -> Option<std::path::PathBuf> {
         self.journal.attach_images(images)
@@ -1037,8 +892,10 @@ impl TurnJournal for Teed<'_> {
 // the record
 // ---------------------------------------------------------------------------
 
-/// One thing the document was given, and when.
+/// One thing that was recorded, and when.
 struct Entry {
+    /// Its id on a page: unlike its place, never another entry's.
+    id: usize,
     at_ms: i64,
     body: Body,
     /// Moved on by every change to [`Self::body`], so a layout of the old one
@@ -1054,22 +911,27 @@ struct Key {
     cols: u16,
     palette: Palette,
     revision: u64,
+    /// When what stands above it happened: a line names its day only when
+    /// that was another one.
+    before_ms: Option<i64>,
 }
 
 enum Body {
     Prompt(String),
     /// One run of the answer's prose the presenter completed, as the document
     /// was given it (only [`markdown::Event::Text`]), laid out at the
-    /// screen's width when drawn: upstream's assistant entry, which its
-    /// screen heads `Response` (`metadataKind`,
-    /// `full_transcript_screen.zig:6028-6056@481104fd`).
+    /// screen's width when drawn: upstream's assistant entry.
     Response(Vec<markdown::Event>),
     /// A code block, a table or a rule the presenter completed: an entry of
     /// its own, as upstream's store appends each (`appendAssistantTableOwned`,
     /// `appendAssistantCodeBlockOwned`, `appendAssistantThematicRule`,
-    /// `store.zig:2955-3075@481104fd`), with no header.
+    /// `store.zig:2955-3075@481104fd`).
     Structure(markdown::Event),
     Notice(Notice),
+    /// A notice only this screen shows.
+    Record(Notice),
+    /// A request to a model.
+    Called(ModelCall),
     Usage(String),
     /// Rows the document was given already laid out -- a cancelled turn's line
     /// (`super::shell`'s `cancelled_line`) -- each with what the document
@@ -1077,11 +939,16 @@ enum Body {
     /// recolours them here as it does there.
     Block(Vec<(String, DocumentRow)>, Mode),
     /// A question batch that was answered, laid out at the screen's width when
-    /// drawn (`super::question`'s `resolution_rows`).
-    Answered(Vec<SavedAnswer>),
-    /// Boxed: a call carries its arguments, its result and the change it made,
-    /// and a record of one-line notices should not be as wide as that.
+    /// drawn (`super::question`'s `resolution_rows`). One a resumed session
+    /// replays is its call's entry too, and carries what the call has under
+    /// it.
+    Answered(Vec<SavedAnswer>, Option<Box<Call>>),
+    /// Boxed: a call carries its arguments and its result, and a record of
+    /// one-line notices should not be as wide as that.
     Tool(Box<Call>),
+    /// The change a call made: under whatever was there when it was made, as
+    /// upstream's diff is an entry of its own.
+    Change(ApprovalDiff),
 }
 
 /// One tool call, as the transcript's group shows it and as the journal
@@ -1090,30 +957,16 @@ struct Call {
     id: String,
     shown: Shown,
     state: State,
-    /// Which of the turn's tool groups it was drawn in
-    /// (`super::toolgroup`): upstream draws the group's header over its first
-    /// call and connects each call under it, here as in the transcript.
-    group: usize,
     arguments: Vec<CallArgument>,
     result: Option<Detail>,
-    /// The change it made, when it made one ([`Detail::Change`]).
+    /// The change it made, until it has settled and the change has an entry
+    /// of its own.
     change: Option<ApprovalDiff>,
+    /// Whether it made one: its arguments only say what it was asked to be.
+    changed: bool,
     /// Drawn from a resumed session's log rather than run
     /// ([`FullTranscript::replay`]).
     replayed: bool,
-    /// Its heading as it was last laid out ([`FullTranscript::heading`]).
-    heading: RefCell<Option<Heading>>,
-}
-
-/// A call's heading laid out at one width: its rows wrapped under their rail
-/// and whether it fits one row -- and what it was laid out from, the block
-/// row it is (named by its block and index, so the text is not held twice).
-struct Heading {
-    block: Rc<Vec<String>>,
-    index: usize,
-    cols: u16,
-    rows: Rc<Vec<String>>,
-    fits: bool,
 }
 
 /// One of a call's arguments as this screen keeps it: `name: value` once, the
@@ -1131,7 +984,7 @@ struct CallArgument {
     text: bool,
     /// Its rows at the width they were last wrapped for, unpainted
     /// ([`FullTranscript::argument_rows`]).
-    wrapped: RefCell<Option<Rc<Railed>>>,
+    wrapped: RefCell<Option<Rc<Indented>>>,
 }
 
 impl CallArgument {
@@ -1153,34 +1006,32 @@ impl CallArgument {
     }
 }
 
-/// Text under a rail as [`railed`] wraps it, before it is painted: each row a
-/// range of the text, so a theme switch, which changes only a row's colours,
-/// paints the rows again ([`Self::row`]) and wraps nothing, and a row is
-/// painted only when it is shown.
-struct Railed {
+/// Text under a call's line as [`indented`] wraps it, before it is painted:
+/// each row a range of the text, so a theme switch, which changes only a row's
+/// colours, paints the rows again ([`Self::row`]) and wraps nothing, and a row
+/// is painted only when it is shown.
+struct Indented {
     text: Rc<str>,
-    gutter: &'static str,
     cols: u16,
-    rows: Vec<RailRow>,
+    rows: Vec<IndentedRow>,
     /// Each tab's byte offset in [`Self::text`] and the cells the wrap gave it
     /// ([`super::prose::literal_layout`]).
     tabs: Vec<(usize, usize)>,
 }
 
-/// One row of a [`Railed`]: a range of its text, or a line with nothing on
-/// it, whose row is the rail and the gutter alone.
+/// One row of an [`Indented`]: a range of its text, empty for a line with
+/// nothing on it.
 #[derive(Debug, Clone, Copy)]
-struct RailRow {
+struct IndentedRow {
     start: usize,
     end: usize,
-    blank: bool,
 }
 
-impl Railed {
-    /// `text[..len]` wrapped under the rail and `gutter` at `cols`.
-    fn new(text: Rc<str>, len: usize, gutter: &'static str, cols: u16) -> Self {
-        let rail = 1 + wrap::width(gutter);
-        let width = cols.saturating_sub(rail).max(1);
+impl Indented {
+    /// `text[..len]` wrapped under [`DETAIL`] at `cols`.
+    fn new(text: Rc<str>, len: usize, cols: u16) -> Self {
+        let indent = wrap::width(DETAIL);
+        let width = cols.saturating_sub(indent).max(1);
         let mut rows = Vec::new();
         let mut tabs = Vec::new();
         let mut base = 0usize;
@@ -1189,23 +1040,15 @@ impl Railed {
             base += line.len() + 1;
             let line = line.trim_end_matches('\r');
             if line.is_empty() {
-                rows.push(RailRow {
-                    start: at,
-                    end: at,
-                    blank: true,
-                });
+                rows.push(IndentedRow { start: at, end: at });
                 continue;
             }
-            // A command's tab, as the spaces the wrap measured it to where it
-            // met it -- a stop of the screen, the rail and the gutter
-            // included -- and as many where the reflow moved it down with its
-            // word (`wrapLiteralCommandOutput`, `assistant_wrap.zig:524-546@481104fd`;
-            // [`super::prose::literal_drawn`]).
-            let (laid, line_tabs) = super::prose::literal_layout(line, width, rail);
-            rows.extend(laid.into_iter().map(|row| RailRow {
+            // A command's tab, as the spaces to the screen's next stop, the
+            // indent included ([`super::prose::literal_layout`]).
+            let (laid, line_tabs) = super::prose::literal_layout(line, width, indent);
+            rows.extend(laid.into_iter().map(|row| IndentedRow {
                 start: at + row.start,
                 end: at + row.end,
-                blank: false,
             }));
             tabs.extend(line_tabs.into_iter().map(|(tab, cells)| (at + tab, cells)));
         }
@@ -1216,7 +1059,6 @@ impl Railed {
         tabs.shrink_to_fit();
         Self {
             text,
-            gutter,
             cols,
             rows,
             tabs,
@@ -1227,35 +1069,33 @@ impl Railed {
         self.rows.len()
     }
 
-    /// Row `index` painted in `palette`: `│` in the default colour, then the
-    /// gutter and the text in the dim grey, cut to what the rail and the
-    /// gutter leave.
+    /// Row `index` painted in `palette`, cut to what the indent leaves.
     fn row(&self, index: usize, palette: Palette) -> String {
-        let RailRow { start, end, blank } = self.rows[index];
-        let (dim, reset, gutter) = (palette.dim(), palette.reset(), self.gutter);
-        if blank {
-            return clip(&format!("\u{2502}{dim}{gutter}{reset}"), self.cols).to_string();
-        }
-        let width = self.cols.saturating_sub(1 + wrap::width(gutter)).max(1);
-        let piece = super::prose::literal_piece(
-            &self.text,
-            wrap::Row {
-                start,
-                end,
-                width: 0,
-            },
-            &self.tabs,
-        );
-        let piece = piece.trim_end_matches([' ', '\n']);
-        let piece = clip(piece, width);
-        format!("\u{2502}{dim}{gutter}{piece}{reset}")
+        let IndentedRow { start, end } = self.rows[index];
+        let width = self.cols.saturating_sub(wrap::width(DETAIL)).max(1);
+        let row = wrap::Row {
+            start,
+            end,
+            width: 0,
+        };
+        let piece = super::prose::literal_piece(&self.text, row, &self.tabs);
+        grey(
+            clip(piece.trim_end_matches([' ', '\n']), width),
+            self.cols,
+            palette,
+        )
     }
 }
 
-/// One entry's rows as they were laid out: runs of them, each held once --
-/// by the entry, or by the cache that laid it out -- so an entry laid out
-/// again for a change to its group copies none of a call's heading or
-/// arguments, and an argument's rows are painted only when shown.
+/// `text` under a call's line: the indent and the text in the dim grey.
+fn grey(text: &str, cols: u16, palette: Palette) -> String {
+    let row = format!("{DETAIL}{text}");
+    format!("{}{}{}", palette.dim(), clip(&row, cols), palette.reset())
+}
+
+/// One entry's rows as they were laid out: runs of them, so an entry laid out
+/// again when its call settles copies none of its arguments, and an argument's
+/// rows are painted only when shown.
 #[derive(Default)]
 struct Rows {
     runs: Vec<Run>,
@@ -1265,26 +1105,22 @@ struct Rows {
 enum Run {
     /// Rows this entry wrote.
     Own(Vec<String>),
-    /// Rows a cache holds: a call's heading.
-    Shared(Rc<Vec<String>>),
     /// An argument's rows, painted in the palette the entry is laid out in.
-    Railed(Rc<Railed>, Palette),
+    Indented(Rc<Indented>, Palette),
 }
 
 impl Run {
     fn len(&self) -> usize {
         match self {
             Run::Own(rows) => rows.len(),
-            Run::Shared(rows) => rows.len(),
-            Run::Railed(railed, _) => railed.len(),
+            Run::Indented(rows, _) => rows.len(),
         }
     }
 
     fn row(&self, index: usize) -> std::borrow::Cow<'_, str> {
         match self {
             Run::Own(rows) => rows[index].as_str().into(),
-            Run::Shared(rows) => rows[index].as_str().into(),
-            Run::Railed(railed, palette) => railed.row(index, *palette).into(),
+            Run::Indented(rows, palette) => rows.row(index, *palette).into(),
         }
     }
 }
@@ -1345,16 +1181,11 @@ impl Rows {
     }
 }
 
-/// A tool group's expanded block as it was last built, and for what
-/// ([`FullTranscript::group_block`]).
-struct GroupBlock {
-    revision: u64,
-    palette: Palette,
-    rows: Rc<Vec<String>>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum State {
+    /// The model has written it and it has not begun
+    /// ([`FullTranscript::tool_written`]).
+    Written,
     Running,
     Finished {
         ok: bool,
@@ -1372,6 +1203,7 @@ struct Pending {
     arguments: Option<Vec<Argument>>,
     result: Option<Detail>,
     change: Option<ApprovalDiff>,
+    at_ms: Option<i64>,
 }
 
 /// The conversation as this session recorded it, and the screen it is shown on
@@ -1383,38 +1215,24 @@ pub(crate) struct FullTranscript {
     stamp: Option<i64>,
     /// Whether the calls drawn now are a resumed session's ([`Self::replay`]).
     replaying: bool,
-    /// The time the next call's entry is stamped with instead
-    /// ([`Self::stamp_call`]).
-    call_stamp: Option<i64>,
     /// Whether the document opened with the welcome line, which upstream's
     /// screen shows first and without a header.
     welcome: bool,
-    /// Upstream's full-detail records -- the session it assembled, each
-    /// provider request it settled -- which the document is never given.
-    /// Kept apart from the entries and shown above them, under the welcome,
-    /// in the order they came (`prependFullDetailRecords`,
-    /// `transcript/runtime.zig:4970-5001`).
-    records: Vec<Entry>,
     entries: Vec<Entry>,
+    /// How many entries there ever were, which their ids count.
+    recorded: usize,
     /// Which entry each call is.
     calls: HashMap<String, usize>,
-    /// How many times anything in each tool group changed: a call's row is
-    /// laid out from its whole group, since the header counts every call.
-    groups: Vec<u64>,
-    /// Each group's expanded block, built once for its revision and palette
-    /// and shared by every call's entry in it.
-    blocks: RefCell<HashMap<usize, GroupBlock>>,
-    /// Whether the next call joins the last group. Closed by the answer's
-    /// text, a card and the turn's end -- what closes the transcript's own
-    /// group -- and not by a notice, which the group carries under it.
-    group_open: bool,
     pending: HashMap<String, Pending>,
+    /// The requests that settled while the presenter still held the end of
+    /// what they wrote ([`Self::hold`]).
+    held: Vec<ModelCall>,
     revision: u64,
     view: Option<View>,
-    /// How many times a tool group's expanded block was built, and a call's
-    /// heading laid out: what a layout of the record costs, for the tests.
+    /// How many entries were laid out: what a frame of the record costs, for
+    /// the tests.
     #[cfg(test)]
-    built: Cell<(usize, usize)>,
+    laid: Cell<usize>,
     /// How many times one of a call's arguments was wrapped into its rows.
     #[cfg(test)]
     arguments_wrapped: Cell<usize>,
@@ -1512,7 +1330,7 @@ pub(crate) enum Reply {
 
 impl Default for FullTranscript {
     fn default() -> Self {
-        Self::with_clock(system_ms)
+        Self::with_clock(system_now_ms)
     }
 }
 
@@ -1522,36 +1340,55 @@ impl FullTranscript {
             clock,
             stamp: None,
             replaying: false,
-            call_stamp: None,
             welcome: false,
-            records: Vec::new(),
             entries: Vec::new(),
+            recorded: WELCOME,
             calls: HashMap::new(),
-            groups: Vec::new(),
-            blocks: RefCell::default(),
-            group_open: false,
             pending: HashMap::new(),
+            held: Vec::new(),
             revision: 0,
             view: None,
             #[cfg(test)]
-            built: Cell::default(),
+            laid: Cell::default(),
             #[cfg(test)]
             arguments_wrapped: Cell::default(),
         }
     }
 
     fn push(&mut self, body: Body) {
-        let entry = self.entry(body);
-        self.entries.push(entry);
+        self.insert(self.entries.len(), body);
     }
 
-    fn entry(&mut self, body: Body) -> Entry {
+    /// Records `body` last, as of `at_ms` when that is known.
+    fn push_at(&mut self, at_ms: Option<i64>, body: Body) {
+        self.push(body);
+        if let (Some(at_ms), Some(entry)) = (at_ms, self.entries.last_mut()) {
+            entry.at_ms = at_ms;
+        }
+    }
+
+    /// Records `body` ahead of entry `at`.
+    fn insert(&mut self, at: usize, body: Body) {
         self.revision += 1;
-        Entry {
+        self.recorded += 1;
+        let entry = Entry {
+            id: self.recorded,
             at_ms: self.stamp.unwrap_or_else(self.clock),
             body,
             revision: self.revision,
             drawn: RefCell::new(None),
+        };
+        self.entries.insert(at, entry);
+        for place in self.calls.values_mut().filter(|place| **place >= at) {
+            *place += 1;
+        }
+    }
+
+    /// The entry at `at` changed.
+    fn touch(&mut self, at: usize) {
+        self.revision += 1;
+        if let Some(entry) = self.entries.get_mut(at) {
+            entry.revision = self.revision;
         }
     }
 
@@ -1564,19 +1401,6 @@ impl FullTranscript {
         self.stamp = at_ms;
     }
 
-    /// Stamps the next call's entry, and only it, with `at_ms`: a resumed
-    /// call's result's own time, which upstream's header prefers to its
-    /// entry's (`full_transcript_screen.zig:5801-5814`). The answer text
-    /// before the call is not that call's, so it keeps [`Self::stamp_with`]'s.
-    pub(crate) fn stamp_call(&mut self, at_ms: Option<i64>) {
-        self.call_stamp = at_ms;
-    }
-
-    /// The clock's time now: the moment a resume's stamps start from.
-    pub(crate) fn now(&self) -> i64 {
-        (self.clock)()
-    }
-
     /// Whether the calls drawn from here are a resumed session's, replayed
     /// from its log rather than run: upstream's replay hands each one the
     /// output the log kept, a file change's included ([`Call::replayed`]).
@@ -1584,17 +1408,42 @@ impl FullTranscript {
         self.replaying = replaying;
     }
 
-    /// One of upstream's full-detail records: shown here and nowhere else
-    /// (`visibility = .full_only`).
+    /// A notice shown here and nowhere else (`visibility = .full_only`).
     pub(crate) fn full_detail(&mut self, notice: Notice) {
-        let entry = self.entry(Body::Notice(notice));
-        self.records.push(entry);
+        self.push(Body::Record(notice));
     }
 
-    /// Every entry in the order the screen shows them: the records, then
-    /// what the document was given.
-    fn shown(&self) -> impl Iterator<Item = &Entry> {
-        self.records.iter().chain(&self.entries)
+    /// A request has settled while the presenter holds the end of what it
+    /// wrote: its line comes under that, when the document is given it
+    /// ([`Self::answer_over`]).
+    pub(crate) fn hold(&mut self, call: ModelCall) {
+        self.held.push(call);
+    }
+
+    /// The presenter holds nothing any more.
+    pub(crate) fn answer_over(&mut self) {
+        for call in std::mem::take(&mut self.held) {
+            self.called(call);
+        }
+    }
+
+    /// A request to a model has settled, or gone again after it failed.
+    ///
+    /// Its line goes above the calls the reply was still writing, which began
+    /// after it, and above the line of the stop that ended it, wherever the
+    /// record has got to (`appendFullOnlyNoticeAtomic`, `store.zig`). Stamped
+    /// with its own time.
+    pub(crate) fn called(&mut self, call: ModelCall) {
+        let above = |entry: &Entry| match &entry.body {
+            Body::Tool(other) => other.state == State::Written,
+            Body::Block(..) => call.end == CallEnd::Stopped,
+            _ => false,
+        };
+        let under = self.entries.iter().rposition(|entry| !above(entry));
+        let at = under.map_or(0, |last| last + 1);
+        let at_ms = call.at_ms;
+        self.insert(at, Body::Called(call));
+        self.entries[at].at_ms = at_ms;
     }
 
     /// The document opened with the welcome line.
@@ -1604,7 +1453,6 @@ impl FullTranscript {
 
     /// A card: what the user submitted.
     pub(crate) fn prompt(&mut self, text: &str) {
-        self.group_open = false;
         self.push(Body::Prompt(text.to_string()));
     }
 
@@ -1619,8 +1467,8 @@ impl FullTranscript {
     /// whose notice is appended beside the presenter and asks it for nothing
     /// (`store.zig:1343-1390`, `fx-fulltranscript-notice-40x120-full-top`).
     /// Prose that is only line breaks opens none, for the reason the document
-    /// writes none for it (`super::shell`'s `write_prose`), and closes no
-    /// group either -- unless a block is the entry before it.
+    /// writes none for it (`super::shell`'s `write_prose`) -- unless a block is
+    /// the entry before it.
     ///
     /// A code block, a table or a rule is an entry of its own
     /// ([`Body::Structure`]), and the prose after one opens a run of its own,
@@ -1628,11 +1476,10 @@ impl FullTranscript {
     /// entry, stamped then, on the first chunk that finds no assistant entry
     /// at its tail, and the rest of the text joins it (`tailAssistantSegments`,
     /// `commitAssistantStreamChunkFast`, `store.zig:3088-3150@481104fd`). So
-    /// its screen heads the text after a block with a `Response` of its own,
-    /// at the moment the first text after the block came -- the blank line
-    /// under a closing fence, often -- and heads no block; a run that is only
-    /// line breaks lays out as nothing and has no header
-    /// (`renderedBlockHasContent`, `transcript_blocks.zig:2114`).
+    /// the text after a block is of the moment the first of it came -- the
+    /// blank line under a closing fence, often -- and a run that is only line
+    /// breaks lays out as nothing (`renderedBlockHasContent`,
+    /// `transcript_blocks.zig:2114`).
     pub(crate) fn presented(&mut self, event: &markdown::Event) {
         self.revision += 1;
         let revision = self.revision;
@@ -1656,7 +1503,6 @@ impl FullTranscript {
             }
             _ => {}
         }
-        self.group_open = false;
         self.push(if text {
             Body::Response(vec![event.clone()])
         } else {
@@ -1683,42 +1529,128 @@ impl FullTranscript {
         self.push(Body::Notice(notice.clone()));
     }
 
-    /// Rows laid out already -- a cancelled turn's line -- which close the group
-    /// as any other block written into the document does.
+    /// Rows laid out already: a cancelled turn's line.
     pub(crate) fn block(&mut self, rows: &[(String, DocumentRow)], drawn_in: Mode) {
-        self.group_open = false;
         self.push(Body::Block(rows.to_vec(), drawn_in));
     }
 
-    /// A question batch that was answered, which closes the group as well.
-    pub(crate) fn answered(&mut self, answers: &[SavedAnswer]) {
-        self.group_open = false;
-        self.push(Body::Answered(answers.to_vec()));
+    /// A question batch that was answered: `call`'s, when a resumed session
+    /// replays it, whose entry this is then too. A live one's call has a line
+    /// of its own.
+    pub(crate) fn answered(&mut self, call: Option<&str>, answers: &[SavedAnswer]) {
+        let (asked, at_ms) = call
+            .map(|id| self.new_call(id, &ASK_USER_QUESTION.shown(&Value::Null)))
+            .map_or((None, None), |(call, at_ms)| (Some(Box::new(call)), at_ms));
+        self.push_at(at_ms, Body::Answered(answers.to_vec(), asked));
+    }
+
+    /// The half of an answer that stands last is taken back: the whole of it
+    /// comes next, in its place.
+    pub(crate) fn take_back(&mut self) {
+        let answer = |entry: &Entry| matches!(entry.body, Body::Response(_) | Body::Structure(_));
+        // Above the lines of the requests that failed since.
+        let Some(last) = self
+            .entries
+            .iter()
+            .rposition(|entry| !matches!(entry.body, Body::Called(_)))
+            .filter(|last| answer(&self.entries[*last]))
+        else {
+            return;
+        };
+        let first = self.entries[..last]
+            .iter()
+            .rposition(|entry| !answer(entry))
+            .map_or(0, |above| above + 1);
+        self.remove(first..last + 1);
+    }
+
+    /// Drops the entries in `range`, none of them a call that began.
+    fn remove(&mut self, range: std::ops::Range<usize>) {
+        self.revision += 1;
+        self.calls.retain(|_, place| !range.contains(place));
+        for place in self.calls.values_mut().filter(|place| **place >= range.end) {
+            *place -= range.len();
+        }
+        self.entries.drain(range);
     }
 
     /// The turn's summary under its answer.
     pub(crate) fn usage(&mut self, line: &str) {
-        self.group_open = false;
         self.push(Body::Usage(line.to_string()));
     }
 
-    /// A call's row was drawn: it joins the open group or starts one.
+    /// The model has written a call that has not begun. A question has no line
+    /// until it is over, and that one is under the calls written with it.
+    pub(crate) fn tool_written(&mut self, id: &str, shown: &Shown) {
+        if shown.presentation.activity != Activity::Ask {
+            self.tool(id, shown, State::Written);
+        }
+    }
+
+    /// The calls that have not begun are not going to: the reply that wrote
+    /// them is not used.
+    pub(crate) fn tools_unwritten(&mut self) {
+        let written =
+            |entry: &Entry| matches!(&entry.body, Body::Tool(call) if call.state == State::Written);
+        while let Some(at) = self.entries.iter().rposition(written) {
+            self.remove(at..at + 1);
+        }
+    }
+
+    /// A call began: in its row when the model was seen writing it, and in one
+    /// of its own otherwise.
     pub(crate) fn tool_started(&mut self, id: &str, shown: &Shown) {
-        if !self.group_open {
-            self.groups.push(0);
-            self.group_open = true;
+        self.tool(id, shown, State::Running);
+    }
+
+    fn tool(&mut self, id: &str, shown: &Shown, state: State) {
+        let written = self.calls.get(id).copied().filter(|at| {
+            matches!(&self.entries[*at].body, Body::Tool(call) if call.state == State::Written)
+        });
+        let Some(at) = written else {
+            let (mut call, stamp) = self.new_call(id, shown);
+            call.state = state;
+            self.push_at(stamp, Body::Tool(Box::new(call)));
+            self.calls.insert(id.to_string(), self.entries.len() - 1);
+            return;
+        };
+        let now = (self.clock)();
+        let entry = &mut self.entries[at];
+        entry.at_ms = now;
+        if let Body::Tool(call) = &mut entry.body {
+            call.shown = shown.clone();
+            call.state = state;
         }
-        let group = self.groups.len() - 1;
+        self.touch(at);
+    }
+
+    /// A question batch that came back with no answers: its call's line, which
+    /// a resumed session has only now.
+    pub(crate) fn asked(&mut self, id: &str) {
+        let shown = ASK_USER_QUESTION.shown(&Value::Null);
+        if !self.calls.contains_key(id) {
+            self.tool_started(id, &shown);
+        }
+        self.change_call(id, |call| {
+            if call.state == State::Running {
+                call.state = State::Finished {
+                    ok: true,
+                    detail: String::new(),
+                    outcome: Outcome::Finished,
+                    changes: None,
+                };
+            }
+        });
+    }
+
+    /// `id`'s call, with whatever came for it before its entry did, and its
+    /// time when that is the log's.
+    fn new_call(&mut self, id: &str, shown: &Shown) -> (Call, Option<i64>) {
         let pending = self.pending.remove(id).unwrap_or_default();
-        let stamp = self.stamp;
-        if let Some(at_ms) = self.call_stamp.take() {
-            self.stamp = Some(at_ms);
-        }
-        self.push(Body::Tool(Box::new(Call {
+        let call = Call {
             id: id.to_string(),
             shown: shown.clone(),
             state: State::Running,
-            group,
             arguments: pending
                 .arguments
                 .iter()
@@ -1727,12 +1659,10 @@ impl FullTranscript {
                 .collect(),
             result: pending.result,
             change: pending.change,
+            changed: false,
             replayed: self.replaying,
-            heading: RefCell::default(),
-        })));
-        self.stamp = stamp;
-        self.calls.insert(id.to_string(), self.entries.len() - 1);
-        self.touch_group(group);
+        };
+        (call, pending.at_ms)
     }
 
     /// A call's row settled.
@@ -1749,22 +1679,22 @@ impl FullTranscript {
         });
     }
 
-    /// Whatever the group still has running was stopped, and the group is
-    /// closed (`super::shell`'s `settle_group`): a turn that ended, or a
+    /// Whatever was still running was stopped: a turn that ended, or a
     /// question escaped out of.
     pub(crate) fn settle(&mut self) {
         let running: Vec<String> = self
             .entries
             .iter()
             .filter_map(|entry| match &entry.body {
-                Body::Tool(call) if call.state == State::Running => Some(call.id.clone()),
+                Body::Tool(call) if matches!(call.state, State::Written | State::Running) => {
+                    Some(call.id.clone())
+                }
                 _ => None,
             })
             .collect();
         for id in running {
             self.change_call(&id, |call| call.state = State::Cancelled);
         }
-        self.group_open = false;
     }
 
     /// The turn is over: its calls are settled, and nothing more will arrive
@@ -1777,13 +1707,8 @@ impl FullTranscript {
         self.pending.clear();
     }
 
-    /// What the runtime said that the document is not told about: the
-    /// journal's details for each call, and the records only this screen
-    /// shows.
+    /// What the journal recorded of a call that the document is not told.
     pub(crate) fn observe(&mut self, event: &UiEvent) {
-        if let UiEvent::FullDetail(notice) = event {
-            self.full_detail(notice.clone());
-        }
         if let UiEvent::ToolDetail { call_id, detail } = event {
             match detail {
                 Detail::Arguments(arguments) => self.attach(
@@ -1796,6 +1721,9 @@ impl FullTranscript {
                     |call| call.change = Some(change.clone()),
                     |pending| pending.change = Some(change.clone()),
                 ),
+                Detail::At(at_ms) => {
+                    self.pending.entry(call_id.clone()).or_default().at_ms = Some(*at_ms);
+                }
                 result => self.attach(
                     call_id,
                     |call| call.result = Some(result.clone()),
@@ -1827,14 +1755,16 @@ impl FullTranscript {
             return;
         };
         change(call);
-        let group = call.group;
-        self.touch_group(group);
-    }
-
-    fn touch_group(&mut self, group: usize) {
-        self.revision += 1;
-        if let Some(revision) = self.groups.get_mut(group) {
-            *revision = self.revision;
+        let settled = !matches!(call.state, State::Written | State::Running);
+        let made = if settled { call.change.take() } else { None };
+        call.changed |= made.is_some();
+        let replayed = call.replayed;
+        self.touch(at);
+        if let Some(made) = made {
+            // Where the document had got to when it was made, which a replay,
+            // call by call, has right under the call.
+            let under = if replayed { at + 1 } else { self.entries.len() };
+            self.insert(under, Body::Change(made));
         }
     }
 
@@ -1861,7 +1791,7 @@ impl FullTranscript {
     #[cfg(test)]
     pub(crate) fn offset(&self, cols: u16, rows: u16, palette: Palette) -> Option<usize> {
         let view = self.view.as_ref()?;
-        let page = Layout::of(rows).viewport.max(1);
+        let page = viewport(rows).max(1);
         Some(view.select(self, cols, page, palette).offset)
     }
 
@@ -1880,7 +1810,7 @@ impl FullTranscript {
         // How far one key moves the screen, up (toward the head) or down
         // (upstream's `scroll`, then the selection its next frame makes).
         let moved = |up: bool, rows_moved: Option<usize>| {
-            let page = Layout::of(rows).viewport.max(1);
+            let page = viewport(rows).max(1);
             let now = view.select(self, cols, page, palette);
             let step = rows_moved.unwrap_or(page);
             let (reading, offset) = view
@@ -1907,91 +1837,63 @@ impl FullTranscript {
     }
 
     /// The whole screen, top first: exactly `rows` rows, none wider than
-    /// `cols`. `status` is the hint row as the band would paint it.
-    pub(crate) fn rows(&self, cols: u16, rows: u16, palette: Palette, status: &str) -> Vec<String> {
-        let layout = Layout::of(rows);
+    /// `cols`. `note` is what the hint row would say at its right end, which
+    /// the keys' row says here (`addStatusNote`, `input_presentation.zig`).
+    pub(crate) fn rows(
+        &self,
+        cols: u16,
+        rows: u16,
+        palette: Palette,
+        note: Option<&StatusNote>,
+    ) -> Vec<String> {
+        let shows = viewport(rows);
         let (start, total) = match &self.view {
             Some(view) => {
-                let selected = view.select(self, cols, layout.viewport, palette);
+                let selected = view.select(self, cols, shows, palette);
                 (selected.offset, selected.total)
             }
             None => {
                 let total = self.measure(cols, palette).0;
-                (total.saturating_sub(layout.viewport), total)
+                (total.saturating_sub(shows), total)
             }
         };
-        let shown = total.saturating_sub(start).min(layout.viewport);
+        let shown = total.saturating_sub(start).min(shows);
         let mut screen = self.window(start, shown, cols, palette);
-        screen.resize(layout.viewport, String::new());
-        let reset = palette.reset();
-        for part in &layout.footer {
-            screen.push(match part {
-                Part::Gap => String::new(),
-                Part::Text => {
-                    let text = ellipsized(FOOTER, cols.saturating_sub(2));
-                    if cols < 2 {
-                        clip(&format!("{}\u{2503}{reset}", palette.hint()), cols).to_string()
-                    } else {
-                        format!(
-                            "{}\u{2503}{reset} {}{text}{reset}",
-                            palette.hint(),
-                            palette.statusline()
-                        )
-                    }
-                }
-                Part::Status => status.to_string(),
+        // The keys take the last row, and the blank one over them is the next
+        // to go on a screen too short for all of it.
+        let height = usize::from(rows);
+        if height > shows {
+            screen.resize(height - 1, String::new());
+            let keys = ellipsized(KEYS, cols.saturating_sub(2));
+            let keys = format!("  {}{keys}{}", palette.statusline(), palette.reset());
+            screen.push(match note {
+                Some(note) => note.beside(clip(&keys, cols).to_string(), cols, false, palette),
+                None => clip(&keys, cols).to_string(),
             });
+        } else {
+            screen.resize(height, String::new());
         }
         screen
     }
 
-    /// Where the caret goes: the blank row under the footer's text, or the
-    /// text's own row when the screen is too short to have one. One-based row,
-    /// zero-based column, as [`super::frame::Band::enter_alternate`] takes it.
+    /// Where the caret goes, which is hidden here: the keys' row, as
+    /// [`super::frame::Band::enter_alternate`] takes it.
     pub(crate) fn caret(&self, rows: u16) -> (u16, u16) {
-        let layout = Layout::of(rows);
-        let text = layout
-            .footer
-            .iter()
-            .position(|part| *part == Part::Text)
-            .unwrap_or(0);
-        let below = layout
-            .footer
-            .get(text + 1)
-            .filter(|part| **part == Part::Gap)
-            .map_or(text, |_| text + 1);
-        let row = layout.viewport + below + 1;
-        (u16::try_from(row).unwrap_or(rows).clamp(1, rows.max(1)), 0)
+        (rows.max(1), 0)
     }
 
     /// How many rows the whole record lays out as at this width, and where
     /// each entry starts among them.
     ///
-    /// The welcome line is entry [`WELCOME`], a record [`RECORD`] and the
-    /// document's `i`th entry `i + FIRST_ENTRY`, so the ids rise in the order
-    /// they are shown, as upstream's do. An entry starts at its header, below
-    /// the blank row that parts it from the one above
+    /// An entry starts below the blank row that parts it from the one above
     /// (`renderEntriesForFullPresentationInterruptible`, `before_entry` after
-    /// the separator, `transcript_blocks.zig:2116-2117@481104fd`).
-    ///
-    /// An entry that lays out as nothing starts nowhere: a reader on the
-    /// blank row under the entry above reads that entry. Upstream passes an
-    /// entry that renders nothing -- the line breaks an answer ends on after
-    /// a block -- unmarked (`transcript_blocks.zig:2114`), and marks, where
-    /// the next one's blank row is, only those its projection hides
-    /// (`:2087-2090`; `skipEntry`,
-    /// `full_transcript_screen.zig:5886-5897@481104fd`): the statuses of a
-    /// group's later calls, which its first draws whole, and a call's output
-    /// and diff rows (`tool_group_projection.zig:1375-1381`, `:1321-1335`;
-    /// `isAttachedEntry`, `:246-251`; `hideAttachedRows`, `:948-960`). Here
-    /// none of those is an entry of its own -- each call draws its own rows
-    /// from its group's block and carries its output and diff -- and the
-    /// calls that lay out as nothing are not them: a question, whose status
-    /// upstream keeps and draws (`:1355-1359`), and a file change while it
-    /// runs, which has no row there yet (`super::toolgroup`'s
-    /// `Call::visible`).
+    /// the separator, `transcript_blocks.zig`), and one that lays out as
+    /// nothing starts nowhere: a reader on the blank row under the entry above
+    /// reads that entry. Those are the line breaks an answer ends on after a
+    /// block, a question on its way to an answer, and a file change while it
+    /// runs ([`Call::visible`]).
     fn measure(&self, cols: u16, palette: Palette) -> (usize, Vec<ItemRow>) {
-        let mut items = Vec::with_capacity(1 + self.records.len() + self.entries.len());
+        let mut items = Vec::with_capacity(1 + self.entries.len());
         let mut total = 0;
         if self.welcome {
             items.push(ItemRow {
@@ -2000,17 +1902,12 @@ impl FullTranscript {
             });
             total = 1;
         }
-        let ids = std::iter::repeat_n(RECORD, self.records.len())
-            .chain((0..self.entries.len()).map(|index| index + FIRST_ENTRY));
-        for (id, entry) in ids.zip(self.shown()) {
-            let rows = self.laid_out(entry, cols, palette);
-            if rows.is_empty() {
-                continue;
-            }
-            if total > 0 {
-                total += 1;
-            }
-            items.push(ItemRow { id, row: total });
+        for (entry, apart, rows) in self.laid_out(cols, palette) {
+            total += usize::from(apart && total > 0);
+            items.push(ItemRow {
+                id: entry.id,
+                row: total,
+            });
             total += rows.len();
         }
         (total, items)
@@ -2038,18 +1935,14 @@ impl FullTranscript {
                 &mut out,
             );
         }
-        for entry in self.shown() {
+        for (_, apart, rows) in self.laid_out(cols, palette) {
             if at >= end {
                 break;
             }
-            let rows = self.laid_out(entry, cols, palette);
-            if rows.is_empty() {
-                continue;
-            }
-            if at > 0 {
+            if apart && at > 0 {
                 take("", &mut at, &mut out);
             }
-            rows.copy(start.saturating_sub(at), end - at, &mut out);
+            rows.copy(start.saturating_sub(at), end.saturating_sub(at), &mut out);
             at += rows.len();
         }
         out
@@ -2063,46 +1956,61 @@ impl FullTranscript {
         self.window(0, total, cols, palette)
     }
 
-    /// One entry's rows -- its header, then what it says -- from its cache
-    /// when that is still the layout of what it says now.
-    fn laid_out(&self, entry: &Entry, cols: u16, palette: Palette) -> Rc<Rows> {
-        let revision = match &entry.body {
-            Body::Tool(call) => self.groups.get(call.group).copied().unwrap_or(0),
-            _ => entry.revision,
-        };
+    /// Every entry that lays out as something, in order, with its rows and
+    /// whether a blank one parts it from the entry above: all but the line of a
+    /// request, which stands right under the text it wrote.
+    fn laid_out(
+        &self,
+        cols: u16,
+        palette: Palette,
+    ) -> impl Iterator<Item = (&Entry, bool, Rc<Rows>)> {
+        let (mut before_ms, mut under_answer) = (None, false);
+        self.entries.iter().filter_map(move |entry| {
+            let rows = self.entry_rows(entry, cols, palette, before_ms);
+            if entry.at_ms > 0 {
+                before_ms = Some(entry.at_ms);
+            }
+            if rows.is_empty() {
+                return None;
+            }
+            let attached =
+                under_answer && matches!(&entry.body, Body::Called(call) if call::attaches(call));
+            under_answer = matches!(entry.body, Body::Response(_) | Body::Structure(_));
+            Some((entry, !attached, rows))
+        })
+    }
+
+    /// One entry's rows, from its cache when that is still the layout of what
+    /// it says now. `before_ms` is when what stands above it happened.
+    fn entry_rows(
+        &self,
+        entry: &Entry,
+        cols: u16,
+        palette: Palette,
+        before_ms: Option<i64>,
+    ) -> Rc<Rows> {
         let key = Key {
             cols,
             palette,
-            revision,
+            revision: entry.revision,
+            before_ms,
         };
         if let Some((drawn, rows)) = entry.drawn.borrow().as_ref() {
             if *drawn == key {
                 return Rc::clone(rows);
             }
         }
-        let rows = Rc::new(self.lay_out(entry, cols, palette));
+        #[cfg(test)]
+        self.laid.set(self.laid.get() + 1);
+        let time = call::clock(entry.at_ms, before_ms);
+        let rows = Rc::new(self.lay_out(entry, cols, palette, time.as_deref()));
         *entry.drawn.borrow_mut() = Some((key, Rc::clone(&rows)));
         rows
     }
 
-    fn lay_out(&self, entry: &Entry, cols: u16, palette: Palette) -> Rows {
-        let (kind, body) = self.content(entry, cols, palette);
-        if body.is_empty() {
-            return Rows::default();
-        }
-        let mut rows = Rows::default();
-        if let (Some(kind), Some(stamp)) = (kind, stamp(entry.at_ms)) {
-            let text = clip(&format!("  {stamp} \u{b7} {}", kind.label()), cols).to_string();
-            rows.push(format!("{}{text}{}", palette.dim(), palette.reset()));
-        }
-        rows.len += body.len;
-        rows.runs.extend(body.runs);
-        rows
-    }
-
-    /// What one entry says, laid out at `cols`, and what kind of entry its
-    /// header calls it -- [`Self::lay_out`] without the header.
-    fn content(&self, entry: &Entry, cols: u16, palette: Palette) -> (Option<Kind>, Rows) {
+    /// What one entry says, laid out at `cols`, with `time` where it shows
+    /// one.
+    fn lay_out(&self, entry: &Entry, cols: u16, palette: Palette, time: Option<&str>) -> Rows {
         let written = |rows: Vec<String>| {
             let mut out = Rows::default();
             out.extend(rows);
@@ -2112,43 +2020,52 @@ impl FullTranscript {
             // A prompt's row is a frame's here, and written with the anchor
             // after a glyph with a variation selector: named, as an answer's
             // are (`p5-ctrlo-wider-inline-fam` `ctrlo`). `/trace` lists what
-            // was typed.
-            Body::Prompt(text) => (
-                Some(Kind::Prompt),
-                written(card(&drawn_wider_named(text), cols, palette)),
-            ),
-            Body::Response(events) => {
-                (Some(Kind::Response), written(answer(events, cols, palette)))
+            // was typed. Under it the day and the time it was sent
+            // (`appendPromptTime`).
+            Body::Prompt(text) => {
+                let mut rows = written(card(&drawn_wider_named(text), cols, palette));
+                let sent = time.and_then(|_| call::dated(entry.at_ms));
+                rows.extend(sent.iter().flat_map(|sent| led("", sent, cols, palette)));
+                rows
             }
-            Body::Structure(event) => (
-                None,
-                written(answer(std::slice::from_ref(event), cols, palette)),
-            ),
-            Body::Notice(notice) => (
-                Some(if notice.tone == Tone::Error {
-                    Kind::Error
-                } else {
-                    Kind::Notice
-                }),
-                written(notice_rows(notice, cols, palette)),
-            ),
-            Body::Usage(text) => (
-                Some(Kind::Usage),
-                written(line(text, Role::Dim, cols, palette)),
-            ),
-            Body::Tool(call) => (Some(Kind::Tool), self.tool_rows(call, cols, palette)),
-            // Upstream heads only the entries it has a kind for (`metadataKind`,
-            // `full_transcript_screen.zig:6028-6056@481104fd`), and a question's
-            // resolution is not one of them.
-            Body::Answered(answers) => (
-                None,
-                written(
+            Body::Response(events) => written(answer(events, cols, palette)),
+            Body::Structure(event) => written(answer(std::slice::from_ref(event), cols, palette)),
+            Body::Notice(notice) | Body::Record(notice) => {
+                let lead = lead(notice.tone == Tone::Error, time);
+                let said = drawn_wider_named(notice.said());
+                let topic = notice.label();
+                let gap = if topic.is_empty() { "" } else { " " };
+                written(led(&lead, &format!("{topic}{gap}{said}"), cols, palette))
+            }
+            Body::Called(call) => {
+                let lead = lead(call::is_error(call), time);
+                written(led(&lead, &call::text(call), cols, palette))
+            }
+            // Its totals, in the document's words, after the moment they were
+            // counted (`appendTurnTotals`).
+            Body::Usage(line) => {
+                let time = time.map_or(String::new(), |time| format!("{time} \u{b7} "));
+                written(led(
+                    &format!("Turn \u{b7} {time}"),
+                    line.trim(),
+                    cols,
+                    palette,
+                ))
+            }
+            Body::Tool(call) => self.tool_rows(call, cols, palette, time),
+            Body::Change(change) => written(diff_rows(change, cols, palette)),
+            Body::Answered(answers, call) => {
+                let mut rows = written(
                     super::question::resolution_rows(answers, cols, &palette)
                         .into_iter()
                         .map(|(row, _)| row)
                         .collect(),
-                ),
-            ),
+                );
+                if let Some(call) = call {
+                    self.detail_rows(call, "", cols, palette, time, &mut rows);
+                }
+                rows
+            }
             // Rows written at the width of the moment; one wider than this
             // screen runs on to the next row, as upstream's row walker lets
             // it. In the palette now in force: upstream rewrites a cancelled
@@ -2156,45 +2073,54 @@ impl FullTranscript {
             // (`retintEntriesForTheme`, `store.zig:3722-3777`,
             // `themeOwnsRawEntry` `:3802-3814`@481104fd), as a report recolours
             // the document's rows (`super::transcript`'s `recoloured`).
-            Body::Block(rows, drawn_in) => (
-                None,
-                written(
-                    rows.iter()
-                        .flat_map(|(row, kind)| {
-                            if *drawn_in == palette.mode {
-                                run_on(row, cols)
-                            } else {
-                                run_on(&recoloured(row, *kind, palette), cols)
-                            }
-                        })
-                        .collect(),
-                ),
+            Body::Block(rows, drawn_in) => written(
+                rows.iter()
+                    .flat_map(|(row, kind)| {
+                        if *drawn_in == palette.mode {
+                            run_on(row, cols)
+                        } else {
+                            run_on(&recoloured(row, *kind, palette), cols)
+                        }
+                    })
+                    .collect(),
             ),
         }
     }
 
     /// The record as `/trace` lists it (`crate::trace::Entry`): what the
-    /// document was given, in its order, and apart from it the `» network:`
-    /// records -- each laid out at `cols` as this screen would lay it out,
-    /// without its header, and with no colour.
+    /// document was given, in its order, and apart from it the requests to a
+    /// model ([`call::reported`]) -- each laid out at `cols`, without the times,
+    /// which the report says itself, and with no colour.
     ///
-    /// Laid out afresh rather than through [`Self::laid_out`], whose cache is
+    /// Laid out afresh rather than through [`Self::entry_rows`], whose cache is
     /// the screen's: a report at its own width must not leave the screen a
-    /// layout it would take for one of its own. The welcome line and the
-    /// session record are left out: the report's summary says what each says.
+    /// layout it would take for one of its own. The welcome line and what only
+    /// this screen shows are left out: the report says those itself.
     pub(crate) fn traced(
         &self,
         cols: u16,
         palette: Palette,
     ) -> (Vec<crate::trace::Entry>, Vec<crate::trace::Entry>) {
-        let plain = |entry: &Entry| {
+        let plain = |rows: Vec<String>| rows.iter().map(|row| unpainted(row)).collect();
+        let mut timeline = Vec::new();
+        let mut requests = Vec::new();
+        for entry in &self.entries {
             // Upstream's names for its own entries (`writeTranscriptTimeline`,
             // `app_commands.zig:2675-2690@481104fd`), where xfx has one of the
             // same kind -- an answer's block among them, an entry of its own
             // there as here; a prompt is what was typed, as upstream's `user`
             // entry is, rather than the card it was drawn as.
             let (kind, rows) = match &entry.body {
+                Body::Record(_) => continue,
+                Body::Called(call) => {
+                    requests.push(traced_call(call, cols, palette));
+                    continue;
+                }
                 Body::Prompt(text) => ("user", text.lines().map(str::to_string).collect()),
+                Body::Notice(notice) => {
+                    ("semantic notice", plain(notice_rows(notice, cols, palette)))
+                }
+                Body::Usage(text) => ("raw", plain(line(text, Role::Dim, cols, palette))),
                 body => {
                     let kind = match body {
                         Body::Response(_) => "assistant",
@@ -2203,152 +2129,38 @@ impl FullTranscript {
                         Body::Structure(markdown::Event::ThematicRule) => "assistant thematic rule",
                         // Never made: `presented` keeps prose in a `Response`.
                         Body::Structure(markdown::Event::Text(_)) => "assistant",
-                        Body::Notice(_) => "semantic notice",
-                        Body::Usage(_) => "raw",
                         Body::Tool(_) => "tool",
                         // A block: a question's resolution or a cancelled
                         // turn's line, raw entries upstream
                         // (`.question_resolution`, `.turn_cancellation`).
                         _ => "raw",
                     };
-                    let (_, rows) = self.content(entry, cols, palette);
                     (
                         kind,
-                        rows.to_vec().iter().map(|row| unpainted(row)).collect(),
+                        plain(self.lay_out(entry, cols, palette, None).to_vec()),
                     )
                 }
             };
-            let problem = matches!(&entry.body, Body::Notice(notice)
-                if matches!(notice.tone, Tone::Error | Tone::Warning));
-            crate::trace::Entry {
+            timeline.push(crate::trace::Entry {
                 at_ms: entry.at_ms,
                 kind,
                 rows,
-                problem,
-            }
-        };
-        let timeline = self.entries.iter().map(plain).collect();
-        let network = self
-            .records
-            .iter()
-            .filter(
-                |record| matches!(&record.body, Body::Notice(notice) if notice.topic == "network"),
-            )
-            .map(plain)
-            .collect();
-        (timeline, network)
+                problem: matches!(&entry.body, Body::Notice(notice)
+                    if matches!(notice.tone, Tone::Error | Tone::Warning)),
+            });
+        }
+        (timeline, requests)
     }
 
-    /// `group`'s expanded block in `palette` (`super::toolgroup`'s
-    /// `ToolGroup::expanded`), built from `members` -- every call in the group,
-    /// in order -- once for the group's revision and the palette, and shared by
-    /// every member's entry: each used to build the whole group again, every
-    /// member's argument spelled again, to read one row of it.
-    fn group_block(&self, group: usize, members: &[&Call], palette: Palette) -> Rc<Vec<String>> {
-        let revision = self.groups.get(group).copied().unwrap_or(0);
-        if let Some(kept) = self.blocks.borrow().get(&group) {
-            if kept.revision == revision && kept.palette == palette {
-                return Rc::clone(&kept.rows);
-            }
-        }
-        let mut built = ToolGroup::default();
-        built.set_reviewing(true);
-        for member in members {
-            built.start(member.id.clone(), member.shown.clone());
-            if let State::Finished {
-                ok,
-                detail,
-                outcome,
-                changes,
-            } = &member.state
-            {
-                built.finish(
-                    &member.id,
-                    super::toolgroup::Finished {
-                        ok: *ok,
-                        outcome: *outcome,
-                        changes: *changes,
-                        // What a saved call returned is under it, reason
-                        // and all, and its line does not say it too
-                        // (`fx-resume-tools-40x120-ctrl-o`).
-                        reason: Some(detail.clone())
-                            .filter(|reason| !reason.is_empty() && !member.replayed),
-                        file: None,
-                    },
-                );
-            }
-        }
-        if members
-            .iter()
-            .any(|member| member.state == State::Cancelled)
-        {
-            built.cancel_running();
-        }
-        let rows = Rc::new(built.expanded(palette));
-        #[cfg(test)]
-        self.built.set((self.built.get().0 + 1, self.built.get().1));
-        self.blocks.borrow_mut().insert(
-            group,
-            GroupBlock {
-                revision,
-                palette,
-                rows: Rc::clone(&rows),
-            },
-        );
-        rows
-    }
-
-    /// `call`'s heading -- row `index` of its group's `block` -- laid out at
-    /// `cols`, from the call's own cache when it was laid out from the same
-    /// text at the same width: a call that joins the group, or a change to
-    /// another call, leaves it as it was, and only a heading whose own text
-    /// changed (its state, its connector, the palette) or a resize lays it out
-    /// again.
-    fn heading(
-        &self,
-        call: &Call,
-        block: &Rc<Vec<String>>,
-        index: usize,
-        cols: u16,
-    ) -> (Rc<Vec<String>>, bool) {
-        let text = block.get(index).map_or("", String::as_str);
-        let mut kept = call.heading.borrow_mut();
-        if let Some(heading) = kept.as_mut() {
-            let same = heading.cols == cols
-                && ((Rc::ptr_eq(&heading.block, block) && heading.index == index)
-                    || heading.block.get(heading.index).map(String::as_str) == Some(text));
-            if same {
-                // The old block is let go of: this one holds the same text.
-                heading.block = Rc::clone(block);
-                heading.index = index;
-                return (Rc::clone(&heading.rows), heading.fits);
-            }
-        }
-        let rows = Rc::new(tool_status::expanded_rows(text, cols));
-        #[cfg(test)]
-        self.built.set((self.built.get().0, self.built.get().1 + 1));
-        // Measured as the screen measures it (`tool_status`'s measure).
-        let fits = wrap::fits(text, cols);
-        *kept = Some(Heading {
-            block: Rc::clone(block),
-            index,
-            cols,
-            rows: Rc::clone(&rows),
-            fits,
-        });
-        (rows, fits)
-    }
-
-    /// `argument`'s rows under the rail at `cols`, unpainted: wrapped once for
-    /// the width, from the argument's own cache after that. A call that joins
-    /// the group, a change to another call and a theme switch leave them as
-    /// they were; a resize wraps them again, and a call's new arguments come
-    /// with no rows ([`CallArgument`]).
+    /// `argument`'s rows at `cols`, unpainted: wrapped once for the width, from
+    /// the argument's own cache after that. A call that settles and a theme
+    /// switch leave them as they were; a resize wraps them again, and a call's
+    /// new arguments come with no rows ([`CallArgument`]).
     ///
     /// Without the one break the argument may end on: upstream wraps an
     /// argument's text short of it (`full_transcript_screen.zig:6381-6383`),
-    /// so `content: …\n` is no rail row of its own.
-    fn argument_rows(&self, argument: &CallArgument, cols: u16) -> Rc<Railed> {
+    /// so `content: …\n` is no row of its own.
+    fn argument_rows(&self, argument: &CallArgument, cols: u16) -> Rc<Indented> {
         let mut kept = argument.wrapped.borrow_mut();
         if let Some(wrapped) = kept.as_ref() {
             if wrapped.cols == cols {
@@ -2357,95 +2169,74 @@ impl FullTranscript {
         }
         // This cache's hold on the old width's rows goes before the new ones
         // are wrapped. The entry's last layout (`Entry::drawn`) still holds
-        // them until `laid_out` replaces it, right after: while a resize is
+        // them until `entry_rows` replaces it, right after: while a resize is
         // laid out, two widths' rows are held, then one.
         *kept = None;
         let line = &argument.line;
         let len = line.strip_suffix('\n').unwrap_or(line).len();
         #[cfg(test)]
         self.arguments_wrapped.set(self.arguments_wrapped.get() + 1);
-        let wrapped = Rc::new(Railed::new(Rc::clone(line), len, "  ", cols));
+        let wrapped = Rc::new(Indented::new(Rc::clone(line), len, cols));
         *kept = Some(Rc::clone(&wrapped));
         wrapped
     }
 
-    /// A call's rows: its own line as the group words it, then what it was called with, what it
-    /// returned and the change it made -- the change in place of its
-    /// arguments, which only say what the change was asked to be.
-    ///
-    /// Nothing at all for a call the group draws no row for ([`Call::visible`]).
-    fn tool_rows(&self, call: &Call, cols: u16, palette: Palette) -> Rows {
-        let members: Vec<&Call> = self
-            .entries
-            .iter()
-            .filter_map(|entry| match &entry.body {
-                Body::Tool(other) if other.group == call.group => Some(other.as_ref()),
-                _ => None,
-            })
-            .collect();
-        let visible: Vec<&&Call> = members.iter().filter(|member| member.visible()).collect();
-        let Some(position) = visible.iter().position(|member| member.id == call.id) else {
-            return Rows::default();
-        };
-        let block = self.group_block(call.group, &members, palette);
+    /// A call's rows: its own line, wrapped rather than cut, then what is under
+    /// it ([`Self::detail_rows`]). Nothing at all for a call the document draws
+    /// no row for ([`Call::visible`]).
+    fn tool_rows(&self, call: &Call, cols: u16, palette: Palette, time: Option<&str>) -> Rows {
         let mut rows = Rows::default();
-        // Wrapped rather than cut at the edge (`materializeExpandedOverride`,
-        // `tool_group_projection.zig:1061-1092@481104fd`). No header over the
-        // group's first: its calls are all here, and it would only repeat
-        // them (v0.0.21).
-        let (heading, heading_fits) = self.heading(call, &block, position, cols);
-        rows.run(Run::Shared(heading));
-        // An argument the heading already shows has no row of its own -- but
-        // only one in the heading's first line, all the heading shows of a
-        // status, and only while the heading fits one row: a short value
-        // turns up inside a long command by chance, and a wrapped heading
-        // must not hide more than a clipped one did
-        // (`argumentVisibleInToolHeading`, `full_transcript_screen.zig:
-        // 6594-6619@481104fd`, 78424464). Read off the heading only when it
-        // fits and something could be in it.
-        let first_line = (heading_fits
-            && call.change.is_none()
-            && call.arguments.iter().any(|argument| argument.text))
-        .then(|| {
-            let plain = unpainted(block.get(position).map_or("", String::as_str));
-            plain
-                .split(['\n', '\r'])
-                .next()
-                .unwrap_or_default()
-                .to_string()
-        });
-        if call.change.is_none() {
+        if !call.visible() {
+            return rows;
+        }
+        let line = call.line(palette);
+        rows.extend(tool_status::wrap(&line, cols, DETAIL));
+        self.detail_rows(call, &unpainted(&line), cols, palette, time, &mut rows);
+        rows
+    }
+
+    /// What is under a call's `line` (`appendDetailContent`,
+    /// `full_transcript_screen.zig`): what it was called with, when, and what
+    /// it returned. One that made a change says no more of what it was asked
+    /// to change, and one that has not begun says when alone.
+    fn detail_rows(
+        &self,
+        call: &Call,
+        line: &str,
+        cols: u16,
+        palette: Palette,
+        time: Option<&str>,
+        rows: &mut Rows,
+    ) {
+        if !call.changed && call.state != State::Written {
             for argument in &call.arguments {
                 let value = argument.value();
-                let shown_already = argument.text
-                    && !value.is_empty()
-                    && first_line
-                        .as_deref()
-                        .is_some_and(|line| line.contains(value));
                 let exec = call.shown.presentation.activity == Activity::Command
                     && argument.name() == "action"
                     && value == "exec";
-                if shown_already || exec {
+                if exec || (argument.text && shows(line, value)) {
                     continue;
                 }
-                rows.run(Run::Railed(self.argument_rows(argument, cols), palette));
+                rows.run(Run::Indented(self.argument_rows(argument, cols), palette));
             }
         }
+        rows.extend(time.map(|time| grey(time, cols, palette)));
         match &call.result {
             Some(Detail::Command { output, status }) => {
                 if !output.is_empty() {
-                    rows.extend(railed(output, " ", cols, palette));
+                    rows.extend(indented(output, cols, palette));
                 }
-                if let Some(status) = status {
-                    rows.extend(railed(status, " ", cols, palette));
+                // A stopped one's line says that it was stopped.
+                if let Some(status) = status.as_ref().filter(|_| call.state != State::Cancelled) {
+                    rows.extend(indented(status, cols, palette));
                 }
             }
             Some(Detail::Result(text)) if !text.is_empty() && call.reports_its_result() => {
                 // A result's last break ends its last row, and the line the
-                // detail is closed with after it is a blank one, no rail
-                // (`appendDetailContent`, `full_transcript_screen.zig:
-                // 6618-6642`: a stored result leaves `ends_with_newline`
-                // false) -- a glob's list is followed by two blank rows.
+                // detail is closed with after it is a blank one
+                // (`appendDetailContent`: a stored result leaves
+                // `ends_with_newline` false) -- a glob's list is followed by
+                // two blank rows.
                 let body = text.strip_suffix('\n');
                 rows.extend(literal(body.unwrap_or(text), cols, palette));
                 if body.is_some() {
@@ -2454,15 +2245,145 @@ impl FullTranscript {
             }
             _ => {}
         }
-        if let Some(change) = &call.change {
-            rows.push(String::new());
-            rows.extend(diff_rows(change, cols, palette));
-        }
-        rows
     }
 }
 
+/// A request made beside the turns -- a title's -- as `/trace` lists it, or
+/// nothing for one that never left or was stopped.
+pub(crate) fn network_record(
+    provider: &str,
+    model: &str,
+    elapsed_ms: u64,
+    settled: &Result<Completion, ProviderError>,
+) -> Option<Notice> {
+    let call = crate::agent::call::settled(model, elapsed_ms, Some(settled))
+        .filter(|call| call.end != CallEnd::Stopped)?;
+    Some(call::reported(&ModelCall {
+        provider: provider.to_string(),
+        ..call
+    }))
+}
+
+/// `call` as `/trace` lists a turn's request, a failed one with the provider's
+/// own words, which the screen has no room for.
+fn traced_call(call: &ModelCall, cols: u16, palette: Palette) -> crate::trace::Entry {
+    let mut notice = call::reported(call);
+    if let CallEnd::Failed {
+        detail: Some(detail),
+        ..
+    } = &call.end
+    {
+        notice.body.push_str(&format!("\n{detail}"));
+    }
+    crate::trace::Entry {
+        at_ms: call.at_ms,
+        kind: "semantic notice",
+        rows: notice_rows(&notice, cols, palette)
+            .iter()
+            .map(|row| unpainted(row))
+            .collect(),
+        problem: notice.tone == Tone::Warning,
+    }
+}
+
+/// What a grey line says before its words: `Error` first for one, then when.
+fn lead(error: bool, time: Option<&str>) -> String {
+    let error = if error { "Error \u{b7} " } else { "" };
+    let time = time.map_or(String::new(), |time| format!("{time} \u{b7} "));
+    format!("{error}{time}")
+}
+
+/// Whether `row` is the day and the time under a prompt.
+#[cfg(test)]
+pub(crate) fn is_dated(row: &str) -> bool {
+    let words: Vec<&str> = row.split_whitespace().collect();
+    row.starts_with("  ")
+        && matches!(words[..], [month, day, time] if month.len() == 3
+            && day.parse::<u8>().is_ok()
+            && time.len() == 8
+            && time.split(':').all(|part| part.len() == 2 && part.parse::<u8>().is_ok()))
+}
+
+/// `text` as grey lines, the first after `lead` in the answer's column and the
+/// others under it, each word-wrapped (`appendNoticeLines`, `appendGrayRows`).
+fn led(lead: &str, text: &str, cols: u16, palette: Palette) -> Vec<String> {
+    let mut rows = Vec::new();
+    for (index, line) in text.split('\n').enumerate() {
+        let line = match index {
+            0 => format!("  {lead}{line}"),
+            _ => format!("{DETAIL}{line}"),
+        };
+        rows.extend(
+            tool_status::wrap(&line, cols, DETAIL)
+                .into_iter()
+                .map(|row| {
+                    let row = clip(&row, cols);
+                    format!("{}{row}{}", palette.dim(), palette.reset())
+                }),
+        );
+    }
+    rows
+}
+
+/// Whether a call's line shows `value` as a word of its own on its first row
+/// of text: a short value turns up inside a long command by chance
+/// (`containsIgnoringSgr`, `full_transcript_screen.zig`).
+fn shows(line: &str, value: &str) -> bool {
+    let line = line.split(['\n', '\r']).next().unwrap_or_default();
+    // The line's own mark that it was cut is nothing the model wrote, and the
+    // blanks it ends on are nothing it shows.
+    let line = line.strip_suffix("...").unwrap_or(line).trim_end();
+    let bytes = line.as_bytes();
+    let word = |at: Option<usize>| {
+        at.and_then(|at| bytes.get(at))
+            .is_some_and(u8::is_ascii_alphanumeric)
+    };
+    !value.is_empty()
+        && line
+            .match_indices(value)
+            .any(|(at, _)| !word(at.checked_sub(1)) && !word(Some(at + value.len())))
+}
+
 impl Call {
+    /// The call's own line, whole: what its row in the document leaves out
+    /// ([`ToolGroup::expanded`]).
+    fn line(&self, palette: Palette) -> String {
+        if self.shown.presentation.activity == Activity::Ask {
+            return super::question::asked_row(&palette);
+        }
+        let mut alone = ToolGroup::default();
+        match &self.state {
+            State::Written => alone.prepare(self.id.clone(), self.shown.clone()),
+            _ => alone.start(self.id.clone(), self.shown.clone()),
+        }
+        match &self.state {
+            State::Finished {
+                ok,
+                detail,
+                outcome,
+                changes,
+            } => {
+                let finished = super::toolgroup::Finished {
+                    ok: *ok,
+                    outcome: *outcome,
+                    changes: *changes,
+                    // What a saved call returned is under it, reason and all,
+                    // and its line does not say it too
+                    // (`fx-resume-tools-40x120-ctrl-o`).
+                    reason: Some(detail.clone())
+                        .filter(|reason| !reason.is_empty() && !self.replayed),
+                    file: None,
+                };
+                alone.finish(&self.id, finished);
+            }
+            State::Cancelled => {
+                alone.cancel_running();
+            }
+            State::Written | State::Running => {}
+        }
+        alone.expanded(palette).pop().unwrap_or_default()
+    }
+
     /// Whether what the tool said back is shown under the call.
     ///
     /// Not for a file change that was made, refused by the user or stopped:
@@ -2496,53 +2417,22 @@ impl Call {
             || (self.replayed && matches!(self.state, State::Finished { ok: true, .. }))
     }
 
-    /// Whether the transcript's group draws a row for this call
-    /// (`super::toolgroup`'s `ToolGroup::start` and `Call::visible`): not for
-    /// a question, which is never part of a group, and not for a file change
-    /// that may be waiting for an answer about it
-    /// ([`ToolGroup::set_reviewing`]).
+    /// Whether the call has a line yet: a question has one once it is answered,
+    /// and a file change that may be waiting for an answer about it none.
     fn visible(&self) -> bool {
-        let activity = self.shown.presentation.activity;
-        activity != Activity::Ask
-            && !(matches!(activity, Activity::Write | Activity::Edit)
-                && self.state == State::Running)
+        let waits = matches!(
+            self.shown.presentation.activity,
+            Activity::Ask | Activity::Write | Activity::Edit
+        );
+        !waits || !matches!(self.state, State::Written | State::Running)
     }
 }
 
-/// The screen's parts below the record, in the order they go when the screen
-/// is too short for all of them: the top gap first, the text last.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Part {
-    Gap,
-    Text,
-    Status,
-}
-
-struct Layout {
-    viewport: usize,
-    footer: Vec<Part>,
-}
-
-impl Layout {
-    /// Upstream's `rows - 4` for the record and four rows under it
-    /// (`local_visible_rows`, `transcript/runtime.zig:6825`;
-    /// `composeTranscriptViewerFooterFrame`, `paint_plan.zig:993-1048`), and
-    /// on a screen shorter than five rows the footer's own rows given up,
-    /// least needed first.
-    fn of(rows: u16) -> Self {
-        let height = usize::from(rows);
-        let mut footer = vec![Part::Gap, Part::Text, Part::Gap, Part::Status];
-        // Keep at least one row of the record while there is room for it.
-        while !footer.is_empty() && footer.len() + 1 > height {
-            let drop = [Part::Gap, Part::Status, Part::Text]
-                .into_iter()
-                .find_map(|wanted| footer.iter().position(|part| *part == wanted))
-                .unwrap_or(0);
-            footer.remove(drop);
-        }
-        let viewport = height.saturating_sub(footer.len());
-        Self { viewport, footer }
-    }
+/// How many rows of the record a screen of `rows` shows: all but the keys and
+/// the blank row over them, and one at least.
+fn viewport(rows: u16) -> usize {
+    let height = usize::from(rows);
+    height.saturating_sub(FOOTER_ROWS).max(height.min(1))
 }
 
 // ---------------------------------------------------------------------------
@@ -2567,41 +2457,33 @@ pub(crate) fn unpainted(text: &str) -> String {
     out
 }
 
-/// Literal detail under a rail (`wrapLiteralToolOutput`, `assistant_wrap.zig:548-579`;
-/// `appendTerminalSafeToolOutputInterruptible`, `full_transcript_screen.zig:6366-6411`):
-/// every row `│` in the default colour, then `gutter` and the text in the dim
-/// grey, wrapped to what the rail and the gutter leave.
-///
-/// `"  "` for an argument or a tool's result, `" "` for a command's own output
-/// (`renderCommandOutputRecordWithPrimaryGutter`).
+/// Literal detail under a call's line (`wrapLiteralToolOutput`,
+/// `assistant_wrap.zig:548-579`; `appendTerminalSafeToolOutputInterruptible`,
+/// `full_transcript_screen.zig`): every row [`DETAIL`] and the text in the dim
+/// grey, wrapped to what the indent leaves.
 ///
 /// Wrapped by upstream's assistant wrap in its literal form
-/// ([`super::prose::literal_drawn`]), as both of upstream's are: no word is left
-/// alone on a line's last row, and no markdown is read into the text.
+/// ([`super::prose::literal_drawn`]): no word is left alone on a line's last
+/// row, and no markdown is read into the text.
 ///
 /// Wrapped and painted at once; an argument's rows are wrapped once and
-/// painted when shown ([`Railed`], [`FullTranscript::argument_rows`]) -- the
+/// painted when shown ([`Indented`], [`FullTranscript::argument_rows`]) -- the
 /// same rows.
-fn railed(text: &str, gutter: &'static str, cols: u16, palette: Palette) -> Vec<String> {
-    let wrapped = Railed::new(Rc::from(text), text.len(), gutter, cols);
+fn indented(text: &str, cols: u16, palette: Palette) -> Vec<String> {
+    let wrapped = Indented::new(Rc::from(text), text.len(), cols);
     (0..wrapped.len())
         .map(|index| wrapped.row(index, palette))
         .collect()
 }
 
 /// A tool's result as upstream's full transcript writes a stored one
-/// (`appendStoredResultContent`, `full_transcript_screen.zig:5035-5070`,
-/// through `appendWithSoftWrapPrefix`, `:3811-3870`): each line behind the
-/// rail and the result's two-cell gutter, and a line too long for the screen
-/// broken at its last column, mid-word, with the rail and gutter repeated --
-/// not word by word as [`railed`] breaks an argument. A line with nothing on
-/// it keeps its rail, as there.
+/// (`appendStoredResultContent`, through `appendWithSoftWrapPrefix`,
+/// `full_transcript_screen.zig`): each line behind the indent, and a line too
+/// long for the screen broken at its last column, mid-word, with the indent
+/// repeated -- not word by word as [`indented`] breaks an argument.
 fn literal(text: &str, cols: u16, palette: Palette) -> Vec<String> {
     use unicode_segmentation::UnicodeSegmentation;
-    const GUTTER: &str = "  ";
-    let room = cols.saturating_sub(1 + wrap::width(GUTTER)).max(1);
-    let dim = palette.dim();
-    let reset = palette.reset();
+    let room = cols.saturating_sub(wrap::width(DETAIL)).max(1);
     let mut rows = Vec::new();
     for line in text.split('\n') {
         let line = line.trim_end_matches('\r');
@@ -2610,14 +2492,14 @@ fn literal(text: &str, cols: u16, palette: Palette) -> Vec<String> {
         for cluster in line.graphemes(true) {
             let width = wrap::width(cluster);
             if used + width > room && !piece.is_empty() {
-                rows.push(format!("\u{2502}{dim}{GUTTER}{piece}{reset}"));
+                rows.push(grey(&piece, cols, palette));
                 piece.clear();
                 used = 0;
             }
             piece.push_str(cluster);
             used += width;
         }
-        rows.push(format!("\u{2502}{dim}{GUTTER}{piece}{reset}"));
+        rows.push(grey(&piece, cols, palette));
     }
     rows
 }
@@ -3361,6 +3243,9 @@ mod tests {
     /// stamped with (`fx-tools-single-40x120-full`).
     const AT: i64 = 1_791_297_830_620;
 
+    /// [`AT`] under a call's own line.
+    const TIME: &str = "    14:43:50";
+
     fn fixed() -> i64 {
         AT
     }
@@ -3393,15 +3278,15 @@ mod tests {
         // The rows are the same rows.
         let lines = format!("{}\n", "x\ty ".repeat(100)).repeat(3000);
         let text: Rc<str> = Rc::from(format!("content: {lines}"));
-        let railed = Railed::new(Rc::clone(&text), text.len(), "  ", 120);
+        let wrapped = Indented::new(Rc::clone(&text), text.len(), 120);
         assert!(
-            railed.rows.len() > 6000,
+            wrapped.rows.len() > 6000,
             "the repro's text is not long: {}",
-            railed.rows.len()
+            wrapped.rows.len()
         );
-        assert_eq!(railed.rows.capacity(), railed.rows.len());
-        assert!(!railed.tabs.is_empty());
-        assert_eq!(railed.tabs.capacity(), railed.tabs.len());
+        assert_eq!(wrapped.rows.capacity(), wrapped.rows.len());
+        assert!(!wrapped.tabs.is_empty());
+        assert_eq!(wrapped.tabs.capacity(), wrapped.tabs.len());
     }
 
     /// Upstream's own cases (`transcript_blocks.zig:3220-3247`): a body row
@@ -3459,128 +3344,250 @@ mod tests {
         read::READ_FILE.shown(&json!({ "path": path }))
     }
 
-    /// The whole screen with no colour, at 40x120 under `auto · model-a`.
+    /// The whole screen with no colour, at 40x120.
     fn screen(record: &FullTranscript) -> Vec<String> {
-        plain(&record.rows(120, 40, DARK, "auto \u{b7} model-a"))
+        plain(&record.rows(120, 40, DARK, None))
     }
 
     #[test]
-    fn a_header_is_upstreams_local_stamp_and_the_entrys_kind() {
-        // `full_transcript_metadata.zig:40-52@481104fd`, the same instant: a
-        // test build reads its zone from `local_time`'s test zone, UTC.
-        assert_eq!(
-            stamp(1_704_164_645_006).as_deref(),
-            Some("2024-01-02 03:04:05.006 UTC")
-        );
-        assert_eq!(stamp(AT).as_deref(), Some("2026-10-06 14:43:50.620 UTC"));
-        // Leap day and the last moment upstream prints.
-        assert_eq!(
-            stamp(951_782_400_000).as_deref(),
-            Some("2000-02-29 00:00:00.000 UTC")
-        );
-        assert_eq!(
-            stamp(253_402_300_799_999).as_deref(),
-            Some("9999-12-31 23:59:59.999 UTC")
-        );
-        // No header at all for a moment upstream refuses to print.
-        assert_eq!(stamp(0), None);
-        assert_eq!(stamp(-1), None);
-        assert_eq!(stamp(253_402_300_800_000), None);
-        // West of UTC, the day before; and a zone with no plain name.
-        let est = crate::local_time::Zone {
-            offset_s: -5 * 3600,
-            name: b"EST",
-        };
-        crate::local_time::with_test_zone(Some(est), || {
-            assert_eq!(
-                stamp(1_704_164_645_006).as_deref(),
-                Some("2024-01-01 22:04:05.006 EST")
-            );
-        });
-        let unnamed = crate::local_time::Zone {
-            offset_s: 5 * 3600 + 45 * 60,
-            name: b"\x1b]0;x\x07",
-        };
-        crate::local_time::with_test_zone(Some(unnamed), || {
-            assert_eq!(
-                stamp(1_704_164_645_006).as_deref(),
-                Some("2024-01-02 08:49:05.006 +0545")
-            );
-        });
-    }
-
-    #[test]
-    fn each_entry_sits_under_its_header_with_one_blank_row_between_entries() {
+    fn each_entry_says_when_it_happened_with_one_blank_row_between_entries() {
+        // `fx-fulltranscript-40x120-full`: the day a prompt was sent is under
+        // it, a call's line right under the text it wrote, and the turn's
+        // totals after the moment they were counted.
         let mut record = record();
         record.welcome();
         record.prompt("run the loop");
         record.answer("Now a missing file.\n");
+        record.called(call(answered(None)));
         record.usage("  5s (\u{2191}3 \u{2193}200)");
         let rows = screen(&record);
-        let text: Vec<&str> = rows.iter().map(String::as_str).collect();
-        assert!(text[0].starts_with("x\u{1d487}x v"), "{text:?}");
+        assert!(rows[0].starts_with("x\u{1d487}x v"), "{rows:?}");
         assert_eq!(
-            &text[1..13],
+            &rows[1..11],
             [
                 "",
-                "  2026-10-06 14:43:50.620 UTC \u{b7} Prompt",
                 "\u{2503} run the loop",
+                "  Oct 6 14:43:50",
                 "",
-                "  2026-10-06 14:43:50.620 UTC \u{b7} Response",
                 "  Now a missing file.",
+                "  14:43:50 \u{b7} model-a \u{b7} 0.3 s \u{b7} in 1,200 \u{b7} out 40",
                 "",
-                "  2026-10-06 14:43:50.620 UTC \u{b7} Usage",
-                "  5s (\u{2191}3 \u{2193}200)",
-                "",
+                "  Turn \u{b7} 14:43:50 \u{b7} 5s (\u{2191}3 \u{2193}200)",
                 "",
                 "",
             ]
         );
     }
 
-    #[test]
-    fn the_footer_is_upstreams_four_rows_under_the_record() {
-        // `fx-tools-single-40x120-full` rows 37-40, and their SGR.
-        let rows = record().rows(120, 40, DARK, "STATUS");
-        assert_eq!(rows.len(), 40);
-        assert_eq!(rows[36], "");
-        assert_eq!(
-            rows[37],
-            "\u{1b}[38;5;255m\u{2503}\u{1b}[0m \u{1b}[38;5;245mfull detail \u{b7} ctrl+o close \u{b7} pgup/pgdn scroll \u{b7} esc close\u{1b}[0m"
-        );
-        assert_eq!(rows[38], "");
-        assert_eq!(rows[39], "STATUS");
-        // The caret rests on the blank row under the text.
-        assert_eq!(record().caret(40), (39, 0));
+    /// A request to `model-a` that settled at [`AT`].
+    fn call(end: CallEnd) -> ModelCall {
+        let counted = matches!(end, CallEnd::Answered { .. });
+        ModelCall {
+            at_ms: AT,
+            elapsed_ms: 300,
+            provider: "gateway".to_string(),
+            model: "fake/model-a".to_string(),
+            input_tokens: counted.then_some(1_200),
+            output_tokens: counted.then_some(40),
+            end,
+            ..ModelCall::default()
+        }
+    }
+
+    fn answered(on_try: Option<u32>) -> CallEnd {
+        CallEnd::Answered {
+            finish: "stop".to_string(),
+            on_try,
+        }
+    }
+
+    fn failed(resent: Option<u32>) -> CallEnd {
+        CallEnd::Failed {
+            failure: "server_error".to_string(),
+            detail: Some("HTTP 500 \u{b7} upstream exploded".to_string()),
+            retry_after_s: None,
+            resent: resent.map(|on_try| crate::session::Resent {
+                on_try,
+                cause: "Gateway error".to_string(),
+            }),
+        }
     }
 
     #[test]
-    fn a_short_screen_gives_up_the_footers_rows_before_the_record_and_never_overflows() {
-        for (height, footer) in [
-            (5u16, vec![Part::Gap, Part::Text, Part::Gap, Part::Status]),
-            (4, vec![Part::Text, Part::Gap, Part::Status]),
-            (3, vec![Part::Text, Part::Status]),
-            (2, vec![Part::Text]),
-            (1, vec![]),
-        ] {
-            let layout = Layout::of(height);
-            assert_eq!(layout.footer, footer, "{height} rows");
-            assert!(layout.viewport >= 1, "{height} rows left no record");
+    fn a_failed_call_is_two_lines_apart_from_the_text_and_an_error_only_when_nothing_went_again() {
+        // `fx-interrupt-recovery-40x120-full`, and a last failure.
+        let mut record = record();
+        record.prompt("try it");
+        record.called(call(failed(Some(2))));
+        record.answer("Recovered answer.\n");
+        record.called(call(answered(Some(2))));
+        record.called(call(failed(None)));
+        assert_eq!(
+            &screen(&record)[3..12],
+            [
+                "  14:43:50 \u{b7} Gateway error \u{b7} retrying (try 2)",
+                "    gateway \u{b7} model-a \u{b7} server error",
+                "",
+                "  Recovered answer.",
+                "  14:43:50 \u{b7} model-a \u{b7} 0.3 s \u{b7} in 1,200 \u{b7} out 40 \u{b7} recovered on try 2",
+                "",
+                "  Error \u{b7} 14:43:50 \u{b7} server error",
+                "    gateway \u{b7} model-a",
+                "",
+            ]
+        );
+        // Grey, every row.
+        let painted = record.rows(120, 40, DARK, None);
+        assert_eq!(
+            painted[9],
+            "\u{1b}[38;5;245m  Error \u{b7} 14:43:50 \u{b7} server error\u{1b}[0m"
+        );
+    }
+
+    #[test]
+    fn a_calls_line_goes_above_the_tools_its_reply_was_writing_and_above_a_stops_line() {
+        // `appendFullOnlyNoticeAtomic` (`store.zig@v0.0.21`): what the reply
+        // wrote begins after it, so its line is above them, and a stopped
+        // call's above the line that says the turn was.
+        let mut record = record();
+        record.tool_written("a", &read("a.txt"));
+        record.tool_written("b", &read("b.txt"));
+        assert_eq!(
+            &screen(&record)[..4],
+            [
+                "\u{25cf} Preparing to read a.txt",
+                TIME,
+                "",
+                "\u{25cf} Preparing to read b.txt"
+            ]
+        );
+        record.called(call(answered(None)));
+        record.tool_started("a", &read("a.txt"));
+        let rows = screen(&record);
+        assert!(rows[0].contains("model-a"), "{rows:#?}");
+        assert_eq!(rows[2], "\u{25cf} Reading a.txt");
+        assert_eq!(rows[5], "\u{25cf} Preparing to read b.txt");
+        // The rest of a reply that is not used never was.
+        record.tools_unwritten();
+        assert!(!screen(&record).iter().any(|row| row.contains("b.txt")));
+        // What came for a call finds it wherever it now is.
+        record.observe(&UiEvent::ToolDetail {
+            call_id: "a".into(),
+            detail: Detail::Result("one".into()),
+        });
+        assert_eq!(screen(&record)[4], "    one");
+
+        let mut record = self::record();
+        record.answer("half\n");
+        record.block(
+            &[("\u{25aa} Cancelled".to_string(), DocumentRow::Plain)],
+            Mode::Dark,
+        );
+        record.called(call(CallEnd::Stopped));
+        assert_eq!(
+            &screen(&record)[..4],
+            [
+                "  half",
+                "  14:43:50 \u{b7} model-a \u{b7} 0.3 s \u{b7} cancelled",
+                "",
+                "\u{25aa} Cancelled"
+            ]
+        );
+    }
+
+    #[test]
+    fn half_an_answer_is_taken_back_when_the_whole_one_takes_its_place() {
+        let mut record = record();
+        record.prompt("ask");
+        record.answer("The half, with code.\n\n```sh\nx\n```\n");
+        record.called(call(failed(Some(2))));
+        record.take_back();
+        record.answer("The whole.\n");
+        record.called(call(answered(Some(2))));
+        let rows = screen(&record);
+        assert!(!rows.iter().any(|row| row.contains("half")), "{rows:#?}");
+        assert!(rows[3].contains("retrying (try 2)"), "{rows:#?}");
+        assert_eq!(rows[6], "  The whole.");
+        assert!(rows[7].contains("recovered on try 2"), "{rows:#?}");
+        // One that another request wrote stays, whatever is taken back.
+        record.answer("Half of the next.\n");
+        record.take_back();
+        assert_eq!(screen(&record)[6], "  The whole.");
+        // And nothing is where something else was written since.
+        record.notice(&Notice::neutral("note", "between"));
+        record.take_back();
+        assert_eq!(screen(&record)[6], "  The whole.");
+    }
+
+    #[test]
+    fn a_line_names_its_day_only_when_the_entry_above_it_was_of_another() {
+        // A session gone on with the next day (`formatLineTime`).
+        const DAY: i64 = 86_400_000;
+        let mut record = record();
+        record.stamp_with(Some(AT));
+        record.usage("1s");
+        record.stamp_with(Some(AT + DAY));
+        record.notice(&Notice::neutral("status", "on"));
+        record.notice(&Notice::neutral("status", "off"));
+        record.stamp_with(Some(AT + 2 * DAY));
+        record.tool_started("a", &read("a.txt"));
+        let rows = screen(&record);
+        assert_eq!(rows[0], "  Turn \u{b7} 14:43:50 \u{b7} 1s");
+        assert_eq!(rows[2], "  Oct 7 14:43:50 \u{b7} status: on");
+        assert_eq!(rows[4], "  14:43:50 \u{b7} status: off");
+        assert_eq!(rows[7], "    Oct 8 14:43:50");
+        // What is above decides it, so a line laid out already is again when
+        // that changes.
+        record.stamp_with(Some(AT + DAY));
+        record.insert(1, Body::Notice(Notice::neutral("late", "")));
+        assert_eq!(
+            screen(&record)[4],
+            "  14:43:50 \u{b7} status: on",
+            "{:#?}",
+            screen(&record)
+        );
+    }
+
+    #[test]
+    fn the_keys_are_the_last_row_under_a_blank_one() {
+        // `fx-fulltranscript-40x120-full` rows 39 and 40, and their SGR.
+        let rows = record().rows(120, 40, DARK, None);
+        assert_eq!(rows.len(), 40);
+        assert_eq!(rows[38], "");
+        assert_eq!(
+            rows[39],
+            "  \u{1b}[38;5;245mesc close \u{b7} pgup/pgdn scroll\u{1b}[0m"
+        );
+        assert_eq!(record().caret(40), (40, 0));
+        // A setting's note stands at its right end.
+        let note = StatusNote::of(&Notice::neutral("fast", "on"));
+        let rows = plain(&record().rows(120, 40, DARK, Some(&note)));
+        assert!(rows[39].starts_with("  esc close"), "{:?}", rows[39]);
+        assert!(rows[39].ends_with(" fast: on"), "{:?}", rows[39]);
+        assert_eq!(wrap::width(&rows[39]), 120);
+    }
+
+    #[test]
+    fn a_short_screen_gives_up_the_blank_row_and_then_the_keys_before_the_record() {
+        for (height, shows, keys) in [(5u16, 3, true), (3, 1, true), (2, 1, true), (1, 1, false)] {
+            assert_eq!(viewport(height), shows, "{height} rows");
             let mut record = record();
             record.prompt("a prompt long enough to wrap on a narrow screen of twenty cells");
-            let rows = record.rows(20, height, DARK, "status");
+            let rows = record.rows(20, height, DARK, None);
             assert_eq!(rows.len(), usize::from(height));
             for row in &rows {
                 assert!(wrap::width(row) <= 20, "{row:?}");
             }
+            let last = plain(&rows).pop().expect("a row");
+            assert_eq!(last.contains("esc close"), keys, "{height} rows: {last:?}");
             let (caret, _) = record.caret(height);
             assert!((1..=height).contains(&caret));
         }
     }
 
     #[test]
-    fn header_rows_are_dim_and_detail_rows_open_on_a_plain_rail() {
-        // `fx-tools-single-40x120-full.ansi` rows 10, 20 and 22.
+    fn what_is_under_a_call_is_dim_four_columns_in() {
+        // `fx-fulltranscript-40x120-full.ansi`.
         let mut record = record();
         record.tool_started("c1", &command("echo boom; echo err >&2; exit 3"));
         record.observe(&UiEvent::ToolDetail {
@@ -3591,13 +3598,17 @@ mod tests {
             },
         });
         record.tool_finished("c1", &finished(true, "", Outcome::Exited(3), None));
-        let rows = record.rows(120, 40, DARK, "");
+        let rows = record.rows(120, 40, DARK, None);
         assert_eq!(
-            rows[0],
-            "\u{1b}[38;5;245m  2026-10-06 14:43:50.620 UTC \u{b7} Tool\u{1b}[0m"
+            &rows[1..6],
+            [
+                "\u{1b}[38;5;245m    14:43:50\u{1b}[0m",
+                "\u{1b}[38;5;245m    boom\u{1b}[0m",
+                "\u{1b}[38;5;245m    err\u{1b}[0m",
+                "\u{1b}[38;5;245m    exit code 3\u{1b}[0m",
+                "",
+            ]
         );
-        assert!(rows.contains(&"\u{2502}\u{1b}[38;5;245m boom\u{1b}[0m".to_string()));
-        assert!(rows.contains(&"\u{2502}\u{1b}[38;5;245m exit code 3\u{1b}[0m".to_string()));
     }
 
     #[test]
@@ -3608,18 +3619,29 @@ mod tests {
         let mut record = record();
         record.tool_started("c", &command("echo boom; exit 3"));
         record.tool_finished("c", &finished(true, "", Outcome::Exited(3), None));
-        let rows = record.rows(120, 40, DARK, "");
+        let rows = record.rows(120, 40, DARK, None);
         assert_eq!(
-            rows[1],
+            rows[0],
             "\u{1b}[38;5;252m\u{25cf}\u{1b}[0m Exited 3 \u{1b}[38;5;252mecho\u{1b}[39m boom\u{1b}[38;5;252m;\u{1b}[39m \u{1b}[38;5;252mexit\u{1b}[39m 3"
         );
+        // One that is not over yet has no colour for its mark
+        // (`fx-p5-transcript-tools-40x120-full-running`).
+        let mut record = self::record();
+        record.tool_written("w", &read("a.txt"));
+        record.tool_started("r", &read("b.txt"));
+        for (at, line) in [(0, "Preparing to read a.txt"), (3, "Reading b.txt")] {
+            assert_eq!(
+                record.rows(120, 40, DARK, None)[at],
+                format!("\u{25cf}\u{1b}[0m {line}")
+            );
+        }
         // One that did what it was asked has a dimmer mark
         // (`fx-resume-tools-40x120-live-ctrl-o-up1`).
         let mut record = self::record();
         record.tool_started("r", &read("a.txt"));
         record.tool_finished("r", &finished(true, "", Outcome::Finished, None));
         assert_eq!(
-            record.rows(120, 40, DARK, "")[1],
+            record.rows(120, 40, DARK, None)[0],
             "\u{1b}[38;5;250m\u{25cf}\u{1b}[0m Read a.txt"
         );
     }
@@ -3665,20 +3687,20 @@ mod tests {
         assert_eq!(
             &rows[..16],
             [
-                "  2026-10-06 14:43:50.620 UTC \u{b7} Tool",
                 "\u{25cf} Couldn't read missing.txt: Path not found: missing.txt",
-                "\u{2502}  Path not found: missing.txt",
+                TIME,
+                "    Path not found: missing.txt",
                 "",
-                "  2026-10-06 14:43:50.620 UTC \u{b7} Tool",
                 "\u{25cf} Exited 3 echo boom; echo err >&2; exit 3",
-                "\u{2502} boom",
-                "\u{2502} err",
-                "\u{2502} exit code 3",
+                TIME,
+                "    boom",
+                "    err",
+                "    exit code 3",
                 "",
-                "  2026-10-06 14:43:50.620 UTC \u{b7} Tool",
                 "\u{25cf} Read a.txt",
-                "\u{2502}  1    alpha line 1",
-                "\u{2502}  2    alpha line 2",
+                TIME,
+                "    1    alpha line 1",
+                "    2    alpha line 2",
                 "",
                 "",
             ]
@@ -3703,11 +3725,12 @@ mod tests {
         record.tool_finished("e1", &finished(false, "declined", Outcome::Denied, None));
         let rows = screen(&record);
         assert_eq!(
-            &rows[1..4],
+            &rows[..4],
             [
-                "\u{25cf} Denied a.txt",
-                "\u{2502}  old_string: alpha line 2",
-                "\u{2502}  new_string: ALPHA LINE TWO",
+                "\u{2298} Denied a.txt",
+                "    old_string: alpha line 2",
+                "    new_string: ALPHA LINE TWO",
+                TIME,
             ]
         );
 
@@ -3722,8 +3745,7 @@ mod tests {
         record.tool_started("t", &command("ls"));
         record.tool_finished("t", &finished(true, "", Outcome::Exited(0), None));
         let rows = screen(&record);
-        assert_eq!(rows[1], "\u{25cf} Ran ls");
-        assert_eq!(rows[2], "");
+        assert_eq!(&rows[..3], ["\u{25cf} Ran ls", TIME, ""]);
 
         // Upstream's own rule, and only it: every argument but the captured
         // command's `exec` and a value the row already shows
@@ -3741,16 +3763,15 @@ mod tests {
         record.tool_started("t", &command("ls"));
         record.tool_finished("t", &finished(true, "", Outcome::Exited(0), None));
         let rows = screen(&record);
-        assert_eq!(&rows[1..4], ["\u{25cf} Ran ls", "\u{2502}  cwd: sub", ""]);
+        assert_eq!(&rows[..3], ["\u{25cf} Ran ls", "    cwd: sub", TIME]);
     }
 
     #[test]
     fn a_result_wraps_at_the_screens_edge_by_character_as_upstreams_stored_result_does() {
         // `fx-read-failures-40x120-ctrl-o`: the envelope's rows are 120 cells,
-        // broken mid-word (`…"message":"read_file requires a regular
-        // file","detai` / `│  ls":{…`): a stored result is written through
+        // broken mid-word: a stored result is written through
         // the row walker, which breaks at the screen's last column and
-        // repeats the rail (`appendWithSoftWrapPrefix`,
+        // repeats the indent (`appendWithSoftWrapPrefix`,
         // `full_transcript_screen.zig:3811-3870`), not word by word as an
         // argument is.
         let mut record = record();
@@ -3772,25 +3793,24 @@ mod tests {
             .position(|row| row.ends_with("Couldn't read src"))
             .expect("the row");
         assert_eq!(
-            &rows[at + 1..at + 3],
+            &rows[at + 2..at + 4],
             [
-                format!("\u{2502}  {} {}", "a".repeat(100), "b".repeat(16)),
-                format!("\u{2502}  {}", "b".repeat(14)),
+                format!("    {} {}", "a".repeat(100), "b".repeat(15)),
+                format!("    {}", "b".repeat(15)),
             ]
         );
     }
 
     #[test]
-    fn a_trailing_line_break_is_no_rail_row_an_argument_drops_it_and_a_result_leaves_a_blank() {
+    fn a_trailing_line_break_is_no_row_an_argument_drops_it_and_a_result_leaves_a_blank() {
         // `fx-resume-tools-40x120-ctrl-o` / `-live-ctrl-o-up1` (D1 receipts):
         // a refused write's `content: new file\nsecond line\n` ends on its
-        // second line, and a glob's `…\n - src/main.rs\n` on a blank row with
-        // no rail before the next entry's gap. An argument is written without
+        // second line, and a glob's `…\n - src/main.rs\n` on a blank row
+        // before the next entry's gap. An argument is written without
         // its one trailing break (`appendTerminalSafeToolOutputInterruptible`,
         // `full_transcript_screen.zig:6381-6383`); a result's ends its last
         // row, and the line the detail closes with after it is that blank
-        // (`appendDetailContent`, `:6618-6642`). A break inside either keeps
-        // its rail.
+        // (`appendDetailContent`, `:6618-6642`).
         let input = json!({"path": "c.txt", "content": "new file\n\nsecond line\n"});
         let mut record = record();
         record.observe(&UiEvent::ToolDetail {
@@ -3819,12 +3839,13 @@ mod tests {
             .position(|row| row.ends_with("Denied c.txt"))
             .expect("the refused write");
         assert_eq!(
-            &rows[denied..denied + 5],
+            &rows[denied..denied + 6],
             [
-                "\u{25cf} Denied c.txt",
-                "\u{2502}  content: new file",
-                "\u{2502}  ",
-                "\u{2502}  second line",
+                "\u{2298} Denied c.txt",
+                "    content: new file",
+                "    ",
+                "    second line",
+                TIME,
                 "",
             ]
         );
@@ -3833,12 +3854,13 @@ mod tests {
             .position(|row| row.ends_with("Matched **/*.rs"))
             .expect("the glob");
         assert_eq!(
-            &rows[matched..matched + 6],
+            &rows[matched..matched + 7],
             [
                 "\u{25cf} Matched **/*.rs",
-                "\u{2502}  [glob] 1 matches for **/*.rs",
-                "\u{2502}  ",
-                "\u{2502}   - src/main.rs",
+                TIME,
+                "    [glob] 1 matches for **/*.rs",
+                "    ",
+                "     - src/main.rs",
                 "",
                 "",
             ]
@@ -3873,7 +3895,7 @@ mod tests {
             call_id: "w".into(),
             detail: Detail::Result("Wrote c.txt".into()),
         });
-        let before = plain(&record.rows(120, 40, DARK, ""));
+        let before = plain(&record.rows(120, 40, DARK, None));
         assert!(
             before.iter().any(|row| row.contains("content: new file")),
             "until the change arrives the arguments say what was asked: {before:?}"
@@ -3882,11 +3904,16 @@ mod tests {
             call_id: "w".into(),
             detail: Detail::Change(ApprovalDiff::of("", "new file\n")),
         });
-        let rows = record.rows(120, 40, DARK, "");
+        let rows = record.rows(120, 40, DARK, None);
         let plain = plain(&rows);
         assert_eq!(
-            &plain[1..4],
-            ["\u{25cf} Wrote c.txt +1", "", "  \u{2502} 1 + new file"]
+            &plain[..4],
+            [
+                "\u{25cf} Wrote c.txt +1",
+                TIME,
+                "",
+                "  \u{2502} 1 + new file"
+            ]
         );
         assert_eq!(rows[3], "\u{1b}[38;5;252m  \u{2502} 1 + new file\u{1b}[0m");
         assert!(
@@ -4585,7 +4612,7 @@ mod tests {
                 }),
             ),
         );
-        let made = plain(&record.rows(120, 40, DARK, ""));
+        let made = plain(&record.rows(120, 40, DARK, None));
         assert!(
             made.iter().any(|row| row == "  \u{2502} 1 - a")
                 && made.iter().any(|row| row == "  \u{2502} 1 + b"),
@@ -4599,7 +4626,7 @@ mod tests {
         });
         refused.tool_started("e", &shown);
         refused.tool_finished("e", &finished(false, "denied", Outcome::Denied, None));
-        let refused = plain(&refused.rows(120, 40, DARK, ""));
+        let refused = plain(&refused.rows(120, 40, DARK, None));
         assert!(
             refused.iter().any(|row| row.contains("new_string: b")),
             "a change that was not made shows what was asked: {refused:?}"
@@ -4623,7 +4650,7 @@ mod tests {
             record.tool_finished("e", &finished(ok, "the tool's sentence", outcome, None));
             screen(&record)
                 .iter()
-                .any(|row| row == "\u{2502}  the tool's sentence")
+                .any(|row| row == "    the tool's sentence")
         };
         assert!(!said(true, Outcome::Finished), "a change that was made");
         assert!(!said(false, Outcome::Denied), "a change the user refused");
@@ -4638,9 +4665,9 @@ mod tests {
         let input = json!({"path": "c.txt", "content": "x"});
         let mut record = record();
         record.tool_started("w", &crate::tools::mutate::WRITE_FILE.shown(&input));
-        assert!(screen(&record)[..36].iter().all(String::is_empty));
+        assert!(screen(&record)[..39].iter().all(String::is_empty));
         record.tool_finished("w", &finished(false, "no", Outcome::Denied, None));
-        assert_eq!(screen(&record)[1], "\u{25cf} Denied c.txt");
+        assert_eq!(screen(&record)[0], "\u{2298} Denied c.txt");
     }
 
     #[test]
@@ -4649,17 +4676,26 @@ mod tests {
         record.tool_started("c", &command("sleep 30"));
         record.turn_over();
         let rows = screen(&record);
-        assert_eq!(&rows[1..3], ["\u{25aa} Cancelled sleep 30", ""]);
+        assert_eq!(&rows[..3], ["\u{25aa} Cancelled sleep 30", TIME, ""]);
         // The group's own `▪ Cancelled …` line is the inline transcript's:
         // upstream's full screen does not repeat it (`fx-approvals-cc-40x120-full`).
         assert!(!rows.iter().any(|row| row.contains("What can")));
     }
 
-    /// The kinds of the screen's headers, in order.
-    fn header_kinds(rows: &[String]) -> Vec<&str> {
-        rows.iter()
-            .filter_map(|row| row.split_once(" UTC \u{b7} ").map(|(_, kind)| kind))
+    /// What each entry that shows something is, in order, and its moment:
+    /// `/trace`'s names for them.
+    fn entries(record: &FullTranscript) -> Vec<(&'static str, i64)> {
+        record
+            .traced(120, DARK)
+            .0
+            .iter()
+            .filter(|entry| entry.rows.iter().any(|row| !row.trim().is_empty()))
+            .map(|entry| (entry.kind, entry.at_ms))
             .collect()
+    }
+
+    fn kinds(record: &FullTranscript) -> Vec<&'static str> {
+        entries(record).into_iter().map(|(kind, _)| kind).collect()
     }
 
     /// `chunks` through a presenter of their own, each fed at the moment
@@ -4681,35 +4717,26 @@ mod tests {
         record.stamp_with(None);
     }
 
-    /// A header row as the screen writes it, colour left out.
-    fn header_at(at_ms: i64, kind: &str) -> String {
-        format!("  {} \u{b7} {kind}", stamp(at_ms).expect("a stamp"))
-    }
-
     #[test]
-    fn the_text_after_a_code_block_a_table_or_a_rule_is_a_response_of_its_own() {
-        // fx v0.0.16's store makes each completed block an entry of its own
+    fn the_text_after_a_code_block_a_table_or_a_rule_is_an_entry_of_its_own() {
+        // fx's store makes each completed block an entry of its own
         // and opens a new assistant entry on the next text
-        // (`store.zig:2955-3075`, `:3103-3150@481104fd`), and its screen
-        // heads each assistant entry with its own moment
-        // (`full_transcript_screen.zig:5934-5958`, `:6028-6056`):
-        // `fx-fulltranscript-response-split-40x120-full-table`, `-full-rule`,
-        // `fx-p5-modified-page-keys-40x120-full` rows 1 and 32.
-        for (case, lead, block, tail) in [
+        // (`store.zig:2955-3075`, `:3103-3150@481104fd`), of its own moment.
+        for (kind, lead, block, tail) in [
             (
-                "code",
+                "assistant code block",
                 "Lead line.\n\n",
                 "```sh\necho end\n```\n",
                 "\nDone.\n",
             ),
             (
-                "table",
+                "assistant table",
                 "Before the table.\n\n",
                 "| name | size |\n|---|---|\n| alpha | 1 |\n",
                 "\nAfter the table.\n",
             ),
             (
-                "rule",
+                "assistant thematic rule",
                 "Above the rule.\n\n",
                 "---\n",
                 "\nBelow the rule.\n",
@@ -4721,89 +4748,69 @@ mod tests {
                 &mut record,
                 &[(AT, lead), (AT + 100, block), (AT + 200, tail)],
             );
-            let rows = screen(&record);
+            let split = entries(&record);
             assert_eq!(
-                header_kinds(&rows),
-                ["Prompt", "Response", "Response"],
-                "{case}: {rows:#?}"
+                split.iter().map(|(kind, _)| *kind).collect::<Vec<_>>(),
+                ["user", "assistant", kind, "assistant"]
             );
+            // The text after it is of the moment the first of it came: the
+            // blank line under the fence or the rule, or the one that ends
+            // the table.
+            assert_eq!((split[1].1, split[3].1), (AT, AT + 200), "{kind}");
+            // One blank row on each side of the block.
+            let rows = screen(&record);
             let first = rows
                 .iter()
-                .position(|row| row.ends_with("\u{b7} Response"))
-                .expect("a first header");
-            assert_eq!(rows[first], header_at(AT, "Response"), "{case}");
-            assert_eq!(rows[first + 1], format!("  {}", lead.trim()), "{case}");
+                .position(|row| *row == format!("  {}", lead.trim()))
+                .expect("the text before it");
             let second = rows
                 .iter()
-                .rposition(|row| row.ends_with("\u{b7} Response"))
-                .expect("a second header");
-            // Stamped when the first text after the block came: the blank
-            // line under the fence or the rule, or the one that ends the
-            // table (and completes it, so the table is stamped then too).
-            assert_eq!(rows[second], header_at(AT + 200, "Response"), "{case}");
-            assert_eq!(rows[second + 1], format!("  {}", tail.trim()), "{case}");
-            // One blank row between the block's last row and the header, as
-            // between any two entries, and one between the lead and the block.
-            assert_eq!(rows[second - 1], "", "{case}: {rows:#?}");
-            assert_ne!(rows[second - 2], "", "{case}: {rows:#?}");
-            assert_eq!(rows[first + 2], "", "{case}: {rows:#?}");
-            assert_ne!(rows[first + 3], "", "{case}: {rows:#?}");
+                .position(|row| *row == format!("  {}", tail.trim()))
+                .expect("the text after it");
+            assert_eq!(rows[first + 1], "", "{kind}: {rows:#?}");
+            assert_ne!(rows[first + 2], "", "{kind}: {rows:#?}");
+            assert_eq!(rows[second - 1], "", "{kind}: {rows:#?}");
+            assert_ne!(rows[second - 2], "", "{kind}: {rows:#?}");
         }
     }
 
     #[test]
-    fn a_block_has_no_header_so_an_answer_that_is_one_has_none() {
-        // `metadataKind` gives a table, a code block and a rule no kind
-        // (`full_transcript_screen.zig:6051-6054@481104fd`):
-        // `fx-fulltranscript-response-split-40x120-full-block-only`,
-        // `-full-block-last`, `-full-block-first`, `-full-blocks`.
+    fn a_calls_line_is_right_under_an_answer_that_ends_in_a_block_too() {
+        // `attachesBelow` (`full_transcript_screen.zig@v0.0.21`): a table, a
+        // code block and a rule are the answer as much as its prose is; and a
+        // run that is only line breaks, which an answer ends on after a block,
+        // lays out as nothing and stands between nothing.
         let code = |text: &str| format!("```sh\n{text}\n```\n");
-        // Only a block.
+        for answer in [
+            code("echo only"),
+            format!("Lead line.\n\n{}\n\n", code("echo end")),
+            "| a |\n|---|\n| 1 |\n".to_string(),
+            "Above.\n\n---\n".to_string(),
+        ] {
+            let mut record = record();
+            record.answer(&answer);
+            record.called(call(answered(None)));
+            let rows = screen(&record);
+            let line = rows
+                .iter()
+                .position(|row| row.contains("model-a"))
+                .expect("the call");
+            assert_ne!(rows[line - 1], "", "{answer:?}: {rows:#?}");
+        }
+        // Two blocks with only a blank line between them stand one blank row
+        // apart.
         let mut record = record();
-        record.prompt("go");
-        record.answer(&code("echo only"));
-        let rows = screen(&record);
-        assert_eq!(header_kinds(&rows), ["Prompt"], "{rows:#?}");
-        assert!(rows.contains(&"  echo only".to_string()), "{rows:#?}");
-        // Ends in a block: one header, over the text, and none after.
-        let mut record = self::record();
-        record.prompt("go");
-        record.answer(&format!("Lead line.\n\n{}", code("echo end")));
-        let rows = screen(&record);
-        assert_eq!(header_kinds(&rows), ["Prompt", "Response"], "{rows:#?}");
-        let at = rows
-            .iter()
-            .position(|row| row.ends_with("\u{b7} Response"))
-            .expect("a header");
-        assert_eq!(rows[at + 1], "  Lead line.");
-        // Opens with a block: the header stands over the text after it.
-        let mut record = self::record();
-        record.prompt("go");
-        record.answer(&format!("{}\nThen text.\n", code("echo first")));
-        let rows = screen(&record);
-        assert_eq!(header_kinds(&rows), ["Prompt", "Response"], "{rows:#?}");
-        let at = rows
-            .iter()
-            .position(|row| row.ends_with("\u{b7} Response"))
-            .expect("a header");
-        assert_eq!(rows[at + 1], "  Then text.");
-        assert_eq!(rows[at - 1], "");
-        assert_eq!(rows[at - 3], "  echo first", "{rows:#?}");
-        // Two blocks with only a blank line between them: the blank opens a
-        // run that lays out as nothing, so neither block is headed, and the
-        // two stand one blank row apart.
-        let mut record = self::record();
-        record.prompt("go");
         record.answer(&format!("{}\n{}", code("echo one"), code("echo two")));
         let rows = screen(&record);
-        assert_eq!(header_kinds(&rows), ["Prompt"], "{rows:#?}");
-        let one = rows
-            .iter()
-            .position(|row| row == "  echo one")
-            .expect("the first block");
-        assert_eq!(rows[one + 2], "", "{rows:#?}");
-        assert_ne!(rows[one + 3], "", "{rows:#?}");
-        assert_eq!(rows[one + 4], "  echo two", "{rows:#?}");
+        assert_eq!(rows[1], "  echo one");
+        assert_eq!(rows[3], "", "{rows:#?}");
+        assert_eq!(rows[5], "  echo two", "{rows:#?}");
+        // Under a call that called tools and said nothing, or a notice, it
+        // stands apart.
+        let mut record = self::record();
+        record.notice(&Notice::neutral("note", "x"));
+        record.called(call(answered(None)));
+        assert_eq!(screen(&record)[1], "");
     }
 
     #[test]
@@ -4836,21 +4843,18 @@ mod tests {
                 (AT + 200, "Done.\n"),
             ],
         );
-        let rows = screen(&record);
-        assert_eq!(header_kinds(&rows), ["Prompt", "Response", "Response"]);
-        assert!(rows.contains(&header_at(AT + 100, "Response")), "{rows:#?}");
-        assert!(
-            !rows.contains(&header_at(AT + 200, "Response")),
-            "{rows:#?}"
+        assert_eq!(
+            entries(&record).last(),
+            Some(&("assistant", AT + 100)),
+            "{:?}",
+            entries(&record)
         );
-        // A line break after a call still opens nothing and leaves the group
-        // open (`answer_text_breaks_a_group_and_a_notice_does_not`); after a
-        // block it opens the run, which lays out as nothing until prose joins
-        // it, so an answer that ends so has no header after its block.
+        // After a call a line break opens nothing; after a block it opens the
+        // run, which lays out as nothing until prose joins it.
         let mut record = self::record();
         record.prompt("go");
         streamed(&mut record, &[(AT, "```sh\nx\n```\n"), (AT + 100, "\n\n")]);
-        assert_eq!(header_kinds(&screen(&record)), ["Prompt"]);
+        assert_eq!(kinds(&record), ["user", "assistant code block"]);
     }
 
     #[test]
@@ -4870,19 +4874,18 @@ mod tests {
         let rows = screen(&whole);
         assert_eq!(rows, screen(&bytes));
         assert_eq!(
-            header_kinds(&rows),
-            ["Response", "Response", "Response", "Response"],
+            kinds(&whole),
+            [
+                "assistant",
+                "assistant code block",
+                "assistant",
+                "assistant table",
+                "assistant",
+                "assistant thematic rule",
+                "assistant"
+            ],
             "{rows:#?}"
         );
-        let kinds = |record: &FullTranscript| -> Vec<&'static str> {
-            record
-                .traced(120, DARK)
-                .0
-                .iter()
-                .filter(|entry| entry.rows.iter().any(|row| !row.trim().is_empty()))
-                .map(|entry| entry.kind)
-                .collect()
-        };
         assert_eq!(kinds(&whole), kinds(&bytes));
     }
 
@@ -4903,23 +4906,17 @@ mod tests {
                 (AT + 3, "\nLast."),
             ],
         );
-        let (timeline, _) = record.traced(120, DARK);
-        let listed: Vec<(i64, &str)> = timeline
-            .iter()
-            .filter(|entry| entry.rows.iter().any(|row| !row.trim().is_empty()))
-            .map(|entry| (entry.at_ms, entry.kind))
-            .collect();
         assert_eq!(
-            listed,
+            entries(&record),
             [
-                (AT, "user"),
-                (AT, "assistant"),
-                (AT, "assistant code block"),
-                (AT + 1, "assistant"),
-                (AT + 2, "assistant table"),
-                (AT + 2, "assistant"),
-                (AT + 2, "assistant thematic rule"),
-                (AT + 3, "assistant"),
+                ("user", AT),
+                ("assistant", AT),
+                ("assistant code block", AT),
+                ("assistant", AT + 1),
+                ("assistant table", AT + 2),
+                ("assistant", AT + 2),
+                ("assistant thematic rule", AT + 2),
+                ("assistant", AT + 3),
             ]
         );
     }
@@ -4941,39 +4938,19 @@ mod tests {
                 (AT + 200, "After the code.\n"),
             ],
         );
-        let rows = screen(&record);
-        assert_eq!(
-            header_kinds(&rows),
-            ["Prompt", "Response", "Response"],
-            "{rows:#?}"
-        );
-        let second = rows
-            .iter()
-            .rposition(|row| row.ends_with("\u{b7} Response"))
-            .expect("a second header");
         // The block completes on the line after it, so the run after it
         // opens, and is stamped, with that line.
-        assert_eq!(rows[second], header_at(AT + 200, "Response"));
-        assert_eq!(rows[second + 1], "  After the code.");
-        assert!(
-            rows[..second]
-                .iter()
-                .any(|row| row.contains("indented code")),
-            "{rows:#?}"
-        );
-        let (timeline, _) = record.traced(120, DARK);
-        let kinds: Vec<&str> = timeline
-            .iter()
-            .filter(|entry| entry.rows.iter().any(|row| !row.trim().is_empty()))
-            .map(|entry| entry.kind)
-            .collect();
         assert_eq!(
-            kinds,
-            ["user", "assistant", "assistant code block", "assistant"]
+            entries(&record),
+            [
+                ("user", AT),
+                ("assistant", AT),
+                ("assistant code block", AT + 200),
+                ("assistant", AT + 200)
+            ]
         );
         // A fence the stream never closes, and a table the stream ends: each
-        // a block of its own at the finish, under the run before it, with
-        // nothing headed after it.
+        // a block of its own at the finish, under the run before it.
         for (case, tail, kind) in [
             ("code", "```sh\necho open", "assistant code block"),
             (
@@ -4985,30 +4962,16 @@ mod tests {
             let mut record = self::record();
             record.prompt("go");
             streamed(&mut record, &[(AT, "Lead line.\n\n"), (AT + 100, tail)]);
-            let rows = screen(&record);
-            assert_eq!(
-                header_kinds(&rows),
-                ["Prompt", "Response"],
-                "{case}: {rows:#?}"
-            );
-            let (timeline, _) = record.traced(120, DARK);
-            let kinds: Vec<&str> = timeline
-                .iter()
-                .filter(|entry| entry.rows.iter().any(|row| !row.trim().is_empty()))
-                .map(|entry| entry.kind)
-                .collect();
-            assert_eq!(kinds, ["user", "assistant", kind], "{case}");
+            assert_eq!(kinds(&record), ["user", "assistant", kind], "{case}");
         }
     }
 
     #[test]
     fn the_rows_around_a_block_are_one_blank_row_each_as_the_document_has_them() {
         // Blank rows included: one between the lead and the block, one
-        // between the block and the next run's header, none doubled where an
+        // between the block and the next run, none doubled where an
         // entry lays out as nothing (`renderedBlockHasContent`,
-        // `transcript_blocks.zig:2114@481104fd`), as in
-        // `fx-fulltranscript-response-split-40x120-full-block-first` rows
-        // 25-35 and `-full-blocks` rows 24-36.
+        // `transcript_blocks.zig:2114@481104fd`).
         let mut record = record();
         record.prompt("go");
         record
@@ -5016,18 +4979,13 @@ mod tests {
         // The summary as the shell hands it over, its gutter included.
         record.usage("  0s (\u{2191}1 \u{2193}2)");
         let rows = screen(&record);
-        let first = rows
-            .iter()
-            .position(|row| row.ends_with("\u{b7} Prompt"))
-            .expect("the prompt's header");
         let rule = |n: usize| format!("  {}", "\u{2500}".repeat(n));
         assert_eq!(
-            rows[first..first + 19],
+            rows[..16],
             [
-                header_at(AT, "Prompt"),
                 "\u{2503} go".to_string(),
+                "  Oct 6 14:43:50".to_string(),
                 String::new(),
-                header_at(AT, "Response"),
                 "  Lead line.".to_string(),
                 String::new(),
                 "  \u{2500} sh \u{2500}\u{2500}\u{2500}".to_string(),
@@ -5038,11 +4996,9 @@ mod tests {
                 "  echo two".to_string(),
                 rule(8),
                 String::new(),
-                header_at(AT, "Response"),
                 "  Last line.".to_string(),
                 String::new(),
-                header_at(AT, "Usage"),
-                "  0s (\u{2191}1 \u{2193}2)".to_string(),
+                "  Turn \u{b7} 14:43:50 \u{b7} 0s (\u{2191}1 \u{2193}2)".to_string(),
             ],
             "{rows:#?}"
         );
@@ -5098,7 +5054,7 @@ mod tests {
             });
             let before = screen(&record);
             assert_eq!(before[0], "", "{case}: {before:#?}");
-            assert!(before[1].ends_with("\u{b7} Usage"), "{case}: {before:#?}");
+            assert!(before[1].starts_with("  Turn"), "{case}: {before:#?}");
             let at_60 = plain(&record.all_rows(60, DARK));
             let block_60 = at_60
                 .iter()
@@ -5119,7 +5075,7 @@ mod tests {
     }
 
     #[test]
-    fn no_group_has_a_header_whatever_stands_between_its_calls() {
+    fn a_call_is_a_line_of_its_own_whatever_stands_between_it_and_the_next() {
         let mut record = record();
         record.tool_started("a", &read("a.txt"));
         record.notice(&Notice::neutral("note", "between"));
@@ -5127,294 +5083,177 @@ mod tests {
         record.answer("text\n");
         record.tool_started("c", &read("c.txt"));
         let rows = screen(&record);
-        let headers: Vec<&String> = rows
+        let lines: Vec<&String> = rows
             .iter()
             .filter(|row| row.starts_with('\u{25cf}'))
             .collect();
         assert_eq!(
-            headers,
+            lines,
             [
                 "\u{25cf} Reading a.txt",
                 "\u{25cf} Reading b.txt",
                 "\u{25cf} Reading c.txt"
             ]
         );
-        // Line breaks alone open no response.
+        // Line breaks alone open no answer.
         let mut record = self::record();
         record.tool_started("a", &read("a.txt"));
         record.answer("\n");
         record.tool_started("b", &read("b.txt"));
-        let rows = screen(&record);
-        assert!(!rows.iter().any(|row| row.contains("Response")));
+        assert_eq!(kinds(&record), ["tool", "tool"]);
     }
 
     #[test]
-    fn a_notice_is_the_documents_notice_and_an_error_is_headed_error() {
+    fn a_notice_is_a_grey_line_after_its_time_and_an_error_says_so_first() {
+        // `appendNoticeLines` (`full_transcript_screen.zig@v0.0.21`): no glyph
+        // here, its later lines and its wrapped rows four columns in.
         let mut record = record();
         record.notice(&Notice::neutral("status", "model=a\nmode=auto"));
         record.notice(&Notice::error("system", "it broke"));
+        record.notice(&Notice::warning("", "bare \u{261d}"));
         let rows = screen(&record);
         assert_eq!(
             &rows[..7],
             [
-                "  2026-10-06 14:43:50.620 UTC \u{b7} Notice",
-                "» status: model=a",
-                "  mode=auto",
+                "  14:43:50 \u{b7} status: model=a",
+                "    mode=auto",
                 "",
-                "  2026-10-06 14:43:50.620 UTC \u{b7} Error",
-                "\u{2717} system: it broke",
+                "  Error \u{b7} 14:43:50 \u{b7} system: it broke",
+                "",
+                "  14:43:50 \u{b7} bare \\u{261d}",
                 "",
             ]
+        );
+        let narrow = screen_at(&record, 24);
+        assert_eq!(
+            &narrow[..4],
+            [
+                "  14:43:50 \u{b7} status:",
+                "    model=a",
+                "    mode=auto",
+                "",
+            ]
+        );
+        // The document's own shape in a report.
+        assert_eq!(
+            record.traced(120, DARK).0[1].rows,
+            ["\u{2717} system: it broke"]
         );
     }
 
     #[test]
-    fn the_session_record_is_upstreams_body_with_the_lines_xfx_has_a_fact_for() {
-        // `fx-fulltranscript-notice-40x120-full-top`: the record under the
-        // welcome, the tool list cut at eight and wrapped two columns in.
+    fn the_session_record_says_what_a_launch_put_together() {
+        // `fx-fulltranscript-40x120-full-pgup`: the tool list cut at eight.
         let notice = session_record(
             "gateway",
             "fake/model-a",
             &["a", "b", "c", "d", "e", "f", "g", "h", "i"],
             &[],
+            3_374,
         );
         assert_eq!(notice.tone, Tone::Neutral);
         assert_eq!(notice.topic, "session");
         assert_eq!(
             notice.body,
             "provider: gateway \u{b7} model: fake/model-a \u{b7} effort: auto\n\
-             tools: 9 advertised (a, b, c, d, e, f, g, h, +1 more)\n\
-             mcp: none"
+             system prompt: 3374 bytes\n\
+             tools the model can use: 9 (a, b, c, d, e, f, g, h, +1 more)\n\
+             skills: still loading\n\
+             MCP servers: none"
         );
-        assert_eq!(
-            session_record("llmux", "m", &["a"], &[]).body,
-            "provider: llmux \u{b7} model: m \u{b7} effort: auto\ntools: 1 advertised (a)\nmcp: none"
-        );
-    }
-
-    fn completion(
-        finish_reason: FinishReason,
-        usage: crate::gateway::protocol::Usage,
-    ) -> Completion {
-        Completion {
-            text: String::new(),
-            tool_calls: Vec::new(),
-            finish_reason,
-            usage,
-            provider_detail: None,
-            raw_content: Vec::new(),
-            wire: crate::provider::Wire::VercelGateway,
-            billing: None,
-            service_tier: None,
-        }
+        assert!(session_record("llmux", "m", &["a"], &[], 1)
+            .body
+            .contains("\ntools the model can use: 1 (a)\n"));
     }
 
     #[test]
-    fn a_network_record_says_how_a_request_settled_as_upstreams_does() {
-        // `writeNetworkRecordBody` (`orchestrator.zig:4194-4235`) and the
-        // capture's `» network: provider: gateway · model: fake/model-a ·
-        // 5510ms` / `finish: stop` / `tokens: 1200 in · 40 out`.
-        let usage = crate::gateway::protocol::Usage {
-            input_tokens: Some(1200),
-            output_tokens: Some(40),
-        };
-        let done = network_record(
-            "gateway",
-            "fake/model-a",
-            5510,
-            &Ok(completion(FinishReason::Stop, usage)),
-        )
-        .expect("a completed request");
-        assert_eq!((done.tone, done.topic.as_str()), (Tone::Neutral, "network"));
-        assert_eq!(
-            done.body,
-            "provider: gateway \u{b7} model: fake/model-a \u{b7} 5510ms\nfinish: stop\ntokens: 1200 in \u{b7} 40 out"
-        );
-        // Only the counts the provider reported, zero included.
-        let silent = network_record(
-            "gateway",
-            "m",
-            1,
-            &Ok(completion(
-                FinishReason::ToolCalls,
-                crate::gateway::protocol::Usage {
-                    input_tokens: None,
-                    output_tokens: Some(0),
-                },
-            )),
-        )
-        .expect("a completed request");
-        assert_eq!(
-            silent.body,
-            "provider: gateway \u{b7} model: m \u{b7} 1ms\nfinish: tool_calls\ntokens: 0 out"
-        );
-        let unreported = network_record(
-            "gateway",
-            "m",
-            1,
-            &Ok(completion(
-                FinishReason::ContentFilter,
-                crate::gateway::protocol::Usage::default(),
-            )),
-        )
-        .expect("a completed request");
-        assert!(
-            unreported.body.ends_with("\nfinish: content_filter"),
-            "{unreported:?}"
-        );
-
-        // A refusal is a warning, named as upstream names its status.
-        let refused = network_record(
-            "llmux",
-            "m",
-            7,
-            &Err(ProviderError::Status {
-                subject: "completion",
-                status: 429,
-                body: "slow down \u{1b}[2J".into(),
-                retryable: true,
-                retry_after: Some(std::time::Duration::from_secs(3)),
-            }),
-        )
-        .expect("a refused request");
-        assert_eq!(refused.tone, Tone::Warning);
-        assert_eq!(
-            refused.body,
-            "provider: llmux \u{b7} model: m \u{b7} 7ms\nfailed: rate_limited \u{b7} retry after: 3s"
-        );
-        for (status, kind) in [
-            (400, "invalid_request"),
-            (503, "unavailable"),
-            (418, "provider_error"),
-        ] {
-            let body = network_record(
+    fn a_request_beside_the_turns_is_reported_as_theirs_are() {
+        // What `/trace` lists of a title's request (`super::titles`).
+        let status = |status, retry_after| {
+            network_record(
                 "gateway",
                 "m",
-                0,
+                9,
                 &Err(ProviderError::Status {
-                    subject: "completion",
+                    subject: crate::gateway::GATEWAY_SUBJECT,
                     status,
-                    body: String::new(),
-                    retryable: false,
-                    retry_after: None,
+                    body: "busy".to_string(),
+                    retryable: true,
+                    retry_after,
                 }),
             )
-            .expect("a refused request")
-            .body;
-            assert!(
-                body.ends_with(&format!("failed: {kind}")),
-                "{status}: {body}"
-            );
-        }
-
-        // Anything else never settled, and upstream pushes no record for it.
-        assert!(network_record("gateway", "m", 0, &Err(ProviderError::Cancelled)).is_none());
-        assert!(network_record(
-            "gateway",
-            "m",
-            0,
-            &Err(ProviderError::Connect {
-                subject: "completion",
-                detail: "refused".into(),
-            })
-        )
-        .is_none());
-    }
-
-    #[test]
-    fn every_attempt_the_turns_provider_settles_is_handed_to_the_ui_as_a_record() {
-        struct Answers(RefCell<Vec<Result<Completion, ProviderError>>>);
-        #[async_trait::async_trait(?Send)]
-        impl Provider for Answers {
-            async fn stream(
-                &self,
-                _request: &CompletionRequest,
-                _deltas: &mut dyn DeltaSink,
-            ) -> Result<Completion, ProviderError> {
-                self.0.borrow_mut().remove(0)
-            }
-        }
-        struct Nowhere;
-        impl DeltaSink for Nowhere {
-            fn text_delta(&mut self, _text: &str) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let inner = Answers(RefCell::new(vec![
-            Err(ProviderError::Status {
-                subject: "completion",
-                status: 503,
-                body: String::new(),
-                retryable: true,
-                retry_after: None,
-            }),
-            Ok(completion(
-                FinishReason::Stop,
-                crate::gateway::protocol::Usage::default(),
-            )),
-            Err(ProviderError::Cancelled),
-        ]));
-        let (events, mut received) = tokio::sync::mpsc::channel(8);
-        let networked = Networked::new(&inner, "gateway", events, CancellationToken::new());
-        let request = CompletionRequest {
-            model: "vendor/\u{1b}model".into(),
-            messages: Vec::new(),
-            tools: Vec::new(),
-            tool_choice: crate::gateway::protocol::ToolChoice::Auto,
+            .expect("a refusal is a request made")
         };
-        for _ in 0..3 {
-            let _ = bridge::park_on(networked.stream(&request, &mut Nowhere));
-        }
-        let mut records = Vec::new();
-        while let Ok(UiEvent::FullDetail(notice)) = received.try_recv() {
-            records.push(notice);
-        }
-        assert_eq!(records.len(), 2, "{records:?}");
-        assert_eq!(records[0].tone, Tone::Warning);
-        assert!(records[0].body.contains("failed: unavailable"));
-        assert_eq!(records[1].tone, Tone::Neutral);
-        // The model id came out of a settings file: made inert at the channel.
-        assert!(
-            records[1]
-                .body
-                .starts_with("provider: gateway \u{b7} model: vendor/\\x1bmodel \u{b7} "),
-            "{:?}",
-            records[1].body
+        let refused = status(429, Some(std::time::Duration::from_secs(3)));
+        assert_eq!(refused.tone, Tone::Warning);
+        assert_eq!(refused.topic, "network");
+        assert_eq!(
+            refused.body,
+            "provider: gateway \u{b7} model: m \u{b7} 9ms\nfailed: rate_limited \u{b7} retry after: 3s"
         );
-        assert!(records[1].body.ends_with("\nfinish: stop"));
+        assert!(status(503, None).body.ends_with("\nfailed: unavailable"));
+        // One that never left is none.
+        let header = Err(ProviderError::InvalidHeader { name: "x" });
+        assert_eq!(network_record("gateway", "m", 1, &header), None);
     }
 
     #[test]
-    fn records_sit_under_the_welcome_above_every_entry_in_the_order_they_came() {
-        // `prependFullDetailRecords` (`transcript/runtime.zig:4980-5001`):
-        // the network record of a request that settled after the prompt and
-        // the answer is still above them, as in the capture.
+    fn a_report_lists_a_turns_requests_apart_with_the_providers_own_words() {
+        let mut record = record();
+        record.full_detail(Notice::neutral("session", "only this screen's"));
+        record.prompt("hi");
+        record.called(call(failed(Some(2))));
+        record.answer("hello\n");
+        record.called(call(answered(Some(2))));
+        let (timeline, requests) = record.traced(120, DARK);
+        assert_eq!(
+            timeline.iter().map(|entry| entry.kind).collect::<Vec<_>>(),
+            ["user", "assistant"]
+        );
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].problem && !requests[1].problem);
+        assert_eq!(
+            requests[0].rows,
+            [
+                "! network: provider: gateway \u{b7} model: fake/model-a \u{b7} 300ms",
+                "  failed: server_error",
+                "  HTTP 500 \u{b7} upstream exploded",
+            ]
+        );
+        assert_eq!(
+            requests[1].rows[1..],
+            ["  finish: stop", "  tokens: 1200 in \u{b7} 40 out"]
+        );
+    }
+
+    #[test]
+    fn what_only_this_screen_says_stands_where_it_was_said() {
         let mut record = record();
         record.welcome();
-        record.full_detail(session_record("gateway", "m", &["read_file"], &[]));
+        record.full_detail(session_record("gateway", "m", &["read_file"], &[], 9));
         record.prompt("hi");
+        record.full_detail(Notice::warning("skills", "one was skipped"));
         record.answer("hello\n");
-        record.observe(&UiEvent::FullDetail(Notice::neutral(
-            "network",
-            "provider: gateway \u{b7} model: m \u{b7} 5ms\nfinish: stop",
-        )));
         let rows = screen(&record);
-        let kinds: Vec<&str> = rows
-            .iter()
-            .filter_map(|row| row.split_once(" UTC \u{b7} ").map(|(_, kind)| kind))
-            .collect();
-        assert_eq!(kinds, ["Notice", "Notice", "Prompt", "Response"]);
         assert!(rows[0].contains("Run /help for commands"), "{rows:?}");
         assert_eq!(
-            rows[3],
-            "» session: provider: gateway \u{b7} model: m \u{b7} effort: auto"
+            &rows[1..13],
+            [
+                "",
+                "  14:43:50 \u{b7} session: provider: gateway \u{b7} model: m \u{b7} effort: auto",
+                "    system prompt: 9 bytes",
+                "    tools the model can use: 1 (read_file)",
+                "    skills: still loading",
+                "    MCP servers: none",
+                "",
+                "\u{2503} hi",
+                "  Oct 6 14:43:50",
+                "",
+                "  14:43:50 \u{b7} skills: one was skipped",
+                "",
+            ]
         );
-        assert_eq!(rows[4], "  tools: 1 advertised (read_file)");
-        assert_eq!(
-            rows[8],
-            "» network: provider: gateway \u{b7} model: m \u{b7} 5ms"
-        );
-        assert_eq!(rows[9], "  finish: stop");
+        assert_eq!(rows[13], "  hello");
         // A reset starts a record with none.
         assert!(!screen(&FullTranscript::with_clock(fixed))
             .iter()
@@ -5458,7 +5297,7 @@ mod tests {
                 }),
             },
         ];
-        let details = details_of(&steps);
+        let details = details_of(&steps, &[AT, AT + 4_000]);
         assert_eq!(
             details.last(),
             Some(&(
@@ -5469,7 +5308,7 @@ mod tests {
         // Replayed, the change's own result is listed above its diff, as
         // upstream's replay hands the recorded output to the call's detail
         // (`attachHistoricalToolDetailResolved`, `transcript/runtime.zig:
-        // 5762-5829`; `fx-resume-tools-40x120-ctrl-o-up1`: `│  edited a.txt
+        // 5762-5829`; `fx-resume-tools-40x120-ctrl-o-up1`: `edited a.txt
         // (41 bytes)`, a blank row, the diff) -- where a live one shows the
         // diff alone (`-live-ctrl-o-up1`).
         let replayed = |replaying: bool| {
@@ -5492,7 +5331,7 @@ mod tests {
                 ),
             );
             record.replay(false);
-            plain(&record.rows(120, 40, DARK, ""))
+            plain(&record.rows(120, 40, DARK, None))
         };
         let rows = replayed(true);
         let edited = rows
@@ -5500,10 +5339,11 @@ mod tests {
             .position(|row| row.ends_with("Edited a.txt +1 / -1"))
             .expect("the row");
         assert_eq!(
-            &rows[edited..edited + 5],
+            &rows[edited..edited + 6],
             [
                 "\u{25cf} Edited a.txt +1 / -1",
-                "\u{2502}  Edited a.txt",
+                "    14:43:54",
+                "    Edited a.txt",
                 "",
                 "  \u{2502} 1 - a",
                 "  \u{2502} 1 + b",
@@ -5511,7 +5351,7 @@ mod tests {
         );
         let rows = replayed(false);
         assert!(
-            !rows.iter().any(|row| row == "\u{2502}  Edited a.txt"),
+            !rows.iter().any(|row| row == "    Edited a.txt"),
             "a live change listed its result: {rows:?}"
         );
         assert!(rows.iter().any(|row| row == "  \u{2502} 1 + b"), "{rows:?}");
@@ -5549,7 +5389,7 @@ mod tests {
                 text: "fine".into(),
             },
         ];
-        let details = details_of(&steps);
+        let details = details_of(&steps, &[1_790_899_200_000, 1_790_899_200_500, 0]);
         assert_eq!(
             details,
             vec![
@@ -5562,6 +5402,7 @@ mod tests {
                     }])
                 ),
                 ("c".to_string(), Detail::Result("1    saved line".into())),
+                ("c".to_string(), Detail::At(1_790_899_200_500)),
             ]
         );
 
@@ -5574,39 +5415,42 @@ mod tests {
         record.prompt("read it");
         record.tool_started("c", &read("a.txt"));
         record.tool_finished("c", &finished(true, "", Outcome::Finished, None));
+        // The call is of its result's own moment, not of the turn's.
+        assert_eq!(record.entries[1].at_ms, 1_790_899_200_500);
         record.stamp_with(Some(1_790_899_201_000));
         record.answer("done\n");
         record.stamp_with(None);
         record.notice(&Notice::neutral("now", "live"));
         let rows = screen(&record);
-        assert_eq!(rows[0], "  2026-10-02 00:00:00.000 UTC \u{b7} Prompt");
-        assert_eq!(rows[3], "  2026-10-02 00:00:00.000 UTC \u{b7} Tool");
-        assert!(
-            rows.contains(&"\u{2502}  1    saved line".to_string()),
-            "{rows:?}"
-        );
-        assert!(
-            rows.contains(&"  2026-10-02 00:00:01.000 UTC \u{b7} Response".to_string()),
-            "{rows:?}"
-        );
-        assert!(
-            rows.contains(&"  2026-10-06 14:43:50.620 UTC \u{b7} Notice".to_string()),
-            "{rows:?}"
+        assert_eq!(
+            &rows[..10],
+            [
+                "\u{2503} read it",
+                "  Oct 2 00:00:00",
+                "",
+                "\u{25cf} Read a.txt",
+                "    00:00:00",
+                "    1    saved line",
+                "",
+                "  done",
+                "",
+                "  Oct 6 14:43:50 \u{b7} now: live",
+            ]
         );
     }
 
     #[test]
-    fn an_answered_question_is_laid_out_again_at_each_width_under_no_header() {
-        // The batch is kept and not its rows (`question_resolution.zig@v0.0.21`),
-        // and its entry has no metadata kind, so no header
-        // (`fx-question-markdown-40x120-ctrlo-120`, `-ctrlo-60`).
+    fn an_answered_question_is_laid_out_again_at_each_width() {
+        // The batch is kept and not its rows (`question_resolution.zig@v0.0.21`,
+        // `fx-question-markdown-40x120-ctrlo-120`, `-ctrlo-60`).
         let mut record = record();
         record.prompt("ask me");
-        record.answered(&[SavedAnswer {
+        let answers = [SavedAnswer {
             question: "Pick **one**:\n- the engine that the nightly import job writes to"
                 .to_string(),
             answer: "SQLite, on the fast local disk".to_string(),
-        }]);
+        }];
+        record.answered(None, &answers);
         let rows = |cols: u16| record_at(&record, cols)[3..].to_vec();
         assert_eq!(
             rows(80)[..3],
@@ -5626,6 +5470,55 @@ mod tests {
                 "     SQLite, on the fast local",
             ]
         );
+    }
+
+    #[test]
+    fn a_questions_call_has_a_line_when_it_came_back_and_a_replayed_one_the_answers() {
+        // Live, `fx-p5-transcript-question-40x120-full-120`: `● Asked` with
+        // what was asked and what came back, then the answers. Replayed,
+        // `fx-p5-question-resume-ctrlo-40x120-resumed-ctrlo`: the answers, and
+        // the same under them; and a batch that was refused, the line alone.
+        let question = json!({"questions": []});
+        let shown = ASK_USER_QUESTION.shown(&question);
+        let detail = |record: &mut FullTranscript, id: &str, said: &str| {
+            for detail in [
+                Detail::Arguments(arguments("ask_user_question", &question)),
+                Detail::Result(said.to_string()),
+            ] {
+                record.observe(&UiEvent::ToolDetail {
+                    call_id: id.into(),
+                    detail,
+                });
+            }
+        };
+        let answers = [SavedAnswer {
+            question: "Which?".to_string(),
+            answer: "This".to_string(),
+        }];
+        let under = ["    questions: []", TIME, "    said"];
+        let resolved = ["  1) Which?", "     This"];
+
+        let mut live = record();
+        live.tool_started("q", &shown);
+        assert_eq!(live.measure(120, DARK).0, 0, "it is still being asked");
+        live.answered(None, &answers);
+        detail(&mut live, "q", "said");
+        live.tool_finished("q", &finished(true, "", Outcome::Finished, None));
+        let rows = screen(&live);
+        assert_eq!(rows[0], "\u{25cf} Asked");
+        assert_eq!(&rows[1..4], under);
+        assert_eq!(&rows[5..7], resolved);
+
+        let mut replayed = record();
+        detail(&mut replayed, "q", "said");
+        detail(&mut replayed, "r", "refused");
+        replayed.answered(Some("q"), &answers);
+        replayed.asked("r");
+        let rows = screen(&replayed);
+        assert_eq!(&rows[..2], resolved);
+        assert_eq!(&rows[2..5], under);
+        assert_eq!(rows[6], "\u{25cf} Asked");
+        assert_eq!(rows[9], "    refused");
     }
 
     #[test]
@@ -5661,7 +5554,7 @@ mod tests {
         );
         assert!(!rows.concat().contains('\u{2026}'));
         // A colour in force where a row runs on is in force on the next.
-        let painted = record.rows(20, 40, DARK, "");
+        let painted = record.rows(20, 40, DARK, None);
         let at = plain(&painted)
             .iter()
             .position(|row| row == "     Postgres with t")
@@ -5681,7 +5574,7 @@ mod tests {
             detail: Detail::Result("early".into()),
         });
         record.tool_started("x", &read("a.txt"));
-        assert!(screen(&record).contains(&"\u{2502}  early".to_string()));
+        assert!(screen(&record).contains(&"    early".to_string()));
 
         let mut record = self::record();
         record.observe(&UiEvent::ToolDetail {
@@ -5696,33 +5589,30 @@ mod tests {
     #[test]
     fn it_opens_at_the_tail_and_the_keys_page_scroll_and_close_as_upstreams() {
         let mut record = record();
-        for index in 0..30 {
+        for index in 0..60 {
             record.notice(&Notice::neutral("n", format!("{index}")));
         }
         record.open();
-        // 30 notices of two rows plus a blank between: 89 rows, 36 shown.
-        assert_eq!(record.measure(120, DARK).0, 89);
+        // 60 notices of a row plus a blank between: 119 rows, 38 shown.
+        assert_eq!(record.measure(120, DARK).0, 119);
         let top = |record: &FullTranscript| screen(record)[0].clone();
         let at_tail = top(&record);
-        assert_eq!(screen(&record)[35], "» n: 29");
+        assert_eq!(screen(&record)[37], "  14:43:50 \u{b7} n: 59");
 
         assert_eq!(record.key(Action::PageUp, 120, 40, DARK), Reply::Moved);
-        assert_eq!(screen(&record)[35], screen(&record)[35]);
         let page_up = screen(&record);
-        // A page is the 36 rows the screen shows: from row 53, the tail's
-        // first, to row 17.
+        // A page is the 38 rows the screen shows: from row 81, the tail's
+        // first, to row 43.
         let offset =
             |record: &FullTranscript| record.view.as_ref().unwrap().reading.get().scroll_rows;
-        assert_eq!(offset(&record), 89 - 36 - 36);
+        assert_eq!(offset(&record), 119 - 38 - 38);
         assert_eq!(record.key(Action::Up, 120, 40, DARK), Reply::Moved);
-        assert_eq!(offset(&record), 89 - 36 - 36 - 3);
+        assert_eq!(offset(&record), 119 - 38 - 38 - 3);
         assert_eq!(record.key(Action::Down, 120, 40, DARK), Reply::Moved);
         assert_eq!(screen(&record), page_up);
         assert_eq!(record.key(Action::PageUp, 120, 40, DARK), Reply::Moved);
-        assert_eq!(
-            screen(&record)[0],
-            "  2026-10-06 14:43:50.620 UTC \u{b7} Notice"
-        );
+        assert_eq!(record.key(Action::PageUp, 120, 40, DARK), Reply::Moved);
+        assert_eq!(screen(&record)[0], "  14:43:50 \u{b7} n: 0");
         // Past the head is held: the key is the screen's, and it moves nothing.
         assert_eq!(record.key(Action::PageUp, 120, 40, DARK), Reply::Held);
         assert_eq!(record.key(Action::Up, 120, 40, DARK), Reply::Held);
@@ -5774,7 +5664,7 @@ mod tests {
         // three rows away.
         while record.key(Action::PageDown, 120, 40, DARK) == Reply::Moved {}
         record.notice(&Notice::neutral("n", "later"));
-        assert_eq!(screen(&record)[35], "» n: later");
+        assert_eq!(screen(&record)[37], "  14:43:50 \u{b7} n: later");
     }
 
     #[test]
@@ -5783,9 +5673,8 @@ mod tests {
         record.prompt("hi");
         record.open();
         let rows = screen(&record);
-        assert_eq!(rows[0], "  2026-10-06 14:43:50.620 UTC \u{b7} Prompt");
-        assert_eq!(rows[1], "\u{2503} hi");
-        assert!(rows[2..36].iter().all(String::is_empty));
+        assert_eq!(&rows[..2], ["\u{2503} hi", "  Oct 6 14:43:50"]);
+        assert!(rows[2..39].iter().all(String::is_empty));
         assert_eq!(record.key(Action::PageUp, 120, 40, DARK), Reply::Held);
     }
 
@@ -6117,7 +6006,7 @@ mod tests {
         // Arabic letter mark, which fx writes as itself, is named too
         // (`ctrl-o-command-marks`).
         let rows = screen(&unsafe_detail_record());
-        let row = "\u{2502}  command: : 'A\\u{202e}B\\u{200b}C\\u{feff}D\\x1b[2JE\\u{009b}F    G\\u{061c}H\\u{2067}I'; cat safe.txt # \\x0d";
+        let row = "    command: : 'A\\u{202e}B\\u{200b}C\\u{feff}D\\x1b[2JE\\u{009b}F    G\\u{061c}H\\u{2067}I'; cat safe.txt # \\x0d";
         assert!(rows.iter().any(|shown| shown == row), "{rows:#?}");
     }
 
@@ -6128,8 +6017,8 @@ mod tests {
         // line's carriage return `\x0d`, the bare one too.
         let rows = screen(&unsafe_detail_record());
         for row in [
-            "\u{2502}  1    a\\u{202e}b\\u{200b}c\\u{feff}d\\x1b[2Je\\u{009b}f    g\\u{061c}h\\u{2067}i\\x0d",
-            "\u{2502}  2    over\\x0dX",
+            "    1    a\\u{202e}b\\u{200b}c\\u{feff}d\\x1b[2Je\\u{009b}f    g\\u{061c}h\\u{2067}i\\x0d",
+            "    2    over\\x0dX",
         ] {
             assert!(
                 rows.iter().any(|shown| shown == row),
@@ -6151,13 +6040,13 @@ mod tests {
         let rows = screen(&unsafe_detail_record());
         let at = rows
             .iter()
-            .position(|row| row.starts_with("\u{2502} a"))
+            .position(|row| row.starts_with("    a\\u{202e}"))
             .unwrap_or_else(|| panic!("the output's first row in {rows:#?}"));
         assert_eq!(
             rows[at..at + 2],
             [
-                "\u{2502} a\\u{202e}b\\u{200b}c\\u{feff}de\\u{009b}f        g\\u{061c}h\\u{2067}i",
-                "\u{2502} X",
+                "    a\\u{202e}b\\u{200b}c\\u{feff}de\\u{009b}f      g\\u{061c}h\\u{2067}i",
+                "    X",
             ]
         );
     }
@@ -6171,17 +6060,15 @@ mod tests {
             let rows = record.window(0, total, cols, DARK);
             assert_eq!(rows.len(), total, "{cols}");
             if cols == 10 {
-                assert!(total > Layout::of(40).viewport, "{total} rows fit one page");
+                assert!(total > viewport(40), "{total} rows fit one page");
             }
             for row in &rows {
                 assert!(wrap::width(row) <= cols, "{cols}: {row:?}");
             }
-            // The detail rows: the rail, then the detail's grey (`railed`,
-            // `literal`). Not the calls' own rows, whose wrapped rows stand
-            // under the rail too (`tool_status`'s `│ `, which the whole layout
-            // shows at 10 columns): those are CALLROW-SAFE's
+            // The detail rows: the grey, then the indent (`indented`,
+            // `literal`). Not the calls' own rows: those are CALLROW-SAFE's
             // (`toolgroup`'s `no_calls_row_hands_the_terminal_a_control_or_a_mark_at_any_width`).
-            let detail = format!("\u{2502}{}", DARK.dim());
+            let detail = format!("{}{DETAIL}", DARK.dim());
             let details: Vec<&String> =
                 rows.iter().filter(|row| row.starts_with(&detail)).collect();
             assert!(details.len() >= 5, "{cols}: {details:?}");
@@ -6221,37 +6108,31 @@ mod tests {
         // And a row can break inside a spelling: each piece is ASCII, and
         // the rows read back to it.
         for (rows, width) in [
-            (railed("\\u{202e}", " ", 6, DARK), 6),
+            (indented("\\u{202e}", 6, DARK), 6),
             (literal("\\u{202e}", 7, DARK), 7),
         ] {
             let rows = plain(&rows);
             assert!(rows.len() > 1, "{rows:?}");
-            let joined: String = rows
-                .iter()
-                .map(|row| row.trim_start_matches('\u{2502}').trim_start())
-                .collect();
+            let joined: String = rows.iter().map(|row| row.trim_start()).collect();
             assert_eq!(joined, "\\u{202e}", "{rows:?}");
             for row in &rows {
                 assert!(wrap::width(row) <= width, "{row:?}");
-                assert!(row
-                    .chars()
-                    .skip(1)
-                    .all(|c| c.is_ascii_graphic() || c == ' '));
+                assert!(row.chars().all(|c| c.is_ascii_graphic() || c == ' '));
             }
         }
     }
 
     #[test]
-    fn a_detail_row_wraps_under_its_rail_and_never_overruns_the_screen() {
-        let rows = railed(&"word ".repeat(30), "  ", 40, DARK);
+    fn a_detail_row_wraps_under_its_indent_and_never_overruns_the_screen() {
+        let rows = indented(&"word ".repeat(30), 40, DARK);
         assert!(rows.len() > 1);
         for row in &rows {
-            assert!(row.starts_with("\u{2502}\u{1b}[38;5;245m  "), "{row:?}");
+            assert!(row.starts_with("\u{1b}[38;5;245m    word"), "{row:?}");
             assert!(wrap::width(row) <= 40, "{row:?}");
         }
         assert_eq!(
-            plain(&railed("a\n\nb", " ", 40, DARK)),
-            ["\u{2502} a", "\u{2502} ", "\u{2502} b"]
+            plain(&indented("a\n\nb", 40, DARK)),
+            ["    a", "    ", "    b"]
         );
     }
 
@@ -6269,10 +6150,10 @@ mod tests {
         ] {
             let sent: String = line.chars().filter(|c| !c.is_whitespace()).collect();
             for cols in 8u16..=48 {
-                let rows = plain(&railed(line, " ", cols, DARK));
+                let rows = plain(&indented(line, cols, DARK));
                 let kept: String = rows
                     .iter()
-                    .flat_map(|row| row.chars().skip(1))
+                    .flat_map(|row| row.chars())
                     .filter(|c| !c.is_whitespace())
                     .collect();
                 assert_eq!(kept, sent, "{line:?} at {cols}: {rows:#?}");
@@ -6281,45 +6162,47 @@ mod tests {
                 }
             }
         }
-        // fx's own row for the review's case: fx's wrap writes a tab as the
-        // spaces to its stop where it meets it (`assistant_wrap.zig:163-174`),
-        // so the word it moves down keeps that one space
+        // The review's case: the tab goes to the stop after where it lands
         // (`p5-transcript-safetab`).
         assert_eq!(
-            plain(&railed("aaa b\t1234567890123", " ", 20, DARK)),
-            ["\u{2502} aaa", "\u{2502} b 1234567890123"]
+            plain(&indented("aaa b\t123456789012", 20, DARK)),
+            ["    aaa", "    b   123456789012"]
         );
+    }
+
+    /// A journal that keeps what it is told.
+    #[derive(Default)]
+    struct Kept(Vec<SessionEvent>, Vec<ModelCall>);
+    impl TurnJournal for Kept {
+        fn record(&mut self, event: SessionEvent) {
+            self.0.push(event);
+        }
+
+        fn change_made(&mut self, _call_id: &str, _change: &crate::permission::ApprovalDiff) {}
+
+        fn presented(&mut self, _call_id: &str, _tool: &str, _text: &str) {}
+
+        fn called(&mut self, call: &ModelCall) {
+            self.1.push(call.clone());
+        }
+
+        fn attach_images(&mut self, _images: &[crate::image::Image]) -> Option<std::path::PathBuf> {
+            None
+        }
+
+        fn attach_tool_images(&mut self, _call_id: &str, _images: &[crate::image::ToolImage]) {}
+
+        fn state(&self) -> Option<&crate::session::DurableState> {
+            None
+        }
     }
 
     #[test]
     fn the_journal_tee_records_first_and_hands_over_what_the_document_never_gets() {
-        struct Kept(Vec<SessionEvent>);
-        impl TurnJournal for Kept {
-            fn record(&mut self, event: SessionEvent) {
-                self.0.push(event);
-            }
-
-            fn change_made(&mut self, _call_id: &str, _change: &crate::permission::ApprovalDiff) {}
-
-            fn presented(&mut self, _call_id: &str, _tool: &str, _text: &str) {}
-
-            fn attach_images(
-                &mut self,
-                _images: &[crate::image::Image],
-            ) -> Option<std::path::PathBuf> {
-                None
-            }
-
-            fn attach_tool_images(&mut self, _call_id: &str, _images: &[crate::image::ToolImage]) {}
-
-            fn state(&self) -> Option<&crate::session::DurableState> {
-                None
-            }
-        }
         let (events, mut received) = tokio::sync::mpsc::channel(8);
-        let mut kept = Kept(Vec::new());
+        let mut kept = Kept::default();
         {
-            let mut teed = Teed::new(&mut kept, events, CancellationToken::new());
+            let mut teed = Teed::new(&mut kept, "gateway", events, CancellationToken::new());
             teed.record(SessionEvent::UserMessage { text: "hi".into() });
             teed.record(SessionEvent::AssistantMessage {
                 text: String::new(),
@@ -6373,8 +6256,8 @@ mod tests {
 
         // A change goes to the screen alone: the log keeps no diff.
         let (events, mut received) = tokio::sync::mpsc::channel(8);
-        let mut kept = Kept(Vec::new());
-        Teed::new(&mut kept, events, CancellationToken::new())
+        let mut kept = Kept::default();
+        Teed::new(&mut kept, "gateway", events, CancellationToken::new())
             .change_made("w", &ApprovalDiff::of("old\n", "new\u{1b}[2J\n"));
         assert!(kept.0.is_empty(), "a change was journalled");
         assert_eq!(
@@ -6387,10 +6270,10 @@ mod tests {
 
         // A stopped command's account goes to the screen alone, read as a
         // command's: what it wrote and the signal it died of
-        // (`fx-resume-tools-40x120-live-ctrl-o`: `│ signal 15`).
+        // (`fx-resume-tools-40x120-live-ctrl-o`).
         let (events, mut received) = tokio::sync::mpsc::channel(8);
-        let mut kept = Kept(Vec::new());
-        Teed::new(&mut kept, events, CancellationToken::new()).presented(
+        let mut kept = Kept::default();
+        Teed::new(&mut kept, "gateway", events, CancellationToken::new()).presented(
             "t",
             "terminal",
             "<command>sleep 4</command>\n<cwd>.</cwd>\n<signal>15</signal>\n<stdout>\nstarted\n</stdout>\n<stderr>\n</stderr>\n",
@@ -6424,8 +6307,8 @@ mod tests {
         let (events, mut received) = tokio::sync::mpsc::channel(8);
         let cancel = CancellationToken::new();
         cancel.cancel();
-        let mut kept = Kept(Vec::new());
-        Teed::new(&mut kept, events, cancel).record(SessionEvent::ToolResult {
+        let mut kept = Kept::default();
+        Teed::new(&mut kept, "gateway", events, cancel).record(SessionEvent::ToolResult {
             ending: None,
             lines: None,
             change: None,
@@ -6436,6 +6319,35 @@ mod tests {
         });
         assert_eq!(kept.0.len(), 1);
         assert!(received.try_recv().is_err());
+    }
+
+    #[test]
+    fn the_tee_shows_a_settled_call_with_its_provider_and_a_stopped_turns_too() {
+        // The log keeps no provider of the call's own (`ModelCall::provider`):
+        // the document is told the one the turn asked. A stopped turn's token
+        // refuses every other event, and the call it stopped still gets its
+        // line.
+        for (end, stopped) in [(answered(None), false), (CallEnd::Stopped, true)] {
+            let (events, mut received) = tokio::sync::mpsc::channel(8);
+            let cancel = CancellationToken::new();
+            if stopped {
+                cancel.cancel();
+            }
+            let mut kept = Kept::default();
+            let made = ModelCall {
+                provider: String::new(),
+                ..call(end.clone())
+            };
+            Teed::new(&mut kept, "llmux", events, cancel).called(&made);
+            assert_eq!(kept.1, std::slice::from_ref(&made));
+            assert_eq!(
+                received.try_recv().expect("the call"),
+                UiEvent::Called(ModelCall {
+                    provider: "llmux".to_string(),
+                    ..made
+                })
+            );
+        }
     }
 
     #[test]
@@ -6459,7 +6371,7 @@ mod tests {
         record.notice(&Notice::error("system", "z".repeat(200)));
         record.open();
         for cols in [10u16, 24, 80, 120] {
-            for row in record.rows(cols, 24, DARK, "") {
+            for row in record.rows(cols, 24, DARK, None) {
                 assert!(wrap::width(&row) <= cols, "{cols}: {row:?}");
             }
         }
@@ -6469,14 +6381,14 @@ mod tests {
 
     /// The whole screen with no colour, `cols` wide and 40 rows high.
     fn screen_at(record: &FullTranscript, cols: u16) -> Vec<String> {
-        plain(&record.rows(cols, 40, DARK, ""))
+        plain(&record.rows(cols, 40, DARK, None))
     }
 
     /// The record's rows on that screen, without the footer under them (whose
     /// own text is cut with an ellipsis on a narrow screen).
     fn record_at(record: &FullTranscript, cols: u16) -> Vec<String> {
         let mut rows = screen_at(record, cols);
-        rows.truncate(Layout::of(40).viewport);
+        rows.truncate(viewport(40));
         rows
     }
 
@@ -6504,7 +6416,7 @@ mod tests {
         assert!(rows[at + 1].starts_with("  "), "{rows:?}");
         assert!(rows.concat().contains("FULL_STATUS_TAIL"), "{rows:?}");
         assert!(!rows.concat().contains('\u{2026}'), "{rows:?}");
-        for row in record.rows(24, 40, DARK, "") {
+        for row in record.rows(24, 40, DARK, None) {
             assert!(wrap::width(&row) <= 24, "{row:?}");
         }
     }
@@ -6529,17 +6441,17 @@ mod tests {
             let mut record = record();
             record.tool_started("c", &shown);
             record.tool_finished("c", &finished(true, "", Outcome::Finished, None));
-            let rows = plain(&record.rows(120, 20_000, DARK, ""));
+            let rows = plain(&record.rows(120, 20_000, DARK, None));
             let at = rows
                 .iter()
                 .position(|row| row.starts_with('\u{25cf}'))
                 .expect("the heading");
             let mut whole = rows[at].clone();
             for row in &rows[at + 1..] {
-                let Some(rest) = row.strip_prefix("  ") else {
+                if row == TIME {
                     break;
-                };
-                whole.push_str(rest);
+                }
+                whole.push_str(row.strip_prefix(DETAIL).expect("a continuation"));
             }
             whole
         };
@@ -6600,7 +6512,7 @@ mod tests {
             record.tool_started(id, &command(text));
             record.tool_finished(id, &finished(true, "", Outcome::Exited(0), None));
         }
-        let painted = record.rows(24, 40, DARK, "");
+        let painted = record.rows(24, 40, DARK, None);
         let rows = record_at(&record, 24);
         assert!(!rows.concat().contains('\u{2026}'));
         let first_child = rows
@@ -6624,13 +6536,13 @@ mod tests {
                 other => panic!("row {line}, column {column}: {other:?}"),
             };
         let last_content = |line: usize| colour(line, wrap::width(&rows[line]));
-        // Each call is an entry of its own, under its own header: the first
-        // call's rows end at the blank row before the second's.
+        // Each call is an entry of its own: the first call's line ends at the
+        // time under it.
         let first_end = first_child
             + rows[first_child..]
                 .iter()
-                .position(String::is_empty)
-                .expect("the blank row after the first call");
+                .position(|row| row == TIME)
+                .expect("the time under the first call");
         assert!(first_end > first_child + 1, "{rows:?}");
         // Each continues past its mark, unstyled there, and its quoted
         // argument keeps the string's colour across every wrap.
@@ -6640,24 +6552,27 @@ mod tests {
             .take(first_end)
             .skip(first_child + 1)
         {
-            assert!(row.starts_with("  "), "{row:?}");
+            assert!(row.starts_with(DETAIL), "{row:?}");
             let before = last_content(line - 1);
             assert_ne!(before, super::super::check::Color::Default, "row {line}");
-            assert_eq!(colour(line, 3), before, "row {line}");
+            assert_eq!(colour(line, 5), before, "row {line}");
         }
         let end = rows[last_child..]
             .iter()
-            .position(String::is_empty)
-            .map_or(rows.len(), |blank| last_child + blank);
+            .position(|row| row == TIME)
+            .map_or(rows.len(), |time| last_child + time);
         assert!(end > last_child + 1, "{rows:?}");
         for row in &rows[last_child + 1..end] {
-            assert!(row.starts_with("  ") && !row.starts_with("   "), "{row:?}");
+            assert!(
+                row.starts_with(DETAIL) && !row.starts_with("     "),
+                "{row:?}"
+            );
         }
         // Nothing is hidden: each call's rows hold its whole command.
         let joined = |from: usize, to: usize| -> String {
             rows[from..to]
                 .iter()
-                .map(|row| row.chars().skip(2).collect::<String>())
+                .map(|row| row.trim_start_matches(['\u{25cf}', ' ']))
                 .collect::<Vec<_>>()
                 .join(" ")
         };
@@ -6666,31 +6581,24 @@ mod tests {
     }
 
     #[test]
-    fn arguments_beside_a_heading_wider_than_the_screen_keep_their_rows() {
-        // `full projection keeps semantic arguments beside a wrapped tool
-        // heading` (`full_transcript_screen.zig:1046-1087@481104fd`): a
-        // heading wider than the screen never hides an argument.
+    fn an_argument_the_line_shows_has_no_row_however_many_rows_the_line_takes() {
+        // `argumentVisibleInToolHeading` (`full_transcript_screen.zig@v0.0.21`):
+        // the line is wrapped and not cut, so what it says is on the screen at
+        // every width; what it does not say keeps its row at every width.
         let text = "printf a deliberately long command with FULL_ARGUMENT_TAIL";
         let input = json!({"action": "exec", "command": text, "profile": "clean"});
         let mut record = record();
         with_arguments(&mut record, "c", "terminal", &input);
         record.tool_started("c", &command(text));
         record.tool_finished("c", &finished(true, "", Outcome::Exited(0), None));
-        let rows = record_at(&record, 24).concat();
-        assert!(rows.contains("FULL_ARGUMENT_TAIL"));
-        assert!(!rows.contains('\u{2026}'));
-        assert!(rows.contains("command: printf"), "{rows}");
-        assert!(!rows.contains("action: exec"));
-        assert!(rows.contains("profile: clean"));
-        assert!(!rows.contains("{\"command\""));
-
-        // The same call at a width its heading fits: the command is the
-        // heading's, and has no row of its own.
-        let rows = screen_at(&record, 120);
-        assert!(rows
-            .iter()
-            .any(|row| row == &format!("\u{25cf} Ran {text}")));
-        assert!(!rows.concat().contains("command: printf"), "{rows:?}");
+        for cols in [24, 120] {
+            let rows = record_at(&record, cols).concat();
+            assert!(rows.contains("FULL_ARGUMENT_TAIL"), "{rows}");
+            assert!(!rows.contains('\u{2026}'), "{rows}");
+            assert!(!rows.contains("command:"), "{rows}");
+            assert!(!rows.contains("action: exec"), "{rows}");
+            assert!(rows.contains("profile: clean"), "{rows}");
+        }
     }
 
     #[test]
@@ -6708,6 +6616,14 @@ mod tests {
         let rows = screen_at(&record, 80).concat();
         assert!(rows.contains("Ran cd . && python3"), "{rows}");
         assert!(rows.contains("chars: y"), "{rows}");
+        // Blanks at the end of a line are on no screen, so a value that ends
+        // on some keeps its row (`fx-read-failures-40x120-ctrl-o`).
+        let input = json!({"path": "  a.txt  "});
+        let mut record = self::record();
+        with_arguments(&mut record, "r", "read_file", &input);
+        record.tool_started("r", &read("  a.txt  "));
+        record.tool_finished("r", &finished(true, "", Outcome::Finished, None));
+        assert_eq!(screen_at(&record, 80)[1].trim_end(), "    path:   a.txt");
         // The rule's other half: an empty value is never "shown already".
         let input = json!({"action": "exec", "command": "ls", "note": ""});
         let mut record = self::record();
@@ -6715,9 +6631,7 @@ mod tests {
         record.tool_started("c", &command("ls"));
         record.tool_finished("c", &finished(true, "", Outcome::Exited(0), None));
         assert!(
-            screen_at(&record, 80)
-                .iter()
-                .any(|row| row == "\u{2502}  note:"),
+            screen_at(&record, 80).iter().any(|row| row == "    note:"),
             "{:?}",
             screen_at(&record, 80)
         );
@@ -6731,7 +6645,7 @@ mod tests {
         record.tool_started("c", &command("echo \u{65e5}\u{672c} wide words"));
         record.tool_started("d", &command("ls"));
         for cols in 1u16..=6 {
-            let rows = record.rows(cols, 40, DARK, "");
+            let rows = record.rows(cols, 40, DARK, None);
             for row in &rows {
                 assert!(wrap::width(row) <= cols, "{cols}: {row:?}");
             }
@@ -6777,23 +6691,18 @@ mod tests {
     }
 
     /// What arrives while the reader is a page up: the command settles (its
-    /// heading loses a row), a `» network:` record lands above every entry,
-    /// and the answer lands below.
+    /// heading loses a row), and the answer and its request's line land below.
     fn settle_under(record: &mut FullTranscript) {
-        record.full_detail(Notice::neutral(
-            "network",
-            "provider: gateway \u{b7} model: fake/model-a \u{b7} 14ms\nfinish: tool_calls\ntokens: 1200 in \u{b7} 40 out",
-        ));
         record.tool_finished("c", &finished(true, "", Outcome::Exited(0), None));
         record.answer("Done reading.");
+        record.called(call(answered(None)));
         record.turn_over();
     }
 
     #[test]
     fn the_reading_position_holds_when_the_page_rebuilds_above_and_below_it() {
         // fx v0.0.16 `p5-transcript-anchormid` `full-pgup` and
-        // `full-pgup-after`: row 1 is `│  9     a line 9 of the a file` in
-        // both; c1db919 jumped five rows to `a line 3`.
+        // `full-pgup-after`: row 1 is `a line 9 of the a file` in both; c1db919 jumped five rows to `a line 3`.
         let mut record = reading_session("read and wait");
         record.open();
         let tail = screen(&record);
@@ -6803,7 +6712,7 @@ mod tests {
         let after = screen(&record);
         // The hold first, so that a build without the wrap (one whose
         // heading never changes height) is held to it too.
-        assert_eq!(after[..36], before[..36]);
+        assert_eq!(after[..38], before[..38]);
         // And it still moves from where it is.
         assert_eq!(record.key(Action::Down, 120, 40, DARK), Reply::Moved);
         assert_eq!(screen(&record)[0], before[3]);
@@ -6813,57 +6722,64 @@ mod tests {
             .iter()
             .position(|row| row.starts_with("\u{25cf} Running sleep 9;"))
             .expect("the heading");
-        assert_eq!(tail[heading + 1], "  zz", "the heading wraps to two rows");
+        assert_eq!(tail[heading + 1], "    zz", "the heading wraps to two rows");
     }
 
     #[test]
-    fn a_position_inside_the_records_keeps_its_offset() {
-        // b1a53b01: the records share one id, so a reader among them keeps
-        // the row offset; a record that lands after them moves nothing above.
-        let mut record = reading_session("read and wait");
-        record.full_detail(Notice::neutral(
-            "network",
-            "first request\nfinish: tool_calls",
-        ));
+    fn a_reader_in_an_entry_stays_in_it_when_one_is_put_in_above_or_taken_out() {
+        // A page names its entries by an id that stays theirs, not by their
+        // places: a request's line goes in above the calls its reply wrote,
+        // and half an answer is taken back from above what came after it.
+        let mut record = record();
+        tall_first_turn(&mut record, 60);
+        record.answer("half an answer\n");
+        record.called(call(failed(Some(2))));
+        record.tool_written("a", &read("a.txt"));
+        for index in 0..60 {
+            record.tool_written(&format!("w{index}"), &read("w.txt"));
+        }
         record.open();
-        while record.key(Action::PageUp, 120, 40, DARK) == Reply::Moved {}
-        let top = screen(&record);
-        // One row into the second record: `finish: tool_calls`.
-        let at = top
-            .iter()
-            .position(|row| row == "  finish: tool_calls")
-            .expect("the second record's second row");
+        let reading = |record: &FullTranscript| {
+            record
+                .all_rows(120, DARK)
+                .iter()
+                .position(|row| row.contains("Preparing to read a.txt"))
+                .expect("the call")
+        };
         let view = record.view.as_ref().expect("open");
         view.reading.set(Reading {
-            scroll_rows: at,
+            scroll_rows: reading(&record),
             follow_tail: false,
             ..Reading::default()
         });
-        let before = screen(&record);
-        assert_eq!(before[0], "  finish: tool_calls");
-        // A third record lands after the second, the command settles and the
-        // answer lands: the reader is not sent back to the first record.
-        settle_under(&mut record);
-        let after = screen(&record);
-        assert_eq!(after[..2], before[..2], "{after:?}");
-        assert!(after[2].contains("Notice"), "{after:?}");
+        let before = page_now(&record);
+        assert!(
+            before[0].ends_with("Preparing to read a.txt"),
+            "{before:#?}"
+        );
+        record.called(call(answered(Some(2))));
+        assert_eq!(page_now(&record), before, "a line went in above");
+        let half = record
+            .entries
+            .iter()
+            .position(|entry| matches!(entry.body, Body::Called(_)))
+            .expect("the failed request");
+        record.remove(half - 1..half);
+        assert_eq!(page_now(&record), before, "the half went out above");
     }
 
     #[test]
-    fn a_reader_among_the_records_keeps_its_row_when_the_width_changes() {
-        // fx v0.0.16 `p5-transcript-records`: from the top, Down once puts
-        // the `» session:` record's first row at row 1; at 80 columns and
-        // back at 120 it is still row 1 (`a_width_change_is_a_rebuild` in
-        // `position`'s docs).
+    fn a_reader_near_the_top_keeps_the_row_when_the_width_changes() {
+        // `p5-transcript-records`: a row near the top, at 80 columns and back.
         let mut record = reading_session("read and wait");
         settle_under(&mut record);
         record.open();
         while record.key(Action::PageUp, 120, 40, DARK) == Reply::Moved {}
         assert_eq!(record.key(Action::Down, 120, 40, DARK), Reply::Moved);
         let wide = screen(&record);
-        assert!(wide[0].starts_with("» session:"), "{wide:?}");
+        assert!(wide[0].contains("mcp: none"), "{wide:?}");
         let narrow = screen_at(&record, 80);
-        assert!(narrow[0].starts_with("» session:"), "{narrow:?}");
+        assert!(narrow[0].contains("mcp: none"), "{narrow:?}");
         assert_eq!(screen(&record)[0], wide[0]);
     }
 
@@ -6878,9 +6794,9 @@ mod tests {
         record.usage("  0s (\u{2191}1 \u{2193}2)");
     }
 
-    /// The page the screen shows now: its first 36 rows at 40x120.
+    /// The page the screen shows now: its first 38 rows at 40x120.
     fn page_now(record: &FullTranscript) -> Vec<String> {
-        screen(record)[..36].to_vec()
+        screen(record)[..38].to_vec()
     }
 
     #[test]
@@ -6922,13 +6838,13 @@ mod tests {
         });
         let before = page_now(&record);
         assert_eq!(before[0], "", "{before:#?}");
-        assert!(before[1].ends_with("\u{b7} Usage"), "{before:#?}");
+        assert!(before[1].starts_with("  Turn"), "{before:#?}");
         record.tool_finished("w", &finished(true, "", Outcome::Finished, None));
         let after = page_now(&record);
         let rows = plain(&record.all_rows(120, DARK));
-        assert_eq!(after, rows[under..under + 36], "{after:#?}");
+        assert_eq!(after, rows[under..under + 38], "{after:#?}");
         assert_eq!(after[0], "", "{after:#?}");
-        assert!(after[1].ends_with("\u{b7} Tool"), "{after:#?}");
+        assert!(after[1].ends_with("Wrote a.txt"), "{after:#?}");
         assert!(
             !record
                 .view
@@ -6946,9 +6862,10 @@ mod tests {
         tall_first_turn(&mut record, 10);
         record.prompt("go");
         record.answer(&format!("Lead line.\n\n```sh\n{code}```\n\n"));
-        let run = record.entries.len() - 1 + FIRST_ENTRY;
+        let last = record.entries.last().expect("an entry");
+        let run = last.id;
         assert!(
-            matches!(&record.entries[run - FIRST_ENTRY].body, Body::Response(events)
+            matches!(&last.body, Body::Response(events)
                 if events.iter().all(|event| matches!(event, markdown::Event::Text(text) if text.trim().is_empty()))),
             "the answer's last entry is a run of line breaks"
         );
@@ -6964,13 +6881,13 @@ mod tests {
         });
         let before = page_now(&record);
         let rows = plain(&record.all_rows(120, DARK));
-        assert_eq!(before, rows[top + 1..top + 37], "{before:#?}");
+        assert_eq!(before, rows[top + 1..top + 39], "{before:#?}");
         assert_eq!(before[0], "  line 1");
         record.answer("Then text.\n");
         let after = page_now(&record);
         let rows = plain(&record.all_rows(120, DARK));
         assert!(rows.iter().any(|row| row == "  Then text."), "{rows:#?}");
-        assert_eq!(after, rows[top + 1..top + 37], "{after:#?}");
+        assert_eq!(after, rows[top + 1..top + 39], "{after:#?}");
         assert!(
             !record
                 .view
@@ -6992,21 +6909,21 @@ mod tests {
         view.reading.set(Reading {
             scroll_rows: 5,
             follow_tail: false,
-            bookmark: Some(FIRST_ENTRY),
+            bookmark: Some(record.entries[0].id),
             bookmark_intra_row: 0,
             bookmark_pending: true,
         });
         let before = page_now(&record);
-        assert!(before[0].ends_with("\u{b7} Prompt"), "{before:#?}");
+        assert_eq!(before[0], "\u{2503} first", "{before:#?}");
         record.tool_finished("w", &finished(true, "", Outcome::Finished, None));
         let after = page_now(&record);
         let rows = plain(&record.all_rows(120, DARK));
         let prompt = rows
             .iter()
-            .position(|row| row.ends_with("\u{b7} Prompt"))
-            .expect("the prompt's header");
+            .position(|row| row == "\u{2503} first")
+            .expect("the prompt");
         assert!(prompt > 0, "the write's rows stand above it now: {rows:#?}");
-        assert_eq!(after, rows[prompt..prompt + 36], "{after:#?}");
+        assert_eq!(after, rows[prompt..prompt + 38], "{after:#?}");
     }
 
     #[test]
@@ -7016,7 +6933,7 @@ mod tests {
         // entry gains at the end are on the screen.
         let tail = |record: &FullTranscript| {
             let rows = plain(&record.all_rows(120, DARK));
-            rows[rows.len() - 36..].to_vec()
+            rows[rows.len() - 38..].to_vec()
         };
         // A whitespace-only run after a block gets its prose.
         let mut record = record();
@@ -7027,15 +6944,15 @@ mod tests {
         let before = page_now(&record);
         assert_eq!(before, tail(&record));
         assert_eq!(
-            before[35],
+            before[37],
             format!("  {}", "\u{2500}".repeat(8)),
             "{before:#?}"
         );
         record.answer("Then text.\n");
         let after = page_now(&record);
         assert_eq!(after, tail(&record));
-        assert_eq!(after[35], "  Then text.", "{after:#?}");
-        assert!(after[34].ends_with("\u{b7} Response"), "{after:#?}");
+        assert_eq!(after[37], "  Then text.", "{after:#?}");
+        assert_eq!(after[36], "", "{after:#?}");
         assert!(
             record
                 .view
@@ -7054,13 +6971,13 @@ mod tests {
         record.open();
         let before = page_now(&record);
         assert_eq!(before, tail(&record));
-        assert_eq!(before[35], "\u{2503} go", "{before:#?}");
+        assert_eq!(before[36], "\u{2503} go", "{before:#?}");
         record.tool_finished("w", &finished(true, "", Outcome::Finished, None));
         let after = page_now(&record);
         assert_eq!(after, tail(&record));
         assert_ne!(after, before);
         assert!(
-            after.iter().any(|row| row.ends_with("\u{b7} Tool")),
+            after.iter().any(|row| row.ends_with("Wrote a.txt")),
             "{after:#?}"
         );
         assert!(
@@ -7089,11 +7006,11 @@ mod tests {
         let wide = screen(&record);
         let narrow = screen_at(&record, 80);
         assert_eq!(narrow[0], wide[0]);
-        assert_eq!(screen(&record)[..36], wide[..36]);
+        assert_eq!(screen(&record)[..38], wide[..38]);
         // At the tail, a width change keeps the tail.
         while record.key(Action::PageDown, 120, 40, DARK) == Reply::Moved {}
         let narrow = screen_at(&record, 80);
-        assert!(narrow[35].trim_end().ends_with("tail words"), "{narrow:?}");
+        assert!(narrow[37].trim_end().ends_with("tail words"), "{narrow:?}");
     }
 
     // -- CALLROW-SAFE: a call's own row, this screen's heading --------------
@@ -7150,20 +7067,20 @@ mod tests {
         // in its heading (`argumentVisibleInToolHeading`).
         let record = unsafe_heading_record();
         for cols in [10u16, 24, 80, 120] {
-            for row in record.rows(cols, 400, DARK, "") {
+            for row in record.rows(cols, 400, DARK, None) {
                 assert!(wrap::width(&row) <= cols, "{cols}: {row:?}");
                 assert!(!row.chars().any(obeyed_or_hidden), "{cols}: {row:?}");
                 assert!(only_colours(&row), "{cols}: {row:?}");
             }
         }
-        let rows = plain(&record.rows(240, 400, DARK, ""));
+        let rows = plain(&record.rows(240, 400, DARK, None));
         for row in [
             r"● Ran printf '%s' 'A\u{202e}B\u{2066}C\u{061c}D\x1b[2JE F\x09G\u{009b}H' >/dev/null",
-            r"│  command: printf '%s' 'A\u{202e}B\u{2066}C\u{061c}D\x1b[2JE\x0dF    G\u{009b}H' >/dev/null",
+            r"    command: printf '%s' 'A\u{202e}B\u{2066}C\u{061c}D\x1b[2JE\x0dF    G\u{009b}H' >/dev/null",
             r"● Matched n\u{202e}o\u{2066}p\u{061c}q\x1b7r\x09s\u{009b}t\x0du*.md",
-            r"│  pattern: n\u{202e}o\u{2066}p\u{061c}q\x1b7r    s\u{009b}t\x0du*.md",
+            r"    pattern: n\u{202e}o\u{2066}p\u{061c}q\x1b7r    s\u{009b}t\x0du*.md",
             r"● Couldn't read m\u{202e}n\u{2066}o\u{061c}p\x1b[2Jq\x09r\u{009b}s\x0dt.txt: Path not found: m\u{202e}n\u{2066}o\u{061c}p\x1b[2Jq r\u{009b}s t.txt",
-            r"│  path: m\u{202e}n\u{2066}o\u{061c}p\x1b[2Jq    r\u{009b}s\x0dt.txt",
+            r"    path: m\u{202e}n\u{2066}o\u{061c}p\x1b[2Jq    r\u{009b}s\x0dt.txt",
         ] {
             assert!(rows.iter().any(|shown| shown == row), "{row}\n{rows:#?}");
         }
@@ -7184,13 +7101,13 @@ mod tests {
                 "terminal",
                 json!({"action": "exec", "command": "echo A\u{202e}B"}),
                 command("echo A\u{202e}B"),
-                Some(r"│  command: echo A\u{202e}B"),
+                Some(r"    command: echo A\u{202e}B"),
             ),
             (
                 "terminal",
                 json!({"action": "exec", "command": "echo A\u{061c}B"}),
                 command("echo A\u{061c}B"),
-                Some(r"│  command: echo A\u{061c}B"),
+                Some(r"    command: echo A\u{061c}B"),
             ),
             (
                 "terminal",
@@ -7202,7 +7119,7 @@ mod tests {
                 "read_file",
                 json!({"path": "a\u{2066}b.txt"}),
                 read("a\u{2066}b.txt"),
-                Some(r"│  path: a\u{2066}b.txt"),
+                Some(r"    path: a\u{2066}b.txt"),
             ),
             (
                 "read_file",
@@ -7219,7 +7136,7 @@ mod tests {
                 "read_file",
                 json!({"path": "\u{261d}x\u{2e3a}.txt"}),
                 read("\u{261d}x\u{2e3a}.txt"),
-                Some(r"│  path: \u{261d}x\u{2e3a}.txt"),
+                Some(r"    path: \u{261d}x\u{2e3a}.txt"),
             ),
         ] {
             let mut record = record();
@@ -7232,21 +7149,16 @@ mod tests {
             let rows = screen_at(&record, 120);
             let arguments: Vec<&String> = rows
                 .iter()
-                .filter(|line| line.starts_with("\u{2502}  "))
+                .filter(|line| line.starts_with(DETAIL) && *line != TIME)
                 .collect();
             match row {
                 Some(row) => assert_eq!(arguments, [row], "{input}"),
                 None => assert_eq!(arguments, Vec::<&String>::new(), "{input}"),
             }
         }
-        // fx looks in the status entry's own bytes, whose command is its
-        // first 120 spelled (`formatRunCommandActivity`,
-        // `src/core/tooling/tool_presentation.zig:393-416@481104fd`), not in
-        // the command the heading shows whole: past them the status ends
-        // `...` and holds no whole command, so the command keeps its row on a
-        // screen the heading fits, as on fx's.
-        // A command of 120 bytes is still whole there; one of 121 is not.
-        for (length, kept) in [(120, false), (121, true), (150, true)] {
+        // However long: the line holds the whole command (v0.0.21; v0.0.16
+        // looked in the first 120 bytes of it).
+        for length in [120, 121, 150] {
             let text = format!("echo {}", "a".repeat(length - 5));
             let mut record = record();
             record.tool_started("c", &command(&text));
@@ -7257,25 +7169,21 @@ mod tests {
                 &json!({"action": "exec", "command": text}),
             );
             record.tool_finished("c", &finished(true, "", Outcome::Exited(0), None));
-            let rows = screen_at(&record, 200);
-            assert!(
-                rows.contains(&format!("\u{25cf} Ran {text}")),
-                "{length}: {rows:#?}"
+            assert_eq!(
+                &screen_at(&record, 200)[..3],
+                [format!("\u{25cf} Ran {text}").as_str(), TIME, ""]
             );
-            let row = format!("\u{2502}  command: {text}");
-            assert_eq!(rows.contains(&row), kept, "{length}: {rows:#?}");
         }
     }
 
     #[test]
-    fn a_command_read_only_in_part_hides_no_argument_fxs_status_would_show() {
-        // CALLROW-SAFEc: fx's 120-byte status phrase marks nothing of a
-        // command it stopped reading at 14 400 bytes (`formatRunCommandDetailBounded`,
-        // `src/core/tooling/tool_presentation.zig:441-445@481104fd`, the
-        // marker only the encoder's): `ls`, 14 400 line breaks and `x` is the
-        // status `ls`, which holds no `.`, so `cwd: .` keeps its row on fx. The
-        // row here ends `...` (`call-row-source-cut`), and a status that ended
-        // so too would find the `.` in it.
+    fn a_command_read_only_in_part_hides_no_argument_by_the_mark_that_says_so() {
+        // CALLROW-SAFEc: fx stops reading a command at 14 400 bytes and marks
+        // nothing (`formatRunCommandDetailBounded`, `src/core/tooling/
+        // tool_presentation.zig:441-445@481104fd`): `ls`, 14 400 line breaks
+        // and `x` is `ls`, which holds no `.`, so `cwd: .` keeps its row on
+        // fx. The line here ends `...` (`call-row-source-cut`), which is no
+        // place to find the `.` in.
         let text = format!("ls{}x", "\n".repeat(14_400));
         let input = json!({"action": "exec", "command": text, "cwd": "."});
         let mut record = record();
@@ -7283,55 +7191,45 @@ mod tests {
         with_arguments(&mut record, "c", "terminal", &input);
         record.tool_finished("c", &finished(true, "", Outcome::Exited(0), None));
         // The whole record: the `command:` row is 14 400 rows of its own.
-        let rows = plain(&record.rows(120, 20_000, DARK, ""));
+        let rows = plain(&record.rows(120, 20_000, DARK, None));
         assert!(
             rows.contains(&"\u{25cf} Ran ls...".to_string()),
             "{rows:#?}"
         );
-        assert!(rows.contains(&"\u{2502}  cwd: .".to_string()), "{rows:#?}");
+        assert!(rows.contains(&"    cwd: .".to_string()), "{rows:#?}");
     }
 
     #[test]
-    fn ctrl_o_builds_a_groups_block_once_and_lays_each_heading_out_once_for_what_it_shows() {
-        // T-U4 round 3: each member's entry rebuilt the whole group and its
-        // block -- every member's whole argument spelled again -- to use one
-        // row of it, and laid its own heading out again on every change to
-        // the group. The block is the group's, built once for its revision
-        // and palette; a heading is laid out again only when its text or the
-        // width changes.
+    fn an_entry_is_laid_out_again_only_for_a_change_of_its_own_the_width_or_the_colours() {
+        // A frame of the record costs what changed: T-U4 round 3's reading of
+        // a group whose every member was laid out again for each that joined.
         const LIGHT: Palette = Palette { mode: Mode::Light };
         let mut record = record();
         record.tool_started(
             "big",
             &read::GLOB_FILES.shown(&json!({ "pattern": "x".repeat(4000) })),
         );
-        record.tool_started("ls", &command("ls -la src"));
-        record.tool_finished("ls", &finished(true, "", Outcome::Finished, None));
-        for index in 0..4 {
+        for index in 0..5 {
             let id = format!("r{index}");
             record.tool_started(&id, &read("a.txt"));
             record.tool_finished(&id, &finished(true, "", Outcome::Finished, None));
         }
-        let _ = record.measure(120, DARK);
-        assert_eq!(record.built.get(), (1, 6), "the first layout");
-        let _ = record.measure(120, DARK);
-        assert_eq!(record.built.get(), (1, 6), "laid out already");
-        // A call joins: the block again, and the new call's heading.
+        let laid = |record: &FullTranscript, cols: u16, palette: Palette| {
+            let _ = record.measure(cols, palette);
+            record.laid.replace(0)
+        };
+        assert_eq!(laid(&record, 120, DARK), 6, "the first layout");
+        assert_eq!(laid(&record, 120, DARK), 0, "laid out already");
         record.tool_started("late", &read("b.txt"));
-        let _ = record.measure(120, DARK);
-        assert_eq!(record.built.get(), (2, 7), "after a call joined");
-        // The other theme: the block again, and every heading, whose mark has
-        // a colour of its own.
-        let _ = record.measure(120, LIGHT);
-        assert_eq!(record.built.get(), (3, 14), "after a theme switch");
-        // Narrower: every heading again, the block as it was.
-        let _ = record.measure(100, LIGHT);
-        assert_eq!(record.built.get(), (3, 21), "after a resize");
+        assert_eq!(laid(&record, 120, DARK), 1, "after a call joined");
+        record.tool_finished("big", &finished(true, "", Outcome::Finished, None));
+        assert_eq!(laid(&record, 120, DARK), 1, "after the first settled");
+        assert_eq!(laid(&record, 120, LIGHT), 7, "after a theme switch");
+        assert_eq!(laid(&record, 100, LIGHT), 7, "after a resize");
     }
 
-    /// ARGROW-CACHE: a group whose every call has an argument its heading does
-    /// not show -- a pattern too long for its heading to fit, holding words,
-    /// a scalar a terminal draws wider and a control; a command's `cwd`; four
+    /// ARGROW-CACHE: calls that each have an argument their line does
+    /// not show -- a pattern of many words that holds a scalar a terminal draws wider and a control; a command's `cwd`; four
     /// reads' notes, one of them of three lines -- each through the channel's
     /// spelling, and `late`'s too when it has joined.
     fn a_group_with_arguments(record: &mut FullTranscript, late: bool) {
@@ -7375,12 +7273,9 @@ mod tests {
 
     #[test]
     fn ctrl_o_wraps_a_calls_arguments_once_for_a_width_and_not_again_for_a_join_or_a_theme() {
-        // ARGROW-CACHE (train 6, join check 2): T-U4 caches a group's block
-        // and each call's heading, not a call's arguments, and the entry's
-        // layout is keyed on the group's revision, the width and the palette
-        // -- so a call joining the group, a theme switch and a resize each
-        // wrapped every member's arguments again: 1.4 s a join for a 4 Mi
-        // U+009B pattern. Each argument is wrapped once for the width it is
+        // ARGROW-CACHE (train 6, join check 2): a call that settles, a theme
+        // switch and a resize each wrapped its arguments again: 1.4 s for a
+        // 4 Mi U+009B pattern. Each argument is wrapped once for the width it is
         // shown at, and again only when that width or the argument changes;
         // every layout is the record laid out from nothing.
         const LIGHT: Palette = Palette { mode: Mode::Light };
@@ -7394,7 +7289,7 @@ mod tests {
         let first = record.all_rows(120, DARK);
         assert_eq!(first, fresh(false, 120, DARK), "the first layout");
         assert!(
-            plain(&first).contains(&"\u{2502}  cwd: sub".to_string()),
+            plain(&first).contains(&"    cwd: sub".to_string()),
             "{:#?}",
             plain(&first)
         );
@@ -7443,29 +7338,27 @@ mod tests {
         });
         let changed = record.all_rows(120, DARK);
         assert!(
-            plain(&changed).contains(&"\u{2502}  note: changed".to_string()),
+            plain(&changed).contains(&"    note: changed".to_string()),
             "{:#?}",
             plain(&changed)
         );
-        assert!(!plain(&changed).contains(&"\u{2502}  note: n1".to_string()));
+        assert!(!plain(&changed).contains(&"    note: n1".to_string()));
         assert_eq!(record.arguments_wrapped.get(), 22, "after r1's changed");
     }
 
-    /// `railed` as 9681e9d8 wrote it -- `literal_drawn`'s loop then included --
-    /// before its rows were kept unpainted ([`Railed`]).
-    fn railed_as_it_was(text: &str, gutter: &str, cols: u16, palette: Palette) -> Vec<String> {
-        let rail = 1 + wrap::width(gutter);
-        let width = cols.saturating_sub(rail).max(1);
-        let dim = palette.dim();
-        let reset = palette.reset();
+    /// [`indented`] with every row painted as it is wrapped: what a row was
+    /// before the rows were kept unpainted ([`Indented`]).
+    fn painted_at_once(text: &str, cols: u16, palette: Palette) -> Vec<String> {
+        let indent = wrap::width(DETAIL);
+        let width = cols.saturating_sub(indent).max(1);
         let mut rows = Vec::new();
         for line in text.split('\n') {
             let line = line.trim_end_matches('\r');
             if line.is_empty() {
-                rows.push(clip(&format!("\u{2502}{dim}{gutter}{reset}"), cols).to_string());
+                rows.push(grey("", cols, palette));
                 continue;
             }
-            let (laid, tabs) = super::super::prose::literal_layout(line, width, rail);
+            let (laid, tabs) = super::super::prose::literal_layout(line, width, indent);
             let mut next = 0usize;
             for row in laid {
                 let wrap::Row { start, end, .. } = row;
@@ -7485,20 +7378,18 @@ mod tests {
                 }
                 piece.push_str(&line[written..end]);
                 let piece = piece.trim_end_matches([' ', '\n']);
-                let piece = clip(piece, width);
-                rows.push(format!("\u{2502}{dim}{gutter}{piece}{reset}"));
+                rows.push(grey(clip(piece, width), cols, palette));
             }
         }
         rows
     }
 
     #[test]
-    fn rows_kept_unpainted_are_the_rows_railed_painted_at_once() {
+    fn rows_kept_unpainted_are_the_rows_painted_at_once() {
         // ARGROW-CACHE: an argument's rows are wrapped once and painted when
         // shown, a row at a time; a command's are wrapped and painted at
-        // once. Both are what `railed` wrote before, at every width from one
-        // column -- a line with nothing on it, cut to a screen narrower than
-        // its rail and gutter, included.
+        // once. Both are the same rows, at every width from one
+        // column -- a screen narrower than the indent included.
         const LIGHT: Palette = Palette { mode: Mode::Light };
         let mut rng = wrap::corpus::Rng(0x5851_f42d_4c95_7f2d);
         for round in 0..600 {
@@ -7507,24 +7398,17 @@ mod tests {
             if round % 5 == 0 {
                 text = format!("note: \n\n{text}\n");
             }
-            let gutter = if round % 2 == 0 { "  " } else { " " };
             for cols in [1u16, 2, 3, 4, 7, 20, 41, 120] {
                 for palette in [DARK, LIGHT] {
-                    let was = railed_as_it_was(&text, gutter, cols, palette);
-                    assert_eq!(
-                        railed(&text, gutter, cols, palette),
-                        was,
-                        "{text:?} at {cols}"
-                    );
-                    let kept = Railed::new(Rc::from(text.as_str()), text.len(), gutter, cols);
-                    // Between rows of the entry's own and a heading's, as an
-                    // entry holds them.
+                    let was = painted_at_once(&text, cols, palette);
+                    assert_eq!(indented(&text, cols, palette), was, "{text:?} at {cols}");
+                    let kept = Indented::new(Rc::from(text.as_str()), text.len(), cols);
+                    // Between rows of the entry's own, as an entry holds them.
                     let mut rows = Rows::default();
-                    rows.push("header".into());
-                    rows.run(Run::Shared(Rc::new(vec!["h1".into(), "h2".into()])));
-                    rows.run(Run::Railed(Rc::new(kept), palette));
+                    rows.push("line".into());
+                    rows.run(Run::Indented(Rc::new(kept), palette));
                     rows.push("after".into());
-                    let mut whole: Vec<String> = ["header", "h1", "h2"].map(String::from).to_vec();
+                    let mut whole: Vec<String> = vec!["line".into()];
                     whole.extend(was.iter().cloned());
                     whole.push("after".into());
                     assert_eq!(rows.len(), whole.len());

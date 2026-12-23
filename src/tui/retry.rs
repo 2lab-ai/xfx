@@ -9,14 +9,14 @@
 //! (try 3)`, the count gone once the request is on its way -- and gives the
 //! row back at the answer's first byte (`waitingStatus`, `retryingStatus`,
 //! `onResponding`, `vercel-labs/fx@v0.0.21 src/core/recovery/recovery.zig`).
-//! What the provider said is on the full transcript ([`record`]).
+//! What failed is on the full transcript, on the line of the request that did
+//! (`super::full_transcript::call`).
 
 use std::time::Instant;
 
-use crate::output::{resend_line, Resend};
+use crate::output::resend_line;
 
 use super::history::HistoryEntry;
-use super::notice::Notice;
 
 /// What the activity row says in place of the turn's own row.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,13 +65,6 @@ impl Row {
 /// The most rows it takes (`max_static_status_activity_rows`,
 /// `render_input.zig:406`).
 const MAX_ROWS: usize = 3;
-
-/// What the full transcript keeps of one failure: the row's line as the wait
-/// began, and the failure in full under it.
-pub(crate) fn record(resend: &Resend<'_>) -> Notice {
-    let line = resend_line(&resend.cause(), resend.delay, resend.attempt);
-    Notice::warning("recovery", format!("{line}\n{}", resend.error))
-}
 
 /// `label` on as many rows of `cols` cells as it needs, up to three, as
 /// upstream lays out a status row (`wrappedStaticActivityLabel`,
@@ -197,7 +190,6 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::gateway::ProviderError;
 
     fn waiting(cause: &str, wants_model: bool, deadline: Instant) -> Row {
         Row::Waiting(Waiting {
@@ -245,28 +237,6 @@ mod tests {
             }
             .label(Instant::now()),
             "\u{26a0} Not sent: no key \u{b7} Enter to send again, \u{2191} to edit, Esc to stop"
-        );
-    }
-
-    #[test]
-    fn the_full_transcript_keeps_what_the_provider_said() {
-        let error = ProviderError::Status {
-            subject: crate::gateway::GATEWAY_SUBJECT,
-            status: 503,
-            body: "busy".to_string(),
-            retryable: true,
-            retry_after: None,
-        };
-        let kept = record(&Resend {
-            error: &error,
-            attempt: 2,
-            delay: Duration::from_secs(1),
-            refused: None,
-        });
-        assert_eq!(kept.topic, "recovery");
-        assert_eq!(
-            kept.body,
-            "Gateway error \u{b7} retrying in 1s (try 2)\nthe Gateway returned HTTP 503: busy"
         );
     }
 
