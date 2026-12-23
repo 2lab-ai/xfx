@@ -13032,6 +13032,10 @@ impl Shell {
     /// still owed ([`Self::handoff`]) is the same: the rows are on their way
     /// into scrollback, which is never recoloured.
     fn retint(&mut self, mode: Mode) {
+        // Its own echo ([`Themes::tmux`]).
+        if self.themes.tmux && self.told_colours[1].is_some() {
+            return;
+        }
         // Kept either way, for a theme that follows the terminal again.
         let refused = self.themes.terminal_is(mode);
         if self.themes.locked() {
@@ -13050,6 +13054,11 @@ impl Shell {
         self.themes = themes;
         self.tell_background();
         self.wear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn themes_in_tmux(&mut self, tmux: bool) {
+        self.themes.tmux = tmux;
     }
 
     /// Tells the commands the agent runs what they are read on
@@ -13206,7 +13215,12 @@ impl Shell {
         if orders.is_empty() {
             return None;
         }
-        Some((std::mem::replace(&mut self.told_colours, wanted), orders))
+        let was = std::mem::replace(&mut self.told_colours, wanted);
+        // With its own background back tmux has something to say again.
+        if self.themes.tmux && was[1].is_some() && wanted[1].is_none() {
+            self.resync_theme();
+        }
+        Some((was, orders))
     }
 
     /// Hands them back when the write moved no byte.
@@ -19023,12 +19037,12 @@ mod tests {
         vec![format!("{RAIL} {BOLD}{text}"), String::new()]
     }
 
-    /// The card's row as it is handed to the terminal: the rail in the hint
-    /// grey, a space, and the submitted text in bold.
+    /// The card's row as it is handed to the terminal: the rail in the card's
+    /// colour, a space, and the submitted text in bold.
     fn card_row(text: &str) -> String {
         format!(
             "{}{RAIL}{} {BOLD}{text}{RESET}",
-            PALETTE.hint(),
+            PALETTE.card(),
             PALETTE.reset()
         )
     }
@@ -30459,11 +30473,12 @@ mod tests {
             shell.route_bytes(&[0x0d]);
 
             // `/provider`'s answer is its argument's prefix in the composer,
-            // which is the one draft a command leaves behind on purpose.
-            let left = if *name == "/provider" {
-                provider_picker::PROVIDER_PREFIX
-            } else {
-                ""
+            // which is a draft a command leaves behind on purpose.
+            // And `/theme` waits for its own.
+            let left = match *name {
+                "/provider" => provider_picker::PROVIDER_PREFIX,
+                "/theme" => "/theme ",
+                _ => "",
             };
             assert_eq!(
                 shell.editor.text(),
@@ -30505,8 +30520,7 @@ mod tests {
                 );
                 assert!(!shell.leaving(), "{name} ended the session");
             } else if *name == "/theme" {
-                // Its argument is waited for, under which the list hangs.
-                assert_eq!(shell.editor.text(), "/theme ");
+                // Under its argument the list hangs.
                 assert!(matches!(shell.slot(), Some(Slot::McpArgs(_))));
                 assert!(
                     document.is_empty(),
@@ -56971,7 +56985,7 @@ mod tests {
         assert!(shell
             .activity_row
             .as_deref()
-            .is_some_and(|row| row.contains(&format!("{}\u{2022}", PALETTE.activity()))));
+            .is_some_and(|row| row.contains(&format!("{}\u{2022}", PALETTE.accent()))));
         // The clock is the compaction's own, from the keystroke, and the wait
         // for its notes moves the number.
         let mut row_after = |update, millis| {
@@ -58783,15 +58797,16 @@ mod tests {
             let mut shell = skilled();
             shell.route_bytes(draft);
             let rows = slash_rows(&shell);
-            assert!(rows.len() > 1, "{rows:?}");
-            shell.route_bytes(b"\x1b[B");
+            let skill = rows.iter().position(|row| !row.starts_with('/'));
+            let skill = skill.unwrap_or_else(|| panic!("{rows:?}"));
+            shell.route_bytes(&b"\x1b[B".repeat(skill));
             assert!(shell.ghost().is_none(), "{draft:?}");
             shell.route_bytes(b"\t");
             let lead = &draft[..draft.len() - b"/he".len()];
             let lead = std::str::from_utf8(lead).expect("blanks");
             assert_eq!(
                 shell.editor.text(),
-                format!("{lead}{} ", rows[1]),
+                format!("{lead}{} ", rows[skill]),
                 "{draft:?}"
             );
             assert_eq!(shell.editor.entities().skills().len(), 1, "{draft:?}");

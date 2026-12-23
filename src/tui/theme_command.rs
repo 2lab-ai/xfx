@@ -84,6 +84,10 @@ pub(crate) struct Themes {
     /// What the terminal said it is, once something did.
     terminal: Option<Mode>,
     truecolor: bool,
+    /// The session is in tmux, which takes a pane's mode from the pane's
+    /// background: while that is a theme's, what it reports is the theme's
+    /// echo (`reportIsOwnEcho`, `theme_monitor.zig:279-281@v0.0.21`).
+    pub(crate) tmux: bool,
     /// The theme the list marks, and what it loads as.
     preview: Option<(String, Option<Theme>)>,
     list: Vec<Entry>,
@@ -111,6 +115,7 @@ impl Themes {
             theme: Theme::own(mode),
             terminal: Some(mode),
             truecolor: true,
+            tmux: false,
             preview: None,
             list: Vec::new(),
             next_check: None,

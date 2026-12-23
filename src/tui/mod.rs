@@ -542,7 +542,8 @@ fn hold(
         cursor.background().and_then(theme::parse_osc11),
         colorfgbg.as_deref(),
     );
-    let (themes, refused) = Themes::launch(config, env_theme.as_deref(), terminal, truecolor);
+    let (mut themes, refused) = Themes::launch(config, env_theme.as_deref(), terminal, truecolor);
+    themes.tmux = tmux;
     let palette = theme::Palette {
         mode: themes.mode(),
     };

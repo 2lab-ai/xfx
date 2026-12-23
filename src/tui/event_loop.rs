@@ -6357,6 +6357,27 @@ mod tests {
     }
 
     #[test]
+    fn in_tmux_a_themes_background_is_not_taken_for_the_terminals_mode() {
+        // tmux answers for a pane by the pane's background, which is the
+        // theme's own while it is set (`theme_monitor.zig:279-281@v0.0.21`).
+        for tmux in [false, true] {
+            let (_home, mut shell) = a_session_with_a_night_theme();
+            shell.themes_in_tmux(tmux);
+            let mut band = Band::new();
+            shell.route_bytes(b"/theme night\r");
+            let _ = vectors_of(&mut shell, &mut band);
+            shell.route_bytes(WENT_LIGHT);
+            shell.route_bytes(b"/theme fx\r");
+            let _ = vectors_of(&mut shell, &mut band);
+            let light = super::super::theme::Mode::Light;
+            assert_eq!(shell.palette().mode == light, !tmux);
+            // And is asked again once its own is back.
+            let next = vectors_of(&mut shell, &mut band).concat();
+            assert_eq!(next.contains(THEME_QUERY), tmux, "{next:?}");
+        }
+    }
+
+    #[test]
     fn a_preview_sets_the_terminals_colours_and_its_end_gives_them_back() {
         let (_home, mut shell) = a_session_with_a_night_theme();
         let mut band = Band::new();
@@ -8041,6 +8062,7 @@ mod tests {
              > quoted\n\n- item\n\n"
                 .to_string(),
         ));
+        a_change_running(&mut shell);
         shell.apply(UiEvent::TurnEnded { failure: None });
         shell.flush_paced();
         let _ = tick(&mut shell, &mut band, &mut out, &mut failures, now);
