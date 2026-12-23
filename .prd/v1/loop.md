@@ -27,7 +27,6 @@ machine-wide lock, and at most one of them owns `src/tui/shell.rs`.
 | V1-MENUS | 🟡 | v1/menus | Esc, Ctrl+C, Ctrl+D and Ctrl+O on every menu with a draft and an image. |
 | V1-ROWS | 🟡 | v1/rows | v0.0.21 row corpus and paired captures. |
 | V1-STREAM | 🔴 | v1/stream | Partial lines formatted, no flicker, bounded frames. |
-| V1-QUESTION | 🟡 | v1/question | Markdown, line breaks, resize, blank answer. |
 | V1-COLOR | 🔴 | v1/color | `NO_COLOR`, `--no-color`, `TERM=dumb`, child `COLORFGBG`. |
 | V1-THEME | 🔴 | v1/theme | Shipped and user themes, live preview, rollback, tables repainted. |
 | V1-COPY | 🔴 | v1/copy | Targets and picker. Text paste. |
