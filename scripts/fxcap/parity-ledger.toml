@@ -452,7 +452,7 @@ reason = "fx's approval goes on with a wrapped command line or address four colu
 owner = "MCP-M"
 resolution = "fx's approval marks a wrapped piece apart from a row of the entry, or a security review decides the approval may wrap as fx's does"
 expires = "date:2027-05-06"
-source = ["docs/parity.md:99", "src/tui/mcp_menu.rs:1500"]
+source = ["docs/parity.md:101", "src/tui/mcp_menu.rs:1517"]
 
 # v0.0.16 transcript (T-U6, T-U6b): a change's bytes on the review and in
 # Ctrl-O. (The frame that writes a submitted prompt's card copies fx's since
@@ -778,27 +778,58 @@ xfx_row = '^[*»] skills: xfx workspace roots |^  xfx managed install root: |^  
 why = "fx reads skills from .fx/skills and .agents/skills and no longer from a bare skills/ or another tool's folder, and says so in /skills path. The fixtures keep each product's skills in its own folder, .fx/skills and .xfx/skills, so every other row is still compared."
 
 [[cause]]
-id = "v21-mcp-attention"
-kind = "unit"
-owner = "V1-MCP"
+id = "v21-mcp-left-out"
+kind = "decision"
+owner = "left out of 1.0 (.prd/09-v1-scope.md): `xfx mcp call`, `/trust`, `XFX_HOME` and sign-in"
 scenarios = ["*"]
 snaps = ["*"]
-fx_row = " (?:\\S+ waiting for approval|\\S+ needs attention|\\d+ MCP need attention) · /mcp$|^» mcp: "
-xfx_row = " \\S+ is waiting for approval · /mcp$|^[*»] mcp: "
-why = "The footer names one server that waits or failed and counts them from two on. xfx has an older sentence."
+fx_row = '\[--no-login\]|^ +--no-login |^ +call (?:TOOL|list) |^ +--global +write mcp\.json in the |^» This repo contains \.mcp\.json|^! mcp: Couldn.t sign in to '
+xfx_row = '/mcp add \[--global \| --project\] (?:\[--header|slack)|^ +--global +write ~/|^! mcp: Interactive MCP authentication is unavailable here'
+why = "fx's usage names `--no-login`, `/mcp call` and $FX_HOME, its launch says a repository's .mcp.json waits for `/trust`, and `/mcp login` signs in. xfx 1.0 has none of them, so it names none."
+
+[[cause]]
+id = "mcp-source-column"
+kind = "decision"
+owner = "the product's name (docs/parity.md, `/mcp`)"
+scenarios = ["p5-mcp-*", "h1-mcphttp*", "p5-input-mcp"]
+snaps = ["*"]
+fx_row = '^» mcp: NAME +SOURCE {10}TRANSPORT |^  \S+ +\.mcp\.json {7}(?:stdio|http) '
+xfx_row = '^» mcp: NAME +SOURCE {11}TRANSPORT |^  \S+ +\.mcp\.json {8}(?:stdio|http) '
+why = "`/mcp list` makes its SOURCE column as wide as the widest path, and ~/.xfx/mcp.json is a byte longer than ~/.fx/mcp.json. A row that has the path is read alike; the heading and a `.mcp.json` row have a blank more."
+
+[[cause]]
+id = "v21-mcp-args-more"
+kind = "unit"
+owner = "V1-MENUS"
+scenarios = ["p5-ctrlo-mcp-args", "p5-page-keys-mcp", "p5-mcp-verbs"]
+snaps = ["*"]
+fx_row = '^ +↓ \d+ more$'
+xfx_row = '^ +(?:show|remove|login|logout|approve|reject)(?: \S+)?  \S'
+why = "fx's last row of a completion list counts what is below it. `/mcp `'s own list (src/tui/mcp_args.rs) draws one line more instead; it does not share the other lists' frame."
+
+[[cause]]
+id = "mcp-starts-at-launch"
+kind = "decision"
+owner = "decided for 1.0 (docs/parity.md, MCP client runtime): servers start at launch"
+scenarios = ["p5-mcp-verbs", "p5-mcp-fail", "p5-mcp-failed", "p5-mcp-menu-new", "h1-mcphttp-fail"]
+snaps = ["*"]
+fx_row = '^  \S+ +~/\.xfx/mcp\.json +(?:stdio|http) +connecting$|^auto · model-a +\S+ (?:waiting for approval|keeps failing) · /mcp$'
+xfx_row = '^  \S+ +~/\.xfx/mcp\.json +(?:stdio|http) +(?:ready · \d+ tools?|retrying|failed)$|^auto · model-a +\S+ (?:keeps failing|failed) · /mcp$'
+why = "fx v0.0.21 starts a server when a turn, a verb or the menu needs it; xfx starts every server at launch. So at the same second xfx's has come up, or failed and is named in the footer, where fx's is still to be tried, and xfx waits up to 10 s for a server coming up before the footer names one that waits."
+
+[[cause]]
+id = "v21-mcp-marker-phase"
+kind = "nondeterminism"
+scenarios = ["p5-mcp-*"]
+snaps = ["*"]
+owner = "V1-MCP"
+fx_row = '^  \S+ +(?:• )?(?:connecting|retrying)|^  (?:• |  )loading tools'
+xfx_row = '^  \S+ +(?:• )?(?:connecting|retrying)|^  (?:• |  )loading tools'
+fix = "read the marker's column as one glyph, or snap when it is lit"
+why = "The marker of a server that loads blinks on both sides, and a snap finds it lit on one and dark on the other."
 
 # Phase 6 evidence precedes historical causes, including K-recover's
 # whole-snap rule. Owners here identify work. None grants a divergence.
-
-[[cause]]
-id = "v21-mcp-menu"
-kind = "unit"
-owner = "V1-MCP"
-scenarios = ["p5-mcp-*", "h1-mcphttp*", "p5-page-keys-mcp", "p5-input-mcp"]
-snaps = ["*"]
-fx_row = '^  Needs attention$|^  status +(?:• )?\S|^  (?:Remove|Reconnect|Disable|Enable) +/mcp |^  \S+ +\S*mcp\.json +(?:stdio|http) |^» This repo contains \.mcp\.json'
-xfx_row = '^  status +(?:• )?\S|^  (?:Remove|Reconnect|Disable|Enable) +/mcp |^  \S+ +\S*mcp\.json +(?:stdio|http) '
-why = "fx groups the servers that need attention, marks a server at work with a dot, names the file scope in a command (`--global`) and says at launch that a repository's .mcp.json waits for trust. xfx has the older rows."
 
 [[cause]]
 id = "p6-google-provider"

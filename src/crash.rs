@@ -217,7 +217,9 @@ fn source(file: &str) -> &str {
 /// it is from [`install`]. The published build has no names in it, so there
 /// the distance is all. `cargo rustc --release --bin xfx -- -C strip=none`,
 /// at the same revision and toolchain, builds one that has them at the same
-/// distances. `CARGO_PROFILE_RELEASE_STRIP` does not: it moves the code.
+/// distances. `CARGO_PROFILE_RELEASE_STRIP` does not: it moves the code. A
+/// distance is where a call returns to, so its function is the one that holds
+/// the byte before.
 ///
 /// Read from what the standard library prints, `<n>: <address> - <name>`,
 /// which is all it gives. Its `at <file>` lines are left: they hold paths of

@@ -34,6 +34,11 @@ upstream `fx`.** What is and is not implemented lives in
 - A crash leaves one private file, `~/.xfx/diagnostics/last-crash.jsonl`, and says
   where it is. Attach it to a report. It holds the version, the place in the source
   and the functions that were running, and nothing you, the model or a command wrote.
+- xfx loads a change made to `mcp.json` or `.mcp.json` outside the session at your
+  next prompt or `/mcp`. A project server whose entry changed waits for approval
+  again, and `/mcp approve` first says what it runs now.
+- `/mcp add` and `/mcp remove` take `--global` for `~/.xfx/mcp.json`. `--profile`
+  still works.
 
 ### Fixed
 
@@ -60,6 +65,14 @@ upstream `fx`.** What is and is not implemented lives in
 - The context meter and automatic compaction use llmux's real token counts. They
   read about zero before.
 - A search for an MCP tool finds words that are not English.
+- An MCP tool xfx cannot use is counted with the reason, as `left out`, in `/mcp`.
+  It vanished without a word before.
+- An MCP server that gave up or went down is started once more by the next call
+  that needs it.
+- A call to an MCP server on 2026-07-28 over HTTP carries the `Mcp-Param-*`
+  headers its tool asks for. Such a server may refuse a call without them.
+- An MCP server whose command is not there says so at once instead of being tried
+  for a minute and a half.
 - `list_files`, `glob_files` and `grep_files` take an empty path as the workspace.
 
 ### Changed
@@ -78,6 +91,10 @@ upstream `fx`.** What is and is not implemented lives in
   about again, once; a remembered deny still holds. An allow rule in your
   settings or from `/allowlist` is about a command's text, so it applies to
   that command in Bash without a new question.
+- An MCP call may take five minutes, up from one, unless `operation_timeout_ms`
+  says otherwise. A `restart_limit` above 0 no longer limits anything.
+- In `.mcp.json`, a variable that is set to nothing is its value and no longer
+  takes the default after `:-`. In both files `$${` is a literal `${`.
 
 ### Security
 
@@ -92,6 +109,10 @@ upstream `fx`.** What is and is not implemented lives in
   backtick after a `[` inside single quotes: Bash 4 and later can run what it
   names, as in `printf -v 'a[$(cmd)]' x`. A rule that is exactly the command
   still admits it.
+- An MCP tool's name no longer depends on which server answered first, so a
+  permission rule cannot move to another tool. A tool whose name another could
+  share ends in a hash instead of `_2`. A deny or ask rule for the old name still
+  holds, a deny remembered in a session too; an allow rule for it asks.
 
 ## [0.3.0] - 2026-12-21
 

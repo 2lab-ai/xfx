@@ -6378,6 +6378,9 @@ async fn one_turn(
         panic!("a turn panicked");
     }
 
+    // The servers this turn has are the ones the files name now: a change made
+    // outside the session comes in here, between turns.
+    state.mcp.refresh();
     if let Err(message) = state.ready(&turn.mirror) {
         return not_sent(events, turn, message).await;
     }

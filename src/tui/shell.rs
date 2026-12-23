@@ -3378,8 +3378,25 @@ impl Shell {
         // A Ctrl-C that would leave outranks everything the row says, a
         // refusal included (`composeHintRow`, `input_presentation.zig:501`):
         // the refusal was about a keystroke, and this is about the next one.
+        // What MCP needs stays in its place beside it where both fit
+        // (`right_text`, `:607-621@v0.0.21`).
         if self.exit_armed {
-            return EXIT_ARMED.to_string();
+            let cells = |text: &str| usize::from(super::wrap::width(text));
+            let beside = |text: &&str| {
+                !self.escape_armed
+                    && self.status_note.is_none()
+                    && cells(EXIT_ARMED) + cells(text) < usize::from(self.geometry.cols)
+            };
+            return match self.mcp_status_shown().filter(beside) {
+                Some(text) => format!(
+                    "{EXIT_ARMED}{}{:pad$}{}{text}",
+                    self.palette.reset(),
+                    "",
+                    self.palette.dim(),
+                    pad = usize::from(self.geometry.cols) - cells(EXIT_ARMED) - cells(text),
+                ),
+                None => EXIT_ARMED.to_string(),
+            };
         }
         let session_title = self
             .session_title
@@ -12792,12 +12809,21 @@ impl Shell {
         } else {
             self.activity.thaw(now);
         }
+        let loading = self
+            .mcp_menu
+            .as_ref()
+            .is_some_and(super::mcp_menu::McpMenu::shows_loading);
         if self
             .render
-            .animate(self.activity.working() || self.compacting(), now)
+            .animate(self.activity.working() || self.compacting() || loading, now)
         {
             self.phase = (self.phase + 1) % PHASES;
             self.animation_turned = true;
+            // The marker of a server that loads blinks with the turn's.
+            let phase = self.phase;
+            if self.mcp_menu.as_mut().is_some_and(|menu| menu.blink(phase)) {
+                self.render.request(Reason::Animation);
+            }
         }
         let output = self.tally.output();
         let colours = super::activity::Colours {
@@ -16162,6 +16188,8 @@ impl CommandHandlers for Shell {
             self.workspace_menu = None;
             self.info_panel = None;
             self.close_fork_menu();
+            // A change made outside the session shows as the menu reads again.
+            self.work.mcp().submit(crate::mcp::runtime::Job::Refresh);
             let (rows, notes) = super::mcp_menu::rows_of(self.work.mcp());
             self.mcp_menu = Some(super::mcp_menu::McpMenu::open(rows, notes, Instant::now()));
             self.refit();
@@ -20879,8 +20907,8 @@ mod tests {
         // fx v0.0.16's `right_text`: the Escape cues, then the full-access
         // warning, then the MCP text (`input_presentation.zig:539-550@481104fd`), in
         // `dim_style` flush with the last column (`dismiss-settled`, row 5:
-        // `auto · model-a` ... `proj is waiting for approval · /mcp`).
-        let text = "proj is waiting for approval \u{b7} /mcp";
+        // `auto · model-a` ... `proj waiting for approval · /mcp`).
+        let text = "proj waiting for approval \u{b7} /mcp";
         let mut shell = shell(40, 120);
         shell.mcp_status = statusline::McpStatus::showing(text);
         let row = shell.band_rows().last().cloned().expect("a hint row");
@@ -20905,8 +20933,37 @@ mod tests {
         // beside an auth or refusal hint).
         shell.notice = Some(QUEUE_REJECTED);
         assert!(shell.band_rows().last().expect("a hint row").contains(text));
-        // Nothing to say is nothing on the right.
         shell.notice = None;
+        // Nor does the first Ctrl-C (`-ctrl-c`), but on a row too narrow for
+        // both, which keeps the warning.
+        shell.exit_armed = true;
+        let row = shell.band_rows().last().cloned().expect("a hint row");
+        assert!(row.contains(EXIT_ARMED), "{row:?}");
+        assert!(
+            row.ends_with(&format!("{}{text}{}", PALETTE.dim(), PALETTE.reset())),
+            "{row:?}"
+        );
+        assert_eq!(
+            super::super::wrap::width(&unpainted(&row.replace(PALETTE.statusline(), ""))),
+            120
+        );
+        // A changed setting's note has that place first (`status_text`).
+        shell.note(notice::Notice::neutral("fast", "on"));
+        let row = shell.band_rows().last().cloned().expect("a hint row");
+        assert!(
+            row.contains(EXIT_ARMED) && row.contains("fast: on") && !row.contains(text),
+            "{row:?}"
+        );
+        shell.status_note = None;
+        for (cols, both) in [(59, true), (58, false)] {
+            shell.geometry.cols = cols;
+            let row = shell.band_rows().last().cloned().expect("a hint row");
+            assert!(row.contains(EXIT_ARMED), "{row:?}");
+            assert_eq!(row.contains(text), both, "{row:?}");
+        }
+        shell.geometry.cols = 120;
+        shell.exit_armed = false;
+        // Nothing to say is nothing on the right.
         shell.mcp_status = statusline::McpStatus::default();
         let row = shell.band_rows().last().cloned().expect("a hint row");
         assert!(!row.contains("/mcp"), "{row:?}");
