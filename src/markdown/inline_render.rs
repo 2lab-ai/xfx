@@ -637,17 +637,21 @@ fn emit_tokens(
                     out.extend_from_slice(content);
                 }
                 out.extend_from_slice(cx.styles.inline_code_close().as_bytes());
+                restore_heading_colour(cx.styles, out, options);
             }
             Token::Link {
                 link,
                 visible_prefix,
-            } => emit_inline_link(
-                cx,
-                out,
-                link,
-                options.restore_underline_after_link,
-                *visible_prefix,
-            ),
+            } => {
+                emit_inline_link(
+                    cx,
+                    out,
+                    link,
+                    options.restore_underline_after_link,
+                    *visible_prefix,
+                );
+                restore_heading_colour(cx.styles, out, options);
+            }
             Token::Footnote(number) => write_footnote_marker(out, *number),
             Token::LineBreak => emit_line_break(out, &depth, options),
             Token::Delimiter(delimiter) => {
@@ -668,6 +672,15 @@ fn emit_tokens(
                 }
             }
         }
+    }
+}
+
+/// Code or a link in a heading closed with its own colour the heading's, so
+/// that is opened again (`restore_after_close`, `inline_render.zig:25-33@v0.0.21`).
+fn restore_heading_colour(styles: &Styles, out: &mut Vec<u8>, options: InlineOptions) {
+    // Only a heading holds back bold.
+    if options.suppress_bold {
+        out.extend_from_slice(styles.active().heading_open.as_bytes());
     }
 }
 

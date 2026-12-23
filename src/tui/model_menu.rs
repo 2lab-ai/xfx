@@ -877,6 +877,7 @@ fn row_budget(terminal_rows: u16, input_extra: u16) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::theme::Drawn as _;
 
     use crate::provider::model::{parse_gateway_catalog, picker_order, ModelFacts};
 
@@ -1022,7 +1023,7 @@ mod tests {
 
     #[test]
     fn the_rows_are_painted_in_upstreams_two_greys() {
-        let rows = open().rows(120, 8, PALETTE, YELLOW);
+        let rows = open().rows(120, 8, PALETTE, YELLOW).drawn();
         assert_eq!(
             rows[0],
             format!("{DIM}models{RESET}   {BRIGHT}< All >{RESET}")

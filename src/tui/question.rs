@@ -1032,14 +1032,12 @@ impl QuestionPanel {
 }
 
 /// The row the document keeps for a batch the user refused, by either key:
-/// `▪ Cancelled` ([`CANCELLED_MARK`]), the glyph in the outcome-label grey and
-/// the word in none (`writeCancelledResolution`, `question_ui.zig:513-519`;
-/// `red_style` is `252` in the dark and `238` in the light, which is
-/// [`Palette::notice_label`]).
+/// `▪ Cancelled` ([`CANCELLED_MARK`]), the glyph in [`Palette::danger`] and the
+/// word in no colour (`writeCancelledResolution`, `question_ui.zig:513-519`).
 pub(crate) fn cancelled_row(palette: &Palette) -> String {
     format!(
         "{}{CANCELLED_MARK}{} {CANCELLED}",
-        palette.notice_label(),
+        palette.danger(),
         palette.reset()
     )
 }
@@ -1049,11 +1047,6 @@ pub(crate) fn cancelled_row(palette: &Palette) -> String {
 /// hung beneath it in the answer grey, as it was given
 /// (`question_resolution.zig@v0.0.21`). The batch is kept rather than its rows,
 /// so that the full transcript lays it out again at its own width.
-///
-/// Each row comes with what it is (`super::theme::DocumentRow`): an answer's
-/// rows are recorded as answers, so a theme report repaints their grey as the
-/// answer's and not as a turn summary's, which is the same number on a dark
-/// screen.
 ///
 /// Both texts are made safe here, whoever wrote them: a replayed pair is file
 /// input.
@@ -1085,7 +1078,7 @@ pub(crate) fn resolution_rows(
         for segment in safe_rows(&answer_safe(&saved.answer), budget) {
             rows.push((
                 format!("{}{indent}{segment}{}", palette.answer(), palette.reset()),
-                DocumentRow::Answer,
+                DocumentRow::Plain,
             ));
         }
     }
@@ -1587,6 +1580,7 @@ impl QuestionRequester for TuiQuestioner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::theme::Drawn as _;
 
     /// A batch of two questions, two choices each, named so an answer document
     /// is predictable. The first choice carries a description, because a
@@ -2552,7 +2546,7 @@ mod tests {
         ));
         // In its own styles, as an answer is, and not in the heading's bold.
         assert_eq!(
-            panel.painted(60, 40, &DARK)[0],
+            panel.painted(60, 40, &DARK).drawn()[0],
             "  Pick a \u{1b}[1mplan\u{1b}[22m:"
         );
     }
@@ -2563,7 +2557,7 @@ mod tests {
             "Use the `stable` *channel*, **yes**?",
             "Ships **today**, `v1`",
         );
-        let rows = panel.painted(120, 40, &DARK);
+        let rows = panel.painted(120, 40, &DARK).drawn();
         // Bold again after each style that ends it, and the description's grey
         // after each colour that ends that.
         let code = "\u{1b}[38;5;255m";
@@ -2681,7 +2675,7 @@ mod tests {
         // in the bold hint grey with no marker glyph, every other choice and
         // every description dim (`question_ui.zig:110-112`, `:150-152`).
         assert_eq!(
-            captured().painted(120, 40, &DARK),
+            captured().painted(120, 40, &DARK).drawn(),
             vec![
                 "\u{1b}[1m  Which database should I use?\u{1b}[0m".to_string(),
                 String::new(),
@@ -2703,7 +2697,7 @@ mod tests {
         // `q1-down`: Down moves the bold, and nothing else on the row changes.
         let mut panel = captured();
         panel.apply(Act::Down, 120, 40);
-        let painted = panel.painted(120, 40, &DARK);
+        let painted = panel.painted(120, 40, &DARK).drawn();
         assert!(painted[2].starts_with("\u{1b}[38;5;245m    1) Postgres\u{1b}[0m"));
         assert!(painted[3].starts_with("\u{1b}[1;38;5;255m    2) SQLite\u{1b}[0m"));
         assert_eq!(panel.rows(120, 40), captured().rows(120, 40));
@@ -2711,9 +2705,9 @@ mod tests {
         for _ in 0..3 {
             panel.apply(Act::Down, 120, 40);
         }
-        assert!(panel.painted(120, 40, &DARK)[2].starts_with("\u{1b}[1;38;5;255m    1)"));
+        assert!(panel.painted(120, 40, &DARK).drawn()[2].starts_with("\u{1b}[1;38;5;255m    1)"));
         panel.apply(Act::Up, 120, 40);
-        assert!(panel.painted(120, 40, &DARK)[5].starts_with("\u{1b}[1;38;5;255m    4) "));
+        assert!(panel.painted(120, 40, &DARK).drawn()[5].starts_with("\u{1b}[1;38;5;255m    4) "));
     }
 
     #[test]
@@ -2754,7 +2748,7 @@ mod tests {
         assert_eq!(panel.hint_text(120, false), expected);
         assert_eq!(width(&expected), 120);
         assert_eq!(
-            panel.hint(120, false, &DARK),
+            panel.hint(120, false, &DARK).drawn(),
             format!("\u{1b}[38;5;245m{expected}\u{1b}[0m")
         );
         // `fx-question2-40x120-q`: a lone question has no counter.
@@ -3041,6 +3035,7 @@ mod tests {
         assert!(!hint.contains("Question"), "{hint}");
         assert!(panel
             .hint(120, true, &DARK)
+            .drawn()
             .ends_with("\u{1b}[38;5;245mesc again to clear\u{1b}[0m"));
     }
 
@@ -3061,7 +3056,7 @@ mod tests {
         assert_eq!(narrow[4], "    2) SQLite");
         assert_eq!(narrow[5], "       Single file, embedded");
         assert_eq!(
-            panel.painted(51, 40, &DARK)[3],
+            panel.painted(51, 40, &DARK).drawn()[3],
             "       \u{1b}[38;5;245mRelational, strong consistency\u{1b}[0m"
         );
     }
@@ -3119,7 +3114,7 @@ mod tests {
         panel.apply(Act::Text('4'), 120, 40);
         assert_eq!(panel.rows(120, 40)[5], "    4)  ");
         assert_eq!(
-            panel.painted(120, 40, &DARK)[5],
+            panel.painted(120, 40, &DARK).drawn()[5],
             "\u{1b}[1;38;5;255m    4) \u{1b}[0m\u{1b}[7m \u{1b}[0m"
         );
         assert_eq!(panel.caret(120, 40), Some((5, 7)));
@@ -3128,7 +3123,7 @@ mod tests {
         }
         assert_eq!(panel.rows(120, 40)[5], "    4) MariaDB please ");
         assert_eq!(
-            panel.painted(120, 40, &DARK)[5],
+            panel.painted(120, 40, &DARK).drawn()[5],
             "\u{1b}[1;38;5;255m    4) MariaDB please\u{1b}[0m\u{1b}[7m \u{1b}[0m"
         );
         assert_eq!(panel.caret(120, 40), Some((5, 7 + 14)));
@@ -3136,7 +3131,7 @@ mod tests {
         // A caret inside the text reverses the character under it.
         panel.apply(Act::Home, 120, 40);
         assert_eq!(
-            panel.painted(120, 40, &DARK)[5],
+            panel.painted(120, 40, &DARK).drawn()[5],
             "\u{1b}[1;38;5;255m    4) \u{1b}[0m\u{1b}[7mM\u{1b}[0m\u{1b}[1;38;5;255mariaDB please\u{1b}[0m"
         );
     }
@@ -3157,7 +3152,7 @@ mod tests {
         panel.apply(Act::Up, 120, 40);
         assert_eq!(panel.rows(120, 40)[5], "    4) Maria");
         assert_eq!(
-            panel.painted(120, 40, &DARK)[5],
+            panel.painted(120, 40, &DARK).drawn()[5],
             "\u{1b}[38;5;245m    4) Maria\u{1b}[0m"
         );
     }
@@ -3180,7 +3175,7 @@ mod tests {
         assert_eq!(panel.apply(Act::Left, 120, 40), Answered::Redraw);
         assert!(panel.hint_text(120, false).ends_with("Question 1 of 2"));
         assert!(
-            panel.painted(120, 40, &DARK)[3].starts_with("\u{1b}[1;38;5;255m    2) SQLite"),
+            panel.painted(120, 40, &DARK).drawn()[3].starts_with("\u{1b}[1;38;5;255m    2) SQLite"),
             "the answered question kept its marked choice"
         );
         // Inside a draft the same two keys are the caret's.
@@ -3213,7 +3208,7 @@ mod tests {
         panel.apply(Act::Tab, 120, 40);
         assert!(page(&panel).ends_with("Question 4 of 20"));
         assert!(
-            panel.painted(120, 40, &DARK)[2].starts_with("\u{1b}[1;38;5;255m    1) Keep 4"),
+            panel.painted(120, 40, &DARK).drawn()[2].starts_with("\u{1b}[1;38;5;255m    1) Keep 4"),
             "page 4 opens on its own first choice"
         );
         for act in [Act::WordLeft, Act::WordRight, Act::Right] {
@@ -3226,7 +3221,7 @@ mod tests {
             "one question back: {}",
             page(&panel)
         );
-        let painted = panel.painted(120, 40, &DARK);
+        let painted = panel.painted(120, 40, &DARK).drawn();
         assert!(
             painted[3].starts_with("\u{1b}[1;38;5;255m    2) Change 3")
                 && painted[2].starts_with("\u{1b}[38;5;245m    1) Keep 3"),
@@ -3285,8 +3280,7 @@ mod tests {
                 "     Yes",
             ]
         );
-        // And each row says what it is, so a theme report repaints the
-        // answer's grey as the answer's (`DocumentRow::Answer`).
+        // The question plain, and the answer in the status line's slot.
         assert_eq!(
             resolution_rows(&panel.resolved(&answers), 120, &DARK),
             vec![
@@ -3295,13 +3289,13 @@ mod tests {
                     DocumentRow::Plain
                 ),
                 (
-                    "\u{1b}[38;5;245m     SQLite\u{1b}[0m".to_string(),
-                    DocumentRow::Answer
+                    "\u{1b}[38;9;2m     SQLite\u{1b}[0m".to_string(),
+                    DocumentRow::Plain
                 ),
                 ("  2) Deploy now?".to_string(), DocumentRow::Plain),
                 (
-                    "\u{1b}[38;5;245m     Yes\u{1b}[0m".to_string(),
-                    DocumentRow::Answer
+                    "\u{1b}[38;9;2m     Yes\u{1b}[0m".to_string(),
+                    DocumentRow::Plain
                 ),
             ]
         );
@@ -3388,7 +3382,10 @@ mod tests {
     fn a_refused_batch_leaves_one_row() {
         // `fx-question2-40x120-q2-esc` row 14: the glyph in the outcome grey,
         // the word in none (`question_ui.zig:513-519`).
-        assert_eq!(cancelled_row(&DARK), "\u{1b}[38;5;252m▪\u{1b}[0m Cancelled");
+        assert_eq!(
+            cancelled_row(&DARK).drawn(),
+            "\u{1b}[38;5;252m▪\u{1b}[0m Cancelled"
+        );
         let light = Palette {
             mode: super::super::theme::Mode::Light,
         };

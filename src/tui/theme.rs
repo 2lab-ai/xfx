@@ -32,10 +32,9 @@
 //! a [`Mode`] and nothing else, so a session following one is following which
 //! way round the terminal is rather than re-reading its background colour.
 
+use std::cell::RefCell;
 use std::ffi::OsStr;
 use std::sync::OnceLock;
-
-use super::check::Color;
 
 /// Whether this process draws colours, once a launch has decided it.
 static COLOURS: OnceLock<bool> = OnceLock::new();
@@ -156,31 +155,729 @@ pub(crate) enum Mode {
     Light,
 }
 
-/// The colours the band paints its own rows in.
+/// A colour as a theme names it: 8 bits a channel, or one of the terminal's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ink {
+    /// One of xterm's 256.
+    Indexed(u8),
+    Rgb(u8, u8, u8),
+    /// One of the terminal's own sixteen, `30`-`37` and `90`-`97`.
+    Own(u8),
+    /// The terminal's own text colour.
+    Text,
+}
+
+impl Ink {
+    /// Its parameters after `38` or `48`; `truecolor` false takes a direct
+    /// colour to the nearest of the 256 (`writeColorParam`, `theme.zig:826`).
+    fn parameters(self, background: bool, truecolor: bool) -> String {
+        let ground = if background { 48 } else { 38 };
+        match self {
+            Self::Indexed(index) => format!("{ground};5;{index}"),
+            Self::Rgb(r, g, b) if truecolor => format!("{ground};2;{r};{g};{b}"),
+            Self::Rgb(r, g, b) => format!("{ground};5;{}", nearest_indexed(r, g, b)),
+            Self::Own(code) if background => (code + 10).to_string(),
+            Self::Own(code) => code.to_string(),
+            Self::Text if background => "49".to_string(),
+            Self::Text => "39".to_string(),
+        }
+    }
+}
+
+/// The levels of the 6x6x6 cube in xterm's 256.
+const CUBE: [u8; 6] = [0, 95, 135, 175, 215, 255];
+
+/// The nearest of xterm's 256 to a direct colour, in the cube or on the grey
+/// ramp (`rgbToAnsi256`, `theme.zig:797-815@v0.0.21`). The cube wins a tie.
+fn nearest_indexed(r: u8, g: u8, b: u8) -> u8 {
+    let level = |v: u8| {
+        let mut best = 0usize;
+        for (index, &cube) in CUBE.iter().enumerate() {
+            if cube.abs_diff(v) < CUBE[best].abs_diff(v) {
+                best = index;
+            }
+        }
+        best
+    };
+    let distance = |other: [u8; 3]| -> u32 {
+        [r, g, b]
+            .iter()
+            .zip(other)
+            .map(|(&a, b)| u32::from(a.abs_diff(b)).pow(2))
+            .sum()
+    };
+    let [ri, gi, bi] = [r, g, b].map(level);
+    let average = (u32::from(r) + u32::from(g) + u32::from(b)) / 3;
+    let step = (average.saturating_sub(8) / 10).min(23) as u8;
+    let grey = 8 + step * 10;
+    if distance([grey; 3]) < distance([CUBE[ri], CUBE[gi], CUBE[bi]]) {
+        return 232 + step;
+    }
+    (16 + 36 * ri + 6 * gi + bi) as u8
+}
+
+/// What a theme draws one slot in. Colours and four attributes and nothing
+/// else, so whatever a theme file held, what comes out of it is an SGR this
+/// module spelt.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Style {
+    pub(crate) fg: Option<Ink>,
+    pub(crate) bg: Option<Ink>,
+    pub(crate) bold: bool,
+    pub(crate) italic: bool,
+    pub(crate) reverse: bool,
+}
+
+impl Style {
+    pub(crate) const fn ink(fg: Ink) -> Self {
+        Self {
+            fg: Some(fg),
+            bg: None,
+            bold: false,
+            italic: false,
+            reverse: false,
+        }
+    }
+
+    pub(crate) const fn strong(fg: Ink) -> Self {
+        Self {
+            bold: true,
+            ..Self::ink(fg)
+        }
+    }
+
+    /// The sequences that switch it on: its background, then the rest, the
+    /// order fx's own theme writes the marked row of a list in. Without
+    /// `colours`, its attributes alone.
+    fn open(&self, colours: bool, truecolor: bool) -> String {
+        let mut out = String::new();
+        if let (true, Some(bg)) = (colours, self.bg) {
+            out = format!("\u{1b}[{}m", bg.parameters(true, truecolor));
+        }
+        let mut rest: Vec<String> = Vec::new();
+        for (on, code) in [(self.bold, "1"), (self.italic, "3"), (self.reverse, "7")] {
+            if on {
+                rest.push(code.to_string());
+            }
+        }
+        if let (true, Some(fg)) = (colours, self.fg) {
+            rest.push(fg.parameters(false, truecolor));
+        }
+        if !rest.is_empty() {
+            out.push_str(&format!("\u{1b}[{}m", rest.join(";")));
+        }
+        out
+    }
+}
+
+/// Writes down the slots once: the variant, the number its name is written
+/// as, and the key a theme file calls it by -- nothing for one xfx derives.
+macro_rules! slots {
+    ($($(#[$doc:meta])* $slot:ident = $code:literal, $key:literal;)*) => {
+        /// What a painter names a colour by. Upstream's `Theme` and
+        /// `SyntaxPalette` fields (`theme.zig:49-111@v0.0.21`), which a theme
+        /// gives a style each, and three more a theme does not set.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        #[repr(u8)]
+        pub(crate) enum Slot {
+            $($(#[$doc])* $slot = $code,)*
+        }
+
+        impl Slot {
+            pub(crate) const ALL: &'static [Slot] = &[$(Slot::$slot,)*];
+
+            /// The slot's **name** as a painter writes it: an SGR no terminal
+            /// has a meaning for. [`Pen`] puts the shown theme's style in its
+            /// place where a row is written, so a row drawn once is right
+            /// under every theme after it, and one that slipped past is
+            /// refused by `super::check` rather than sent.
+            pub(crate) const fn tag(self) -> &'static str {
+                match self {
+                    $(Slot::$slot => concat!("\u{1b}[38;9;", $code, "m"),)*
+                }
+            }
+
+            /// What a theme file calls it (`color_slot_names` and
+            /// `syntax_slot_names`, `theme.zig:1140-1147`).
+            pub(crate) const fn key(self) -> &'static str {
+                match self {
+                    $(Slot::$slot => $key,)*
+                }
+            }
+        }
+    };
+}
+
+slots! {
+    /// Rules and separators in menus and review screens.
+    Divider = 0, "divider";
+    Hint = 1, "hint";
+    Statusline = 2, "statusline";
+    /// A permission question's titles and its marked choice.
+    Tag = 3, "tag";
+    Subtitle = 4, "subtitle";
+    NoticeLabel = 5, "system_notice_label";
+    NoticeText = 6, "system_notice_text";
+    /// Secondary text: a turn's summary, an unmarked row of a list.
+    Dim = 7, "dim";
+    Warning = 8, "warning";
+    Green = 9, "green";
+    Red = 10, "red";
+    DiffAdded = 11, "diff_added";
+    DiffRemoved = 12, "diff_removed";
+    DiffAddedWord = 13, "diff_added_word";
+    DiffRemovedWord = 14, "diff_removed_word";
+    DiffAddedMarker = 15, "diff_added_marker";
+    DiffRemovedMarker = 16, "diff_removed_marker";
+    /// The bar behind the marked row of a picker.
+    Bar = 17, "approval_button_inactive";
+    /// The marked row of a menu.
+    Selected = 18, "selected_completion";
+    PermissionAuto = 19, "permission_auto";
+    /// The activity row's mark.
+    Accent = 20, "accent";
+    CardMarker = 21, "user_card_marker";
+    CardAccent = 22, "user_card_accent";
+    InlineCode = 23, "inline_code";
+    TaskCompleted = 24, "task_completed";
+    Heading = 25, "heading";
+    Quote = 26, "quote";
+    ListMarker = 27, "list_marker";
+    Rule = 28, "rule";
+    ToolStdout = 29, "tool_stdout";
+    ToolStderr = 30, "tool_stderr";
+    Link = 31, "link";
+    Agent1 = 32, "agent_1";
+    Agent2 = 33, "agent_2";
+    Agent3 = 34, "agent_3";
+    Agent4 = 35, "agent_4";
+    Agent5 = 36, "agent_5";
+    Agent6 = 37, "agent_6";
+    Keyword = 38, "keyword";
+    Text = 39, "string";
+    Number = 40, "number";
+    Comment = 41, "comment";
+    Function = 42, "function";
+    Variable = 43, "variable";
+    Operator = 44, "operator";
+    Constant = 45, "constant";
+    Type = 46, "type";
+    Punctuation = 47, "punctuation";
+    /// A name called in code: `function` where a theme set it
+    /// (`code_function_style`, `theme.zig:52-55`).
+    Call = 48, "";
+    /// A failed call and why: `red` where a theme set it, else `dim`
+    /// (`failureStyle`, `render.zig:112-119@v0.0.21`).
+    Failure = 49, "";
+    /// The topic of a notice that reports no outcome: `system_notice_label`
+    /// at the normal weight (`notice_label_weight`,
+    /// `transcript_blocks.zig:3340@v0.0.21`).
+    Topic = 50, "";
+}
+
+const SLOTS: usize = Slot::ALL.len();
+
+impl Slot {
+    /// Whether it is one of the ten a `syntax` section sets.
+    pub(crate) fn is_syntax(self) -> bool {
+        (Self::Keyword as u8..=Self::Punctuation as u8).contains(&(self as u8))
+    }
+
+    /// Whether its colour takes the place of the dim it is drawn on
+    /// (`mark(.dim)`, `ansi.zig:41-47@v0.0.21`).
+    fn lifts_dim(self) -> bool {
+        matches!(self, Self::Quote | Self::ListMarker | Self::Rule)
+    }
+
+    /// The slot a tag's number names.
+    fn of(code: &str) -> Option<Self> {
+        Self::ALL.get(code.parse::<usize>().ok()?).copied()
+    }
+}
+
+/// A theme: a style for each slot it sets, and what it says of the terminal
+/// itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Theme {
+    /// Which way round of terminal it is for.
+    pub(crate) mode: Mode,
+    styles: [Option<Style>; SLOTS],
+    /// False draws code without colours (`syntax: false`).
+    pub(crate) highlight: bool,
+    /// The terminal's own text and background while the theme shows, where
+    /// it sets them.
+    pub(crate) foreground: Option<[u8; 3]>,
+    pub(crate) background: Option<[u8; 3]>,
+}
+
+/// fx's own theme on a dark screen and on a light one, each slot by its index
+/// in xterm's 256 (`fx_dark`, `fx_light`, `theme.zig:114-207@v0.0.21`).
+/// `heading`, `quote`, `list_marker`, `rule`, the diff words, the agents,
+/// `type` and `punctuation` are left out in both.
+const OWN: &[(Slot, u8, u8)] = &[
+    (Slot::Divider, 240, 250),
+    (Slot::Hint, 255, 235),
+    (Slot::Statusline, 245, 241),
+    (Slot::NoticeText, 250, 241),
+    (Slot::Dim, 245, 247),
+    (Slot::Warning, 252, 238),
+    (Slot::Green, 252, 238),
+    (Slot::Red, 252, 238),
+    (Slot::DiffAdded, 252, 238),
+    (Slot::DiffRemoved, 252, 238),
+    (Slot::PermissionAuto, 252, 238),
+    (Slot::Accent, 252, 238),
+    (Slot::CardMarker, 255, 235),
+    (Slot::CardAccent, 252, 238),
+    (Slot::InlineCode, 255, 235),
+    (Slot::TaskCompleted, 252, 238),
+    (Slot::ToolStdout, 245, 245),
+    (Slot::ToolStderr, 252, 252),
+    (Slot::Link, 75, 25),
+    (Slot::Keyword, 252, 238),
+    (Slot::Text, 250, 241),
+    (Slot::Number, 250, 241),
+    (Slot::Comment, 245, 243),
+    (Slot::Function, 252, 238),
+    (Slot::Variable, 252, 238),
+    (Slot::Operator, 252, 238),
+    (Slot::Constant, 250, 241),
+];
+
+/// The four of them that are bold: 255 on dark, 235 on light.
+const OWN_STRONG: &[Slot] = &[Slot::Tag, Slot::Subtitle, Slot::NoticeLabel, Slot::Selected];
+
+/// The signs of a diff once a theme is picked (`theme.zig:133-136`).
+const ADDED: Ink = Ink::Rgb(48, 164, 108);
+const REMOVED: Ink = Ink::Rgb(229, 72, 77);
+
+/// `off`: the terminal's own sixteen colours (`offParams`,
+/// `theme.zig:216-243@v0.0.21`).
+const OFF: &[(Slot, Ink)] = &[
+    (Slot::Hint, Ink::Text),
+    (Slot::NoticeText, Ink::Text),
+    (Slot::CardMarker, Ink::Text),
+    (Slot::Operator, Ink::Text),
+    (Slot::Punctuation, Ink::Text),
+    (Slot::Variable, Ink::Text),
+    (Slot::Divider, Ink::Own(90)),
+    (Slot::Statusline, Ink::Own(90)),
+    (Slot::Dim, Ink::Own(90)),
+    (Slot::Quote, Ink::Own(90)),
+    (Slot::ListMarker, Ink::Own(90)),
+    (Slot::Rule, Ink::Own(90)),
+    (Slot::ToolStdout, Ink::Own(90)),
+    (Slot::Comment, Ink::Own(90)),
+    (Slot::Warning, Ink::Own(33)),
+    (Slot::Number, Ink::Own(33)),
+    (Slot::Constant, Ink::Own(33)),
+    (Slot::Agent3, Ink::Own(33)),
+    (Slot::Green, Ink::Own(32)),
+    (Slot::DiffAdded, Ink::Own(32)),
+    (Slot::DiffAddedMarker, Ink::Own(32)),
+    (Slot::Text, Ink::Own(32)),
+    (Slot::TaskCompleted, Ink::Own(32)),
+    (Slot::Agent2, Ink::Own(32)),
+    (Slot::Red, Ink::Own(31)),
+    (Slot::DiffRemoved, Ink::Own(31)),
+    (Slot::DiffRemovedMarker, Ink::Own(31)),
+    (Slot::ToolStderr, Ink::Own(31)),
+    (Slot::Agent1, Ink::Own(31)),
+    (Slot::PermissionAuto, Ink::Own(36)),
+    (Slot::Accent, Ink::Own(36)),
+    (Slot::CardAccent, Ink::Own(36)),
+    (Slot::InlineCode, Ink::Own(36)),
+    (Slot::Type, Ink::Own(36)),
+    (Slot::Agent6, Ink::Own(36)),
+    (Slot::Link, Ink::Own(34)),
+    (Slot::Function, Ink::Own(34)),
+    (Slot::Agent4, Ink::Own(34)),
+    (Slot::Keyword, Ink::Own(35)),
+    (Slot::Agent5, Ink::Own(35)),
+];
+
+impl Theme {
+    /// fx's own theme for `mode`, which every other one starts from.
+    pub(crate) fn own(mode: Mode) -> Self {
+        let index = |dark, light| Ink::Indexed(if mode == Mode::Dark { dark } else { light });
+        let mut theme = Self {
+            mode,
+            styles: [None; SLOTS],
+            highlight: true,
+            foreground: None,
+            background: None,
+        };
+        for &(slot, dark, light) in OWN {
+            theme.set(slot, Style::ink(index(dark, light)));
+        }
+        for &slot in OWN_STRONG {
+            theme.set(slot, Style::strong(index(255, 235)));
+        }
+        theme.set(
+            Slot::Bar,
+            Style {
+                bg: Some(index(239, 251)),
+                ..Style::ink(index(255, 237))
+            },
+        );
+        theme.set(Slot::DiffAddedMarker, Style::ink(ADDED));
+        theme.set(Slot::DiffRemovedMarker, Style::ink(REMOVED));
+        theme
+    }
+
+    /// `off`: the terminal's own colours, the same ones in either mode.
+    pub(crate) fn off(mode: Mode) -> Self {
+        let mut theme = Self::own(mode);
+        for &(slot, ink) in OFF {
+            theme.set(slot, Style::ink(ink));
+        }
+        for &slot in OWN_STRONG.iter().chain(&[Slot::Heading]) {
+            theme.set(slot, Style::strong(Ink::Text));
+        }
+        theme.set(Slot::DiffAddedWord, Style::strong(Ink::Own(32)));
+        theme.set(Slot::DiffRemovedWord, Style::strong(Ink::Own(31)));
+        let bar = Style {
+            reverse: true,
+            ..Style::default()
+        };
+        theme.set(Slot::Bar, bar);
+        theme
+    }
+
+    pub(crate) fn set(&mut self, slot: Slot, style: Style) {
+        self.styles[slot as usize] = Some(style);
+    }
+
+    pub(crate) fn get(&self, slot: Slot) -> Option<Style> {
+        self.styles[slot as usize]
+    }
+}
+
+/// How the slots of one theme are written: what [`Pen`] reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Look {
+    styles: [Option<Style>; SLOTS],
+    truecolor: bool,
+}
+
+impl Look {
+    /// `theme` as a session draws it. `picked` is false for fx's own theme as
+    /// it follows the terminal, whose diffs stay grey and whose failures stay
+    /// quiet (`applyTheme`, `render.zig:155-167@v0.0.21`).
+    pub(crate) fn of(theme: &Theme, picked: bool, truecolor: bool) -> Self {
+        let own = Theme::own(theme.mode);
+        let get = |slot| theme.get(slot);
+        let changed = |slot| get(slot).filter(|style| Some(*style) != own.get(slot));
+        let mut styles = theme.styles;
+        let mut put = |slot: Slot, style| styles[slot as usize] = style;
+        put(Slot::Call, changed(Slot::Function));
+        put(Slot::Failure, changed(Slot::Red).or(get(Slot::Dim)));
+        let topic = get(Slot::NoticeLabel).map(|label| Style {
+            bold: false,
+            ..label
+        });
+        put(Slot::Topic, topic);
+        for marker in [Slot::DiffAddedMarker, Slot::DiffRemovedMarker] {
+            put(marker, get(marker).filter(|_| picked));
+        }
+        if !theme.highlight {
+            for &slot in Slot::ALL {
+                if slot.is_syntax() || slot == Slot::Call {
+                    put(slot, None);
+                }
+            }
+        }
+        Self { styles, truecolor }
+    }
+
+    fn style(&self, slot: Slot) -> Option<&Style> {
+        self.styles[slot as usize].as_ref()
+    }
+}
+
+/// The look the rows are written in, and how many there have been.
+struct Shown {
+    look: Look,
+    turn: u64,
+}
+
+thread_local! {
+    /// The one theme on the screen. For the thread that paints, which is the
+    /// loop's, because the painter, the grid and the output check read a row
+    /// apart and have to read it alike ([`colours_on`]).
+    static SHOWN: RefCell<Shown> = RefCell::new(Shown {
+        look: Look::of(&Theme::own(Mode::Dark), false, true),
+        turn: 0,
+    });
+}
+
+/// Puts `look` in force for every row written from here on; false when it is
+/// already.
+pub(crate) fn show(look: Look) -> bool {
+    SHOWN.with_borrow_mut(|shown| {
+        if shown.look == look {
+            return false;
+        }
+        shown.look = look;
+        shown.turn += 1;
+        true
+    })
+}
+
+/// Which look is in force: a number that changes with it, for whatever keeps
+/// what a row was laid as.
+pub(crate) fn turn() -> u64 {
+    SHOWN.with_borrow(|shown| shown.turn)
+}
+
+/// What one row has switched on, as its sequences are written for a terminal:
+/// a slot's name becomes the shown theme's style, and what closes the slot
+/// closes whatever that style switched on besides its colour.
 ///
-/// Four of the roles are the band's, because four of its rows carry colour in
-/// this phase: the rule that separates the document from the band, the hint row
-/// at the bottom, a refusal shown on it, and the activity row a running turn
-/// adds above the rule. The composer's own rows carry none, which is upstream's
-/// choice too -- `input_bar_style` is empty in both themes
-/// (`render.zig:69,88`). The fifth is the **document's**: the answer text a
-/// transcript row is made of (`BODY`).
-///
-/// Every accessor answers with a whole SGR sequence rather than with a colour
-/// number, so a painter concatenates and never formats, and
-/// [`reset`](Self::reset) is the only way a run ends.
-///
-/// **One notation at every depth: `38;5;N`.** Upstream's builtins are
-/// 256-colour literals whatever the terminal claims (`fx_dark`, `fx_light`,
-/// `src/core/shared/theme.zig:75-159@481104fd`), copied verbatim into the
-/// renderer (`applyTheme`, `src/ui/render.zig:69-90`); its truecolor claim
-/// reaches a selected theme's diff markers and the Ultra mark alone
-/// (`render.zig:92-104,395`), and its capture under `COLORTERM=truecolor` is
-/// byte-identical to its 256-colour one
-/// (`.prd/tui-phase5/receipts/inline-code-truecolor/fx-tc-vs-256.txt`). So a
-/// palette is a mode and nothing else: there is no depth for it to be painted
-/// at, and the Ultra mark reads the terminal's claim by upstream's own rule
-/// ([`ultra_marker`]).
+/// Two layers, as they are on the page: the attributes a painter opened by
+/// themselves (a heading's bold, a frame's dim), and the slot over them. A
+/// slot that ends gives the layer under it back. One a theme leaves out draws
+/// nothing at all, its close included, so whatever it stands in goes on.
+#[derive(Debug, Default)]
+pub(crate) struct Pen {
+    /// `1` or `2`.
+    intensity: Option<&'static str>,
+    italic: bool,
+    /// The slot that is on, and what the theme draws it in.
+    slot: Option<(Slot, Style)>,
+    /// A slot the theme leaves out was the last to open, so the next close is
+    /// its own.
+    empty: bool,
+    /// A colour that is no slot's (the Ultra mark's) stands over it.
+    own: bool,
+}
+
+impl Pen {
+    /// Writes `sequence`, one SGR a painter wrote, as a terminal is to have it.
+    pub(crate) fn write(&mut self, sequence: &str, colours: bool, out: &mut String) {
+        SHOWN.with_borrow(|shown| self.write_in(sequence, colours, &shown.look, out));
+    }
+
+    fn write_in(&mut self, sequence: &str, colours: bool, look: &Look, out: &mut String) {
+        let body = &sequence["\u{1b}[".len()..sequence.len() - "m".len()];
+        let raw = |out: &mut String, parameters: &str| {
+            let sequence = format!("\u{1b}[{parameters}m");
+            if colours {
+                out.push_str(&sequence);
+            } else {
+                out.push_str(&super::pacer::sgr_without_colour(&sequence));
+            }
+        };
+        let mut parameters = body.split(';');
+        while let Some(code) = parameters.next() {
+            match code {
+                "38" | "48" => {
+                    let kind = parameters.next().unwrap_or_default();
+                    let mut rest = parameters.clone();
+                    let values: Vec<&str> = rest
+                        .by_ref()
+                        .take(if kind == "2" { 3 } else { 1 })
+                        .collect();
+                    parameters = rest;
+                    if kind == "9" {
+                        if let Some(slot) = values.first().and_then(|code| Slot::of(code)) {
+                            let style = look.style(slot).copied().unwrap_or_default();
+                            self.enter(slot, style, colours, look.truecolor, out);
+                        }
+                        continue;
+                    }
+                    self.own |= code == "38";
+                    self.empty = false;
+                    raw(out, &format!("{code};{kind};{}", values.join(";")));
+                }
+                "39" if std::mem::take(&mut self.empty) => {}
+                "39" => {
+                    if self.slot.is_none() && !self.own {
+                        raw(out, code);
+                    }
+                    self.leave(&Style::default(), colours, out);
+                    self.slot = None;
+                }
+                "0" | "" => {
+                    *self = Self::default();
+                    raw(out, code);
+                }
+                "1" | "2" => {
+                    self.intensity = Some(if code == "1" { "1" } else { "2" });
+                    raw(out, code);
+                }
+                "3" => {
+                    self.italic = true;
+                    raw(out, code);
+                }
+                "22" | "23" => {
+                    let bold = code == "22";
+                    if bold {
+                        self.intensity = None;
+                    } else {
+                        self.italic = false;
+                    }
+                    raw(out, code);
+                    // The slot's own goes on.
+                    match &self.slot {
+                        Some((_, style)) if bold && style.bold => raw(out, "1"),
+                        Some((_, style)) if !bold && style.italic => raw(out, "3"),
+                        _ => {}
+                    }
+                }
+                _ => raw(out, code),
+            }
+        }
+    }
+
+    /// Switches from the slot that is on to `slot`, drawn in `style`.
+    fn enter(
+        &mut self,
+        slot: Slot,
+        style: Style,
+        colours: bool,
+        truecolor: bool,
+        out: &mut String,
+    ) {
+        self.empty = style == Style::default();
+        if self.empty {
+            return;
+        }
+        self.leave(&style, colours, out);
+        let opened = style.open(colours, truecolor);
+        // A colour in the place of the dim it stands on. With no colours the
+        // dim is what is left of it.
+        let lifts = slot.lifts_dim() && colours;
+        if lifts && self.intensity == Some("2") && !style.bold {
+            out.push_str("\u{1b}[22m");
+        }
+        out.push_str(&opened);
+        self.slot = Some((slot, style));
+    }
+
+    /// Switches off what the slot that is on switched on and `next` does not,
+    /// and gives back the attributes under it.
+    fn leave(&mut self, next: &Style, colours: bool, out: &mut String) {
+        let coloured = std::mem::take(&mut self.own)
+            || matches!(&self.slot, Some((_, was)) if was.fg.is_some());
+        if coloured && next.fg.is_none() && colours {
+            out.push_str("\u{1b}[39m");
+        }
+        let Some((slot, was)) = &self.slot else {
+            return;
+        };
+        if was.bg.is_some() && next.bg.is_none() && colours {
+            out.push_str("\u{1b}[49m");
+        }
+        if was.reverse && !next.reverse {
+            out.push_str("\u{1b}[27m");
+        }
+        if was.bold && !next.bold {
+            out.push_str("\u{1b}[22m");
+        }
+        if was.italic && !next.italic {
+            out.push_str("\u{1b}[23m");
+            if self.italic {
+                out.push_str("\u{1b}[3m");
+            }
+        }
+        let lifted = slot.lifts_dim() && colours;
+        if (was.bold && !next.bold) || (lifted && self.intensity == Some("2")) {
+            if let Some(intensity) = self.intensity {
+                out.push_str(&format!("\u{1b}[{intensity}m"));
+            }
+        }
+    }
+}
+
+/// `text` as a terminal is to have it, for a line that goes out past the rows.
+pub(crate) fn drawn(text: &str) -> String {
+    let mut pen = Pen::default();
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('\u{1b}') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        match super::pacer::colour_at(rest) {
+            Some(len) => {
+                pen.write(&rest[..len], colours_on(), &mut out);
+                rest = &rest[len..];
+            }
+            None => {
+                out.push('\u{1b}');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Rows a painter made, as a terminal is to have them: for a test that holds
+/// them to the sequences of a capture.
+#[cfg(test)]
+pub(crate) trait Drawn {
+    fn drawn(self) -> Self;
+}
+
+#[cfg(test)]
+impl Drawn for String {
+    fn drawn(self) -> Self {
+        drawn(&self)
+    }
+}
+
+#[cfg(test)]
+impl Drawn for Vec<String> {
+    fn drawn(self) -> Self {
+        self.iter().map(|row| drawn(row)).collect()
+    }
+}
+
+/// `value`, once fx's own theme for `mode` is the one in force.
+#[cfg(test)]
+pub(crate) fn under<T>(mode: Mode, value: T) -> T {
+    show(Look::of(&Theme::own(mode), false, true));
+    value
+}
+
+/// The theme an answer is drawn in: the slots' names, so what a presenter
+/// wrote is right under whatever theme the row is written in.
+pub(crate) fn answer() -> crate::markdown::theme::Theme {
+    use std::borrow::Cow::Borrowed;
+    crate::markdown::theme::Theme {
+        name: Borrowed("slots"),
+        light: false,
+        inline_code_open: Borrowed(Slot::InlineCode.tag()),
+        task_completed_open: Borrowed(Slot::TaskCompleted.tag()),
+        link_style: Borrowed(Slot::Link.tag()),
+        heading_open: Borrowed(Slot::Heading.tag()),
+        quote_open: Borrowed(Slot::Quote.tag()),
+        list_marker_open: Borrowed(Slot::ListMarker.tag()),
+        rule_open: Borrowed(Slot::Rule.tag()),
+        added_marker_open: Borrowed(Slot::DiffAddedMarker.tag()),
+        removed_marker_open: Borrowed(Slot::DiffRemovedMarker.tag()),
+        syntax: crate::markdown::theme::SyntaxPalette {
+            enabled: true,
+            keyword_style: Borrowed(Slot::Keyword.tag()),
+            string_style: Borrowed(Slot::Text.tag()),
+            number_style: Borrowed(Slot::Number.tag()),
+            comment_style: Borrowed(Slot::Comment.tag()),
+            function_style: Borrowed(Slot::Function.tag()),
+            variable_style: Borrowed(Slot::Variable.tag()),
+            operator_style: Borrowed(Slot::Operator.tag()),
+            constant_style: Borrowed(Slot::Constant.tag()),
+            type_style: Borrowed(Slot::Type.tag()),
+            punctuation_style: Borrowed(Slot::Punctuation.tag()),
+            call_style: Borrowed(Slot::Call.tag()),
+        },
+    }
+}
+
+/// What a painter paints with: each accessor answers with the name of a slot
+/// ([`Slot::tag`]), so a painter concatenates and never formats, and
+/// [`reset`](Self::reset) ends a run. What a slot looks like is the shown
+/// theme's to say, where the row is written ([`Pen`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Palette {
     pub(crate) mode: Mode,
@@ -210,199 +907,49 @@ const RESET: &str = "\u{1b}[0m";
 /// `src/ui/footer/render_input.zig:732-733`).
 pub(crate) const CANCELLED_MARK: &str = "\u{25aa}";
 
-/// The greys upstream paints these four roles in, by 256-colour index
-/// (`render.zig:28,29,34` dark and `render.zig:70,71,76` light, for the
-/// first three).
-///
-/// The third is upstream's `system_notice_text_style`, which is what a refusal
-/// on the hint row is: xfx's own words about something that did not happen.
-///
-/// The fourth is the activity row's. Upstream paints its thinking marker and
-/// the label/elapsed beside it in `permission_auto_style`
-/// (`shimmer_runtime.zig:262-291`), whose dark/light greys are
-/// `render.zig:55,86,105`'s `252`/`238` -- pinned here exactly, because that
-/// is the only fact upstream settles about this row's colour. What is *not*
-/// borrowed is the name: a running turn and a granted permission happen to
-/// share upstream's grey, not upstream's meaning, so this crate calls the
-/// role what it is -- an ongoing, neutral turn status -- and never
-/// `permission_auto`.
-/// The fifth is the answer text itself, which upstream paints in the same grey
-/// as the hint row (`render.zig:29` dark and `:71` light -- `255` and `235`).
-/// Spelled as a role of its own rather than read off [`HINT`], because the two
-/// are the same colour and not the same decision: a phase that retints the hint
-/// row must not silently retint every row of the document with it.
-///
-/// The sixth and seventh are upstream's `statusline_style` and `dim_style`
-/// (`core/shared/theme.zig`, `c1db919`): the grey the hint row's text is
-/// written in, with the permission mode lifted out of it in the activity
-/// row's grey (`permission_auto_style`), and the grey the welcome line's
-/// version and the transcript's turn summary are written in.
-///
-/// The eighth is a **notice's label** when the notice reports an outcome: the
-/// glyph and topic of a success, a warning or an error. Upstream paints those
-/// three in `green_style`, `warning_style` and `red_style`
-/// (`app_render_runtime.zig:531-533`), which are the same grey in each theme
-/// (`theme.zig:86-88` dark, `:129-131` light) -- `✗ command:` in 252 over a
-/// body in the notice grey, as `fx-basic-40x120-version-trailing-space.ansi`
-/// shows. The same number as [`ACTIVITY`] and not the same decision, for the
-/// reason [`BODY`] is not [`HINT`]: the activity row is the band's, and this
-/// one is written into the document, where a theme report has to find it.
-///
-/// The ninth is upstream's `diff_added_style` / `diff_removed_style`, which a
-/// permission question's review paints the changed lines and the `+N  -N`
-/// counts in. Both are the same grey in either theme: the diff is monochrome
-/// until a theme is explicitly pinned (`render.zig:93-105`), and xfx pins
-/// none. Band and review-plane rows only -- never the document -- so a theme
-/// report has nothing of it to retint ([`Palette::document_retint`]).
-///
-/// The tenth is upstream's `warning_style` (`core/shared/theme.zig:86,129`,
-/// `c1db919`) in the tool group: the `▪` a cancelled tool call is marked with
-/// in the transcript. The same grey as the eighth in both modes, and a role
-/// of its own for the reason the fifth is one -- the two are the same colour
-/// and not the same decision.
-///
-/// The eleventh is upstream's `tool_stdout_style` (`theme.zig:103` dark, `:147`
-/// light): what a cancelled call's own line names it by, after `▪ Cancelled`.
-/// The **same grey in both themes** -- 245 -- which is why it is a role and not
-/// the statusline's: on a light screen the two part ways (241 and 245).
-///
-/// The twelfth is the shell highlighter's word grey -- a command's words in a
-/// tool group's row, keywords, functions, variables and operators
-/// (`markdown::theme` `FX_DARK`/`FX_LIGHT` syntax, `252`/`238`). The
-/// highlighter paints them, not this table; the role is here so a theme report
-/// can find them ([`Self::document_retint_in`]).
-///
-/// The thirteenth is the answer under an answered question in the
-/// document's summary of a question batch, which upstream writes in
-/// `statusline_style` (`writeQuestionAnswerResolution`, `question_ui.zig:481`)
-/// -- the [`STATUSLINE`] numbers under a name of their own, for the reason
-/// [`BODY`] is not [`HINT`]: the hint row is the band's, and this row is the
-/// document's, where a theme report has to find it. Two of the document's
-/// roles share a number with it in one mode each ([`DIM`]'s `245` in the dark,
-/// [`NOTICE`]'s `241` in the light), so a report finds it by the row it is on,
-/// which is recorded as one ([`DocumentRow::Answer`]).
-///
-/// The fourteenth is upstream's `red_style` **on the hint row**: the one-time
-/// full-access warning flush with its last column
-/// (`input_presentation.zig:565`, `cap/fx-permissions-40x120-full.ansi`). The
-/// same grey as [`LABEL`] in each theme (`theme.zig:86-88`, `:129-131`) and not
-/// the same decision: that one is written into the document, and this one is
-/// the band's alone, so a theme report has nothing of it to retint.
-///
-/// The fifteenth is the foreground of the `@` file picker's marked row,
-/// upstream's `approval_button_inactive_style` (`theme.zig:96` dark, `:139`
-/// light): the hint grey over a background of its own ([`Palette::selected`]).
-/// Band rows only, so nothing of it is in the document for a theme report to
-/// find.
-///
-/// The sixteenth is the highlighter's comment grey in an answer's code block
-/// (`markdown::theme` `FX_DARK`/`FX_LIGHT` `comment_style`, `theme.zig:111`
-/// dark and `:154` light, `481104fd`): `245` and `243`. The highlighter
-/// paints it, not this table; the role is here so a theme report can find it
-/// on a row recorded as a code block's ([`DocumentRow::Code`]). It shares the
-/// dark number with [`DIM`] and the light one with nothing, and upstream does
-/// not move it as it moves a summary's `245`: a theme switch draws the block
-/// again in the new theme's palette (`transcript_blocks.zig:2023-2029`), so
-/// the comment goes to `243`, not to the summary's `247`.
-const DARK: [u8; 16] = [
-    240, 255, 250, 252, 255, 245, 245, 252, 252, 252, 245, 252, 245, 252, 255, 245,
-];
-const LIGHT: [u8; 16] = [
-    250, 235, 241, 238, 235, 241, 247, 238, 238, 238, 245, 238, 241, 238, 237, 243,
-];
-
-/// Where in one of those tuples each role sits.
-const DIVIDER: usize = 0;
-const HINT: usize = 1;
-const NOTICE: usize = 2;
-const ACTIVITY: usize = 3;
-const BODY: usize = 4;
-const STATUSLINE: usize = 5;
-const DIM: usize = 6;
-const LABEL: usize = 7;
-const DIFF: usize = 8;
-const WARNING: usize = 9;
-const TOOL: usize = 10;
-const COMMAND: usize = 11;
-const ANSWER: usize = 12;
-const DANGER: usize = 13;
-const SELECTED: usize = 14;
-const COMMENT: usize = 15;
-
-/// What kind of document row a theme report is repainting, **recorded with
-/// the row when it was written** (`super::transcript::Append::kinds`, kept per
-/// line by `super::grid::Grid`).
-///
-/// A report recognises a cell by the colour it holds, and three of xfx's
-/// document colours are **one grey on a dark screen and two on a light one**:
-/// the statusline grey a tool group's rows and an answered question's answer
-/// are written in, and the dim grey of a turn's summary, are all 245 on dark,
-/// and 241, 241 and 247 on light. A cell cannot say which it is, and neither
-/// can the cell a row opens with -- an answer row opens with the same painted
-/// blank a summary does. The writer can, so the row carries it, and the cell's
-/// colour is answered within it.
+/// What a row of the document is, **recorded with the row when it was
+/// written** (`super::transcript::Append::kinds`, kept per line by
+/// `super::grid::Grid`), for what later takes a group's rows off the screen
+/// (`super::grid::Grid::collapsible_rows`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum DocumentRow {
     /// Every row that is none of the below.
     #[default]
     Plain,
-    /// A tool group's header (`●`) or one of its call rows (`├`, `└`), which
-    /// a theme report draws again from its writer's drawings of it
-    /// ([`Redraw`]) and never recolours by colour
-    /// ([`Palette::document_retint_in`]).
+    /// A tool group's header (`●`) or one of its call rows (`├`, `└`).
     ToolGroup,
-    /// A cancelled call's own line under its group (`▪`).
+    /// A stopped group's own line under it (`▪`).
     ToolStopped,
-    /// The answer under an answered question, in the document's record of a
-    /// question batch ([`ANSWER`]).
-    Answer,
-    /// A row of a code block in an answer: its frame and its highlighted
-    /// lines ([`COMMENT`], [`COMMAND`], [`NOTICE`]).
-    Code,
-    /// A row of a table in an answer, which a theme report leaves as it was
-    /// drawn: upstream keeps a table out of the switch's rewrite
-    /// (`store.zig:3758@481104fd`) and draws it again from cells styled when
-    /// the table was added (`block_render.zig:458`; `renderTableForTranscript`
-    /// takes no theme, `transcript_blocks.zig:980-984`), so a table's inline
-    /// code and links keep the shade they were drawn in.
-    Table,
 }
 
-/// A document row **as its writer draws it in each mode**, recorded with the
-/// row ([`super::transcript::Append::redraws`], kept per line by
-/// `super::grid::Grid`): what a theme report puts back on the row in place of
-/// recolouring what it holds.
-///
-/// A tool group's row is the one so recorded (`super::toolgroup`), because
-/// upstream does not recolour it: it projects the group again in the theme
-/// then in force (`tool_group_projection.zig:558-640,742-784@481104fd`). Two
-/// finished drawings rather than the group they came from, so the grid that
-/// keeps them knows nothing of tool calls and the drawing a report puts back
-/// is the writer's own, byte for byte.
+/// A tool group's row as its writer drew it, recorded with the row
+/// ([`super::transcript::Append::redraws`], kept per line by
+/// `super::grid::Grid`): what finds the row again when its words change
+/// (`super::frame::Band::reword_rows`), and what it is once the rows under it
+/// are gone.
 ///
 /// Shared, not copied: a row is handed from the group to the transcript, the
 /// append and the grid's two copies of the screen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Redraw {
-    drawn: std::sync::Arc<[String; 2]>,
+    drawn: std::sync::Arc<str>,
     /// What the row is once the rows under it are collapsed away, for a
     /// group's header, which then counts what they said.
-    folded: Option<std::sync::Arc<[String; 2]>>,
+    folded: Option<std::sync::Arc<str>>,
 }
 
 impl Redraw {
-    /// The row drawn in the dark palette and in the light one.
-    pub(crate) fn new(dark: String, light: String) -> Self {
+    pub(crate) fn new(drawn: &str) -> Self {
         Self {
-            drawn: std::sync::Arc::new([dark, light]),
+            drawn: drawn.into(),
             folded: None,
         }
     }
 
     /// The same row, which is `folded` once the rows under it go.
-    pub(crate) fn folding_to(self, folded: Self) -> Self {
+    pub(crate) fn folding_to(self, folded: &str) -> Self {
         Self {
-            folded: Some(folded.drawn),
+            folded: Some(folded.into()),
             ..self
         }
     }
@@ -415,21 +962,16 @@ impl Redraw {
         })
     }
 
-    /// The row as it is drawn in `mode`.
-    pub(crate) fn drawn(&self, mode: Mode) -> &str {
-        match mode {
-            Mode::Dark => &self.drawn[0],
-            Mode::Light => &self.drawn[1],
-        }
+    pub(crate) fn drawn(&self) -> &str {
+        &self.drawn
     }
 
-    /// Both drawings, each changed by `cut` -- cut to the width the row is
-    /// written at (`super::transcript`'s `ellipsized`).
-    pub(crate) fn map(&self, mut cut: impl FnMut(&str) -> String) -> Self {
-        let mut both = |drawn: &[String; 2]| std::sync::Arc::new([cut(&drawn[0]), cut(&drawn[1])]);
+    /// The row changed by `cut` -- cut to the width it is written at
+    /// (`super::transcript`'s `ellipsized`).
+    pub(crate) fn map(&self, cut: impl Fn(&str) -> String) -> Self {
         Self {
-            drawn: both(&self.drawn),
-            folded: self.folded.as_deref().map(both),
+            drawn: cut(&self.drawn).into(),
+            folded: self.folded.as_deref().map(|row| cut(row).into()),
         }
     }
 }
@@ -437,110 +979,117 @@ impl Redraw {
 impl Palette {
     /// The rule between the document and the band.
     pub(crate) fn divider(&self) -> &'static str {
-        self.paint(DIVIDER)
+        Slot::Divider.tag()
     }
 
     /// The band's last row.
     pub(crate) fn hint(&self) -> &'static str {
-        self.paint(HINT)
+        Slot::Hint.tag()
     }
 
     /// A refusal shown on that row.
     pub(crate) fn notice(&self) -> &'static str {
-        self.paint(NOTICE)
+        Slot::NoticeText.tag()
     }
 
-    /// The row a running turn adds above the rule.
-    ///
-    /// A neutral, ongoing-turn status -- what is running, or that a decision
-    /// on it is pending -- and nothing more: not a success, an error, a
-    /// permission grant or a progress percentage. See [`DARK`]/[`LIGHT`] for
-    /// why this shares upstream's colour without sharing upstream's name for
-    /// it.
+    /// The mark of the row a running turn adds above the rule.
+    pub(crate) fn accent(&self) -> &'static str {
+        Slot::Accent.tag()
+    }
+
+    /// What that row says, the mark of something that loads, and the hint
+    /// row's word for a session that asks about little (`shimmer_runtime.zig:
+    /// 599-613`, `row_text.zig:302`, `render.zig:430@v0.0.21`).
     pub(crate) fn activity(&self) -> &'static str {
-        self.paint(ACTIVITY)
+        Slot::PermissionAuto.tag()
+    }
+
+    /// The rail of a message's card and the mark of a tool group.
+    pub(crate) fn card(&self) -> &'static str {
+        Slot::CardMarker.tag()
+    }
+
+    /// A skill's name inside a card.
+    pub(crate) fn card_accent(&self) -> &'static str {
+        Slot::CardAccent.tag()
     }
 
     /// The hint row's own text (`statusline_style`).
     pub(crate) fn statusline(&self) -> &'static str {
-        self.paint(STATUSLINE)
+        Slot::Statusline.tag()
     }
 
     /// The mark of a call that did what it was asked, in the full transcript
     /// (`system_notice_text_style`).
     pub(crate) fn succeeded(&self) -> &'static str {
-        self.paint(NOTICE)
+        Slot::NoticeText.tag()
+    }
+
+    /// A failed call and what it says ([`Slot::Failure`]).
+    pub(crate) fn failure(&self) -> &'static str {
+        Slot::Failure.tag()
     }
 
     /// Secondary text: the welcome line's version, a turn's summary.
     pub(crate) fn dim(&self) -> &'static str {
-        self.paint(DIM)
+        Slot::Dim.tag()
     }
 
-    /// What marks something the user stopped: a cancelled tool call's `▪`.
+    /// What marks something the user stopped, a cancelled call's `▪`, and a
+    /// notice that warns.
     pub(crate) fn warning(&self) -> &'static str {
-        self.paint(WARNING)
+        Slot::Warning.tag()
     }
 
-    /// What a cancelled call's own line names it by ([`TOOL`]): 245 on either
-    /// screen.
+    /// What a cancelled call's own line names it by.
     pub(crate) fn tool_output(&self) -> &'static str {
-        self.paint(TOOL)
+        Slot::ToolStdout.tag()
     }
 
-    /// A notice's glyph and topic when it reports an outcome -- a success, a
-    /// warning, an error ([`LABEL`]).
-    pub(crate) fn notice_label(&self) -> &'static str {
-        self.paint(LABEL)
+    /// The mark and the topic of a notice that says something went well.
+    pub(crate) fn success(&self) -> &'static str {
+        Slot::Green.tag()
     }
 
-    /// The mark and the topic of a notice that reports no outcome: the colour
-    /// of upstream's label slot (`system_notice_label_style`,
-    /// `theme.zig:127,171@1790ba8e6`: 255 dark, 235 light), which is the answer
-    /// text's own, so a theme report finds both in one place
-    /// ([`Self::document_retint`]).
+    /// The mark and the topic of a notice that reports no outcome.
     pub(crate) fn notice_topic(&self) -> &'static str {
-        self.paint(BODY)
+        Slot::Topic.tag()
     }
 
-    /// The label of a row in an information panel: the label grey, bold
-    /// (`system_notice_label_style`, `theme.zig:83` dark and `:126` light,
-    /// `c1db919`; `info_panel_presentation.zig:121`).
-    ///
-    /// Spelled per pair like [`Self::subtitle`], because a bold run is not one
-    /// of the table's sequences. The colour is [`LABEL`]'s, which is what lets
-    /// a theme report repaint it: the retint replaces the foreground and
-    /// leaves the bold where it is (`super::grid`'s `retint_document`).
+    /// The label of a row in an information panel, bold
+    /// (`system_notice_label_style`, `theme.zig:127,175@v0.0.21`;
+    /// `info_panel_presentation.zig:121`).
     pub(crate) fn notice_heading(&self) -> &'static str {
-        match self.mode {
-            Mode::Dark => "\u{1b}[1;38;5;252m",
-            Mode::Light => "\u{1b}[1;38;5;238m",
-        }
+        Slot::NoticeLabel.tag()
     }
 
-    /// A changed line of a permission question's review, and the counts that
-    /// sum it up (`diff_added_style`, `diff_removed_style`).
-    pub(crate) fn diff(&self) -> &'static str {
-        self.paint(DIFF)
+    /// An added line of a change, and the count of them.
+    pub(crate) fn added(&self) -> &'static str {
+        Slot::DiffAdded.tag()
+    }
+
+    /// A removed one.
+    pub(crate) fn removed(&self) -> &'static str {
+        Slot::DiffRemoved.tag()
     }
 
     /// The answer under an answered question, in the document's summary of a
-    /// question batch (`statusline_style`, `question_ui.zig:481`; [`ANSWER`]).
+    /// question batch (`statusline_style`, `question_ui.zig:481`).
     pub(crate) fn answer(&self) -> &'static str {
-        self.paint(ANSWER)
+        Slot::Statusline.tag()
     }
 
-    /// The hint row's warning that every permission check is off ([`DANGER`]).
+    /// What went wrong: an error's mark and topic, a failed call's mark, a
+    /// question that was refused, the hint row's warning that every permission
+    /// check is off.
     pub(crate) fn danger(&self) -> &'static str {
-        self.paint(DANGER)
+        Slot::Red.tag()
     }
 
     /// What a permission question emphasises: the marked choice and the
-    /// command it would run (`tag_style`). Upstream's `tag_style` and
-    /// `subtitle_style` are one sequence in both themes, so this is
-    /// [`Self::subtitle`]'s by value and a role of its own by meaning.
+    /// command it would run (`tag_style`).
     pub(crate) fn strong(&self) -> &'static str {
-        self.subtitle()
+        Slot::Tag.tag()
     }
 
     /// Reverse video and nothing else: the one-cell caret upstream paints in a
@@ -559,193 +1108,23 @@ impl Palette {
         "\u{1b}[1m"
     }
 
-    /// The `@` file picker's marked row: a grey bar behind the hint grey
-    /// (`approval_button_inactive_style`, `theme.zig:96` dark and `:139` light;
-    /// `composeFilePickerOptionRow`, `picker_presentation.zig:827-849`).
-    ///
-    /// The background first and the foreground after it, in upstream's order.
-    /// The background is spelled per pair here rather than put in the table,
-    /// because the table is foregrounds and this is the one background the
-    /// band paints; the foreground is the table's [`SELECTED`]. What ends it is
-    /// [`Self::reset`], which closes the background with everything else -- and
-    /// `super::grid` closes every attribute before an `EL`, so the bar never
-    /// bleeds into the rest of the row.
+    /// The marked row of the `@` file picker: a bar behind it
+    /// (`approval_button_inactive_style`; `composeFilePickerOptionRow`,
+    /// `picker_presentation.zig:827-849`). What ends it is [`Self::reset`],
+    /// and `super::grid` closes every attribute before an `EL`, so the bar
+    /// never bleeds into the rest of the row.
     pub(crate) fn selected(&self) -> String {
-        let background = match self.mode {
-            Mode::Dark => "\u{1b}[48;5;239m",
-            Mode::Light => "\u{1b}[48;5;251m",
-        };
-        format!("{background}{}", self.paint(SELECTED))
+        Slot::Bar.tag().to_string()
     }
 
-    /// The welcome line's brand: the hint grey, bold (`subtitle_style`).
+    /// A menu's title and its marked row, bold.
     pub(crate) fn subtitle(&self) -> &'static str {
-        match self.mode {
-            Mode::Dark => "\u{1b}[1;38;5;255m",
-            Mode::Light => "\u{1b}[1;38;5;235m",
-        }
+        Slot::Selected.tag()
     }
 
     /// What ends a run, in either mode.
     pub(crate) fn reset(&self) -> &'static str {
         RESET
-    }
-
-    /// What this palette repaints an **already painted** document cell in, or
-    /// `None` for a cell it has nothing to say about.
-    ///
-    /// Five of the roles reach a plain document row -- the answer text
-    /// (`BODY`), xfx's own lines ([`Self::notice`]), the quiet rows (`DIM`), an
-    /// outcome notice's label ([`Self::notice_label`]) and a cancelled tool
-    /// call's mark ([`Self::warning`]) -- and a cell is recognised by the
-    /// colour it is *holding*, in **either** mode. Both sides map onto the mode
-    /// in force rather than old-to-new, and that is what makes a run of reports
-    /// converge: a chained pair would take a session reported dark, light and
-    /// dark again back to light, because the second report would find cells
-    /// the first one never reached.
-    ///
-    /// `None` is most of a screen, and each of its three shapes is a decision.
-    /// A colour this crate did not paint is somebody else's -- the user's own
-    /// echo carries none at all -- and is left exactly as it is. A cell already
-    /// in this palette's grey is not a cell to rewrite, which is what makes a
-    /// report that flipped and flipped back cost no bytes. And a direct
-    /// (`38;2`) spelling is not this crate's painting: it spells every grey
-    /// `38;5`, as upstream's builtins are at every depth ([`Palette`]), so
-    /// whatever spelt one there is somebody else.
-    pub(crate) fn document_retint(&self, colour: Color) -> Option<&'static str> {
-        // xfx's own colours in the document: its notices, the card's rail
-        // (`HINT`, the same grey `BODY` names), the quiet rows -- the
-        // welcome line's version, a turn's summary and a cancelled notice's
-        // label (`DIM`) -- the label of a notice that reports an outcome
-        // (`LABEL`), bold or not, and a cancelled tool call's `▪` (`WARNING`),
-        // the same grey under another name. An answered question's answer is
-        // not here: it is only ever on a row recorded as one
-        // ([`DocumentRow::Answer`]), where it is answered alone.
-        let role = [NOTICE, BODY, DIM, LABEL, WARNING]
-            .into_iter()
-            .find(|&role| {
-                [Mode::Dark, Mode::Light]
-                    .into_iter()
-                    .any(|mode| Self::shade(role, mode) == colour)
-            })?;
-        if Self::shade(role, self.mode) == colour {
-            return None;
-        }
-        Some(self.paint(role))
-    }
-
-    /// [`Self::document_retint`], for a cell on a row of the kind given.
-    ///
-    /// **A tool group's rows answer nothing** ([`DocumentRow::ToolGroup`]):
-    /// upstream does not recolour them, it projects the group again in the
-    /// theme then in force (`formatGroupBlock`,
-    /// `tool_group_projection.zig:558-640@481104fd`; the command through
-    /// `highlightCommandPhrase` with `shared_theme.current()`, `:742-784`), so
-    /// a theme report draws each of them again from what its writer recorded
-    /// with it ([`Redraw`], `super::grid::Grid::retint_document`). A
-    /// recolouring by colour could not: at 256 colours a string's light 241
-    /// and a comment's dark 245 are the statusline's own greys in that mode,
-    /// and no rule over a cell's colour tells them apart
-    /// (`p5-toolgroup-retint`, `-light`).
-    ///
-    /// **A cancelled call's own line is not projected again.** Upstream draws
-    /// that entry's own bytes (`tool_group_projection.zig:649-664@481104fd`),
-    /// which a switch rewrites through the builtin token table
-    /// (`store.zig:3745-3750,3784-3800`) whatever the terminal claims:
-    /// 255/235, 252/238, 250/241 and 245/247. So the line is answered by those four pairs
-    /// ([`HINT`], [`WARNING`] -- the words' grey too --, [`NOTICE`], [`DIM`]):
-    /// its argument, drawn in [`TOOL`]'s 245 on either screen, goes to 247 on a
-    /// light one, a comment drawn dark with it, and a comment drawn light
-    /// (243, in no pair) stays (`p5-toolstop-retint`, `-light`, `-tc`,
-    /// `-light-tc`).
-    ///
-    /// A code block's rows are the highlighter's greys and nothing else: its
-    /// words ([`COMMAND`]), its strings and numbers (the notice grey they
-    /// share on dark) and its comments ([`COMMENT`]) -- so on those rows a
-    /// dark `245` is a comment and goes to `243`, which is the colour upstream
-    /// draws the block in again after a switch, and a light `243` comes back.
-    ///
-    /// A table's rows answer nothing ([`DocumentRow::Table`]), and neither do
-    /// a tool group's (above).
-    pub(crate) fn document_retint_in(
-        &self,
-        row: DocumentRow,
-        colour: Color,
-    ) -> Option<&'static str> {
-        let roles: &[usize] = match row {
-            DocumentRow::Plain => return self.document_retint(colour),
-            // Drawn again, never recoloured.
-            DocumentRow::ToolGroup => return None,
-            // Upstream's token table, at every depth: its four pairs.
-            DocumentRow::ToolStopped => &[WARNING, HINT, NOTICE, DIM],
-            DocumentRow::Answer => &[ANSWER],
-            DocumentRow::Code => &[COMMENT, COMMAND, NOTICE],
-            DocumentRow::Table => return None,
-        };
-        let role = roles.iter().copied().find(|&role| {
-            [Mode::Dark, Mode::Light]
-                .into_iter()
-                .any(|mode| Self::shade(role, mode) == colour)
-        })?;
-        if Self::shade(role, self.mode) == colour {
-            return None;
-        }
-        Some(self.paint(role))
-    }
-
-    /// One role's colour in `mode`, **as a value**.
-    ///
-    /// The comparison side of [`Self::document_retint`], and it does not go
-    /// through [`Self::paint`] on purpose: what a cell holds was decoded from
-    /// the wire into a [`Color`], so a match made on the bytes this module
-    /// happens to spell a colour with would be comparing a sequence with
-    /// itself. Always an index: a direct grey is no colour this palette
-    /// paints ([`Palette`]).
-    fn shade(role: usize, mode: Mode) -> Color {
-        Color::Indexed(match mode {
-            Mode::Dark => DARK[role],
-            Mode::Light => LIGHT[role],
-        })
-    }
-
-    /// One role's sequence.
-    ///
-    /// A table rather than a `match` per accessor, because the thing that must
-    /// be true of this module is that the two modes have the *same shape* and
-    /// differ only in the number -- and a table is that claim written down.
-    fn paint(&self, role: usize) -> &'static str {
-        let index = match self.mode {
-            Mode::Dark => DARK[role],
-            Mode::Light => LIGHT[role],
-        };
-        ansi256(index)
-    }
-}
-
-/// The 256-colour foreground sequence for one index.
-///
-/// Spelled out per index rather than formatted, because these are `&'static
-/// str`: a painter concatenates them into a row and nothing allocates to paint
-/// a frame. The set is closed on purpose -- it is exactly [`DARK`] and
-/// [`LIGHT`], and the render allowlist ([`super::pacer::colour_at`]) is written
-/// to the same closed shape.
-fn ansi256(index: u8) -> &'static str {
-    match index {
-        235 => "\u{1b}[38;5;235m",
-        237 => "\u{1b}[38;5;237m",
-        238 => "\u{1b}[38;5;238m",
-        240 => "\u{1b}[38;5;240m",
-        241 => "\u{1b}[38;5;241m",
-        243 => "\u{1b}[38;5;243m",
-        245 => "\u{1b}[38;5;245m",
-        247 => "\u{1b}[38;5;247m",
-        250 => "\u{1b}[38;5;250m",
-        252 => "\u{1b}[38;5;252m",
-        255 => "\u{1b}[38;5;255m",
-        // Unreachable from `paint`, whose only inputs are the two tables above.
-        // A grey a future palette adds and forgets to spell here reads as no
-        // colour at all rather than as a wrong one.
-        _ => "",
     }
 }
 
@@ -910,131 +1289,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_builtin_grey_is_spelt_as_upstreams() {
-        // `fx_dark` and `fx_light`, `src/core/shared/theme.zig@481104fd`:
-        // divider `:79,122`, hint `:80,123`, statusline `:81,124`, subtitle
-        // `:83,126`, notice label `:84,127` and text `:85,128`, dim `:86,129`,
-        // permission_auto `:99,142` (the activity row's), the file picker's
-        // `approval_button_inactive_style` `:97,140` -- each a `38;5` (or
-        // `48;5`) literal, at every depth.
-        let dark = Palette { mode: Mode::Dark };
-        let light = Palette { mode: Mode::Light };
-        for (what, got, wanted) in [
-            (
-                "divider dark",
-                dark.divider().to_string(),
-                "\u{1b}[38;5;240m",
-            ),
-            (
-                "divider light",
-                light.divider().to_string(),
-                "\u{1b}[38;5;250m",
-            ),
-            ("hint dark", dark.hint().to_string(), "\u{1b}[38;5;255m"),
-            ("hint light", light.hint().to_string(), "\u{1b}[38;5;235m"),
-            ("notice dark", dark.notice().to_string(), "\u{1b}[38;5;250m"),
-            (
-                "notice light",
-                light.notice().to_string(),
-                "\u{1b}[38;5;241m",
-            ),
-            (
-                "activity dark",
-                dark.activity().to_string(),
-                "\u{1b}[38;5;252m",
-            ),
-            (
-                "activity light",
-                light.activity().to_string(),
-                "\u{1b}[38;5;238m",
-            ),
-            (
-                "statusline dark",
-                dark.statusline().to_string(),
-                "\u{1b}[38;5;245m",
-            ),
-            (
-                "statusline light",
-                light.statusline().to_string(),
-                "\u{1b}[38;5;241m",
-            ),
-            ("dim dark", dark.dim().to_string(), "\u{1b}[38;5;245m"),
-            ("dim light", light.dim().to_string(), "\u{1b}[38;5;247m"),
-            (
-                "selected dark",
-                dark.selected(),
-                "\u{1b}[48;5;239m\u{1b}[38;5;255m",
-            ),
-            (
-                "selected light",
-                light.selected(),
-                "\u{1b}[48;5;251m\u{1b}[38;5;237m",
-            ),
-            (
-                "subtitle dark",
-                dark.subtitle().to_string(),
-                "\u{1b}[1;38;5;255m",
-            ),
-            (
-                "subtitle light",
-                light.subtitle().to_string(),
-                "\u{1b}[1;38;5;235m",
-            ),
-            (
-                "topic dark",
-                dark.notice_topic().to_string(),
-                "\u{1b}[38;5;255m",
-            ),
-            (
-                "topic light",
-                light.notice_topic().to_string(),
-                "\u{1b}[38;5;235m",
-            ),
-            (
-                "heading dark",
-                dark.notice_heading().to_string(),
-                "\u{1b}[1;38;5;252m",
-            ),
-            (
-                "heading light",
-                light.notice_heading().to_string(),
-                "\u{1b}[1;38;5;238m",
-            ),
-        ] {
-            assert_eq!(got, wanted, "{what}");
-        }
-    }
-    /// Every row kind a theme report reads ([`DocumentRow`]).
-    const KINDS: [DocumentRow; 6] = [
-        DocumentRow::Plain,
-        DocumentRow::ToolGroup,
-        DocumentRow::ToolStopped,
-        DocumentRow::Answer,
-        DocumentRow::Code,
-        DocumentRow::Table,
-    ];
-
-    #[test]
-    fn a_direct_grey_is_nobodys_on_any_row() {
-        // Nothing this crate writes spells a grey `38;2`, as nothing of fx's
-        // builtins does (`theme.zig:75-159@481104fd`), so a direct grey on the
-        // screen -- any level of xterm's ramp -- is not this session's
-        // painting, on any row, in either mode.
-        for mode in [Mode::Dark, Mode::Light] {
-            let palette = Palette { mode };
-            for kind in KINDS {
-                for step in 0..24u8 {
-                    let level = 8 + step * 10;
-                    assert_eq!(
-                        palette.document_retint_in(kind, Color::Rgb(level, level, level)),
-                        None,
-                        "{mode:?} {kind:?} {level}"
-                    );
-                }
-            }
-        }
-    }
-    #[test]
     fn the_ultra_marker_follows_upstreams_truecolor_rule() {
         // `theme_protocol.zig:95-106`.
         assert_eq!(ultra_marker(None, None), ULTRA_TRUECOLOR);
@@ -1112,483 +1366,229 @@ mod tests {
         assert_eq!(measured(Some("nonsense"), light, None), light);
     }
 
-    #[test]
-    fn the_two_palettes_differ_and_both_end_a_run_the_same_way() {
-        let dark = Palette { mode: Mode::Dark };
-        let light = Palette { mode: Mode::Light };
-        assert_eq!(dark.reset(), "\u{1b}[0m");
-        assert_eq!(light.reset(), "\u{1b}[0m");
-        assert_ne!(
-            dark.hint(),
-            light.hint(),
-            "the two palettes paint identically"
-        );
-        assert_ne!(dark.divider(), light.divider());
-        assert_ne!(dark.activity(), light.activity());
+    /// The style `slot` has under `look`, as the bytes a row opens with.
+    fn opened(theme: &Theme, picked: bool, slot: Slot) -> String {
+        show(Look::of(theme, picked, true));
+        drawn(slot.tag())
     }
 
     #[test]
-    fn every_shade_is_upstreams_index() {
-        // The greys are upstream's, by 256-colour index (`render.zig:28,29,34`
-        // dark, `:70,71,76` light), spelt `38;5` as upstream's builtins are at
-        // every depth (`theme.zig:75-159@481104fd`). Written out because that
-        // claim is only checkable against the numbers: a transposed digit
-        // reads as a plausible grey and shows up nowhere else.
-        for (mode, role, index) in [
-            (Mode::Dark, DIVIDER, 240u32),
-            (Mode::Dark, HINT, 255),
-            (Mode::Dark, NOTICE, 250),
-            // `shimmer_runtime.zig:262-291` / `render.zig:55,86,105`: the
-            // activity row's literal indices, pinned rather than derived.
-            (Mode::Dark, ACTIVITY, 252),
-            // `render.zig:29,71`: the answer text's own grey, which is the hint
-            // row's number under a name of its own.
-            (Mode::Dark, BODY, 255),
-            (Mode::Light, DIVIDER, 250),
-            (Mode::Light, HINT, 235),
-            (Mode::Light, NOTICE, 241),
-            (Mode::Light, ACTIVITY, 238),
-            (Mode::Light, BODY, 235),
-            // `theme.zig:86-88` / `:129-131`: an outcome notice's label.
-            (Mode::Dark, LABEL, 252),
-            (Mode::Light, LABEL, 238),
-            // `theme.zig` `statusline_style` (`245` dark, `241` light): an
-            // answered question's answer (`question_ui.zig:481`).
-            (Mode::Dark, ANSWER, 245),
-            (Mode::Light, ANSWER, 241),
-            // `theme.zig:96` / `:139`: the file picker's marked row.
-            (Mode::Dark, SELECTED, 255),
-            (Mode::Light, SELECTED, 237),
-        ] {
+    fn a_slots_number_is_its_place_in_the_table() {
+        // [`Slot::of`] reads a name by its number, and the table by its order.
+        for (index, slot) in Slot::ALL.iter().enumerate() {
+            assert_eq!(*slot as usize, index, "{slot:?}");
+            assert_eq!(slot.tag(), format!("\u{1b}[38;9;{index}m"));
             assert_eq!(
-                Palette { mode }.paint(role),
-                format!("\u{1b}[38;5;{index}m"),
-                "{mode:?} role {role}"
+                super::super::pacer::colour_at(slot.tag()),
+                Some(slot.tag().len())
             );
         }
-    }
-    #[test]
-    fn the_file_pickers_marked_row_is_a_grey_bar_behind_the_hint_grey() {
-        // `theme.zig:96` dark and `:139` light, background first as upstream
-        // writes it, `48;5`/`38;5` at every depth.
-        for (mode, wanted) in [
-            (Mode::Dark, "\u{1b}[48;5;239m\u{1b}[38;5;255m"),
-            (Mode::Light, "\u{1b}[48;5;251m\u{1b}[38;5;237m"),
-        ] {
-            assert_eq!(Palette { mode }.selected(), wanted, "{mode:?}");
-        }
-        // A band colour: nothing the document holds is ever repainted into it.
-        let dark = Palette { mode: Mode::Dark };
-        assert_eq!(dark.document_retint(Color::Indexed(237)), None);
-    }
-    #[test]
-    fn a_document_cell_is_retinted_from_either_mode_onto_the_one_in_force() {
-        // Both sides map onto the mode the session is in, rather than old to
-        // new: a chained pair would take a terminal reported dark, light and
-        // dark again back to *light*, because the second report would find the
-        // cells the first one never reached.
-        //
-        // The colours are literals on both sides -- what a cell holds and what
-        // it is to be repainted in -- so nothing here is an expectation this
-        // mapper computed about itself.
-        let light = Palette { mode: Mode::Light };
-        assert_eq!(
-            light.document_retint(Color::Indexed(255)),
-            Some("\u{1b}[38;5;235m"),
-            "the dark answer grey was not taken to the light one"
-        );
-        assert_eq!(
-            light.document_retint(Color::Indexed(250)),
-            Some("\u{1b}[38;5;241m"),
-            "the dark notice grey was not taken to the light one"
-        );
-        assert_eq!(
-            light.document_retint(Color::Indexed(235)),
-            None,
-            "a cell already in the palette's own grey was rewritten"
-        );
-        let dark = Palette { mode: Mode::Dark };
-        assert_eq!(
-            dark.document_retint(Color::Indexed(235)),
-            Some("\u{1b}[38;5;255m")
-        );
-        assert_eq!(
-            dark.document_retint(Color::Indexed(241)),
-            Some("\u{1b}[38;5;250m")
-        );
-        assert_eq!(dark.document_retint(Color::Indexed(255)), None);
+        assert_eq!(Slot::of("51"), None);
+        assert_eq!(Slot::of("x"), None);
+        let keys: Vec<&str> = Slot::ALL.iter().map(|slot| slot.key()).collect();
+        let named = keys.iter().filter(|key| !key.is_empty()).count();
+        // Forty colours -- `foreground` and `background` are the terminal's,
+        // not a slot's -- and ten of code (`theme.zig:1140-1147@v0.0.21`).
+        assert_eq!(named, 38 + 10);
+        assert_eq!(Slot::ALL.iter().filter(|slot| slot.is_syntax()).count(), 10);
     }
 
     #[test]
-    fn an_answered_questions_answer_is_a_document_grey_a_theme_report_reaches() {
-        // Upstream's `statusline_style` in both modes, literally: `245` dark and
-        // `241` light (`theme.zig`), the hint row's numbers under the
-        // document's name.
-        let dark = Palette { mode: Mode::Dark };
-        let light = Palette { mode: Mode::Light };
-        assert_eq!(dark.answer(), "\u{1b}[38;5;245m");
-        assert_eq!(light.answer(), "\u{1b}[38;5;241m");
-        // On a row recorded as an answer, the cell is the answer's, both ways
-        // -- not the quiet grey a dark `245` is on a plain row, nor the notice
-        // grey a light `241` is.
-        assert_eq!(
-            light.document_retint_in(DocumentRow::Answer, Color::Indexed(245)),
-            Some("\u{1b}[38;5;241m")
-        );
-        assert_eq!(
-            dark.document_retint_in(DocumentRow::Answer, Color::Indexed(241)),
-            Some("\u{1b}[38;5;245m")
-        );
-        assert_eq!(
-            dark.document_retint_in(DocumentRow::Answer, Color::Indexed(245)),
-            None
-        );
-        // And a plain row keeps the roles it always had: a dark `245` is a
-        // summary's, a light `241` a notice's.
-        assert_eq!(
-            light.document_retint_in(DocumentRow::Plain, Color::Indexed(245)),
-            Some("\u{1b}[38;5;247m")
-        );
-        assert_eq!(
-            dark.document_retint_in(DocumentRow::Plain, Color::Indexed(241)),
-            Some("\u{1b}[38;5;250m")
-        );
-        // A colour this crate did not paint on an answer row is left alone.
-        assert_eq!(
-            light.document_retint_in(DocumentRow::Answer, Color::Indexed(250)),
-            None
-        );
-    }
-
-    #[test]
-    fn a_code_and_stopped_rows_recolour_their_highlighter_greys_as_fx() {
-        // The highlighter paints a code block and a command's words
-        // (`theme.zig:107-115,150-158@481104fd`); fx draws a block again in
-        // the new theme (`transcript_blocks.zig:2023-2029`) and rewrites a
-        // cancelled call's own line through its token table
-        // (`store.zig:3745-3750`) whatever the terminal claimed. A tool
-        // group's rows are not recoloured at all: they are drawn again
-        // (`a_tool_groups_rows_answer_no_colour`).
-        let light = Palette { mode: Mode::Light };
-        let dark = Palette { mode: Mode::Dark };
-        for (row, from, to) in [
-            (DocumentRow::Code, 245, "\u{1b}[38;5;243m"),
-            (DocumentRow::Code, 252, "\u{1b}[38;5;238m"),
-            (DocumentRow::Code, 250, "\u{1b}[38;5;241m"),
-            (DocumentRow::ToolStopped, 252, "\u{1b}[38;5;238m"),
-        ] {
-            assert_eq!(
-                light.document_retint_in(row, Color::Indexed(from)),
-                Some(to),
-                "{row:?} {from}"
-            );
-        }
-        for (row, from, to) in [
-            (DocumentRow::Code, 243, "\u{1b}[38;5;245m"),
-            (DocumentRow::Code, 238, "\u{1b}[38;5;252m"),
-            (DocumentRow::Code, 241, "\u{1b}[38;5;250m"),
-            (DocumentRow::ToolStopped, 238, "\u{1b}[38;5;252m"),
-        ] {
-            assert_eq!(
-                dark.document_retint_in(row, Color::Indexed(from)),
-                Some(to),
-                "{row:?} {from}"
-            );
-        }
-        // A table keeps what it was drawn in (`store.zig:3758`), and a link
-        // is nobody's grey.
-        for index in [255, 235, 245, 252] {
-            assert_eq!(
-                light.document_retint_in(DocumentRow::Table, Color::Indexed(index)),
-                None,
-                "{index}"
-            );
-        }
-        assert_eq!(light.document_retint(Color::Indexed(75)), None);
-    }
-
-    #[test]
-    fn a_tool_groups_rows_answer_no_colour() {
-        // fx projects a tool group again in the new theme on a switch
-        // (`tool_group_projection.zig:558-640`, the command through
-        // `highlightCommandPhrase` in `shared_theme.current()`, `:742-784`,
-        // `@481104fd`); it never recolours what the row holds. No rule over a
-        // cell's colour could: a light string's 241 and a dark comment's 245
-        // are the statusline's own greys in that mode (`p5-toolgroup-retint`).
-        // So the row's cells answer nothing here, in either mode or notation
-        // -- the row is drawn again from its writer's drawings
-        // (`super::super::grid::Grid::retint_document`).
-        for mode in [Mode::Dark, Mode::Light] {
-            let palette = Palette { mode };
-            for index in [235, 238, 241, 243, 245, 247, 250, 252, 255] {
-                let level = 8 + (index - 232) * 10;
-                for colour in [Color::Indexed(index), Color::Rgb(level, level, level)] {
-                    assert_eq!(
-                        palette.document_retint_in(DocumentRow::ToolGroup, colour),
-                        None,
-                        "{mode:?} {colour:?}"
-                    );
-                }
-            }
-        }
-    }
-    #[test]
-    fn a_stopped_calls_line_moves_through_upstreams_token_table() {
-        // fx does not project a cancelled call's own line again: it draws the
-        // entry's own bytes (`tool_group_projection.zig:649-664@481104fd`),
-        // which a switch rewrites through the builtin token table
-        // (`store.zig:3745-3750`, pairs `:3784-3800`: 255/235, 252/238,
-        // 250/241, 245/247), whatever the terminal claims. So the argument's
-        // 245 (and a comment drawn dark in it) goes to 247 on light and back,
-        // and a comment drawn light (243, in no pair) stays
-        // (`p5-toolstop-retint`, `p5-toolstop-retint-light`, and their `-tc`).
-        let light = Palette { mode: Mode::Light };
-        let dark = Palette { mode: Mode::Dark };
-        for (palette, from, to) in [
-            (light, 245, Some("\u{1b}[38;5;247m")),
-            (light, 250, Some("\u{1b}[38;5;241m")),
-            (light, 252, Some("\u{1b}[38;5;238m")),
-            (light, 255, Some("\u{1b}[38;5;235m")),
-            (light, 243, None),
-            (light, 247, None),
-            (dark, 247, Some("\u{1b}[38;5;245m")),
-            (dark, 241, Some("\u{1b}[38;5;250m")),
-            (dark, 238, Some("\u{1b}[38;5;252m")),
-            (dark, 243, None),
-            (dark, 245, None),
-        ] {
-            assert_eq!(
-                palette.document_retint_in(DocumentRow::ToolStopped, Color::Indexed(from)),
-                to,
-                "{:?} {from}",
-                palette.mode
-            );
-        }
-    }
-    #[test]
-    fn the_colours_this_crate_does_not_own_in_the_document_are_left_alone() {
-        // The band's own roles are painted by the band's own frame, and the
-        // user's echo and anything the terminal was already holding are
-        // nobody's to repaint here: a retint that reached them would rewrite a
-        // shell's output in xfx's greys. (The activity row's 252/238 is no
-        // longer foreign to the document: it is an outcome notice's label
-        // too, and `an_outcome_notices_label_is_retinted_like_the_rest` holds
-        // that half.)
-        let light = Palette { mode: Mode::Light };
-        for foreign in [
-            Color::Default,
-            Color::Indexed(240), // the divider's
-            Color::Indexed(244),
-            Color::Indexed(31),
-            Color::Rgb(1, 2, 3),
-        ] {
-            assert_eq!(
-                light.document_retint(foreign),
-                None,
-                "{foreign:?} was treated as a colour this crate painted"
-            );
-        }
-    }
-
-    #[test]
-    fn an_outcome_notices_label_is_retinted_like_the_rest() {
-        // `✗ command:` is written in the label grey -- 252 dark, 238 light
-        // (`theme.zig:86-88`, `:129-131`) -- and a terminal that changes its
-        // background mid-session must find it. Literals on both sides, as
-        // above.
-        let light = Palette { mode: Mode::Light };
-        let dark = Palette { mode: Mode::Dark };
-        assert_eq!(dark.notice_label(), "\u{1b}[38;5;252m");
-        assert_eq!(light.notice_label(), "\u{1b}[38;5;238m");
-        assert_eq!(
-            light.document_retint(Color::Indexed(252)),
-            Some("\u{1b}[38;5;238m")
-        );
-        assert_eq!(
-            dark.document_retint(Color::Indexed(238)),
-            Some("\u{1b}[38;5;252m")
-        );
-        assert_eq!(light.document_retint(Color::Indexed(238)), None);
-        // The bold heading is the same grey, so the retint above is its too;
-        // the bold is a separate attribute the retint leaves where it is.
-        assert_eq!(dark.notice_heading(), "\u{1b}[1;38;5;252m");
-        assert_eq!(light.notice_heading(), "\u{1b}[1;38;5;238m");
-    }
-
-    #[test]
-    fn the_document_body_reads_against_the_background_the_session_is_on() {
-        // What a transcript row is painted with, and the one thing about it
-        // this module decides: the two modes must not paint it the same, or a
-        // light terminal gets the dark palette's pale greys on white. The
-        // answer itself carries no palette colour; the rows this palette
-        // paints in the document are xfx's own lines and a turn's summary.
-        let dark = Palette { mode: Mode::Dark };
-        let light = Palette { mode: Mode::Light };
-        assert_eq!(dark.notice(), "\u{1b}[38;5;250m");
-        assert_eq!(light.notice(), "\u{1b}[38;5;241m");
-        assert_ne!(dark.notice(), light.notice());
-        assert_eq!(dark.dim(), "\u{1b}[38;5;245m");
-        assert_eq!(light.dim(), "\u{1b}[38;5;247m");
-        assert_ne!(dark.dim(), light.dim());
-    }
-
-    #[test]
-    fn the_highlighters_word_grey_is_the_command_role_in_both_modes() {
-        // The role a theme report repaints a command's words by has to be the
-        // grey the highlighter painted them in, or the report would skip them.
-        for (mode, light) in [(Mode::Dark, false), (Mode::Light, true)] {
-            let palette = Palette { mode };
-            let syntax = crate::markdown::theme::builtin(light).syntax;
-            for style in [
-                &syntax.keyword_style,
-                &syntax.function_style,
-                &syntax.variable_style,
-                &syntax.operator_style,
+    fn fxs_own_theme_is_upstreams_indices_in_both_modes() {
+        // `fx_dark` and `fx_light`, `theme.zig:114-207@v0.0.21`, before the
+        // zeros it tells equal slots apart by.
+        let index = |n: u8| format!("\u{1b}[38;5;{n}m");
+        let strong = |n: u8| format!("\u{1b}[1;38;5;{n}m");
+        for (mode, of) in [(Mode::Dark, 0usize), (Mode::Light, 1)] {
+            let theme = Theme::own(mode);
+            for (slot, wanted) in [
+                (Slot::Divider, [240, 250]),
+                (Slot::Hint, [255, 235]),
+                (Slot::Statusline, [245, 241]),
+                (Slot::NoticeText, [250, 241]),
+                (Slot::Dim, [245, 247]),
+                (Slot::Warning, [252, 238]),
+                (Slot::Accent, [252, 238]),
+                (Slot::ToolStdout, [245, 245]),
+                (Slot::ToolStderr, [252, 252]),
+                (Slot::Link, [75, 25]),
+                (Slot::Text, [250, 241]),
+                (Slot::Comment, [245, 243]),
+                (Slot::Function, [252, 238]),
+                (Slot::Constant, [250, 241]),
+                // A failure stays quiet, and a topic is a label that is not
+                // bold.
+                (Slot::Failure, [245, 247]),
+                (Slot::Topic, [255, 235]),
             ] {
-                assert_eq!(palette.paint(COMMAND), style.as_ref(), "{mode:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn the_highlighters_quieter_greys_are_the_code_rows_roles_in_both_modes() {
-        // A code block's row is repainted by the roles [`DocumentRow::Code`]
-        // names, so each of them has to be the grey the highlighter painted
-        // with -- or a report would skip the cell or move it to another's.
-        for (mode, light) in [(Mode::Dark, false), (Mode::Light, true)] {
-            let palette = Palette { mode };
-            let syntax = crate::markdown::theme::builtin(light).syntax;
-            assert_eq!(
-                palette.paint(COMMENT),
-                syntax.comment_style.as_ref(),
-                "{mode:?}"
-            );
-            assert_eq!(
-                palette.paint(NOTICE),
-                syntax.string_style.as_ref(),
-                "{mode:?}"
-            );
-            assert_eq!(
-                palette.paint(NOTICE),
-                syntax.number_style.as_ref(),
-                "{mode:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_code_blocks_row_answers_its_colours_as_the_highlighters() {
-        // fx v0.0.16 draws a code block again in the new theme on a switch
-        // (`transcript_blocks.zig:2023-2029`, `app_render_runtime.zig:509`),
-        // so its dark comment goes to the light comment grey, 243 -- not to
-        // the 247 a turn's summary, the same dark 245, goes to.
-        let light = Palette { mode: Mode::Light };
-        let dark = Palette { mode: Mode::Dark };
-        assert_eq!(
-            light.document_retint_in(DocumentRow::Code, Color::Indexed(245)),
-            Some("\u{1b}[38;5;243m")
-        );
-        assert_eq!(
-            dark.document_retint_in(DocumentRow::Code, Color::Indexed(243)),
-            Some("\u{1b}[38;5;245m")
-        );
-        // A keyword, and a string or a number.
-        assert_eq!(
-            light.document_retint_in(DocumentRow::Code, Color::Indexed(252)),
-            Some("\u{1b}[38;5;238m")
-        );
-        assert_eq!(
-            dark.document_retint_in(DocumentRow::Code, Color::Indexed(238)),
-            Some("\u{1b}[38;5;252m")
-        );
-        assert_eq!(
-            light.document_retint_in(DocumentRow::Code, Color::Indexed(250)),
-            Some("\u{1b}[38;5;241m")
-        );
-        assert_eq!(
-            dark.document_retint_in(DocumentRow::Code, Color::Indexed(241)),
-            Some("\u{1b}[38;5;250m")
-        );
-        // Already in the grey in force, and a grey the highlighter never paints.
-        assert_eq!(
-            light.document_retint_in(DocumentRow::Code, Color::Indexed(243)),
-            None
-        );
-        assert_eq!(
-            light.document_retint_in(DocumentRow::Code, Color::Indexed(255)),
-            None
-        );
-        // A plain row keeps the summary's rule.
-        assert_eq!(
-            light.document_retint_in(DocumentRow::Plain, Color::Indexed(245)),
-            Some("\u{1b}[38;5;247m")
-        );
-    }
-
-    #[test]
-    fn an_answers_inline_code_is_retinted_as_the_body_grey() {
-        // Inline code is the brightest neutral since fx v0.0.16 (`5e32bce2`):
-        // 255 dark and 235 light, the body grey's numbers, which upstream's
-        // retint table already maps to each other (`store.zig:3784-3800`).
-        // On a plain row -- prose, a list item, a heading -- the body role
-        // carries it across a switch both ways. A table cell's is not on a
-        // plain row (`a_tables_row_keeps_the_colours_it_was_drawn_in`).
-        use crate::markdown::theme::{FX_DARK, FX_LIGHT};
-        let light = Palette { mode: Mode::Light };
-        let dark = Palette { mode: Mode::Dark };
-        assert_eq!(FX_DARK.inline_code_open, "\u{1b}[38;5;255m");
-        assert_eq!(FX_LIGHT.inline_code_open, "\u{1b}[38;5;235m");
-        assert_eq!(
-            light.document_retint(Color::Indexed(255)),
-            Some(FX_LIGHT.inline_code_open.as_ref())
-        );
-        assert_eq!(
-            dark.document_retint(Color::Indexed(235)),
-            Some(FX_DARK.inline_code_open.as_ref())
-        );
-    }
-
-    #[test]
-    fn a_tables_row_keeps_the_colours_it_was_drawn_in() {
-        // fx v0.0.16 does not recolour a table on a theme switch: its cells
-        // were styled when the table was added (`store.zig:3758`,
-        // `block_render.zig:458`). So nothing on a table's row is a cell to
-        // repaint -- not its inline code in either mode's grey, not a link,
-        // not a grey another row kind would move.
-        for mode in [Mode::Dark, Mode::Light] {
-            let palette = Palette { mode };
-            for index in [255, 235, 245, 247, 250, 241, 252, 238, 75, 25] {
                 assert_eq!(
-                    palette.document_retint_in(DocumentRow::Table, Color::Indexed(index)),
-                    None,
-                    "{mode:?} {index}"
+                    opened(&theme, false, slot),
+                    index(wanted[of]),
+                    "{mode:?} {slot:?}"
                 );
             }
+            for slot in [Slot::Tag, Slot::Subtitle, Slot::NoticeLabel, Slot::Selected] {
+                assert_eq!(
+                    opened(&theme, false, slot),
+                    strong([255, 235][of]),
+                    "{mode:?} {slot:?}"
+                );
+            }
+            // What it leaves out draws nothing, and neither does a diff's sign
+            // until a theme is picked.
+            for slot in [
+                Slot::Heading,
+                Slot::Rule,
+                Slot::Type,
+                Slot::Call,
+                Slot::DiffAddedMarker,
+            ] {
+                assert_eq!(opened(&theme, false, slot), "", "{mode:?} {slot:?}");
+            }
+            assert_eq!(
+                opened(&theme, true, Slot::DiffAddedMarker),
+                "\u{1b}[38;2;48;164;108m"
+            );
+            assert_eq!(
+                opened(&theme, true, Slot::DiffRemovedMarker),
+                "\u{1b}[38;2;229;72;77m"
+            );
         }
+        assert_eq!(
+            opened(&Theme::own(Mode::Dark), false, Slot::Bar),
+            "\u{1b}[48;5;239m\u{1b}[38;5;255m"
+        );
+        assert_eq!(
+            opened(&Theme::own(Mode::Light), false, Slot::Bar),
+            "\u{1b}[48;5;251m\u{1b}[38;5;237m"
+        );
     }
 
     #[test]
-    fn a_rows_colours_are_answered_as_the_kind_its_writer_recorded() {
-        // The row's kind is recorded when it is written (the group's
-        // `kinds`), not read off its first cell -- which is what let a
-        // question's `▪ Cancelled` row, in the outcome grey, pass for a tool
-        // group's stopped call. A group's own rows answer nothing: they are
-        // drawn again.
-        let light = Palette { mode: Mode::Light };
+    fn off_is_the_terminals_own_colours_and_fills_every_slot() {
+        // `offParams`, `theme.zig:216-243@v0.0.21`.
+        let theme = Theme::off(Mode::Light);
+        assert_eq!(theme.mode, Mode::Light);
+        for (slot, wanted) in [
+            (Slot::Hint, "\u{1b}[39m"),
+            (Slot::Selected, "\u{1b}[1;39m"),
+            (Slot::Dim, "\u{1b}[90m"),
+            (Slot::Red, "\u{1b}[31m"),
+            (Slot::DiffAddedWord, "\u{1b}[1;32m"),
+            (Slot::Call, "\u{1b}[34m"),
+            (Slot::Bar, "\u{1b}[7m"),
+            (Slot::Failure, "\u{1b}[31m"),
+        ] {
+            assert_eq!(opened(&theme, true, slot), wanted, "{slot:?}");
+        }
+        for &slot in Slot::ALL {
+            assert_ne!(opened(&theme, true, slot), "", "{slot:?}");
+        }
+    }
+
+    /// A theme that gives `slot` this style over fx's own dark one.
+    fn with(slot: Slot, style: Style) -> Theme {
+        let mut theme = Theme::own(Mode::Dark);
+        theme.set(slot, style);
+        theme
+    }
+
+    #[test]
+    fn what_closes_a_slot_closes_all_its_theme_opened_and_gives_back_what_was_under_it() {
+        let red = Ink::Rgb(255, 0, 0);
+        let loud = Style {
+            bg: Some(Ink::Rgb(1, 2, 3)),
+            italic: true,
+            ..Style::strong(red)
+        };
+        show(Look::of(&with(Slot::Link, loud), true, true));
+        let link = Slot::Link.tag();
+        // In plain text.
         assert_eq!(
-            light.document_retint_in(DocumentRow::ToolGroup, Color::Indexed(245)),
-            None
+            drawn(&format!("{link}a\u{1b}[39mb")),
+            "\u{1b}[48;2;1;2;3m\u{1b}[1;3;38;2;255;0;0ma\
+             \u{1b}[39m\u{1b}[49m\u{1b}[22m\u{1b}[23mb"
+        );
+        // In bold text, whose bold is not the link's to end.
+        let bold = drawn(&format!("\u{1b}[1mx{link}a\u{1b}[39mb\u{1b}[22mc"));
+        assert!(
+            bold.ends_with("\u{1b}[22m\u{1b}[23m\u{1b}[1mb\u{1b}[22mc"),
+            "{bold:?}"
+        );
+        // An emphasis that ends inside it leaves its own on.
+        assert!(drawn(&format!("{link}a\u{1b}[3mb\u{1b}[23mc")).ends_with("\u{1b}[23m\u{1b}[3mc"));
+        // Another slot takes over without a close between them.
+        let dim = Slot::Dim.tag();
+        assert!(drawn(&format!("{link}a{dim}b"))
+            .ends_with("a\u{1b}[49m\u{1b}[22m\u{1b}[23m\u{1b}[38;5;245mb"));
+        // One the theme leaves out draws nothing, so what it stands in goes
+        // on through its close.
+        let none = Slot::Heading.tag();
+        assert!(drawn(&format!("{link}a{none}b\u{1b}[39mc\u{1b}[39m"))
+            .ends_with("abc\u{1b}[39m\u{1b}[49m\u{1b}[22m\u{1b}[23m"));
+        // And a reset ends everything, once.
+        assert!(drawn(&format!("{link}a\u{1b}[0mb\u{1b}[39m")).ends_with("a\u{1b}[0mb\u{1b}[39m"));
+    }
+
+    #[test]
+    fn a_rules_colour_takes_the_place_of_its_dim_and_no_colour_leaves_it_dim() {
+        // `mark(.dim)`, `ansi.zig:41-47@v0.0.21`.
+        let row = format!("\u{1b}[2m{}--\u{1b}[39m\u{1b}[22m x", Slot::Rule.tag());
+        show(Look::of(&Theme::own(Mode::Dark), false, true));
+        assert_eq!(drawn(&row), "\u{1b}[2m--\u{1b}[22m x");
+        show(Look::of(
+            &with(Slot::Rule, Style::ink(Ink::Rgb(9, 9, 9))),
+            true,
+            true,
+        ));
+        assert_eq!(
+            drawn(&row),
+            "\u{1b}[2m\u{1b}[22m\u{1b}[38;2;9;9;9m--\u{1b}[39m\u{1b}[2m\u{1b}[22m x"
+        );
+    }
+
+    #[test]
+    fn without_truecolor_a_direct_colour_is_the_nearest_of_the_256() {
+        // `rgbToAnsi256`, `theme.zig:797-815@v0.0.21`.
+        for (rgb, index) in [
+            ([255, 0, 0], 196),
+            ([0, 0, 0], 16),
+            ([255, 255, 255], 231),
+            ([161, 161, 161], 247),
+            ([10, 199, 180], 43),
+            ([8, 8, 8], 232),
+        ] {
+            assert_eq!(nearest_indexed(rgb[0], rgb[1], rgb[2]), index, "{rgb:?}");
+        }
+        show(Look::of(
+            &with(Slot::Dim, Style::ink(Ink::Rgb(161, 161, 161))),
+            true,
+            false,
+        ));
+        assert_eq!(drawn(Slot::Dim.tag()), "\u{1b}[38;5;247m");
+    }
+
+    #[test]
+    fn a_failure_is_red_only_under_a_theme_that_sets_a_red() {
+        // `failureStyle`, `render.zig:112-133@v0.0.21`.
+        let red = Style::ink(Ink::Rgb(227, 70, 113));
+        assert_eq!(
+            opened(&with(Slot::Red, red), true, Slot::Failure),
+            "\u{1b}[38;2;227;70;113m"
         );
         assert_eq!(
-            light.document_retint_in(DocumentRow::Plain, Color::Indexed(245)),
-            Some("\u{1b}[38;5;247m")
+            opened(&Theme::own(Mode::Dark), true, Slot::Failure),
+            "\u{1b}[38;5;245m"
         );
-        // A cancelled call's argument is drawn 245 on either screen
-        // (`tool_stdout_style`), and a switch to light takes it to 247 as
-        // upstream's token table does (`p5-toolstop-retint`, `light`).
-        assert_eq!(
-            light.document_retint_in(DocumentRow::ToolStopped, Color::Indexed(245)),
-            Some("\u{1b}[38;5;247m")
-        );
+    }
+
+    #[test]
+    fn a_theme_can_draw_code_without_colours() {
+        let mut theme = Theme::off(Mode::Dark);
+        theme.highlight = false;
+        for slot in [Slot::Keyword, Slot::Punctuation, Slot::Call] {
+            assert_eq!(opened(&theme, true, slot), "", "{slot:?}");
+        }
+        assert_eq!(opened(&theme, true, Slot::InlineCode), "\u{1b}[36m");
     }
 }

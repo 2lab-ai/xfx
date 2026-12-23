@@ -139,8 +139,10 @@ pub(crate) struct Styles {
     pub quiet: &'static str,
     /// The always-scope and a command question's hint (`dim_style`).
     pub dim: &'static str,
-    /// A changed line and the `+N  -N` counts (`diff_added_style`).
-    pub diff: &'static str,
+    /// An added line and the `+N` count (`diff_added_style`).
+    pub added: &'static str,
+    /// A removed one and the `-N` (`diff_removed_style`).
+    pub removed: &'static str,
     /// The dotted rule above the header (`divider_style`).
     pub rule: &'static str,
     /// The draft's one-cell caret (`ESC[7m`, `approval_ui.zig:1662`, `:1679`).
@@ -156,7 +158,8 @@ impl Styles {
         strong: "",
         quiet: "",
         dim: "",
-        diff: "",
+        added: "",
+        removed: "",
         rule: "",
         reverse: "",
         reset: "",
@@ -169,7 +172,8 @@ impl Styles {
             strong: palette.strong(),
             quiet: palette.statusline(),
             dim: palette.dim(),
-            diff: palette.diff(),
+            added: palette.added(),
+            removed: palette.removed(),
             rule: palette.divider(),
             reverse: palette.reverse(),
             reset: palette.reset(),
@@ -535,8 +539,8 @@ impl Review {
         for line in &self.lines {
             let (number, sign, style, text) = match line {
                 Line::Context(number, text) => (Some(*number), " ", styles.quiet, text.clone()),
-                Line::Added(number, text) => (Some(*number), "+", styles.diff, text.clone()),
-                Line::Removed(number, text) => (Some(*number), "-", styles.diff, text.clone()),
+                Line::Added(number, text) => (Some(*number), "+", styles.added, text.clone()),
+                Line::Removed(number, text) => (Some(*number), "-", styles.removed, text.clone()),
                 Line::Elided(count) => (
                     None,
                     "⋯",
@@ -599,8 +603,8 @@ pub(crate) fn header(kind: Kind, review: Option<&Review>, cols: u16, styles: &St
         right_cells += 3 + added.len() + 2 + removed.len();
         right = format!(
             "{right} · {}  {}",
-            styles.run(styles.diff, &added),
-            styles.run(styles.diff, &removed)
+            styles.run(styles.added, &added),
+            styles.run(styles.removed, &removed)
         );
     }
     let title_cells = super::wrap::width(title) as usize;
@@ -1701,6 +1705,7 @@ fn soft_cut(line: &str, content: u16) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::theme::Drawn as _;
 
     fn diff(before: &str, after: &str) -> ApprovalDiff {
         ApprovalDiff {
@@ -2975,7 +2980,7 @@ mod tests {
             caret: Some((0, 12)),
         };
         assert_eq!(
-            choice_rows(Kind::Edit, 0, true, Some(&typed), 3, 120, &styles).0,
+            choice_rows(Kind::Edit, 0, true, Some(&typed), 3, 120, &styles).0.drawn(),
             ["  \u{1b}[1;38;5;255m❯ 1  Apply once, \u{1b}[0m\u{1b}[1;38;5;255muse capitals\u{1b}[0m\u{1b}[1;38;5;255m\u{1b}[7m \u{1b}[0m"]
         );
         let open = Block {
@@ -2984,7 +2989,7 @@ mod tests {
             caret: Some((0, 0)),
         };
         assert_eq!(
-            choice_rows(Kind::Edit, 0, true, Some(&open), 3, 120, &styles).0,
+            choice_rows(Kind::Edit, 0, true, Some(&open), 3, 120, &styles).0.drawn(),
             ["  \u{1b}[1;38;5;255m❯ 1  Apply once, \u{1b}[0m\u{1b}[0m\u{1b}[38;5;245m\u{1b}[7ma\u{1b}[0m\u{1b}[38;5;245mnd tell xfx what to do next\u{1b}[0m"]
         );
         // A caret inside the draft reverses the character under it.
@@ -2994,9 +2999,12 @@ mod tests {
             caret: Some((0, 4)),
         };
         assert!(
-            choice_rows(Kind::Edit, 0, true, Some(&inside), 3, 120, &styles).0[0].contains(
-                "use \u{1b}[0m\u{1b}[1;38;5;255m\u{1b}[7mc\u{1b}[0m\u{1b}[1;38;5;255mapitals"
-            )
+            choice_rows(Kind::Edit, 0, true, Some(&inside), 3, 120, &styles)
+                .0
+                .drawn()[0]
+                .contains(
+                    "use \u{1b}[0m\u{1b}[1;38;5;255m\u{1b}[7mc\u{1b}[0m\u{1b}[1;38;5;255mapitals"
+                )
         );
     }
 
@@ -3008,9 +3016,13 @@ mod tests {
         let styles = Styles::of(&Palette {
             mode: super::super::theme::Mode::Dark,
         });
-        let marked = choice_rows(Kind::Edit, 0, true, None, 0, 120, &styles).0;
+        let marked = choice_rows(Kind::Edit, 0, true, None, 0, 120, &styles)
+            .0
+            .drawn();
         assert_eq!(marked, ["  \u{1b}[1;38;5;255m❯ 1  Apply once\u{1b}[0m"]);
-        let other = choice_rows(Kind::Edit, 1, false, None, 0, 120, &styles).0;
+        let other = choice_rows(Kind::Edit, 1, false, None, 0, 120, &styles)
+            .0
+            .drawn();
         assert_eq!(
             other,
             ["    \u{1b}[38;5;245m2\u{1b}[0m  Apply + allow future edits to this file for this session"]
@@ -3018,12 +3030,12 @@ mod tests {
         let review = Review::of_diff(&diff("a\n", "b\n"));
         let rows = review.rows(120, &styles);
         assert_eq!(
-            rows[1].0,
+            rows[1].0.clone().drawn(),
             "      \u{1b}[38;5;245m1\u{1b}[0m \u{1b}[38;5;252m+\u{1b}[0m \u{1b}[38;5;252mb\u{1b}[0m"
         );
         assert!(rows[1].1, "an added line is not part of the change");
         assert_eq!(
-            hint(Kind::Command, true, false, 120, &styles),
+            hint(Kind::Command, true, false, 120, &styles).drawn(),
             "\u{1b}[38;5;245m1–3 choose now    ↑↓ options    tab amend    enter confirm    esc cancel\u{1b}[0m"
         );
     }

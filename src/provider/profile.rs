@@ -316,8 +316,14 @@ fn set_preferences(document: &mut Map<String, Value>, preferences: &[(&[&str], V
         let (last, parents) = key_path
             .split_last()
             .expect("every key path was checked above");
+        // The status line under the name this file has it by.
+        let renamed = document.contains_key(crate::config::STATUS_LINE_ALIAS);
         let mut object = &mut *document;
         for key in parents {
+            let key = match *key {
+                crate::config::STATUS_LINE_KEY if renamed => &crate::config::STATUS_LINE_ALIAS,
+                _ => key,
+            };
             let slot = object
                 .entry((*key).to_string())
                 .or_insert_with(|| Value::Object(Map::new()));

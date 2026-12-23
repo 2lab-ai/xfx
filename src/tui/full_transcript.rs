@@ -102,9 +102,9 @@ use super::bridge::{self, UiEvent};
 use super::frame::clip;
 use super::input::Action;
 use super::notice::{Notice, Tone};
-use super::theme::{DocumentRow, Mode, Palette};
+use super::theme::{self, DocumentRow, Palette, Slot};
 use super::toolgroup::ToolGroup;
-use super::transcript::{ellipsized, recoloured, Gutter, Landed, Role, Transcript};
+use super::transcript::{ellipsized, Gutter, Landed, Role, Transcript};
 use super::wrap;
 
 mod position;
@@ -1072,10 +1072,8 @@ enum Body {
     Notice(Notice),
     Usage(String),
     /// Rows the document was given already laid out -- a cancelled turn's line
-    /// (`super::shell`'s `cancelled_line`) -- each with what the document
-    /// recorded it as, and the mode they were drawn in, so a theme report
-    /// recolours them here as it does there.
-    Block(Vec<(String, DocumentRow)>, Mode),
+    /// (`super::shell`'s `cancelled_line`).
+    Block(Vec<String>),
     /// A question batch that was answered, laid out at the screen's width when
     /// drawn (`super::question`'s `resolution_rows`).
     Answered(Vec<SavedAnswer>),
@@ -1685,9 +1683,11 @@ impl FullTranscript {
 
     /// Rows laid out already -- a cancelled turn's line -- which close the group
     /// as any other block written into the document does.
-    pub(crate) fn block(&mut self, rows: &[(String, DocumentRow)], drawn_in: Mode) {
+    pub(crate) fn block(&mut self, rows: &[(String, DocumentRow)]) {
         self.group_open = false;
-        self.push(Body::Block(rows.to_vec(), drawn_in));
+        self.push(Body::Block(
+            rows.iter().map(|(row, _)| row.clone()).collect(),
+        ));
     }
 
     /// A question batch that was answered, which closes the group as well.
@@ -2156,19 +2156,9 @@ impl FullTranscript {
             // (`retintEntriesForTheme`, `store.zig:3722-3777`,
             // `themeOwnsRawEntry` `:3802-3814`@481104fd), as a report recolours
             // the document's rows (`super::transcript`'s `recoloured`).
-            Body::Block(rows, drawn_in) => (
+            Body::Block(rows) => (
                 None,
-                written(
-                    rows.iter()
-                        .flat_map(|(row, kind)| {
-                            if *drawn_in == palette.mode {
-                                run_on(row, cols)
-                            } else {
-                                run_on(&recoloured(row, *kind, palette), cols)
-                            }
-                        })
-                        .collect(),
-                ),
+                written(rows.iter().flat_map(|row| run_on(row, cols)).collect()),
             ),
         }
     }
@@ -2739,10 +2729,10 @@ fn diff_rows(diff: &ApprovalDiff, cols: u16, palette: Palette) -> Vec<String> {
                     (palette.dim(), number.to_string(), ' ', file(text))
                 }
                 ReviewLine::Added(number, text) => {
-                    (palette.diff(), number.to_string(), '+', file(text))
+                    (palette.added(), number.to_string(), '+', file(text))
                 }
                 ReviewLine::Removed(number, text) => {
-                    (palette.diff(), number.to_string(), '-', file(text))
+                    (palette.removed(), number.to_string(), '-', file(text))
                 }
                 ReviewLine::Elided(count) => (
                     palette.dim(),
@@ -3247,7 +3237,6 @@ fn answer(events: &[markdown::Event], cols: u16, palette: Palette) -> Vec<String
         open: false,
         held: 0,
         cols,
-        light: palette.mode == Mode::Light,
     };
     for event in events {
         writer.present(shown_event(event.clone()));
@@ -3260,9 +3249,8 @@ fn answer(events: &[markdown::Event], cols: u16, palette: Palette) -> Vec<String
 /// shown somewhere else: a question of the model's ([`super::question`]). `text`
 /// is made safe by whoever asks.
 pub(crate) fn markdown_rows(text: &str, cols: u16, palette: Palette) -> Vec<String> {
-    let theme = markdown::theme::builtin(palette.mode == Mode::Light);
     let mut presenter =
-        markdown::MarkdownProcessor::with_styles(markdown::ansi::Styles::new(theme));
+        markdown::MarkdownProcessor::with_styles(markdown::ansi::Styles::new(theme::answer()));
     let mut events = presenter.feed(text);
     events.extend(presenter.finish());
     answer(&events, cols, palette)
@@ -3274,7 +3262,6 @@ struct Prose {
     open: bool,
     held: usize,
     cols: u16,
-    light: bool,
 }
 
 impl Prose {
@@ -3282,8 +3269,7 @@ impl Prose {
         match event {
             markdown::Event::Text(text) => self.prose(&text),
             markdown::Event::CodeBlock(block) => {
-                let theme = markdown::theme::builtin(self.light);
-                let rows = blocks::code_block_row_bytes(&block, self.cols, &theme);
+                let rows = blocks::code_block_row_bytes(&block, self.cols, &theme::answer());
                 self.structure(&rows);
             }
             markdown::Event::Table(table) => {
@@ -3291,7 +3277,7 @@ impl Prose {
                 self.structure(&rows);
             }
             markdown::Event::ThematicRule => {
-                let rule = blocks::render_thematic_rule(self.cols);
+                let rule = blocks::render_thematic_rule(self.cols, Slot::Rule.tag());
                 self.structure(&rule);
             }
         }
@@ -3351,6 +3337,8 @@ impl Prose {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::theme::Drawn as _;
+    use crate::tui::theme::Mode;
 
     use crate::tools::{read, terminal};
     use serde_json::json;
@@ -3541,7 +3529,7 @@ mod tests {
     #[test]
     fn the_footer_is_upstreams_four_rows_under_the_record() {
         // `fx-tools-single-40x120-full` rows 37-40, and their SGR.
-        let rows = record().rows(120, 40, DARK, "STATUS");
+        let rows = record().rows(120, 40, DARK, "STATUS").drawn();
         assert_eq!(rows.len(), 40);
         assert_eq!(rows[36], "");
         assert_eq!(
@@ -3591,7 +3579,7 @@ mod tests {
             },
         });
         record.tool_finished("c1", &finished(true, "", Outcome::Exited(3), None));
-        let rows = record.rows(120, 40, DARK, "");
+        let rows = record.rows(120, 40, DARK, "").drawn();
         assert_eq!(
             rows[0],
             "\u{1b}[38;5;245m  2026-10-06 14:43:50.620 UTC \u{b7} Tool\u{1b}[0m"
@@ -3608,7 +3596,7 @@ mod tests {
         let mut record = record();
         record.tool_started("c", &command("echo boom; exit 3"));
         record.tool_finished("c", &finished(true, "", Outcome::Exited(3), None));
-        let rows = record.rows(120, 40, DARK, "");
+        let rows = record.rows(120, 40, DARK, "").drawn();
         assert_eq!(
             rows[1],
             "\u{1b}[38;5;252m\u{25cf}\u{1b}[0m Exited 3 \u{1b}[38;5;252mecho\u{1b}[39m boom\u{1b}[38;5;252m;\u{1b}[39m \u{1b}[38;5;252mexit\u{1b}[39m 3"
@@ -3619,7 +3607,7 @@ mod tests {
         record.tool_started("r", &read("a.txt"));
         record.tool_finished("r", &finished(true, "", Outcome::Finished, None));
         assert_eq!(
-            record.rows(120, 40, DARK, "")[1],
+            record.rows(120, 40, DARK, "").drawn()[1],
             "\u{1b}[38;5;250m\u{25cf}\u{1b}[0m Read a.txt"
         );
     }
@@ -3882,7 +3870,7 @@ mod tests {
             call_id: "w".into(),
             detail: Detail::Change(ApprovalDiff::of("", "new file\n")),
         });
-        let rows = record.rows(120, 40, DARK, "");
+        let rows = record.rows(120, 40, DARK, "").drawn();
         let plain = plain(&rows);
         assert_eq!(
             &plain[1..4],
@@ -3916,7 +3904,7 @@ mod tests {
         // the sequence it begins -- is still there to be seen (`plain` would
         // strip it with every other sequence).
         for row in &rows {
-            let bare = [DARK.dim(), DARK.diff(), DARK.reset()]
+            let bare = [DARK.dim(), DARK.added(), DARK.removed(), DARK.reset()]
                 .iter()
                 .fold(row.clone(), |row, sgr| row.replace(sgr, ""));
             assert!(
@@ -3925,7 +3913,7 @@ mod tests {
             );
         }
         assert_eq!(
-            rows,
+            rows.drawn(),
             [
                 "\u{1b}[38;5;252m  \u{2502} 1 - a\u{1b}[0m",
                 "\u{1b}[38;5;252m  \u{2502} 1 + bidi \\u{202e} x\u{1b}[0m",
@@ -3958,7 +3946,7 @@ mod tests {
     /// `row` in the diff grey with the reset after it, as [`diff_rows`]
     /// writes a changed line with nothing in it to draw unstyled.
     fn diff_grey(row: &str) -> String {
-        format!("{}{row}{}", DARK.diff(), DARK.reset())
+        format!("{}{row}{}", DARK.added(), DARK.reset())
     }
 
     #[test]
@@ -4076,7 +4064,7 @@ mod tests {
             let rows = added(&line, 120);
             assert_eq!(rows, expected.map(|row| diff_grey(&row)), "{line:?}");
             for row in &rows {
-                let bare = [DARK.dim(), DARK.diff(), DARK.reset()]
+                let bare = [DARK.dim(), DARK.added(), DARK.removed(), DARK.reset()]
                     .iter()
                     .fold(row.clone(), |row, sgr| row.replace(sgr, ""));
                 assert!(
@@ -4115,13 +4103,13 @@ mod tests {
         // the walker ran on too.
         let tab = format!(
             "{}  \u{2502} 1 + tab{}     {}d",
-            DARK.diff(),
+            DARK.added(),
             DARK.reset(),
-            DARK.diff()
+            DARK.added()
         );
         assert!(rows[0].starts_with(&tab), "{rows:?}");
         assert!(
-            rows[1].starts_with(&format!("{}d", DARK.diff())),
+            rows[1].starts_with(&format!("{}d", DARK.added())),
             "{rows:?}"
         );
         assert!(rows.iter().all(|row| wrap::width(row) <= 120), "{rows:?}");
@@ -4193,9 +4181,9 @@ mod tests {
             rows[1],
             format!(
                 "{}bbbb{}    {}Z{}",
-                DARK.diff(),
+                DARK.added(),
                 DARK.reset(),
-                DARK.diff(),
+                DARK.added(),
                 DARK.reset()
             )
         );
@@ -4237,7 +4225,7 @@ mod tests {
             rows[0].ends_with(&format!(
                 "i{} {}Z{}",
                 DARK.reset(),
-                DARK.diff(),
+                DARK.added(),
                 DARK.reset()
             )),
             "{rows:?}"
@@ -5638,17 +5626,14 @@ mod tests {
         let question = "  1) Which of the two storage engines should the nightly import job write its staging tables into before it runs the";
         let mut record = record();
         record.prompt("pick a storage engine");
-        record.block(
-            &[
-                (question.to_string(), DocumentRow::Plain),
-                ("     checks?".to_string(), DocumentRow::Plain),
-                (
-                    format!("{}     Postgres{} with the log", DARK.dim(), DARK.reset()),
-                    DocumentRow::Answer,
-                ),
-            ],
-            Mode::Dark,
-        );
+        record.block(&[
+            (question.to_string(), DocumentRow::Plain),
+            ("     checks?".to_string(), DocumentRow::Plain),
+            (
+                format!("{}     Postgres{} with the log", DARK.dim(), DARK.reset()),
+                DocumentRow::Plain,
+            ),
+        ]);
         let rows = record_at(&record, 60);
         assert_eq!(
             &rows[3..7],
@@ -6243,7 +6228,7 @@ mod tests {
 
     #[test]
     fn a_detail_row_wraps_under_its_rail_and_never_overruns_the_screen() {
-        let rows = railed(&"word ".repeat(30), "  ", 40, DARK);
+        let rows = railed(&"word ".repeat(30), "  ", 40, DARK).drawn();
         assert!(rows.len() > 1);
         for row in &rows {
             assert!(row.starts_with("\u{2502}\u{1b}[38;5;245m  "), "{row:?}");
@@ -7320,13 +7305,13 @@ mod tests {
         record.tool_started("late", &read("b.txt"));
         let _ = record.measure(120, DARK);
         assert_eq!(record.built.get(), (2, 7), "after a call joined");
-        // The other theme: the block again, and every heading, whose mark has
-        // a colour of its own.
+        // The other theme: the block again, and no heading, which names its
+        // colours.
         let _ = record.measure(120, LIGHT);
-        assert_eq!(record.built.get(), (3, 14), "after a theme switch");
+        assert_eq!(record.built.get(), (3, 7), "after a theme switch");
         // Narrower: every heading again, the block as it was.
         let _ = record.measure(100, LIGHT);
-        assert_eq!(record.built.get(), (3, 21), "after a resize");
+        assert_eq!(record.built.get(), (3, 14), "after a resize");
     }
 
     /// ARGROW-CACHE: a group whose every call has an argument its heading does

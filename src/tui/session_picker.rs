@@ -845,7 +845,7 @@ impl SessionPicker {
                 };
                 let budget = cols.saturating_sub(u16::try_from(cells(said)).unwrap_or(0));
                 let mut row = title_row(session, marked, self.now_ms(), &columns, budget, palette);
-                row.push_str(palette.notice_label());
+                row.push_str(palette.danger());
                 row.push_str(super::frame::clip(
                     said,
                     cols.min(u16::try_from(cells(said)).unwrap_or(0)),
@@ -1029,7 +1029,7 @@ fn failure_row(failure: ResumeFailure, folder: &str, cols: u16, palette: Palette
     let indent = if width > 4 { INDENT.len() } else { 0 };
     row.push_str(&INDENT[..indent]);
     if failure != ResumeFailure::OtherFolder {
-        row.push_str(palette.notice_label());
+        row.push_str(palette.danger());
     }
     row.push_str(&super::picker::ellipsized(
         &one_line(&failure.sentence(folder)),
@@ -1123,6 +1123,7 @@ impl SessionPicker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::theme::Drawn as _;
 
     use super::super::theme::Mode;
 
@@ -1248,7 +1249,7 @@ mod tests {
         assert_eq!(rows[13], "  \u{2193} Load more");
         // Dim until marked, and in the marked row's style once it is.
         assert_eq!(
-            picker.rows(80, 14, PALETTE)[13],
+            picker.rows(80, 14, PALETTE).drawn()[13],
             format!("  {DIM}\u{2193} Load more{RESET}")
         );
 
@@ -1352,7 +1353,7 @@ mod tests {
             "the row is not a session to resume"
         );
         assert_eq!(
-            picker.rows(80, 14, PALETTE)[3],
+            picker.rows(80, 14, PALETTE).drawn()[3],
             format!("  {BRIGHT}\u{2193} Load more{RESET}")
         );
         picker.load_more(visible);
@@ -1365,7 +1366,7 @@ mod tests {
         // `fx-picker-40x120-list3.ansi`, rows 5-9: the header, the gap, and
         // three rows whose metadata starts four columns past the widest title.
         let picker = ready(three());
-        let rows = picker.rows(120, 22, PALETTE);
+        let rows = picker.rows(120, 22, PALETTE).drawn();
         assert_eq!(rows.len(), 5);
         assert_eq!(
             rows[0],
@@ -1403,6 +1404,7 @@ mod tests {
         let marked = |picker: &SessionPicker| {
             picker
                 .rows(120, 22, PALETTE)
+                .drawn()
                 .iter()
                 .position(|row| row.starts_with(&format!("  {BRIGHT}")))
         };
@@ -1447,7 +1449,7 @@ mod tests {
         let mut picker = ready(three());
         picker.step(true, 20);
         picker.toggle_scope();
-        let rows = picker.rows(120, 22, PALETTE);
+        let rows = picker.rows(120, 22, PALETTE).drawn();
         assert_eq!(
             rows[0],
             format!(
@@ -1474,7 +1476,7 @@ mod tests {
             )
         );
         picker.toggle_scope();
-        assert!(picker.rows(120, 22, PALETTE)[0].contains("[Current workspace]"));
+        assert!(picker.rows(120, 22, PALETTE).drawn()[0].contains("[Current workspace]"));
     }
 
     #[test]
@@ -1511,7 +1513,7 @@ mod tests {
             all: Vec::new(),
             now_ms: NOW,
         });
-        let rows = picker.rows(120, 22, PALETTE);
+        let rows = picker.rows(120, 22, PALETTE).drawn();
         assert_eq!(
             rows,
             vec![
@@ -1530,7 +1532,7 @@ mod tests {
         let mut searched = ready(three());
         searched.set_query("zzz");
         assert_eq!(
-            plain(&searched.rows(120, 22, PALETTE)[2]),
+            plain(&searched.rows(120, 22, PALETTE).drawn()[2]),
             "  No sessions found."
         );
     }
@@ -1558,7 +1560,7 @@ mod tests {
         picker.resuming(id.clone());
         assert_eq!(picker.selected(), None, "a second Enter asked again");
         picker.failed(id.clone(), ResumeFailure::OpenElsewhere);
-        let rows = picker.rows(120, 22, PALETTE);
+        let rows = picker.rows(120, 22, PALETTE).drawn();
         assert_eq!(
             rows[1],
             format!(
@@ -1568,10 +1570,10 @@ mod tests {
         assert_eq!(picker.selected(), Some(id));
         // A move forgets it.
         picker.step(true, 20);
-        assert_eq!(picker.rows(120, 22, PALETTE)[1], "");
+        assert_eq!(picker.rows(120, 22, PALETTE).drawn()[1], "");
         picker.failed("b".to_string(), ResumeFailure::Unavailable);
         assert_eq!(
-            plain(&picker.rows(120, 22, PALETTE)[1]),
+            plain(&picker.rows(120, 22, PALETTE).drawn()[1]),
             "  Unable to resume this session."
         );
     }
@@ -1636,7 +1638,7 @@ mod tests {
         for _ in 0..25 {
             picker.step(true, 20);
         }
-        let rows = picker.rows(120, 22, PALETTE);
+        let rows = picker.rows(120, 22, PALETTE).drawn();
         assert!(
             plain(&rows[2]).starts_with("  session 06"),
             "{:?}",
@@ -1644,7 +1646,7 @@ mod tests {
         );
         assert!(rows[21].contains(&format!("{BRIGHT}session 25")));
         // A budget of one row: no header, the marked session alone.
-        let rows = picker.rows(120, 1, PALETTE);
+        let rows = picker.rows(120, 1, PALETTE).drawn();
         assert_eq!(rows.len(), 1);
         assert!(plain(&rows[0]).starts_with("  session 25"));
     }

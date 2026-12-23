@@ -1208,6 +1208,8 @@ struct Replayed {
     text: String,
     cols: u16,
     screen: u16,
+    /// The theme it was laid under (`super::theme::turn`).
+    turn: u64,
     cells: Vec<CellState>,
 }
 
@@ -1215,8 +1217,10 @@ impl Replays {
     /// The cells `text` was laid to at these widths by this replay or the one
     /// before it, and carried into this one's generation.
     fn find(&mut self, text: &str, cols: u16, screen: u16) -> Option<&Replayed> {
-        let same =
-            |kept: &Replayed| kept.cols == cols && kept.screen == screen && kept.text == text;
+        let turn = super::theme::turn();
+        let same = |kept: &Replayed| {
+            kept.cols == cols && kept.screen == screen && kept.turn == turn && kept.text == text
+        };
         if let Some(at) = self.laid.iter().position(same) {
             return self.laid.get(at);
         }
@@ -1339,6 +1343,7 @@ impl<'a> Expected<'a> {
                         text: text.to_string(),
                         cols,
                         screen,
+                        turn: super::theme::turn(),
                         cells: cells.to_vec(),
                     });
                 }
@@ -3146,11 +3151,13 @@ fn wire_link(body: &str, at: usize) -> Result<Option<Arc<str>>, Reject> {
 /// which this model does not carry because no cell comparison is made about
 /// it -- nor reverse video `7`/`27`, a draft's caret cell and a composer
 /// selection), one foreground colour
-/// (`38;5;n`, `38;2;r;g;b`), or the file picker's
-/// background and its close (`48;5;n`, `49`) -- read whole and
+/// (`38;5;n`, `38;2;r;g;b`, or one of the terminal's own, `30`-`37` and
+/// `90`-`97`, which the `off` theme is made of), or a background and its close
+/// (`48;5;n`, `48;2;r;g;b`, `49`) -- read whole and
 /// range-checked like a foreground, and carried no further than the text
 /// attributes are, because the comparison is about the pen's foreground.
-/// Anything else is a sequence this crate does not write.
+/// Anything else is a sequence this crate does not write -- a slot's name
+/// (`super::theme::Slot::tag`) that no pen took out of its row among them.
 fn wire_color(params: &str, at: usize) -> Result<Option<Color>, Reject> {
     let malformed = || Reject::new("an SGR outside the vocabulary this crate emits", at);
     if params.is_empty() {
@@ -3162,12 +3169,16 @@ fn wire_color(params: &str, at: usize) -> Result<Option<Color>, Reject> {
         match part {
             "0" | "39" => pen = Some(Color::Default),
             "1" | "2" | "3" | "4" | "7" | "9" | "22" | "23" | "24" | "27" | "29" | "49" => {}
-            "48" => match parts.next() {
-                Some("5") => {
+            "48" => {
+                let values = match parts.next() {
+                    Some("5") => 1,
+                    Some("2") => 3,
+                    _ => return Err(malformed()),
+                };
+                for _ in 0..values {
                     number(parts.next().ok_or_else(malformed)?).ok_or_else(malformed)?;
                 }
-                _ => return Err(malformed()),
-            },
+            }
             "38" => match parts.next() {
                 Some("5") => {
                     let index = parts.next().ok_or_else(malformed)?;
@@ -3185,7 +3196,14 @@ fn wire_color(params: &str, at: usize) -> Result<Option<Color>, Reject> {
                 }
                 _ => return Err(malformed()),
             },
-            _ => return Err(malformed()),
+            own => {
+                let index = match own.parse::<u8>() {
+                    Ok(code @ 30..=37) => code - 30,
+                    Ok(code @ 90..=97) => code - 82,
+                    _ => return Err(malformed()),
+                };
+                pen = Some(Color::Indexed(index));
+            }
         }
     }
     Ok(pen)
@@ -3875,9 +3893,21 @@ mod tests {
         assert!(wire_color("38;2;1;2", 0).is_err());
         assert!(wire_color("48;5;256", 0).is_err());
         assert!(wire_color("48;2;1;2", 0).is_err());
-        // A direct background is no shape this crate writes: the file
-        // picker's bar is `48;5` at every depth (`super::theme::Palette`).
-        assert!(wire_color("48;2;78;78;78", 0).is_err());
+        assert!(wire_color("48;2;1;2;256", 0).is_err());
+        // What a theme widened the vocabulary by, and nothing beside it: a
+        // direct background, and the terminal's own sixteen as a foreground.
+        assert_eq!(wire_color("48;2;78;78;78", 0).ok(), Some(None));
+        for (own, index) in [("30", 0), ("37", 7), ("90", 8), ("97", 15)] {
+            assert_eq!(wire_color(own, 0).ok(), Some(Some(Color::Indexed(index))));
+        }
+        for outside in ["29", "38", "40", "47", "89", "98", "100", "107", "58;5;1"] {
+            let refused = wire_color(outside, 0);
+            assert!(outside == "29" || refused.is_err(), "{outside}");
+        }
+        // A slot's name that reached the wire is a painter's row no pen took
+        // the names out of (`super::super::theme::Pen`).
+        assert!(wire_color("38;9;7", 0).is_err());
+        assert!(wire_color("48;9;7", 0).is_err());
         // The file picker's background is in the vocabulary, and moves no
         // foreground: the pen it leaves is the one the group after it sets.
         assert_eq!(

@@ -130,7 +130,7 @@ use super::settings::{self, Setting, SettingsAction, SettingsMenu};
 use super::skills_menu::{self, Origin as SkillsOrigin, SkillsMenu};
 use super::sound::Sound;
 use super::statusline::{self, MenuAction as StatuslineAction};
-use super::theme::{DocumentRow, Mode, Palette, Redraw, CANCELLED_MARK};
+use super::theme::{self, DocumentRow, Mode, Palette, Redraw, CANCELLED_MARK};
 use super::toolgroup::{Finished, Recap, ToolGroup};
 use super::trace::{Job, Traces};
 use super::transcript::{Append, Gutter, Landed, Role, Transcript};
@@ -175,7 +175,7 @@ pub(crate) fn cancelled_line(palette: Palette, asks: bool) -> String {
 
 /// Upstream's welcome line, for this binary (`render.zig:160-193`, `c1db919`).
 ///
-/// The brand in the subtitle style, then the build and where the commands are
+/// The brand in bold, then the build and where the commands are
 /// listed in the dim one. The build is `v`, then the version line every
 /// surface says ([`crate::BuildInfo::version`]),
 /// `v0.2.0 (preview 2026-11-10-0019-ec40c7ad2e50)`: the version, the channel,
@@ -192,7 +192,7 @@ pub(crate) fn welcome_line(palette: Palette) -> String {
 fn welcome_line_of(build: crate::BuildInfo, palette: Palette) -> String {
     format!(
         "{}x\u{1d487}x{}{} v{} \u{b7} Run /help for commands{}",
-        palette.subtitle(),
+        palette.bold(),
         palette.reset(),
         palette.dim(),
         build.version(),
@@ -216,10 +216,10 @@ pub(crate) fn resume_handoff(id: &str, bash_only: bool, palette: Palette) -> Str
     } else {
         ("", "")
     };
-    format!(
+    theme::drawn(&format!(
         "{open}{RESUME_LABEL}\n{}{close}\n",
         resume_command(id, bash_only)
-    )
+    ))
 }
 
 /// The command that opens the session `id` as this one is run. A Bash-only one
@@ -2297,8 +2297,8 @@ enum Mark {
     /// Rows laid out already -- wrapped at the screen they were composed for
     /// and painted in the palette's own colours -- each with what it is, as
     /// one block of the document with a blank row above and below it
-    /// ([`Shell::write_block`]), and the mode it was painted in.
-    Block(Vec<(String, DocumentRow)>, Mode),
+    /// ([`Shell::write_block`]).
+    Block(Vec<(String, DocumentRow)>),
     /// A question batch that was answered, one block as well, laid out at the
     /// screen it lands on ([`question::resolution_rows`]).
     Answered(Vec<SavedAnswer>),
@@ -2636,6 +2636,11 @@ impl Shell {
         // writes what is there already, and a handle a test built starts where
         // the test's configuration says.
         work.set_session_titles(config.session_titles);
+        theme::show(theme::Look::of(
+            &theme::Theme::own(palette.mode),
+            false,
+            true,
+        ));
         // The user's clipboard -- except in a shell a test built, which
         // reaches none unless the test hands it a fake one: typing `/copy`
         // in a case about something else must not be able to write the
@@ -2886,9 +2891,7 @@ impl Shell {
             handoff: None,
             tail_unknown: false,
             draining: None,
-            markdown: MarkdownProcessor::with_styles(markdown::ansi::Styles::new(
-                markdown::theme::builtin(palette.mode == Mode::Light),
-            )),
+            markdown: MarkdownProcessor::with_styles(markdown::ansi::Styles::new(theme::answer())),
             answer: Answer::default(),
             group: ToolGroup::default(),
             abandoned: Vec::new(),
@@ -4044,8 +4047,7 @@ impl Shell {
             let line = format!("original session {command}");
             // An entry of the record, as upstream's raw line is one of its transcript's
             // (`appendRaw`, a `raw_bytes` entry, `resume_projection.zig:106-128@481104fd`).
-            let mode = self.palette.mode;
-            self.full.block(&[(line.clone(), DocumentRow::Plain)], mode);
+            self.full.block(&[(line.clone(), DocumentRow::Plain)]);
             self.write_raw_rows(&line);
             self.raw_gap = true;
         }
@@ -4359,10 +4361,10 @@ impl Shell {
                 // its own -- a block, so the group above it closes first, as
                 // upstream's projection ends a run of calls at an ask
                 // (`tool_group_projection.zig:1356-1359`, `:1372`).
-                HydratedStep::Asked => self.run_mark(Mark::Block(
-                    vec![(question::asked_row(&self.palette), DocumentRow::Plain)],
-                    self.palette.mode,
-                )),
+                HydratedStep::Asked => self.run_mark(Mark::Block(vec![(
+                    question::asked_row(&self.palette),
+                    DocumentRow::Plain,
+                )])),
                 // The card the live session wrote when it was delivered
                 // (`UiEvent::ToolFeedback` below), in the place the log keeps.
                 HydratedStep::Feedback(text) => self.run_mark(Mark::Amendment(text)),
@@ -4395,10 +4397,10 @@ impl Shell {
             // it as upstream's replay does, and recorded as a stopped row so a
             // theme report repaints its two greys.
             Ending::Cancelled if stop_said => self.run_mark(Mark::EndOfLine),
-            Ending::Cancelled => self.run_mark(Mark::Block(
-                vec![(cancelled_line(self.palette, true), DocumentRow::ToolStopped)],
-                self.palette.mode,
-            )),
+            Ending::Cancelled => self.run_mark(Mark::Block(vec![(
+                cancelled_line(self.palette, true),
+                DocumentRow::ToolStopped,
+            )])),
             // And for one that failed, whatever the live turn's sentence was.
             Ending::Failed => {
                 self.run_mark(Mark::Notice(notice::Notice::error("system", "failed")));
@@ -5846,9 +5848,9 @@ impl Shell {
             Mark::Summary(line) => self.full.usage(line),
             // Upstream's full transcript has it as the user prompt it is.
             Mark::Amendment(text) => self.full.prompt(&card_text(text, &BadgeLinks::new())),
-            Mark::Block(rows, drawn_in) => {
+            Mark::Block(rows) => {
                 // With each row's kind, for a theme report's recolouring.
-                self.full.block(rows, *drawn_in);
+                self.full.block(rows);
             }
             Mark::ToolWritten { .. } | Mark::ToolsUnwritten => {}
             Mark::Answered(answers) => self.full.answered(answers),
@@ -10769,10 +10771,10 @@ impl Shell {
             // Escape or Ctrl-C: the turn's own stop, and **only** it.
             question::Answered::Cancelled => {
                 self.ask = None;
-                self.mark(Mark::Block(
-                    vec![(question::cancelled_row(&self.palette), DocumentRow::Plain)],
-                    self.palette.mode,
-                ));
+                self.mark(Mark::Block(vec![(
+                    question::cancelled_row(&self.palette),
+                    DocumentRow::Plain,
+                )]));
                 self.settled_question();
                 // **The question's `▪ Cancelled` is the turn's line**, and
                 // nothing follows it: upstream's `cancelQuestionPrompt` records
@@ -11081,7 +11083,7 @@ impl Shell {
                 self.write_prose(&full_transcript::drawn_wider_named(&text));
             }
             Mark::Notice(notice) => self.write_notice(&notice),
-            Mark::Block(rows, _) => self.write_block(&rows),
+            Mark::Block(rows) => self.write_block(&rows),
             Mark::Answered(answers) => {
                 let cols = self.geometry.cols;
                 let rows = question::resolution_rows(&answers, cols, &self.palette);
@@ -11142,7 +11144,7 @@ impl Shell {
         // report puts back on them rather than recolouring them.
         if self
             .transcript
-            .queue_block(block.rows, block.kinds, block.redraws, self.palette.mode)
+            .queue_block(block.rows, block.kinds, block.redraws)
         {
             self.owed();
         }
@@ -12767,6 +12769,7 @@ impl Shell {
         }
         let output = self.tally.output();
         let colours = super::activity::Colours {
+            mark: self.palette.accent(),
             label: self.palette.activity(),
             dim: self.palette.dim(),
             reset: self.palette.reset(),
@@ -13032,11 +13035,7 @@ impl Shell {
             return;
         }
         self.palette.mode = mode;
-        // The answer's own styles follow the mode too, as upstream's theme
-        // switch re-applies them (`theme.zig` `applyTheme`/`activate`).
-        let theme = markdown::theme::builtin(mode == Mode::Light);
-        self.markdown.apply_theme(&theme);
-        self.markdown.activate_theme(theme);
+        theme::show(theme::Look::of(&theme::Theme::own(mode), false, true));
         if !self.damage_untold && self.handoff.is_none() {
             self.retint_debt = true;
         }
@@ -14391,9 +14390,9 @@ impl Shell {
         if !self.transcript.ends_blank() {
             self.end_transcript_line();
         }
-        let (line, mode) = (cancelled_line(self.palette, asks), self.palette.mode);
+        let line = cancelled_line(self.palette, asks);
         self.write_transcript_as(&line, Role::Plain);
-        self.full.block(&[(line, DocumentRow::Plain)], mode);
+        self.full.block(&[(line, DocumentRow::Plain)]);
         self.end_transcript_line();
         self.end_transcript_line();
     }
@@ -14999,7 +14998,7 @@ impl Shell {
         // break ends a row's attributes here, as upstream's card re-applies
         // its style per row (`user_message_card.zig:365,374`). A skill run is
         // handed to the line it is on, measured from that line's start.
-        let accent = self.palette.notice_label();
+        let accent = self.palette.card_accent();
         let mut at = 0usize;
         text.split('\n')
             .map(|line| {
@@ -15132,17 +15131,16 @@ impl Shell {
         match event {
             markdown::Event::Text(text) => self.write_prose(&text),
             markdown::Event::CodeBlock(block) => {
-                let theme = markdown::theme::builtin(self.palette.mode == Mode::Light);
-                let rows = blocks::code_block_row_bytes(&block, cols, &theme);
-                self.write_structure(&rows, DocumentRow::Code);
+                let rows = blocks::code_block_row_bytes(&block, cols, &theme::answer());
+                self.write_structure(&rows);
             }
             markdown::Event::Table(table) => {
                 let rows = blocks::table_row_bytes(&table, cols);
-                self.write_structure(&rows, DocumentRow::Table);
+                self.write_structure(&rows);
             }
             markdown::Event::ThematicRule => {
-                let rule = blocks::render_thematic_rule(cols);
-                self.write_structure(&rule, DocumentRow::Plain);
+                let rule = blocks::render_thematic_rule(cols, theme::Slot::Rule.tag());
+                self.write_structure(&rule);
             }
         }
     }
@@ -15195,25 +15193,13 @@ impl Shell {
 
     /// A code panel, a table or a rule: rows already laid out at the screen's
     /// width, gutter included, and a blank row under them.
-    ///
-    /// The rows are recorded as `kind` ([`Transcript::queue_kind`]) and the
-    /// blank row under them as plain, in [`Self::write_block`]'s order: a code
-    /// panel's rows are the highlighter's greys, which a theme report repaints
-    /// by their own rule ([`DocumentRow::Code`]), and a table's are left as
-    /// they were drawn ([`DocumentRow::Table`]).
-    fn write_structure(&mut self, rows: &str, kind: DocumentRow) {
+    fn write_structure(&mut self, rows: &str) {
         self.close_prose();
         self.end_open_line();
         self.anchor_answer();
-        if kind != DocumentRow::Plain && self.transcript.queue_kind(kind) {
-            self.owed();
-        }
         for row in rows.trim_end_matches('\n').split('\n') {
             self.write_transcript_as(row, Role::Plain);
             self.end_transcript_line();
-        }
-        if kind != DocumentRow::Plain && self.transcript.queue_kind(DocumentRow::Plain) {
-            self.owed();
         }
         self.end_transcript_line();
     }
@@ -18496,6 +18482,7 @@ mod tests {
     use super::super::paste::MAX_PASTE_BYTES;
     use super::*;
     use crate::provider::model::REFRESH_INTERVAL;
+    use crate::tui::theme::Drawn as _;
 
     use std::collections::BTreeMap;
     use std::sync::atomic::Ordering;
@@ -18878,9 +18865,11 @@ mod tests {
             .replace(&notice::Tone::Cancelled.mark(PALETTE), "")
             .replace(PALETTE.hint(), "")
             .replace(PALETTE.notice(), "")
-            .replace(PALETTE.notice_label(), "")
+            .replace(PALETTE.danger(), "")
             .replace(PALETTE.notice_heading(), "")
             .replace(PALETTE.dim(), "")
+            .replace(PALETTE.warning(), "")
+            .replace(PALETTE.answer(), "")
             .replace(PALETTE.reset(), "")
     }
 
@@ -23413,7 +23402,10 @@ mod tests {
         // rather than of the row's first cell, which is a bare blank while the
         // marker is dark.
         assert!(
-            rows[0].contains("\u{1b}[38;5;252m Working (2s)"),
+            rows[0]
+                .clone()
+                .drawn()
+                .contains("\u{1b}[38;5;252m Working (2s)"),
             "the activity row is not painted in the dark palette's literal \
              foreground: {rows:?}"
         );
@@ -23443,7 +23435,7 @@ mod tests {
         let started = turn_running(&mut shell, b"ask something\r");
         shell.settle_band(started + Duration::from_secs(2));
 
-        let rows = shell.band_rows();
+        let rows = shell.band_rows().drawn();
         assert!(
             rows[0].contains("Working") && rows[0].contains("(2s)"),
             "{rows:?}"
@@ -28844,7 +28836,7 @@ mod tests {
             .flat_map(|append| append.rows)
             .collect();
         assert_eq!(
-            rows,
+            rows.drawn(),
             vec![
                 "\u{1b}[38;5;252m\u{25aa}\u{1b}[0m \u{1b}[38;5;255mCancelled\u{1b}[0m \u{b7} What can xfx do differently?"
                     .to_string(),
@@ -28857,7 +28849,7 @@ mod tests {
             mode: super::super::theme::Mode::Light,
         };
         assert_eq!(
-            cancelled_line(light, true),
+            theme::under(Mode::Light, cancelled_line)(light, true).drawn(),
             "\u{1b}[38;5;238m\u{25aa}\u{1b}[0m \u{1b}[38;5;235mCancelled\u{1b}[0m \u{b7} What can xfx do differently?"
         );
     }
@@ -29302,7 +29294,12 @@ mod tests {
         };
         let mut shell = shell_with(24, 80, light, false);
         shell.escape_armed = true;
-        let row = shell.band_rows().last().cloned().expect("a hint row");
+        let row = shell
+            .band_rows()
+            .last()
+            .cloned()
+            .expect("a hint row")
+            .drawn();
         let closed = |row: &str, cue: &str| {
             let at = row.find(cue).expect("the cue");
             let before = &row[..at];
@@ -29319,7 +29316,12 @@ mod tests {
 
         shell.escape_armed = false;
         shell.interrupt_armed = true;
-        let row = shell.band_rows().last().cloned().expect("a hint row");
+        let row = shell
+            .band_rows()
+            .last()
+            .cloned()
+            .expect("a hint row")
+            .drawn();
         assert!(closed(&row, "esc again to interrupt"), "{row:?}");
     }
 
@@ -29619,7 +29621,7 @@ mod tests {
                     .as_str()
                 )
             );
-            assert_eq!(PALETTE.warning(), "\u{1b}[38;5;252m");
+            assert_eq!(theme::drawn(PALETTE.warning()), "\u{1b}[38;5;252m");
             shell.settle_band(now + Duration::from_secs(1));
             assert_eq!(
                 uncoloured(shell.activity_row.as_deref().expect("the row")),
@@ -30582,6 +30584,7 @@ mod tests {
                         0,
                         80,
                         super::super::activity::Colours {
+                            mark: PALETTE.accent(),
                             label: "",
                             dim: "",
                             reset: ""
@@ -33990,7 +33993,7 @@ mod tests {
             "worth knowing",
         )));
         assert_eq!(
-            shell.take_pending()[0].rows,
+            shell.take_pending()[0].rows.clone().drawn(),
             vec![format!(
                 "\u{1b}[38;5;255m\u{1b}[1mi {RESET}\u{1b}[38;5;255mtip:{RESET}\
                  \u{1b}[38;5;250m worth knowing{RESET}"
@@ -34201,7 +34204,7 @@ mod tests {
             mode: super::super::theme::Mode::Light,
         };
         assert_eq!(
-            resume_handoff("abc", true, light),
+            theme::under(Mode::Light, resume_handoff)("abc", true, light),
             "\u{1b}[38;5;247mResume this session with:\nxfx --bash-only --resume abc\u{1b}[0m\n"
         );
     }
@@ -35154,9 +35157,9 @@ mod tests {
         for (from, to) in live.owes_reword() {
             let row = live_rows
                 .iter_mut()
-                .find(|row| row.as_str() == from.drawn(Mode::Dark))
+                .find(|row| row.as_str() == from.drawn())
                 .expect("a row of the group");
-            *row = to.drawn(Mode::Dark).to_string();
+            *row = to.drawn().to_string();
         }
 
         // Replayed: the same turn as the log keeps it.
@@ -51351,16 +51354,16 @@ mod tests {
         let _ = shell.render.begin();
         shell.route_bytes(WENT_LIGHT);
 
-        let rows = shell.band_rows();
+        let rows = shell.band_rows().drawn();
         assert!(
-            rows[0].starts_with(LIGHT.hint()) && rows[0] != composer_row(""),
+            rows[0].starts_with("\u{1b}[38;5;235m"),
             "the composer's rail was not repainted in the light palette: {:?}",
             rows[0]
         );
         assert!(
             rows.last()
                 .expect("a hint row")
-                .starts_with(LIGHT.statusline()),
+                .starts_with("\u{1b}[38;5;241m"),
             "the hint row was not repainted in the light palette: {rows:?}"
         );
         assert!(
@@ -51372,7 +51375,7 @@ mod tests {
         let _ = shell.render.begin();
         shell.route_bytes(WENT_DARK);
         assert!(
-            shell.band_rows()[0].starts_with(PALETTE.hint()),
+            shell.band_rows().drawn()[0].starts_with("\u{1b}[38;5;255m"),
             "the band did not come back to the dark palette"
         );
         assert!(shell.render.begin().is_some(), "the way back owed no frame");
@@ -51602,7 +51605,8 @@ mod tests {
             .take_pending()
             .into_iter()
             .flat_map(|append| append.rows)
-            .collect()
+            .collect::<Vec<_>>()
+            .drawn()
     }
 
     #[test]
@@ -51709,7 +51713,7 @@ mod tests {
         let full = format!("  MARKER-A {}", words[..15].join(" "));
         assert_eq!(full.len(), 120, "the fixture's first row is not a full one");
         assert_eq!(
-            rows,
+            rows.drawn(),
             vec![
                 "  Opening line of the answer.".to_string(),
                 String::new(),
@@ -54831,7 +54835,7 @@ mod tests {
         assert_eq!(colourless(row), "\u{2717} credits: HTTP 404: not found");
         // The glyph and topic in the outcome label's grey, the body in the
         // notice grey (`\e[38;5;252m✗ credits:\e[38;5;250m HTTP 404…`).
-        assert!(row.starts_with(PALETTE.notice_label()), "{row:?}");
+        assert!(row.starts_with(PALETTE.danger()), "{row:?}");
         assert!(
             row.contains(&format!("{} HTTP 404: not found", PALETTE.notice())),
             "{row:?}"
@@ -57852,7 +57856,7 @@ mod tests {
         assert!(
             card.contains(&format!(
                 "{BOLD}{}demo{RESET}{BOLD} run it",
-                PALETTE.notice_label()
+                PALETTE.danger()
             )),
             "{card:?}"
         );
@@ -62044,32 +62048,33 @@ mod tests {
         for (mut fixture, dark, light) in [
             (
                 stopped,
-                cancelled_line(PALETTE, true),
-                cancelled_line(LIGHT, true),
+                cancelled_line(PALETTE, true).drawn(),
+                theme::under(Mode::Light, cancelled_line)(LIGHT, true).drawn(),
             ),
             (
                 asked,
-                super::super::question::cancelled_row(&PALETTE),
-                super::super::question::cancelled_row(&LIGHT),
+                theme::under(Mode::Dark, super::super::question::cancelled_row)(&PALETTE).drawn(),
+                theme::under(Mode::Light, super::super::question::cancelled_row)(&LIGHT).drawn(),
             ),
         ] {
+            theme::under(Mode::Dark, ());
             fixture.route_bytes(b"\x0f");
             assert!(
-                fixture.screen_rows().contains(&dark),
+                fixture.screen_rows().drawn().contains(&dark),
                 "{:#?}",
                 fixture.screen_rows()
             );
             fixture.route_bytes(b"\x0f");
             fixture.route_bytes(WENT_LIGHT);
             fixture.route_bytes(b"\x0f");
-            let full = fixture.screen_rows();
+            let full = fixture.screen_rows().drawn();
             assert!(full.contains(&light), "{light:?} in {full:#?}");
             assert!(!full.contains(&dark), "{full:#?}");
             // And back: the rows as they were drawn, byte for byte.
             fixture.route_bytes(b"\x0f");
             fixture.route_bytes(WENT_DARK);
             fixture.route_bytes(b"\x0f");
-            let full = fixture.screen_rows();
+            let full = fixture.screen_rows().drawn();
             assert!(full.contains(&dark), "{dark:?} in {full:#?}");
         }
     }
@@ -62226,7 +62231,7 @@ mod tests {
         live.route_bytes(WENT_LIGHT);
         live.route_bytes(b"\x0f");
         let light = live.screen_rows();
-        assert_ne!(light, dark, "the palette is in the rows");
+        assert_eq!(light, dark, "a row names its colours and holds none");
         assert_eq!(timeless(&light), fresh_ctrl_o(120, LIGHT), "light, 120");
 
         // A resize while Ctrl-O is open: the heading wraps at 40 columns.
@@ -62294,27 +62299,28 @@ mod tests {
             shell
         };
         let mut live = session(PALETTE);
-        let dark = live.screen_rows();
-        assert!(dark.contains(&cancelled_line(PALETTE, true)), "{dark:#?}");
+        let dark = live.screen_rows().drawn();
+        let stopped = cancelled_line(PALETTE, true);
+        assert!(dark.contains(&stopped.clone().drawn()), "{dark:#?}");
         let label = format!("\u{2500} {WIDER_LABEL_NAMED} \u{2500}");
         assert!(
             dark.iter().any(|row| colourless(row).contains(&label)),
             "{dark:#?}"
         );
         live.route_bytes(WENT_LIGHT);
-        let light = live.screen_rows();
-        assert!(light.contains(&cancelled_line(LIGHT, true)), "{light:#?}");
+        let light = live.screen_rows().drawn();
+        assert!(light.contains(&stopped.clone().drawn()), "{light:#?}");
         assert!(
-            !light.contains(&cancelled_line(PALETTE, true)),
+            !light.contains(&theme::under(Mode::Dark, stopped).drawn()),
             "{light:#?}"
         );
         assert_eq!(
             timeless(&light),
-            timeless(&session(LIGHT).screen_rows()),
+            timeless(&session(LIGHT).screen_rows().drawn()),
             "the open screen after the report"
         );
         live.route_bytes(WENT_DARK);
-        assert_eq!(live.screen_rows(), dark, "the report back");
+        assert_eq!(live.screen_rows().drawn(), dark, "the report back");
     }
 
     /// ARGROW-CACHE: a turn still running whose calls carry arguments Ctrl-O
@@ -62633,7 +62639,7 @@ mod tests {
         // A theme report while it is open, and back.
         live.route_bytes(WENT_LIGHT);
         let light = shown_and_whole(&live);
-        assert_ne!(light, joined, "the palette is in the rows");
+        assert_eq!(light, joined, "a row names its colours and holds none");
         assert_eq!(light, fresh_arguments(120, LIGHT, &traced, true), "light");
         live.route_bytes(WENT_DARK);
         assert_eq!(

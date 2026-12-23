@@ -412,6 +412,7 @@ fn clipped(text: &str, budget: usize) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::theme::Drawn as _;
 
     use super::super::theme::Mode;
 
@@ -481,7 +482,7 @@ mod tests {
         // more, and how many follow.
         let args = open("/mcp ");
         assert_eq!(
-            plain(args.rows(120, 7, 6, PALETTE)),
+            plain(args.rows(120, 7, 6, PALETTE).drawn()),
             [
                 "       list    configured servers",
                 "       show    connect to a server and list its tools",
@@ -492,11 +493,11 @@ mod tests {
             ]
         );
         assert_eq!(
-            args.rows(120, 7, 6, PALETTE)[0],
+            args.rows(120, 7, 6, PALETTE).drawn()[0],
             format!("       {MARKED}list{RESET}    {DIM}configured servers{RESET}")
         );
         assert_eq!(
-            args.rows(120, 7, 6, PALETTE)[1],
+            args.rows(120, 7, 6, PALETTE).drawn()[1],
             format!(
                 "       {DIM}show{RESET}    {DIM}connect to a server and list its tools{RESET}"
             )
@@ -504,7 +505,7 @@ mod tests {
         // `-complete-show`: a server's lines once the verb has its space,
         // padded blank to the height.
         assert_eq!(
-            plain(open("/mcp show ").rows(120, 7, 6, PALETTE)),
+            plain(open("/mcp show ").rows(120, 7, 6, PALETTE).drawn()),
             [
                 "       show fixture  ready, 1 tool",
                 "       show remote   connecting",
@@ -539,26 +540,29 @@ mod tests {
         let mut args = open("/mcp ");
         assert!(args.step_by(-1, 6));
         assert_eq!(args.chosen(), Some("/mcp reject"));
-        let rows = plain(args.rows(120, 7, 6, PALETTE));
+        let rows = plain(args.rows(120, 7, 6, PALETTE).drawn());
         assert_eq!(rows[4], "       reject   reject a project server");
         assert_eq!(rows[0], "       remove   remove a server and its login");
         assert_eq!(rows[5], "", "nothing follows the last");
         // Up again, inside the rows in view: the window stays.
         assert!(args.step_by(-1, 6));
-        assert_eq!(plain(args.rows(120, 7, 6, PALETTE)), rows);
+        assert_eq!(plain(args.rows(120, 7, 6, PALETTE).drawn()), rows);
         assert!(args.step_by(2, 6));
         assert_eq!(args.chosen(), Some("/mcp list"));
         // A list that fits, and one row, have none.
         assert_eq!(
-            plain(args.rows(120, 7, 8, PALETTE))[7].trim(),
+            plain(args.rows(120, 7, 8, PALETTE).drawn())[7].trim(),
             "reject   reject a project server"
         );
         assert_eq!(
-            plain(args.rows(120, 7, 1, PALETTE)),
+            plain(args.rows(120, 7, 1, PALETTE).drawn()),
             ["       list  configured servers"]
         );
         // And it is cut to the cells there are.
-        assert_eq!(plain(args.rows(10, 7, 3, PALETTE))[2], "       \u{2193} 6");
+        assert_eq!(
+            plain(args.rows(10, 7, 3, PALETTE).drawn())[2],
+            "       \u{2193} 6"
+        );
     }
 
     #[test]
@@ -574,7 +578,7 @@ mod tests {
         assert!(args.refresh(entries, now));
         assert_eq!(args.chosen(), Some("/mcp show remote"));
         assert_eq!(
-            plain(args.rows(120, 7, 6, PALETTE))[1],
+            plain(args.rows(120, 7, 6, PALETTE).drawn())[1],
             "       show remote   retrying"
         );
     }
@@ -612,7 +616,7 @@ mod tests {
     #[test]
     fn a_narrow_screen_cuts_the_description_first() {
         let args = open("/mcp show ");
-        let rows = plain(args.rows(30, 7, 3, PALETTE));
+        let rows = plain(args.rows(30, 7, 3, PALETTE).drawn());
         assert_eq!(rows[0], "       show fixture  ready, 1 ");
         assert!(rows.iter().all(|row| cells(row) <= 30), "{rows:?}");
         assert_eq!(McpArgs::height(40, 0), 6);

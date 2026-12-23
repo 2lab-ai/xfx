@@ -2280,8 +2280,7 @@ fn commit_primary(
                     shell.render.request(Reason::Transcript);
                     recover_tear(emit, failures, now, "recolour", || {
                         write_cleanup(out)?;
-                        let palette = shell.palette();
-                        let replayed = band.retint_document(out, &palette, &shell.geometry)?;
+                        let replayed = band.retint_document(out, &shell.geometry)?;
                         if matches!(replayed, Retint::Settled(_)) {
                             shell.retint_paid();
                         }
@@ -2397,7 +2396,7 @@ fn commit_recolour(
     if !shell.owes_retint() {
         return Ok(true);
     }
-    match band.retint_document(out, &shell.palette(), &shell.geometry) {
+    match band.retint_document(out, &shell.geometry) {
         // Settled: the cells were repainted, or the screen already held
         // them, or this session owns no document row on it.
         Ok(Retint::Settled(_)) => shell.retint_paid(),
@@ -2536,8 +2535,7 @@ fn commit_document(
     // above: settled is paid, deferred stands and the tick goes on, refused is
     // still owed.
     if shell.owes_collapse() {
-        let mode = shell.palette().mode;
-        match band.collapse_groups(out, &shell.geometry, mode, shell.open_document_rows()) {
+        match band.collapse_groups(out, &shell.geometry, shell.open_document_rows()) {
             Ok(Collapse::Settled(rows)) => shell.document_collapsed(rows),
             Ok(Collapse::Deferred) => {}
             Err(emit) => {
@@ -2633,8 +2631,7 @@ fn commit_document(
     // appends, which may be what puts it on the screen; under the rules of the
     // collapse above.
     if !shell.owes_reword().is_empty() {
-        let mode = shell.palette().mode;
-        match band.reword_rows(out, shell.owes_reword(), mode, &geometry) {
+        match band.reword_rows(out, shell.owes_reword(), &geometry) {
             Ok(true) => shell.reworded(),
             Ok(false) => {}
             Err(emit) => {
@@ -3009,6 +3006,7 @@ impl FrameFailures {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::theme::Drawn as _;
 
     /// When the runtime would say the catalog is next owed a read: `after`
     /// from now on the catalog's clock.
@@ -4578,7 +4576,7 @@ mod tests {
             vectors[0].starts_with(OPENS) && vectors[0].ends_with("\u{1b}[?2026l"),
             "the handoff is an update of its own that leaves the caret hidden: {vectors:?}"
         );
-        let welcome = super::super::shell::welcome_line(shell.palette());
+        let welcome = super::super::shell::welcome_line(shell.palette()).drawn();
         one_update(&vectors[1], &welcome, shell.geometry.band_top());
     }
 
@@ -5188,7 +5186,7 @@ mod tests {
         );
         // The change itself is in the status line.
         assert!(landed.contains("\u{1b}[38;5;245mfast: on"), "{landed:?}");
-        let welcome = super::super::shell::welcome_line(shell.palette());
+        let welcome = super::super::shell::welcome_line(shell.palette()).drawn();
         assert!(!landed.contains(&welcome), "{landed:?}");
         assert!(shell.owes_handoff());
         let carried = shell.document_rows();
@@ -5232,7 +5230,7 @@ mod tests {
         );
         assert!(text.starts_with(&handoff), "{text:?}");
         let rest = &text[handoff.len()..];
-        let welcome = super::super::shell::welcome_line(shell.palette());
+        let welcome = super::super::shell::welcome_line(shell.palette()).drawn();
         let welcome_at = rest
             .find(&format!("\u{1b}[1;1H{welcome}"))
             .unwrap_or_else(|| panic!("the welcome line is not on row 1: {rest:?}"));
@@ -7446,27 +7444,18 @@ mod tests {
     }
 
     /// Dark to light: what [`stopped_and_notice`] reads once a block queued
-    /// dark has landed light -- fx's token table for the stopped line (dark
-    /// 245 is light 247), the notice's and the rail's own greys.
-    const STOPPED_LIGHT: [u8; 7] = [241, 238, 235, 247, 238, 241, 235];
-    /// Light to dark: the stopped line drawn light keeps its name's 245, which
-    /// is in no pair of upstream's table.
+    /// dark has landed light. What the stopped line names is 245 on either
+    /// screen (`tool_stdout_style`, `theme.zig:144,189@v0.0.21`).
+    const STOPPED_LIGHT: [u8; 7] = [241, 238, 235, 245, 238, 241, 235];
+    /// And light to dark.
     const STOPPED_DARK: [u8; 7] = [245, 252, 255, 245, 252, 250, 255];
 
     #[test]
     fn a_stopped_call_and_a_notice_queued_before_a_report_land_in_the_palette_the_report_set() {
-        // The rows of a group's block that are not drawn again -- the stopped
-        // call's own line and the lines written under the open group -- are
-        // painted when they are queued. fx rewrites those entries' bytes
-        // through its token table at the switch (`retintEntriesForTheme`,
-        // `app_render_runtime.zig:499`, `store.zig:3743-3750@481104fd`) before
-        // it asks for the build (`:511`), so whatever it draws after a switch
-        // is in the new theme. Here the recolour a report owes is paid before
-        // the tick's appends (`commit_document`): a block queued before the
-        // report and landing after it must be recoloured too, by the same
-        // rules -- the token table's pairs for the stopped line (dark 245 is
-        // 247 on light, not the 245 a fresh light drawing gives) and the
-        // notice's own greys.
+        // The recolour a report owes is paid before the tick's appends
+        // (`commit_document`), so a block queued before the report and landing
+        // after it is never on the screen to be recoloured: it lands in the
+        // new theme because its rows name slots.
         //
         // Dark to light.
         let mut shell = shell();
@@ -7876,14 +7865,10 @@ mod tests {
     }
 
     #[test]
-    fn a_tables_cells_keep_the_colours_they_were_drawn_in_across_a_report() {
-        // fx v0.0.16 leaves a table out of a theme switch's rewrite
-        // (`store.zig:3758`) and draws it again from cells styled when it was
-        // added (`renderTableForTranscript` takes no theme,
-        // `transcript_blocks.zig:980-984`; the cells are rendered at parse
-        // time, `block_render.zig:458`). So a table's inline code keeps the
-        // shade it was drawn in, while the prose beside it follows the switch
-        // (`p5-inline-code-table`).
+    fn a_tables_cells_follow_a_report_as_the_prose_beside_it_does() {
+        // fx v0.0.21 rewrites a table's cells on a switch
+        // (`retintEntriesForTheme`, `store.zig:4675-4684`), where v0.0.16 left
+        // them in the shade they were drawn in (`p5-inline-code-table`).
         let mut shell = shell();
         let mut band = Band::new();
         let mut failures = FrameFailures::default();
@@ -7903,13 +7888,10 @@ mod tests {
         shell.route_bytes(WENT_LIGHT);
         let written = tick(&mut shell, &mut band, &mut out, &mut failures, now);
         assert_eq!(fg_of(&written, "zig build"), Some(235), "{written:?}");
-        assert!(
-            !written.contains("zig test"),
-            "the table's inline code was recoloured, which upstream's is not: {written:?}"
-        );
+        assert_eq!(fg_of(&written, "zig test"), Some(235), "{written:?}");
         assert_eq!(fg_of(&written, "0s ("), Some(247), "{written:?}");
 
-        // And a table drawn light keeps its light shade on a dark screen.
+        // And a table drawn light goes dark with the screen.
         shell.route_bytes(b"again\r");
         shell.start_turn();
         shell.apply(UiEvent::Delta(
@@ -7921,10 +7903,7 @@ mod tests {
         assert_eq!(fg_of(&landed, "zig fmt"), Some(235), "{landed:?}");
         shell.route_bytes(WENT_DARK);
         let back = tick(&mut shell, &mut band, &mut out, &mut failures, now);
-        assert!(
-            !back.contains("zig fmt") && !back.contains("zig test"),
-            "a table's cells were recoloured on the way back: {back:?}"
-        );
+        assert_eq!(fg_of(&back, "zig fmt"), Some(255), "{back:?}");
     }
 
     #[test]
@@ -8210,10 +8189,10 @@ mod tests {
         // screen is repainted -- the report's recolour was dropped with it
         // (`Shell::external_damage`). The block's own rows are written in the
         // palette in force regardless. Both ways: the mark of the stopped
-        // group's line, the file it names and the notice's body as a report
-        // leaves them in that palette.
+        // group's line, the file it names -- one grey in both -- and the
+        // notice's body.
         for (light_first, report, wanted) in [
-            (false, WENT_LIGHT, [238, 247, 241]),
+            (false, WENT_LIGHT, [238, 245, 241]),
             (true, WENT_DARK, [252, 245, 250]),
         ] {
             let mut shell = shell();
@@ -20058,7 +20037,7 @@ mod tests {
                 text.push_str(rest);
                 let at = text.find("items/f-")?;
                 let path = text.get(at..at + PATH)?.to_string();
-                Some((path, row.contains("\u{1b}[48;5;239m")))
+                Some((path, row.contains(shell.palette().selected().as_str())))
             })
             .collect()
     }

@@ -1,12 +1,12 @@
 //! The slice of upstream's theme table the markdown presenter reads.
 //!
 //! Upstream keeps one process-wide active theme (`theme.zig:167-175`) that
-//! core producers read through `current()`. Only five of its slots reach this
-//! module -- the inline code and completed-task colours, the link colour, the
-//! light flag, and the syntax palette -- so only those are ported here, with
-//! the builtin values byte-for-byte (`theme.zig:74-158`). Nothing in this
-//! module holds a global: the caller owns a [`Theme`] and hands it to
-//! [`super::Styles`] or to [`super::code_highlight::highlight`].
+//! core producers read through `current()`. Only the slots an answer is drawn
+//! in reach this module, with the builtin values byte-for-byte
+//! (`theme.zig:74-158`). Nothing in this module holds a global: the caller
+//! owns a [`Theme`] and hands it to [`super::Styles`] or to
+//! [`super::code_highlight::highlight`]. The TUI hands it one whose slots are
+//! names rather than colours (`crate::tui`'s `theme::answer`).
 
 use std::borrow::Cow;
 
@@ -26,6 +26,15 @@ pub struct SyntaxPalette {
     pub variable_style: Cow<'static, str>,
     /// `&&`, `|`, redirects, glob stars.
     pub operator_style: Cow<'static, str>,
+    /// `true`, `null`, `None` and the like (`theme.zig:43-46@v0.0.21`).
+    pub constant_style: Cow<'static, str>,
+    /// A PascalCase name in code; empty leaves it plain, as do the two below
+    /// (`theme.zig:47-55@v0.0.21`).
+    pub type_style: Cow<'static, str>,
+    /// Brackets, commas, semicolons, dots and colons in code.
+    pub punctuation_style: Cow<'static, str>,
+    /// A name called in code, `name(`.
+    pub call_style: Cow<'static, str>,
 }
 
 /// The theme slots this module reads (a subset of `theme.zig:35-71`).
@@ -36,6 +45,17 @@ pub struct Theme {
     pub inline_code_open: Cow<'static, str>,
     pub task_completed_open: Cow<'static, str>,
     pub link_style: Cow<'static, str>,
+    /// The colour a heading, a quote's rail, a list marker and a rule take
+    /// over their attributes. Empty keeps the attributes alone, as fx's own
+    /// theme does (`theme.zig:89-93@v0.0.21`).
+    pub heading_open: Cow<'static, str>,
+    pub quote_open: Cow<'static, str>,
+    pub list_marker_open: Cow<'static, str>,
+    pub rule_open: Cow<'static, str>,
+    /// The `+` and `-` lines of a diff in a code block: empty until a theme is
+    /// picked (`render.zig:93-105`).
+    pub added_marker_open: Cow<'static, str>,
+    pub removed_marker_open: Cow<'static, str>,
     pub syntax: SyntaxPalette,
 }
 
@@ -49,6 +69,12 @@ pub const FX_DARK: Theme = Theme {
     inline_code_open: Cow::Borrowed("\x1b[38;5;255m"),
     task_completed_open: Cow::Borrowed("\x1b[38;5;252m"),
     link_style: Cow::Borrowed("\x1b[38;5;75m"),
+    heading_open: Cow::Borrowed(""),
+    quote_open: Cow::Borrowed(""),
+    list_marker_open: Cow::Borrowed(""),
+    rule_open: Cow::Borrowed(""),
+    added_marker_open: Cow::Borrowed(""),
+    removed_marker_open: Cow::Borrowed(""),
     syntax: SyntaxPalette {
         enabled: true,
         keyword_style: Cow::Borrowed("\x1b[38;5;252m"),
@@ -58,6 +84,10 @@ pub const FX_DARK: Theme = Theme {
         function_style: Cow::Borrowed("\x1b[38;5;252m"),
         variable_style: Cow::Borrowed("\x1b[38;5;252m"),
         operator_style: Cow::Borrowed("\x1b[38;5;252m"),
+        constant_style: Cow::Borrowed("\x1b[38;5;250m"),
+        type_style: Cow::Borrowed(""),
+        punctuation_style: Cow::Borrowed(""),
+        call_style: Cow::Borrowed(""),
     },
 };
 
@@ -69,6 +99,12 @@ pub const FX_LIGHT: Theme = Theme {
     inline_code_open: Cow::Borrowed("\x1b[38;5;235m"),
     task_completed_open: Cow::Borrowed("\x1b[38;5;238m"),
     link_style: Cow::Borrowed("\x1b[38;5;25m"),
+    heading_open: Cow::Borrowed(""),
+    quote_open: Cow::Borrowed(""),
+    list_marker_open: Cow::Borrowed(""),
+    rule_open: Cow::Borrowed(""),
+    added_marker_open: Cow::Borrowed(""),
+    removed_marker_open: Cow::Borrowed(""),
     syntax: SyntaxPalette {
         enabled: true,
         keyword_style: Cow::Borrowed("\x1b[38;5;238m"),
@@ -78,6 +114,10 @@ pub const FX_LIGHT: Theme = Theme {
         function_style: Cow::Borrowed("\x1b[38;5;238m"),
         variable_style: Cow::Borrowed("\x1b[38;5;238m"),
         operator_style: Cow::Borrowed("\x1b[38;5;238m"),
+        constant_style: Cow::Borrowed("\x1b[38;5;241m"),
+        type_style: Cow::Borrowed(""),
+        punctuation_style: Cow::Borrowed(""),
+        call_style: Cow::Borrowed(""),
     },
 };
 
@@ -113,14 +153,15 @@ pub fn sgr_has_param(open: &str, param: &str) -> bool {
                     return true;
                 }
                 // Colour introducer: 5;n consumes one parameter, 2;r;g;b
-                // three. Skipping keeps RGB triples from reading as
-                // bold/italic.
+                // three, and so does the 9;n a slot's name is written as
+                // (`crate::tui`'s `theme::Slot`). Skipping keeps them from
+                // reading as bold/italic.
                 let Some(mode) = parts.next() else {
                     break;
                 };
                 if mode == "2" {
                     skip = 3;
-                } else if mode == "5" {
+                } else if mode == "5" || mode == "9" {
                     skip = 1;
                 }
                 continue;
