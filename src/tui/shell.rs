@@ -31143,6 +31143,10 @@ mod tests {
         shell.route_bytes(b"\t\r");
         assert_eq!(shell.editor.text(), "/copy code_same_2");
         // The rows say so on their own, and an edit reads the replies again.
+        // As fx v0.0.21 shows them for these replies: `code_same_` is in two of
+        // the names as typed, and `code_same` in all three.
+        shell.route_bytes(b"\x7f");
+        assert_eq!(copy_rows(&shell), ["code_same_2", "code_same_3"]);
         shell.route_bytes(b"\x7f");
         assert_eq!(
             copy_rows(&shell),
@@ -31214,7 +31218,13 @@ mod tests {
         down(&mut shell, 6);
         assert_eq!(copy_rows(&shell)[0], "heading_part_0");
         assert_eq!(copy_rows(&shell)[5], "heading_part_5");
+        // A page past either end goes to the other one, as in fx v0.0.21 on a
+        // screen of this size, and so does a step.
         shell.route_bytes(b"\x1b[6~");
+        assert_eq!(copy_rows(&shell)[0], "all");
+        assert_eq!(copy_rows(&shell)[5], "heading_part_4");
+        shell.route_bytes(b"\x1b[A");
+        assert_eq!(copy_rows(&shell)[0], "heading_part_3");
         assert_eq!(copy_rows(&shell)[5], "heading_part_8");
         down(&mut shell, 1);
         assert_eq!(copy_rows(&shell)[0], "all");

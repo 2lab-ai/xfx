@@ -71,6 +71,12 @@ A reply that lands while a name is on the line (`copy-list`, `changed`, the same
 auto · model-a
 ```
 
+Two unit tests of the list expected something else at first, and had not been run when they were committed. fx was asked
+with the same replies and keys at 24x80: nine headings with six steps down, a page, a page, a step up and a step down, and
+three replies with a block of one name, `/copy code_same_2` and two erased letters. The rows were the same in both at all
+nine steps, so the expectations were corrected and not the list: a page past an end goes to the other end, and
+`code_same_` leaves out `code_same`.
+
 ## The names and the bytes
 
 fx's own module, `src/core/app/copy_targets.zig` at `1790ba8e6`, was built with Zig 0.17.1 and given the same replies as
