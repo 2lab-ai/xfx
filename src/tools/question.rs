@@ -7,6 +7,8 @@ use std::fmt::Write as _;
 
 use serde_json::{Map, Value};
 
+use crate::markdown::display_width::visible_width;
+
 use super::spec::{
     Activity, ArraySpec, InputSchema, Outcome, PermissionKind, Presentation, Property,
     PropertyKind, ToolContext, ToolInput, ToolResult, ToolSpec,
@@ -31,14 +33,14 @@ pub const MAX_OPTIONS: usize = 6;
 /// xfx-local size bounds, measured **after** encoding. Upstream leaves these
 /// open; xfx refuses rather than truncates, because the canonical question and
 /// answer are what the model reads back and a silent clip changes their meaning.
-pub const MAX_QUESTION_ENCODED_BYTES: usize = 512;
+pub const MAX_QUESTION_ENCODED_BYTES: usize = 2048;
 pub const MAX_LABEL_ENCODED_BYTES: usize = 128;
-pub const MAX_DESCRIPTION_ENCODED_BYTES: usize = 256;
+pub const MAX_DESCRIPTION_ENCODED_BYTES: usize = 1024;
 pub const MAX_FREEFORM_ENCODED_BYTES: usize = 4096;
 /// The largest document `encode_answers` can produce under those bounds, proved
 /// against `ToolLimits::default().max_output_bytes` by a test, so the registry's
 /// backstop clip (`src/tools/mod.rs:346`) can never make a result invalid JSON.
-pub const MAX_ENCODED_RESULT_BYTES: usize = 184_881;
+pub const MAX_ENCODED_RESULT_BYTES: usize = 246_321;
 
 /// Non-printing codepoints, exactly upstream's set (`text_utils.zig:593-599`).
 fn is_non_printing(character: char) -> bool {
@@ -171,9 +173,58 @@ fn bad(detail: &str) -> String {
     format!("(ask_user_question: {detail})")
 }
 
-/// Encoded, then bounded with a refusal. Never truncated.
-pub(crate) fn bounded(raw: &str, cap: usize, what: &str) -> Result<String, String> {
-    let encoded = terminal_safe(raw).into_owned();
+/// The columns between two stops of a tab in Markdown.
+const TAB_STOP: usize = 4;
+
+/// Markdown of a question's, ready to be laid out: every line ending is a line
+/// feed, a tab the blanks to its stop, and every other control is spelled as
+/// [`terminal_safe`] spells it (`dupeQuestionMarkdown`,
+/// `ask_user_question.zig@v0.0.21`). Its own answer when it is asked twice.
+pub(crate) fn markdown_safe(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for (at, line) in raw.replace("\r\n", "\n").split(['\n', '\r']).enumerate() {
+        if at > 0 {
+            out.push('\n');
+        }
+        let mut column = 0;
+        for (at, piece) in line.split('\t').enumerate() {
+            if at > 0 {
+                let blanks = TAB_STOP - column % TAB_STOP;
+                out.push_str(&" ".repeat(blanks));
+                column += blanks;
+            }
+            let safe = terminal_safe(piece);
+            column += visible_width(safe.as_bytes());
+            out.push_str(&safe);
+        }
+    }
+    out
+}
+
+/// A description: [`markdown_safe`] without its blank lines, so that a choice's
+/// rows stay together.
+fn description_safe(raw: &str) -> String {
+    let lines = markdown_safe(raw);
+    let kept: Vec<&str> = lines
+        .split('\n')
+        .map(str::trim_end)
+        .filter(|line| !line.is_empty())
+        .collect();
+    kept.join("\n")
+}
+
+/// A label: one line, because it names a choice and comes back as the answer.
+/// One that has something to spell has its blanks made one space each.
+fn label_safe(raw: &str) -> String {
+    if let Cow::Borrowed(plain) = terminal_safe(raw) {
+        return plain.to_string();
+    }
+    let words: Vec<&str> = raw.split_ascii_whitespace().collect();
+    terminal_safe(&words.join(" ")).into_owned()
+}
+
+/// `encoded`, bounded with a refusal. Never truncated.
+fn bounded(encoded: String, cap: usize, what: &str) -> Result<String, String> {
     if encoded.len() > cap {
         return Err(bad(&format!("{what} is longer than {cap} encoded bytes")));
     }
@@ -238,7 +289,11 @@ pub fn parse(value: &Value) -> Result<AskUserQuestionInput, String> {
         if text.trim().is_empty() {
             return Err(bad("question text must not be empty"));
         }
-        let question = bounded(text.trim(), MAX_QUESTION_ENCODED_BYTES, "question text")?;
+        let question = bounded(
+            markdown_safe(text.trim()),
+            MAX_QUESTION_ENCODED_BYTES,
+            "question text",
+        )?;
         let options = item
             .get("options")
             .ok_or_else(|| bad("each question requires an \"options\" array"))?
@@ -265,7 +320,11 @@ pub fn parse(value: &Value) -> Result<AskUserQuestionInput, String> {
             if raw_label.trim().is_empty() {
                 return Err(bad("option labels must not be empty"));
             }
-            let label = bounded(raw_label.trim(), MAX_LABEL_ENCODED_BYTES, "option label")?;
+            let label = bounded(
+                label_safe(raw_label.trim()),
+                MAX_LABEL_ENCODED_BYTES,
+                "option label",
+            )?;
             // After encoding, as upstream compares them, and ASCII-case
             // insensitively: two labels a user cannot tell apart are one choice.
             if built
@@ -278,7 +337,7 @@ pub fn parse(value: &Value) -> Result<AskUserQuestionInput, String> {
             // (`ask_user_question.zig:176-182`).
             let description = match option.get("description").and_then(Value::as_str) {
                 Some(text) if !text.trim().is_empty() => Some(bounded(
-                    text.trim(),
+                    description_safe(text.trim()),
                     MAX_DESCRIPTION_ENCODED_BYTES,
                     "option description",
                 )?),
@@ -505,10 +564,10 @@ impl<'de> serde::de::Visitor<'de> for ElementVisitor {
 // ---------------------------------------------------------------------------
 
 const LABEL_DESCRIPTION: &str =
-    "The option's label. Shown to the user, and returned verbatim as the answer when chosen.";
+    "The option's label: a few words of plain text, returned as the answer when chosen.";
 const OPTION_DESCRIPTION_DESCRIPTION: &str =
-    "Optional detail shown beneath the label to help the user choose.";
-const QUESTION_TEXT_DESCRIPTION: &str = "The question text, shown to the user verbatim.";
+    "Optional detail to help the user choose. Markdown, on one or more lines.";
+const QUESTION_TEXT_DESCRIPTION: &str = "The question. Markdown, on one or more lines.";
 const OPTIONS_DESCRIPTION: &str = "2 to 6 labeled choices for this question.";
 const QUESTIONS_DESCRIPTION: &str =
     "1 to 20 questions to ask in order, each answered before the next is shown.";
@@ -829,12 +888,9 @@ mod tests {
                 json!({"questions": [{"question": "   ", "options": [{"label": "a"}, {"label": "b"}]}]}),
                 "(ask_user_question: question text must not be empty)",
             ),
-            // A literal space, not a tab: the encoder turns a tab into `\x09`, so
-            // `SHIP\x09IT` and `Ship it` are genuinely different labels and would
-            // not exercise the duplicate rule at all.
             (
                 json!({"questions": [{"question": "q",
-                        "options": [{"label": "Ship it"}, {"label": "SHIP IT"}]}]}),
+                        "options": [{"label": "Ship it"}, {"label": "SHIP\tIT"}]}]}),
                 "(ask_user_question: option labels must be unique within a question)",
             ),
         ] {
@@ -848,13 +904,39 @@ mod tests {
                 && parse(&os(2)).is_ok()
                 && parse(&os(6)).is_ok()
         );
-        // The other side of the same rule: encoding is what the comparison sees.
-        assert!(
-            parse(&json!({"questions": [{"question": "q",
-                "options": [{"label": "Ship it"}, {"label": "SHIP\tIT"}]}]}))
-            .is_ok(),
-            "a tab makes the label distinct once it is `\\x09`"
+    }
+
+    #[test]
+    fn a_question_and_a_description_keep_their_lines_and_a_label_is_one() {
+        let parsed = |question: &str, label: &str, description: &str| {
+            parse(&json!({"questions": [{"question": question, "options": [
+                {"label": label, "description": description}, {"label": "b"}]}]}))
+            .expect("parsed")
+            .entries
+            .remove(0)
+        };
+        // `dupeQuestionMarkdown`, `dupeDescriptionMarkdown` and `dupeLabelText`
+        // (`ask_user_question.zig@v0.0.21`): any line ending ends a line, a tab
+        // goes to the next column of four, and a description drops its blank
+        // lines, so that a choice's rows stay together.
+        let entry = parsed(
+            "\nPick:\r\n- a\r- b\n\n\tcode\n네\tb\n",
+            "Safe\nand \t slow",
+            "one\r\n\n \t\n  - two  \n",
         );
+        assert_eq!(entry.question, "Pick:\n- a\n- b\n\n    code\n네  b");
+        assert_eq!(entry.options[0].label, "Safe and slow");
+        assert_eq!(
+            entry.options[0].description.as_deref(),
+            Some("one\n  - two")
+        );
+        // Every other control is still spelled, on every line.
+        let entry = parsed("a\n\u{1b}[2Jb", "x\n\u{202e}y", "d\n\u{7}e");
+        assert_eq!(entry.question, "a\n\\x1b[2Jb");
+        assert_eq!(entry.options[0].label, "x \\u{202e}y");
+        assert_eq!(entry.options[0].description.as_deref(), Some("d\n\\x07e"));
+        // A label that is one line already comes back as it was written.
+        assert_eq!(parsed("q", "a  b", "d").options[0].label, "a  b");
     }
 
     #[test]
@@ -866,12 +948,11 @@ mod tests {
             parse(&json!({"questions": [{"question": long,
             "options": [{"label": "a"}, {"label": "b"}]}]}))
             .unwrap_err(),
-            "(ask_user_question: question text is longer than 512 encoded bytes)"
+            "(ask_user_question: question text is longer than 2048 encoded bytes)"
         );
-        // Interior newlines between two ordinary characters. A label of newlines
-        // alone trims to empty and is refused for emptiness instead, which would
-        // not exercise this bound at all: 1 + 32*4 + 1 = 130 encoded bytes.
-        let escapes = format!("a{}b", "\n".repeat(32));
+        // Interior controls between two ordinary characters: 1 + 32*4 + 1 = 130
+        // encoded bytes.
+        let escapes = format!("a{}b", "\u{1}".repeat(32));
         assert_eq!(
             parse(&json!({"questions": [{"question": "q",
             "options": [{"label": escapes}, {"label": "b"}]}]}))
@@ -1180,8 +1261,9 @@ mod tests {
 
     #[test]
     fn the_worst_case_result_fits_the_shipped_output_limit() {
-        // An upper bound, and tight: after `terminal_safe` no control characters
-        // remain, so serde can only expand `"` and `\`, to two bytes each. The
+        // An upper bound, and tight: after the encoding the only control left is
+        // the line feed, so serde can only expand it, `"` and `\`, to two bytes
+        // each. The
         // element's fixed overhead is counted byte by byte rather than rounded:
         //   {  "question"  :  ""  ,  "answer"  :  ""  }
         //   1 +   10     + 1 + 2 + 1 +   8    + 1 + 2 + 1  = 27
@@ -1191,9 +1273,7 @@ mod tests {
             + MAX_QUESTIONS * PER_QUESTION
             + (MAX_QUESTIONS - 1); // the commas between them
         assert_eq!(MAX_ENCODED_RESULT_BYTES, WORST);
-        // Twenty questions (`max_questions`, `question_answer.zig:9@481104fd`):
-        // five times the old four-question bound of 36 977.
-        assert_eq!(WORST, 184_881);
+        assert_eq!(WORST, 246_321);
         assert!(WORST <= ToolLimits::default().max_output_bytes);
     }
 

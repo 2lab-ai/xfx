@@ -1,0 +1,84 @@
+[
+ {
+  "tool": {
+   "name": "ask_user_question",
+   "input": {
+    "questions": [
+     {
+      "question": "Read these thirty lines:\n- line 1 of the list\n- line 2 of the list\n- line 3 of the list\n- line 4 of the list\n- line 5 of the list\n- line 6 of the list\n- line 7 of the list\n- line 8 of the list\n- line 9 of the list\n- line 10 of the list\n- line 11 of the list\n- line 12 of the list\n- line 13 of the list\n- line 14 of the list\n- line 15 of the list\n- line 16 of the list\n- line 17 of the list\n- line 18 of the list\n- line 19 of the list\n- line 20 of the list\n- line 21 of the list\n- line 22 of the list\n- line 23 of the list\n- line 24 of the list\n- line 25 of the list\n- line 26 of the list\n- line 27 of the list\n- line 28 of the list\n- line 29 of the list\n- line 30 of the list",
+      "options": [
+       {
+        "label": "Choice 1",
+        "description": "What choice 1 does"
+       },
+       {
+        "label": "Choice 2",
+        "description": "What choice 2 does"
+       },
+       {
+        "label": "Choice 3",
+        "description": "What choice 3 does"
+       },
+       {
+        "label": "Choice 4",
+        "description": "What choice 4 does"
+       },
+       {
+        "label": "Choice 5",
+        "description": "What choice 5 does"
+       },
+       {
+        "label": "Choice 6",
+        "description": "What choice 6 does"
+       }
+      ]
+     }
+    ]
+   }
+  }
+ },
+ {
+  "delayMs": 100,
+  "chunks": [
+   "Got ",
+   "it."
+  ]
+ },
+ {
+  "tool": {
+   "name": "ask_user_question",
+   "input": {
+    "questions": [
+     {
+      "question": "Name it?",
+      "options": [
+       {
+        "label": "Alpha"
+       },
+       {
+        "label": "Beta"
+       }
+      ]
+     },
+     {
+      "question": "Ship it?",
+      "options": [
+       {
+        "label": "Yes"
+       },
+       {
+        "label": "No"
+       }
+      ]
+     }
+    ]
+   }
+  }
+ },
+ {
+  "delayMs": 100,
+  "chunks": [
+   "Named."
+  ]
+ }
+]
