@@ -148,6 +148,7 @@ use crate::provider::model::model_id_problem;
 use crate::provider::model::{resolve_in_order, CatalogEntry, CatalogRetry};
 use crate::provider::ProviderId;
 use crate::session::store::title_of;
+use crate::tools::question::SavedAnswer;
 use crate::tools::{LineChanges, Outcome as CallOutcome, Shown};
 use crate::workspace::access::{self as workspace_access, WorkspaceAccess};
 
@@ -200,11 +201,13 @@ fn welcome_line_of(build: crate::BuildInfo, palette: Palette) -> String {
 }
 
 /// Upstream's way back into a session, written to standard output once the
-/// terminal has been given back (`formatResumeHandoff`, `src/ui/render.zig:964`
-/// v0.0.21): the label and, on a line to itself so that selecting it copies
-/// only the command, the command -- in the dim grey, ended by a reset and a
-/// line feed. `xfx` where upstream says `fx`, because the command has to be
-/// one this binary answers.
+/// terminal has been given back (`formatResumeHandoff`,
+/// `render.zig:964-971@v0.0.21`).
+///
+/// The label, then the command on a row of its own from its first column, both
+/// in the dim grey. `xfx` where upstream says `fx`,
+/// because the command has to be one this binary answers: a bare
+/// `xfx --resume <id>` is the TUI on that session (`crate::cli`).
 pub(crate) fn resume_handoff(id: &str, bash_only: bool, palette: Palette) -> String {
     format!(
         "{}{RESUME_LABEL}\n{}{}\n",
@@ -224,7 +227,7 @@ fn resume_command(id: &str, bash_only: bool) -> String {
     }
 }
 
-/// Upstream's label above it.
+/// Upstream's label for that command.
 const RESUME_LABEL: &str = "Resume this session with:";
 
 /// An Enter this soon after the Enter before it answers none of `/mcp`'s
@@ -243,25 +246,21 @@ const MCP_ENTER_TOO_SOON: &str =
 
 /// Every Enter while `/mcp`'s menu is up, whatever takes it -- the menu, the
 /// model's question panel, a permission question, the composer -- and the
-/// last one ([`MCP_ENTER_HELD`]). A C-j the model's question panel or a
-/// permission question takes is one too: it answers either as Enter does
-/// (QUESTION-CTRL-J, APPROVAL-CTRL-J), so the Enter typed after it is as soon
-/// after an answering key; a C-j the menu takes is its Down and is not
-/// counted ([`Shell::consume_inputs`]). A
+/// last one ([`MCP_ENTER_HELD`]). A
 /// swallowed Enter counts too: timing cannot tell a slow key repeat from a
 /// second tap, and on a question that removes, rejects or approves the safe
 /// reading wins (opus-Md R2).
 #[derive(Debug, Clone, Copy, Default)]
 struct McpEnters {
-    /// The last Enter, or C-j that answered the model's question.
+    /// The last Enter.
     last: Option<Instant>,
     /// The swallow since an Enter that was not held has been said.
     said: bool,
 }
 
 impl McpEnters {
-    /// An Enter at `now`, or a C-j the model's question took: whether it
-    /// comes within [`MCP_ENTER_HELD`] of the one before it.
+    /// An Enter at `now`: whether it comes within [`MCP_ENTER_HELD`] of the
+    /// one before it.
     fn enter(&mut self, now: Instant) -> bool {
         let held = self
             .last
@@ -2266,9 +2265,11 @@ enum Mark {
     /// Rows laid out already -- wrapped at the screen they were composed for
     /// and painted in the palette's own colours -- each with what it is, as
     /// one block of the document with a blank row above and below it
-    /// ([`Shell::write_block`]), and the mode it was painted in. What a
-    /// question batch leaves behind ([`super::question`]).
+    /// ([`Shell::write_block`]), and the mode it was painted in.
     Block(Vec<(String, DocumentRow)>, Mode),
+    /// A question batch that was answered, one block as well, laid out at the
+    /// screen it lands on ([`question::resolution_rows`]).
+    Answered(Vec<SavedAnswer>),
     /// Where the answer of one request begins, was cut or starts over.
     Answer(Edge),
     /// The end of the answer's line, and nothing else. What a turn that ended
@@ -2365,6 +2366,9 @@ struct Answer {
 #[derive(Debug, Default)]
 struct Tally {
     started: Option<Instant>,
+    /// How much of the time since was a compaction's, which the summary
+    /// leaves out (`turn_duration_ms`, `telemetry.zig:220-229@v0.0.21`).
+    compacted: Duration,
     input: u64,
     settled: u64,
     streamed: Estimator,
@@ -2403,7 +2407,9 @@ impl Tally {
 
     fn line(&self, now: Instant) -> String {
         let seconds = self.started.map_or(0, |started| {
-            now.saturating_duration_since(started).as_secs()
+            now.saturating_duration_since(started)
+                .saturating_sub(self.compacted)
+                .as_secs()
         });
         summary_line(seconds, self.input, self.output())
     }
@@ -4287,11 +4293,7 @@ impl Shell {
                 // An answered batch: the record the panel left when it was
                 // answered ([`Self::answer`]), composed at this width, as
                 // upstream's replay composes it (`main.zig:2335-2346`).
-                HydratedStep::Answered(answers) => {
-                    let rows =
-                        question::resolution_rows(&answers, self.geometry.cols, &self.palette);
-                    self.run_mark(Mark::Block(rows, self.palette.mode));
-                }
+                HydratedStep::Answered(answers) => self.run_mark(Mark::Answered(answers)),
                 // Any other batch: upstream's completed row for the call, on
                 // its own -- a block, so the group above it closes first, as
                 // upstream's projection ends a run of calls at an ask
@@ -5303,7 +5305,8 @@ impl Shell {
                     self.render.request(Reason::Footer);
                 }
             }
-            // A compaction, on the row above the divider and nowhere else.
+            // A compaction, on the row above the divider, and in one line once
+            // it has succeeded.
             UiEvent::Compaction(update) => self.compaction_update(update),
             // The conversation a reset asked to drop is gone, and nothing the
             // runtime sends from here on is about it -- once this is the fence
@@ -5757,6 +5760,7 @@ impl Shell {
                 // With each row's kind, for a theme report's recolouring.
                 self.full.block(rows, *drawn_in);
             }
+            Mark::Answered(answers) => self.full.answered(answers),
             Mark::ToolStart { id, shown } => self.full.tool_started(id, shown),
             Mark::ToolResult {
                 id,
@@ -8157,8 +8161,8 @@ impl Shell {
     /// permission question with no draft reads it ([`Self::approval_action`]):
     /// upstream asks the change in its approval prompt, confirmation-only
     /// (`syncRuleManagement`, `approval_prompt.zig:119-146@481104fd`). `1`,
-    /// or Enter or C-j on `Confirm`, makes it and says how it went; `2`,
-    /// Enter or C-j on `Cancel`, and Ctrl-C say it was cancelled
+    /// or Enter on `Confirm`, makes it and says how it went; `2`,
+    /// Enter on `Cancel`, and Ctrl-C say it was cancelled
     /// (`submitRuleManagementChoice`, `input_approval_runtime.zig:257-328`);
     /// the arrows, Tab, Left, Right, Alt-b and Alt-f move the mark
     /// ([`RuleConfirm::apply`]). Escape closes it saying nothing
@@ -10166,21 +10170,9 @@ impl Shell {
                 | Action::HistoryNext,
             ) => return None,
             Input::Action(Action::Tab) => approval::Action::Tab,
-            // **C-j answers as Enter does**, at a choice and in a draft, on
-            // either plane: fx v0.0.16 makes `'\r', '\n'` an approval's
-            // `.submit` (`approvalActionFromByte`,
-            // `src/ui/input/runtime.zig:64@481104fd`), and the focused-editor
-            // route it asks first keeps no newline (`fromFocusedEditorControlByte`,
-            // `shortcuts.zig:26`, `:31-41`). A kitty or xterm Ctrl+J is the
-            // byte replayed (`escape_parser.zig:255-258`), which the decoder
-            // gives as the same key. So it is an affirmative where Enter is,
-            // and meets the same readiness check below; on choice 3 it is a
-            // refusal, answered at once. Ahead of the draft's arm, which would
-            // swallow it. A menu open under the question never sees it: the
-            // question has the keys ([`Self::consume_inputs`]), as fx's
-            // approval takes the byte before any menu
-            // (`app_input_runtime.zig:1161-1216`).
-            Input::Action(Action::Submit | Action::ControlJ) => approval::Action::Submit,
+            // Only Enter: C-j decides nothing, and the swallow below takes it
+            // (`approvalActionFromByte`, `src/ui/input/runtime.zig@v0.0.21`).
+            Input::Action(Action::Submit) => approval::Action::Submit,
             Input::Action(Action::Escape) => approval::Action::Escape,
             Input::Action(Action::Cancel) => approval::Action::Cancel,
             // **Ctrl-L does nothing at a permission question**, as fx
@@ -10542,7 +10534,7 @@ impl Shell {
     /// as upstream's does (`finalizeQuestionTranscript`,
     /// `input_question_runtime.zig:120-136`): every question with its answer
     /// hung under it, or `▪ Cancelled` ([`super::question`]'s
-    /// `answered_rows`, `cancelled_row`). Behind the stream rather than at
+    /// `resolution_rows`, `cancelled_row`). Behind the stream rather than at
     /// once ([`Self::mark`]), because a question can be answered while the
     /// text the model wrote before asking it is still being released, and the
     /// record belongs after that text.
@@ -10608,15 +10600,14 @@ impl Shell {
             // the divider.
             question::Answered::Redraw => self.settled_question(),
             question::Answered::Submitted(answers) => {
-                // Composed from the panel before it goes: the questions are
-                // its, and the rows are wrapped at the screen they will land on.
-                let record = ask.answered_rows(&answers, cols, &self.palette);
+                // Taken from the panel before it goes: the questions are its.
+                let record = ask.resolved(&answers);
                 // **The panel goes before anything is sent**, so the band's next
                 // paint has no question in it whatever the runtime does next --
                 // including asking a second batch straight away. The order
                 // [`Self::decide`] uses, for the same reason.
                 self.ask = None;
-                self.mark(Mark::Block(record, self.palette.mode));
+                self.mark(Mark::Answered(record));
                 self.work
                     .control(TurnControl::QuestionAnswer { id, answers });
                 self.settled_question();
@@ -10925,6 +10916,11 @@ impl Shell {
             }
             Mark::Notice(notice) => self.write_notice(&notice),
             Mark::Block(rows, _) => self.write_block(&rows),
+            Mark::Answered(answers) => {
+                let cols = self.geometry.cols;
+                let rows = question::resolution_rows(&answers, cols, &self.palette);
+                self.write_block(&rows);
+            }
             Mark::Answer(edge) => self.answer_edge(edge),
             Mark::EndOfLine => self.finish_document_line(),
             Mark::ToolStart { id, shown } => {
@@ -11275,8 +11271,19 @@ impl Shell {
         self.leave_by(Leaving::Quit);
     }
 
-    /// What the exit says of the session `id`, once the terminal has been
-    /// given back ([`resume_handoff`]).
+    /// Ends it as a second Ctrl-C does, for one the loop could not route here
+    /// (`super::deliver::Stalled`).
+    pub(crate) fn leave_interrupted(&mut self) {
+        self.leave_by(Leaving::Interrupted);
+    }
+
+    /// Whether the next byte read is a paste's.
+    pub(crate) fn pasting(&self) -> bool {
+        self.decoder.pasting()
+    }
+
+    /// The lines that name `id` as the session to come back to
+    /// ([`resume_handoff`]), in this session's palette.
     pub(crate) fn resume_handoff(&self, id: &crate::session::SessionId) -> String {
         resume_handoff(id.as_str(), self.bash_only, self.palette)
     }
@@ -12517,8 +12524,8 @@ impl Shell {
         if self.activity.working() && !self.activity.started() {
             self.activity.begin(now);
         }
-        // A manual compaction's clock starts on the same tick a turn's does,
-        // and a sentence whose time is up is gone.
+        // A wait for a compaction's notes moves its number, and a sentence
+        // whose time is up is gone.
         if let Some(compaction) = self.compaction.as_mut() {
             compaction.tick(now);
             if !compaction.visible(now) {
@@ -12532,8 +12539,10 @@ impl Shell {
         // lives in -- so the row and the reason for it cannot disagree, and
         // both calls are idempotent (`super::activity`). Either plane: what the
         // interval measures is the person, and a person reading a change on a
-        // screen of its own is no less a person than one reading a band.
-        if self.modal() {
+        // screen of its own is no less a person than one reading a band. A
+        // compaction stops it too, and counts its own time
+        // (`src/core/output/turn_clock.zig:27-34@v0.0.21`).
+        if self.modal() || self.compacting() {
             self.activity.freeze(now);
         } else {
             self.activity.thaw(now);
@@ -12581,15 +12590,10 @@ impl Shell {
             .as_ref()
             .filter(|row| self.activity.working() || matches!(row, retry::Row::NotSent { .. }))
             .map(|row| row.label(now));
-        let compaction = self.compaction.as_ref().and_then(|compaction| {
-            compaction.row(
-                now,
-                self.phase,
-                self.geometry.cols,
-                self.activity.elapsed(now),
-                colours,
-            )
-        });
+        let compaction = self
+            .compaction
+            .as_ref()
+            .and_then(|compaction| compaction.row(now, self.phase, self.geometry.cols, colours));
         let (row, more) = match (said, compaction) {
             _ if self.modal() => (None, Vec::new()),
             (Some(label), _) => {
@@ -12662,12 +12666,17 @@ impl Shell {
             // one begins here, inside its turn.
             compaction::Update::Began { automatic } => {
                 if !self.compacting() {
-                    self.compaction = Some(Compaction::began(automatic));
+                    self.compaction = Some(Compaction::began(automatic, Instant::now()));
                 }
             }
-            compaction::Update::Summarizing => {
+            compaction::Update::Notes(progress) => {
                 if let Some(compaction) = self.compaction.as_mut() {
-                    compaction.summarizing();
+                    compaction.told(progress, Instant::now());
+                }
+            }
+            compaction::Update::Saving => {
+                if let Some(compaction) = self.compaction.as_mut() {
+                    compaction.saving();
                 }
             }
             // Only a stopped one can have been dropped, and only one that
@@ -12706,9 +12715,18 @@ impl Shell {
                     self.program_status
                         .compaction(program_status::of_compaction(feedback));
                 }
-                self.compaction
-                    .get_or_insert_with(|| Compaction::began(automatic))
-                    .settle(feedback, Instant::now());
+                let ran = self.compacting();
+                let compaction = self
+                    .compaction
+                    .get_or_insert_with(|| Compaction::began(automatic, Instant::now()));
+                compaction.settle(feedback, Instant::now());
+                let (took, line) = (compaction.took(), compaction.done_line());
+                if automatic && ran {
+                    self.tally.compacted += took;
+                }
+                if let Some(line) = line.filter(|_| ran) {
+                    self.announce(notice::Notice::new(notice::Tone::Success, "", line));
+                }
                 // The meter is left as it is, success or not: it is the last
                 // number a turn's provider said, and upstream's moves only on
                 // that (`agentReportUsage`, `app_callbacks.zig:1447-1451`) --
@@ -13151,19 +13169,8 @@ impl Shell {
             // Every Enter while `/mcp`'s menu is up, whichever surface takes
             // it, is one the menu's held rule counts (opus-Y): an Enter the
             // model's panel took, then a second tap once the question is
-            // painted again, is a double tap, not an answer. So is a C-j the
-            // model's panel or a permission question takes, which answers
-            // either as Enter does (QUESTION-CTRL-J, APPROVAL-CTRL-J): the
-            // window is how soon after the last answering key a person can
-            // have read the question painted again, whichever key that was --
-            // and a C-j the approval's readiness check holds back counts too,
-            // as a swallowed Enter does. A C-j the menu takes is its Down, no
-            // answer, and counts for nothing.
-            let answers = match event {
-                Input::Action(Action::Submit) => true,
-                Input::Action(Action::ControlJ) => self.ask.is_some() || self.asking(),
-                _ => false,
-            };
+            // painted again, is a double tap, not an answer.
+            let answers = matches!(event, Input::Action(Action::Submit));
             let held = answers && self.mcp_menu.is_some() && self.mcp_enter.enter(now);
             // The full transcript, while it is up, has the keys it binds;
             // everything else goes where it would have gone with the screen
@@ -15845,7 +15852,7 @@ impl CommandHandlers for Shell {
     /// answered by nothing; a conversation with no turn in it is `No context
     /// to compact.`; a turn running or a prompt waiting is the busy warning,
     /// and the user is told to wait rather than having it queued; otherwise
-    /// the runtime is asked, and the row says `Preparing compaction` from this
+    /// the runtime is asked, and the row says `Compacting 0%` from this
     /// keystroke on. Nothing is written into the document, in any case.
     ///
     /// The runtime decides the rest -- whether anything is older than the
@@ -15878,7 +15885,7 @@ impl CommandHandlers for Shell {
             return;
         }
         match self.work.submit(TurnWork::Compact) {
-            Ok(()) => self.compaction = Some(Compaction::began(false)),
+            Ok(()) => self.compaction = Some(Compaction::began(false, now)),
             Err(rejected) => self.refused(rejected),
         }
     }
@@ -19785,61 +19792,37 @@ mod tests {
     fn an_enter_another_surface_took_counts_for_the_held_rule() {
         // opus-Y: the model's panel took an Enter and the menu's question was
         // painted again; a second tap 200 ms later is a double tap, not an
-        // answer -- and it is said, once. And a C-j the panel took, which
-        // answers it as Enter does (QUESTION-CTRL-J): the window is how soon
-        // after the last answering key a person can have read the question
-        // painted again, whichever key that was. The newline habit is the way
-        // in: a C-j meant as a new line answers the panel, and the Enter the
-        // user was already typing lands on Remove. (The name predates the C-j
-        // case; another receipt's script runs it by this name.)
-        for key in [Action::Submit, Action::ControlJ] {
-            let (mut case, before) = asked_to_remove_keep();
-            case.shell.ask_question(one_question());
-            let _ = case.written();
-            one_read(&mut case, Duration::from_secs(1), vec![Input::Action(key)]);
-            assert!(case.shell.ask.is_none(), "{key:?} did not answer the panel");
-            let _ = case.screen();
-            one_read(
-                &mut case,
-                Duration::from_millis(200),
-                vec![Input::Action(Action::Submit)],
-            );
-            assert!(case.drained().is_empty());
-            assert_eq!(case.files(), before, "{key:?} then Enter answered Remove");
-            assert!(case.written().contains(MCP_ENTER_TOO_SOON), "{key:?}");
-            let _ = case.screen();
-            // A moment after the swallowed one, which counts too (opus-Md R2).
-            one_read(
-                &mut case,
-                Duration::from_millis(600),
-                vec![Input::Action(Action::Submit)],
-            );
-            assert!(case.drained().is_empty());
-            assert_ne!(
-                case.files(),
-                before,
-                "{key:?}: an Enter past the window took no answer"
-            );
-        }
+        // answer -- and it is said, once.
+        let (mut case, before) = asked_to_remove_keep();
+        case.shell.ask_question(one_question());
+        let _ = case.written();
+        let enter = || vec![Input::Action(Action::Submit)];
+        one_read(&mut case, Duration::from_secs(1), enter());
+        assert!(case.shell.ask.is_none(), "Enter did not answer the panel");
+        let _ = case.screen();
+        one_read(&mut case, Duration::from_millis(200), enter());
+        assert!(case.drained().is_empty());
+        assert_eq!(case.files(), before, "the second Enter answered Remove");
+        assert!(case.written().contains(MCP_ENTER_TOO_SOON));
+        let _ = case.screen();
+        // A moment after the swallowed one, which counts too (opus-Md R2).
+        one_read(&mut case, Duration::from_millis(600), enter());
+        assert!(case.drained().is_empty());
+        assert_ne!(
+            case.files(),
+            before,
+            "an Enter past the window took no answer"
+        );
     }
 
     #[test]
-    fn a_ctrl_j_a_permission_question_took_counts_for_the_held_rule() {
-        // Train 15's join of QUESTION-CTRL-J and APPROVAL-CTRL-J (the former's
-        // opus review, "MUST, at the train join"): a permission question over
-        // `/mcp`'s Remove takes C-j as Enter (`approvalActionFromByte`,
-        // `src/ui/input/runtime.zig:64@481104fd`), so the Enter typed 200 ms
-        // after it lands on Remove painted again as soon after an answering
-        // key as after the model's question's (the case above): swallowed,
-        // and said once; a moment later it answers. Enter at the question,
-        // which always counted, is the control. And a C-j the question's
-        // readiness check holds back -- its frame not yet landed -- counts
-        // too, as a swallowed Enter does.
-        for (key, landed) in [
-            (Action::Submit, true),
-            (Action::ControlJ, true),
-            (Action::ControlJ, false),
-        ] {
+    fn an_enter_a_permission_question_took_counts_for_the_held_rule() {
+        // The Enter typed 200 ms after one that answered a permission question
+        // over `/mcp`'s Remove lands on Remove painted again: swallowed, and
+        // said once; a moment later it answers. So is one after an Enter the
+        // question's readiness check held back -- its frame not yet landed.
+        for landed in [true, false] {
+            let key = Action::Submit;
             let (mut case, before) = asked_to_remove_keep();
             case.shell.apply(UiEvent::Approval(question(asked())));
             assert!(case.shell.asking(), "no permission question");
@@ -19860,7 +19843,7 @@ mod tests {
                 // Held back. The frame lands, and `3` -- the refusal, which
                 // no readiness holds and no held rule counts -- takes the
                 // question away 100 ms later, so the Enter below meets the
-                // menu's question 300 ms after the held-back C-j.
+                // menu's question 300 ms after the held-back Enter.
                 case.shell.intend_approval();
                 case.shell.approval_landed(Outcome::Painted);
                 case.shell.reconcile_approval();
@@ -19919,9 +19902,7 @@ mod tests {
 
     #[test]
     fn a_rule_confirmation_and_mcps_menu_are_never_up_together() {
-        // Train 15's join: a C-j that answers a rule confirmation (RULE-CONFIRM-KEYS)
-        // is not counted for `/mcp`'s held rule, because the two are never
-        // up at once. Each is opened from the composer by an Enter, and each,
+        // Each is opened from the composer by an Enter, and each,
         // while up, takes that Enter first: the confirmation takes every key
         // ahead of the menu (`consume_inputs`), the menu takes Enter ahead of
         // the composer (`offer_to_mcp`). Driven here by the keys a person
@@ -25154,12 +25135,10 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // QUESTION-CTRL-J: C-j answers the model's question as Enter does
+    // C-j answers nothing: only Enter does (fx c7bd101f67)
     // -----------------------------------------------------------------------
 
-    /// Ctrl+J in spellings fx v0.0.16 reads as the byte `0x0a`, which a model
-    /// question takes as Enter (`'\r', '\n' => .submit`,
-    /// `questionActionFromByte`, `src/ui/input/runtime.zig:141@481104fd`).
+    /// Ctrl+J in spellings fx reads as the byte `0x0a`.
     /// Representative, not the whole matrix ([`ctrl_j_matrix`] is): the byte;
     /// kitty's `CSI u` for `j` and `J`, with Shift, Alt and Super each held
     /// beside Ctrl and all three at once, with Caps Lock and with Num Lock, a
@@ -25197,9 +25176,7 @@ mod tests {
     /// above (`ESC ESC [106;5u`). fx reads them as the byte too -- `ESC ESC`
     /// sets the prefix (`:552-555`), the report carries it (`:686-691`), and
     /// the Ctrl+letter rule ignores it (`:255-258`) -- and so does xfx's
-    /// decoder since META-PREFIX-DECODE (`kitty_key`, `super::input`):
-    /// [`every_meta_prefixed_ctrl_j_report_answers_a_model_question_as_the_byte`]
-    /// runs every report here behind the prefix.
+    /// decoder since META-PREFIX-DECODE (`kitty_key`, `super::input`).
     fn ctrl_j_matrix() -> Vec<(String, Vec<u8>)> {
         let mut out = vec![("c-j".to_string(), vec![0x0a])];
         let others = [0x01u16, 0x02, 0x08, 0x10, 0x20];
@@ -25256,33 +25233,6 @@ mod tests {
         (sent, shown, marked)
     }
 
-    /// The byte a model question script writes where the key under test goes.
-    const MODEL_QUESTION_KEY: u8 = 0;
-
-    /// `script` on a fresh shell asked [`a_batch`], one write per entry, with
-    /// every [`MODEL_QUESTION_KEY`] in it replaced by `key`: the step after each write.
-    fn model_question_run(script: &[&[u8]], key: &[u8]) -> Vec<ModelQuestionStep> {
-        let mut fixture = shell(24, 120);
-        asking_question(&mut fixture, a_batch());
-        script
-            .iter()
-            .map(|write| {
-                let bytes: Vec<u8> = write
-                    .iter()
-                    .flat_map(|byte| {
-                        if *byte == MODEL_QUESTION_KEY {
-                            key.to_vec()
-                        } else {
-                            vec![*byte]
-                        }
-                    })
-                    .collect();
-                fixture.route_bytes(&bytes);
-                model_question_step(&mut fixture)
-            })
-            .collect()
-    }
-
     /// The batch's answer document as the shell hands it on.
     fn model_answers(answers: &[&str]) -> Option<TurnControl> {
         Some(TurnControl::QuestionAnswer {
@@ -25291,280 +25241,56 @@ mod tests {
         })
     }
 
-    /// One model question case: its name, its writes ([`model_question_run`])
-    /// and the answers Enter's run sends at the end.
-    type ModelQuestionCase<'a> = (&'a str, &'a [&'a [u8]], &'a [&'a str]);
-
-    /// Each script run with Enter (`\r`) and with every spelling in `keys`:
-    /// Enter's last step must send `want` (so a case cannot pass with both
-    /// keys doing nothing), and each spelling's steps must be Enter's, write
-    /// for write.
-    fn model_question_cases_as_enter(
-        cases: &[ModelQuestionCase],
-        keys: &[(&str, &[u8])],
-    ) -> Vec<String> {
-        let mut wrong = Vec::new();
-        for (case, script, want) in cases {
-            let enter = model_question_run(script, b"\r");
-            let sent = enter.last().and_then(|step| step.0.clone());
-            if sent != model_answers(want) {
-                wrong.push(format!("{case}: Enter sent {sent:?}"));
-                continue;
-            }
-            for (name, key) in keys {
-                let got = model_question_run(script, key);
-                if got != enter {
-                    wrong.push(format!("{case}, {name}: {got:#?}, Enter {enter:#?}"));
-                }
-            }
-        }
-        wrong
-    }
-
     #[test]
-    fn ctrl_j_answers_a_model_question_as_enter_does_at_a_choice_and_in_the_field() {
-        // fx v0.0.16: `'\r', '\n' => .submit` (`questionActionFromByte`,
-        // `src/ui/input/runtime.zig:141@481104fd`), and with the freeform slot
-        // marked the focused-editor route keeps no newline
-        // (`questionActionFromRawByte`, `:199-209`; `fromFocusedEditorControlByte`,
-        // `shortcuts.zig:31-41`, of `'\n' => .insert_newline`, `:26`), so C-j
-        // takes the marked choice, or the draft as it stands, exactly as Enter.
-        // `.submit` is `advanceOnDecision` (`question_prompt.zig:329`): the
-        // next unanswered question, cycling (`:657-665`), or the batch sent
-        // once none is left (`:666-667`; `.all_decided => submitQuestionBatch`,
-        // `input_question_runtime.zig:47-50`). There is no review step.
-        // `fx-p5-question-ctrl-j-40x120-*`.
-        let cases: [ModelQuestionCase; 6] = [
-            (
-                "at a choice",
-                &[&[MODEL_QUESTION_KEY], &[MODEL_QUESTION_KEY]],
-                &["Thorough", "Yes"],
-            ),
-            (
-                "a move first",
-                &[
-                    b"\x1b[B",
-                    &[MODEL_QUESTION_KEY],
-                    b"\x1b[B",
-                    &[MODEL_QUESTION_KEY],
-                ],
-                &["Quick", "No"],
-            ),
-            (
-                "in the field",
-                &[b"3", b"ab", &[MODEL_QUESTION_KEY], b"1"],
-                &["ab", "Yes"],
-            ),
-            (
-                "an empty field",
-                &[b"3", &[MODEL_QUESTION_KEY], &[MODEL_QUESTION_KEY]],
-                &["", "Yes"],
-            ),
-            (
-                "out of order, cycling back",
-                &[b"\t", &[MODEL_QUESTION_KEY], &[MODEL_QUESTION_KEY]],
-                &["Thorough", "Yes"],
-            ),
-            (
-                "the field sends the batch",
-                &[b"1", b"3", b"xy", &[MODEL_QUESTION_KEY]],
-                &["Thorough", "xy"],
-            ),
-        ];
-        let wrong = model_question_cases_as_enter(&cases, &MODEL_QUESTION_CTRL_J);
-        assert!(wrong.is_empty(), "{wrong:#?}");
-    }
-
-    #[test]
-    fn ctrl_j_in_one_read_answers_a_model_question_as_enter_does_in_that_read() {
-        // The question reads each key of a read in turn, and fx decodes each
-        // byte against the prompt as the key before it left it
-        // (`prepareTerminalDecode` per byte, `app_input_runtime.zig:741`,
-        // `:754`; `question_freeform_selected`, `:576`), so a `3` opens the
-        // field for the letters after it in the same write. Compared up to the
-        // batch's end only: past it the keys are the composer's, where C-j is
-        // a newline and Enter sends. A key behind a paste's end marker in the
-        // same read is dropped, C-j as Enter (the decoder's quarantine).
-        let cases: [ModelQuestionCase; 3] = [
-            (
-                "a move and two",
-                &[&[0x1b, b'[', b'B', MODEL_QUESTION_KEY, MODEL_QUESTION_KEY]],
-                &["Quick", "Yes"],
-            ),
-            (
-                "the field opened, typed and sent",
-                &[&[b'3', b'a', b'b', MODEL_QUESTION_KEY, b'2']],
-                &["ab", "No"],
-            ),
-            (
-                "behind a paste's end marker",
-                &[
-                    b"3",
-                    b"\x1b[200~new\x1b[201~\x00",
-                    &[MODEL_QUESTION_KEY],
-                    b"1",
-                ],
-                &["new", "Yes"],
-            ),
-        ];
-        let wrong = model_question_cases_as_enter(&cases, &MODEL_QUESTION_CTRL_J);
-        assert!(wrong.is_empty(), "{wrong:#?}");
-    }
-
-    #[test]
-    fn every_ctrl_j_spelling_fx_reads_as_the_byte_answers_a_model_question() {
-        // [`ctrl_j_matrix`] -- every spelling without a meta prefix -- each at a
-        // fresh one-question batch on one shell: at a choice it takes the
-        // marked choice, and in the field it sends the draft.
-        let mut fixture = shell(24, 120);
-        let started = turn_running(&mut fixture, b"ask me\r");
-        let spellings = ctrl_j_matrix();
-        let mut wrong = Vec::new();
-        let mut id = 0;
-        for (name, key) in &spellings {
-            for field in [false, true] {
-                id += 1;
-                fixture.apply(UiEvent::Question(one_model_question(id)));
-                fixture.settle_band(started);
-                if field {
-                    fixture.route_bytes(b"3");
-                    fixture.route_bytes(b"a");
-                }
-                fixture.route_bytes(key);
-                let want = if field { "a" } else { "Thorough" };
-                let sent = fixture.controlled();
-                if sent
-                    != Some(TurnControl::QuestionAnswer {
-                        id: QuestionId(id),
-                        answers: vec![want.to_string()],
-                    })
-                {
-                    wrong.push(format!("{name}, field {field}: {sent:?}"));
-                    if fixture.ask.is_some() {
-                        fixture.route_bytes(b"\r");
-                        let _ = fixture.controlled();
-                    }
-                }
-            }
-        }
-        assert_eq!(spellings.len(), 1025);
-        assert!(
-            wrong.is_empty(),
-            "{} of {} failed, the first: {:#?}",
-            wrong.len(),
-            spellings.len() * 2,
-            &wrong[..wrong.len().min(8)]
-        );
-    }
-
-    #[test]
-    fn every_meta_prefixed_ctrl_j_report_answers_a_model_question_as_the_byte() {
-        // Train 16's join of QUESTION-CTRL-J with META-PREFIX-DECODE: each
-        // report of [`ctrl_j_matrix`] with a second `ESC` before it -- 1024,
-        // the byte itself has no report to carry the prefix -- which fx reads
-        // as the byte too: `ESC ESC` sets the prefix (`escape_parser.zig:552-555
-        // @481104fd`), the report carries it (`:686-691`) and the Ctrl+letter
-        // rule ignores it (`:255-258`). One read each, at a fresh one-question
-        // batch: at a choice it takes the marked choice, in the field it
-        // sends the draft, as the unprefixed matrix does.
-        let mut fixture = shell(24, 120);
-        let started = turn_running(&mut fixture, b"ask me\r");
-        let spellings: Vec<(String, Vec<u8>)> = ctrl_j_matrix()
-            .into_iter()
-            .filter(|(_, key)| key.first() == Some(&0x1b))
-            .map(|(name, key)| (format!("esc {name}"), [&[0x1b][..], &key].concat()))
+    fn no_spelling_of_ctrl_j_answers_a_model_question() {
+        // fx v0.0.21: `'\r' => .submit` alone (`questionActionFromByte`,
+        // `src/ui/input/runtime.zig`). Every spelling of [`ctrl_j_matrix`], each
+        // report of it with a second `ESC` before it, and what fx reads as no
+        // C-j at all: a key release, `ESC LF` and kitty's Alt-j. Each leaves
+        // the question, the choice and the draft as they were, and the Enter
+        // after them all answers what was shown.
+        let mut keys: Vec<Vec<u8>> = ctrl_j_matrix().into_iter().map(|(_, key)| key).collect();
+        assert_eq!(keys.len(), 1025);
+        let prefixed: Vec<Vec<u8>> = keys[1..]
+            .iter()
+            .map(|key| [&[0x1b][..], key].concat())
             .collect();
-        let mut wrong = Vec::new();
-        let mut id = 0;
-        for (name, key) in &spellings {
-            for field in [false, true] {
-                id += 1;
-                fixture.apply(UiEvent::Question(one_model_question(id)));
-                fixture.settle_band(started);
-                if field {
-                    fixture.route_bytes(b"3");
-                    fixture.route_bytes(b"a");
-                }
-                fixture.route_bytes(key);
-                let want = if field { "a" } else { "Thorough" };
-                let sent = fixture.controlled();
-                if sent
-                    != Some(TurnControl::QuestionAnswer {
-                        id: QuestionId(id),
-                        answers: vec![want.to_string()],
-                    })
-                {
-                    wrong.push(format!("{name}, field {field}: {sent:?}"));
-                    if fixture.ask.is_some() {
-                        fixture.route_bytes(b"\r");
-                        let _ = fixture.controlled();
-                    }
-                }
+        keys.extend(prefixed);
+        keys.extend([&b"\x1b[106;5:3u"[..], b"\x1b\n", b"\x1b[106;3u"].map(<[u8]>::to_vec));
+        for field in [false, true] {
+            let mut fixture = shell(24, 120);
+            asking_question(&mut fixture, a_batch());
+            if field {
+                fixture.route_bytes(b"3ab");
             }
-        }
-        assert_eq!(spellings.len(), 1024);
-        assert!(
-            wrong.is_empty(),
-            "{} of {} failed, the first: {:#?}",
-            wrong.len(),
-            spellings.len() * 2,
-            &wrong[..wrong.len().min(8)]
-        );
-    }
-
-    #[test]
-    fn keys_fx_does_not_read_as_ctrl_j_do_nothing_at_a_model_question() {
-        // Not C-j to fx: a kitty key **release** (`escape_parser.zig:774-777
-        // @481104fd`, `.ignore`); Alt-C-j in the legacy spelling, `ESC LF`,
-        // which is `.insert_newline` (`:515-519`), no question action
-        // (`questionActionFromDecoded`, `src/ui/input/runtime.zig:211-227`,
-        // whose freeform map has no newline, `:155-176`) and nothing in the
-        // question's switch (`input_question_runtime.zig:149-200`); and kitty's
-        // Alt-j, no Ctrl, `.ignore` (`escape_parser.zig:265`). Each leaves the
-        // question, the choice and the draft as they were, and the Enter after
-        // it answers what was shown.
-        let mut wrong = Vec::new();
-        for (name, key) in [
-            ("kitty ctrl+j release", &b"\x1b[106;5:3u"[..]),
-            ("esc lf", b"\x1b\n"),
-            ("kitty alt+j", b"\x1b[106;3u"),
-        ] {
-            for field in [false, true] {
-                let mut fixture = shell(24, 120);
-                asking_question(&mut fixture, a_batch());
-                if field {
-                    fixture.route_bytes(b"3");
-                    fixture.route_bytes(b"ab");
-                }
-                let before = model_question_step(&mut fixture);
+            let before = model_question_step(&mut fixture);
+            for key in &keys {
                 fixture.route_bytes(key);
                 let after = model_question_step(&mut fixture);
-                if after != before {
-                    wrong.push(format!("field {field}, {name}: {after:?}, was {before:?}"));
-                    continue;
-                }
-                fixture.route_bytes(b"\r");
-                fixture.route_bytes(b"1");
-                let want = model_answers(&[if field { "ab" } else { "Thorough" }, "Yes"]);
-                let sent = fixture.controlled();
-                if sent != want {
-                    wrong.push(format!("field {field}, {name}: then Enter sent {sent:?}"));
-                }
+                assert_eq!(
+                    after,
+                    before,
+                    "field {field}, {:?}",
+                    key.escape_ascii().to_string()
+                );
             }
+            fixture.route_bytes(b"\r");
+            fixture.route_bytes(b"1");
+            let want = if field { "ab" } else { "Thorough" };
+            assert_eq!(fixture.controlled(), model_answers(&[want, "Yes"]));
         }
-        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     #[test]
-    fn ctrl_j_at_a_model_question_over_the_status_panel_answers_the_question_not_the_panel() {
+    fn ctrl_j_at_a_model_question_over_the_status_panel_reaches_neither() {
         // fx's question takes a raw byte before any menu does: its branch of
         // `routeActiveModalInput` returns for every byte
         // (`app_input_runtime.zig:1136-1160@481104fd`), ahead of the MCP menu
         // and the compact menus -- `/status`'s panel among them, whose C-j is
         // the next row (`:1186-1216`, `:1205`) -- and the picker's C-j yields
         // to it (`composerPickerSurfaceVisible`, `:1110-1116`; `:873`, `:879`).
-        // So with the panel open under the question C-j answers the question,
-        // and the panel is where it was when the answer gives it back.
+        // So with the panel open under the question C-j does nothing to either,
+        // and the panel is where it was when Enter's answer gives it back.
         // `fx-p5-question-ctrl-j-panel-40x120-*`.
         let mut wrong = Vec::new();
         for (name, key) in MODEL_QUESTION_CTRL_J {
@@ -25583,6 +25309,8 @@ mod tests {
             fixture.apply(UiEvent::Question(one_model_question(1)));
             fixture.settle_band(started);
             fixture.route_bytes(key);
+            assert_eq!(fixture.controlled(), None, "{name}");
+            fixture.route_bytes(b"\r");
             let sent = fixture.controlled();
             if sent != model_answers(&["Thorough"]) {
                 wrong.push(format!("{name}: {sent:?}"));
@@ -25600,13 +25328,13 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_j_at_a_model_question_over_the_model_picker_answers_the_question_not_the_picker() {
+    fn ctrl_j_at_a_model_question_over_the_model_picker_reaches_neither() {
         // The same rule over a picker: fx's picker C-j is its next row
         // (`pickerControlDelta`, `app_input_runtime.zig:1102-1108@481104fd`),
         // and it yields to a question (`composerPickerSurfaceVisible`,
         // `:1110-1116`; the question's branch first, `:873`, `:1136-1160`).
-        // So with `/model`'s picker open under the question, C-j answers the
-        // question, the picker's mark stays where it was and nothing is taken
+        // So with `/model`'s picker open under the question, C-j answers nothing,
+        // the picker's mark stays where it was and nothing is taken
         // from it; once the question is gone, C-j walks the picker as before.
         let mut wrong = Vec::new();
         for (name, key) in MODEL_QUESTION_CTRL_J {
@@ -25650,6 +25378,8 @@ mod tests {
                 wrong.push(format!("{name}: the setup sent {} works", setup.len()));
             }
             fixture.route_bytes(key);
+            assert_eq!(fixture.controlled_past_reask(), None, "{name}");
+            fixture.route_bytes(b"\r");
             let sent = fixture.controlled_past_reask();
             if sent != model_answers(&["Thorough"]) {
                 wrong.push(format!("{name}: {sent:?}"));
@@ -26903,7 +26633,7 @@ mod tests {
     }
 
     /// A representative set, not the whole modifier matrix, of the Ctrl+J
-    /// spellings fx v0.0.16 turns back into `0x0a` (APPROVAL-CTRL-J): the
+    /// spellings fx turns back into `0x0a`: the
     /// byte, and a kitty or xterm report of `j` or `J` with Ctrl and any
     /// other modifier (`kittyUnicodeKeyAction`, `escape_parser.zig:255-258@481104fd`,
     /// the lock bits masked first, `:187`), a press or a repeat (`:774-777`),
@@ -26938,7 +26668,7 @@ mod tests {
         shell
     }
 
-    /// The answer an Enter or a C-j gives under `id` 1.
+    /// The answer an Enter gives under `id` 1.
     fn answer_of(answer: ApprovalAnswer, feedback: Option<&str>) -> Option<TurnControl> {
         Some(TurnControl::Answer {
             id: ApprovalId(1),
@@ -26948,196 +26678,7 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_j_answers_as_enter_does_at_a_choice_and_in_a_draft_on_both_planes() {
-        // fx v0.0.16 makes `'\r', '\n'` an approval's `.submit`
-        // (`approvalActionFromByte`, `src/ui/input/runtime.zig:64@481104fd`):
-        // the focused-editor route, asked first, keeps no newline
-        // (`fromFocusedEditorControlByte` drops `fromControlByte`'s
-        // `.insert_newline`, `shortcuts.zig:26`, `:31-41`;
-        // `src/ui/input/runtime.zig:103-108`), so
-        // C-j answers the marked choice (`approval_decision.zig:141`) at a
-        // choice and in an open draft, which it sends. A kitty or xterm
-        // Ctrl+J is the byte replayed (`app_input_runtime.zig:950-953`,
-        // `:746-756`). Before, xfx's question swallowed every one of them.
-        let mut wrong = Vec::new();
-        for review in [false, true] {
-            let plane = if review {
-                "the review plane"
-            } else {
-                "the band"
-            };
-            for (name, key) in CTRL_J {
-                let mut shell = asking_on(review);
-                shell.route_bytes(key);
-                let answered = shell.controlled();
-                if answered != answer_of(ApprovalAnswer::Once, None) {
-                    wrong.push(format!("{plane}, choice 1, {name}: {answered:?}"));
-                }
-                let mut shell = asking_on(review);
-                shell.route_bytes(b"\x1b[B");
-                delivered(&mut shell);
-                shell.route_bytes(key);
-                let answered = shell.controlled();
-                if answered != answer_of(ApprovalAnswer::Always, None) {
-                    wrong.push(format!("{plane}, choice 2, {name}: {answered:?}"));
-                }
-                let mut shell = drafting_ab_after_a_kill(review);
-                shell.route_bytes(key);
-                let answered = shell.controlled();
-                if answered != answer_of(ApprovalAnswer::Once, Some("ab ")) {
-                    wrong.push(format!("{plane}, a draft, {name}: {answered:?}"));
-                }
-            }
-        }
-        assert!(wrong.is_empty(), "{wrong:#?}");
-    }
-
-    #[test]
-    fn a_meta_prefixed_ctrl_j_report_answers_a_permission_question_as_the_byte() {
-        // Train 16's join of APPROVAL-CTRL-J with META-PREFIX-DECODE: each
-        // report of [`CTRL_J`] with a second `ESC` before it is the byte to fx
-        // (`ESC ESC` sets the prefix, `escape_parser.zig:552-555@481104fd`;
-        // the report carries it, `:686-691`; the Ctrl+letter rule ignores
-        // it, `:255-258`), so it answers as C-j does: the marked choice at a
-        // choice, and an open draft sent, on both planes.
-        let mut wrong = Vec::new();
-        for review in [false, true] {
-            let plane = if review {
-                "the review plane"
-            } else {
-                "the band"
-            };
-            for (name, key) in CTRL_J.iter().filter(|(_, key)| key.first() == Some(&0x1b)) {
-                let key = [&[0x1b][..], key].concat();
-                let mut shell = asking_on(review);
-                shell.route_bytes(&key);
-                let answered = shell.controlled();
-                if answered != answer_of(ApprovalAnswer::Once, None) {
-                    wrong.push(format!("{plane}, choice 1, esc {name}: {answered:?}"));
-                }
-                let mut shell = drafting_ab_after_a_kill(review);
-                shell.route_bytes(&key);
-                let answered = shell.controlled();
-                if answered != answer_of(ApprovalAnswer::Once, Some("ab ")) {
-                    wrong.push(format!("{plane}, a draft, esc {name}: {answered:?}"));
-                }
-            }
-        }
-        assert!(wrong.is_empty(), "{wrong:#?}");
-    }
-
-    #[test]
-    fn ctrl_j_read_with_a_change_waits_for_the_frame_as_enter_does() {
-        // C-j is an affirmative where Enter is, so it meets the same check:
-        // fx takes none while a modal frame is pending
-        // (`input_approval_runtime.zig:191-218@481104fd`), and a move or a
-        // draft edit asks for one (`:117`, `:125`; `:79-89`;
-        // `app_input_runtime.zig:1251-1255`). A move, or a letter in a draft,
-        // and C-j in one read answer nothing; the C-j after the frame answers
-        // what it shows. At a command too: xfx holds every approval to it
-        // (the dispatcher's decision, `docs/parity.md`).
-        // `fx-p5-approval-ctrl-j-40x120-{edit-down-ctrl-j,write-letter-ctrl-j}`.
-        let mut wrong = Vec::new();
-        for (name, key) in CTRL_J {
-            for review in [false, true] {
-                let plane = if review {
-                    "the review plane"
-                } else {
-                    "the band"
-                };
-                let mut shell = asking_on(review);
-                shell.route_bytes(&[&b"\x1b[B"[..], key].concat());
-                if let Some(answered) = shell.controlled() {
-                    wrong.push(format!(
-                        "{plane}, down and {name} in one read: {answered:?}"
-                    ));
-                    continue;
-                }
-                if !shell.marked().contains("\u{276f} 2") {
-                    wrong.push(format!("{plane}, down and {name}: {:?}", shell.marked()));
-                }
-                delivered(&mut shell);
-                shell.route_bytes(key);
-                let answered = shell.controlled();
-                if answered != answer_of(ApprovalAnswer::Always, None) {
-                    wrong.push(format!("{plane}, {name} after the frame: {answered:?}"));
-                }
-                let mut shell = drafting_ab_after_a_kill(review);
-                shell.route_bytes(&[&b"x"[..], key].concat());
-                if let Some(answered) = shell.controlled() {
-                    wrong.push(format!("{plane}, x and {name} in one read: {answered:?}"));
-                    continue;
-                }
-                if !shell.drafting() {
-                    wrong.push(format!("{plane}, x and {name}: the draft lost the keys"));
-                }
-                delivered(&mut shell);
-                shell.route_bytes(key);
-                let answered = shell.controlled();
-                if answered != answer_of(ApprovalAnswer::Once, Some("ab x")) {
-                    wrong.push(format!(
-                        "{plane}, the draft's {name} after the frame: {answered:?}"
-                    ));
-                }
-            }
-            let mut shell = shell(24, 80);
-            asking_for(&mut shell, asked_to_run());
-            shell.route_bytes(&[&b"\x1b[B"[..], key].concat());
-            if let Some(answered) = shell.controlled() {
-                wrong.push(format!(
-                    "a command, down and {name} in one read: {answered:?}"
-                ));
-                continue;
-            }
-            delivered(&mut shell);
-            shell.route_bytes(key);
-            let answered = shell.controlled();
-            if answered != answer_of(ApprovalAnswer::Always, None) {
-                wrong.push(format!("a command, {name} after the frame: {answered:?}"));
-            }
-        }
-        assert!(wrong.is_empty(), "{wrong:#?}");
-    }
-
-    #[test]
-    fn ctrl_j_at_deny_refuses_at_once_as_enter_does() {
-        // fx gates the affirmatives only (`decision != .deny`,
-        // `input_approval_runtime.zig:191@481104fd`): C-j on choice 3 is a
-        // refusal, answered at once with a move read with it or a draft edit
-        // unseen, and the deny draft goes with it, as Enter's does.
-        // `fx-p5-approval-ctrl-j-40x120-cmd2-ask` follows Down Down C-j.
-        let mut wrong = Vec::new();
-        for (name, key) in CTRL_J {
-            for request in [asked(), asked_to_run()] {
-                let what = request.tool;
-                let mut shell = shell(24, 80);
-                asking_for(&mut shell, request);
-                shell.route_bytes(&[&b"\x1b[B\x1b[B"[..], key].concat());
-                let answered = shell.controlled();
-                if answered != answer_of(ApprovalAnswer::Deny, None) {
-                    wrong.push(format!("{what}, down down and {name}: {answered:?}"));
-                }
-            }
-            for review in [false, true] {
-                let mut shell = asking_on(review);
-                shell.route_bytes(b"\x1b[B\x1b[B");
-                delivered(&mut shell);
-                shell.route_bytes(b"\tno");
-                delivered(&mut shell);
-                shell.route_bytes(&[&b"x"[..], key].concat());
-                let answered = shell.controlled();
-                if answered != answer_of(ApprovalAnswer::Deny, Some("nox")) {
-                    wrong.push(format!(
-                        "review {review}, x and {name} in the deny draft: {answered:?}"
-                    ));
-                }
-            }
-        }
-        assert!(wrong.is_empty(), "{wrong:#?}");
-    }
-
-    #[test]
-    fn ctrl_j_at_a_question_over_the_status_panel_answers_the_question_not_the_panel() {
+    fn ctrl_j_at_a_question_over_the_status_panel_reaches_neither() {
         // fx's approval takes a raw byte before any menu does
         // (`routeActiveModalInput`, `app_input_runtime.zig:1161-1185
         // @481104fd`, ahead of the MCP menu and the compact menus --
@@ -27145,8 +26686,8 @@ mod tests {
         // next row, `:1205`); the picker's C-j yields to it
         // (`composerPickerSurfaceVisible`, `:1110-1116`), and so does the
         // full transcript (`screenOwnsInput`, `input_full_transcript_runtime.zig:30-34`).
-        // So with the panel open under the question C-j answers the question
-        // and the panel is where it was when the answer gives it back.
+        // So with the panel open under the question C-j does nothing to either
+        // and the panel is where it was when Enter's answer gives it back.
         // `fx-p5-approval-ctrl-j-panel-40x120-approval-ctrl-j`.
         let mut wrong = Vec::new();
         for (name, key) in CTRL_J {
@@ -27172,6 +26713,8 @@ mod tests {
                 shell.settle_band(started);
                 delivered(&mut shell);
                 shell.route_bytes(key);
+                assert_eq!(shell.controlled(), None, "review {review}, {name}");
+                shell.route_bytes(b"\r");
                 let answered = shell.controlled();
                 if answered != answer_of(ApprovalAnswer::Once, None) {
                     wrong.push(format!("review {review}, {name}: {answered:?}"));
@@ -27192,26 +26735,37 @@ mod tests {
     }
 
     #[test]
-    fn keys_fx_does_not_read_as_ctrl_j_still_do_nothing_at_a_question() {
-        // Not C-j to fx: a kitty key **release** (`escape_parser.zig:774-777
-        // @481104fd`, `.ignore`); Alt-C-j in the legacy spelling, `ESC LF`,
-        // which is `.insert_newline` (`:515-519`), no draft action
-        // (`approvalDraftActionFromShortcut`, `src/ui/input/runtime.zig:94`)
-        // and nothing at the question (`input_approval_runtime.zig:128`); and
-        // Alt-j, no Ctrl, `.ignore` (`escape_parser.zig:265`). Each leaves the
-        // choice, the draft and the receipt as they were, so the Enter after
-        // it answers what the last frame showed.
-        let mut wrong = Vec::new();
+    fn only_enter_answers_a_permission_question() {
+        // fx v0.0.21: `'\r' => .submit` alone (`approvalActionFromByte`,
+        // `src/ui/input/runtime.zig`). C-j in every spelling of [`CTRL_J`], with
+        // a second `ESC` before the reports too, and what is no C-j at all: a
+        // kitty key release, `ESC LF` and Alt-j. On either plane each leaves the
+        // choice, the draft and the receipt as they were, so the Enter after it
+        // answers what the last frame showed.
+        let mut keys: Vec<(String, Vec<u8>)> = CTRL_J
+            .iter()
+            .map(|(name, key)| (name.to_string(), key.to_vec()))
+            .collect();
+        for (name, key) in &CTRL_J[1..] {
+            keys.push((format!("esc {name}"), [&[0x1b][..], key].concat()));
+        }
         for (name, key) in [
             ("kitty ctrl+j release", &b"\x1b[106;5:3u"[..]),
             ("esc lf", b"\x1b\n"),
             ("kitty alt+j", b"\x1b[106;3u"),
         ] {
+            keys.push((name.to_string(), key.to_vec()));
+        }
+        let mut wrong = Vec::new();
+        for ((name, key), review) in keys
+            .iter()
+            .flat_map(|key| [false, true].map(|review| (key, review)))
+        {
             for draft in [false, true] {
                 let mut shell = if draft {
-                    drafting_ab_after_a_kill(false)
+                    drafting_ab_after_a_kill(review)
                 } else {
-                    asking_on(false)
+                    asking_on(review)
                 };
                 let receipt = format!("{:?}", shell.readiness);
                 shell.route_bytes(key);
@@ -30776,7 +30330,6 @@ mod tests {
                         Instant::now(),
                         0,
                         80,
-                        Duration::ZERO,
                         super::super::activity::Colours {
                             label: "",
                             dim: "",
@@ -32873,49 +32426,22 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_j_at_a_rule_confirmation_answers_as_enter_does_on_either_choice() {
-        // fx v0.0.16 asks a rule change in its approval prompt, confirmation-
-        // only (`syncRuleManagement`, `approval_prompt.zig:119-146@481104fd`),
-        // so the approval's byte map is its: `'\r', '\n' => .submit`
-        // (`approvalActionFromByte`, `src/ui/input/runtime.zig:64`), the marked
-        // choice's decision (`approval_decision.zig:141`, `:75-80`) -- Confirm
-        // makes the change, Cancel says it was cancelled
-        // (`submitRuleManagementChoice`, `input_approval_runtime.zig:257-328`).
-        // Every spelling APPROVAL-CTRL-J's question takes, on either choice.
-        let mut wrong = Vec::new();
+    fn ctrl_j_at_a_rule_confirmation_answers_nothing_on_either_choice() {
+        // A rule change is asked in fx's approval prompt, whose only answering
+        // byte is Enter (`approvalActionFromByte`,
+        // `src/ui/input/runtime.zig@v0.0.21`).
         for (name, bytes) in CTRL_J {
             let (_home, _workspace, rules, mut shell) = remembering_shell();
             shell.route_bytes(REMEMBER_A);
-            shell.route_bytes(b"\x1b[B");
-            shell.route_bytes(bytes);
-            let said = shell.document();
-            if shell.rule_confirm.is_some()
-                || said
-                    != [
-                        "» permissions: saved-session permission change cancelled".to_string(),
-                        String::new(),
-                    ]
-            {
-                wrong.push(format!("{name} on Cancel: {said:?}"));
+            for want in ["Confirm", "Cancel"] {
+                assert_eq!(rule_mark(&shell), Some(want), "{name}");
+                shell.route_bytes(bytes);
+                assert_eq!(rule_mark(&shell), Some(want), "{name}");
+                shell.route_bytes(b"\x1b[B");
             }
-            shell.route_bytes(REMEMBER_A);
-            shell.route_bytes(bytes);
-            let said = shell.document();
-            let kept = crate::permission::session_rules::load(&rules)
-                .map(|state| state.rules.len())
-                .unwrap_or(0);
-            if shell.rule_confirm.is_some()
-                || kept != 1
-                || said
-                    != [
-                        "» permissions: saved-session permission rule updated".to_string(),
-                        String::new(),
-                    ]
-            {
-                wrong.push(format!("{name} on Confirm: {said:?}, {kept} kept"));
-            }
+            assert_eq!(shell.document(), Vec::<String>::new(), "{name}");
+            assert!(!rules.exists(), "{name} kept a rule");
         }
-        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     #[test]
@@ -34419,31 +33945,19 @@ mod tests {
     }
 
     #[test]
-    fn the_handoff_gives_the_command_a_line_to_itself() {
-        // `fx-quit-40x120-quit` v0.0.21: `Resume this session with:` and,
-        // under it and not set in, `fx --resume mwTJ7A3tyRnN`.
-        let id = "1759800000000-0123456789abcdef";
+    fn the_handoff_is_upstreams_two_rows_naming_the_xfx_command() {
         assert_eq!(
-            resume_handoff(id, false, PALETTE),
-            format!("\u{1b}[38;5;245mResume this session with:\nxfx --resume {id}\u{1b}[0m\n")
+            resume_handoff("abc", false, PALETTE),
+            "\u{1b}[38;5;245mResume this session with:\nxfx --resume abc\u{1b}[0m\n"
         );
-        // The light theme's dim grey (`theme.zig:128`), and the flag of a
-        // Bash-only session.
+        // A Bash-only session's command says so, and the light theme has its
+        // own dim grey.
         let light = Palette {
             mode: super::super::theme::Mode::Light,
         };
         assert_eq!(
-            resume_handoff(id, true, light),
-            format!(
-                "\u{1b}[38;5;247mResume this session with:\nxfx --bash-only --resume {id}\u{1b}[0m\n"
-            )
-        );
-        // Whatever the width of the screen the session was on.
-        let shell = shell(24, 40);
-        let id = crate::session::SessionId::parse(id).expect("an id");
-        assert_eq!(
-            shell.resume_handoff(&id),
-            resume_handoff(id.as_str(), false, PALETTE)
+            resume_handoff("abc", true, light),
+            "\u{1b}[38;5;247mResume this session with:\nxfx --bash-only --resume abc\u{1b}[0m\n"
         );
     }
 
@@ -56795,15 +56309,22 @@ mod tests {
         shell
     }
 
+    /// The rows of the document that hold something.
+    fn filled_rows(shell: &mut Fixture) -> Vec<String> {
+        let mut rows = shell.released();
+        rows.retain(|row| !row.trim().is_empty());
+        rows
+    }
+
     #[test]
-    fn compact_asks_the_runtime_and_says_so_on_the_row_and_nowhere_else() {
+    fn compact_asks_the_runtime_and_says_so_on_the_row_and_then_in_one_line() {
         let mut shell = with_a_turn();
         shell.route_bytes(b"/compact\r");
         assert_eq!(shell.picks_up(), TurnWork::Compact);
         let now = Instant::now();
         assert_eq!(
             compaction_row(&mut shell, now).as_deref(),
-            Some("\u{2022} Preparing compaction (0s)")
+            Some("\u{2022} Compacting 0% (0s)")
         );
         // The marker and the label in the activity grey, as the turn's row
         // is painted (`receipts/w4/fx-compact-40x120-compacting-1.9s`:
@@ -56812,12 +56333,31 @@ mod tests {
             .activity_row
             .as_deref()
             .is_some_and(|row| row.contains(&format!("{}\u{2022}", PALETTE.activity()))));
-        shell.apply(UiEvent::Compaction(compaction::Update::Summarizing));
-        // The clock is the compaction's own, from the keystroke's tick.
-        let row = compaction_row(&mut shell, now + Duration::from_millis(2_100)).expect("a row");
-        assert!(row.ends_with("Compacting (2s)"), "{row:?}");
-        // Nothing in the document, before or after it ends.
-        assert!(shell.document().is_empty());
+        // The clock is the compaction's own, from the keystroke, and the wait
+        // for its notes moves the number.
+        let mut row_after = |update, millis| {
+            shell.apply(UiEvent::Compaction(update));
+            let row = compaction_row(&mut shell, now + Duration::from_millis(millis));
+            assert!(
+                shell.document().is_empty(),
+                "it runs, and the document says so"
+            );
+            row.map(|row| row[row.find('C').expect("a label")..].to_string())
+        };
+        use crate::agent::compact::Progress::{Asked, Written};
+        use compaction::Update::{Notes, Saving};
+        for (update, millis, row) in [
+            (Notes(Asked), 2_100, "Compacting 1% (2s)"),
+            (Notes(Written(50)), 3_100, "Compacting 50% (3s)"),
+            (Notes(Written(100)), 3_200, "Compacting 99% (3s)"),
+            (Saving, 3_300, "Compacting 100% (3s)"),
+        ] {
+            let got = row_after(update, millis);
+            assert!(
+                got.as_deref().is_some_and(|got| got == row),
+                "{row}: {got:?}"
+            );
+        }
         shell.apply(UiEvent::Compaction(compaction::Update::Settled(
             compaction::Feedback::Succeeded,
         )));
@@ -56825,7 +56365,12 @@ mod tests {
             compaction_row(&mut shell, now + Duration::from_secs(3)),
             None
         );
-        assert!(shell.document().is_empty(), "a success wrote something");
+        assert_eq!(filled_rows(&mut shell), ["\u{2713} Context compacted (0s)"]);
+        // Told again, it has nothing more to say.
+        shell.apply(UiEvent::Compaction(compaction::Update::Settled(
+            compaction::Feedback::Succeeded,
+        )));
+        assert!(filled_rows(&mut shell).is_empty());
     }
 
     #[test]
@@ -56913,7 +56458,7 @@ mod tests {
             "a second compaction was asked"
         );
         assert!(compaction_row(&mut shell, Instant::now())
-            .is_some_and(|row| row.contains("Preparing compaction")));
+            .is_some_and(|row| row.contains("Compacting 0%")));
     }
 
     #[test]
@@ -56927,7 +56472,7 @@ mod tests {
         assert_eq!(shell.picks_up(), TurnWork::Submit("after it".to_string()));
         assert_eq!(shell.controlled(), None, "the compaction was cancelled");
         assert!(compaction_row(&mut shell, Instant::now())
-            .is_some_and(|row| row.contains("Preparing compaction")));
+            .is_some_and(|row| row.contains("Compacting 0%")));
     }
 
     #[test]
@@ -57103,7 +56648,7 @@ mod tests {
         shell.apply(UiEvent::Compaction(compaction::Update::Dropped));
         assert_eq!(
             compaction_row(&mut shell, Instant::now()).as_deref(),
-            Some("\u{2022} Preparing compaction (0s)")
+            Some("\u{2022} Compacting 0% (0s)")
         );
         let mut shell = with_a_turn();
         shell.apply(UiEvent::Compaction(compaction::Update::Dropped));
@@ -57186,23 +56731,51 @@ mod tests {
     }
 
     #[test]
-    fn an_automatic_compaction_takes_the_turns_row_on_the_turns_clock() {
+    fn an_automatic_compaction_counts_its_own_time_and_the_turns_clock_waits_for_it() {
+        // `activity_status.zig:390-412@v0.0.21`: 10m15s into the turn.
         let mut shell = with_a_turn();
-        let started = turn_running(&mut shell, b"a long one\r");
+        turn_running(&mut shell, b"a long one\r");
+        let now = Instant::now();
+        let secs = Duration::from_secs;
+        shell.activity.begin(now - secs(615));
         shell.apply(UiEvent::Compaction(compaction::Update::Began {
             automatic: true,
         }));
-        shell.apply(UiEvent::Compaction(compaction::Update::Summarizing));
-        let row =
-            compaction_row(&mut shell, started + Duration::from_millis(3_200)).expect("a row");
-        assert!(row.ends_with("Compacting (3s)"), "{row:?}");
+        let mut row = |after| compaction_row(&mut shell, now + secs(after)).expect("a row");
+        assert!(row(0).ends_with("Compacting 0% (0s)"), "{:?}", row(0));
+        assert!(row(41).ends_with("Compacting 0% (40s)"), "{:?}", row(41));
         shell.apply(UiEvent::Compaction(compaction::Update::Settled(
             compaction::Feedback::Succeeded,
         )));
-        let row =
-            compaction_row(&mut shell, started + Duration::from_millis(3_300)).expect("a row");
-        assert!(row.contains("Thinking (3s)"), "the turn goes on: {row:?}");
-        assert!(shell.document().is_empty());
+        let mut row = |after| compaction_row(&mut shell, now + secs(after)).expect("a row");
+        assert!(row(41).contains("Thinking (10m15s)"), "{:?}", row(41));
+        assert!(row(46).contains("Thinking (10m20s)"), "{:?}", row(46));
+    }
+
+    #[test]
+    fn a_turn_that_compacted_says_so_once_and_leaves_it_out_of_its_time() {
+        // `tui-compaction-activity.test.ts:747-760@v0.0.21`.
+        for (feedback, line) in [
+            (
+                compaction::Feedback::Succeeded,
+                Some("\u{2713} Context compacted (40s)"),
+            ),
+            (compaction::Feedback::NoOp, None),
+        ] {
+            let mut shell = with_a_turn();
+            turn_running(&mut shell, b"a long one\r");
+            let now = Instant::now();
+            shell.tally.started = Some(now - Duration::from_secs(100));
+            let began = now - Duration::from_secs(40);
+            shell.compaction = Some(Compaction::began(true, began));
+            shell.apply(UiEvent::Compaction(compaction::Update::Settled(feedback)));
+            assert_eq!(filled_rows(&mut shell), Vec::from_iter(line));
+            shell.apply(UiEvent::Delta("ANSWER".to_string()));
+            shell.apply(UiEvent::TurnEnded { failure: None });
+            let ended = filled_rows(&mut shell);
+            assert_eq!(ended.len(), 2, "{ended:?}");
+            assert!(ended[1].starts_with("  1m 0s"), "{ended:?}");
+        }
     }
 
     #[test]
@@ -57262,10 +56835,17 @@ mod tests {
         shell.route_bytes(b"/new\r");
         assert_eq!(compaction_row(&mut shell, Instant::now()), None);
         // What the cancelled compaction still says is about the old one.
-        shell.apply(UiEvent::Compaction(compaction::Update::Settled(
+        // One that was already saved says no word of it on the new screen.
+        for feedback in [
             compaction::Feedback::Cancelled,
-        )));
-        assert_eq!(compaction_row(&mut shell, Instant::now()), None);
+            compaction::Feedback::Succeeded,
+        ] {
+            shell.apply(UiEvent::Compaction(compaction::Update::Settled(feedback)));
+            assert_eq!(compaction_row(&mut shell, Instant::now()), None);
+            assert!(!filled_rows(&mut shell)
+                .iter()
+                .any(|row| row.contains("ompact")));
+        }
     }
 
     /// A shell over the capture's workspace (`research/media-ext/scenarios/
@@ -61904,7 +61484,7 @@ mod tests {
                         .submit(TurnWork::Compact)
                         .expect("the compaction");
                     let _ = shell.picks_up();
-                    shell.compaction = Some(Compaction::began(false));
+                    shell.compaction = Some(Compaction::began(false, Instant::now()));
                 }
             }
             wire.push(status_of(&mut shell));
@@ -61966,7 +61546,7 @@ mod tests {
             .submit(TurnWork::Compact)
             .expect("the compaction");
         let _ = shell.picks_up();
-        shell.compaction = Some(Compaction::began(false));
+        shell.compaction = Some(Compaction::began(false, Instant::now()));
         assert_eq!(status_of(&mut shell).as_deref(), Some("working"));
         shell.apply(UiEvent::Compaction(compaction::Update::Settled(
             compaction::Feedback::Failed,
@@ -61983,7 +61563,7 @@ mod tests {
             .submit(TurnWork::Compact)
             .expect("the compaction");
         let _ = shell.picks_up();
-        shell.compaction = Some(Compaction::began(false));
+        shell.compaction = Some(Compaction::began(false, Instant::now()));
         assert_eq!(status_of(&mut shell).as_deref(), Some("working"));
         shell.apply(UiEvent::Compaction(compaction::Update::Settled(
             compaction::Feedback::Succeeded,
@@ -63697,39 +63277,8 @@ mod tests {
     }
 
     #[test]
-    fn a_meta_prefixed_ctrl_j_report_at_choice_2_answers_always_as_the_byte() {
-        // Train 16's round 2 (opus's S1), beside
-        // `a_meta_prefixed_ctrl_j_report_answers_a_permission_question_as_the_byte`:
-        // the marked choice a prefixed report answers is choice 2 once the
-        // mark is there, the session's `Always`, as for Enter and a bare C-j
-        // (`.submit` is `selectedDecision()`, `approval_decision.zig:141
-        // @481104fd`). These two cases sit at the end of the module so that
-        // no line a reference names moves.
-        let mut wrong = Vec::new();
-        for review in [false, true] {
-            let plane = if review {
-                "the review plane"
-            } else {
-                "the band"
-            };
-            for (name, key) in CTRL_J.iter().filter(|(_, key)| key.first() == Some(&0x1b)) {
-                let key = [&[0x1b][..], key].concat();
-                let mut shell = asking_on(review);
-                shell.route_bytes(b"\x1b[B");
-                delivered(&mut shell);
-                shell.route_bytes(&key);
-                let answered = shell.controlled();
-                if answered != answer_of(ApprovalAnswer::Always, None) {
-                    wrong.push(format!("{plane}, choice 2, esc {name}: {answered:?}"));
-                }
-            }
-        }
-        assert!(wrong.is_empty(), "{wrong:#?}");
-    }
-
-    #[test]
     fn a_meta_prefixed_key_split_by_the_pair_flush_in_an_amendment_cancels_as_fxs() {
-        // The same join, with `ESC ESC` and the key in two reads across the
+        // Train 16's join, with `ESC ESC` and the key in two reads across the
         // pair's stage. fx resolves the pair 30 ms after its second ESC as
         // one Escape, and the pair is one lone ESC from then on
         // (`terminal_action_decoder.zig:174-183`, `main.zig:187@481104fd`;

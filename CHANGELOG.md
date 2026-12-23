@@ -110,6 +110,12 @@ upstream `fx`.** What is and is not implemented lives in
   name, and `<br>` starts a new line in a cell.
 - The numbers of a list line up from 1 to 999, what is nested in an item moves
   with its number, and a wrapped list item in a quote continues under its text.
+- A question of the model's keeps its line breaks and shows Markdown, and so does
+  each choice's description. A question taller than the screen is cut short and
+  its choices scroll, where it was refused before.
+- An empty custom answer to a question is no longer sent. The field stays open.
+- Ctrl+J, the composer's new line, no longer answers a question, a permission
+  question or a rule's confirmation. Only Enter does.
 
 ### Changed
 
@@ -123,6 +129,9 @@ upstream `fx`.** What is and is not implemented lives in
   dropped; one that was written stays.
 - `xfx ask --json` writes `assistant_restarted` when an answer was cut and starts
   over. Its `discarded` is the text to drop. `final` holds only the whole answer.
+- While xfx compacts, the row says how far it has come and for how long, as in
+  `Compacting 23% (53s)`, and one line in the transcript says how long it took.
+  A turn's own time no longer counts it.
 - A turn has no step limit unless `max_agent_steps` or `XFX_MAX_AGENT_STEPS`
   sets one. The default was 25. A goal run from the command line stops after 200
   steps when neither is set.

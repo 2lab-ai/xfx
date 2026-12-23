@@ -1,0 +1,38 @@
+# A question of several Markdown lines, its descriptions in Markdown, then a
+# question of one line: the panel, the panel on a narrower screen and back, the
+# answered batch, and that batch in the full transcript at both widths.
+gateway question-markdown.json
+wait 3
+type plan it
+key Enter
+until shown enter answer
+wait 1
+snap panel
+key Down
+wait 0.4
+snap down
+resize 40x60
+wait 1.5
+snap panel-60
+resize 40x120
+wait 1.5
+snap panel-120
+key 1
+wait 0.6
+snap one-line
+key 2
+wait 2.5
+snap answered
+key C-o
+wait 1.5
+snap ctrlo-120
+key C-o
+wait 1
+resize 40x60
+wait 1.5
+key C-o
+wait 1.5
+snap ctrlo-60
+key C-o
+wait 1
+gwlog

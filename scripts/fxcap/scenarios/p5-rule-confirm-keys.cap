@@ -5,15 +5,13 @@
 # (app_input_runtime.zig:1161-1185, :964-971). Tab, Right, Left, Alt-f and
 # Alt-b move the mark, wrapping (approval_decision.zig:142-151, :214-229;
 # input_approval_runtime.zig:90-110); C-p, C-n, `3`, Shift-Up and Ctrl-Up
-# do nothing; C-j answers as Enter does, here on Cancel and then on Confirm
-# (src/ui/input/runtime.zig:64); C-c is Cancel (`3 => .deny`, :63;
+# do nothing; C-c is Cancel (`3 => .deny`, :63;
 # input_approval_runtime.zig:267-275); Escape closes it saying nothing; a
 # kitty Ctrl+J is the byte replayed. One `key` line is one tmux send-keys,
 # one write. The session is open from launch on both (PERMISSIONS-EARLY), so
 # no turn first; the turn at the end is read under the deny confirmed last.
 # Since fx v0.0.19 C-j, and the kitty Ctrl+J, answer nothing here: an Escape
-# after each closes the prompt they leave up (it finds an empty composer where
-# they answered), and fx confirms the last rule with Enter.
+# after each closes the prompt they leave up, and Enter confirms the last rule.
 fx: env FX_AUTO_UPGRADE=0
 gateway p5-permissions-early-read-turn.json
 work permissions-early-ws
@@ -82,11 +80,11 @@ wait 1
 snap kitty-ctrl-j
 key Escape
 wait 0.8
-fx: type /permissions remember deny read_file {"path":"a.txt"}
-fx: key Enter
-fx: until shown 1. Confirm
-fx: key Enter
-fx: wait 1
+type /permissions remember deny read_file {"path":"a.txt"}
+key Enter
+until shown 1. Confirm
+key Enter
+wait 1
 type read it
 key Enter
 wait 3

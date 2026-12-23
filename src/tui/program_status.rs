@@ -39,9 +39,10 @@ const PREFIX: &str = "\x1b]7501;";
 const TERMINATOR: &str = "\x1b\\";
 /// The name the record is kept under.
 pub(crate) const APP: &str = "xfx";
-/// Keeps `msg` to one short line. The protocol allows 2048 decoded bytes
-/// (`program_status.zig:23-24`).
-pub(crate) const MAX_MESSAGE_BYTES: usize = 256;
+/// Keeps `msg` to one line of the most the protocol allows
+/// (`max_message_bytes`, `program_status.zig:41-45@v0.0.21`): a terminal
+/// discards a report past it.
+pub(crate) const MAX_MESSAGE_BYTES: usize = 2048;
 /// What base64 makes of [`MAX_MESSAGE_BYTES`], padding included.
 pub(crate) const MAX_ENCODED_MESSAGE: usize = MAX_MESSAGE_BYTES.div_ceil(3) * 4;
 const MAX_REPORT_BYTES: usize = PREFIX.len()
@@ -229,9 +230,11 @@ pub(crate) fn of_compaction(feedback: super::compaction::Feedback) -> Option<Out
     match feedback {
         Feedback::Succeeded => Some(Outcome::Completed),
         Feedback::Cancelled => Some(Outcome::Interrupted),
-        Feedback::NotStarted | Feedback::Failed | Feedback::TooLarge | Feedback::Unconfirmed => {
-            Some(Outcome::Failed)
-        }
+        Feedback::NoCredential
+        | Feedback::NotStarted
+        | Feedback::Failed
+        | Feedback::TooLarge
+        | Feedback::Unconfirmed => Some(Outcome::Failed),
         Feedback::NoOp | Feedback::Busy => None,
     }
 }
@@ -540,7 +543,11 @@ mod tests {
         assert_eq!(report.bytes.matches('\x1b').count(), 2);
         assert!(report.bytes.ends_with(TERMINATOR));
 
-        let long = "é".repeat(200);
+        // Whole up to the bound, and cut at a character past it.
+        let whole = "é".repeat(1024);
+        let report = reporter.update(permission(&whole)).expect("a report");
+        assert_eq!(decoded_message(&report.bytes), whole.as_bytes());
+        let long = "é".repeat(1025);
         let long_report = reporter.update(permission(&long)).expect("a report");
         let message = decoded_message(&long_report.bytes);
         assert!(message.len() <= MAX_MESSAGE_BYTES);
@@ -564,7 +571,7 @@ mod tests {
             "a\x1b[2J\x1b]52;c;aGVsbG8=\x07b",
             "c\u{7f}d\u{85}e\u{9b}1m\u{9d}f",
             "zero\u{200b}width\u{feff}",
-            &"\u{202e}x".repeat(300),
+            &"\u{202e}x".repeat(600),
         ];
         let mut reporter = Reporter::default();
         for (n, text) in cases.iter().enumerate() {
@@ -624,6 +631,7 @@ mod tests {
             Some(Outcome::Interrupted)
         );
         for failed in [
+            Feedback::NoCredential,
             Feedback::NotStarted,
             Feedback::Failed,
             Feedback::TooLarge,
@@ -644,7 +652,7 @@ mod tests {
     #[test]
     fn a_report_names_xfx_and_the_bound_is_upstreams() {
         assert!(IDLE.contains(":app=xfx"));
-        assert_eq!(MAX_ENCODED_MESSAGE, 344);
-        assert_eq!(MAX_REPORT_BYTES, 7 + 34 + 3 + 5 + 344 + 2);
+        assert_eq!(MAX_ENCODED_MESSAGE, 2732);
+        assert_eq!(MAX_REPORT_BYTES, 7 + 34 + 3 + 5 + 2732 + 2);
     }
 }

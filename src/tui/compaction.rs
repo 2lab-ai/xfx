@@ -1,27 +1,27 @@
 //! A compaction, on the row above the divider.
 //!
-//! Upstream shows a compaction **only** there, and never in the transcript
-//! (`compactionProjection`, `vercel-labs/fx@c1db9191
-//! src/core/output/activity_status.zig:16-41`; its e2e asserts neither the
-//! inline nor the full transcript mentions one, `tui-compaction-activity.test.ts:228-241`):
+//! Upstream shows a compaction there while it runs, and leaves one line of it
+//! in the transcript when it has succeeded (`compactionProjection`,
+//! `compactionDoneNotice`, `src/core/output/activity_status.zig:15-58@v0.0.21`):
 //!
-//! - while it runs, `• Preparing compaction (0s)` until the notes request is
-//!   about to go, then `• Compacting (3s)`, and `• Stopping compaction` once
-//!   the user has asked it to stop -- the turn row's blinking marker and
-//!   clock, with no token count (`:254`);
-//! - when it ends, nothing for a success, and otherwise one sentence in its
-//!   tone's grey (`compactionFeedbackLabel`, `:43-67`). "No context to
-//!   compact." and the busy refusal go after 1500 ms; a failure and a cancel
-//!   stay until an Escape or the next submission dismisses them
-//!   (`compaction_activity.zig:118-124`, `input_submit_runtime.zig:628-635`,
-//!   `app_input_runtime.zig:3158`).
+//! - while it runs, `• Compacting 23% (53s)`: how far its notes have come
+//!   ([`Number`]), 100 only while the checkpoint is saved, and the time since
+//!   it began -- the turn row's blinking marker, with no token count. Once the
+//!   user has asked it to stop, `• Stopping compaction (54s)`;
+//! - when it succeeds the row goes, and the transcript says how long it took;
+//! - otherwise one sentence in its tone's grey (`compactionFeedbackLabel`).
+//!   "No context to compact." and the busy refusal go after 1500 ms; a
+//!   failure and a cancel stay until an Escape or the next submission
+//!   dismisses them (`compaction_activity.zig:118-124`,
+//!   `input_submit_runtime.zig:628-635`, `app_input_runtime.zig:3158`).
 //!
-//! A manual compaction's clock is its own; an automatic one runs inside a
-//! turn and reads the turn's (`compactionClock`, `activity_status.zig:9-14`).
+//! The clock is the compaction's own, whatever started it; the turn it runs in
+//! holds its own still meanwhile (`src/core/output/turn_clock.zig@v0.0.21`).
 
 use std::time::{Duration, Instant};
 
-use super::activity::{marked_row, Colours};
+use super::activity::{marked_row, spoken, Colours};
+use crate::agent::compact::Progress;
 
 /// How long "No context to compact." and the busy refusal stay
 /// (`compaction_activity.zig:123`).
@@ -39,7 +39,9 @@ pub(crate) enum Feedback {
     Busy,
     /// The user stopped it.
     Cancelled,
-    /// It could not start: the provider could not be reached to ask.
+    /// It could not start: there is no provider to ask with these settings.
+    NoCredential,
+    /// It could not start for another reason.
     NotStarted,
     /// The notes could not be written, or the checkpoint could not be saved.
     Failed,
@@ -67,6 +69,9 @@ impl Feedback {
             Self::NoOp => "No context to compact.",
             Self::Busy => "Wait for the active work to finish before compacting context.",
             Self::Cancelled => "Compaction cancelled. Try /compact again when ready.",
+            Self::NoCredential => {
+                "Compaction was not started. Check authentication and try /compact again."
+            }
             Self::NotStarted => "Compaction was not started. Try /compact again.",
             Self::Failed => "Compaction failed. Try /compact again.",
             Self::TooLarge => {
@@ -81,7 +86,11 @@ impl Feedback {
     pub(crate) fn tone(self) -> Tone {
         match self {
             Self::Busy => Tone::Warning,
-            Self::NotStarted | Self::Failed | Self::TooLarge | Self::Unconfirmed => Tone::Danger,
+            Self::NoCredential
+            | Self::NotStarted
+            | Self::Failed
+            | Self::TooLarge
+            | Self::Unconfirmed => Tone::Danger,
             Self::Succeeded | Self::NoOp | Self::Cancelled => Tone::Neutral,
         }
     }
@@ -102,8 +111,10 @@ impl Feedback {
 pub(crate) enum Update {
     /// One has been chosen and nothing is sent yet. `automatic` is a turn's.
     Began { automatic: bool },
-    /// The notes request is about to be sent.
-    Summarizing,
+    /// How far its notes have come.
+    Notes(Progress),
+    /// The notes are written, and the checkpoint is being saved.
+    Saving,
     /// It is over.
     Settled(Feedback),
     /// A stop dropped it before the runtime took it, so it never began
@@ -121,10 +132,87 @@ pub(crate) enum Update {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
-    Preparing,
-    Compacting,
+    Running,
+    Saving,
     Stopping,
     Settled(Feedback),
+}
+
+/// The number on the row (`src/core/output/compaction_progress.zig@v0.0.21`).
+///
+/// The notes' own count moves only while the model writes them, and a model
+/// reads first, for minutes where the conversation is long. So a request earns
+/// a share of what is left of the row for the time it waits, always under half
+/// of it, and its notes fill the rest. One sent again goes on from the number
+/// the row shows.
+#[derive(Debug, Clone, Copy, Default)]
+struct Number {
+    /// What the row showed when the request in flight was sent, in hundredths
+    /// of a percent, and the notes' count then.
+    floor: u64,
+    base: u64,
+    /// The notes' count now.
+    notes: u64,
+    /// When that request was sent, while none of its notes have come.
+    asked: Option<Instant>,
+    waited: Duration,
+}
+
+/// The most the row shows before the notes are saved.
+const TOP: u64 = 99;
+/// A wait's share of the room left approaches this, in ten-thousandths, and
+/// is half of it after [`WAIT_HALF`].
+const WAIT_SHARE: u64 = 5_000;
+const WHOLE: u64 = 10_000;
+const WAIT_HALF: Duration = Duration::from_secs(60);
+
+impl Number {
+    /// The band was settled at `now`, which is what a wait is measured by.
+    fn seen(&mut self, now: Instant) {
+        if let Some(asked) = self.asked {
+            self.waited = self.waited.max(now.saturating_duration_since(asked));
+        }
+    }
+
+    fn told(&mut self, progress: Progress, now: Instant) {
+        match progress {
+            Progress::Asked => {
+                self.seen(now);
+                self.floor = self.hundredths();
+                self.base = self.notes;
+                self.asked = Some(now);
+                self.waited = Duration::ZERO;
+            }
+            Progress::Written(percent) => {
+                let notes = u64::from(percent).min(TOP);
+                if notes > self.notes {
+                    self.seen(now);
+                    self.notes = notes;
+                    self.asked = None;
+                }
+            }
+        }
+    }
+
+    /// The number, 0 to [`TOP`].
+    fn shown(&self) -> u64 {
+        self.hundredths() / 100
+    }
+
+    /// The same in hundredths, by one division, so that with no wait it is
+    /// the notes' own count.
+    fn hundredths(&self) -> u64 {
+        let millis = |time: Duration| u64::try_from(time.as_millis()).unwrap_or(u64::MAX / WHOLE);
+        let waited = millis(self.waited);
+        let wait = WAIT_SHARE * waited / (waited + millis(WAIT_HALF));
+        let room = TOP * 100 - self.floor;
+        // Nothing is left to write once every note is.
+        let (written, span) = match TOP - self.base {
+            0 => (0, 1),
+            span => (self.notes - self.base, span),
+        };
+        self.floor + room * (wait * span + (WHOLE - wait) * written) / (WHOLE * span)
+    }
 }
 
 /// The compaction the row is about, running or just ended.
@@ -132,9 +220,10 @@ enum Phase {
 pub(crate) struct Compaction {
     automatic: bool,
     phase: Phase,
-    /// When a manual one's clock started; settled on the band's next tick,
-    /// as the turn's is.
-    started: Option<Instant>,
+    number: Number,
+    started: Instant,
+    /// How long it ran, once it has ended.
+    took: Duration,
     /// When its sentence goes, for one that goes by itself.
     expires: Option<Instant>,
     /// A line was sent while it was stopping ([`Self::answer`]).
@@ -143,11 +232,13 @@ pub(crate) struct Compaction {
 
 impl Compaction {
     /// One that has begun and sent nothing yet.
-    pub(crate) fn began(automatic: bool) -> Self {
+    pub(crate) fn began(automatic: bool, now: Instant) -> Self {
         Self {
             automatic,
-            phase: Phase::Preparing,
-            started: None,
+            phase: Phase::Running,
+            number: Number::default(),
+            started: now,
+            took: Duration::ZERO,
             expires: None,
             answered: false,
         }
@@ -155,7 +246,7 @@ impl Compaction {
 
     /// One that ended before it began: refused at the keystroke.
     pub(crate) fn refused(feedback: Feedback, now: Instant) -> Self {
-        let mut compaction = Self::began(false);
+        let mut compaction = Self::began(false, now);
         compaction.settle(feedback, now);
         compaction
     }
@@ -169,9 +260,15 @@ impl Compaction {
         self.automatic
     }
 
-    pub(crate) fn summarizing(&mut self) {
-        if self.phase == Phase::Preparing {
-            self.phase = Phase::Compacting;
+    /// How far its notes have come.
+    pub(crate) fn told(&mut self, progress: Progress, now: Instant) {
+        self.number.told(progress, now);
+    }
+
+    /// Its notes are written and it is being saved.
+    pub(crate) fn saving(&mut self) {
+        if self.phase == Phase::Running {
+            self.phase = Phase::Saving;
         }
     }
 
@@ -203,14 +300,25 @@ impl Compaction {
 
     pub(crate) fn settle(&mut self, feedback: Feedback, now: Instant) {
         self.phase = Phase::Settled(feedback);
+        self.took = now.saturating_duration_since(self.started);
         self.expires = feedback.lifetime().map(|lifetime| now + lifetime);
     }
 
-    /// Starts a manual one's clock, on the band's tick.
+    /// How long it ran, once it has ended.
+    pub(crate) fn took(&self) -> Duration {
+        self.took
+    }
+
+    /// The line one that succeeded leaves in the transcript, with the time
+    /// its row showed last (`compactionDoneNotice`).
+    pub(crate) fn done_line(&self) -> Option<String> {
+        (self.phase == Phase::Settled(Feedback::Succeeded))
+            .then(|| format!("Context compacted ({})", spoken(self.took)))
+    }
+
+    /// The band is settled at `now`.
     pub(crate) fn tick(&mut self, now: Instant) {
-        if self.started.is_none() {
-            self.started = Some(now);
-        }
+        self.number.seen(now);
     }
 
     /// Whether there is anything on the row (`Operation.visible`,
@@ -223,35 +331,20 @@ impl Compaction {
         }
     }
 
-    /// The row, or `None` when there is nothing on it. `turn` is how long the
-    /// turn has been running, which an automatic compaction's clock is.
-    pub(crate) fn row(
-        &self,
-        now: Instant,
-        phase: u8,
-        cols: u16,
-        turn: Duration,
-        colours: Colours,
-    ) -> Option<Row> {
+    /// The row, or `None` when there is nothing on it.
+    pub(crate) fn row(&self, now: Instant, phase: u8, cols: u16, colours: Colours) -> Option<Row> {
         if !self.visible(now) {
             return None;
         }
         let label = match self.phase {
-            Phase::Preparing => "Preparing compaction",
-            Phase::Compacting => "Compacting",
-            Phase::Stopping => "Stopping compaction",
+            Phase::Running => format!("Compacting {}%", self.number.shown()),
+            Phase::Saving => "Compacting 100%".to_string(),
+            Phase::Stopping => "Stopping compaction".to_string(),
             Phase::Settled(feedback) => return Some(Row::Feedback(feedback)),
         };
-        let elapsed = if self.automatic {
-            turn
-        } else {
-            self.started.map_or(Duration::ZERO, |started| {
-                now.saturating_duration_since(started)
-            })
-        };
         Some(Row::Running(marked_row(
-            label,
-            elapsed,
+            &label,
+            now.saturating_duration_since(self.started),
             phase,
             cols,
             (0, 0),
@@ -279,43 +372,168 @@ mod tests {
     };
 
     fn running(compaction: &Compaction, now: Instant, phase: u8) -> String {
-        match compaction.row(now, phase, 120, Duration::from_secs(9), PLAIN) {
+        match compaction.row(now, phase, 120, PLAIN) {
             Some(Row::Running(row)) => row,
             other => panic!("not running: {other:?}"),
         }
     }
 
-    #[test]
-    fn a_manual_compaction_reads_its_own_clock_and_says_its_phase() {
-        let now = Instant::now();
-        let mut compaction = Compaction::began(false);
-        compaction.tick(now);
-        // `receipts/w4/fx-compact-40x120-compacting-1.9s`: the marker lit.
-        assert_eq!(
-            running(&compaction, now, 0),
-            "<\u{2022}>< Preparing compaction (0s)>"
-        );
-        compaction.summarizing();
-        assert_eq!(
-            running(&compaction, now + Duration::from_millis(1800), 10),
-            " < Compacting (1s)>",
-            "dark phase: the marker cell blank (`-compacting-0.4s`)"
-        );
-        compaction.stopping();
-        assert!(running(&compaction, now, 0).contains("Stopping compaction (0s)"));
+    const fn secs(secs: u64) -> Duration {
+        Duration::from_secs(secs)
     }
 
     #[test]
-    fn an_automatic_compaction_reads_the_turns_clock() {
-        let mut compaction = Compaction::began(true);
-        compaction.summarizing();
-        assert!(running(&compaction, Instant::now(), 0).contains("Compacting (9s)"));
+    fn every_compaction_counts_its_own_time_and_how_much_is_written() {
+        // `activity_status.zig:362-388@v0.0.21`, manual or not.
+        let began = Instant::now();
+        for automatic in [false, true] {
+            let mut compaction = Compaction::began(automatic, began);
+            assert_eq!(
+                running(&compaction, began, 0),
+                "<\u{2022}>< Compacting 0% (0s)>"
+            );
+            compaction.told(Progress::Asked, began);
+            compaction.told(Progress::Written(66), began);
+            assert_eq!(
+                running(&compaction, began + secs(62), 10),
+                " < Compacting 66% (1m2s)>",
+                "dark phase: the marker cell blank"
+            );
+            // Another model's reply, from its start: the row does not go back.
+            compaction.told(Progress::Asked, began);
+            compaction.told(Progress::Written(40), began);
+            assert!(running(&compaction, began + secs(3600), 0).contains("Compacting 66% (1h0m0s)"));
+            compaction.saving();
+            assert!(running(&compaction, began, 0).contains("Compacting 100% (0s)"));
+            compaction.stopping();
+            assert!(running(&compaction, began + secs(2), 0).contains(" Stopping compaction (2s)"));
+            // Stopped, it stays so whatever its request still says.
+            compaction.told(Progress::Written(80), began);
+            compaction.saving();
+            assert!(running(&compaction, began + secs(2), 0).contains(" Stopping compaction (2s)"));
+        }
+    }
+
+    #[test]
+    fn a_wait_moves_the_number_less_than_half_of_the_room_left() {
+        // `compaction_progress.zig:632-671@v0.0.21`, its numbers.
+        let asked = Instant::now();
+        let mut number = Number::default();
+        number.told(Progress::Asked, asked);
+        for (waited, shown) in [
+            (Duration::ZERO, 0),
+            (Duration::from_millis(1_249), 0),
+            (Duration::from_millis(1_250), 1),
+            (secs(10), 7),
+            (secs(53), 23),
+            (secs(60), 24),
+            (secs(125), 33),
+        ] {
+            number.seen(asked + waited);
+            assert_eq!(number.shown(), shown, "{waited:?}");
+        }
+        // Its notes fill what is left, and time alone no longer moves it.
+        number.told(Progress::Written(1), asked + secs(125));
+        assert_eq!(number.shown(), 34);
+        number.seen(asked + secs(190));
+        assert_eq!(number.shown(), 34);
+        number.told(Progress::Written(50), asked + secs(200));
+        assert_eq!(number.shown(), 66);
+        // Not 100 before they are saved.
+        for written in [99, 100] {
+            number.told(Progress::Written(written), asked + secs(250));
+            assert_eq!(number.shown(), 99);
+        }
+        // However long a model reads.
+        let mut number = Number::default();
+        number.told(Progress::Asked, asked);
+        number.seen(asked + secs(400 * 24 * 3600));
+        assert_eq!(number.shown(), 49);
+    }
+
+    #[test]
+    fn a_request_sent_again_goes_on_from_the_number_on_the_row() {
+        // `compaction_progress.zig:673-689@v0.0.21`.
+        let asked = Instant::now();
+        let mut number = Number::default();
+        number.told(Progress::Asked, asked);
+        number.told(Progress::Written(40), asked + secs(30));
+        assert_eq!(number.shown(), 49);
+        number.told(Progress::Asked, asked + secs(39));
+        assert_eq!(number.shown(), 49);
+        number.seen(asked + secs(99));
+        assert_eq!(number.shown(), 62);
+        number.told(Progress::Written(30), asked + secs(100));
+        assert_eq!(number.shown(), 62, "a lower count changed it");
+        number.told(Progress::Written(99), asked + secs(160));
+        assert_eq!(number.shown(), 99);
+    }
+
+    #[test]
+    fn the_number_never_falls_and_never_passes_ninety_nine() {
+        // Every order of a request sent, a count and a wait, five deep.
+        let start = Instant::now();
+        for mut walk in 0..6_u32.pow(5) {
+            let (mut number, mut now, mut last) = (Number::default(), start, 0);
+            for _ in 0..5 {
+                match walk % 6 {
+                    0 => number.told(Progress::Asked, now),
+                    1 => number.told(Progress::Written(3), now),
+                    2 => number.told(Progress::Written(57), now),
+                    3 => number.told(Progress::Written(100), now),
+                    4 => now += Duration::from_millis(900),
+                    _ => now += secs(200),
+                }
+                number.seen(now);
+                walk /= 6;
+                assert!(
+                    (last..=99).contains(&number.shown()),
+                    "{last} then {number:?}"
+                );
+                last = number.shown();
+            }
+        }
+        // With no wait it is the notes' own count.
+        let mut number = Number::default();
+        for written in 0..100 {
+            number.told(Progress::Written(written), start);
+            assert_eq!(number.shown(), u64::from(written));
+        }
+    }
+
+    #[test]
+    fn only_a_compaction_that_succeeded_leaves_a_line_with_its_time() {
+        let began = Instant::now();
+        let line = |feedback, took| {
+            let mut compaction = Compaction::began(true, began);
+            assert_eq!(compaction.done_line(), None, "still running");
+            compaction.settle(feedback, began + took);
+            assert_eq!(compaction.took(), took);
+            compaction.done_line()
+        };
+        assert_eq!(
+            line(Feedback::Succeeded, Duration::from_millis(130_400)).as_deref(),
+            Some("Context compacted (2m10s)")
+        );
+        assert_eq!(
+            line(Feedback::Succeeded, Duration::from_millis(400)).as_deref(),
+            Some("Context compacted (0s)")
+        );
+        for feedback in [
+            Feedback::NoOp,
+            Feedback::Busy,
+            Feedback::Cancelled,
+            Feedback::Failed,
+            Feedback::Unconfirmed,
+        ] {
+            assert_eq!(line(feedback, secs(3)), None, "{feedback:?}");
+        }
     }
 
     #[test]
     fn a_success_shows_nothing_and_the_refusals_go_after_a_second_and_a_half() {
         let now = Instant::now();
-        let mut done = Compaction::began(false);
+        let mut done = Compaction::began(false, now);
         done.settle(Feedback::Succeeded, now);
         assert!(!done.visible(now));
         for transient in [Feedback::NoOp, Feedback::Busy] {
@@ -350,6 +568,11 @@ mod tests {
                 Feedback::Cancelled,
                 "Compaction cancelled. Try /compact again when ready.",
                 Tone::Neutral,
+            ),
+            (
+                Feedback::NoCredential,
+                "Compaction was not started. Check authentication and try /compact again.",
+                Tone::Danger,
             ),
             (
                 Feedback::NotStarted,

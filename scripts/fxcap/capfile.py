@@ -6,9 +6,8 @@ lines, its snaps and its waits.
 
 A sweep unit is one scenario, run once on each binary. A pair of files
 `<base>-fx.cap` and `<base>-xfx.cap` is one unit, `<base>`: fx runs the first
-and xfx the second (each sized for its own product, `compact-inturn-fx` /
-`compact-inturn-xfx`, `.prd/tui-phase4/receipts/w4/README.md:19-20`), and
-their snaps are paired by label.
+and xfx the second (each sized for its own product), and their snaps are
+paired by label.
 """
 
 import os

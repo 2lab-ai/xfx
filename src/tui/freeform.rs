@@ -84,6 +84,11 @@ impl Freeform {
         self.text.is_empty()
     }
 
+    /// Whether it says nothing: empty, or blanks alone.
+    pub(crate) fn is_blank(&self) -> bool {
+        self.text.bytes().all(|byte| byte.is_ascii_whitespace())
+    }
+
     /// `typed` at the caret, and the caret after it
     /// (`insertFreeformSlice`, `question_prompt.zig:573-583`).
     pub(crate) fn insert(&mut self, typed: &str) {
