@@ -62,8 +62,10 @@ pub(crate) trait CommandHandlers {
     /// levels. What a level may be is `crate::provider::effort::Effort::parse`'s
     /// to say, and whether the model offers it is its catalog row's.
     fn effort(&mut self, argument: &str);
-    /// `/copy`. It takes nothing: `/copy now` never reaches it ([`classify`]).
-    fn copy(&mut self);
+    /// `/copy`, with the rest of the line -- already trimmed, and empty when
+    /// there was none, which is the newest reply. What it may name is
+    /// `crate::clipboard::wanted`'s to say.
+    fn copy(&mut self, target: &str);
     /// `/fast`. It takes nothing: `/fast on` never reaches it ([`classify`]).
     fn fast(&mut self);
     /// `/ultrafast`, with the rest of the line -- already trimmed, and empty
@@ -234,7 +236,7 @@ pub(crate) fn route(submitted: &Submitted, handlers: &mut impl CommandHandlers) 
         Slash::Allowlist => handlers.allowlist(argument),
         Slash::Undo => handlers.undo(),
         Slash::Mcp => handlers.mcp(argument),
-        Slash::Copy => handlers.copy(),
+        Slash::Copy => handlers.copy(argument),
         Slash::Fast => handlers.fast(),
         Slash::Ultrafast => handlers.ultrafast(argument),
         Slash::Image => handlers.image(argument),
@@ -344,8 +346,8 @@ mod tests {
         fn effort(&mut self, argument: &str) {
             self.calls.push(format!("effort {argument}"));
         }
-        fn copy(&mut self) {
-            self.calls.push("copy".to_string());
+        fn copy(&mut self, target: &str) {
+            self.calls.push(format!("copy {target}"));
         }
         fn fast(&mut self) {
             self.calls.push("fast".to_string());
@@ -443,7 +445,7 @@ mod tests {
             ("/goal", "goal "),
             ("/model", "model "),
             ("/effort", "effort "),
-            ("/copy", "copy"),
+            ("/copy", "copy "),
             ("/fast", "fast"),
             ("/ultrafast", "ultrafast "),
             ("/trace", "trace"),
@@ -562,6 +564,7 @@ mod tests {
             vec!["model acme/model-9".to_string()]
         );
         assert_eq!(routed("/setup llmux"), vec!["setup llmux".to_string()]);
+        assert_eq!(routed("/copy  code_x "), vec!["copy code_x".to_string()]);
         // Trimmed, as upstream's payload is (`command_router.zig:121-133`):
         // `/rename   My Title  ` names `My Title`.
         assert_eq!(
@@ -710,8 +713,6 @@ mod tests {
             "/version\n",
             "/quit please",
             "/exit now",
-            "/copy now",
-            "/copy\tall",
             // `commands.zig:481` gives `/undo` no `accepts_payload` either:
             // there is no "undo that one".
             "/undo now",

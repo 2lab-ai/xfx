@@ -849,15 +849,12 @@ impl<C: Matches> Filter<C> {
 }
 
 /// One name field per label, for pickers that list plain labels
-/// (`LabelMatches`, `:514-522`): `/effort`'s levels, a runtime argument list.
-// M2-4's `/effort` filter is the caller outside tests.
-#[cfg_attr(not(test), allow(dead_code))]
+/// (`LabelMatches`, `:514-522`): the blocks `/copy` offers.
 pub(crate) struct LabelMatches<'a, L> {
     labels: &'a [L],
     query: &'a [u8],
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl<'a, L: AsRef<[u8]>> LabelMatches<'a, L> {
     pub(crate) fn new<Q: AsRef<[u8]> + ?Sized>(labels: &'a [L], query: &'a Q) -> Self {
         LabelMatches {

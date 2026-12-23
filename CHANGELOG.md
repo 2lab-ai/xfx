@@ -11,6 +11,11 @@ upstream `fx`.** What is and is not implemented lives in
 
 ### Added
 
+- `/theme` chooses the colors: xfx's default, your terminal's own (`off`), `light`
+  or `dark`, and four that ship, `geist`, `breadbin`, `dotmatrix` and `beige`. The
+  screen shows each one as you move through the list. Enter keeps it, Esc goes back.
+- Your own themes go in `~/.xfx/themes`, in fx's format or VS Code's. An edit shows
+  within two seconds, and one xfx cannot read says what is wrong and changes nothing.
 - `/goal` and `xfx goal` keep working on a task until the model closes it, needs
   input or stops making progress, and say which it was. `xfx goal` takes the
   permission flags of `xfx ask`: `--auto`, `--full-access`, `--yolo`, `--add-dir`.
@@ -43,6 +48,11 @@ upstream `fx`.** What is and is not implemented lives in
   links stay. `xfx ask` takes `--no-color`; its answer is plain text either way.
 - A command the model runs is told by `COLORFGBG` whether your terminal is light
   or dark, when the terminal said so.
+- `/copy ` lists the commands, code blocks, tables and other blocks of the last three
+  answers, and copies the one you pick. A command is copied without its `$ ` prompt
+  and its output. A bare `/copy` still copies the whole last answer.
+- `Ctrl+V` pastes the clipboard's text when there is no picture on it, in the draft
+  and in a menu's search.
 
 ### Fixed
 
