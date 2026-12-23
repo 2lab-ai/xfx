@@ -25,7 +25,6 @@ machine-wide lock, and at most one of them owns `src/tui/shell.rs`.
 | V1-FORK | 🟡 | v1/fork | Fork after the last turn, title on demand, titles on llmux. |
 | V1-STREAM | 🟡 | v1/stream | Partial lines formatted, no flicker, bounded frames. |
 | V1-THEME | 🟡 | v1/theme | Shipped and user themes, live preview, rollback, tables repainted. |
-| V1-COPY | 🟡 | v1/copy | Targets and picker. Text paste. |
 | V1-SLASH | 🔴 | v1/slash | Registry, arguments, retired aliases, help entries. |
 | V1-CALLS | 🟡 | v1/calls | One line per call with model, time and tokens. |
 | V1-LONGTURN | 🔴 | v1/longturn | Key-to-frame time with 500 tool rows, resize pairs. Build only what the numbers ask. |
