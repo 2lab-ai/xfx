@@ -475,8 +475,12 @@ pub(crate) fn install_tstp() -> io::Result<()> {
 ///
 /// Two things end here. The dispositions: after `term::shutdown` there is
 /// nothing left for a handler to restore, and a `SIGTERM` arriving during the
-/// exit should end the process rather than write another restore sequence over
-/// a terminal the user has back. And the poke: the handlers are process-wide
+/// exit should not write another restore sequence over a terminal the user has
+/// back. **It waits instead**, blocked, for the process that is about to end by
+/// itself: the terminal makes signals of Ctrl+C again by now, and a third press
+/// from someone who had to press it twice would end the process ahead of
+/// [`term::let_go`], with output queued that the kernel then waits for. And the
+/// poke: the handlers are process-wide
 /// state, but the pipe they were given is a **session-local** descriptor, so a
 /// `SIGCONT` or `SIGWINCH` arriving after the session ended would otherwise
 /// write a byte into whatever the process had opened at that number since.
@@ -498,6 +502,10 @@ pub(crate) fn install_tstp() -> io::Result<()> {
 /// here too: it is still the launcher's, and the default would undo the ignore
 /// for whatever the process does after the session.
 pub(crate) fn release() {
+    if let Ok(blocked) = block_owned() {
+        // Kept to the end of the process rather than for a scope.
+        std::mem::forget(blocked);
+    }
     // SAFETY: `signal` with `SIG_DFL` on a platform signal number; a failure is
     // reported by return value and there is nothing to do about one here.
     unsafe {

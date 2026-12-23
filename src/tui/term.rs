@@ -361,20 +361,11 @@ fn discard_output(owned: &Owned) {
 /// last bytes [`PATIENCE`] to be read, and then throws them away. For any
 /// other, and on Linux, whose pty holds nothing back (`TIOCOUTQ` is 0), they
 /// stay queued for whoever reads next.
-///
-/// A signal that would end the process waits with it: the terminal makes
-/// signals of Ctrl+C again by now, and a third press from someone who has
-/// pressed it twice would end the process here, with its last bytes queued.
 pub(crate) fn let_go() {
     let Some(owned) = OWNED.get() else { return };
     // SAFETY: neither call takes an argument that could be wrong.
     if unsafe { libc::getsid(0) != libc::getpid() } {
         return;
-    }
-    // Not lifted: the process ends next, or a handler returns and its own
-    // mask with it.
-    if let Ok(blocked) = super::signals::block_owned() {
-        std::mem::forget(blocked);
     }
     let deadline = Instant::now() + PATIENCE;
     while unread_output(owned) > 0 {
