@@ -4171,14 +4171,14 @@ fn a_pasted_block_with_newlines_a_cancel_byte_and_an_escape_is_exactly_one_promp
     session.type_bytes(b"\x1b[200~");
     session.type_bytes(b"first line\nsecond \x03line\n\x1b[Athird line");
     session.type_bytes(b"\x1b[201~");
-    // Taken as a whole frame, and through the renderer's own prompt marker and
-    // gutter rather than through the pasted text alone: those two cells are
-    // written by xfx and typed by nothing, so this is the composer showing the
-    // paste rather than a terminal echoing the suite's keystrokes.
-    session.wait_until("the whole paste in one complete frame", |text| {
-        last_frame(text).is_some_and(|frame| {
-            frame.contains("\u{2503}\u{1b}[0m first line")
-                && frame.contains("\u{2503}\u{1b}[0m [Athird line")
+    // Read off the screen, with the rail xfx draws and nobody types: this is
+    // the composer showing the paste, not a terminal echoing keystrokes. A
+    // frame's bytes would not say it, for a rail already there is not written
+    // again.
+    session.wait_until("the whole paste on the screen", |text| {
+        Screen::painted(text, 24, 80).is_some_and(|screen| {
+            screen.find("\u{2503} first line").is_some()
+                && screen.find("\u{2503} [Athird line").is_some()
         })
     });
     // Nothing was submitted and no turn was cancelled by the pasted bytes.
