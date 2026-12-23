@@ -16160,13 +16160,22 @@ impl CommandHandlers for Shell {
     /// hold it, a full queue does not refuse it, and a Ctrl-C does not drop it
     /// ([`super::credits_ask`]). What to ask is the runtime's last
     /// publication; a provider with nothing to ask answers at once.
+    ///
+    /// It says that it asks, because the answer may take a while
+    /// (`startCreditsLookup`, `app_commands.zig:2144-2165@v0.0.21`), and one
+    /// question is out at a time.
     fn credits(&mut self) {
-        let started = match self.work.credits_question() {
-            Ok(question) => self.credit_asks.start(question),
+        let asking = match self.work.credits_question() {
+            Ok(_) if self.credit_asks.waiting() => Ok(crate::credits::STILL_ASKING),
+            Ok(question) => self
+                .credit_asks
+                .start(question)
+                .map(|()| crate::credits::ASKING),
             Err(answer) => Err(answer),
         };
-        if let Err(answer) = started {
-            self.say_credits(answer);
+        match asking {
+            Ok(said) => self.announce(notice::Notice::neutral(crate::credits::TOPIC, said)),
+            Err(answer) => self.say_credits(answer),
         }
     }
 
@@ -16687,10 +16696,11 @@ impl CommandHandlers for Shell {
     }
 
     /// `/images [clear]`: upstream's `managePending`
-    /// (`image_commands.zig:58-84`). `clear` drops every attachment -- the
-    /// badges are the attachments, so the draft they stand in goes -- and
-    /// anything else lists them, `N pending` with one ` - <name> (<type>)` row
-    /// each. Neutral throughout, under `images`.
+    /// (`image_commands.zig:87-115@v0.0.21`). `clear` drops every attachment
+    /// -- the badges are the attachments, so the draft they stand in goes --
+    /// and anything else lists them under `images`, `N pending` with one
+    /// ` - <name> (<type>)` row each. That there are none, or none any more, is
+    /// said in the status line and leaves nothing behind.
     ///
     /// The list is the badges in the draft, in the order they stand: the only
     /// way to have one when this runs is to have typed the command after them
@@ -16698,10 +16708,7 @@ impl CommandHandlers for Shell {
     fn images(&mut self, argument: &str) {
         if argument.trim_matches([' ', '\t']) == "clear" {
             self.clear_composer();
-            self.announce(notice::Notice::neutral(
-                crate::image::TOPIC,
-                crate::image::CLEARED,
-            ));
+            self.note(notice::Notice::neutral("", crate::image::CLEARED));
             return;
         }
         let rows: Vec<String> = self
@@ -16710,11 +16717,11 @@ impl CommandHandlers for Shell {
             .images()
             .map(|image| format!(" - {} ({})", image.name(), image.media_type.label()))
             .collect();
-        let body = if rows.is_empty() {
-            crate::image::NONE_PENDING.to_string()
-        } else {
-            format!("{} pending\n{}", rows.len(), rows.join("\n"))
-        };
+        if rows.is_empty() {
+            self.note(notice::Notice::neutral("", crate::image::NONE_PENDING));
+            return;
+        }
+        let body = format!("{} pending\n{}", rows.len(), rows.join("\n"));
         self.announce(notice::Notice::neutral(crate::image::TOPIC, body));
     }
 
@@ -48359,7 +48366,7 @@ mod tests {
         );
         // A command that does something bare still runs at one Enter.
         shell.route_bytes(b"/images\r");
-        assert!(shell.document()[0].starts_with("» images: "));
+        assert_eq!(noted(&mut shell).as_deref(), Some("no pending images"));
     }
 
     #[test]
@@ -54405,10 +54412,8 @@ mod tests {
         shell.route_bytes(b"/image shot.png\r");
         shell.document();
         shell.route_bytes(b" /images clear\r");
-        assert_eq!(
-            shell.document(),
-            said(notice::Notice::neutral("images", "cleared pending images"))
-        );
+        assert_eq!(noted(&mut shell).as_deref(), Some("cleared pending images"));
+        assert!(shell.document().is_empty());
         assert!(shell.editor.is_empty());
         // And a number spent is never handed out again.
         shell.route_bytes(b"/image shot.png\r");
@@ -54427,10 +54432,8 @@ mod tests {
             } else {
                 "no pending images"
             };
-            assert_eq!(
-                shell.document(),
-                said(notice::Notice::neutral("images", body))
-            );
+            assert_eq!(noted(&mut shell).as_deref(), Some(body));
+            assert!(shell.document().is_empty());
         }
     }
 
@@ -54444,10 +54447,8 @@ mod tests {
         assert!(shell.editor.is_empty());
         shell.document();
         shell.route_bytes(b"/images\r");
-        assert_eq!(
-            shell.document(),
-            said(notice::Notice::neutral("images", "no pending images"))
-        );
+        assert_eq!(noted(&mut shell).as_deref(), Some("no pending images"));
+        assert!(shell.document().is_empty());
         // An edit that takes a badge is a boundary of the history, as the
         // badge's insertion was (`composer_replacement.zig:223-232`,
         // `edit_history.zig:99-101`; `composer_deletion.zig:300-329` leaves
@@ -56303,7 +56304,23 @@ mod tests {
         shell.route_bytes(b"/balance\r");
         assert_eq!(shell.credit_asks.asked(), 1);
         assert!(shell.sent.try_recv().is_err(), "/credits was queued");
-        assert!(shell.document().is_empty(), "answered before it was asked");
+        let asking = || {
+            said(notice::Notice::neutral(
+                "credits",
+                "Checking credits\u{2026}",
+            ))
+        };
+        assert_eq!(shell.document(), asking());
+        // One question at a time, and it says so.
+        shell.route_bytes(b"/credits\r");
+        assert_eq!(shell.credit_asks.asked(), 1);
+        assert_eq!(
+            shell.document(),
+            said(notice::Notice::neutral(
+                "credits",
+                "Credits are still loading."
+            ))
+        );
 
         // `fx-credits-ok-40x120-after`: three fields, one per row, the later
         // two under the first's gutter.
@@ -56318,6 +56335,9 @@ mod tests {
             shell.document(),
             ["» credits: balance=42.17", "  used=7.83", "  plan=pro", ""]
         );
+        shell.route_bytes(b"/credits\r");
+        assert_eq!(shell.credit_asks.asked(), 2);
+        assert_eq!(shell.document(), asking());
         // `credits-empty`: neutral, and says there was nothing.
         shell.credit_asks.deliver(crate::credits::Answer::Credits {
             token_pass: crate::credits::TokenPass::Unknown,

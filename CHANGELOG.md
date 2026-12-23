@@ -154,6 +154,7 @@ upstream `fx`.** What is and is not implemented lives in
   says `global settings`. They were `local` and `user`, which `/allowlist` still
   reads. No rule moves.
 - Enter on `/image` in the command list writes it and waits for the path.
+- `/credits` says that it is checking. It said nothing until the answer came.
 - The command list says what `/copy` and `/stats` do as they are now.
 - On `TERM=dumb` a bare `xfx` says that it needs a terminal that moves its cursor
   and exits 1. It drew a session there that nobody could read.

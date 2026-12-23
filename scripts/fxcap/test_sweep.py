@@ -673,23 +673,21 @@ class Ledger(unittest.TestCase):
             ("retry-resend", "cut", "⚠ Connection lost · retrying in <s> (try 2)", "V1-RETRY"),
             ("not-sent", "asked", "! Not sent: invalid e2e gateway url", "V1-RETRY"),
             ("p5-panels-sweep-a", "provider", "            google", "left out of 1.0 (.prd/09-v1-scope.md): sign-in"),
-            ("settings-toggle", "usage", "✗ usage: /settings", "V1-SLASH"),
+            ("settings", "open", "  Message background    off  on",
+             "left out of 1.0 (.prd/09-v1-scope.md): `Message background`, `Rex session names` and the sound's `max`"),
             ("p5-mcp-verbs", "list", "  fixture  ~/.xfx/mcp.json  stdio      connecting",
              "decided for 1.0 (docs/parity.md, MCP client runtime): servers start at launch"),
             ("p5-mcp-verbs", "list", "» This repo contains .mcp.json – it's ignored until you trust this folder. Run /trust.",
              "left out of 1.0 (.prd/09-v1-scope.md): `xfx mcp call`, `/trust`, `XFX_HOME` and sign-in"),
             ("p5-mcp-menu-new", "list", "  remote                  • connecting            profile", "V1-MCP"),
-            ("alias", "bare", "✗ command: Unknown command. Try /help.", "V1-SLASH"),
-            ("help", "open", "  /fork           fork the session as it is, or before a prompt", "V1-SLASH"),
+            ("help", "open", "  /launch         start another xfx instance on this host",
+             "left out of 1.0 (.prd/09-v1-scope.md): /launch, /close, /agents, /login, /logout, /feedback, /shell and /trust"),
             ("theme", "down1", "  Some bold text and code.", "V1-THEME"),
-            ("fork-end", "menu", "     Fork at this exact point", "V1-FORK"),
-            ("rename-generate", "generated", '» session: renamed to "Fix the renderer loop"', "V1-FORK"),
             ("draft-relaunch", "resumed", "┃ unsent words, kept", "V1-DRAFT"),
-            ("statusline-turn", "all-on", "» statusline: saved to global settings (scope=global)", "V1-SLASH"),
             ("toolrows", "ctrlo", "● Couldn't edit b.txt: old_string not found in file. Re-read the file",
              "decided for 1.0 (docs/parity.md, the full transcript): the line says the row's few words and the whole answer stands under it"),
-            ("image", "images-empty", "auto · model-a                 no pending images",
-             "unowned (V1-NOTICE moved the changed settings; these answers are left)"),
+            ("p5-paste-lines", "cut", "auto · model-a          That edit exceeds the 1 MiB limit and was not applied.",
+             "unowned (V1-NOTICE moved the changed settings and V1-SLASH the images; these answers are left)"),
         ):
             with self.subTest(name=name, label=label, text=text):
                 hits = ledgermod.covering(causes, name, label, 5, "fx", text)
@@ -728,6 +726,26 @@ class Ledger(unittest.TestCase):
         for side in ("fx", "xfx"):
             with self.subTest(side=side):
                 self.assertEqual(ledgermod.covering(causes, "streaming", "mid", 5, side, "  MARKER-HEAD word0"), [])
+
+    def test_no_cause_excuses_a_commands_answer(self):
+        """V1-SLASH and V1-FORK built these, so a pair they differ in is a defect again."""
+        causes = ledgermod.live_causes(ledgermod.load(LEDGER, REPO))
+        for name, label, text in (
+            ("alias", "bare", "✗ command: Unknown command. Try /help."),
+            ("alias", "name", "┃ /alias build"),
+            ("provider", "setup-open", "✗ command: /setup was removed; use /provider"),
+            ("settings-toggle", "usage", "✗ usage: /settings"),
+            ("statusline-turn", "all-on", "» statusline: saved to global settings (scope=global)"),
+            ("allowlist", "add-cmd", '» allowlist: added command: "git *" (scope=workspace)'),
+            ("allowlist3", "after", "  global rules are shadowed by workspace settings"),
+            ("image", "images-empty", "auto · model-a                 no pending images"),
+            ("help", "query-none", "  No commands found."),
+            ("fork-end", "menu", "     Fork at this exact point"),
+            ("rename-generate", "generated", '» session: renamed to "Fix the renderer loop"'),
+        ):
+            for side in ("fx", "xfx"):
+                with self.subTest(name=name, label=label, text=text, side=side):
+                    self.assertEqual(ledgermod.covering(causes, name, label, 5, side, text), [])
 
     def test_no_cause_excuses_a_line_of_the_transcript_page(self):
         """V1-CALLS built these, so a page they differ on is a defect again."""

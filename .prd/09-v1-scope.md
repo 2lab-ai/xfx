@@ -72,7 +72,7 @@ None of the rows marked *new* was in the PRD. Real use and the audits found them
 | Item | Reason |
 |---|---|
 | A4-9 subagents, A4-8 agent profiles, SH-RT2 | (1) Partly replaced. With V1-LONGCMD the model runs `xfx ask` in the background and waits for its report. Live status and approvals of a child are not replaced. Project instructions, skills and sessions cover profiles. Delegated approvals would be a second permission path. |
-| A4-10 instances, A4-3 live sessions | (1) A terminal multiplexer already starts, lists and closes windows. |
+| A4-10 instances, A4-3 live sessions (`/launch`, `/close`, `/agents`) | (1) A terminal multiplexer already starts, lists and closes windows. |
 | A4-5 shared MCP daemon | (2) A daemon and a socket that outlive xfx, to save one process per window. |
 | A4-6 `xfx mcp call` | (2) A socket and tokens in every child process. The model calls MCP tools directly. |
 | A4-7 hooks and `/trust` | (2) The largest new way in: commands taken from a repository. Per-entry approval of MCP servers stays. |
@@ -87,7 +87,9 @@ None of the rows marked *new* was in the PRD. Real use and the audits found them
 | T3-8 JSON trace format | (3) A file for fx's own support tools. `/trace` keeps its readable report. |
 | T3-10 OSC 9;4 and OSC 7577 | (3) Signals for other programs. The screen is the same. |
 | C8 `/shell reload`, K-jobctl, P1 held prompt, S1 usage words | (1) A new command shell reads the files again. The held prompt concerns a key that llmux does not use. |
-| Codex, Grok, Google and Vercel sign-in, Token Pass, updater | (1) llmux holds the accounts and Homebrew updates xfx. |
+| Codex, Grok, Google and Vercel sign-in (`/login`, `/logout`), Token Pass, updater | (1) llmux holds the accounts and Homebrew updates xfx. |
+| `/feedback` | (1) It opens the form of fx's own project. xfx has its issue page. |
+| `/settings`: `Message background`, `Rex session names`, and `max` for the sound | (3) The first is off until someone turns it on. The second names the tab of a terminal of Vercel's. `max` adds chimes, and xfx has the terminal's bell. |
 | v0.0.21: skills only from `.fx/skills` and `.agents/skills` | Not adopted. xfx keeps reading `.claude/skills`. |
 | v0.0.21: ACP, libfx, virtual models, allowance pages | No such surface in xfx. |
 

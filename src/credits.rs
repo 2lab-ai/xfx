@@ -30,6 +30,12 @@ use crate::provider::ProviderId;
 /// What every `/credits` notice is filed under.
 pub const TOPIC: &str = "credits";
 
+/// What `/credits` says while the provider is asked, and to a second one typed
+/// before the first is answered (`startCreditsLookup`,
+/// `app_commands.zig:2144-2165@v0.0.21`).
+pub const ASKING: &str = "Checking credits\u{2026}";
+pub const STILL_ASKING: &str = "Credits are still loading.";
+
 /// Where the Gateway answers it, under the origin a turn is sent to
 /// (`credits_path`, `gateway.zig:49`).
 pub const CREDITS_PATH: &str = "/coding-agent/v1/credits";
