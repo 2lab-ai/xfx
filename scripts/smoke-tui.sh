@@ -5903,7 +5903,7 @@ def scenario_3g(run):
 # row accepted fifteen seconds, which bounds nothing: a regression to a
 # fourteen-second retry would have passed it.
 #
-#   the fill             <= STARVING_CEILING = 1.50 s
+#   the fill             <= STARVING_CEILING = 4.00 s
 #                        (a ceiling the harness enforces rather than a cost:
 #                         the loop stops the moment the session leaves, and the
 #                         budget's clock starts at the first refusal, which is
@@ -5912,13 +5912,16 @@ def scenario_3g(run):
 #   the give-up path     0.50 s   leave through `hold`, `term::shutdown`, exit
 #   CI slack             1.50 s   a loaded hosted runner, four jobs in parallel
 #   ------------------------------------------------------------------
-#   STARVED_DEADLINE     4.00 s
+#   STARVED_DEADLINE     6.50 s
 #
 # Measured five consecutive runs on each of the two kernels this row was written
 # against: **0.68-0.70 s** on macOS 26 arm64 and **1.48-1.99 s** on Linux 7.1
 # x86_64. The difference between them is the fill and nothing else -- the
 # larger screen has to be given more of the draft before one frame outgrows it
 # -- which is why the ceiling above is the term the slack is measured against.
+# It was 1.50 s, less than the slower kernel took: a hosted arm64 runner had
+# filled the screen and not yet spent the budget when the fill stopped, and a
+# session with a full screen and nothing to paint stays (2026-12-23).
 #
 # **Those two numbers were measured against the whole-band painter**, and item
 # 11 replaced it: a frame is a difference now, so how quickly a screen fills is
@@ -5941,7 +5944,7 @@ def scenario_3g(run):
 #                     one at a time and never more than one outstanding -- a
 #                     fixed count of them was what an earlier version spent, and
 #                     it ended the fill before the budget could expire. About
-#                     thirty-seven of them fit a full window, which is
+#                     thirty-seven of them fit a window of 1.50 s, which is
 #                     12,617 letters of `ẋ`: a screen counts bytes and a
 #                     composer counts characters, so a three-byte letter buys
 #                     the frame its size at a third of the wrapping the session
@@ -5966,7 +5969,7 @@ STARVING_ROWS = 300
 STARVING_COLS = 200
 STARVING_LETTER = "ẋ".encode("utf-8")
 STARVING_CHUNK = STARVING_LETTER * 341
-STARVING_CEILING = 1.50
+STARVING_CEILING = 4.00
 STARVED_DEADLINE = STARVING_CEILING + 0.50 + 0.50 + 1.50
 
 

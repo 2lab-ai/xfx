@@ -362,7 +362,7 @@ fn one_line(text: &str, max: usize) -> String {
             space = !out.is_empty();
             continue;
         }
-        if out.len() >= max {
+        if out.len() + usize::from(space) + character.len_utf8() > max {
             out.push('\u{2026}');
             break;
         }
@@ -560,6 +560,11 @@ mod tests {
             "\u{e9}".repeat(80) + "\u{2026}"
         );
         assert_eq!(one_line(&"a".repeat(160), 160), "a".repeat(160));
+        // A character that does not fit whole is not begun.
+        assert_eq!(
+            one_line(&"\u{20ac}".repeat(54), 160),
+            "\u{20ac}".repeat(53) + "\u{2026}"
+        );
         assert_eq!(one_line("\u{1b}", 160), "");
     }
 
