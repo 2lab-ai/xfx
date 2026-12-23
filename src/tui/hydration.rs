@@ -181,14 +181,22 @@ pub(crate) enum Ending {
     Failed,
     /// Its process left it: it wrote no conclusion of its own.
     Unconcluded,
+    /// The same at a question, which is asked again under it: the turn goes
+    /// on, so nothing ends it (`interruptedTurnEnd`'s `.none`,
+    /// `app_session_runtime.zig`, `vercel-labs/fx` v0.0.21).
+    GoesOn,
 }
 
 impl Hydration {
     /// What `state` replays as.
     pub(crate) fn of(state: &DurableState, model: Option<String>) -> Self {
+        let mut turns: Vec<_> = state.loaded_turns().iter().map(turn).collect();
+        if let Some(last) = turns.last_mut().filter(|_| state.stopped_question()) {
+            last.ending = Ending::GoesOn;
+        }
         Self {
             title: state.title(),
-            turns: state.loaded_turns().iter().map(turn).collect(),
+            turns,
             cut: state.in_log > 0,
             model,
             settings: None,

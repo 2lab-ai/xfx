@@ -4439,8 +4439,9 @@ impl Shell {
             Ending::Failed => {
                 self.run_mark(Mark::Notice(notice::Notice::error("system", "failed")));
             }
-            // The card alone, after a stop the compaction took.
-            Ending::CompactionCancelled => self.run_mark(Mark::EndOfLine),
+            // The card alone, after a stop the compaction took and for a turn
+            // that goes on.
+            Ending::CompactionCancelled | Ending::GoesOn => self.run_mark(Mark::EndOfLine),
             // fx's line for a turn it was itself the end of
             // (`stopped_turn_notice`, `session.zig` v0.0.21).
             Ending::Unconcluded => {

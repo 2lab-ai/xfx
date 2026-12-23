@@ -5522,7 +5522,9 @@ fn a_question_nobody_answered_is_asked_again_and_its_answer_goes_on_with_the_tur
 
         // Twice, for the second one is left as the first was.
         let (_pty, mut left) = open(Some(&id));
-        on_screen(&left, size, &panel, &[]);
+        // The turn goes on, so nothing says that it was left.
+        let over = ["xfx stopped before this turn finished"];
+        on_screen(&left, size, &panel, &over);
         left.signal(signal);
         left.wait_exit();
         let (_pty, mut again) = open(Some(&id));
