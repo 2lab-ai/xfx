@@ -26,11 +26,12 @@ the ones whose answer holds a table or a numbered list.
 | `p5-ctrlo-wider-mod` | 0 | 0 | 0 | 2 |
 | **All 14** | **17** | **19** | **43** | **76** |
 
-No pair that matched before differs now. What holds the other 33:
+No pair that matched before differs now. What holds the other 33. The unit is a reading of the rows: the scoreboard
+leaves most of these pairs without a cause.
 
 | Pairs | Difference | Unit |
 |---:|---|---|
-| 21 | The records of Ctrl+O: headers, one line per model call | V1-CALLS |
+| 21 | The records of Ctrl+O: headers, one line per model call, the session record | V1-CALLS |
 | 6 | The list of `/copy` | V1-COPY |
 | 4 | fx recolours the code in a table when the theme changes | V1-THEME |
 | 2 | Emoji that xfx names because a terminal draws them wider | V1-QA |
@@ -46,6 +47,9 @@ one of seven columns, and a list from 8 to 100 with nested, task and quoted item
 | 60 | 0 of 3 | 3 of 3 |
 | 46 | not taken | 3 of 3 |
 | 34 | 0 of 3 | 3 of 3 |
+
+In Ctrl+O the lists are the same at every width. The tables stand between other headers there, so they were not
+paired. Every row the document shows of them, 119 in four captures at 34 and 60 columns, is in Ctrl+O too.
 
 The Korean table at 34 columns, before and after:
 
@@ -88,6 +92,8 @@ from 3 to 120, compared byte for byte.
 
 ## Not changed
 
+- The colours a theme can give rules and list markers. fx's own theme leaves them empty, so the rows are equal without
+  them. V1-THEME brings the slots.
 - A table already on the screen keeps its width when the window is resized, and a narrower terminal breaks its rows.
   fx draws it again. It was so before this change. V1-LONGTURN has resizing.
 - Below three columns fx draws a label without its bold and xfx keeps it. The screen is never that narrow.
