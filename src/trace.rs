@@ -3600,6 +3600,7 @@ pub(crate) mod tests {
                     output_tokens: Some(40),
                     turn_output_tokens: None,
                     counted: None,
+                    call: None,
                 },
                 SessionEvent::TurnConcluded {
                     outcome: TurnConclusion::Interrupted {

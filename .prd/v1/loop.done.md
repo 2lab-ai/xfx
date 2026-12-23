@@ -87,9 +87,24 @@ The third slice of 1.0: asking in `auto`, the crash record, the open issues, tab
 | V1-RESUME | ✅ | A session of another folder asks first; an unanswered question is asked again; a crash is told to the model; any size opens | `a171ef7d3` to `30b979f67`, 811 session, agent and screen tests. Driven on the release build: a log of 102.9 MB opens in 1.45 s, `ask` takes 0.35 s and 128 MiB; after `kill -9` in a command the next request says it may have partly run; Esc at the folder question leaves the log untouched. Two reviews: a fork of a partly loaded session lost old images, now in V1-FORK. Not taken: a folder that the same user swaps while the question shows, and memory for a log that somebody else would have to write into the private folder. | 2026-12-23 |
 | V1-ROWS | ✅ | Tool rows say what was done instead of a count, as in fx v0.0.21 | [Receipt](receipts/rows/README.md): 82 of 178 pairs where it was 16, none lost; what differs is mostly Ctrl+O's page (V1-CALLS). A call shows while the model still writes it, a failure gives its reason, a file name is a link. | 2026-12-23 |
 | V1-COPY | ✅ | `/copy` lists the blocks of the three newest replies; Ctrl+V pastes the clipboard's text when it holds no image | [Receipt](receipts/copy/README.md): 139 of 255 pairs where it was 100, none lost; the names and bytes of 1.2 million random replies equal those of fx's own module. Review: the list is built again at each key, which takes 1.2 ms on three replies of 500 KB; a command is copied as the model wrote it, and the screen spells out what is invisible in it. | 2026-12-23 |
-| V1-STREAM | ✅ | The line being written is drawn with its formatting, and text is released at once | [Receipt](receipts/stream/README.md): from a delta to its frame 12 ms at the median where it was 1,649, 168 of 218 pairs where it was 106, none lost. Not taken: a paragraph of more than 16 KiB without a line break shows its first 16 KiB until it ends; the drain at the end of a session has a test of its own in `event_loop`. | 2026-12-23 |
 
 ### Round section
 
 Built on 2026-12-23 on branches from the second slice and merged one by one. A unit was
 held to its named tests, and the whole suite is the hosted run of the slice.
+
+## R7 — closed
+
+The last units of the 1.0 line. The third slice, block R6, is on `main` as `71778d0aa` (#135).
+
+### Closed rows
+
+| ID | Status | Scope | Verification Evidence | Last Measured |
+|---|---|---|---|---|
+| V1-STREAM | ✅ | The line being written is drawn with its formatting, and text is released at once | [Receipt](receipts/stream/README.md): from a delta to its frame 12 ms at the median where it was 1,649, 168 of 218 pairs where it was 106, none lost. Not taken: a paragraph of more than 16 KiB without a line break shows its first 16 KiB until it ends; the drain at the end of a session has a test of its own in `event_loop`. | 2026-12-23 |
+| V1-CALLS | ✅ | Each request to a model is one line on Ctrl+O, with its model, time, tokens and end, live and resumed | [Receipt](receipts/calls/README.md): 196 of 355 pairs where it was 166, none lost; 72 more differ only in the size of each product's own prompt. An older build read and resumed a log with the new field. Review: a provider's words lose xfx's own token before anything is written; a kill during the wait before a retry loses the line of that failed try. The cost of a key on a very long page goes to V1-LONGTURN. | 2026-12-23 |
+
+### Round section
+
+Built on 2026-12-23 and later, each on a branch of its own from the slice before it, reviewed
+and merged one by one.

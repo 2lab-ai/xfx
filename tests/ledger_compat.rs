@@ -47,13 +47,16 @@ const OLD: &str = "1793983613244-206c9ac7f3059b4a";
 /// The keys a `usage_recorded` frame may carry once the ledger is retired:
 /// the answering step's two totals, which the context meter and a replayed
 /// summary read, the turn's summary-row output, and the size of its last
-/// request beside the count of it, which a resume goes on estimating by.
-const KEPT: [&str; 5] = [
+/// request beside the count of it, which a resume goes on estimating by. And
+/// in a frame of its own, what Ctrl-O says of one request (`ModelCall`), which
+/// has no cost.
+const KEPT: [&str; 6] = [
     "kind",
     "input_tokens",
     "output_tokens",
     "turn_output_tokens",
     "counted",
+    "call",
 ];
 
 /// The keys the ledger wrote, every one of which the fixture holds.
@@ -479,6 +482,7 @@ fn the_ledger_builds_session_resumes_replays_and_appends_without_its_fields() {
         "the turn recorded no usage"
     );
     assert_eq!(ledger_keys(gained), Vec::<String>::new());
+    assert!(!String::from_utf8_lossy(gained).contains("\"cost\""));
 
     // And it goes on from there.
     ok(

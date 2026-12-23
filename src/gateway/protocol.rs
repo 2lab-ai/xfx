@@ -1008,6 +1008,18 @@ pub struct Completion {
     /// `client.zig:3451-3463`). `None` is "not confirmed" -- absent, unknown,
     /// or said anywhere else -- and never "standard".
     pub service_tier: Option<ServiceTier>,
+    /// Who the Gateway says answered, when it says anything of it.
+    pub served: Option<Box<Served>>,
+}
+
+/// What the Gateway says of the answer it passed on, both for a person to
+/// read. Boxed where it is kept: most completions have none.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Served {
+    /// The provider that gave it (`routing.finalProvider`).
+    pub by: Option<String>,
+    /// The Gateway's own id for it.
+    pub generation: Option<String>,
 }
 
 /// Gemini's word for a tool call it could not write, which the AI SDK reports
@@ -1182,6 +1194,7 @@ mod tests {
                 wire: Wire::VercelGateway,
                 billing: None,
                 service_tier: None,
+                served: None,
             };
             let cut = completion.settle_cut_calls();
             (cut, completion.tool_calls)
