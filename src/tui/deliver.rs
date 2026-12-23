@@ -323,8 +323,7 @@ const MOST_KEYS: usize = 64 * 1024;
 ///
 /// The keys it reads to hear them are kept in order for the loop
 /// ([`Self::take_keys`]), which reads them once the frame is out, exactly when
-/// it would have: nothing typed at a screen that cannot be seen is answered
-/// on it.
+/// it would have.
 #[derive(Default)]
 pub(crate) struct Stalled {
     keys: RefCell<Vec<u8>>,
@@ -366,6 +365,11 @@ impl Stalled {
     }
 
     fn wait_for_room(&self, screen: RawFd) -> io::Result<()> {
+        // A `write` to a terminal somebody left non-blocking does return, and
+        // the loop's own budget for a screen that refuses is what ends that.
+        if has_room(screen, Duration::ZERO) || non_blocking(screen) {
+            return Ok(());
+        }
         if self.leaving.get() || self.interrupted.get() {
             let patience = if self.gone.get() || self.interrupted.get() {
                 Duration::ZERO
@@ -437,6 +441,12 @@ impl Stalled {
             }
         }
     }
+}
+
+fn non_blocking(fd: RawFd) -> bool {
+    // SAFETY: a read of one descriptor's flags, which a closed one refuses.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    flags >= 0 && flags & libc::O_NONBLOCK != 0
 }
 
 /// Why a frame was given up on.
@@ -640,6 +650,34 @@ mod tests {
 
     fn broke() -> io::Error {
         io::Error::from_raw_os_error(libc::EIO)
+    }
+
+    /// A full terminal somebody left non-blocking refuses by itself, and the
+    /// loop's budget for that ends the session: it is not waited for here.
+    #[test]
+    fn a_full_descriptor_left_non_blocking_refuses_instead_of_being_waited_for() {
+        use std::os::fd::AsRawFd;
+
+        let (_unread, full) = crate::process::pipe().expect("a pipe");
+        let flags = rustix::fs::fcntl_getfl(&full).expect("its flags");
+        rustix::fs::fcntl_setfl(&full, flags | rustix::fs::OFlags::NONBLOCK).expect("non-blocking");
+        while rustix::io::write(&full, &[0; 512]).is_ok() {}
+        let (say, said) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let stalled = Stalled::default();
+            let mut terminal = RawTty {
+                fd: full.as_raw_fd(),
+                stalled: Some(&stalled),
+            };
+            let _ = say.send(terminal.emit(&[0; 512]));
+        });
+        let refused = said
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the terminal was waited for");
+        assert!(
+            matches!(&refused, Err(Emit::ZeroProgress(err)) if err.kind() == io::ErrorKind::WouldBlock),
+            "{refused:?}"
+        );
     }
 
     #[test]
