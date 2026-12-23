@@ -2484,7 +2484,9 @@ fn take_back_before_carry(
         let mut reached = document;
         let offered = shell.emit_document_front(|append| {
             asked = true;
-            if append.release == 0 || append.scroll > 0 || append.takes_back() {
+            // As in the loop below, only while the screen holds every row.
+            let held = u32::try_from(append.release).is_ok_and(|rows| rows <= document);
+            if append.release == 0 || append.scroll > 0 || !held {
                 return Landed::None(None);
             }
             match write_append(band, out, append, &small, document) {
@@ -7126,48 +7128,62 @@ mod tests {
 
     #[test]
     fn a_review_takes_the_rows_its_changes_group_gave_up_before_it_scrolls_the_document() {
-        // `fx-toolgroup-24x120-edit-ask`: the change's own row goes when its
-        // review opens, and the review ends on the screen's last row. Scrolled
-        // for the taller group, the document lost two rows and left them blank
+        // `fx-toolgroup-24x120-edit-ask` and `-again-ask`: the change's own row
+        // goes when its review opens, and the group with it when it had no
+        // other, and the review ends on the screen's last row. Scrolled for
+        // the taller group, the document lost those rows and left them blank
         // under the review.
-        let mut shell = shell();
-        let mut band = Band::new();
-        let mut failures = FrameFailures::default();
-        let mut out = screen();
-        let now = Instant::now();
-        a_turn_under_way(&mut shell, &mut band, &mut out, &mut failures, now);
-        shell.apply(UiEvent::Delta(
-            "one\n\ntwo\n\nthree\n\nfour\n\n".to_string(),
-        ));
-        shell.flush_paced();
-        for event in a_call("1", "a.txt") {
-            shell.apply(event);
+        for beside_a_read in [true, false] {
+            let mut shell = shell();
+            let mut band = Band::new();
+            let mut failures = FrameFailures::default();
+            let mut out = screen();
+            let now = Instant::now();
+            a_turn_under_way(&mut shell, &mut band, &mut out, &mut failures, now);
+            let text = "one\n\ntwo\n\nthree\n\nfour\n\n";
+            shell.apply(UiEvent::Delta(text.to_string()));
+            shell.flush_paced();
+            if beside_a_read {
+                for event in a_call("1", "a.txt") {
+                    shell.apply(event);
+                }
+            }
+            shell.apply(UiEvent::ToolWritten {
+                call_id: "2".to_string(),
+                shown: crate::tools::mutate::EDIT_FILE.shown(&serde_json::json!({
+                    "path": "notes.txt",
+                    "old_string": "a",
+                    "new_string": "b",
+                })),
+            });
+            tick(&mut shell, &mut band, &mut out, &mut failures, now);
+            let writing = match beside_a_read {
+                true => "\u{2514} Writing an edit for notes.txt",
+                false => "\u{25cf} Writing an edit for notes.txt",
+            };
+            assert!(row_on_screen(&band, writing).is_some());
+            shell.apply(asked_inline());
+            tick(&mut shell, &mut band, &mut out, &mut failures, now);
+            assert!(row_on_screen(&band, writing).is_none());
+            assert_eq!(
+                row_on_screen(&band, "\u{25cf} Read a.txt").is_some(),
+                beside_a_read
+            );
+            let grid = band.shadow();
+            let row = |line: u16| -> String {
+                (1..=grid.cols())
+                    .filter_map(|column| match grid.cell(line, column) {
+                        Some(super::super::grid::Cell::Lead { grapheme, .. }) => {
+                            Some(grapheme.clone())
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            };
+            let last = (1..=grid.rows()).rev().find(|&line| !row(line).is_empty());
+            assert_eq!(last, Some(grid.rows()), "beside a read: {beside_a_read}");
+            assert!(row(grid.rows()).contains("esc cancel"));
         }
-        shell.apply(UiEvent::ToolWritten {
-            call_id: "2".to_string(),
-            shown: crate::tools::mutate::EDIT_FILE.shown(&serde_json::json!({
-                "path": "notes.txt",
-                "old_string": "a",
-                "new_string": "b",
-            })),
-        });
-        tick(&mut shell, &mut band, &mut out, &mut failures, now);
-        assert!(row_on_screen(&band, "\u{2514} Writing an edit for notes.txt").is_some());
-        shell.apply(asked_inline());
-        let written = tick(&mut shell, &mut band, &mut out, &mut failures, now);
-        assert!(row_on_screen(&band, "\u{25cf} Read a.txt").is_some());
-        let grid = band.shadow();
-        let row = |line: u16| -> String {
-            (1..=grid.cols())
-                .filter_map(|column| match grid.cell(line, column) {
-                    Some(super::super::grid::Cell::Lead { grapheme, .. }) => Some(grapheme.clone()),
-                    _ => None,
-                })
-                .collect()
-        };
-        let last = (1..=grid.rows()).rev().find(|&line| !row(line).is_empty());
-        assert_eq!(last, Some(grid.rows()), "{written:?}");
-        assert!(row(grid.rows()).contains("esc cancel"));
     }
 
     #[test]
