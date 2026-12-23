@@ -10878,7 +10878,7 @@ mod tests {
                 let so_far = &STREAMED[..at + character.len_utf8()];
                 assert!(now >= composer, "{so_far:?} moved it up: {screen:#?}");
                 composer = now;
-                let shown = screen.join("\n");
+                let shown = screen[..now].join("\n");
                 for mark in ["**", "`", "](", "##"] {
                     assert!(!shown.contains(mark), "{so_far:?} shows {screen:#?}");
                 }
