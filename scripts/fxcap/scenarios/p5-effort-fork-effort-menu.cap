@@ -89,6 +89,9 @@ key Enter
 wait 1
 snap level-default
 home after-default
+# The note of the malformed level is 5 s old about here on one side and gone on
+# the other: let it go on both.
+wait 5
 paste /effort low
 wait 0.4
 key Enter

@@ -3511,7 +3511,7 @@ class Trial:
         env = {
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
             "HOME": self.home,
-            "TERM": "dumb",
+            "TERM": "xterm-256color",
             "XFX_TUI": "1",
             "AI_GATEWAY_API_KEY": FAKE_KEY,
         }
@@ -8948,10 +8948,10 @@ def concluded_turns(home):
 def resume_handoff(trial):
     """The id the exit's `xfx --resume <id>` row names, or `None`."""
     grid = trial.grid("left")
-    for row in range(grid.rows):
-        text = grid.row_text(row).strip()
-        if RESUME_HANDOFF.match(text):
-            return text.rsplit(" ", 1)[1]
+    rows = [grid.row_text(row).rstrip() for row in range(grid.rows)]
+    for label, command in zip(rows, rows[1:]):
+        if label == RESUME_LABEL and RESUME_HANDOFF.match(command):
+            return command.rsplit(" ", 1)[1]
     return None
 
 
@@ -9162,11 +9162,14 @@ def scenario_18(run):
     daemon.stop()
 
 
-# `/model`'s key help while it has a model to use (`fx-model-24x80-open`).
+# `/model`'s key help over the models of several providers, and over one's
+# (`fx-model-40x120-open` v0.0.21, and its `ModelMenu` with one tab).
 MODEL_MENU_KEYS = "\u2191\u2193 navigate     tab provider     enter use     esc close"
+ONE_PROVIDER_KEYS = "\u2191\u2193 navigate     enter use     esc close"
 
 # The catalog `fx-model-24x80-open` was captured on
-# (`scripts/fxcap/scenarios/models.json`), and what fx v0.0.20 shows of it.
+# (`scripts/fxcap/scenarios/models.json`), and what fx v0.0.21 shows of it: one
+# mark for a speed, whichever the model offers.
 GATEWAY_CATALOG = {
     "object": "list",
     "data": [
@@ -9195,8 +9198,8 @@ GATEWAY_CATALOG = {
 GATEWAY_MENU_24X80 = [
     "models   < All >",
     "",
-    "  openai/gpt-6-astra      400K context   128K output   Fast mode, Ultrafast mode",
-    "  anthropic/\u2026ude-opus-5     1M context    64K output   Fast mode",
+    "  openai/gpt-6-astra        400K context   128K output   \u26a1\ufe0e",
+    "  anthropic/claude-opus-5     1M context    64K output   \u26a1\ufe0e",
     "  fake/model-a",
     "  xai/grok-4.7",
     "",
@@ -9313,7 +9316,7 @@ def scenario_19(run):
         "an absent window is not rendered as an absence: %r" % rows,
     )
     run.require(
-        hint_text(browsed) == MODEL_MENU_KEYS,
+        hint_text(browsed) == ONE_PROVIDER_KEYS,
         "the hint row is not the menu's key help: %r" % hint_text(browsed),
     )
     # The catalog alone is a denominator with no numerator, and that is not a
@@ -9407,11 +9410,11 @@ def scenario_19(run):
 
     # --- the Gateway's catalog fills the output and speed columns too --------
     #
-    # `scripts/fxcap/scenarios/models.json`, the catalog the real fx v0.0.20 was
-    # captured on, and that capture's own rows at 24x80 (`fx-model-24x80-open`):
-    # the featured order, an id cut in its middle to leave the columns room,
-    # both numbers ending where the widest does, and nothing on a row that
-    # published nothing. The embedding model the catalog also holds is no row.
+    # `scripts/fxcap/scenarios/models.json`, the catalog the real fx was captured
+    # on, and that capture's own rows (`fx-model-40x120-open` v0.0.21): the
+    # featured order, both numbers ending where the widest does, and nothing on
+    # a row that published nothing. The embedding model the catalog also holds
+    # is no row.
     gateway = start_fixture(run, [], name="catalog-gateway", catalog=GATEWAY_CATALOG)
     trial = run.trial("browse-gateway", gateway=gateway).settled()
     from_a_known_composer(run, trial, "browse-gateway")

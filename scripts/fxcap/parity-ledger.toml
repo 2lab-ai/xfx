@@ -709,55 +709,6 @@ xfx_row = '^  /(?:rename|fork|copy) .*(?:rename the current session|fork the ses
 why = "The command list says what /rename, /fork and /copy do since they changed, and /trust is about MCP servers alone. The longest entry sets the width of the popup's columns, so rows beside these move with them."
 
 [[cause]]
-id = "v21-menu-closes-on-ctrl-c"
-kind = "unit"
-owner = "V1-MENUS"
-scenarios = ["interrupt-help", "p5-effort-fork-effort-ctrlc"]
-snaps = ["help-cc", "help-cc-expired", "ctrlc", "ctrlc-later"]
-whole_snap = true
-why = "Ctrl+C closes an open menu, gives the draft back and arms no exit. xfx keeps the menu and puts the exit hint in place of its key help."
-
-[[cause]]
-id = "v21-effort-menu"
-kind = "unit"
-owner = "V1-MENUS"
-scenarios = ["p5-effort-fork-effort-menu"]
-snaps = ["*"]
-fx_row = '^Effort \d+  '
-xfx_row = '^Effort \d+  '
-why = "The /effort menu filters its levels by the text typed over it, as other menus do. xfx's menu does not take the text."
-
-[[cause]]
-id = "menu-provider-key"
-kind = "unit"
-owner = "V1-MENUS"
-scenarios = ["*"]
-snaps = ["*"]
-fx_row = '^↑↓ navigate     enter use     esc close$'
-xfx_row = '^↑↓ navigate     tab provider     enter use     esc close$'
-why = "The /model menu names Tab only when the catalog has more than one provider. xfx names it always."
-
-[[cause]]
-id = "v21-speed-mark"
-kind = "unit"
-owner = "V1-MENUS"
-scenarios = ["*"]
-snaps = ["*"]
-fx_row = '^  \S+ .* (?:Fast )?⚡︎$'
-xfx_row = '^  \S+ .* (?:Fast|Ultrafast) mode$'
-why = "The /model menu's speed column is one mark, yellow where the model offers Ultrafast, and `Fast` for a model that always runs fast (model_menu_presentation.zig speedFacts@1790ba8e6). xfx writes v0.0.20's words."
-
-[[cause]]
-id = "footer-of-a-model-being-chosen"
-kind = "unit"
-owner = "V1-MENUS"
-scenarios = ["model*", "p5-input-model*", "p5-ctrlo-model"]
-snaps = ["*"]
-fx_row = '^(?:auto|ask|full access) · [^⚡]*$'
-xfx_row = '^(?:auto|ask|full access) · .* · ⚡︎$'
-why = "While a model is being chosen fx's footer names it without the speed mark. xfx adds the mark of the speed that model would run at. v0.0.20 drew the same footer as v0.0.21."
-
-[[cause]]
 id = "v21-skill-folders"
 kind = "decision"
 owner = "left out of 1.0 (.prd/09-v1-scope.md): xfx keeps its own skill folders"
@@ -786,16 +737,6 @@ snaps = ["*"]
 fx_row = '^» mcp: NAME +SOURCE {10}TRANSPORT |^  \S+ +\.mcp\.json {7}(?:stdio|http) '
 xfx_row = '^» mcp: NAME +SOURCE {11}TRANSPORT |^  \S+ +\.mcp\.json {8}(?:stdio|http) '
 why = "`/mcp list` makes its SOURCE column as wide as the widest path, and ~/.xfx/mcp.json is a byte longer than ~/.fx/mcp.json. A row that has the path is read alike; the heading and a `.mcp.json` row have a blank more."
-
-[[cause]]
-id = "v21-mcp-args-more"
-kind = "unit"
-owner = "V1-MENUS"
-scenarios = ["p5-ctrlo-mcp-args", "p5-page-keys-mcp", "p5-mcp-verbs"]
-snaps = ["*"]
-fx_row = '^ +↓ \d+ more$'
-xfx_row = '^ +(?:show|remove|login|logout|approve|reject)(?: \S+)?  \S'
-why = "fx's last row of a completion list counts what is below it. `/mcp `'s own list (src/tui/mcp_args.rs) draws one line more instead; it does not share the other lists' frame."
 
 [[cause]]
 id = "mcp-starts-at-launch"
@@ -839,16 +780,6 @@ snaps = ["*"]
 fx_row = '^⚠ (?:Gateway error|Connection lost) · retrying in (?:\d+s|<s>) \(try \d+\)$|^▪ Cancelled$|^  (?:<date> )?X{8} · (?:Gateway error · retrying \(try \d+\)|model-a · <ms> · in [\d,]+ · out [\d,]+ · recovered on try \d+ · no gen ID returned)$'
 xfx_row = '^✓ recovered · attempt \d+$|^⚠ Provider unavailable · HTTP 50[02]\b|^✗ system: the Gateway returned HTTP 50[02]: '
 why = "fx retries the request with its try count and Esc ends the wait with Cancelled (delta-v0.0.20.md:52-53). The recovered attempt appears in Ctrl+O (full_transcript_metadata.zig:118@1da8221ca). xfx still shows an inline notice or exhausts its budget."
-
-[[cause]]
-id = "p6-ultrafast-notice"
-kind = "unit"
-owner = "V1-MENUS"
-scenarios = ["fast-astra", "fast-opus", "fast-unconfirmed", "fast-unsup", "p5-panels-sweep-a"]
-snaps = ["*"]
-fx_row = '^[*»] ultrafast: (?:requested:? (?:on|off)|This model does not come with an Ultrafast mode\.)$|^✗ usage: /ultrafast \[on\|off\|status\]$|^  (?:MARKER-ULTRA-UNCONFIRMED|Ultrafast was requested, but Gateway did not confirm it was served; this response may have used a standard or|lower tier\.)$'
-xfx_row = '^! ultrafast: Ultra mode is unavailable for this model and may increase cost\.$|^[*»] ultrafast: requested:? (?:on|off)$|^  (?:MARKER-ULTRA-UNCONFIRMED|Ultrafast was requested, but Gateway did not confirm it was served; this response may have used a standard or|lower tier\.)$'
-why = "The unconfirmed-tier notice follows the answer in fx and precedes it in xfx. Alignment can move the answer marker alone. The unsupported-model replies also differ (delta-v0.0.20.md:95)."
 
 [[cause]]
 id = "p6-retired-slash"

@@ -1322,7 +1322,9 @@ impl CommandPlan {
         &self.display_cwd
     }
 
-    /// The complete environment the child will see. Nothing is inherited.
+    /// The environment the child will see. Nothing is inherited, and what
+    /// starts it adds one name, `COLORFGBG`, when the terminal said whether it
+    /// is light ([`crate::process`]).
     pub fn environment(&self) -> &[(String, String)] {
         &self.environment
     }

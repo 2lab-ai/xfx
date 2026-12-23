@@ -149,7 +149,7 @@ const UNKNOWN_PANIC: &str = "a turn panicked with a payload that is not text";
 /// than send it at a speed the user did not choose. xfx's words, with the way
 /// out in them.
 const ULTRAFAST_UNAVAILABLE: &str =
-    "Ultra mode is unavailable for this model; run /ultrafast off or choose a model that offers it";
+    "Ultrafast mode is unavailable for this model; run /ultrafast off or choose a model that offers it";
 
 /// What a turn in Ultra mode says, once, when a response's finish did not
 /// confirm the Ultra tier (`orchestrator.zig:8015-8022`): upstream's words,
@@ -6782,8 +6782,7 @@ fn fast_unavailable(state: &Runtime) -> bool {
 /// in Ultra mode -- that a response's finish did not confirm the Ultra tier
 /// (`orchestrator.zig:8015-8022`; the tier is the Gateway's own word,
 /// [`crate::gateway::protocol::Completion::service_tier`]). After the
-/// response, as upstream checks it once the stream has completed, so the
-/// sentence lands ahead of the line the answer's presenter still holds.
+/// response, as upstream checks it once the stream has completed.
 struct ServedUltra<'a> {
     provider: &'a dyn crate::gateway::Provider,
     ultrafast: bool,

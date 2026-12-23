@@ -133,6 +133,19 @@ fn draw(screen: &Screen, width: u16, visible: u16) -> Vec<String> {
         .collect()
 }
 
+/// The model on the one bright model row of `visible` rows.
+fn marked(screen: &Screen, visible: u16) -> String {
+    let bright = format!("  {}", PALETTE.subtitle());
+    let rows = screen.rows(120, visible, PALETTE);
+    let mut found = rows.iter().filter_map(|row| row.strip_prefix(&bright));
+    let row = found.next().expect("a bright row").to_string();
+    assert!(found.next().is_none(), "two of them");
+    row.split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_string()
+}
+
 fn find(rows: &[String], needle: &str) -> Option<usize> {
     rows.iter().position(|row| row.contains(needle))
 }
@@ -153,15 +166,12 @@ fn the_df_view_lines_its_numbers_up_under_the_headers_at_every_width() {
     let screen = screen(snapshot(Status::Ready, true, &month_models()));
     for width in WIDTHS {
         let rows = draw(&screen, width, 40);
-        // The label on the left, the freshness in the right corner.
-        assert!(
-            rows[0].starts_with("usage: acme-de"),
-            "{width}: {}",
-            rows[0]
-        );
+        // The count and the periods on the left, the freshness in the right
+        // corner.
+        assert!(rows[0].starts_with("Usage 5"), "{width}: {}", rows[0]);
+        assert!(rows[0].contains("  [month]"), "{width}: {}", rows[0]);
         assert!(rows[0].ends_with("updated 2m ago"), "{width}: {}", rows[0]);
         assert_eq!(cells(&rows[0]), usize::from(width));
-        assert_eq!(width >= 61, rows[0].contains(LABEL), "{width}");
 
         // Period table: numbers end where their headers end.
         assert_eq!(rows[2], "period        spent  requests  tokens");
@@ -183,9 +193,9 @@ fn the_df_view_lines_its_numbers_up_under_the_headers_at_every_width() {
         assert_eq!(width >= 55, rows[budget + 1].contains("nov 1"), "{width}");
         assert_eq!(width >= 47, rows[budget].contains("size"), "{width}");
 
-        // Model table: the current model carries the marker.
-        let header = find(&rows, "model (month)").unwrap();
-        assert!(rows[header + 1].starts_with("\u{276f} anthropi"));
+        // Model table.
+        let header = find(&rows, "  model  ").unwrap();
+        assert!(rows[header + 1].starts_with("  anthropi"));
         assert!(rows[header + 2].starts_with("  openai/g"));
         // Names stay whole once the longest fits beside spent and requests.
         assert_eq!(
@@ -216,11 +226,11 @@ fn the_df_view_stays_content_sized_on_wide_screens_and_drops_columns_on_narrow_o
     // 80 columns: no room for share beside a 42-column name. 72: tokens go
     // too. The names stay whole in both.
     let at_80 = draw(&screen, 80, 40);
-    let h80 = &at_80[find(&at_80, "model (month)").unwrap()];
+    let h80 = &at_80[find(&at_80, "  model  ").unwrap()];
     assert!(!h80.contains("share") && h80.contains("tokens"), "{h80}");
     assert!(find(&at_80, "google/gemini-3.1-flash-lite-image-preview").is_some());
     let at_72 = draw(&screen, 72, 40);
-    let h72 = &at_72[find(&at_72, "model (month)").unwrap()];
+    let h72 = &at_72[find(&at_72, "  model  ").unwrap()];
     assert!(!h72.contains("tokens") && h72.contains("requests"), "{h72}");
     assert!(find(&at_72, "google/gemini-3.1-flash-lite-image-preview").is_some());
     // 40 columns: the long name is cut in the middle, never wrapped.
@@ -302,7 +312,7 @@ fn the_model_list_scrolls_and_sums_what_is_below_the_window() {
 #[test]
 fn the_window_follows_the_selection_and_more_sums_only_what_is_below_it() {
     // `p5-usage-many`'s `bottom` (`many-40x120-bottom@481104fd`): eleven Downs
-    // past the window, `vendor-02` … `❯ vendor-11`, then `2 more`.
+    // past the window, `vendor-02` … `vendor-11`, then `2 more`.
     let many: Vec<ModelRow> = (0..14)
         .map(|i| row(&format!("vendor-{i:02}"), f64::from(100 - i), 10, 1000))
         .collect();
@@ -313,13 +323,14 @@ fn the_window_follows_the_selection_and_more_sums_only_what_is_below_it() {
         assert!(screen.move_model(true, visible));
     }
     let rows = draw(&screen, 120, 40);
-    let header = find(&rows, "model (month)").unwrap();
+    let header = find(&rows, "  model  ").unwrap();
     assert!(
         rows[header + 1].starts_with("  vendor-02"),
         "{}",
         rows[header + 1]
     );
-    assert!(rows[header + 10].starts_with("\u{276f} vendor-11"));
+    assert!(rows[header + 10].starts_with("  vendor-11"));
+    assert_eq!(marked(&screen, 40), "vendor-11");
     let more = &rows[header + 11];
     // vendor-12 and -13 are below, $88 and $87; vendor-00 and -01 above are
     // not summed.
@@ -327,7 +338,6 @@ fn the_window_follows_the_selection_and_more_sums_only_what_is_below_it() {
         more.starts_with("  2 more") && more.contains("$175.00"),
         "{more}"
     );
-    assert_eq!(screen.marked_row(40), u16::try_from(header + 10).unwrap());
     // The ends hold.
     assert!(screen.move_model(true, visible));
     assert!(screen.move_model(true, visible));
@@ -348,19 +358,19 @@ fn states_without_numbers_say_so_in_one_line() {
     assert_eq!(
         rows,
         [
-            "usage: not signed in to AI Gateway",
+            "Usage: not signed in to AI Gateway",
             "",
             "  (set AI_GATEWAY_API_KEY)"
         ]
     );
     let rows = draw_one(Status::Unavailable(Unavailable::UnsupportedProvider), &[]);
-    assert_eq!(rows[0], "usage: this provider's usage isn't shown yet");
+    assert_eq!(rows[0], "Usage: this provider's usage isn't shown yet");
     assert_eq!(
         rows[2],
         "  (use /provider and pick AI Gateway to see AI Gateway usage)"
     );
     let rows = draw_one(Status::Unavailable(Unavailable::ProviderRejected), &[]);
-    assert_eq!(rows[0], "usage: the provider settings can't be used");
+    assert_eq!(rows[0], "Usage: the provider settings can't be used");
     assert_eq!(rows[2], "  (send a message to see why, then reopen /usage)");
 
     // Nothing cached yet, the first fetch out.
@@ -378,14 +388,14 @@ fn states_without_numbers_say_so_in_one_line() {
     );
     let rows = draw(&screen(fetching.clone()), 80, 40);
     assert!(
-        rows[0].starts_with(&format!("usage: {LABEL}  ")),
+        rows[0].starts_with(&format!("Usage: {LABEL}  ")),
         "{}",
         rows[0]
     );
     assert!(rows[0].ends_with("fetching\u{2026}"));
     assert_eq!(cells(&rows[0]), 80);
     assert_eq!(rows[2], "  fetching usage from AI Gateway");
-    // The same failed: `(press r to retry)`, the failure in the corner.
+    // The same failed: `(press ctrl+r to retry)`, the failure in the corner.
     let failed = Snapshot::of_views(
         Period::ALL.map(|period| fetching.of(period).clone()),
         Status::Failed(Failure::NotAvailable),
@@ -396,11 +406,11 @@ fn states_without_numbers_say_so_in_one_line() {
     assert_eq!(
         rows[0],
         format!(
-            "usage: {API_KEY_LABEL}{}usage reports aren't available for this team",
+            "Usage: {API_KEY_LABEL}{}usage reports aren't available for this team",
             " ".repeat(120 - 7 - API_KEY_LABEL.len() - cells(failure_text(Failure::NotAvailable)))
         )
     );
-    assert_eq!(rows[2], "  (press r to retry)");
+    assert_eq!(rows[2], "  (press ctrl+r to retry)");
 
     // Signed in, numbers fetched, nothing used today.
     let mut empty_today = snapshot(Status::Ready, false, &month_models());
@@ -417,53 +427,82 @@ fn states_without_numbers_say_so_in_one_line() {
     let today = draw(&Screen::open(Period::Today, empty_today), 80, 40);
     assert!(find(&today, "no usage today (UTC)").is_some());
     assert!(today[3].starts_with("today       $0.0000"), "{}", today[3]);
+
+    // A period not fetched has no number, not a nought (`fx-p5-usage-turns`).
+    let unread = |status| {
+        let ready = snapshot(Status::Ready, false, &month_models());
+        let views = [
+            View {
+                today_current: false,
+                finished_current: false,
+                ..view(Period::Today, &[], false)
+            },
+            ready.of(Period::Days7).clone(),
+            ready.of(Period::Month).clone(),
+        ];
+        let snapshot = Snapshot::of_views(views, status, LABEL, NOW);
+        draw(&Screen::open(Period::Today, snapshot), 80, 40)
+    };
+    let rows = unread(Status::Ready);
+    assert_eq!(rows[3], "today             -         -       -");
+    assert!(find(&rows, "  today's usage unavailable").is_some());
+    let rows = unread(Status::Fetching);
+    assert!(find(&rows, "  fetching today's usage\u{2026}").is_some());
 }
 
 #[test]
-fn the_heading_drops_its_status_before_its_name_and_cuts_the_name_in_the_middle() {
-    // `budget-40x50-open@481104fd`: `usage: API key (AI_…WAY_API_KEY)  updated
-    // just now`; a failure too long for the corner is dropped.
-    let mut ready = snapshot(Status::Ready, true, &month_models());
-    ready = Snapshot::of_views(
-        Period::ALL.map(|period| View {
+fn the_heading_gives_up_the_sign_in_then_the_other_periods_then_the_status() {
+    // `composeHeading` v0.0.21; the first is `fx-p5-usage-cached-40x120-open`.
+    let ready = snapshot(Status::Ready, true, &month_models());
+    let at = |status: Status, width: u16| {
+        let views = Period::ALL.map(|period| View {
             fetched_at_ms: Some(NOW),
             ..ready.of(period).clone()
-        }),
-        Status::Ready,
-        API_KEY_LABEL,
-        NOW,
-    );
-    let rows = draw(&screen(ready.clone()), 50, 40);
+        });
+        let snapshot = Snapshot::of_views(views, status, API_KEY_LABEL, NOW);
+        draw(&screen(snapshot), width, 40)[0].clone()
+    };
+    let left = "Usage 5  today  7d  [month]";
+    let right = "API key (AI_GATEWAY_API_KEY) \u{b7} updated just now";
     assert_eq!(
-        rows[0],
-        "usage: API key (AI_\u{2026}WAY_API_KEY)  updated just now"
+        at(Status::Ready, 120),
+        format!("{left}{}{right}", " ".repeat(46))
     );
-    let failed = Snapshot::of_views(
-        Period::ALL.map(|period| ready.of(period).clone()),
-        Status::Failed(Failure::RateLimited),
-        API_KEY_LABEL,
-        NOW,
+    assert_eq!(
+        at(Status::Ready, 60),
+        format!("{left}  API key (AI\u{2026} \u{b7} updated just now")
     );
-    let rows = draw(&screen(failed.clone()), 50, 40);
-    assert_eq!(rows[0], "usage: API key (AI_GATEWAY_API_KEY)");
+    assert_eq!(
+        at(Status::Ready, 50),
+        format!("{left}       updated just now")
+    );
+    assert_eq!(
+        at(Status::Ready, 40),
+        "Usage 5  [month]        updated just now"
+    );
+    assert_eq!(at(Status::Ready, 20), "Usage 5  [month]");
+    assert_eq!(at(Status::Ready, 5), "Usag\u{2026}");
     // A failure is in normal weight, freshness dim.
-    let paint = |snapshot: Snapshot| screen(snapshot).rows(120, 1, PALETTE)[0].clone();
-    assert!(!paint(failed).contains(&format!("{}rate limited", PALETTE.dim())));
-    assert!(paint(ready).contains(&format!("{}updated just now", PALETTE.dim())));
+    let paint = |status: Status| {
+        let views = Period::ALL.map(|period| ready.of(period).clone());
+        let snapshot = Snapshot::of_views(views, status, API_KEY_LABEL, NOW);
+        screen(snapshot).rows(120, 1, PALETTE)[0].clone()
+    };
+    let failed = paint(Status::Failed(Failure::RateLimited));
+    assert!(failed.contains("rate limited"), "{failed:?}");
+    assert!(!failed.contains(&format!("{}rate limited", PALETTE.dim())));
+    assert!(paint(Status::Ready).contains(&format!("{}updated 2m ago", PALETTE.dim())));
 }
 
 #[test]
-fn the_current_model_is_bold_and_colourless() {
-    // `:1940-1952@481104fd`.
-    let screen = screen(snapshot(Status::Ready, false, &month_models()));
-    let rows = screen.rows(120, 40, PALETTE);
-    let selected = &rows[screen.table_rows()];
-    assert!(
-        selected.starts_with(&format!("{}\u{276f} ", PALETTE.bold())),
-        "{selected:?}"
-    );
-    // No foreground or background colour anywhere in the row.
-    assert!(!selected.contains("[3") && !selected.contains("[4") && !selected.contains(";3"));
+fn the_current_model_is_the_bright_row_and_a_search_moves_no_column() {
+    let mut screen = screen(snapshot(Status::Ready, false, &month_models()));
+    assert_eq!(marked(&screen, 40), "anthropic/claude-opus-5.5");
+    let header = |screen: &Screen| draw(screen, 120, 40)[screen.table_rows() - 1].clone();
+    let whole = header(&screen);
+    screen.set_query("sol");
+    assert_eq!(header(&screen), whole);
+    assert!(draw(&screen, 120, 40)[0].starts_with("Usage 1  "));
 }
 
 /// Model names that would move the cursor, clear or reset the screen, set the
@@ -505,7 +544,12 @@ fn obeyed(c: char) -> bool {
 /// foreign -- a cursor move or a clear as much as a raw control.
 fn foreign(row: &str) -> Vec<char> {
     let mut rest = row.to_string();
-    for sequence in [PALETTE.bold(), PALETTE.dim(), PALETTE.reset()] {
+    for sequence in [
+        PALETTE.bold(),
+        PALETTE.subtitle(),
+        PALETTE.dim(),
+        PALETTE.reset(),
+    ] {
         rest = rest.replace(sequence, "");
     }
     rest.chars().filter(|c| obeyed(*c)).collect()
@@ -552,7 +596,7 @@ fn the_name_column_is_measured_on_the_names_as_drawn() {
     let rows = [row(name, 1.0, 1, 1)];
     let screen = screen(snapshot(Status::Ready, false, &rows));
     let rows = draw(&screen, 120, 40);
-    let header = find(&rows, "model (month)").unwrap();
+    let header = find(&rows, "  model  ").unwrap();
     // `spent` ends where the spelled name's column ends plus its 11.
     let name_width = cells(&crate::mcp::terminal_safe(name));
     assert_eq!(
@@ -892,7 +936,7 @@ fn each_screen_has_its_own_hint_and_picks_the_widest_that_fits() {
     assert_eq!(table.key_help(120), TABLE_HELP[0]);
     assert_eq!(
         table.key_help(50),
-        "\u{2191}\u{2193} model  enter detail  tab period  r refresh  esc"
+        "\u{2191}\u{2193} move  tab period  enter detail  ctrl+r  esc"
     );
     assert_eq!(table.key_help(20), TABLE_HELP[2]);
     assert!(table.open_detail());
@@ -966,7 +1010,9 @@ fn a_new_snapshot_keeps_the_selected_model_by_name() {
 
 #[test]
 fn keys_mean_what_fx_binds_them_to() {
-    // `app_input_runtime.zig:1196-1211,2127-2129,2177,2228-2244,2825-2832@481104fd`.
+    // `app_input_runtime.zig` v0.0.21: the text is the composer's search, so
+    // a letter means nothing here, and Left and Right are its caret's once
+    // something is typed (`sidewaysComposerMenu`).
     for (action, meant) in [
         (Action::Tab, Some(MenuAction::Next)),
         (Action::Right, Some(MenuAction::Next)),
@@ -976,24 +1022,29 @@ fn keys_mean_what_fx_binds_them_to() {
         (Action::ControlK, Some(MenuAction::Move(false))),
         (Action::Down, Some(MenuAction::Move(true))),
         (Action::ControlJ, Some(MenuAction::Move(true))),
+        (Action::PageDown, Some(MenuAction::Page(true))),
         (Action::Submit, Some(MenuAction::Detail)),
-        (Action::Escape, Some(MenuAction::Close)),
+        (Action::Escape, None),
         (Action::Backspace, None),
     ] {
-        assert_eq!(MenuAction::of_action(action), meant, "{action:?}");
+        assert_eq!(MenuAction::of_action(action, false), meant, "{action:?}");
+        let sideways = matches!(action, Action::Left | Action::Right);
+        assert_eq!(
+            MenuAction::of_action(action, true),
+            meant.filter(|_| !sideways),
+            "{action:?} over a search"
+        );
     }
-    assert_eq!(MenuAction::of_text('r'), Some(MenuAction::Reload));
-    assert_eq!(MenuAction::of_text('R'), Some(MenuAction::Reload));
-    assert_eq!(MenuAction::of_text('q'), None);
 }
 
 #[test]
-fn the_height_is_what_it_wants_never_more_than_the_screen_less_three() {
+fn the_height_is_what_it_wants_never_more_than_the_other_menus_get() {
     let screen = screen(snapshot(Status::Ready, true, &month_models()));
     assert_eq!(screen.desired_rows(), 2 + 4 + 1 + 3 + 1 + 5);
-    assert_eq!(screen.height(40), 16);
-    assert_eq!(screen.height(10), 7);
-    assert_eq!(screen.height(2), 1);
+    assert_eq!(screen.height(40, 0), 16);
+    assert_eq!(screen.height(24, 0), 14);
+    assert_eq!(screen.height(24, 3), 11);
+    assert_eq!(screen.height(2, 0), 1);
 }
 
 #[test]
@@ -1011,8 +1062,7 @@ fn m24_usage_filter_uses_shared_filter_and_query_clear_restores() {
     );
     assert!(screen.set_query("zz"));
     assert!(screen.filtered_models().is_empty());
-    assert!(screen.clear_query());
-    assert_eq!(screen.query(), "");
+    assert!(screen.set_query(""));
     assert_eq!(screen.filtered_models().len(), 5);
 }
 
@@ -1028,7 +1078,7 @@ fn sh_m2_filtered_refresh_reconciles_selection_in_display_order() {
     f.replace(snapshot(Status::Ready, false, &rows));
     assert_eq!(f.selected_name().as_deref(), Some("openai/gpt-6.1-sol"));
     assert!(f.detail);
-    f.clear_query();
+    f.set_query("");
     assert_eq!(f.selected_name().as_deref(), Some("openai/gpt-6.1-sol"));
     assert!(f.detail);
     f.set_query("impossible-model-name");
@@ -1038,4 +1088,40 @@ fn sh_m2_filtered_refresh_reconciles_selection_in_display_order() {
         .rows(100, 16, PALETTE)
         .iter()
         .any(|line| line.contains("No matching models")));
+}
+
+#[test]
+fn a_searched_model_stays_marked_across_a_refresh_and_a_cleared_search() {
+    // The mark is the model's and not a row's: the refresh moves its row, and
+    // clearing the search brings the others back round it.
+    let mut models = month_models();
+    let mut shown = screen(snapshot(Status::Ready, false, &models));
+    shown.set_query("gpt");
+    let listed = draw(&shown, 120, 40).join("\n");
+    assert!(!listed.contains("anthropic/"), "{listed}");
+    assert_eq!(marked(&shown, 40), "openai/gpt-5.6-luna");
+    assert!(shown.move_model(true, 2));
+    models.swap(1, 2);
+    shown.replace(snapshot(Status::Ready, false, &models));
+    assert_eq!(marked(&shown, 40), "openai/gpt-6.1-sol");
+    shown.set_query("");
+    assert_eq!(marked(&shown, 40), "openai/gpt-6.1-sol");
+    assert!(draw(&shown, 120, 40).join("\n").contains("anthropic/"));
+    shown.set_query("none-of-these");
+    assert!(find(&draw(&shown, 120, 40), "No matching models").is_some());
+    assert!(!shown.open_detail());
+    assert!(!shown.move_model(true, 1));
+}
+
+#[test]
+fn a_late_model_stays_in_view_once_its_search_is_cleared() {
+    let models: Vec<_> = (0..25)
+        .map(|n| row(&format!("model-{n:02}"), 2.0, 1, 22))
+        .collect();
+    let mut shown = screen(snapshot(Status::Ready, false, &models));
+    shown.set_query("model-24");
+    shown.set_query("");
+    for height in [11, 14, 19] {
+        assert_eq!(marked(&shown, height), "model-24", "{height} rows");
+    }
 }

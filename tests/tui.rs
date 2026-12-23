@@ -71,7 +71,7 @@ fn menu_on_screen(session: &Session, (rows, cols): (usize, usize), menu: &[&str]
     session.wait_until(&format!("the menu to be {menu:?} over {keys:?}"), |text| {
         Screen::painted(text, rows, cols).is_some_and(|screen| {
             screen.menu().is_some_and(|shown| shown == menu)
-                && screen.row_text(screen.hint_row()).contains(keys)
+                && screen.row_text(screen.hint_row()).trim() == keys
         })
     });
 }
@@ -80,6 +80,13 @@ fn menu_on_screen(session: &Session, (rows, cols): (usize, usize), menu: &[&str]
 /// use, and of the skills menu (fx v0.0.20 at 24x80 and at 40x120).
 const SLASH_KEYS: &str = "\u{2191}\u{2193} navigate     enter use     esc close";
 const MODEL_KEYS: &str = "\u{2191}\u{2193} navigate     tab provider     enter use     esc close";
+
+/// The same menu's while no list could be read: nothing to use and no
+/// provider to change to (`fx-model-reask-40x120-menu-failed` v0.0.21).
+const EMPTY_MODEL_KEYS: &str = "esc close";
+
+/// The same menu's over the models of one provider.
+const ONE_PROVIDER_KEYS: &str = "\u{2191}\u{2193} navigate     enter use     esc close";
 const SKILL_KEYS: &str = "\u{2191}\u{2193} navigate     tab source     enter use     esc close";
 
 /// [`on_screen`] for a notice that names a path: the notice is found
@@ -832,6 +839,15 @@ fn after_the_restore(text: &str) -> &str {
     &text[text.rfind(RESTORE).expect("the restore")..]
 }
 
+/// Waits until the screen, too, takes the turn for over: the log can say so
+/// first, and a Ctrl-D while a turn runs leaves nothing.
+fn at_rest(session: &Session) {
+    session.wait_until("the last turn to end on the screen", |text| {
+        let last = text.rfind("]7501;state=").map(|at| &text[at..]);
+        last.is_some_and(|last| !last.starts_with("]7501;state=working"))
+    });
+}
+
 /// Waits until the session log holds `count` concluded turns.
 ///
 /// [`wait_for_the_turn_to_conclude`] answers on the first one, which a resumed
@@ -1040,6 +1056,7 @@ fn quit_after_a_conversation_names_the_session_and_resume_continues_it() {
     // Ctrl-D leaves the same way and names the same session
     // (`handleSemanticCtrlD`, `app_input_runtime.zig:1745-1754`).
     wait_for_conclusions(&sandbox, 2);
+    at_rest(&second);
     second.type_bytes(&[0x04]);
     assert_eq!(second.wait_exit().code(), Some(0));
     let text = second.settled_text();
@@ -2139,8 +2156,14 @@ fn a_stopped_job_dies_by_the_signal_it_wakes_to() {
     rustix::process::kill_process_group(job, Signal::TSTP).expect("stop the job");
     session.wait_for("Stopped");
     // Not every `kill` wakes the job it sends a `TERM` to.
-    session.type_line("kill %1; kill -s CONT %1; wait %1; echo \"ended $?.\"");
-    session.wait_for("ended 143.");
+    session.type_line("kill %1; kill -s CONT %1");
+    // A shell says how a job ended before its next prompt.
+    let until = Instant::now() + WAIT;
+    while !session.text().contains("Terminated") {
+        assert!(Instant::now() < until, "still there: {}", session.text());
+        session.type_line(":");
+        std::thread::sleep(IDLE_POLL);
+    }
 }
 
 /// Requires that no program status report follows the last `restore` on the
@@ -3202,6 +3225,222 @@ fn a_notification_that_answers_the_launch_decides_the_palette_the_first_frame_pa
         answered, unanswered,
         "a notification the probe read during the launch changed nothing"
     );
+}
+
+// ---------------------------------------------------------------------------
+// colours off, a terminal without cursor movement, and what a command is told
+// ---------------------------------------------------------------------------
+
+/// Whether one attribute of an SGR ([`sgr_attributes`]) names a colour, a
+/// default one included: `30`-`49`, `58`, `59`, `90`-`107`.
+fn is_a_colour(attribute: &str) -> bool {
+    let code: u16 = attribute
+        .split([';', ':'])
+        .next()
+        .and_then(|code| code.parse().ok())
+        .unwrap_or(0);
+    matches!(code, 30..=49 | 58 | 59 | 90..=107)
+}
+
+/// One session on a black terminal, with `set` on top of the ordinary
+/// environment: a prompt, a Markdown answer, the `@` list, `/help`, the
+/// terminal gone light, and `/quit`. Everything it wrote, to the last byte.
+fn a_whole_session(set: &[(&str, &str)]) -> String {
+    let gateway = FakeGateway::start(vec![support::fake_gateway::Reply::Sse(
+        support::fake_gateway::content_only(&[
+            "# Heading\n\nsome **bold-words** *slanted* and `code`, ",
+            "[a link](https://example.com/x)\n\n",
+            "```sh\necho \"hi\" # note\n```\n\n| a | b |\n|---|---|\n| `1` | **2** |\n\nMARKER-DONE\n",
+        ]),
+    )]);
+    let sandbox = Sandbox::new();
+    std::fs::write(sandbox.workspace.join("a-file.txt"), "x").expect("a file to pick");
+    let pty = Pty::open_silent();
+    pty.resize(40, 100);
+    let mut command = tui_with(&sandbox, &gateway);
+    command.envs(set.iter().copied());
+    let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
+    session.wait_for(THEME_PROBE);
+    session.type_bytes(b"\x1b]11;rgb:0000/0000/0000\x1b\\\x1b[2;1R");
+    session.wait_for(FRAME_END);
+    session.type_bytes(b"say it\r");
+    session.wait_for("MARKER-DONE");
+    wait_for_the_turn_to_conclude(&sandbox);
+    let size = (40, 100);
+    session.type_bytes(b"@a-f");
+    on_screen(&session, size, &["a-file.txt"], &[]);
+    session.type_bytes(&[0x1b]);
+    on_screen(&session, size, &["@a-f"], &["a-file.txt"]);
+    session.type_bytes(&[0x15]);
+    session.type_bytes(b"\x1b[?997;2n");
+    session.type_bytes(b"/help\r");
+    on_screen(&session, size, &["/status"], &[]);
+    session.type_bytes(&[0x1b]);
+    on_screen(&session, size, &[], &["/status"]);
+    session.type_bytes(b"/quit\r");
+    assert_eq!(session.wait_exit().code(), Some(0));
+    session.settled_text()
+}
+
+#[test]
+fn no_color_keeps_the_session_and_its_emphasis_and_writes_no_colour() {
+    // fx v0.0.21: `NO_COLOR` set to anything but nothing (`noColorValue`,
+    // `terminal_env.zig:11-13`) keeps the session and drops every colour, while
+    // bold, italic, reverse and links stay (`colors_enabled`,
+    // `engine.zig:3804-3809`). The same session with it set to nothing is the
+    // other half: it is drawn in colours, so the first half cannot pass on a
+    // session that had none.
+    let coloured = a_whole_session(&[("NO_COLOR", "")]);
+    assert!(
+        sgr_attributes(&coloured)
+            .iter()
+            .any(|attribute| is_a_colour(attribute)),
+        "an empty NO_COLOR counts as unset: {coloured:?}"
+    );
+
+    let plain = a_whole_session(&[("NO_COLOR", "1")]);
+    let attributes = sgr_attributes(&plain);
+    let colours: Vec<&String> = attributes
+        .iter()
+        .filter(|attribute| is_a_colour(attribute))
+        .collect();
+    assert_eq!(colours, Vec::<&String>::new(), "colours went out");
+    for kept in ["1", "3"] {
+        assert!(attributes.iter().any(|attribute| attribute == kept));
+    }
+    assert!(plain.contains("\u{1b}]8;"), "the answer's link is gone");
+
+    // The way back in goes out after the last frame, and is plain text
+    // (`exitLineStyle`, `render.zig:956-960`).
+    let after = after_the_restore(&plain);
+    let handoff = after
+        .find("Resume this session with:\r\nxfx --resume ")
+        .unwrap_or_else(|| panic!("the exit named no session: {after:?}"));
+    assert!(!after[handoff..].contains('\u{1b}'), "{after:?}");
+    assert_eq!(sgr_runs(after), Vec::<String>::new(), "{after:?}");
+}
+
+#[test]
+fn a_dumb_terminal_is_refused_before_it_is_taken_and_told_of_ask() {
+    // `ensureInteractive` (`shell_runtime.zig:203-210@v0.0.21`) and the line it
+    // is said in (`app_entry_runtime.zig:227-230`).
+    let sandbox = Sandbox::new();
+    let pty = Pty::open();
+    let before = modes(&pty);
+    let mut command = tui(&sandbox);
+    command.env("TERM", "dumb");
+    let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
+    assert_eq!(session.wait_exit().code(), Some(1));
+    assert_eq!(
+        session.settled_text(),
+        "xfx: TERM=dumb can't show the interactive session; use xfx ask, or run xfx in a \
+         terminal that supports cursor movement\r\n"
+    );
+    assert_eq!(before, modes(&pty), "a refused launch touched the terminal");
+
+    // The line shell moves no cursor, so it still opens there.
+    let pty = Pty::open();
+    let mut command = sandbox.command();
+    command.env("TERM", "dumb");
+    let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
+    session.wait_for("> ");
+    session.type_line("/quit");
+    assert_eq!(session.wait_exit().code(), Some(0));
+}
+
+#[test]
+fn a_command_learns_whether_the_terminal_is_light_only_when_the_terminal_said_so() {
+    // fx v0.0.21 (`detectTheme`, `theme_detection.zig:33-52`; `programIdentity`,
+    // `tool_runtime.zig:342-348`; e2e `tui-startup.test.ts:462`): what the
+    // terminal answered or reported reaches a command as `COLORFGBG`; a dark
+    // screen nobody confirmed, and a theme the user pinned, do not.
+    use support::fake_gateway::{content_only, finish, sse_body, tool_call, Reply};
+    const WHITE: &[u8] = b"\x1b]11;rgb:ffff/ffff/ffff\x1b\\";
+    const BLACK: &[u8] = b"\x1b]11;rgb:0000/0000/0000\x1b\\";
+    const NOTHING: &[u8] = b"";
+    const TURNED_LIGHT: &[u8] = b"\x1b[?997;2n";
+    for (answer, set, reported, told) in [
+        (WHITE, None, NOTHING, "0;15"),
+        (BLACK, None, NOTHING, "15;0"),
+        (BLACK, None, TURNED_LIGHT, "0;15"),
+        (NOTHING, None, NOTHING, "unset"),
+        (NOTHING, Some(("COLORFGBG", "0;15")), NOTHING, "0;15"),
+        (WHITE, Some(("NO_COLOR", "1")), NOTHING, "0;15"),
+        (NOTHING, Some(("XFX_THEME", "light")), TURNED_LIGHT, "unset"),
+    ] {
+        let gateway = FakeGateway::start(vec![
+            Reply::Sse(sse_body(&[
+                tool_call(
+                    "call-0",
+                    "terminal",
+                    serde_json::json!({
+                        "action": "exec",
+                        "command": "printf %s \"${COLORFGBG-unset}\" > told.txt",
+                    }),
+                ),
+                finish("tool-calls"),
+            ])),
+            Reply::Sse(content_only(&["MARKER-TOLD"])),
+        ]);
+        let sandbox = Sandbox::new();
+        let pty = Pty::open_silent();
+        pty.resize(24, 80);
+        let mut command = tui_with(&sandbox, &gateway);
+        command.env("XFX_PERMISSION_MODE", "yolo");
+        command.envs(set);
+        let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
+        session.wait_for(PROBE);
+        session.type_bytes(answer);
+        session.type_bytes(b"\x1b[2;1R");
+        session.wait_for(FRAME_END);
+        session.type_bytes(reported);
+        session.type_bytes(b"probe\r");
+        session.wait_for("MARKER-TOLD");
+        wait_for_the_turn_to_conclude(&sandbox);
+        let said = std::fs::read_to_string(sandbox.workspace.join("told.txt"))
+            .expect("the command ran and wrote what it was told");
+        assert_eq!(said, told, "{answer:?} {set:?} {reported:?}");
+        session.type_bytes(&[0x04]);
+        assert_eq!(session.wait_exit().code(), Some(0));
+    }
+}
+
+#[test]
+fn an_ask_on_a_terminal_writes_no_colour_and_no_link_however_it_is_told() {
+    // fx's `ask` draws its answer in colours unless `--no-color`, `NO_COLOR`
+    // or `TERM=dumb` says not to (`cli_ask.zig:2037-2038@v0.0.21`). xfx's
+    // prints the answer as text, so the flag is taken and holds.
+    for (flag, name, value) in [
+        (None, "NO_COLOR", ""),
+        (None, "NO_COLOR", "1"),
+        (None, "TERM", "dumb"),
+        (Some("--no-color"), "NO_COLOR", ""),
+    ] {
+        let gateway = FakeGateway::start(vec![support::fake_gateway::Reply::Sse(
+            support::fake_gateway::content_only(&[
+                "**bold** and `code`, [x](https://example.com) ok",
+            ]),
+        )]);
+        let sandbox = Sandbox::new();
+        let pty = Pty::open();
+        let mut command = tui_with(&sandbox, &gateway);
+        command.env(name, value);
+        command.args(["ask", "--no-save"]).args(flag).arg("hello");
+        let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
+        assert_eq!(
+            session.wait_exit().code(),
+            Some(0),
+            "{flag:?} {name}={value}"
+        );
+        let text = session.settled_text();
+        assert!(text.contains("**bold** and `code`"), "{text:?}");
+        assert_eq!(
+            sgr_runs(&text),
+            Vec::<String>::new(),
+            "{flag:?} {name}={value}"
+        );
+        assert!(!text.contains("\u{1b}]8;"), "{text:?}");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -6468,19 +6707,20 @@ fn every_slash_command_is_answered_by_the_session_rather_than_by_the_model() {
     session.type_bytes(b"/version\r");
     session.wait_for("version:");
     session.type_bytes(b"/model\r");
-    // `/model`'s menu, which only it opens: its key help says `tab provider`.
+    // `/model`'s menu, which only it opens. With no list read its key help
+    // says `esc close` and no more.
     // This fake publishes no catalog, so the menu says the load failed -- and
     // the catalog request is not a turn ([`FakeGateway::catalog_requests`]).
     menu_on_screen(
         &session,
         (24, 80),
         &["models   < All >", "", "  unable to load models."],
-        "tab provider",
+        EMPTY_MODEL_KEYS,
     );
     // Escape takes it down; the hint row painted back is what says it settled,
     // a lone ESC being the Escape key only after 50 ms of quiet.
     session.type_bytes(&[0x1b]);
-    on_screen(&session, (24, 80), &["glm-5.2"], &["tab provider"]);
+    on_screen(&session, (24, 80), &["glm-5.2"], &["esc close"]);
     // Bare, so it opens the provider column without switching anything --
     // which still proves the name is answered by the session, and still costs
     // the provider nothing. The column's second row is the needle: no answer
@@ -6704,10 +6944,10 @@ fn a_slash_word_opens_a_menu_that_completes_without_taking_the_caret() {
         &session,
         (24, 80),
         &["models   < All >", "", "  unable to load models."],
-        "tab provider",
+        EMPTY_MODEL_KEYS,
     );
     session.type_bytes(&[0x1b]);
-    on_screen(&session, (24, 80), &["glm-5.2"], &["tab provider"]);
+    on_screen(&session, (24, 80), &["glm-5.2"], &["esc close"]);
 
     // A partial word and a Return runs the command the menu marked for it,
     // in that one Return (`input_submit_runtime.zig:1087-1089`).
@@ -7362,10 +7602,9 @@ fn usage_reads_the_gateways_report_only_while_open_and_draws_its_names_inert() {
         &session,
         (40, 120),
         &[
-            "usage: API key (AI_GATEWAY_API_KEY)",
-            "updated just now",
-            "today       $0.4435         3    102K",
-            "\u{276f} anthropic/claude-opus-5",
+            "Usage 2  today  7d  [month]",
+            "API key (AI_GATEWAY_API_KEY) \u{b7} updated just now",
+            "  anthropic/claude-opus-5",
             "evil/\\x1b]0;pwned\\x07\\x1b[2Jname",
         ],
         &[],
@@ -7401,7 +7640,7 @@ fn usage_reads_the_gateways_report_only_while_open_and_draws_its_names_inert() {
 
     // Closed, an hour on: nothing is asked.
     session.type_bytes(&[0x1b]);
-    on_screen(&session, (40, 120), &["glm-5.2"], &["usage: API key"]);
+    on_screen(&session, (40, 120), &["glm-5.2"], &["API key"]);
     for hour_quarter in 1..=4 {
         std::fs::write(
             &clock,
@@ -11445,6 +11684,7 @@ fn a_provider_switch_keeps_the_conversation_and_the_next_request_carries_it_in_t
     session.type_bytes(b"and now?\r");
     session.wait_for("MARKER-THE-DAEMON-ANSWERED");
     wait_for_conclusions(&sandbox, 2);
+    at_rest(&session);
     session.type_bytes(&[0x04]);
     assert_eq!(session.wait_exit().code(), Some(0));
 
@@ -11580,6 +11820,7 @@ fn a_switch_off_llmux_sends_its_text_and_calls_and_leaves_the_signed_thinking_be
     session.type_bytes(b"once more\r");
     session.wait_for("MARKER-THE-GATEWAY-AGAIN");
     wait_for_conclusions(&sandbox, 3);
+    at_rest(&session);
     session.type_bytes(&[0x04]);
     assert_eq!(session.wait_exit().code(), Some(0));
 
@@ -11715,6 +11956,7 @@ fn after_a_model_change_on_llmux_no_block_the_earlier_model_signed_is_sent() {
     session.type_bytes(b"once more\r");
     session.wait_for("MARKER-M2-AGAIN");
     wait_for_conclusions(&sandbox, 3);
+    at_rest(&session);
     session.type_bytes(&[0x04]);
     assert_eq!(session.wait_exit().code(), Some(0));
 
@@ -11798,6 +12040,7 @@ fn a_session_switched_to_llmux(
     session.type_bytes(b"second question\r");
     session.wait_for("MARKER-DAEMON-SECOND");
     wait_for_conclusions(sandbox, 2);
+    at_rest(&session);
     session.type_bytes(&[0x04]);
     assert_eq!(session.wait_exit().code(), Some(0));
     let ids = sandbox.session_ids();
@@ -11871,6 +12114,7 @@ fn a_session_that_switched_provider_resumes_on_the_provider_it_recorded_whatever
     second.type_bytes(b"third question\r");
     second.wait_for("MARKER-DAEMON-RESUMED");
     wait_for_conclusions(&sandbox, 3);
+    at_rest(&second);
     second.type_bytes(&[0x04]);
     assert_eq!(second.wait_exit().code(), Some(0));
 
@@ -12169,7 +12413,7 @@ fn the_model_menu_lists_the_daemons_models_and_a_choice_is_saved_for_the_next_la
             "  claude-fable-5[1m]   1M context",
             "  plain-model",
         ],
-        MODEL_KEYS,
+        ONE_PROVIDER_KEYS,
     );
 
     // Down to the second row and Enter: that model, applied at once.
@@ -12358,8 +12602,8 @@ fn a_bare_model_on_the_gateway_lists_its_catalog_asked_with_the_turns_key() {
     let all = [
         "models   < All >",
         "",
-        "  openai/gpt-6-astra        400K context   128K output   Fast mode, Ultrafast mode",
-        "  anthropic/claude-opus-5     1M context    64K output   Fast mode",
+        "  openai/gpt-6-astra        400K context   128K output   \u{26a1}\u{fe0e}",
+        "  anthropic/claude-opus-5     1M context    64K output   \u{26a1}\u{fe0e}",
         "  fake/model-a",
         "  xai/grok-4.7",
         "",
@@ -12371,11 +12615,11 @@ fn a_bare_model_on_the_gateway_lists_its_catalog_asked_with_the_turns_key() {
     for vendor in [
         [
             "models   < Anthropic >",
-            "  anthropic/claude-opus-5   1M context   64K output   Fast mode",
+            "  anthropic/claude-opus-5   1M context   64K output   \u{26a1}\u{fe0e}",
         ],
         [
             "models   < OpenAI >",
-            "  openai/gpt-6-astra   400K context   128K output   Fast mode, Ultrafast mode",
+            "  openai/gpt-6-astra   400K context   128K output   \u{26a1}\u{fe0e}",
         ],
         ["models   < xAI >", "  xai/grok-4.7"],
         ["models   < Others >", "  fake/model-a"],
@@ -12397,22 +12641,21 @@ fn a_bare_model_on_the_gateway_lists_its_catalog_asked_with_the_turns_key() {
     );
 
     // Down to opus and Enter: this catalog lists no levels for it and it
-    // offers Fast, so the menu goes on into the speed column at `auto`, `fast`
-    // marked (`beginExactModelSelection` -> `beginModelPickerOptions`,
-    // `input_completion_runtime.zig:1227-1262`); `normal` and Enter applies
-    // it, saved, and the footer follows it.
+    // offers Fast, so the menu goes on into the speed column at `default`, the
+    // speed in use marked and no other previewed; Enter keeps it, and the
+    // footer follows the model.
     session.type_bytes(b"\x1b[B");
     session.type_bytes(b"\r");
     on_screen(
         &session,
         (40, 120),
         &[
-            "\u{2503} /model anthropic/claude-opus-5 auto",
-            "auto \u{b7} opus 5 \u{b7} \u{26a1}\u{fe0e}",
+            "\u{2503} /model anthropic/claude-opus-5 default",
+            "auto \u{b7} opus 5",
         ],
-        &[],
+        &["\u{26a1}"],
     );
-    session.type_bytes(b"normal\r");
+    session.type_bytes(b"\r");
     session.wait_for("Switched to anthropic/claude-opus-5 (effort: default, speed: normal)");
     on_screen(&session, (40, 120), &["auto \u{b7} opus 5"], &["\u{26a1}"]);
     // The router form, over the same catalog without asking for it again.
@@ -12420,14 +12663,10 @@ fn a_bare_model_on_the_gateway_lists_its_catalog_asked_with_the_turns_key() {
     session.wait_for("Switched to xai/grok-4.7 (effort: default, speed: normal)");
     session.type_bytes(b"/model nonexistent-xyz\r");
     session.wait_for("Switched to nonexistent-xyz (effort: default, speed: normal)");
-    // An explicit form the model cannot take is upstream's usage line, and
-    // the text stays in the composer. **Pasted**, as upstream's capture of it
-    // is (`fx-model3-40x120-paste-bad-effort`): typed key by key, the space
-    // after the exact id is the inline column's, which makes the change for a
-    // model with no levels and sends `high` as a prompt
-    // (`fx-model2-40x120-explicit-bad-effort`). The Enter is a key of its own,
-    // after the paste has landed: one in the read that ended the paste would
-    // refuse it (`paste_framing.zig:160-167`).
+    // A level for a model that has none is said to be that, and the text stays
+    // in the composer. The Enter is a key of its own, after the paste has
+    // landed: one in the read that ended the paste would refuse it
+    // (`paste_framing.zig:160-167`).
     session.type_bytes(b"\x1b[200~/model fake/model-a high\x1b[201~");
     on_screen(
         &session,
@@ -12436,19 +12675,19 @@ fn a_bare_model_on_the_gateway_lists_its_catalog_asked_with_the_turns_key() {
         &[],
     );
     session.type_bytes(b"\r");
-    session.wait_for("usage: /model <id> <effort> [normal|fast|ultrafast]");
+    session.wait_for("Reasoning effort is unavailable for the active model");
     session.type_bytes(&[0x15]);
     // Typed, `/model opus` and Enter take the column's marked row, which goes
-    // on into the speed column for the same reason; Enter there takes the
-    // marked `fast`.
+    // on into the speed column for the same reason; Down and Enter there take
+    // `fast`.
     session.type_bytes(b"/model opus\r");
     on_screen(
         &session,
         (40, 120),
-        &["\u{2503} /model anthropic/claude-opus-5 auto"],
+        &["\u{2503} /model anthropic/claude-opus-5 default"],
         &[],
     );
-    session.type_bytes(b"\r");
+    session.type_bytes(b"\x1b[B\r");
     session.wait_for("Switched to anthropic/claude-opus-5 (effort: default, speed: fast)");
     session.type_bytes(b"say something\r");
     session.wait_for("MARKER-A-MODEL-MENU-ANSWERED");
@@ -12810,24 +13049,29 @@ fn the_speed_column_and_the_switches_ride_as_upstreams_provider_options() {
         &session,
         (40, 120),
         &[
-            "\u{2503} /model openai/gpt-6-astra auto",
+            "\u{2503} /model openai/gpt-6-astra default",
             "                                 normal",
             "                                 fast",
             "                                 ultrafast",
         ],
         &[],
     );
-    session.type_bytes(b"\x1b[B\r");
+    session.type_bytes(b"\x1b[B\x1b[B\r");
     session.wait_for("Switched to openai/gpt-6-astra (effort: default, speed: ultrafast)");
     session.type_bytes(b"say something\r");
     session.wait_for("MARKER-A-ULTRA-ANSWERED");
-    // This fake confirms no tier, so the turn says so above its answer, in
+    // This fake confirms no tier, so the turn says so under its answer, in
     // upstream's words (`orchestrator.zig:8015-8022`).
     on_screen(
         &session,
         (40, 120),
-        &["  Ultrafast was requested, but Gateway did not confirm it was served;"],
-        &[],
+        &[
+            "  Ultrafast was requested, but Gateway did not confirm it was served;",
+            // The turn is over: what is sent before that joins it, on the
+            // speed it began with.
+            "s (\u{2191}",
+        ],
+        &["Generating"],
     );
     session.type_bytes(b"/fast\r");
     on_screen(
@@ -13158,6 +13402,7 @@ fn a_reply_a_terminal_draws_wider_is_named_on_the_screen_and_kept_as_written_eve
         "the history the model was sent"
     );
     wait_for_conclusions(&sandbox, 2);
+    at_rest(&second);
     second.type_bytes(&[0x04]);
     assert_eq!(second.wait_exit().code(), Some(0));
 }
@@ -13240,6 +13485,7 @@ fn a_code_panels_label_a_terminal_draws_wider_is_named_on_the_screen_and_kept_as
         "the history the model was sent"
     );
     wait_for_conclusions(&sandbox, 2);
+    at_rest(&second);
     second.type_bytes(&[0x04]);
     assert_eq!(second.wait_exit().code(), Some(0));
 }
@@ -13330,6 +13576,7 @@ fn an_attached_image_is_a_file_part_on_the_gateway_and_rides_with_the_history_ev
     session.type_bytes(b"and now?\r");
     session.wait_for("MARKER-AGAIN");
     wait_for_conclusions(&sandbox, 2);
+    at_rest(&session);
     session.type_bytes(&[0x04]);
     assert_eq!(session.wait_exit().code(), Some(0));
 
@@ -13411,6 +13658,7 @@ fn an_attached_image_is_a_file_part_on_the_gateway_and_rides_with_the_history_ev
     second.type_bytes(b"third\r");
     second.wait_for("MARKER-RESUMED");
     wait_for_conclusions(&sandbox, 3);
+    at_rest(&second);
     second.type_bytes(&[0x04]);
     assert_eq!(second.wait_exit().code(), Some(0));
     assert_eq!(
@@ -13575,6 +13823,7 @@ fn read_file_of_an_image_shows_it_to_the_model_on_every_later_request() {
     session.type_bytes(b"and now?\r");
     session.wait_for("MARKER-AGAIN");
     wait_for_conclusions(&sandbox, 2);
+    at_rest(&session);
     session.type_bytes(&[0x04]);
     assert_eq!(session.wait_exit().code(), Some(0));
 
@@ -13625,6 +13874,7 @@ fn a_model_the_catalog_lists_without_vision_is_told_why_the_tool_image_is_not_th
     session.type_bytes(b"what is in the picture?\r");
     session.wait_for("MARKER-SEEN");
     wait_for_conclusions(&sandbox, 1);
+    at_rest(&session);
     session.type_bytes(&[0x04]);
     assert_eq!(session.wait_exit().code(), Some(0));
     let requests = gateway.requests();
@@ -13788,6 +14038,7 @@ fn a_session_holding_an_image_is_refused_on_a_model_nobody_vouches_for_even_with
     session.type_bytes(b" look\r");
     session.wait_for("MARKER-WITH-IMAGE");
     wait_for_conclusions(&sandbox, 1);
+    at_rest(&session);
     session.type_bytes(&[0x04]);
     assert_eq!(session.wait_exit().code(), Some(0));
     let ids = sandbox.session_ids();
@@ -13869,6 +14120,7 @@ fn an_answer_and_a_call_cut_at_the_output_limit_say_so_on_the_screen() {
     wait_for_conclusions(&sandbox, 1);
     assert_eq!(daemon.message_requests().len(), 2);
     assert!(!sandbox.workspace.join("a.md").exists());
+    at_rest(&session);
     session.type_bytes(&[0x04]);
     assert_eq!(session.wait_exit().code(), Some(0));
 }
@@ -16571,6 +16823,7 @@ fn a_dollar_token_sends_upstreams_catalog_and_the_skills_whole_instructions() {
         &[],
     );
     wait_for_conclusions(&sandbox, 1);
+    at_rest(&session);
     session.type_bytes(&[0x04]);
     assert_eq!(session.wait_exit().code(), Some(0));
 

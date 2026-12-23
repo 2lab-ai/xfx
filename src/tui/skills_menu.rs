@@ -8,7 +8,7 @@ use crate::skills::{Skill, Source};
 
 use super::fuzzy_match::{self, Field, Ranking};
 use super::menu_frame::{Frame, Layout};
-use super::picker::{cells, edge_start};
+use super::picker::edge_start;
 use super::theme::Palette;
 
 /// The most rows the menu is given: six skills under a header and a gap
@@ -33,6 +33,8 @@ const KEY_HELP: [&str; 5] = [
     "enter use  esc close",
     "enter esc",
 ];
+
+const TAB_HELP: [&str; 3] = ["tab source     esc close", "tab source  esc", "tab  esc"];
 
 /// How the menu was opened, which is what the composer means to it
 /// (`SkillMenuOrigin`, `skill_runtime.zig:240-254`).
@@ -265,6 +267,28 @@ impl SkillsMenu {
         self.on_tab().count()
     }
 
+    /// Whether Tab goes to `filter`'s tab: `All` always, a source's when it has
+    /// a skill (`skillMenuSourceFilterAvailable`).
+    fn offers(&self, filter: Filter) -> bool {
+        self.items.iter().any(|skill| filter.admits(skill.source)) || filter == Filter::All
+    }
+
+    /// What the hint row says while the menu is up, on a screen `cols` wide:
+    /// only keys that do something, as `/model`'s.
+    pub(crate) fn key_help(&self, cols: u16) -> &'static str {
+        use super::model_menu::{CLOSE_HELP, USE_HELP};
+        let elsewhere = FILTERS
+            .iter()
+            .any(|filter| *filter != self.filter && self.offers(*filter));
+        let variants: &[&str] = match (self.count() > 0, elsewhere) {
+            (true, true) => &KEY_HELP,
+            (true, false) => &USE_HELP,
+            (false, true) => &TAB_HELP,
+            (false, false) => &CLOSE_HELP,
+        };
+        super::picker::keys_that_fit(variants, cols)
+    }
+
     fn on_tab(&self) -> impl Iterator<Item = &Skill> {
         self.matches
             .iter()
@@ -296,12 +320,7 @@ impl SkillsMenu {
         for step in 1..FILTERS.len() {
             let offset = if forward { step } else { FILTERS.len() - step };
             let candidate = FILTERS[(at + offset) % FILTERS.len()];
-            if candidate == Filter::All
-                || self
-                    .items
-                    .iter()
-                    .any(|skill| candidate.admits(skill.source))
-            {
+            if self.offers(candidate) {
                 self.filter = candidate;
                 self.selected = 0;
                 self.window_start = 0;
@@ -382,15 +401,6 @@ fn row_budget(terminal_rows: u16, input_extra: u16) -> u16 {
         .clamp(1, MOST_ROWS)
 }
 
-/// What the hint row says while the menu is up, on a screen `cols` wide.
-pub(crate) fn key_help(cols: u16) -> &'static str {
-    KEY_HELP
-        .iter()
-        .copied()
-        .find(|candidate| cells(candidate) <= usize::from(cols))
-        .unwrap_or(KEY_HELP[KEY_HELP.len() - 1])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -455,9 +465,15 @@ mod tests {
         assert!(painted[2].starts_with(&format!("{}  demo", PALETTE.subtitle())));
         assert!(painted[3].starts_with(&format!("{}  release-notes", PALETTE.dim())));
         assert_eq!(
-            key_help(120),
+            menu.key_help(120),
             "\u{2191}\u{2193} navigate     tab source     enter use     esc close"
         );
+        // Only keys that do something, as `/model`'s (v0.0.21).
+        let mut menu = SkillsMenu::open(captured(), Origin::Command, None, "");
+        assert!(menu.sync("no-such-skill"));
+        assert_eq!(menu.key_help(120), "tab source     esc close");
+        let none = SkillsMenu::open(Vec::new(), Origin::Command, None, "");
+        assert_eq!(none.key_help(120), "esc close");
     }
 
     #[test]

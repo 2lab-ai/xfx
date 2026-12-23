@@ -39,9 +39,22 @@ upstream `fx`.** What is and is not implemented lives in
   again, and `/mcp approve` first says what it runs now.
 - `/mcp add` and `/mcp remove` take `--global` for `~/.xfx/mcp.json`. `--profile`
   still works.
+- `NO_COLOR`, set to anything, opens a session without colors. Bold, reverse and
+  links stay. `xfx ask` takes `--no-color`; its answer is plain text either way.
+- A command the model runs is told by `COLORFGBG` whether your terminal is light
+  or dark, when the terminal said so.
 
 ### Fixed
 
+- Closing a menu gives back what you had typed, with its pictures and pasted
+  text. Escape and Ctrl+C close every menu, and so does Ctrl+D when nothing is
+  typed in it. None of them quits xfx any more, and Ctrl+O no longer hides a menu.
+- `/model <id> <level>` works before the model list has loaded, and a refused level
+  says which ones the model has. The columns under `/model ` follow the text
+  however it got there, so a pasted line works too. They start on the level and
+  speed in use, and the footer shows no speed before you choose one.
+- `/usage` and `/effort` search as you type. `Ctrl+R` reads `/usage` again.
+- On exit the command that resumes the session has a line to itself.
 - A busy provider, a lost connection or a cut answer no longer ends the turn. The
   request goes again after 1, 2, 4, 8, 16 and then 30 seconds, and the row says
   why and which try it is. A cut answer is replaced by the whole one. Escape
@@ -110,6 +123,8 @@ upstream `fx`.** What is and is not implemented lives in
 
 ### Changed
 
+- On `TERM=dumb` a bare `xfx` says that it needs a terminal that moves its cursor
+  and exits 1. It drew a session there that nobody could read.
 - `auto`, the default mode, asks you instead of refusing. What it does not run by
   itself, such as your tests, is the question `ask` puts, with a line that says
   why, so a `/goal` can finish in the default mode. It runs nothing new by
