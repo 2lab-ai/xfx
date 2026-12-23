@@ -14557,7 +14557,7 @@ fn a_clipboard_read_goes_under_the_real_tmp_whatever_tmpdir_says() {
         // macOS looks at a new program the first time it runs, for seconds on a
         // busy machine, and that is not part of the five a read may take.
         let warm = format!("POSIX file \"{}\"", tools.join("warm.png").display());
-        let ran = Command::new(&path).args(["-e", &warm]).status();
+        let ran = xfx::process::status(support::command(&path).args(["-e", &warm]));
         assert!(ran.expect("the fake tool runs").success());
     }
     let quoted = sandbox.home.join("tmp\"quoted");
