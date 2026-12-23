@@ -23,6 +23,7 @@ use serde_json::{json, Value};
 
 use super::fake_gateway::{
     close_cleanly, read_request, write_reply, write_status, CapturedRequest, Reply,
+    TITLE_INSTRUCTIONS,
 };
 
 /// How long the accept loop waits between shutdown checks.
@@ -51,6 +52,11 @@ struct State {
     requests: Mutex<Vec<CapturedRequest>>,
     script: Mutex<VecDeque<Reply>>,
     probes: Mutex<Probes>,
+    /// What a session-title request is answered with, or a stream with no
+    /// text; and every one received, kept apart from [`Self::requests`] as
+    /// [`super::fake_gateway::FakeGateway::with_title`] keeps them.
+    title: Mutex<Option<String>>,
+    title_requests: Mutex<Vec<CapturedRequest>>,
 }
 
 /// A scripted llmux daemon listening on a loopback port.
@@ -97,6 +103,8 @@ impl FakeLlmux {
             requests: Mutex::new(Vec::new()),
             script: Mutex::new(script.into()),
             probes: Mutex::new(probes),
+            title: Mutex::new(None),
+            title_requests: Mutex::new(Vec::new()),
         });
         let shutdown = Arc::new(AtomicBool::new(false));
 
@@ -157,6 +165,21 @@ impl FakeLlmux {
             .expect("probes lock")
             .catalog_redirect = Some((status, location.to_string()));
         self
+    }
+
+    /// Answers a session-title request with `title`.
+    pub fn with_title(self, title: &str) -> Self {
+        *self.state.title.lock().expect("title lock") = Some(title.to_string());
+        self
+    }
+
+    /// Every session-title request received so far, in arrival order.
+    pub fn title_requests(&self) -> Vec<CapturedRequest> {
+        self.state
+            .title_requests
+            .lock()
+            .expect("title lock")
+            .clone()
     }
 
     /// The daemon's base URL, which is what `llmux_url` holds.
@@ -224,6 +247,20 @@ fn serve(state: &Arc<State>, shutdown: &Arc<AtomicBool>, stream: TcpStream) {
     let Some(request) = read_request(&mut reader) else {
         return;
     };
+    if request.path == MESSAGES_PATH && request.body.contains(TITLE_INSTRUCTIONS) {
+        let title = state.title.lock().expect("title lock").clone();
+        state
+            .title_requests
+            .lock()
+            .expect("title lock")
+            .push(request);
+        let said: Vec<&str> = title.as_deref().into_iter().collect();
+        let mut writer = stream;
+        let reply = Reply::Sse(anthropic_answer(&said));
+        write_reply(&mut writer, Some(reply), shutdown);
+        close_cleanly(&mut writer);
+        return;
+    }
     state
         .requests
         .lock()

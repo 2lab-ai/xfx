@@ -244,6 +244,16 @@ impl MarkdownProcessor {
                 .any(|held| held.windows(text.len()).any(|window| window == text))
     }
 
+    /// Whether [`Self::finish`] would have something to give up: a line whose
+    /// end has not come, an open table or code block, a footnote.
+    pub(crate) fn is_holding(&self) -> bool {
+        self.in_code_block
+            || !self.footnotes.notes.is_empty()
+            || [&self.line_buf, &self.pending_top_level_line, &self.pipe_buf]
+                .iter()
+                .any(|held| !held.is_empty())
+    }
+
     pub fn styles(&self) -> &Styles {
         &self.styles
     }

@@ -8541,13 +8541,6 @@ mod tests {
     // the screen changing size under the loop
     // -----------------------------------------------------------------------
 
-    /// Erase from the cursor to the end of the screen: the one sequence that
-    /// tells a whole frame from a difference.
-    ///
-    /// Pinned as a literal rather than imported from `super::super::frame`, for
-    /// the reason every needle in this crate's tests is.
-    const ERASE_BELOW: &str = "\u{1b}[J";
-
     /// A window size a test hands the loop, and a count of how often it was
     /// asked for one.
     ///
@@ -17001,9 +16994,8 @@ mod tests {
         assert!(written.starts_with(ENTERS_ALTERNATE), "{written:?}");
         assert!(band.on_alternate(), "the loop forgot which plane it is on");
         for needle in [
-            super::super::full_transcript::FOOTER,
+            super::super::full_transcript::KEYS,
             "boom-from-the-command",
-            " UTC \u{b7} Tool",
             "fn",
         ] {
             assert!(

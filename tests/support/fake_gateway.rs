@@ -169,10 +169,10 @@ struct State {
     title_hold: Mutex<Option<Arc<AtomicBool>>>,
 }
 
-/// What every session-title request xfx sends begins its instructions with
-/// (upstream's `instructions_text`, `vercel-labs/fx@c1db9191
-/// src/core/session/session_title_generation.zig:23`).
-pub const TITLE_INSTRUCTIONS: &str = "Generate a short title for a conversation";
+/// What the instructions of every session-title request xfx sends begin with,
+/// one from the first prompt and one from the newest messages
+/// (`crate::tui::titles`).
+pub const TITLE_INSTRUCTIONS: &str = "Generate a short title for ";
 
 /// Where the real Gateway publishes its model catalog
 /// (`vercel-labs/fx@c1db9191 src/builtins/gateway.zig:48`).

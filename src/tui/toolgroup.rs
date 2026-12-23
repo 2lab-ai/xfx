@@ -88,13 +88,6 @@ const COMMAND_SOURCE_BYTES: usize = 120 * 120;
 /// the block.
 const COMMAND_TARGET_BYTES: usize = COMMAND_SOURCE_BYTES - 1;
 
-/// How many bytes of a command fx's status phrase keeps, spelled: the phrase
-/// the call's row is made from before the transcript puts the stored command
-/// in its place (`max_run_command_activity_bytes`, `tool_presentation.zig:21`;
-/// `formatRunCommandActivity`, `:393-416`), and the one Ctrl-O looks in for an
-/// argument the heading already shows ([`status`]).
-const COMMAND_STATUS_BYTES: usize = 120;
-
 /// How many bytes of a file change's path a row keeps, spelled: fx's bound
 /// for it (`diff.max_encoded_label_bytes`, `src/core/output/diff.zig:10@481104fd`,
 /// `fileMutationDisplayPath`), for `write_file` and `edit_file` alone
@@ -2627,7 +2620,9 @@ impl Call {
         let presentation = self.shown.presentation;
         let (mark, colour) = match &self.state {
             State::Cancelled => (CANCELLED_MARK, palette.warning()),
-            state if state.failed() || *state == State::Denied => ("\u{25cf}", palette.warning()),
+            State::Denied => ("\u{2298}", palette.warning()),
+            state if state.failed() => ("\u{25cf}", palette.warning()),
+            state if !state.settled() => ("\u{25cf}", ""),
             _ => ("\u{25cf}", palette.succeeded()),
         };
         let whole = match self.target() {
@@ -2753,7 +2748,7 @@ fn counted(calls: &[Call]) -> String {
 /// (`super::bridge`'s `made_inert`) and the row spells it again unchanged.
 pub(crate) fn spelled(target: &str, presentation: Presentation) -> String {
     if presentation.activity == Activity::Command {
-        return command_spelled(target, COMMAND_TARGET_BYTES, true);
+        return command_spelled(target, COMMAND_TARGET_BYTES);
     }
     if !names_a_changed_file(presentation) {
         return spelled_whole(target);
@@ -2793,42 +2788,9 @@ fn names_a_changed_file(presentation: Presentation) -> bool {
         .any(|spec| spec.presentation() == presentation)
 }
 
-/// fx's status phrase for a call with this argument as the model wrote it,
-/// or `None` when its status is the whole argument -- the text Ctrl-O looks in
-/// for an argument the heading already shows (`argumentVisibleInToolHeading`,
-/// `src/ui/full_transcript_screen.zig:6594-6619@481104fd`, reads the status
-/// entry's own bytes, not the command the heading puts in its place).
-///
-/// A command's is its first [`COMMAND_STATUS_BYTES`] spelled -- and, as fx's,
-/// with no `...` for a command read only in part, which the row's own spelling
-/// has (ledger `call-row-source-cut`) -- so a command past them keeps its
-/// argument row even where the heading shows it whole. A
-/// command call with no command has an empty one, which holds nothing. Any
-/// other call's status is its whole argument, which its row shows.
-///
-/// `shown` must be the **raw** call -- the tool's own decode of the model's
-/// arguments, before the channel spells them (`super::bridge`'s
-/// `spelled_shown`): a bound applied to the spelled text could fall inside an
-/// escape's spelling, where fx's, on the raw command, falls before the whole
-/// escape, and a value ending in `\` would be found where fx finds none.
-pub(crate) fn status(shown: &Shown) -> Option<String> {
-    (shown.presentation.activity == Activity::Command).then(|| {
-        shown
-            .target
-            .as_deref()
-            .map(|target| command_spelled(target, COMMAND_STATUS_BYTES, false))
-            .unwrap_or_default()
-    })
-}
-
-/// A command as [`spelled`] spells it, at `max` bytes -- and, with
-/// `mark_unread`, ended `...` where it was read only in part.
-///
-/// The status is fx's phrase (but for the unported `cd . &&` and workspace-root
-/// `.`, `docs/parity.md:238`): it says nothing of a command fx stopped reading
-/// (`tool_presentation.zig:441-445@481104fd` marks only what its encoder cuts),
-/// and a marker there would put in a `.` fx's has not and hide `cwd: .`.
-fn command_spelled(target: &str, max: usize, mark_unread: bool) -> String {
+/// A command as [`spelled`] spells it, at `max` bytes, ended `...` where it
+/// was read only in part.
+fn command_spelled(target: &str, max: usize) -> String {
     let mut spelling = Spelling::new(max);
     let mut line_break = false;
     let mut written = false;
@@ -2843,7 +2805,7 @@ fn command_spelled(target: &str, max: usize, mark_unread: bool) -> String {
                 .chars()
                 .any(|left| !matches!(left, ' ' | '\t' | '\r' | '\n'))
             {
-                spelling.cut |= mark_unread;
+                spelling.cut = true;
             }
             break;
         }
@@ -2865,7 +2827,7 @@ fn command_spelled(target: &str, max: usize, mark_unread: bool) -> String {
             // The rest of it is left unread, so the row is marked cut too.
             let mut bytes = [0u8; 4];
             character.encode_utf8(&mut bytes);
-            spelling.cut |= mark_unread;
+            spelling.cut = true;
             bytes[..COMMAND_SOURCE_BYTES - at]
                 .iter()
                 .all(|byte| spelling.token(&format!("\\x{byte:02x}")))

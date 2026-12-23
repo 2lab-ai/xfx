@@ -829,9 +829,7 @@ fn slash_fork_says_where_the_menu_is_and_forks_nothing() {
     session.type_line("/fork");
     let text = session.wait_for("has no menu");
     assert!(
-        text.contains(
-            "xfx: /fork picks the prompt to fork the session before in the full-screen shell"
-        ),
+        text.contains("xfx: /fork picks where to fork the session in the full-screen shell"),
         "{text}"
     );
     assert!(sandbox.session_ids().is_empty(), "a session was opened");
@@ -849,7 +847,7 @@ fn slash_rename_titles_a_session_before_any_prompt_and_slash_resume_says_where_t
     session.type_line("/resume");
     session.wait_for("has no picker");
     session.type_line("/rename");
-    session.wait_for("usage: /rename <title>");
+    session.wait_for("this line-oriented shell takes the title: /rename <title>");
     session.type_line("/rename   My Title  ");
     session.wait_for("[shell] session renamed to \"My Title\"");
     assert_eq!(session.quit().code(), Some(0));
@@ -2348,7 +2346,8 @@ fn a_turn_that_ends_in_any_way_leaves_the_terminal_marking_no_paste() {
         let ended = turn.session.wait_exit();
         match ending {
             "SIGTERM" => assert_eq!(ended.signal(), Some(Signal::TERM.as_raw()), "{ended:?}"),
-            "two Ctrl-C" => assert_eq!(ended.code(), Some(130), "{ended:?}"),
+            // 130 for two, and 1 when the first had ended it before the second.
+            "two Ctrl-C" => assert!(matches!(ended.code(), Some(130 | 1)), "{ended:?}"),
             _ => assert_eq!(ended.code(), Some(0), "{ended:?}"),
         }
         let text = turn.session.wait_for(LEAVE_PASTES);

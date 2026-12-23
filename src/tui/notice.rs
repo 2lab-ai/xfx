@@ -87,7 +87,7 @@ impl Tone {
 pub(crate) struct Notice {
     pub(crate) tone: Tone,
     /// What the notice is about, without the colon. Empty for a notice that is
-    /// only its body (`✗ usage: /rename <title>` is an error with no topic).
+    /// only its body (`✗ usage: /rename [title]` is an error with no topic).
     pub(crate) topic: String,
     /// What it says. A line break in it is a row of its own, written two
     /// columns in from the glyph.
@@ -197,10 +197,10 @@ mod tests {
             Notice::error("command", "Unknown command. Try /help.").text(),
             "\u{2717} command: Unknown command. Try /help."
         );
-        // `fx-basic-40x120-rename-empty.txt`: `✗ usage: /rename <title>`.
+        // `fx-basic-40x120-rename-empty.txt`: `✗ usage: /rename [title]`.
         assert_eq!(
-            Notice::error("", "usage: /rename <title>").text(),
-            "\u{2717} usage: /rename <title>"
+            Notice::error("", "usage: /rename [title]").text(),
+            "\u{2717} usage: /rename [title]"
         );
         assert_eq!(
             Notice::neutral("status", "model=a\nhistory_turns=0\n").text(),

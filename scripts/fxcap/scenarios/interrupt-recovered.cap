@@ -16,9 +16,9 @@ wait 2
 until gone Full access
 type run it
 key Enter
-# The retry's row ends where the answer starts, on both. fx names the try that
-# got through on the model call in Ctrl+O (full_transcript_metadata.zig:118
-# @1da8221ca). xfx keeps the failure there and has no line per call (V1-CALLS).
+# The retry's row ends where the answer starts, on both, and the try that got
+# through is named on the model call in Ctrl+O (full_transcript_metadata.zig:118
+# @1da8221ca).
 until shown retrying in
 until shown Running sleep 4
 snap rec-0.5
@@ -35,10 +35,10 @@ snap rec-3.2
 wait 4
 snap rec-done
 key C-o
-fx: until shown recovered on try 2
+until shown recovered on try 2
 wait 0.5
 snap rec-transcript
-fx: expect rec-transcript recovered on try 2
+expect rec-transcript recovered on try 2
 key C-o
 wait 0.4
 type slowly

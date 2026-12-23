@@ -128,7 +128,7 @@ use super::resized::Resized;
 use super::retry;
 use super::router::{self, CommandHandlers};
 use super::rule_confirm::RuleConfirm;
-use super::session_picker::{self, FolderAnswer, SessionAction, SessionPicker};
+use super::session_picker::{self, RowAnswer, SessionAction, SessionPicker};
 use super::settings::{self, Setting, SettingsAction, SettingsMenu};
 use super::skills_menu::{self, Origin as SkillsOrigin, SkillsMenu};
 use super::sound::Sound;
@@ -151,6 +151,7 @@ use crate::provider::model::model_id_problem;
 use crate::provider::model::{resolve_in_order, CatalogEntry, CatalogRetry};
 use crate::provider::ProviderId;
 use crate::session::store::title_of;
+use crate::session::ForkAt;
 use crate::tools::question::SavedAnswer;
 use crate::tools::{Outcome as CallOutcome, Shown};
 use crate::workspace::access::{self as workspace_access, WorkspaceAccess};
@@ -296,18 +297,17 @@ const UNTITLED_SESSION: &str = session_picker::UNTITLED;
 /// What stands under a turn whose process left it.
 const LEFT_TURN: &str = "xfx stopped before this turn finished";
 
-/// What `/resume` says while a turn is in hand, rather than opening a picker
-/// (`openSessionPickerWithScope`, `app_session_runtime.zig:2588-2595`): a
-/// neutral notice under `session`.
+/// What `/resume` says in the status line while a turn is in hand, rather than
+/// opening a picker (`openSessionPickerWithScope`, `app_session_runtime.zig`
+/// v0.0.21).
 const RESUME_BUSY: &str = "resume is unavailable until the response finishes";
 
-/// What `/fork` says while a turn is in hand, rather than opening its menu
-/// (`openForkMenu`, `vercel-labs/fx@481104fd
-/// src/core/app/app_session_runtime.zig:2077-2081`): neutral, under `session`.
+/// What `/fork` says there while a turn is in hand, rather than opening its
+/// menu (`showForkWaitsForTurn`).
 const FORK_BUSY: &str = "/fork is available once the current turn finishes";
 
-/// What `/fork` says when nothing has been asked that a fork could start
-/// before (`:2083-2089`): neutral, under `session`.
+/// What `/fork` says there when nothing has been asked that a fork could start
+/// before (`openForkMenu`).
 const NOTHING_TO_FORK: &str = "nothing to fork yet";
 
 /// What `/fork` says when the conversation's log is not what the screen
@@ -316,6 +316,17 @@ const FORK_UNSAVED: &str = "/fork needs a saved session";
 
 /// `/rename` with no saved session to name (`app_commands.zig:3031@481104fd`).
 const RENAME_UNSAVED: &str = "no active session to rename";
+
+/// What a `/rename` with no title says at once (`announceTitleRenameStart`,
+/// `app_session_runtime.zig` v0.0.21).
+const NAMING: &str = "naming the session from its recent messages\u{2026}";
+const ALREADY_NAMING: &str = "already naming the session";
+const NOTHING_TO_NAME: &str = "nothing to name yet: send a message first";
+const TITLE_NEEDS_SIGN_IN: &str = "the title model needs a sign-in that this provider takes";
+
+/// What stands over the command that resumes the session a fork was made from
+/// (`writeResumeNotice`, `app_session_runtime.zig` v0.0.21).
+const RESUME_ORIGINAL: &str = "Resume the original session with:";
 
 /// What a fork that could not be made says (`submitForkMenuSelection`,
 /// `app_input_runtime.zig:1670-1678@481104fd`): an error, under `session`.
@@ -1446,13 +1457,6 @@ pub(crate) struct Shell {
     /// held, not written into the search, until the composer is its own
     /// again ([`Shell::settle_fork_prompt`]).
     fork_prompt_held: Option<String>,
-    /// Whether the document ends on a fork's plain `original session …` line
-    /// ([`Shell::forked`]), which upstream ends with its line break alone: the
-    /// block written after it opens with the blank row a block is separated
-    /// by -- a notice always does ([`queue_notice`]), and a card does when
-    /// this says so ([`Shell::write_card`]); the composer under it does not
-    /// (`fx-p5-effort-fork-fork-empty-…-forked`, `-fork-continue-…-continued`).
-    raw_gap: bool,
     /// The newest rows of a card submitted taller than the room the document
     /// has left, shown at the band's top ([`Geometry::previewed`]) for the one
     /// frame before the card itself is written: upstream paints the pending
@@ -1999,6 +2003,8 @@ enum Trailed {
     /// What the user said at an approval, as its card ([`Mark::Amendment`]).
     Card(String),
     Notice(notice::Notice),
+    /// A question batch that came back with no answers ([`Mark::Asked`]).
+    Asked,
 }
 
 /// The lines under an open group, laid out for `view` as the document would lay
@@ -2018,6 +2024,15 @@ fn trailer_rows(trailer: &[Trailed], view: View) -> Vec<String> {
             Trailed::Card(text) => queue_card(&mut scratch, text),
             Trailed::Notice(notice) => {
                 queue_notice(&mut scratch, notice);
+            }
+            Trailed::Asked => {
+                scratch.queue_gutter(Gutter::None);
+                if !scratch.ends_blank() {
+                    scratch.queue_end_line();
+                }
+                scratch.queue_push(&question::asked_row(&view.palette), Role::Plain);
+                scratch.queue_end_line();
+                scratch.queue_end_line();
             }
         }
     }
@@ -2361,7 +2376,19 @@ enum Mark {
     Block(Vec<(String, DocumentRow)>, Mode),
     /// A question batch that was answered, one block as well, laid out at the
     /// screen it lands on ([`question::resolution_rows`]).
-    Answered(Vec<SavedAnswer>),
+    /// `id` is the call's when a resumed session replays it.
+    Answered {
+        id: Option<String>,
+        answers: Vec<SavedAnswer>,
+    },
+    /// A question batch that came back with anything else: the call's own
+    /// line ([`question::asked_row`]).
+    Asked { id: String },
+    /// A notice for the full transcript alone.
+    FullDetail(notice::Notice),
+    /// A request to a model settled: the full transcript's alone too
+    /// ([`FullTranscript::hold`]).
+    Called(Box<crate::session::ModelCall>),
     /// Where the answer of one request begins, was cut or starts over.
     Answer(Edge),
     /// The end of the answer's line, and nothing else. What a turn that ended
@@ -2595,8 +2622,8 @@ const UPSTREAM_FOOTER_ROWS: u16 = 4;
 enum Reopened {
     /// `/resume`, or a launch's `--resume`: `» session resumed: <title>`.
     Resumed,
-    /// `/fork`: `» session forked: <title>` and the line that resumes the
-    /// session it was forked from, `source`.
+    /// `/fork`, or `f` in the picker: `» session forked: <title>` and the lines
+    /// that resume the session it was forked from, `source`.
     Forked { source: String },
 }
 
@@ -2942,7 +2969,6 @@ impl Shell {
             fork_asked: false,
             fork_prompt: None,
             fork_prompt_held: None,
-            raw_gap: false,
             preview: None,
             partial: PartialLine::default(),
             preview_shown: false,
@@ -4070,6 +4096,7 @@ impl Shell {
                 crate::tools::ADVERTISED_TOOLS
             },
             &self.work.mcp().views(),
+            crate::agent::instructions::base(self.bash_only).len(),
         ));
     }
 
@@ -4152,17 +4179,19 @@ impl Shell {
     }
 
     /// Says that this session is a fork of another, as upstream's fork does
-    /// (`installResumedV2Session`'s `.fork`, `vercel-labs/fx@481104fd
-    /// src/core/app/app_session_runtime.zig:3948-3958`): a neutral notice
-    /// under `session forked` whose body is the fork's title, then **a plain
-    /// line**, no glyph and no colour, so the command in it copies whole:
-    /// `original session xfx --resume <id>`, this product's own resume
-    /// spelling ([`resume_command`]). The title is the window's from here on, as [`Self::resumed`]
-    /// makes a resumed one's.
+    /// (`writeResumeNotice`'s `.fork`, `app_session_runtime.zig` v0.0.21): a
+    /// neutral notice under `session forked` whose body is the fork's title,
+    /// then **plain lines**, no glyph and no colour, the command alone on its
+    /// own so that selecting the line copies it and nothing else: this
+    /// product's own resume spelling ([`resume_command`]). The title is the
+    /// window's from here on, as [`Self::resumed`] makes a resumed one's.
     ///
-    /// `source` is the id the runtime forked from, its own conversation's;
-    /// it is read again as a session id before it is written, and a string
-    /// that is not one writes no line.
+    /// Under the replay, where the command stays in view however long the
+    /// session is (`replayWithResumeNotice`).
+    ///
+    /// `source` is the id the runtime forked from; it is read again as a
+    /// session id before it is written, and a string that is not one writes no
+    /// line.
     fn forked(&mut self, title: Option<String>, source: &str) {
         let title = title
             .map(|title| super::bridge::inert(&title).trim().to_string())
@@ -4173,13 +4202,7 @@ impl Shell {
         self.announce(notice::Notice::neutral("session forked", body));
         if let Ok(source) = crate::session::SessionId::parse(source) {
             let command = resume_command(source.as_str(), self.bash_only);
-            let line = format!("original session {command}");
-            // An entry of the record, as upstream's raw line is one of its transcript's
-            // (`appendRaw`, a `raw_bytes` entry, `resume_projection.zig:106-128@481104fd`).
-            let mode = self.palette.mode;
-            self.full.block(&[(line.clone(), DocumentRow::Plain)], mode);
-            self.write_raw_rows(&line);
-            self.raw_gap = true;
+            self.write_raw_rows([RESUME_ORIGINAL, &command]);
         }
         if title.is_some() {
             self.session_title = title;
@@ -4188,27 +4211,26 @@ impl Shell {
     }
 
     /// Rows written as they are, with no glyph and no gutter -- the fork's
-    /// `original session` line ([`Self::forked`]) -- made inert first, on a
-    /// block of their own. (The MCP trust prompt's entry rows, two columns
-    /// in, went with the prompt in MCP-M, and their `↳ ` gutter with them;
-    /// the fork's line never starts with a space.)
-    fn write_raw_rows(&mut self, text: &str) {
-        let text = super::bridge::inert(text).into_owned();
+    /// lines ([`Self::forked`]) -- made inert first, on a block of their own.
+    /// An entry of the record, as upstream's raw lines are one of its
+    /// transcript's (`appendRaw`, a `raw_bytes` entry, `resume_projection.zig`).
+    fn write_raw_rows(&mut self, rows: [&str; 2]) {
+        let rows = rows.map(|row| super::bridge::inert(row).into_owned());
+        let recorded = rows.clone().map(|row| (row, DocumentRow::Plain));
+        self.full.block(&recorded, self.palette.mode);
         self.close_group();
         self.close_answer();
         self.finish_document_line();
         if !self.transcript.ends_blank() {
             self.end_transcript_line();
         }
-        for line in text.trim_end_matches('\n').split('\n') {
+        for row in &rows {
             if self.transcript.queue_gutter(Gutter::None) {
                 self.owed();
             }
-            self.write_document_line(line, Role::Plain);
+            self.write_document_line(row, Role::Plain);
         }
-        if self.transcript.queue_gutter(Gutter::None) {
-            self.owed();
-        }
+        self.end_transcript_line();
     }
 
     /// Replays a saved session onto the screen, as upstream's resume does
@@ -4254,7 +4276,6 @@ impl Shell {
         self.group = ToolGroup::default();
         self.trailer.clear();
         self.abandoned.clear();
-        self.raw_gap = false;
         self.prompts.clear();
         // The runtime took the work this answers, after any stop; and a
         // stopped turn's title is the replaced conversation's.
@@ -4320,17 +4341,9 @@ impl Shell {
             self.settings = settings;
             self.fast_bound = self.fast_bound && replay.keeps_fast_binding;
         }
-        // Upstream's projection starts stamped with the moment of the resume
-        // (`beginResumeProjection`, `main.zig:1366-1372`) and keeps whatever
-        // stamp it was last given (`ResumeProjection.setCreatedAtMs`,
-        // `resume_projection.zig:76-78`): the notice and any turn before the
-        // first one with a summary carry the resume, and a turn with no
-        // summary carries the one before's conclusion.
-        let mut stamp = self.full.now();
-        self.full.stamp_with(Some(stamp));
-        match opened {
-            Reopened::Resumed => self.resumed(replay.title),
-            Reopened::Forked { source } => self.forked(replay.title, &source),
+        let mut title = replay.title;
+        if matches!(opened, Reopened::Resumed) {
+            self.resumed(title.take());
         }
         if replay.cut {
             self.announce(notice::Notice::new(
@@ -4340,10 +4353,13 @@ impl Shell {
             ));
         }
         for turn in replay.turns {
-            stamp = self.replay_turn(turn, stamp);
+            self.replay_turn(turn);
         }
         self.files.finished_replay();
         self.full.stamp_with(None);
+        if let Reopened::Forked { source } = opened {
+            self.forked(title, &source);
+        }
         // Under the replay, as upstream's resume writes it once the history is
         // on the screen (`restoreSessionCredential` after the replay,
         // `app_session_runtime.zig:2457-2458`; its `.missing` warning,
@@ -4386,30 +4402,12 @@ impl Shell {
     /// amendment row, the conclusion.
     ///
     /// The full transcript is filled by the same writes, and given what the
-    /// screen never shows -- each call's arguments and whole result -- before
-    /// them, to wait for their rows ([`full_transcript::details_of`]). Its
-    /// entries carry the log's times, as upstream's replay stamps them
-    /// (`replayHistoryToSinkIncremental`'s `setCreatedAtMs`,
-    /// `app_session_runtime.zig:4753-4810`, which the TUI's resume sink passes
-    /// on -- `DetachedHistorySink`, `:4272-4274`, into `ResumeProjection`,
-    /// `resume_projection.zig:76-78` -- rather than the no-op of the sink it
-    /// does not take, `:3972`). A turn with a summary -- one that concluded:
-    /// upstream gives one to its finished turns only (`setHistoryTurnSummary`,
-    /// `orchestrator.zig:9267`, `:12313`, `finalization.zig:194`, each an
-    /// `.assistant` turn) and sets the stamp only for them (`:4764-4772`) --
-    /// carries its start on the card and what it did on the way, and its
-    /// conclusion on the answer after its last call and the summary. Any other
-    /// carries `carried`, the stamp the replay had reached, throughout. Every
-    /// call's entry carries the turn's conclusion: upstream's header prefers
-    /// the call's persisted result's time (`full_transcript_screen.zig:
-    /// 5801-5814`, set `transcript/runtime.zig:5826`), and that is the moment
-    /// the turn was committed, when its results are built
-    /// (`PersistedToolResult.created_at_ms`, `execution_memory.zig:52`, from
-    /// `buildNormalExecutionMemory` `:421` at `orchestrator.zig:9260`; an
-    /// interrupted turn's at its own commit, `runtime/interruption.zig`) --
-    /// `fx-read-failures-40x120-ctrl-o`, every call at the Usage's instant.
-    /// Answers the stamp the next turn is to carry.
-    fn replay_turn(&mut self, turn: HydratedTurn, carried: i64) -> i64 {
+    /// screen never shows -- each call's arguments and whole result, and the
+    /// requests -- of the times the log has: a call when its result was
+    /// written ([`full_transcript::details_of`]), the card when it was sent,
+    /// and what ends the turn when it ended (`replayHistoryToSinkIncremental`'s
+    /// `setCreatedAtMs`, `app_session_runtime.zig`, `vercel-labs/fx` v0.0.21).
+    fn replay_turn(&mut self, turn: HydratedTurn) {
         for (call_id, detail) in turn.details {
             // Made inert here as the channel would have: a launch's replay is
             // handed over without crossing it.
@@ -4418,22 +4416,13 @@ impl Shell {
                 detail: detail.made_inert(),
             });
         }
-        let summarized = matches!(turn.ending, Ending::Concluded { .. });
-        let (started, concluded) = if summarized {
-            (
-                turn.started_at_ms,
-                turn.concluded_at_ms.unwrap_or(turn.started_at_ms),
-            )
-        } else {
-            (carried, carried)
-        };
-        let committed = turn.concluded_at_ms.unwrap_or(concluded);
-        self.full.stamp_with(Some(started));
+        let concluded = turn.concluded_at_ms.unwrap_or(turn.started_at_ms);
+        self.full.stamp_with(Some(turn.started_at_ms));
         self.full.replay(true);
         let concluding = turn
             .steps
             .iter()
-            .rposition(|step| !matches!(step, HydratedStep::Text(_)))
+            .rposition(|step| !matches!(step, HydratedStep::Text(_) | HydratedStep::Called(_)))
             .map_or(0, |last| last + 1);
         // A stop that ended a call is said under that call's group, once.
         let stop_said = turn.steps.iter().any(|step| {
@@ -4457,13 +4446,11 @@ impl Shell {
                 }
                 HydratedStep::ToolStart { id, shown } => {
                     self.files.edit_started(&id, &shown);
-                    self.full.stamp_call(Some(committed));
                     let last = last_call.as_ref() == Some(&id);
                     self.run_mark(Mark::ToolStart { id, shown });
                     if last {
                         self.group.ends_its_turn();
                     }
-                    self.full.stamp_call(None);
                 }
                 HydratedStep::ToolResult {
                     id,
@@ -4486,15 +4473,16 @@ impl Shell {
                 // An answered batch: the record the panel left when it was
                 // answered ([`Self::answer`]), composed at this width, as
                 // upstream's replay composes it (`main.zig:2335-2346`).
-                HydratedStep::Answered(answers) => self.run_mark(Mark::Answered(answers)),
+                HydratedStep::Answered { id, answers } => {
+                    let id = Some(id);
+                    self.run_mark(Mark::Answered { id, answers });
+                }
                 // Any other batch: upstream's completed row for the call, on
                 // its own -- a block, so the group above it closes first, as
                 // upstream's projection ends a run of calls at an ask
                 // (`tool_group_projection.zig:1356-1359`, `:1372`).
-                HydratedStep::Asked => self.run_mark(Mark::Block(
-                    vec![(question::asked_row(&self.palette), DocumentRow::Plain)],
-                    self.palette.mode,
-                )),
+                HydratedStep::Asked { id } => self.run_mark(Mark::Asked { id }),
+                HydratedStep::Called(call) => self.run_mark(Mark::Called(call)),
                 // The card the live session wrote when it was delivered
                 // (`UiEvent::ToolFeedback` below), in the place the log keeps.
                 HydratedStep::Feedback(text) => self.run_mark(Mark::Amendment(text)),
@@ -4545,7 +4533,6 @@ impl Shell {
             }
         }
         self.full.replay(false);
-        concluded
     }
 
     /// Ends the transcript's current line, leaving it in the document.
@@ -5020,12 +5007,12 @@ impl Shell {
             }
             UiEvent::ToolResult {
                 call_id,
+                tool,
                 ok,
                 detail,
                 outcome,
                 changes,
                 file,
-                ..
             } => {
                 // The row goes on saying `Running` until the model reasons,
                 // writes or stops: that it has the turn again is no news.
@@ -5040,6 +5027,15 @@ impl Shell {
                     reason: Some(detail).filter(|reason| !reason.is_empty()),
                     file,
                 };
+                // A question nobody was asked: its own line, as a resume has
+                // it. One that was answered left the answers, and one the
+                // person stopped says so with the turn.
+                let asked = tool == crate::tools::question::ASK_USER_QUESTION.name();
+                if asked && !ok && outcome != CallOutcome::Cancelled {
+                    self.mark(Mark::Asked {
+                        id: call_id.clone(),
+                    });
+                }
                 self.mark_tool(Mark::ToolResult {
                     id: call_id,
                     finished,
@@ -5068,10 +5064,12 @@ impl Shell {
                 }
                 self.announce(notice);
             }
-            // The full transcript's alone, and taken above
-            // ([`Self::full_transcript_sees`]): nothing of it is written into
-            // the document.
-            UiEvent::ToolDetail { .. } | UiEvent::FullDetail(_) => {}
+            // The full transcript's alone: a call's detail was taken above
+            // ([`Self::full_transcript_sees`]), and the rest stands where the
+            // stream has got to.
+            UiEvent::ToolDetail { .. } => {}
+            UiEvent::FullDetail(notice) => self.mark(Mark::FullDetail(notice)),
+            UiEvent::Called(call) => self.mark(Mark::Called(Box::new(call))),
             // The switch is **done** by the time this arrives: the file is
             // written, the configuration has been re-read from it, and the
             // runtime has swapped. So every field here is adopted rather than
@@ -5584,6 +5582,13 @@ impl Shell {
                     self.retitle();
                 }
             }
+            UiEvent::NamedAgain(Ok(title)) => {
+                self.session_title = Some(title.clone());
+                self.titled_by_user = true;
+                self.retitle();
+                self.announce(renamed(&title));
+            }
+            UiEvent::NamedAgain(Err(why)) => self.announce(self.kept_title(&why)),
             UiEvent::ResumeFailed { id, failure } => {
                 if let Some(sessions) = self.sessions.as_mut() {
                     sessions.failed(id, failure);
@@ -5786,10 +5791,8 @@ impl Shell {
             return screen.painted(cols, rows, &self.palette);
         }
         if self.full.is_open() {
-            // The hint row the band would paint, as upstream's screen keeps
-            // its statusline under the footer (`paint_plan.zig:1034-1045`).
-            let status = self.painted(self.palette.statusline(), self.hint_row());
-            return self.full.rows(cols, rows, self.palette, &status);
+            let note = self.status_note.as_ref();
+            return self.full.rows(cols, rows, self.palette, note);
         }
         Vec::new()
     }
@@ -5982,8 +5985,15 @@ impl Shell {
                 // With each row's kind, for a theme report's recolouring.
                 self.full.block(rows, *drawn_in);
             }
-            Mark::ToolWritten { .. } | Mark::ToolsUnwritten => {}
-            Mark::Answered(answers) => self.full.answered(answers),
+            Mark::ToolWritten { id, shown } => self.full.tool_written(id, shown),
+            Mark::ToolsUnwritten => self.full.tools_unwritten(),
+            Mark::Answered { id, answers } => self.full.answered(id.as_deref(), answers),
+            Mark::Asked { id } => self.full.asked(id),
+            Mark::FullDetail(notice) => self.full.full_detail(notice.clone()),
+            Mark::Called(call) if self.markdown.is_holding() => {
+                self.full.hold((**call).clone());
+            }
+            Mark::Called(call) => self.full.called((**call).clone()),
             Mark::ToolStart { id, shown } => self.full.tool_started(id, shown),
             Mark::ToolResult { id, finished } => self.full.tool_finished(id, finished),
             Mark::TurnOver => self.full.turn_over(),
@@ -7337,7 +7347,7 @@ impl Shell {
     /// marked session. Anything else is an edit of the search.
     fn offer_to_sessions(&mut self, event: &Input) -> bool {
         if let Some((id, answer)) = self.sessions.as_ref().and_then(|open| open.answers(event)) {
-            self.answer_folder(id, answer);
+            self.answer_session(id, answer);
             return true;
         }
         let Input::Action(action) = event else {
@@ -7552,15 +7562,16 @@ impl Shell {
         self.ask_for_session(id.clone(), TurnWork::Resume(id));
     }
 
-    /// The answer to the picker's question where to open session `id`.
-    fn answer_folder(&mut self, id: String, answer: FolderAnswer) {
+    /// The answer to the picker's row about session `id`.
+    fn answer_session(&mut self, id: String, answer: RowAnswer) {
         match answer {
-            FolderAnswer::Restart => {
+            RowAnswer::Restart => {
                 self.restart = Some(id);
                 self.leave();
             }
-            FolderAnswer::Here => self.ask_for_session(id.clone(), TurnWork::ResumeHere(id)),
-            FolderAnswer::None => {}
+            RowAnswer::Here => self.ask_for_session(id.clone(), TurnWork::ResumeHere(id)),
+            RowAnswer::Fork => self.ask_for_session(id.clone(), TurnWork::ForkSaved(id)),
+            RowAnswer::None => {}
         }
     }
 
@@ -7579,7 +7590,7 @@ impl Shell {
 
     fn open_sessions(&mut self, picker: SessionPicker) {
         if self.provider_work_busy() {
-            self.write_notice(&notice::Notice::neutral("session", RESUME_BUSY));
+            self.note(notice::Notice::neutral("", RESUME_BUSY));
             return;
         }
         if let Err(rejected) = self.work.submit(TurnWork::Sessions) {
@@ -7631,11 +7642,10 @@ impl Shell {
     /// Offers one keystroke to `/fork`'s menu, and says whether it was taken.
     ///
     /// The keys [`ForkAction::of`] names, and nothing else: Up and Down stop
-    /// at the oldest and the newest, a page moves by the composer's row cap
-    /// and stops the same way, Enter forks before the selected prompt -- the
-    /// menu closed first (`forkBeforeSelectedPrompt`'s `menu.* = .{}`,
-    /// `app_session_runtime.zig:2104`). Anything else
-    /// goes on to the composer, where an edit closes it too
+    /// at either end, a page moves by the composer's row cap and stops the same
+    /// way, Enter forks at the selected row -- the menu closed first
+    /// (`forkAtSelection`'s `menu.* = .{}`, `app_session_runtime.zig`).
+    /// Anything else goes on to the composer, where an edit closes it too
     /// ([`Self::amended`]).
     fn offer_to_fork(&mut self, event: &Input) -> bool {
         let Input::Action(action) = event else {
@@ -7654,7 +7664,7 @@ impl Shell {
             ForkAction::Page(true) => page,
             ForkAction::Page(false) => -page,
             ForkAction::Fork => {
-                let point = menu.selected().clone();
+                let point = menu.selected().cloned();
                 self.fork_menu = None;
                 self.refit();
                 self.fork_at(point);
@@ -7672,32 +7682,34 @@ impl Shell {
         true
     }
 
-    /// Hands the runtime the fork before `point` (`forkBeforeSelectedPrompt`,
-    /// `app_session_runtime.zig:2098-2127@481104fd`), and keeps the prompt for
-    /// the composer, which takes it once the fork is the conversation
-    /// ([`UiEvent::Forked`]).
+    /// Hands the runtime the fork before `point`, or of the session as it
+    /// stands (`forkAtSelection`, `app_session_runtime.zig` v0.0.21). The
+    /// prompt of `point` is kept for the composer, which takes it once the
+    /// fork is the conversation ([`UiEvent::Forked`]); a fork of the whole
+    /// session leaves the composer as it is.
     ///
     /// A switch, as a resume is ([`super::worker::WorkHandle::submit_switch`]):
     /// a prompt typed before the runtime has made it waits for it before it
     /// asks about its title. Refused while a turn is in hand, with the
     /// command's own words: the conversation a fork replaces is the one that
     /// turn writes into.
-    fn fork_at(&mut self, point: fork_menu::ForkPoint) {
+    fn fork_at(&mut self, point: Option<fork_menu::ForkPoint>) {
         if self.provider_work_busy() {
-            self.write_notice(&notice::Notice::neutral("session", FORK_BUSY));
+            self.note(notice::Notice::neutral("", FORK_BUSY));
             return;
         }
-        match self.work.submit_switch(TurnWork::Fork {
-            before_turn: point.turn,
-        }) {
-            Ok(()) => self.fork_prompt = Some(point.prompt),
+        let at = point
+            .as_ref()
+            .map_or(ForkAt::Now, |point| ForkAt::Before(point.turn));
+        match self.work.submit_switch(TurnWork::Fork(at)) {
+            Ok(()) => self.fork_prompt = point.map(|point| point.prompt),
             Err(rejected) => self.refused(rejected),
         }
     }
 
     /// What the runtime said a `/fork` can start before
     /// ([`UiEvent::ForkPoints`]), when the `/fork` is still waiting for it:
-    /// the menu, the newest prompt selected -- or upstream's sentence for why
+    /// the menu -- or upstream's sentence for why
     /// there is none (`openForkMenu`, `app_session_runtime.zig:2072-2096@481104fd`).
     ///
     /// **Two rules keep one surface in the slot**, as upstream's holds one.
@@ -7725,7 +7737,7 @@ impl Shell {
             ForkPoints::Points(points) => points,
         };
         let Some(menu) = ForkMenu::open(points) else {
-            self.write_notice(&notice::Notice::neutral("session", NOTHING_TO_FORK));
+            self.note(notice::Notice::neutral("", NOTHING_TO_FORK));
             return;
         };
         self.close_menus();
@@ -7750,6 +7762,10 @@ impl Shell {
     /// ([`Self::settle_fork_prompt`]).
     fn forked_into(&mut self, replay: Hydration, source: String) {
         self.fork_menu = None;
+        let picked = |sessions: &SessionPicker| sessions.waits_for(&source);
+        if self.sessions.as_ref().is_some_and(picked) {
+            self.close_menus();
+        }
         self.hydrate_as(replay, true, Reopened::Forked { source });
         if let Some(prompt) = self.fork_prompt.take() {
             self.fork_prompt_held = Some(prompt);
@@ -7892,8 +7908,8 @@ impl Shell {
             Some(Slot::Mcp(menu)) if escape && menu.screen() != super::mcp_menu::Screen::List => {
                 self.mcp_key(super::mcp_menu::Key::Escape);
             }
-            // The question where to open a session goes back to its list.
-            Some(Slot::Sessions(sessions)) if escape && sessions.asks_folder() => {
+            // A row that waits for an answer goes back to its list.
+            Some(Slot::Sessions(sessions)) if escape && sessions.waits_for_an_answer() => {
                 if let Some(sessions) = self.sessions.as_mut() {
                     sessions.drop_question();
                 }
@@ -10981,7 +10997,10 @@ impl Shell {
                 // including asking a second batch straight away. The order
                 // [`Self::decide`] uses, for the same reason.
                 self.ask = None;
-                self.mark(Mark::Answered(record));
+                self.mark(Mark::Answered {
+                    id: None,
+                    answers: record,
+                });
                 self.work
                     .control(TurnControl::QuestionAnswer { id, answers });
                 self.settled_question();
@@ -11033,10 +11052,8 @@ impl Shell {
                 let last = self.half == Half::Last;
                 self.half = Half::Unwritten;
                 let said = format!("{}\n", crate::output::RESTARTED);
-                // The record holds the half, which seldom ends its line.
-                self.full
-                    .presented(&markdown::Event::Text(format!("\n\n{said}\n")));
                 if last {
+                    self.full.take_back();
                     // The whole answer stands in the place of the half and
                     // needs no word -- unless the half could not be taken
                     // away, which only the write itself knows.
@@ -11044,6 +11061,9 @@ impl Shell {
                         .queue_take_back(crate::output::RESTARTED.to_string());
                     self.owed();
                 } else {
+                    // The record holds the half, which seldom ends its line.
+                    self.full
+                        .presented(&markdown::Event::Text(format!("\n\n{said}\n")));
                     self.write_prose(&said);
                     self.close_prose();
                 }
@@ -11321,11 +11341,14 @@ impl Shell {
         // ends only the rows already written: the line the presenter is still
         // holding goes on under it ([`Self::write_notice`]). Operational text
         // ends nothing: it is the answer's prose.
-        if !matches!(mark, Mark::Notice(_) | Mark::Operational(_)) {
-            if matches!(mark, Mark::Answer(Edge::Cut)) {
-                self.freeze_answer();
+        match mark {
+            Mark::Notice(_) | Mark::Operational(_) | Mark::FullDetail(_) | Mark::Called(_) => {}
+            _ => {
+                if matches!(mark, Mark::Answer(Edge::Cut)) {
+                    self.freeze_answer();
+                }
+                self.close_answer();
             }
-            self.close_answer();
         }
         // After the answer's close, which is the document's order: what the
         // presenter was holding is written -- and recorded
@@ -11373,7 +11396,7 @@ impl Shell {
             }
             Mark::Notice(notice) => self.write_notice(&notice),
             Mark::Block(rows, _) => self.write_block(&rows, None),
-            Mark::Answered(answers) => {
+            Mark::Answered { answers, .. } => {
                 let rows =
                     move |view: View| question::resolution_rows(&answers, view.cols, &view.palette);
                 let now = rows(self.view());
@@ -11385,6 +11408,18 @@ impl Shell {
                 });
                 self.write_block(&now, Some(layout));
             }
+            // Under a group that is still open: the model may have written
+            // more of its calls, and their rows are above this one.
+            Mark::Asked { .. } => {
+                if self.group.drawn() {
+                    self.trail_group(Trailed::Asked);
+                } else {
+                    let row = question::asked_row(&self.palette);
+                    self.write_block(&[(row, DocumentRow::Plain)], None);
+                }
+            }
+            // Written nowhere in the document.
+            Mark::FullDetail(_) | Mark::Called(_) => {}
             Mark::Answer(edge) => self.answer_edge(edge),
             Mark::EndOfLine => self.finish_document_line(),
             Mark::ToolWritten { id, shown } => {
@@ -15442,8 +15477,7 @@ impl Shell {
     /// Only a card that starts on the row under a blank one the document has
     /// already been given, with nothing of the document still owed: that is
     /// the row upstream's preview is measured from, and anything else -- a
-    /// line that does not end blank, a fork's line that a card opens a blank
-    /// row under ([`Self::raw_gap`]) -- is written at once. And only once a
+    /// line that does not end blank -- is written at once. And only once a
     /// band frame of this screen's size has landed ([`Self::landed_bottom`]):
     /// upstream measures from its last committed frame, which after a resize
     /// is one of the old size.
@@ -15451,11 +15485,7 @@ impl Shell {
         // A handoff's departing document is nothing more to ask about: while
         // it is owed, the welcome the new document starts with is owed too
         // (`reset`, [`Self::welcome`]), and that is `owes`.
-        if self.transcript.owes()
-            || !self.transcript.ends_blank()
-            || self.raw_gap
-            || self.group.drawn()
-        {
+        if self.transcript.owes() || !self.transcript.ends_blank() || self.group.drawn() {
             return None;
         }
         // No band frame of this size has landed since the screen changed
@@ -15501,9 +15531,6 @@ impl Shell {
     /// The card [`Mark::Card`] asks for.
     fn write_card(&mut self, text: &str, links: &BadgeLinks, skills: &SkillRuns) {
         self.finish_document_line();
-        if std::mem::take(&mut self.raw_gap) && !self.transcript.ends_blank() {
-            self.end_transcript_line();
-        }
         if self.transcript.queue_gutter(Gutter::Rail) {
             self.owed();
         }
@@ -15675,6 +15702,7 @@ impl Shell {
             self.present(event);
         }
         self.markdown.reset();
+        self.full.answer_over();
     }
 
     /// `/goal`, and whether it was taken: one that was refused has said why,
@@ -16100,7 +16128,7 @@ impl CommandHandlers for Shell {
             return;
         }
         if self.provider_work_busy() {
-            self.write_notice(&notice::Notice::neutral("session", FORK_BUSY));
+            self.note(notice::Notice::neutral("", FORK_BUSY));
             return;
         }
         match self.work.submit(TurnWork::ForkPoints) {
@@ -16109,13 +16137,13 @@ impl CommandHandlers for Shell {
         }
     }
 
-    /// `/rename <title>` (`handleRenameCommand`, `app_commands.zig:3815-3858`).
+    /// `/rename [title]` (`handleRenameCommand`, `app_commands.zig` v0.0.21).
+    /// With none, a model gives it one ([`Self::name_again`]).
     ///
-    /// The title is judged here, by the store's own rule
-    /// ([`crate::session::validate_title`]), and refused at once in upstream's
-    /// words: `✗ usage: /rename <title>` with no topic for an empty one,
-    /// `✗ session: title is too long` and `✗ session: title must be printable
-    /// text` for the other two.
+    /// The title is judged here ([`interactive::typed_title`]) and refused at
+    /// once, in upstream's words ([`interactive::title_refusal`]): under
+    /// `session`, but for the usage line that an empty pair of quotes gets.
+    /// The one it has already is written again, so that it is the person's.
     ///
     /// An accepted one **applies at once**, as upstream's does whether or not
     /// a response is streaming: the window takes the title, as upstream
@@ -16131,7 +16159,11 @@ impl CommandHandlers for Shell {
     /// carries it and a reset, so a title typed after a `/new` names the
     /// session that `/new` starts.
     fn rename(&mut self, argument: &str) {
-        let title = match crate::session::validate_title(argument) {
+        if argument.trim().is_empty() {
+            self.name_again();
+            return;
+        }
+        let title = match interactive::typed_title(argument) {
             Ok(title) => title.to_string(),
             Err(problem) => {
                 let topic = if problem == crate::session::TitleError::Empty {
@@ -16154,7 +16186,9 @@ impl CommandHandlers for Shell {
             self.write_notice(&notice::Notice::error("session", RENAME_UNSAVED));
             return;
         }
-        let announced = self.work.outstanding() > 0;
+        self.work.title_typed();
+        let unchanged = self.session_title.as_ref() == Some(&title);
+        let announced = unchanged || self.work.outstanding() > 0;
         self.work.control(TurnControl::Rename {
             title: title.clone(),
             announced,
@@ -16162,7 +16196,12 @@ impl CommandHandlers for Shell {
         self.session_title = Some(title.clone());
         self.titled_by_user = true;
         self.retitle();
-        if announced {
+        if unchanged {
+            self.announce(notice::Notice::neutral(
+                "session",
+                format!("already named \"{title}\""),
+            ));
+        } else if announced {
             self.announce(renamed(&title));
         }
     }
@@ -17668,7 +17707,6 @@ impl Shell {
         self.fork_asked = false;
         self.fork_prompt = None;
         self.fork_prompt_held = None;
-        self.raw_gap = false;
         self.forget_session_title();
         self.tally = Tally::default();
         self.activity.end();
@@ -17767,6 +17805,7 @@ impl Shell {
             | UiEvent::ToolResult { .. }
             | UiEvent::ToolDetail { .. }
             | UiEvent::FullDetail(_)
+            | UiEvent::Called(_)
             | UiEvent::ToolFeedback { .. }
             | UiEvent::Notice(_)
             | UiEvent::Retrying { .. }
@@ -17811,7 +17850,7 @@ impl Shell {
             }
             // A title for the conversation the reset dropped: the session it
             // names is in scrollback now, and the next one has none yet.
-            UiEvent::SessionTitled(_) => true,
+            UiEvent::SessionTitled(_) | UiEvent::NamedAgain(_) => true,
             // A compaction the reset stopped: its sentence is about the
             // conversation that was dropped.
             UiEvent::Compaction(_) => {
@@ -17963,6 +18002,37 @@ impl Shell {
         if self.session_title.take().is_some() {
             self.retitle();
         }
+    }
+
+    /// `/rename` with no title: a model names the session from its newest
+    /// messages, and what became of it is said when it answers
+    /// ([`UiEvent::NamedAgain`]). Nothing waits for it, a turn included.
+    fn name_again(&mut self) {
+        let notice = match self.work.ask_rename() {
+            super::titles::Start::Started => notice::Notice::neutral("session", NAMING),
+            super::titles::Start::Running => notice::Notice::neutral("session", ALREADY_NAMING),
+            super::titles::Start::NothingToName => {
+                notice::Notice::neutral("session", NOTHING_TO_NAME)
+            }
+            super::titles::Start::NobodyToAsk if self.unsaved => {
+                notice::Notice::error("session", RENAME_UNSAVED)
+            }
+            super::titles::Start::NobodyToAsk => self.kept_title(TITLE_NEEDS_SIGN_IN),
+            super::titles::Start::Failed => self.kept_title(super::titles::NOT_STARTED),
+        };
+        self.announce(notice);
+    }
+
+    /// A `/rename` with no title that gave none, and `why`
+    /// (`writeTitleRenameKeptText`).
+    fn kept_title(&self, why: &str) -> notice::Notice {
+        notice::Notice::warning(
+            "session",
+            match &self.session_title {
+                Some(title) => format!("kept \"{title}\": {why}"),
+                None => format!("kept the current title: {why}"),
+            },
+        )
     }
 
     /// The band's half of upstream's gate for asking a model to title the
@@ -19645,7 +19715,7 @@ mod tests {
             "no open group, so this case proves nothing"
         );
         assert!(
-            !grouped.transcript.owes() && grouped.transcript.ends_blank() && !grouped.raw_gap,
+            !grouped.transcript.owes() && grouped.transcript.ends_blank(),
             "another guard answers first, so this case proves nothing"
         );
         assert_eq!(grouped.preview_room(), None, "under an open tool group");
@@ -19847,10 +19917,6 @@ mod tests {
             None,
             "a line that does not end blank, written"
         );
-        let mut forked = shell(40, 120);
-        forked.band_landed();
-        forked.raw_gap = true;
-        assert_eq!(forked.preview_room(), None, "under a fork's line");
     }
 
     /// `/mcp`'s menu over a real runtime: a scratch home and workspace, the
@@ -31028,10 +31094,7 @@ mod tests {
                 );
                 assert_eq!(shell.picks_up(), TurnWork::ForkPoints);
                 shell.apply(UiEvent::ForkPoints(ForkPoints::Points(Vec::new())));
-                assert_eq!(
-                    shell.document(),
-                    said(notice::Notice::neutral("session", NOTHING_TO_FORK))
-                );
+                assert_eq!(shell.document(), Vec::<String>::new());
                 assert!(!shell.leaving(), "{name} ended the session");
             } else if *name == "/usage" {
                 // The dashboard, in the band, in place of the composer
@@ -31661,10 +31724,19 @@ mod tests {
         // The runtime gives the turn's place back once it is over.
         shell.work.give_back();
         shell.route_bytes(b"/notacommand\r");
-        shell.apply(UiEvent::FullDetail(notice::Notice::warning(
-            "network",
-            "provider: gateway \u{b7} model: fake/model-a \u{b7} 9ms\nfailed: unauthorized",
-        )));
+        shell.apply(UiEvent::Called(crate::session::ModelCall {
+            at_ms: 1,
+            elapsed_ms: 9,
+            provider: "gateway".to_string(),
+            model: "fake/model-a".to_string(),
+            end: crate::session::CallEnd::Failed {
+                failure: "unauthorized".to_string(),
+                detail: None,
+                retry_after_s: None,
+                resent: None,
+            },
+            ..Default::default()
+        }));
         let _ = shell.document();
 
         shell.route_bytes(b"/trace\r");
@@ -32864,8 +32936,9 @@ mod tests {
         shell.route_bytes(b"\x0f");
         let screen = full_screen(&shell);
         assert!(
-            screen.iter().any(|row| row
-                == "» config: user: invalid_value; key=permission; `sure` is not a permission action; use allow, ask or deny"),
+            screen.iter().any(|row| row.ends_with(
+                " \u{b7} config: user: invalid_value; key=permission; `sure` is not a permission action; use allow, ask or deny"
+            )),
             "{screen:#?}"
         );
         // In full access it says that it goes on without the table rather than
@@ -35580,7 +35653,11 @@ mod tests {
     /// replay the runtime builds from it ([`Hydration::of`]) -- the whole
     /// path a resume takes but the file.
     fn logged(turns: Vec<crate::session::HistoryTurn>) -> Hydration {
-        let state = crate::session::DurableState {
+        Hydration::of(&logged_state(turns), None)
+    }
+
+    fn logged_state(turns: Vec<crate::session::HistoryTurn>) -> crate::session::DurableState {
+        crate::session::DurableState {
             id: "s".to_string(),
             created_at_ms: 0,
             updated_at_ms: 0,
@@ -35602,8 +35679,7 @@ mod tests {
             context_used: None,
             calibration: None,
             turn_settings: None,
-        };
-        Hydration::of(&state, None)
+        }
     }
 
     fn logged_turn(
@@ -35755,7 +35831,7 @@ mod tests {
             .iter()
             .position(|row| row == "\u{2503} use capitals")
             .unwrap_or_else(|| panic!("no card in the full transcript: {full:#?}"));
-        assert!(full[card - 1].ends_with("\u{b7} Prompt"), "{full:#?}");
+        assert!(full_transcript::is_dated(&full[card + 1]), "{full:#?}");
     }
 
     #[test]
@@ -35818,11 +35894,9 @@ mod tests {
         // 2026-10-02 00:00:00 UTC, and two seconds later.
         turn.started_at_ms = 1_790_899_200_000;
         turn.concluded_at_ms = Some(1_790_899_202_000);
-        turn.details = full_transcript::details_of(&steps);
-        // Turns with no summary, before it and after it: upstream sets no
-        // stamp for them (`app_session_runtime.zig:4780-4783`), so they carry
-        // the one the replay had reached -- the resume's, then this turn's
-        // conclusion -- whatever the log says of their own times.
+        turn.details = full_transcript::details_of(&steps, &[1_790_899_200_500, 1_790_899_201_000]);
+        // Turns that did not conclude, before it and after it: each prompt has
+        // the time it was sent (`promptTime`, `app_session_runtime.zig@v0.0.21`).
         let stopped = |user: &str, started_at_ms: i64| {
             let mut turn = saved(user, Vec::new(), 0, None);
             turn.ending = Ending::Cancelled;
@@ -35844,33 +35918,39 @@ mod tests {
         );
         shell.route_bytes(b"\x0f");
         let screen = full_screen(&shell);
-        let headers: Vec<&str> = screen
+        let at = screen
             .iter()
-            .filter(|row| row.contains(" UTC \u{b7} "))
-            .map(String::as_str)
-            .collect();
-        let resumed_at = headers[0]
-            .strip_suffix(" Notice")
-            .expect("the resume notice first");
-        assert_eq!(headers[1], format!("{resumed_at} Prompt"), "{screen:#?}");
+            .position(|row| row == "\u{2503} before")
+            .expect("the first prompt");
+        assert!(screen[at - 2].ends_with("session resumed: look"));
         assert_eq!(
-            headers[2..],
+            &screen[at..at + 17],
             [
-                "  2026-10-02 00:00:00.000 UTC \u{b7} Prompt",
-                "  2026-10-02 00:00:00.000 UTC \u{b7} Response",
-                // At the turn's commit, as upstream's results are stamped.
-                "  2026-10-02 00:00:02.000 UTC \u{b7} Tool",
-                "  2026-10-02 00:00:02.000 UTC \u{b7} Response",
-                "  2026-10-02 00:00:02.000 UTC \u{b7} Usage",
-                "  2026-10-02 00:00:02.000 UTC \u{b7} Prompt",
+                "\u{2503} before",
+                "  Oct 1 23:58:20",
+                "",
+                "\u{25aa} Cancelled \u{b7} What can xfx do differently?",
+                "",
+                "\u{2503} look",
+                "  Oct 2 00:00:00",
+                "",
+                "  Looking.",
+                "",
+                "\u{25cf} Read notes.txt",
+                // The moment its result was written, and what the read
+                // returned, which the document never showed -- spelled as a
+                // live turn's would be at the channel.
+                "    00:00:01",
+                "    1    ONLY-IN-THE-LOG\\x1b[2J",
+                "",
+                "  Done.",
+                "",
+                "  Turn \u{b7} 00:00:02 \u{b7} 2s (\u{2191}1 \u{2193}40)",
             ],
             "{screen:#?}"
         );
-        // What the read returned, which the document never showed -- spelled
-        // as fx spells a result (`TerminalSafeIndentedWriter`), as a live
-        // turn's would be at the channel.
         assert!(
-            screen.contains(&"\u{2502}  1    ONLY-IN-THE-LOG\\x1b[2J".to_string()),
+            screen.contains(&"  Oct 2 00:01:40".to_string()),
             "{screen:#?}"
         );
         assert!(
@@ -36680,10 +36760,7 @@ mod tests {
         let rows = uncoloured_rows(&resumed.screen_rows());
         let heading = format!("\u{25cf} Ran {}\\u{{202e}}z", "a".repeat(116));
         assert!(rows.contains(&heading), "{rows:#?}");
-        assert!(
-            rows.iter().any(|row| row == "\u{2502}  cwd: a\\"),
-            "{rows:#?}"
-        );
+        assert!(rows.iter().any(|row| row == "    cwd: a\\"), "{rows:#?}");
     }
 
     #[test]
@@ -37084,14 +37161,13 @@ mod tests {
             .collect();
         assert!(
             band.contains(
-                &"  This session is open in another xfx. Close it there, then press enter to retry."
+                &"  This session is open in another xfx. Fork it, or close it there and retry."
                     .to_string()
             ),
             "{band:?}"
         );
         // Enter retries; the runtime answers with the session, and the picker,
         // its search and the old screen go.
-        shell.route_bytes(b"first");
         shell.route_bytes(b"\r");
         assert_eq!(shell.picks_up(), TurnWork::Resume("a".to_string()));
         shell.apply(UiEvent::Resumed(replay(
@@ -37102,6 +37178,64 @@ mod tests {
         assert!(shell.editor.is_empty(), "the search outlived the picker");
         assert!(shell.owes_wipe());
         assert_eq!(shell.geometry.panel, 0);
+    }
+
+    #[test]
+    fn f_in_the_picker_forks_a_session_open_elsewhere_and_escape_goes_back_to_the_list() {
+        use super::super::session_picker::{ListedSession, Listing, ResumeFailure};
+        let id = "1793751463125-512691a6e5611d2f";
+        let mut shell = shell(40, 120);
+        shell.route_bytes(b"/resume\r");
+        taken_up(&mut shell);
+        shell.apply(UiEvent::Sessions(Some(Listing {
+            current: vec![ListedSession {
+                id: id.to_string(),
+                title: Some("first question alpha".to_string()),
+                workspace: "/x/work".to_string(),
+                updated_at_ms: 0,
+                turns: 1,
+            }],
+            all: Vec::new(),
+            now_ms: 0,
+        })));
+        shell.route_bytes(b"alp");
+        let busy = |shell: &mut Fixture| {
+            shell.route_bytes(b"\r");
+            assert_eq!(shell.picks_up(), TurnWork::Resume(id.to_string()));
+            shell.work.give_back();
+            shell.apply(UiEvent::ResumeFailed {
+                id: id.to_string(),
+                failure: ResumeFailure::OpenElsewhere,
+            });
+            assert_eq!(
+                shell.band_rows().last().map(|row| visible_text(row)),
+                Some("enter retry     f fork     esc back".to_string())
+            );
+        };
+        busy(&mut shell);
+        // Other text does nothing, and Escape goes back to the list, its
+        // search as it was; there `f` is a letter of the search.
+        shell.route_bytes(b"xyz");
+        assert_eq!(shell.editor.text(), "alp");
+        escape(&mut shell);
+        assert!(shell.sessions.is_some(), "the picker closed");
+        assert_eq!(shell.editor.text(), "alp");
+        shell.route_bytes(b"f\x7f");
+        assert!(shell.sent.try_recv().is_err(), "forked from the list");
+        busy(&mut shell);
+        shell.route_bytes(b"f");
+        assert_eq!(shell.picks_up(), TurnWork::ForkSaved(id.to_string()));
+        shell.work.give_back();
+        shell.apply(UiEvent::Forked {
+            replay: replay(Some("first question alpha (fork)"), Vec::new()),
+            source: id.to_string(),
+        });
+        assert!(shell.sessions.is_none());
+        assert!(shell.editor.is_empty(), "the search outlived the picker");
+        assert_eq!(
+            shell.document(),
+            forked_lines("first question alpha (fork)", id)
+        );
     }
 
     #[test]
@@ -37156,6 +37290,32 @@ mod tests {
         assert!(shell.leaving());
         assert_eq!(shell.take_restart().as_deref(), Some("a"));
         assert!(shell.sent.try_recv().is_err(), "it was opened here too");
+
+        // Of a fork `f` made on that row: its folder is the row's, and the
+        // answer is about the fork.
+        let mut shell = asked();
+        escape(&mut shell);
+        shell.route_bytes(b"\r");
+        let _ = shell.picks_up();
+        shell.work.give_back();
+        shell.apply(UiEvent::ResumeFailed {
+            id: "a".to_string(),
+            failure: ResumeFailure::OpenElsewhere,
+        });
+        shell.route_bytes(b"f");
+        assert_eq!(shell.picks_up(), TurnWork::ForkSaved("a".to_string()));
+        shell.work.give_back();
+        shell.apply(UiEvent::ResumeFailed {
+            id: "the-fork".to_string(),
+            failure: ResumeFailure::OtherFolder,
+        });
+        assert!(shell
+            .band_rows()
+            .iter()
+            .any(|row| visible_text(row).contains("works in /x/other. Restart xfx there?")));
+        shell.route_bytes(b"y");
+        assert!(shell.leaving());
+        assert_eq!(shell.take_restart().as_deref(), Some("the-fork"));
     }
 
     #[test]
@@ -37286,12 +37446,10 @@ mod tests {
             shell.sessions.is_none(),
             "a picker opened over a running turn"
         );
+        assert!(shell.document().is_empty(), "the note is in the document");
         assert_eq!(
-            shell.document(),
-            said(notice::Notice::neutral(
-                "session",
-                "resume is unavailable until the response finishes"
-            ))
+            noted(&mut shell).as_deref(),
+            Some("resume is unavailable until the response finishes")
         );
     }
 
@@ -37382,10 +37540,7 @@ mod tests {
             shell.sessions.is_none(),
             "a picker opened over a waiting prompt"
         );
-        assert_eq!(
-            shell.document(),
-            said(notice::Notice::neutral("session", RESUME_BUSY))
-        );
+        assert_eq!(noted(&mut shell).as_deref(), Some(RESUME_BUSY));
     }
 
     #[test]
@@ -37393,10 +37548,10 @@ mod tests {
         // `fx-basic-40x120-rename-empty.txt` and `-rename-title.txt`.
         let mut shell = shell(24, 120);
         let _ = shell.take_title();
-        shell.route_bytes(b"/rename\r");
+        shell.route_bytes(b"/rename \"\"\r");
         assert_eq!(
             shell.document(),
-            said(notice::Notice::error("", "usage: /rename <title>"))
+            said(notice::Notice::error("", "usage: /rename [title]"))
         );
         assert_eq!(shell.document(), Vec::<String>::new());
         assert_eq!(
@@ -37407,7 +37562,15 @@ mod tests {
         shell.route_bytes(format!("/rename {}\r", "x".repeat(241)).as_bytes());
         assert_eq!(
             shell.document(),
-            said(notice::Notice::error("session", "title is too long"))
+            said(notice::Notice::error(
+                "session",
+                "title is too long (at most 240 bytes)"
+            ))
+        );
+        CommandHandlers::rename(&mut *shell, "a\nb");
+        assert_eq!(
+            shell.document(),
+            said(notice::Notice::error("session", "title must be one line"))
         );
         CommandHandlers::rename(&mut *shell, "a\tb");
         assert_eq!(
@@ -37442,6 +37605,37 @@ mod tests {
             visible_text(&shell.document()[0]),
             "» session: renamed to \"My Title\""
         );
+        // Every word of a title may be in the command's own name, whose row is
+        // then marked under it: Enter sends the line as it is typed.
+        shell.route_bytes(b"/rename name\r");
+        assert_eq!(
+            shell.controlled(),
+            Some(TurnControl::Rename {
+                title: "name".to_string(),
+                announced: false,
+            })
+        );
+        shell.route_bytes(b"/rename My Title\r");
+        let _ = shell.controlled();
+        let _ = shell.document();
+        // The title it has: written again, so that it is the person's, and
+        // said to be the one it had.
+        shell.route_bytes(b"/rename 'My Title'\r");
+        assert_eq!(
+            shell.controlled(),
+            Some(TurnControl::Rename {
+                title: "My Title".to_string(),
+                announced: true,
+            })
+        );
+        assert_eq!(
+            shell.document(),
+            said(notice::Notice::neutral(
+                "session",
+                "already named \"My Title\""
+            ))
+        );
+        let _ = shell.take_title();
         // A store that refused: the title stays this process's, and the
         // warning says so (`app_commands.zig:3833-3846`).
         shell.apply(UiEvent::RenameUnsaved(
@@ -37564,6 +37758,76 @@ mod tests {
         assert!(visible_text(&shell.hint_row()).contains("Fix the renderer"));
     }
 
+    #[test]
+    fn rename_with_no_title_asks_a_model_and_says_what_came_of_it() {
+        // `fx-rename-generate-40x120-*`, and `announceTitleRenameStart`.
+        let neutral = |body: &str| said(notice::Notice::neutral("session", body));
+        let warning = |body: &str| said(notice::Notice::warning("session", body));
+        let mut shell = shell(24, 120);
+        let _ = shell.take_title();
+        let _answers = asking_desk(&mut shell);
+        shell.route_bytes(b"/rename\r");
+        assert_eq!(
+            shell.document(),
+            neutral("nothing to name yet: send a message first")
+        );
+        let desk = shell.work.title_desk().clone();
+        desk.publish_recent(Some((0, "User: a".to_string())));
+        shell.route_bytes(b"/rename\r");
+        assert_eq!(
+            shell.document(),
+            neutral("naming the session from its recent messages\u{2026}")
+        );
+        shell.route_bytes(b"/rename  \r");
+        assert_eq!(shell.document(), neutral("already naming the session"));
+        assert_eq!(shell.controlled(), None, "no title reached the runtime");
+        assert!(shell.take_title().is_none());
+
+        shell.apply(UiEvent::NamedAgain(Err("a reason".to_string())));
+        assert_eq!(
+            shell.document(),
+            warning("kept the current title: a reason")
+        );
+        shell.apply(UiEvent::NamedAgain(Ok("Renderer loop".to_string())));
+        assert_eq!(shell.document(), neutral("renamed to \"Renderer loop\""));
+        assert_eq!(shell.take_title().as_deref(), Some("Renderer loop"));
+        // The person's from here on: a title nobody asked for is not shown.
+        shell.apply(UiEvent::SessionTitled("Late".to_string()));
+        assert!(shell.take_title().is_none());
+        shell.apply(UiEvent::NamedAgain(Err("a reason".to_string())));
+        assert_eq!(
+            shell.document(),
+            warning("kept \"Renderer loop\": a reason")
+        );
+
+        // A title typed while one is asked for is the title: the desk waits
+        // for no answer any more.
+        shell.route_bytes(b"/rename Mine\r");
+        let _ = shell.document();
+        shell.route_bytes(b"/rename\r");
+        assert_eq!(
+            shell.document(),
+            neutral("naming the session from its recent messages\u{2026}")
+        );
+        // Nobody to ask.
+        shell.work.title_typed();
+        desk.publish_asker(None);
+        shell.route_bytes(b"/rename\r");
+        assert_eq!(
+            shell.document(),
+            warning("kept \"Mine\": the title model needs a sign-in that this provider takes")
+        );
+        shell.unsaved = true;
+        shell.route_bytes(b"/rename\r");
+        assert_eq!(
+            shell.document(),
+            said(notice::Notice::error(
+                "session",
+                "no active session to rename"
+            ))
+        );
+    }
+
     /// The fixture's desk, with somewhere to ask published as the runtime
     /// publishes it, and answered by `answer` -- no network.
     fn asking_desk(shell: &mut Fixture) -> super::super::titles::Answers {
@@ -37594,7 +37858,7 @@ mod tests {
         .expect("a credential");
         let (desk, answers) =
             super::super::titles::TitleDesk::answering(true, move |_| outcome.clone());
-        desk.publish_asker(Some((
+        desk.publish_asker(Some(super::super::titles::TitleModel::Gateway(
             crate::gateway::Endpoint::resolve(Some("http://127.0.0.1:9/v4/ai/language-model"))
                 .expect("a loopback endpoint"),
             credential,
@@ -37670,15 +37934,11 @@ mod tests {
     }
 
     #[test]
-    fn a_prompt_steered_into_the_first_turn_asks_when_no_title_came_back() {
-        // Upstream's steer is admitted through the same `snapshotPrompt` that
-        // asks for every prompt (`snapshotAndAdmitInteractivePromptWithSkillBindings`,
-        // `src/main.zig:1407-1420`, `:1479-1481`; then `admitInteractivePrompt`
-        // -> `admitPrompt(.., steer_if_active = true)`,
-        // `worker_runtime.zig:966-968`, `:1064-1104`), and its history is
-        // empty until the first turn ends: while the first prompt's question
-        // is out nothing more is asked, and once it came back with no title,
-        // a prompt steered into the first turn asks again.
+    fn a_prompt_steered_into_the_first_turn_asks_for_no_second_title() {
+        // `title_started`, `session_title_generation.zig` v0.0.21: a session
+        // asks once. While the first prompt's question is out nothing more is
+        // asked, nor once it came back with no title, though the history is
+        // still empty and the session still untitled then.
         let mut shell = shell(24, 120);
         let mut answers = asking_desk_answered(
             &mut shell,
@@ -37713,19 +37973,9 @@ mod tests {
             "the second prompt was not steered"
         );
         assert!(
-            shell.work.title_desk().running(),
-            "a prompt steered into a still-untitled first turn asked nothing"
+            !shell.work.title_desk().running(),
+            "a second title was asked for"
         );
-        let second = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("a runtime")
-            .block_on(async {
-                tokio::time::timeout(Duration::from_secs(10), answers.next())
-                    .await
-                    .expect("an answer")
-            });
-        assert!(shell.work.title_desk().settle(&second));
     }
 
     #[test]
@@ -45297,15 +45547,15 @@ mod tests {
 
     #[test]
     fn ctrl_o_over_the_fork_menu_holds_no_frame_and_its_keys_stay_its() {
-        // `p5-ctrlo-fork`: the newest prompt marked, so Up first.
+        // `p5-ctrlo-fork`: the last row marked, so Up first.
         let mut shell = shell(40, 120);
         forked_menu(&mut shell, three_points());
-        let marked = |shell: &Fixture| shell.fork_menu.as_ref().map(|menu| menu.selected().turn);
-        assert_eq!(marked(&shell), Some(3));
+        let marked = |shell: &Fixture| fork_row(shell);
+        assert_eq!(marked(&shell), Some(0));
         the_menus_keys_under_ctrl_o(
             &mut shell,
             marked,
-            &[(b"\x1b[A", Some(2)), (&[0x0b], Some(1)), (&[0x0a], Some(2))],
+            &[(b"\x1b[A", Some(3)), (&[0x0b], Some(2)), (&[0x0a], Some(3))],
             |shell| shell.fork_menu.is_some(),
         );
     }
@@ -46638,9 +46888,7 @@ mod tests {
                 .map(|turn| fork_point(turn, &format!("prompt {turn}")))
                 .collect(),
         );
-        pages_as_far_as_steps(&mut shell, false, |shell| {
-            shell.fork_menu.as_ref().map(|menu| menu.selected().turn)
-        });
+        pages_as_far_as_steps(&mut shell, false, |shell| fork_row(shell));
     }
 
     #[test]
@@ -47347,7 +47595,7 @@ mod tests {
         );
         row_keys_reach_the_composer_under_the_full_transcript(
             &mut fork,
-            &|shell: &Fixture| shell.fork_menu.as_ref().map(|menu| menu.selected().turn),
+            &|shell: &Fixture| fork_row(shell),
             true,
             false,
         );
@@ -52618,13 +52866,12 @@ mod tests {
 
     #[test]
     fn the_full_transcript_keeps_a_notice_mid_answer_as_an_entry_before_the_line_it_interrupted() {
-        // `fx-fulltranscript-notice-40x120-full-top`: Response `Opening line…`,
-        // the refusal, the version, and **one** Response holding the whole
+        // `fx-fulltranscript-notice-40x120-full-top`: `Opening line…`,
+        // the refusal, the version, and **one** answer holding the whole
         // paragraph and the closing line -- upstream's presenter keeps the
         // line it is in and its notice is an entry beside it
         // (`store.zig:1343-1390`). Recorded from the raw text, the record
-        // cut the paragraph at each notice: `…word110 word` | Error |
-        // `111 … ` | Notice | `…`.
+        // cut the paragraph at each notice.
         let mut shell = shell(40, 120);
         let start = Instant::now();
         let words: Vec<String> = (10..=19)
@@ -52655,21 +52902,24 @@ mod tests {
         shell.route_bytes(b"\x0f");
 
         let screen = full_screen(&shell);
-        let kinds: Vec<&str> = screen
+        let first = screen
             .iter()
-            .filter_map(|row| row.split_once(" UTC \u{b7} ").map(|(_, kind)| kind))
-            .collect();
-        assert_eq!(
-            kinds,
-            ["Response", "Error", "Notice", "Response"],
+            .position(|row| row == "  Opening line of the answer.")
+            .expect("the first line");
+        assert_eq!(screen[first + 1], "");
+        assert!(
+            screen[first + 2].starts_with("  Error \u{b7} ")
+                && screen[first + 2].contains("Unknown command"),
             "{screen:#?}"
         );
-        let second = screen
-            .iter()
-            .rposition(|row| row.ends_with(" UTC \u{b7} Response"))
-            .expect("the second response");
+        assert_eq!(screen[first + 3], "");
+        assert!(
+            screen[first + 4].contains(&crate::build_info().version()),
+            "{screen:#?}"
+        );
+        assert_eq!(screen[first + 5], "");
         assert_eq!(
-            screen[second + 1..second + 7],
+            screen[first + 6..first + 12],
             // Each wrapped row with the space it broke on hung past it, as
             // the document's rows are.
             [
@@ -52682,12 +52932,6 @@ mod tests {
             ],
             "{screen:#?}"
         );
-        let first = screen
-            .iter()
-            .position(|row| row.ends_with(" UTC \u{b7} Response"))
-            .expect("the first response");
-        assert_eq!(screen[first + 1], "  Opening line of the answer.");
-        assert_eq!(screen[first + 2], "");
     }
 
     #[test]
@@ -52703,34 +52947,38 @@ mod tests {
         let screen = full_screen(&shell);
         let at = screen
             .iter()
-            .position(|row| row.starts_with("» session: "))
+            .position(|row| row.contains(" \u{b7} session: "))
             .expect("the session record");
         assert!(
-            screen[at - 1].ends_with(" UTC \u{b7} Notice"),
+            screen[at].ends_with(&format!(
+                " \u{b7} session: provider: {} \u{b7} model: {} \u{b7} effort: auto",
+                shell.provider.label(),
+                shell.model
+            )),
+            "{screen:#?}"
+        );
+        let base = crate::agent::instructions::base(shell.bash_only).len();
+        assert_eq!(screen[at + 1], format!("    system prompt: {base} bytes"));
+        // Wrapped at the screen's width, four columns in.
+        assert!(
+            screen[at + 2..at + 4]
+                .iter()
+                .all(|row| row.starts_with("    ")),
             "{screen:#?}"
         );
         assert_eq!(
-            screen[at],
+            format!("{} {}", screen[at + 2].trim(), screen[at + 3].trim()),
             format!(
-                "» session: provider: {} \u{b7} model: {} \u{b7} effort: auto",
-                shell.provider.label(),
-                shell.model
+                "tools the model can use: {} ({}, +{} more)",
+                crate::tools::ADVERTISED_TOOLS.len(),
+                crate::tools::ADVERTISED_TOOLS[..8].join(", "),
+                crate::tools::ADVERTISED_TOOLS.len() - 8
             )
         );
-        // Wrapped at the screen's width, two columns in, as upstream's
-        // `+7` / `more)` is at 120 columns -- here at the comma, `+2 more)`
-        // being one word too many for the first row.
         assert_eq!(
-            screen[at + 1..at + 4],
-            [
-                format!(
-                    "  tools: {} advertised ({},",
-                    crate::tools::ADVERTISED_TOOLS.len(),
-                    crate::tools::ADVERTISED_TOOLS[..8].join(", ")
-                ),
-                format!("  +{} more)", crate::tools::ADVERTISED_TOOLS.len() - 8),
-                "  mcp: none".to_string(),
-            ]
+            screen[at + 4..at + 6],
+            ["    skills: still loading", "    MCP servers: none"],
+            "{screen:#?}"
         );
         // A reset starts the record again without it, as upstream's clear
         // drops its records (`transcript/runtime.zig:4967`).
@@ -52740,7 +52988,7 @@ mod tests {
         assert!(
             !full_screen(&shell)
                 .iter()
-                .any(|row| row.starts_with("» session: ")),
+                .any(|row| row.contains(" \u{b7} session: ")),
             "{:#?}",
             full_screen(&shell)
         );
@@ -52768,17 +53016,14 @@ mod tests {
         shell.shell.flush_paced();
         shell.route_bytes(b"\x0f");
         let screen = full_screen(&shell);
-        let kinds: Vec<&str> = screen
-            .iter()
-            .filter_map(|row| row.split_once(" UTC \u{b7} ").map(|(_, kind)| kind))
-            .collect();
-        assert_eq!(
-            kinds,
-            ["Prompt", "Response", "Tool", "Response", "Usage"],
-            "{screen:#?}"
-        );
-        assert!(screen.contains(&"  Looking.".to_string()), "{screen:#?}");
-        assert!(screen.contains(&"  Done.".to_string()), "{screen:#?}");
+        let at = |text: &str| {
+            screen
+                .iter()
+                .position(|row| row == text)
+                .unwrap_or_else(|| panic!("no {text:?}: {screen:#?}"))
+        };
+        assert!(at("  Looking.") < at("\u{25cf} Read notes.txt"));
+        assert!(at("\u{25cf} Read notes.txt") < at("  Done."));
     }
 
     #[test]
@@ -53072,12 +53317,8 @@ mod tests {
             assert_eq!(shell.screen_owner(), ScreenOwner::Alternate, "{close:?}");
             let screen = full_screen(&shell);
             assert_eq!(screen.len(), 40);
-            assert_eq!(screen[37], format!("\u{2503} {}", full_transcript::FOOTER));
-            // The band's own hint row, under the footer
-            // (`paint_plan.zig:1034-1045`).
-            let hint = colourless(shell.band_rows().last().expect("a hint row"));
-            assert_eq!(screen[39], hint);
-            assert_eq!(shell.screen_cursor(), (39, 0));
+            assert_eq!(screen[39], format!("  {}", full_transcript::KEYS));
+            assert_eq!(shell.screen_cursor(), (40, 0));
 
             shell.route_bytes(close);
             if settle {
@@ -53114,40 +53355,32 @@ mod tests {
             .iter()
             .position(|row| row == "\u{25cf} Exited 3 echo boom; exit 3")
             .unwrap_or_else(|| panic!("no row for the call: {screen:?}"));
-        assert!(screen[at - 1].ends_with(" UTC \u{b7} Tool"), "{screen:?}");
         // The command is on the row and `exec` is the only action there is,
-        // so neither argument is listed again.
-        assert_eq!(
-            &screen[at + 1..at + 4],
-            ["\u{2502} boom", "\u{2502} exit code 3", ""]
-        );
+        // so neither argument is listed again: the time, and what it wrote.
+        assert!(screen[at + 1].starts_with("    "), "{screen:?}");
+        assert_eq!(&screen[at + 2..at + 5], ["    boom", "    exit code 3", ""]);
         let prompt = screen
             .iter()
             .position(|row| row == "\u{2503} run the loop")
             .expect("the prompt");
-        assert!(screen[prompt - 1].ends_with(" UTC \u{b7} Prompt"));
+        assert!(full_transcript::is_dated(&screen[prompt + 1]), "{screen:?}");
         let answer = screen
             .iter()
             .position(|row| row == "  All done.")
             .expect("the answer");
-        assert!(screen[answer - 1].ends_with(" UTC \u{b7} Response"));
         assert!(prompt < at && at < answer);
-        assert!(screen.iter().any(|row| row.ends_with(" UTC \u{b7} Usage")));
+        assert!(screen.iter().any(|row| row.starts_with("  Turn \u{b7} ")));
     }
 
     #[test]
-    fn the_full_transcripts_rows_for_a_card_a_notice_and_an_answer_are_the_documents_own() {
+    fn the_full_transcripts_rows_for_a_card_and_an_answer_are_the_documents_own() {
         // The full transcript lays its entries out with its own transcript
-        // (`super::full_transcript`'s `card`, `notice_rows`, `answer`); this
+        // (`super::full_transcript`'s `card`, `answer`); this
         // is what keeps those from drifting from what the document wrote.
         let mut shell = shell(40, 80);
         shell.route_bytes(b"a prompt\r");
         let _ = shell.picks_up();
         shell.start_turn();
-        shell.apply(UiEvent::Notice(notice::Notice::warning(
-            "session",
-            "two lines\nof it",
-        )));
         shell.apply(UiEvent::Delta(
             "Some **bold** prose.\n\n```rust\nfn main() {}\n```\n".into(),
         ));
@@ -53156,20 +53389,31 @@ mod tests {
         let document: Vec<String> = shell.written();
         shell.route_bytes(b"\x0f");
         let screen = full_screen(&shell);
-        // Every row of the record but its headers is a row the document has,
+        // Every row of the record but its times is a row the document has,
         // in the same order.
-        let record: Vec<&String> = screen[..36]
-            .iter()
-            .filter(|row| !row.ends_with(" UTC \u{b7} Prompt"))
-            .filter(|row| !row.contains(" UTC \u{b7} "))
+        let record: Vec<String> = without_times(&screen[..38])
+            .into_iter()
             .filter(|row| !row.is_empty())
             .collect();
-        let written: Vec<&String> = document
-            .iter()
+        let written: Vec<String> = document
+            .into_iter()
             .filter(|row| !row.is_empty())
             .filter(|row| !row.starts_with("x\u{1d487}x"))
             .collect();
         assert_eq!(record, written);
+    }
+
+    /// Ctrl-O's rows without their times: the row under a prompt gone, and the
+    /// summary as the document has it.
+    fn without_times(screen: &[String]) -> Vec<String> {
+        screen
+            .iter()
+            .filter(|row| !full_transcript::is_dated(row))
+            .map(|row| match row.strip_prefix("  Turn \u{b7} ") {
+                Some(said) => format!("  {}", said.split_once(" \u{b7} ").expect("a time").1),
+                None => row.clone(),
+            })
+            .collect()
     }
 
     /// An answer with a code block, a table and a rule, each between lines
@@ -53179,11 +53423,10 @@ mod tests {
 
     #[test]
     fn an_answers_blocks_split_its_ctrl_o_record_and_leave_its_document_as_it_was() {
-        // FULLTRANSCRIPT-RESPONSE-HEADER: Ctrl-O heads the text after each
-        // block with a `Response` of its own, as fx v0.0.16's record splits
-        // an answer at its blocks (`super::full_transcript`'s `presented`).
-        // The inline transcript is not that record and does not change: no
-        // header, one blank row around each block, these rows as the base
+        // Ctrl-O's record splits an answer at its blocks
+        // (`super::full_transcript`'s `presented`).
+        // The inline transcript is not that record and does not change: one
+        // blank row around each block, these rows as the base
         // (3f2d6e78) wrote them; `fulltranscript-response-split`'s inline
         // snaps are fx's, cell for cell, at the base and at the head.
         let mut shell = shell(40, 80);
@@ -53230,28 +53473,16 @@ mod tests {
         );
         shell.route_bytes(b"\x0f");
         let screen = full_screen(&shell);
-        let kinds: Vec<&str> = screen
-            .iter()
-            .filter_map(|row| row.split_once(" UTC \u{b7} ").map(|(_, kind)| kind))
-            .collect();
-        assert_eq!(
-            kinds,
-            ["Prompt", "Response", "Response", "Response", "Response", "Usage"],
-            "{screen:#?}"
-        );
-        // Every row of the record but its headers is the document's, in the
-        // same order, blank rows included: the split adds a header and moves
+        // Every row of the record but its times is the document's, in the
+        // same order, blank rows included: the split moves
         // no row, so each block keeps one blank row above it and one below.
         // The record is shorter than the screen: the rows under it, before
         // the footer, are the screen's own.
-        let shown = screen[..36]
+        let shown = screen[..38]
             .iter()
             .rposition(|row| !row.is_empty())
             .expect("the record's last row");
-        let record: Vec<&String> = screen[..=shown]
-            .iter()
-            .filter(|row| !row.contains(" UTC \u{b7} "))
-            .collect();
+        let record = without_times(&screen[..=shown]);
         // The document ends on a blank row under the summary, which the
         // record, ending on its last entry's last row, has not: the one row
         // left out, and only once it is seen to be blank.
@@ -53260,17 +53491,72 @@ mod tests {
             Some(""),
             "{document:#?}"
         );
-        let written: Vec<&String> = document[..document.len() - 1].iter().collect();
-        assert_eq!(record, written, "{screen:#?}");
+        assert_eq!(record, document[..document.len() - 1], "{screen:#?}");
     }
 
     #[test]
-    fn a_resumed_answers_runs_carry_the_turns_conclusion_as_upstreams_replay_stamps_them() {
-        // Upstream's replay stamps every entry of the answer with the turn's
-        // completion before it writes the answer's markdown
-        // (`setCreatedAtMs`, `app_session_runtime.zig:3986-4003@481104fd`;
-        // `ResumeProjection`'s appenders, `resume_projection.zig:150-193`),
-        // so the run after a block carries the same moment as the one before.
+    fn a_requests_line_waits_for_the_words_the_presenter_holds_and_writes_none_of_them() {
+        // The document is given an answer's last line when the answer closes,
+        // and a request that settles before that changes nothing of it.
+        let answered = |text: &str| {
+            let mut shell = shell(40, 120);
+            shell.route_bytes(b"go\r");
+            let _ = shell.picks_up();
+            shell.start_turn();
+            shell.apply(UiEvent::Delta(text.to_string()));
+            // Shown at its pace, not flushed: a flush closes the answer.
+            let start = Instant::now();
+            for at in 1..=1000 / TICK_MILLIS {
+                shell.settle_band(start + Duration::from_millis(at * TICK_MILLIS));
+            }
+            shell.apply(UiEvent::Called(crate::session::ModelCall {
+                at_ms: 1_790_899_200_000,
+                elapsed_ms: 400,
+                model: "fake/model-a".to_string(),
+                end: crate::session::CallEnd::Answered {
+                    finish: "stop".to_string(),
+                    on_try: None,
+                },
+                ..Default::default()
+            }));
+            shell
+        };
+        for (text, last, held) in [
+            ("All of it.\n\nThe last line", "  The last line", true),
+            ("All of it.\n\n```sh\nls", "  ls", true),
+            ("All of it.\n\n", "  All of it.", false),
+        ] {
+            let mut shell = answered(text);
+            assert_eq!(
+                shell.written().contains(&last.to_string()),
+                !held,
+                "{text:?}: the document"
+            );
+            shell.apply(UiEvent::TurnEnded { failure: None });
+            shell.shell.flush_paced();
+            assert!(shell.written().contains(&last.to_string()) || !held);
+            shell.route_bytes(b"\x0f");
+            let screen = full_screen(&shell);
+            let line = screen
+                .iter()
+                .position(|row| row.ends_with(" \u{b7} model-a \u{b7} 0.4 s"))
+                .unwrap_or_else(|| panic!("no line for the request: {screen:#?}"));
+            let words = screen
+                .iter()
+                .position(|row| row == last)
+                .unwrap_or_else(|| panic!("no {last:?}: {screen:#?}"));
+            assert!(
+                words < line && screen[words..line].iter().all(|row| !row.is_empty()),
+                "{text:?}: {screen:#?}"
+            );
+            assert_eq!(screen[line + 1], "");
+            assert!(screen[line + 2].starts_with("  Turn"), "{screen:#?}");
+        }
+    }
+
+    #[test]
+    fn a_resumed_turn_has_the_day_it_was_sent_and_the_moment_it_ended() {
+        // `promptTime` and `setCreatedAtMs` (`app_session_runtime.zig@v0.0.21`).
         let mut turn = saved(
             "look",
             vec![HydratedStep::Text(SPLIT_ANSWER.to_string())],
@@ -53284,29 +53570,157 @@ mod tests {
         shell.hydrate(replay(Some("look"), vec![turn]), false);
         shell.route_bytes(b"\x0f");
         let screen = full_screen(&shell);
-        let headers: Vec<&str> = screen
-            .iter()
-            .filter(|row| row.contains(" UTC \u{b7} "))
-            .map(String::as_str)
-            .collect();
-        // The turn's, after the resume's own.
-        let turn: Vec<&str> = headers
-            .iter()
-            .copied()
-            .skip_while(|row| !row.starts_with("  2026-10-02 "))
-            .collect();
-        assert_eq!(
-            turn,
-            [
-                "  2026-10-02 00:00:00.000 UTC \u{b7} Prompt",
-                "  2026-10-02 00:00:02.000 UTC \u{b7} Response",
-                "  2026-10-02 00:00:02.000 UTC \u{b7} Response",
-                "  2026-10-02 00:00:02.000 UTC \u{b7} Response",
-                "  2026-10-02 00:00:02.000 UTC \u{b7} Response",
-                "  2026-10-02 00:00:02.000 UTC \u{b7} Usage",
-            ],
+        assert!(
+            screen.contains(&"  Oct 2 00:00:00".to_string()),
             "{screen:#?}"
         );
+        assert!(
+            screen.contains(&"  Turn \u{b7} 00:00:02 \u{b7} 2s (\u{2191}1 \u{2193}40)".to_string()),
+            "{screen:#?}"
+        );
+    }
+
+    #[test]
+    fn a_page_key_walks_past_a_long_result_and_a_compaction_to_the_first_prompt() {
+        // Upstream keeps the newest entries in memory and pages the rest in
+        // from an archive (`full_transcript_archive.zig@v0.0.21`). Here the
+        // record holds every entry of the session, a compaction takes none
+        // away, and a resume replays the turns it covers too: the key that
+        // reaches the top of one page goes on to the one before it.
+        const LINES: usize = 3_000;
+        // One of 50 KB is there whole. One of 300 KB is the two ends the page
+        // keeps and the line that says so (`super::full_transcript`'s
+        // `RESULT_BYTES`), which the key goes past too.
+        for (wide, cut) in [(0, false), (90, true)] {
+            walks_past(LINES, &" ".repeat(wide), cut);
+        }
+    }
+
+    /// A session whose first turn read a file of `lines` lines, each ending on
+    /// `fill`, and was compacted before the second: live and resumed, walked
+    /// from its end to its first prompt.
+    fn walks_past(lines: usize, fill: &str, cut: bool) {
+        use crate::session::{Checkpoint, RecordedToolCall, TurnConclusion, TurnStep};
+        let input = serde_json::json!({"path": "long.txt"});
+        let content: String = (1..=lines)
+            .map(|n| format!("{n}\tline {n}{fill}.\n"))
+            .collect();
+        let output = format!("<path>long.txt</path>\n<content>\n{content}</content>");
+        let result = |output: &str| TurnStep::ToolResult {
+            call_id: "c1".into(),
+            tool: "read_file".into(),
+            ok: true,
+            output: output.to_string(),
+            images: Vec::new(),
+            ending: None,
+            lines: None,
+            change: None,
+        };
+
+        let mut live = shell(40, 120);
+        live.route_bytes(b"first question\r");
+        let _ = live.picks_up();
+        live.start_turn();
+        live.apply(tool_start("c1", "read_file", input.clone()));
+        live.apply(tool_result("c1", "read_file", true, ""));
+        for (call_id, detail) in full_transcript::details_of(&[result(&output)], &[]) {
+            live.apply(UiEvent::ToolDetail { call_id, detail }.made_inert());
+        }
+        live.apply(UiEvent::Delta("First answer.".into()));
+        live.apply(UiEvent::TurnEnded { failure: None });
+        live.apply(UiEvent::Compaction(compaction::Update::Settled(
+            compaction::Feedback::Succeeded,
+        )));
+        live.route_bytes(b"second question\r");
+        let _ = live.picks_up();
+        live.start_turn();
+        live.apply(UiEvent::Delta("Second answer.".into()));
+        live.apply(UiEvent::TurnEnded { failure: None });
+        live.shell.flush_paced();
+
+        let said = |text: &str, tool_calls: Vec<RecordedToolCall>| TurnStep::Assistant {
+            text: text.to_string(),
+            tool_calls,
+            raw_content: Vec::new(),
+            responses_state: Vec::new(),
+            wire: None,
+            model: None,
+        };
+        let concluded = |steps| TurnConclusion::Final {
+            finish_reason: "stop".to_string(),
+            steps,
+        };
+        let read = RecordedToolCall {
+            id: "c1".into(),
+            name: "read_file".into(),
+            input,
+        };
+        let mut state = logged_state(vec![
+            logged_turn(
+                "first question",
+                vec![
+                    said("", vec![read]),
+                    result(&output),
+                    said("First answer.", Vec::new()),
+                ],
+                concluded(2),
+            ),
+            logged_turn(
+                "second question",
+                vec![said("Second answer.", Vec::new())],
+                concluded(1),
+            ),
+        ]);
+        state.checkpoint = Some(Checkpoint {
+            covers_through_seq: 5,
+            covered_turns: 1,
+            covered_steps: 0,
+            compacted: Default::default(),
+            count: 1,
+        });
+        let mut resumed = shell(40, 120);
+        resumed.hydrate(bridge::inert_hydration(Hydration::of(&state, None)), false);
+
+        for (case, shell) in [("live", &mut live), ("resumed", &mut resumed)] {
+            shell.route_bytes(b"\x0f");
+            let mut page = full_screen(shell);
+            assert!(page.contains(&"  Second answer.".to_string()), "{case}");
+            let mut walked = page.clone();
+            let mut pages = 1;
+            loop {
+                shell.route_bytes(b"\x1b[5~");
+                let above = full_screen(shell);
+                if above == page {
+                    break;
+                }
+                walked.extend(above.iter().cloned());
+                page = above;
+                pages += 1;
+                assert!(pages < lines, "{case}: the walk never ends");
+            }
+            assert!(pages > lines / 60, "{case}: {pages} pages");
+            assert!(
+                page.contains(&"\u{2503} first question".to_string()),
+                "{case}: {page:#?}"
+            );
+            let rows: std::collections::HashSet<&str> =
+                walked.iter().map(|row| row.trim()).collect();
+            let shown = (1..=lines)
+                .filter(|n| rows.contains(format!("{n}    line {n}{fill}.").trim()))
+                .count();
+            assert_eq!(
+                walked.iter().any(|row| row.trim().starts_with("\u{2026} ")),
+                cut,
+                "{case}: the line that says what is left out"
+            );
+            assert_eq!(shown < lines, cut, "{case}: {shown} of {lines} lines");
+            for end in [1, lines] {
+                assert!(
+                    rows.contains(format!("{end}    line {end}{fill}.").trim()),
+                    "{case}: no line {end}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -53326,7 +53740,7 @@ mod tests {
         shell.route_bytes(b"draft");
         shell.route_bytes(b"\x0f");
         let tail = full_screen(&shell);
-        assert_eq!(tail[19], "» n: 19");
+        assert!(tail[21].ends_with(" \u{b7} n: 19"), "{tail:#?}");
         shell.route_bytes(b"\x1b[5~");
         let paged = full_screen(&shell);
         assert_ne!(paged, tail, "PgUp did not move the screen");
@@ -59599,7 +60013,7 @@ mod tests {
         assert!(shell.editor.entities().skills().is_empty());
         assert_eq!(shell.editor.text(), "");
         assert!(
-            joined(&shell.document()).contains("usage: /rename <title>"),
+            joined(&shell.document()).contains("nothing to name yet"),
             "{:#?}",
             shell.document()
         );
@@ -60190,6 +60604,13 @@ mod tests {
         ]
     }
 
+    /// The turn the marked row of the fork menu forks before, or 0 on the row
+    /// that forks the session as it stands.
+    fn fork_row(shell: &Shell) -> Option<usize> {
+        let menu = shell.fork_menu.as_ref()?;
+        Some(menu.selected().map_or(0, |point| point.turn))
+    }
+
     /// `/fork` typed and answered with `points`, the runtime's slot given back.
     fn forked_menu(shell: &mut Fixture, points: Vec<fork_menu::ForkPoint>) {
         shell.route_bytes(b"/fork\r");
@@ -60199,35 +60620,43 @@ mod tests {
     }
 
     #[test]
-    fn a_fork_menu_lists_the_prompts_three_rows_each_with_the_newest_selected() {
-        // `fx-p5-effort-fork-fork-40x120-menu`: no title, two cells in, the
-        // long prompt cut at its third row with `…`, every row of the selected
-        // one bold, the rest dim, and the fork's own key help.
+    fn a_fork_menu_lists_the_prompts_and_opens_on_the_session_as_it_stands() {
+        // `fx-p5-effort-fork-fork-40x120-menu` v0.0.21: the count and what to
+        // do, each prompt under its number, the long one cut at its third row
+        // with `…`, and the row below them bold, the rest dim, with the
+        // fork's own key help.
         let mut shell = shell(40, 120);
         forked_menu(&mut shell, three_points());
         assert!(matches!(shell.slot(), Some(Slot::Fork(_))));
-        let rows: Vec<String> = menu(&shell).iter().map(|row| visible_text(row)).collect();
+        let painted = menu(&shell);
+        let rows: Vec<String> = painted.iter().map(|row| visible_text(row)).collect();
         assert_eq!(
             rows,
             [
-                "  first prompt alpha",
-                "  second prompt beta",
-                "  third prompt gamma that runs long enough to wrap past three lines of the fork menu at this width so the menu has to",
-                "  cut it and end the third line with an ellipsis rather than show every word of it, one two three four five six seven",
-                "  eight nine ten eleven twelve thirteen fourteen fifteen and then a good deal more so that the prompt needs a fourth an\u{2026}",
+                "Fork 3  Select a prompt to fork before",
+                "",
+                "  1  first prompt alpha",
+                "",
+                "  2  second prompt beta",
+                "",
+                "  3  third prompt gamma that runs long enough to wrap past three lines of the fork menu at this width so the menu has",
+                "     to cut it and end the third line with an ellipsis rather than show every word of it, one two three four five six",
+                "     seven eight nine ten eleven twelve thirteen fourteen fifteen and then a good deal more so that the prompt needs a\u{2026}",
+                "",
+                "     Fork at this exact point",
             ]
         );
-        let painted = menu(&shell);
-        assert!(
-            painted[0].starts_with(&format!("  {}", PALETTE.dim())),
-            "{:?}",
-            painted[0]
-        );
-        assert!(
-            painted[4].starts_with(&format!("  {}", PALETTE.subtitle())),
-            "{:?}",
-            painted[4]
-        );
+        for (row, style) in [
+            (2, PALETTE.dim()),
+            (8, PALETTE.dim()),
+            (10, PALETTE.subtitle()),
+        ] {
+            assert!(
+                painted[row].starts_with(&format!("  {style}")),
+                "{:?}",
+                painted[row]
+            );
+        }
         assert_eq!(
             visible_text(&shell.band_rows()[shell.band_rows().len() - 1]),
             "\u{2191}\u{2193} navigate     enter fork     esc close"
@@ -60238,22 +60667,21 @@ mod tests {
 
     #[test]
     fn the_fork_menus_keys_stop_at_either_end_and_escape_closes_it_writing_nothing() {
-        // `-up1`, `-up2`, `-up3-clamp`, `-down`, `-esc`: Up three times stops
-        // on the oldest rather than wrapping, as the page keys and `C-k` do.
+        // `-up1`, `-up2`, `-up3-clamp`, `-down`, `-esc`: Up stops on the
+        // oldest rather than wrapping, as the page keys and `C-k` do.
         let mut shell = shell(40, 120);
         forked_menu(&mut shell, three_points());
-        let selected = |shell: &Fixture| shell.fork_menu.as_ref().map(|menu| menu.selected().turn);
-        assert_eq!(selected(&shell), Some(3));
-        for expected in [2, 1, 1] {
+        assert_eq!(fork_row(&shell), Some(0));
+        for expected in [3, 2, 1, 1] {
             shell.route_bytes(b"\x1b[A");
-            assert_eq!(selected(&shell), Some(expected));
+            assert_eq!(fork_row(&shell), Some(expected));
         }
         down(&mut shell, 1);
-        assert_eq!(selected(&shell), Some(2));
+        assert_eq!(fork_row(&shell), Some(2));
         shell.route_bytes(b"\x1b[6~");
-        assert_eq!(selected(&shell), Some(3), "a page down past the newest");
+        assert_eq!(fork_row(&shell), Some(0), "a page down past the last row");
         shell.route_bytes(b"\x0b");
-        assert_eq!(selected(&shell), Some(2), "C-k");
+        assert_eq!(fork_row(&shell), Some(3), "C-k");
         escape(&mut shell);
         assert!(shell.fork_menu.is_none());
         assert!(shell.document().is_empty());
@@ -60684,10 +61112,7 @@ mod tests {
         let mut shell = shell(40, 120);
         forked_menu(&mut shell, Vec::new());
         assert!(shell.fork_menu.is_none());
-        assert_eq!(
-            shell.document(),
-            said(notice::Notice::neutral("session", NOTHING_TO_FORK))
-        );
+        assert_eq!(noted(&mut shell).as_deref(), Some(NOTHING_TO_FORK));
         shell.route_bytes(b"/fork\r");
         assert_eq!(shell.picks_up(), TurnWork::ForkPoints);
         shell.work.give_back();
@@ -60720,32 +61145,41 @@ mod tests {
         let _ = shell.document();
         shell.route_bytes(b"/fork\r");
         assert!(shell.sent.try_recv().is_err(), "a fork was asked mid-turn");
-        assert_eq!(
-            shell.document(),
-            said(notice::Notice::neutral("session", FORK_BUSY))
-        );
+        assert_eq!(noted(&mut shell).as_deref(), Some(FORK_BUSY));
+        assert!(shell.document().is_empty(), "the note is in the document");
+    }
+
+    /// The fork's lines that end its replay, `source` being what it is of.
+    fn forked_lines(title: &str, source: &str) -> Vec<String> {
+        vec![
+            format!("» session forked: {title}"),
+            String::new(),
+            "Resume the original session with:".to_string(),
+            format!("xfx --resume {source}"),
+            String::new(),
+        ]
     }
 
     #[test]
-    fn enter_forks_before_the_selected_prompt_and_the_fork_replays_with_its_two_lines() {
-        // `fx-p5-effort-fork-fork-40x120-forked` and `.title`: the screen and
-        // scrollback reset, `» session forked: <title>`, the plain line that
-        // resumes the source, the kept turn, the prompt back in the composer
-        // unsent, and the window called the fork.
+    fn enter_forks_before_the_selected_prompt_and_the_fork_replays_with_its_lines_last() {
+        // `fx-p5-effort-fork-fork-40x120-forked` v0.0.21 and `.title`: the
+        // screen and scrollback reset, the kept turn, `» session forked:
+        // <title>`, the plain lines that resume the source, the prompt back in
+        // the composer unsent, and the window called the fork.
         let mut shell = shell(40, 120);
         forked_menu(&mut shell, three_points());
-        shell.route_bytes(b"\x1b[A\r");
+        shell.route_bytes(b"\x1b[A\x1b[A\r");
         assert!(shell.fork_menu.is_none());
-        assert_eq!(shell.picks_up(), TurnWork::Fork { before_turn: 2 });
+        assert_eq!(shell.picks_up(), TurnWork::Fork(ForkAt::Before(2)));
         shell.work.give_back();
         assert!(
             shell.editor.is_empty(),
             "the composer filled before the fork"
         );
         let source = "1793751392050-7d3ce346fd20313d";
-        shell.apply(UiEvent::Forked {
+        let forked = |title: &str| UiEvent::Forked {
             replay: replay(
-                Some("first prompt alpha (fork)"),
+                Some(title),
                 vec![saved(
                     "first prompt alpha",
                     vec![HydratedStep::Text("ALPHA answer.".to_string())],
@@ -60754,26 +61188,35 @@ mod tests {
                 )],
             ),
             source: source.to_string(),
-        });
+        };
+        shell.apply(forked("first prompt alpha (fork)"));
         assert!(shell.owes_wipe());
         let document = shell.document();
-        assert_eq!(
-            document[..5],
-            [
-                "» session forked: first prompt alpha (fork)".to_string(),
-                String::new(),
-                format!("original session xfx --resume {source}"),
-                String::new(),
-                format!("{RAIL} {BOLD}first prompt alpha"),
-            ],
-            "{document:?}"
-        );
+        assert_eq!(document[0], format!("{RAIL} {BOLD}first prompt alpha"));
+        let lines = forked_lines("first prompt alpha (fork)", source);
+        assert_eq!(document[document.len() - 5..], lines, "{document:?}");
         assert_eq!(shell.editor.text(), "second prompt beta");
         assert!(shell.sent.try_recv().is_err(), "the prompt was sent");
         assert_eq!(
             shell.take_title().as_deref(),
             Some("first prompt alpha (fork)")
         );
+    }
+
+    #[test]
+    fn enter_on_the_row_below_the_newest_forks_the_session_as_it_stands() {
+        // `fork-end` v0.0.21 (D119): nothing to put back in the composer.
+        let mut shell = shell(40, 120);
+        forked_menu(&mut shell, three_points());
+        shell.route_bytes(b"\r");
+        assert!(shell.fork_menu.is_none());
+        assert_eq!(shell.picks_up(), TurnWork::Fork(ForkAt::Now));
+        shell.work.give_back();
+        shell.apply(UiEvent::Forked {
+            replay: replay(Some("t (fork)"), Vec::new()),
+            source: "1793751392050-7d3ce346fd20313d".to_string(),
+        });
+        assert!(shell.editor.is_empty(), "{:?}", shell.editor.text());
     }
 
     #[test]
@@ -60857,8 +61300,8 @@ mod tests {
         shell.route_bytes(b"/version\r");
         let _ = shell.document();
         forked_menu(&mut shell, three_points());
-        shell.route_bytes(b"\x1b[A\r");
-        assert_eq!(shell.picks_up(), TurnWork::Fork { before_turn: 2 });
+        shell.route_bytes(b"\x1b[A\x1b[A\r");
+        assert_eq!(shell.picks_up(), TurnWork::Fork(ForkAt::Before(2)));
         shell.work.give_back();
         recall_until(&mut shell, "/version");
         shell.route_bytes(&[0x10]);
@@ -60911,8 +61354,8 @@ mod tests {
         escape(shell);
         assert!(!open(shell));
         forked_menu(shell, three_points());
-        shell.route_bytes(b"\x1b[A\r");
-        assert_eq!(shell.picks_up(), TurnWork::Fork { before_turn: 2 });
+        shell.route_bytes(b"\x1b[A\x1b[A\r");
+        assert_eq!(shell.picks_up(), TurnWork::Fork(ForkAt::Before(2)));
         shell.work.give_back();
         recall_until(shell, command);
         shell.route_bytes(b"\r");
@@ -60936,8 +61379,8 @@ mod tests {
         for lands_under_the_menu in [true, false] {
             let mut shell = shell(40, 120);
             forked_menu(&mut shell, three_points());
-            shell.route_bytes(b"\x1b[A\r");
-            assert_eq!(shell.picks_up(), TurnWork::Fork { before_turn: 2 });
+            shell.route_bytes(b"\x1b[A\x1b[A\r");
+            assert_eq!(shell.picks_up(), TurnWork::Fork(ForkAt::Before(2)));
             shell.work.give_back();
             shell.route_bytes(&[0x10]);
             assert!(shell.model_menu.is_some(), "C-p opened no model menu");
@@ -61030,8 +61473,8 @@ mod tests {
         taken_up(&mut shell);
         escape(&mut shell);
         forked_menu(&mut shell, three_points());
-        shell.route_bytes(b"\x1b[A\r");
-        assert_eq!(shell.picks_up(), TurnWork::Fork { before_turn: 2 });
+        shell.route_bytes(b"\x1b[A\x1b[A\r");
+        assert_eq!(shell.picks_up(), TurnWork::Fork(ForkAt::Before(2)));
         shell.work.give_back();
         recall_until(&mut shell, "/resume");
         shell.route_bytes(b"\r");
@@ -61111,59 +61554,38 @@ mod tests {
     }
 
     #[test]
-    fn a_fork_before_the_first_prompt_leaves_its_line_over_the_composer_and_a_card_under_a_gap() {
-        // `fx-p5-effort-fork-fork-empty-40x120-forked`: nothing under the
-        // plain line but the composer; `-fork-continue-…-continued`: a blank
-        // row between it and the card the next prompt writes.
+    fn a_fork_before_the_first_prompt_keeps_one_blank_row_under_its_lines() {
+        // `fx-p5-effort-fork-fork-empty-40x120-forked` v0.0.21, and
+        // `-fork-continue-…-continued`: one blank row under the command, over
+        // the composer and over the card the next prompt writes.
         let mut shell = shell(40, 120);
         forked_menu(&mut shell, vec![fork_point(1, "only prompt omega")]);
-        shell.route_bytes(b"\r");
-        assert_eq!(shell.picks_up(), TurnWork::Fork { before_turn: 1 });
+        shell.route_bytes(b"\x1b[A\r");
+        assert_eq!(shell.picks_up(), TurnWork::Fork(ForkAt::Before(1)));
         shell.work.give_back();
+        let source = "1793751463125-512691a6e5611d2f";
         shell.apply(UiEvent::Forked {
             replay: replay(Some("only prompt omega (fork)"), Vec::new()),
-            source: "1793751463125-512691a6e5611d2f".to_string(),
+            source: source.to_string(),
         });
-        let document = shell.document();
-        assert_eq!(document.len(), 3, "{document:?}");
-        assert_eq!(
-            document[2],
-            "original session xfx --resume 1793751463125-512691a6e5611d2f"
-        );
+        let lines = forked_lines("only prompt omega (fork)", source);
+        assert_eq!(shell.document(), lines);
         assert_eq!(shell.editor.text(), "only prompt omega");
         shell.route_bytes(b"\r");
         let _ = shell.picks_up();
         let document = shell.document();
-        assert_eq!(
-            document[..2],
-            [String::new(), format!("{RAIL} {BOLD}only prompt omega")],
-            "{document:?}"
-        );
+        assert_eq!(document[0], format!("{RAIL} {BOLD}only prompt omega"));
     }
 
     #[test]
-    fn a_panel_over_a_forks_plain_line_keeps_a_blank_row_above_it_until_it_closes() {
-        // `fx-p5-effort-fork-fork-edge-40x120-status-empty`: `/status` over a
-        // fork made before the first prompt -- `original session …`, a blank
-        // row, then the panel's rule; `-fork-of-empty`: once it closes, the
-        // composer is under the line again with nothing between. Upstream's
-        // modal footer asks its frame for one blank row above it
+    fn a_panel_over_a_last_line_with_no_blank_row_keeps_one_above_it_until_it_closes() {
+        // Upstream's modal footer asks its frame for one blank row above it
         // (`top_gap_rows`, `surface_frame.zig:686@481104fd`), which the frame
         // takes the larger of with the transcript's own (`idle_gap`,
-        // `frame_layout.zig:392`).
+        // `frame_layout.zig:392`): none under a line that ends with its break
+        // alone.
         let mut shell = shell(40, 120);
-        forked_menu(&mut shell, vec![fork_point(1, "only prompt omega")]);
-        shell.route_bytes(b"\r");
-        assert_eq!(shell.picks_up(), TurnWork::Fork { before_turn: 1 });
-        shell.work.give_back();
-        shell.apply(UiEvent::Forked {
-            replay: replay(Some("only prompt omega (fork)"), Vec::new()),
-            source: "1793751463125-512691a6e5611d2f".to_string(),
-        });
-        let document = shell.document();
-        shell.document_landed(u32::try_from(document.len()).expect("three rows"));
-        shell.route_bytes(&[0x15]);
-        assert!(shell.editor.is_empty());
+        let landed = u16::try_from(ends_on_a_line(&mut shell)).expect("a few rows");
 
         shell.open_info_panel(fx_status_panel());
         assert_eq!(shell.geometry.input_rows(), 0, "the composer kept its row");
@@ -61174,12 +61596,12 @@ mod tests {
         assert_eq!(rows[1], divider(120), "the panel's rule is not under it");
         assert_eq!(
             shell.geometry.band_top(),
-            4,
-            "the blank row is not under the document's three rows"
+            landed + 1,
+            "the blank row is not under the document"
         );
         assert_eq!(
             shell.geometry.panel_first() - 1,
-            5,
+            landed + 2,
             "the rule is not a row below the blank"
         );
 
@@ -61187,7 +61609,11 @@ mod tests {
         assert!(shell.info_panel.is_none());
         assert_eq!(shell.geometry.gap, 0, "the blank row outlived the panel");
         assert_eq!(shell.band_rows()[0], composer_row(""));
-        assert_eq!(shell.geometry.band_top(), 4, "the composer left the line");
+        assert_eq!(
+            shell.geometry.band_top(),
+            landed + 1,
+            "the composer left the line"
+        );
     }
 
     #[test]
@@ -61197,16 +61623,7 @@ mod tests {
         // `frame_layout.zig:392@481104fd`). A notice written while the panel
         // is up ends the document on its own blank row, so the band's goes.
         let mut shell = shell(40, 120);
-        forked_menu(&mut shell, vec![fork_point(1, "only prompt omega")]);
-        shell.route_bytes(b"\r");
-        let _ = shell.picks_up();
-        shell.work.give_back();
-        shell.apply(UiEvent::Forked {
-            replay: replay(Some("only prompt omega (fork)"), Vec::new()),
-            source: "1793751463125-512691a6e5611d2f".to_string(),
-        });
-        let landed = shell.document().len();
-        shell.document_landed(u32::try_from(landed).expect("three rows"));
+        let landed = ends_on_a_line(&mut shell);
         shell.open_info_panel(fx_status_panel());
         assert_eq!(shell.geometry.gap, 1);
 
@@ -61223,33 +61640,26 @@ mod tests {
         );
     }
 
-    /// A fork before the first prompt, landed: the document ends on its plain
-    /// `original session …` line, with no blank row under it.
-    fn forked_before_the_first_prompt(shell: &mut Fixture) -> usize {
-        forked_menu(shell, vec![fork_point(1, "only prompt omega")]);
-        shell.route_bytes(b"\r");
-        let _ = shell.picks_up();
-        shell.work.give_back();
-        shell.apply(UiEvent::Forked {
-            replay: replay(Some("only prompt omega (fork)"), Vec::new()),
-            source: "1793751463125-512691a6e5611d2f".to_string(),
-        });
-        let landed = shell.document().len();
-        shell.document_landed(u32::try_from(landed).expect("three rows"));
-        shell.route_bytes(&[0x15]);
-        assert!(!shell.transcript.ends_blank(), "the plain line ended blank");
+    /// A document that ends on a line of text with no blank row under it, and
+    /// how many rows it has.
+    fn ends_on_a_line(shell: &mut Fixture) -> usize {
+        let before = shell.document().len();
+        shell.write_document_line("a line", Role::Plain);
+        let landed = before + shell.document().len();
+        shell.document_landed(u32::try_from(landed).expect("a few rows"));
+        assert!(!shell.transcript.ends_blank(), "the line ended blank");
         landed
     }
 
     #[test]
-    fn a_question_over_a_forks_plain_line_keeps_the_blank_row_and_names_its_controls_row() {
+    fn a_question_over_a_last_line_keeps_the_blank_row_and_names_its_controls_row() {
         // An approval, a model's question and a rule's confirmation take the
         // composer's rows like the panel, so upstream's footer asks the same
         // blank row above them (`modal_active`, `surface_frame.zig:392-395`,
         // `:686@481104fd`). And the row the readiness receipt names for the
         // last choice is the row the band really paints it on.
         let mut shell = shell(40, 120);
-        let landed = forked_before_the_first_prompt(&mut shell);
+        let landed = ends_on_a_line(&mut shell);
         shell.apply(UiEvent::Approval(question(asked())));
         assert!(matches!(shell.slot(), Some(Slot::Question(_))));
         assert_eq!(shell.geometry.input_rows(), 0, "the composer kept its row");
@@ -61265,7 +61675,7 @@ mod tests {
         assert_eq!(
             usize::from(shell.geometry.band_top()),
             landed + 1,
-            "the blank row is not under the plain line"
+            "the blank row is not under the line"
         );
         let painted = rows
             .iter()
@@ -61289,8 +61699,8 @@ mod tests {
     ) {
         // Review FK-GAPb (gpt6, nice-to-have 2): the pin above is one roomy
         // screen at gap 1. Every height from the shortest band up to a roomy
-        // one, under a document that ends blank (no gap) and under a fork's
-        // plain line (the gap, while the screen has a row for it): wherever
+        // one, under a document that ends blank (no gap) and under a line of
+        // text (the gap, while the screen has a row for it): wherever
         // the question is inline, the receipt names the row its last choice
         // is painted on, and a delivered frame makes it ready.
         let mut inline = [0usize; 2];
@@ -61299,7 +61709,7 @@ mod tests {
             for forked in [false, true] {
                 let mut case = shell(rows, 80);
                 if forked {
-                    let _ = forked_before_the_first_prompt(&mut case);
+                    let _ = ends_on_a_line(&mut case);
                 }
                 case.apply(UiEvent::Approval(question(asked())));
                 if case.panel.is_none() {
@@ -61350,11 +61760,11 @@ mod tests {
             "no height below the boundary was tried"
         );
         let mut short = shell(tight, 80);
-        let _ = forked_before_the_first_prompt(&mut short);
+        let _ = ends_on_a_line(&mut short);
         short.apply(UiEvent::Approval(question(asked())));
         assert_eq!(short.geometry.gap, 1, "{tight}x80 dropped the blank row");
         let mut shorter = shell(tight - 1, 80);
-        let _ = forked_before_the_first_prompt(&mut shorter);
+        let _ = ends_on_a_line(&mut shorter);
         shorter.apply(UiEvent::Approval(question(asked())));
         assert!(
             shorter.panel.is_none(),
@@ -61364,12 +61774,9 @@ mod tests {
     }
 
     #[test]
-    fn a_rule_confirmation_over_a_forks_plain_line_keeps_the_blank_row() {
+    fn a_rule_confirmation_over_a_last_line_keeps_the_blank_row() {
         let (_home, _workspace, _rules, mut shell) = remembering_shell();
-        let landed = forked_before_the_first_prompt(&mut shell);
-        // The runtime has made the fork: the two pieces of work it took, the
-        // `/fork`'s question and the switch.
-        let _ = shell.work.title_desk().worked_through(2);
+        let landed = ends_on_a_line(&mut shell);
         shell.route_bytes(
             b"/permissions remember allow write_file {\"path\":\"a.txt\",\"content\":\"x\"}\r",
         );
@@ -61396,8 +61803,8 @@ mod tests {
         // `Unable to fork the session.` (`app_input_runtime.zig:1670-1678@481104fd`).
         let mut shell = shell(40, 120);
         forked_menu(&mut shell, three_points());
-        shell.route_bytes(b"\r");
-        assert_eq!(shell.picks_up(), TurnWork::Fork { before_turn: 3 });
+        shell.route_bytes(b"\x1b[A\r");
+        assert_eq!(shell.picks_up(), TurnWork::Fork(ForkAt::Before(3)));
         shell.work.give_back();
         shell.apply(UiEvent::ForkFailed);
         assert_eq!(
@@ -61460,7 +61867,7 @@ mod tests {
         assert!(
             !document
                 .iter()
-                .any(|row| row.starts_with("original session")),
+                .any(|row| row.starts_with("Resume the original")),
             "{document:?}"
         );
         assert!(!shell.editor.text().contains(['\u{1b}', '\u{7}', '\u{9b}']));
@@ -63067,7 +63474,7 @@ mod tests {
             .position(|row| row == "\u{2503} stream something")
             .expect("the prompt is recorded");
         assert_eq!(
-            full[card + 1..card + 4],
+            full[card + 2..card + 5],
             [
                 "",
                 "\u{25aa} Cancelled \u{b7} What can xfx do differently?",
@@ -63158,8 +63565,8 @@ mod tests {
     // Train 6 joins: CTRLO-WIDER's names through T-U4's Ctrl-O caches
     // -----------------------------------------------------------------------
 
-    /// Ctrl-O's screen with every entry's time taken out (`yyyy-mm-dd
-    /// hh:mm:ss.mmm`, the one thing two sessions given the same events write
+    /// Ctrl-O's screen with every entry's time taken out
+    /// (`hh:mm:ss`, the one thing two sessions given the same events write
     /// differently); the rows' colours are kept.
     fn timeless(rows: &[String]) -> Vec<String> {
         rows.iter()
@@ -63167,18 +63574,15 @@ mod tests {
                 let mut out = String::new();
                 let mut rest = row.as_str();
                 while !rest.is_empty() {
-                    let stamp = rest.len() >= 23
-                        && rest.is_char_boundary(23)
-                        && rest[..23].char_indices().all(|(at, c)| match at {
-                            4 | 7 => c == '-',
-                            10 => c == ' ',
-                            13 | 16 => c == ':',
-                            19 => c == '.',
+                    let stamp = rest.len() >= 8
+                        && rest.is_char_boundary(8)
+                        && rest[..8].char_indices().all(|(at, c)| match at {
+                            2 | 5 => c == ':',
                             _ => c.is_ascii_digit(),
                         });
                     if stamp {
                         out.push_str("<time>");
-                        rest = &rest[23..];
+                        rest = &rest[8..];
                     } else {
                         let c = rest.chars().next().expect("a character");
                         out.push(c);
@@ -63274,7 +63678,7 @@ mod tests {
             "{plain:#?}"
         );
         assert!(
-            plain.contains(&format!("\u{2502}  path: {WIDER_PATH_NAMED}")),
+            plain.contains(&format!("    path: {WIDER_PATH_NAMED}")),
             "the argument row, named: {plain:#?}"
         );
         assert!(
@@ -63579,7 +63983,7 @@ mod tests {
     /// compared with byte for byte.
     fn shown_and_whole_raw(shell: &Fixture) -> (Vec<String>, Vec<String>) {
         let mut shown = shell.screen_rows();
-        shown.truncate(36);
+        shown.truncate(38);
         let whole = shell.full.all_rows(shell.geometry.cols, shell.palette);
         (shown, whole)
     }
@@ -63610,10 +64014,8 @@ mod tests {
         let (sentence, report) = a_trace(&mut live, &tool, dirs[0].path());
         let token = "x".repeat(130);
         assert!(
-            report
-                .lines()
-                .any(|line| line.trim_start().starts_with("\u{2502}  ") && line.contains(&token)),
-            "the argument row at the report's width: {report}"
+            report.lines().filter(|line| line.contains(&token)).count() == 2,
+            "on the call's line and on the argument's row, at the report's width: {report}"
         );
         traced.push(sentence);
         live.route_bytes(b"\x0f");
@@ -63633,16 +64035,16 @@ mod tests {
         );
         let whole: Vec<String> = opened.1.iter().map(|row| colourless(row)).collect();
         for row in [
-            "\u{2502}  cwd: sub dir \\u{2e3a} \u{65e5}\u{672c}",
-            "\u{2502}  note: first",
-            "\u{2502}  ",
+            "    cwd: sub dir \\u{2e3a} \u{65e5}\u{672c}",
+            "    note: first",
+            "    ",
         ] {
             assert!(whole.contains(&row.to_string()), "{row:?}: {whole:#?}");
         }
         assert!(
             whole
                 .iter()
-                .any(|row| row.starts_with("\u{2502}  pattern: src/**/alpha")),
+                .any(|row| row.starts_with("    pattern: src/**/alpha")),
             "{whole:#?}"
         );
         assert!(
@@ -63705,7 +64107,7 @@ mod tests {
             joined
                 .1
                 .iter()
-                .any(|row| colourless(row) == "\u{2502}  note: joined late"),
+                .any(|row| colourless(row) == "    note: joined late"),
             "{:#?}",
             joined.1
         );
@@ -63778,13 +64180,11 @@ mod tests {
         let rows: Vec<String> = replaced.1.iter().map(|row| colourless(row)).collect();
         assert!(
             rows.iter()
-                .any(|row| row.starts_with("\u{2502}  pattern: lib/**/\\u{2e3a}")),
+                .any(|row| row.starts_with("    pattern: lib/**/\\u{2e3a}")),
             "{rows:#?}"
         );
         assert!(
-            !rows
-                .iter()
-                .any(|row| row.starts_with("\u{2502}  pattern: src/")),
+            !rows.iter().any(|row| row.starts_with("    pattern: src/")),
             "{rows:#?}"
         );
     }

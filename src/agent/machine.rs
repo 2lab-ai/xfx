@@ -60,6 +60,7 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
+use super::call::Asked;
 use super::instructions::Context;
 use super::steering::Steering;
 use super::tokens::{self, Progress, Streamed};
@@ -72,8 +73,9 @@ use crate::goal::Status;
 use crate::output::{Answers, Event, EventSink, Resend};
 use crate::session::store::left;
 use crate::session::{
-    CancellationOrigin, CountedRequest, LineCounts, RecordedChange, RecordedToolCall, SessionEvent,
-    SteerSource, TerminalReason, ToolEnding, TurnConclusion,
+    CallEnd, CancellationOrigin, CountedRequest, LineCounts, ModelCall, RecordedChange,
+    RecordedToolCall, Resent, SessionEvent, SteerSource, TerminalReason, ToolEnding,
+    TurnConclusion,
 };
 use crate::tools::question::ASK_USER_QUESTION;
 use crate::tools::{Outcome, Registry};
@@ -259,6 +261,14 @@ pub(crate) fn may_have_billed(err: &ProviderError) -> bool {
 fn target_path(value: Option<&serde_json::Value>) -> Option<PathBuf> {
     let raw = value?.as_str()?.trim();
     (!raw.is_empty()).then(|| PathBuf::from(raw))
+}
+
+/// Hands a request that has settled to the journal; there is none for one that
+/// never left.
+fn told(journal: &mut dyn TurnJournal, call: Option<ModelCall>) {
+    if let Some(call) = call {
+        journal.called(&call);
+    }
 }
 
 /// The request in hand, as often as it has failed.
@@ -482,6 +492,9 @@ pub struct TurnMachine {
     /// The last of those the provider counted, for the log to keep
     /// ([`SessionEvent::UsageRecorded`]'s `counted`).
     counted: Option<CountedRequest>,
+    /// The notes requests the journal has not been told of
+    /// ([`Self::tell_notes`]).
+    notes: Vec<ModelCall>,
     /// The sentence a stopped compaction stopped the turn with
     /// ([`StepCompactor::stopped`]).
     compaction_stop: Option<String>,
@@ -749,6 +762,7 @@ impl TurnMachine {
             exchange_ends: Vec::new(),
             measured: None,
             counted: None,
+            notes: Vec::new(),
             compaction_stop: None,
             compacted_in_turn: false,
             output: Answers::default(),
@@ -952,6 +966,7 @@ impl TurnMachine {
                 Ok(None) => start = Start::Checked,
                 Err(TurnError::Cancelled) => stopped = Some(TurnError::Cancelled),
                 Err(err) => {
+                    self.tell_notes(journal);
                     events
                         .emit(&Event::Error {
                             message: err.to_string(),
@@ -980,6 +995,7 @@ impl TurnMachine {
                 self.user = user_message(&self.request, Some(&saved));
             }
         }
+        self.tell_notes(journal);
 
         let result = match stopped {
             Some(err) => Err(err),
@@ -1039,6 +1055,7 @@ impl TurnMachine {
                 output_tokens,
                 turn_output_tokens: Some(self.written),
                 counted: self.counted.take(),
+                call: None,
             });
         }
 
@@ -1150,10 +1167,11 @@ impl TurnMachine {
 
             if self.compactor.is_some() && !std::mem::take(&mut checked) {
                 let pending = overflow == Overflow::Pending;
-                match self
+                let compacted = self
                     .compact_before_step(provider, journal, pending, rebuilt)
-                    .await?
-                {
+                    .await;
+                self.tell_notes(journal);
+                match compacted? {
                     Some(compaction) => {
                         self.compacted(compaction);
                         progress.compacted();
@@ -1239,6 +1257,8 @@ impl TurnMachine {
                         && is_context_overflow(&err) =>
                 {
                     overflow = Overflow::Pending;
+                    // What goes next is another request, on its first try.
+                    self.resends = Resends::default();
                     rebuilt = false;
                     continue;
                 }
@@ -1926,6 +1946,7 @@ impl TurnMachine {
             })
             .await;
         self.spent |= compactor.spent();
+        self.notes.extend(compactor.calls());
         if matches!(answer, Err(TurnError::Cancelled)) {
             self.compaction_stop = compactor.stopped();
         }
@@ -1933,6 +1954,14 @@ impl TurnMachine {
         // it, and then it is measured again before it goes.
         self.measured = matches!(answer, Ok(None)).then_some(measured.request);
         answer
+    }
+
+    /// Hands the journal the notes requests made since it was last told: after
+    /// the message that opens the turn they are part of.
+    fn tell_notes(&mut self, journal: &mut dyn TurnJournal) {
+        for call in self.notes.drain(..) {
+            journal.called(&call);
+        }
     }
 
     /// Whether anything is left that a compaction could take: before one in
@@ -1987,6 +2016,7 @@ impl TurnMachine {
             }
             self.resends.sent += 1;
             let request = self.completion_request();
+            let sent = Asked::now();
 
             let mut deltas = StepDeltas {
                 events: &mut *events,
@@ -2031,6 +2061,13 @@ impl TurnMachine {
             if answering {
                 self.partial = text;
             }
+            let mut call = sent.settled(&request.model, outcome.as_ref());
+            if let Some(call) = &mut call {
+                call.showed_text = answering;
+                if let CallEnd::Answered { on_try, .. } = &mut call.end {
+                    *on_try = (self.resends.sent > 1).then_some(self.resends.sent);
+                }
+            }
             let Some(outcome) = outcome else {
                 let sink_failure = sink_failure.or(flushed.err());
                 // Cut short, it is settled as a stopped attempt is: at the
@@ -2040,6 +2077,7 @@ impl TurnMachine {
                     .written
                     .saturating_add(tokens::settled_output(None, &streamed));
                 events.output_tokens(Progress::Settled(self.written));
+                told(journal, call);
                 if let Some(err) = sink_failure {
                     return Err(TurnError::Sink(err));
                 }
@@ -2075,11 +2113,13 @@ impl TurnMachine {
             // provider made of it, so a closed stdout is never read as a
             // protocol failure.
             if let Some(err) = sink_failure {
+                told(journal, call);
                 return Err(TurnError::Sink(err));
             }
 
             let err = match outcome {
                 Ok(completion) => {
+                    told(journal, call);
                     self.partial.clear();
                     self.resends = Resends::default();
                     return Ok(Stepped::Completed(Box::new(completion)));
@@ -2091,25 +2131,49 @@ impl TurnMachine {
             // `session_usage.zig:43-53`). One the endpoint refused, or that
             // never left, was not.
             self.spent |= may_have_billed(&err);
-            if err.trouble().is_none() {
-                return Err(TurnError::from(err));
-            }
-            if self.request.cancel.is_cancelled() {
-                return Err(TurnError::Cancelled);
-            }
-            let delay = self.resends.failed(&err);
-            if self.resends.past(self.request.resend_for, delay) {
-                return Err(TurnError::from(err));
-            }
+            let (err, delay) = match self.goes_again(err) {
+                Ok(again) => again,
+                Err(ended) => {
+                    told(journal, call);
+                    return Err(ended);
+                }
+            };
             // Said before the wait, to whoever is showing the turn.
-            events.resending(&Resend {
+            let resend = Resend {
                 error: &err,
                 attempt: self.resends.sent + 1,
                 delay,
                 refused: self.wants_model().then_some(&self.request.model),
-            });
-            self.wait_to_resend(delay, events, journal).await?;
+            };
+            events.resending(&resend);
+            let next = Resent {
+                on_try: resend.attempt,
+                cause: resend.cause(),
+            };
+            let waited = self.wait_to_resend(delay, events, journal).await;
+            // Kept only now: a wait the person ended sent nothing again.
+            if let Some(CallEnd::Failed { resent, .. }) = call.as_mut().map(|call| &mut call.end) {
+                *resent = waited.is_ok().then_some(next);
+            }
+            told(journal, call);
+            waited?;
         }
+    }
+
+    /// The failure `err` and how long to wait before its request goes again,
+    /// or what the turn ends with when it does not.
+    fn goes_again(&mut self, err: ProviderError) -> Result<(ProviderError, Duration), TurnError> {
+        if err.trouble().is_none() {
+            return Err(TurnError::from(err));
+        }
+        if self.request.cancel.is_cancelled() {
+            return Err(TurnError::Cancelled);
+        }
+        let delay = self.resends.failed(&err);
+        if self.resends.past(self.request.resend_for, delay) {
+            return Err(TurnError::from(err));
+        }
+        Ok((err, delay))
     }
 
     /// Whether this model is not going to answer: it never has in this session,
@@ -2522,6 +2586,7 @@ mod tests {
             wire: crate::provider::Wire::VercelGateway,
             billing: None,
             service_tier: None,
+            served: None,
         })
     }
 
@@ -2600,6 +2665,16 @@ mod tests {
 
         fn spent(&mut self) -> bool {
             self.asked.borrow().len() == 1
+        }
+
+        fn calls(&mut self) -> Vec<ModelCall> {
+            let compacted = self.compact_on.contains(&(self.asked.borrow().len() - 1));
+            let call = ModelCall {
+                model: "notes".to_string(),
+                notes: true,
+                ..ModelCall::default()
+            };
+            compacted.then_some(call).into_iter().collect()
         }
     }
 
@@ -2687,6 +2762,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_compactions_notes_request_is_one_of_the_turns_and_starts_the_next_ones_tries_again()
+    {
+        // Compacted before the turn is in the log, and for a request that was
+        // refused as too large.
+        for (compact_on, answers) in [
+            (0, vec![answer("done")]),
+            (1, vec![too_large(), answer("done")]),
+        ] {
+            let (_dir, tools) = tools();
+            let mut turn = machine(tools).with_compactor(Box::new(Compacting {
+                asked: std::rc::Rc::default(),
+                compact_on: vec![compact_on],
+            }));
+            let refused = answers.len() - 1;
+            let mut kept = Kept::default();
+            turn.run_journaled(&Script::new(answers), &mut Quiet, &mut kept)
+                .await
+                .expect("answered");
+            let made: Vec<(&str, bool)> = kept
+                .1
+                .iter()
+                .map(|call| (call.model.as_str(), call.notes))
+                .collect();
+            let expected = [("m", false), ("notes", true), ("m", false)];
+            assert_eq!(made, expected[1 - refused..], "{:?}", kept.1);
+            if refused == 1 {
+                assert!(
+                    matches!(&kept.1[0].end, CallEnd::Failed { failure, resent: None, .. }
+                        if failure == "invalid_request"),
+                    "{:?}",
+                    kept.1
+                );
+            }
+            // Another request, on its first try.
+            assert!(
+                matches!(
+                    kept.1.last().map(|call| &call.end),
+                    Some(CallEnd::Answered { on_try: None, .. })
+                ),
+                "{:?}",
+                kept.1
+            );
+            // The turn was open before the journal heard of the first.
+            assert!(matches!(kept.0[0], SessionEvent::UserMessage { .. }));
+        }
+    }
+
+    #[tokio::test]
     async fn a_refusal_nothing_can_be_compacted_for_ends_in_upstream_s_error_and_a_second_is_not_recovered(
     ) {
         let (_one, context) = tools();
@@ -2733,7 +2856,7 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct Kept(Vec<SessionEvent>);
+    struct Kept(Vec<SessionEvent>, Vec<ModelCall>);
 
     impl TurnJournal for Kept {
         fn record(&mut self, event: SessionEvent) {
@@ -2743,6 +2866,10 @@ mod tests {
         fn change_made(&mut self, _call_id: &str, _change: &crate::permission::ApprovalDiff) {}
 
         fn presented(&mut self, _call_id: &str, _tool: &str, _text: &str) {}
+
+        fn called(&mut self, call: &ModelCall) {
+            self.1.push(call.clone());
+        }
 
         fn attach_images(&mut self, _images: &[crate::image::Image]) -> Option<std::path::PathBuf> {
             None
@@ -2790,6 +2917,7 @@ mod tests {
                 output_tokens: None,
                 turn_output_tokens: Some(0),
                 counted: None,
+                call: None,
             }]
         );
 
@@ -3266,6 +3394,10 @@ mod tests {
         fn change_made(&mut self, _call_id: &str, _change: &crate::permission::ApprovalDiff) {}
 
         fn presented(&mut self, _call_id: &str, _tool: &str, _text: &str) {}
+
+        fn called(&mut self, call: &ModelCall) {
+            self.recorder.called(call);
+        }
 
         fn attach_images(&mut self, _images: &[crate::image::Image]) -> Option<std::path::PathBuf> {
             None
@@ -4437,6 +4569,88 @@ mod tests {
             turn.took >= Duration::from_secs(5) && turn.took <= Duration::from_millis(5_050),
             "the stop took {:?}",
             turn.took
+        );
+    }
+
+    /// Every request `log`'s last turn made: how many of its steps were there
+    /// before it, whether it showed text, and how it ended.
+    fn calls(log: &Log) -> Vec<(usize, bool, String)> {
+        let turn = log.recorder.state().turns.last().expect("a turn");
+        let said = |end: &CallEnd| match end {
+            CallEnd::Answered { finish, on_try } => format!("{finish} on {on_try:?}"),
+            CallEnd::Failed {
+                failure, resent, ..
+            } => {
+                let next = resent.as_ref().map(|next| (next.on_try, &*next.cause));
+                format!("{failure}, then {next:?}")
+            }
+            end => format!("{end:?}"),
+        };
+        turn.seqs
+            .calls
+            .iter()
+            .map(|(steps, call)| (*steps, call.showed_text, said(&call.end)))
+            .collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_log_keeps_every_request_of_a_turn_and_which_send_of_it_worked() {
+        let mut log = left_at(Status::Complete);
+        let turn = waiting_turn(
+            &mut log,
+            None,
+            vec![
+                Try {
+                    shows: "half ",
+                    ..fails(ProviderError::Protocol(
+                        crate::gateway::sse::SseError::MissingFinish,
+                    ))
+                },
+                fails(refusal(None)),
+                answers("whole"),
+            ],
+        )
+        .await;
+        assert!(turn.result.is_ok());
+        assert_eq!(
+            calls(&log),
+            [
+                (
+                    0,
+                    true,
+                    "interrupted, then Some((2, \"Connection lost\"))".to_string()
+                ),
+                (
+                    0,
+                    false,
+                    "unavailable, then Some((3, \"Gateway error\"))".to_string()
+                ),
+                (0, true, "stop on Some(3)".to_string()),
+            ]
+        );
+        // They are nothing the model is told, and no step of the turn.
+        assert_eq!(
+            log.recorder.state().turns.last().map(|t| t.steps.len()),
+            Some(1)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failure_whose_wait_was_stopped_says_that_nothing_went_again() {
+        let mut log = left_at(Status::Complete);
+        waiting_turn(
+            &mut log,
+            None,
+            vec![Try {
+                after: Duration::from_millis(100),
+                stops: true,
+                ..fails(refusal(None))
+            }],
+        )
+        .await;
+        assert_eq!(
+            calls(&log),
+            [(0, false, "unavailable, then None".to_string())]
         );
     }
 

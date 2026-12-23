@@ -260,6 +260,86 @@ pub struct CountedRequest {
     pub images: Option<String>,
 }
 
+/// One request to a model, once it settled: what the full transcript's line for
+/// it says (`ModelCallRecord`, `src/core/shared/types.zig`, `vercel-labs/fx`
+/// v0.0.21).
+///
+/// Never sent to a model. Every word in it but the numbers is a provider's or
+/// a settings file's, so whoever shows it makes it safe to show.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelCall {
+    /// When it settled, in Unix milliseconds.
+    pub at_ms: i64,
+    pub elapsed_ms: u64,
+    /// The label of the provider it went to. Not written: the log says which
+    /// one the session was on when the call was made, and a reader puts it
+    /// back from there.
+    #[serde(skip)]
+    pub provider: String,
+    /// The model the request named.
+    pub model: String,
+    /// Whether it asked for a compaction's notes rather than for the turn's
+    /// next step.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub notes: bool,
+    /// Whose servers the Gateway says answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub served_by: Option<String>,
+    /// The Gateway's id for the answer, when it sent one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    /// Whether any text of it was shown, which its line then stands under.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub showed_text: bool,
+    pub end: CallEnd,
+}
+
+/// How a [`ModelCall`] ended.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CallEnd {
+    Answered {
+        /// The provider's reason for stopping, as it is named elsewhere in
+        /// the log.
+        finish: String,
+        /// Which send of the request it was, when an earlier one had failed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on_try: Option<u32>,
+    },
+    Failed {
+        /// What kind of failure, as upstream names it: `rate_limited`.
+        failure: String,
+        /// The provider's own words, on one line.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+        /// How long the server asked to wait.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry_after_s: Option<u64>,
+        /// The send that came after it, when xfx made one on its own.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resent: Option<Resent>,
+    },
+    /// Cut off by the person watching: a stop, or a steer.
+    #[default]
+    Stopped,
+    /// A kind this build does not know.
+    #[serde(other)]
+    Other,
+}
+
+/// The send that followed a failed call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Resent {
+    /// Counted from 1, the first send.
+    pub on_try: u32,
+    /// What the row that waited for it called the failure: `Gateway error`.
+    pub cause: String,
+}
+
 /// Where a fork came from ([`SessionEvent::SessionStarted`]'s `forked_from`):
 /// upstream's `ForkOrigin { id, seq }` (`vercel-labs/fx@481104fd
 /// src/core/session_manager/schema.zig:113`).
@@ -565,6 +645,13 @@ pub enum SessionEvent {
         /// has replaced what was measured.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         counted: Option<CountedRequest>,
+        /// One request the turn made. **A frame of its own, written when the
+        /// request settled**, with no totals beside it: an older build reads
+        /// past the field and finds a frame that says nothing, where a new
+        /// kind of event would make it refuse the log. So a turn a crash cut
+        /// off keeps the calls it had made.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        call: Option<Box<ModelCall>>,
     },
     /// The turn ended. Exactly one per opened turn.
     TurnConcluded { outcome: TurnConclusion },
@@ -1279,6 +1366,7 @@ mod tests {
                 output_tokens: Some(1),
                 turn_output_tokens: None,
                 counted: None,
+                call: None,
             },
             SessionEvent::TurnConcluded {
                 outcome: TurnConclusion::Interrupted {
@@ -1419,6 +1507,85 @@ mod tests {
     }
 
     #[test]
+    fn a_calls_frame_says_nothing_to_a_build_without_the_field_and_is_absent_from_an_older_log() {
+        let said = |call| {
+            envelope(
+                4,
+                SessionEvent::UsageRecorded {
+                    input_tokens: None,
+                    output_tokens: None,
+                    turn_output_tokens: None,
+                    counted: None,
+                    call,
+                },
+            )
+            .encode()
+            .expect("encodes")
+        };
+        // The bytes a frame with no call always had.
+        let without = said(None);
+        assert!(
+            without.contains(
+                r#""event":{"kind":"usage_recorded","input_tokens":null,"output_tokens":null}}"#
+            ),
+            "{without}"
+        );
+        let call = ModelCall {
+            at_ms: 1_700_000_000_000,
+            elapsed_ms: 812,
+            provider: "gateway".to_string(),
+            model: "a/m".to_string(),
+            input_tokens: Some(1_200),
+            end: CallEnd::Failed {
+                failure: "rate_limited".to_string(),
+                detail: None,
+                retry_after_s: Some(12),
+                resent: Some(Resent {
+                    on_try: 2,
+                    cause: "Rate limited".to_string(),
+                }),
+            },
+            ..ModelCall::default()
+        };
+        let with = said(Some(Box::new(call.clone())));
+        assert!(
+            with.contains(
+                r#""call":{"at_ms":1700000000000,"elapsed_ms":812,"model":"a/m","input_tokens":1200,"end":{"kind":"failed","failure":"rate_limited","retry_after_s":12,"resent":{"on_try":2,"cause":"Rate limited"}}}"#
+            ),
+            "{with}"
+        );
+        let SessionEvent::UsageRecorded {
+            call: Some(read), ..
+        } = EventEnvelope::decode(with.trim_end())
+            .expect("decodes")
+            .event
+        else {
+            panic!("the call was lost: {with}");
+        };
+        // The provider is the session's to say (`crate::session::store`).
+        assert_eq!(
+            *read,
+            ModelCall {
+                provider: String::new(),
+                ..call
+            }
+        );
+        // An older build has no slot for the field, which is what this build
+        // makes of one it does not know: a frame with no totals at all.
+        let unknown = with.replace(r#""call":"#, r#""of_a_later_build":"#);
+        assert_eq!(
+            EventEnvelope::decode(unknown.trim_end()).expect("decodes"),
+            EventEnvelope::decode(without.trim_end()).expect("decodes")
+        );
+        // And an ending a later build may add is read past, not refused.
+        let ending = with.replace(r#""kind":"failed""#, r#""kind":"queued""#);
+        assert!(matches!(
+            EventEnvelope::decode(ending.trim_end()).expect("decodes").event,
+            SessionEvent::UsageRecorded { call: Some(call), .. } if call.end == CallEnd::Other
+        ));
+    }
+
+    #[test]
     fn a_rename_frame_with_a_field_this_build_does_not_know_still_opens() {
         // What a binary from before `source` meets in a log this one wrote: a
         // field it has no slot for, in a variant it knows. It is skipped, so
@@ -1457,6 +1624,7 @@ mod tests {
                 output_tokens: Some(7),
                 turn_output_tokens: None,
                 counted: None,
+                call: None,
             }
         );
         assert_eq!(frame.encode().expect("encodes").trim_end(), line);
@@ -1471,6 +1639,7 @@ mod tests {
                 output_tokens: Some(40),
                 turn_output_tokens: Some(80),
                 counted: None,
+                call: None,
             },
         );
         let encoded = frame.encode().expect("encodes");
@@ -1498,6 +1667,7 @@ mod tests {
                 output_tokens: Some(3100),
                 turn_output_tokens: None,
                 counted: None,
+                call: None,
             }
         );
         assert!(
@@ -1529,6 +1699,7 @@ mod tests {
                     output_tokens: None,
                     turn_output_tokens: None,
                     counted: None,
+                    call: None,
                 },
                 "{line}"
             );

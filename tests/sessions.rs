@@ -224,6 +224,7 @@ fn evidence_events() -> Vec<SessionEvent> {
             output_tokens: Some(7),
             turn_output_tokens: None,
             counted: None,
+            call: None,
         },
         SessionEvent::PermissionGrantRecorded {
             tool: "edit_file".to_string(),
@@ -1767,7 +1768,8 @@ fn a_saved_turn_records_its_tokens_and_no_usage_ledger() {
     // (`vercel-labs/fx@c1db9191 src/gateway/client.zig:3313-3395`). Since
     // `/usage` reads the provider's reports, xfx keeps no ledger of its own,
     // as fx v0.0.16 keeps none (`a41fc2d4`): the turn's frame holds the
-    // answering step's two totals and its summary row's output, and nothing
+    // answering step's two totals and its summary row's output, the request's
+    // own what Ctrl-O says of it, and nothing
     // about what each request cost -- and no `usage.json` is made.
     let body = sse_body(&[
         json!({ "type": "response-metadata", "modelId": "fake/model-a",
@@ -1798,19 +1800,39 @@ fn a_saved_turn_records_its_tokens_and_no_usage_ledger() {
     let ids = sandbox.saved_ids();
     let log = fs::read_to_string(sandbox.sessions_dir().join(&ids[0]).join(EVENTS_FILE))
         .expect("read log");
-    let frame: Value = log
+    let mut frames: Vec<Value> = log
         .lines()
         .map(|line| serde_json::from_str::<Value>(line).expect("a frame"))
-        .find(|frame| frame["event"]["kind"] == "usage_recorded")
-        .expect("the turn recorded its usage");
+        .map(|mut frame| frame["event"].take())
+        .filter(|event| event["kind"] == "usage_recorded")
+        .collect();
+    // When it was made and how long it took are the run's.
+    let call = frames[0]["call"].as_object_mut().expect("the request");
+    assert!(call.remove("at_ms").is_some_and(|at| at.is_i64()));
+    assert!(call.remove("elapsed_ms").is_some_and(|took| took.is_u64()));
     assert_eq!(
-        frame["event"],
-        json!({
-            "kind": "usage_recorded",
-            "input_tokens": 12000,
-            "output_tokens": 800,
-            "turn_output_tokens": 800
-        })
+        frames,
+        [
+            json!({
+                "kind": "usage_recorded",
+                "input_tokens": null,
+                "output_tokens": null,
+                "call": {
+                    "model": "zai/glm-5.2",
+                    "generation_id": "gen_01JABCDEFGHJKMNPQRSTVWXYZ0",
+                    "input_tokens": 12000,
+                    "output_tokens": 800,
+                    "showed_text": true,
+                    "end": { "kind": "answered", "finish": "stop" }
+                }
+            }),
+            json!({
+                "kind": "usage_recorded",
+                "input_tokens": 12000,
+                "output_tokens": 800,
+                "turn_output_tokens": 800
+            })
+        ]
     );
     assert!(
         !sandbox.profile_dir().join("usage.json").exists(),
@@ -1864,7 +1886,8 @@ fn a_prompt_the_provider_never_answered_is_not_told_to_the_model_after_a_resume(
     let log = sandbox.sessions_dir().join(id).join("events.jsonl");
     let log = fs::read_to_string(log).expect("the session log");
     assert_eq!(log.matches("\"user_message\"").count(), 2, "{log}");
-    assert_eq!(log.matches("not now").count(), 1, "{log}");
+    // By its request's own frame and by the turn's end.
+    assert_eq!(log.matches("not now").count(), 2, "{log}");
 }
 
 #[test]

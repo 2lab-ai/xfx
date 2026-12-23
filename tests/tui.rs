@@ -9083,9 +9083,8 @@ fn a_change_too_big_for_the_band_is_reviewed_on_a_screen_of_its_own_and_the_band
     drop(gateway);
 }
 
-/// The full transcript's footer (`src/tui/full_transcript.rs`, upstream's
-/// `paint_plan.zig:1003`).
-const FULL_FOOTER: &str = "full detail \u{b7} ctrl+o close";
+/// The full transcript's keys (`src/tui/full_transcript.rs`).
+const FULL_FOOTER: &str = "esc close \u{b7} pgup/pgdn scroll";
 
 #[test]
 fn a_request_that_fails_goes_again_until_it_is_answered_and_the_screen_says_so() {
@@ -9151,35 +9150,52 @@ fn a_request_that_fails_goes_again_until_it_is_answered_and_the_screen_says_so()
     assert!(!asked[2].json().to_string().contains("and this"));
     assert!(asked[3].json().to_string().contains("and this"));
 
-    // What the provider said is on the full transcript.
+    // Each request is on the full transcript: the ones that failed, and under
+    // its text the one that got through, on which try. The half that was taken
+    // back is not there either.
     session.type_bytes(&[0x0f]);
-    let text = session.wait_until("the failure on the full transcript", |text| {
+    let text = session.wait_until("the calls on the full transcript", |text| {
         last_hidden_frame(text)
-            .is_some_and(|frame| frame.contains(FULL_FOOTER) && frame.contains("HALL-FULL"))
+            .is_some_and(|frame| frame.contains(FULL_FOOTER) && frame.contains("MARKER-JOINED"))
     });
-    let frame = without_colour(last_hidden_frame(&text).expect("a complete frame"));
-    assert!(
-        frame.contains("! recovery: Gateway error \u{b7} retrying in 1s (try 2)"),
-        "{frame:?}"
-    );
-    // The answer's two halves are apart there too, as on the screen.
     let shown = Screen::of(SIZE.0, SIZE.1, &text);
-    let half = shown.find("MARKER-HALF").expect("the half");
-    let rows = |from: usize, count: usize| -> Vec<String> {
-        (from..from + count)
-            .map(|row| shown.row_text(row))
-            .collect()
+    let rows: Vec<String> = (1..=SIZE.0).map(|row| shown.row_text(row)).collect();
+    // What stands after the time, which is the first of a line's parts.
+    let said = |row: &str| -> String {
+        let row = row.trim_start();
+        row.split_once(" \u{b7} ")
+            .map_or(row, |(_, said)| said)
+            .to_string()
     };
+    let at = |text: &str| {
+        rows.iter()
+            .position(|row| row.trim() == text)
+            .unwrap_or_else(|| panic!("no {text:?} in {rows:#?}"))
+    };
+    let whole = at("MARKER-WHOLE");
     assert_eq!(
-        rows(half, 5),
-        [
-            "  MARKER-HALF",
-            "",
-            "  \u{21bb} Restarted the answer",
-            "",
-            "  MARKER-WHOLE"
-        ]
+        said(&rows[whole - 3]),
+        "Connection lost \u{b7} retrying (try 2)",
+        "{rows:#?}"
     );
+    assert!(
+        rows[whole + 1].ends_with(" \u{b7} recovered on try 2"),
+        "{rows:#?}"
+    );
+    let joined = at("MARKER-JOINED");
+    assert!(
+        rows[joined + 1].ends_with(" \u{b7} recovered on try 2"),
+        "{rows:#?}"
+    );
+    assert!(
+        rows[whole..joined]
+            .iter()
+            .any(|row| said(row) == "Gateway error \u{b7} retrying (try 2)"),
+        "{rows:#?}"
+    );
+    for gone in ["MARKER-HALF", "Restarted the answer"] {
+        assert!(!rows.iter().any(|row| row.contains(gone)), "{rows:#?}");
+    }
     // Closed before the next keys, so they reach the composer as keys rather
     // than an Escape that prefixes them.
     session.type_bytes(&[0x0f]);
@@ -9310,11 +9326,8 @@ fn ctrl_o_shows_what_a_tool_read_on_the_other_plane_and_gives_the_band_back_with
         Reply::Sse(content_only(&["the read is done"])),
     ]);
     pty.resize(24, 80);
-    // The header reads the local zone (v0.0.16's c9bc4876): UTC, whatever
-    // this machine's is.
-    let mut command = tui_with(&sandbox, &gateway);
-    command.env("TZ", "UTC");
-    let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
+    let mut session =
+        Session::spawn_without_taking_the_terminal(&pty, tui_with(&sandbox, &gateway));
     session.wait_for(READY);
     session.type_bytes(b"read the notes\r");
     session.wait_for_answer("the read is done");
@@ -9336,10 +9349,6 @@ fn ctrl_o_shows_what_a_tool_read_on_the_other_plane_and_gives_the_band_back_with
     assert!(
         frame.contains("Read notes.txt"),
         "the call's row: {frame:?}"
-    );
-    assert!(
-        frame.contains(" UTC \u{b7} Tool"),
-        "the call's header: {frame:?}"
     );
 
     // Escape closes it, and the band comes back with the draft in it.
@@ -9377,12 +9386,10 @@ fn zone_file(name: &[u8], offset_s: i32) -> Vec<u8> {
 }
 
 #[test]
-fn ctrl_o_reads_its_headers_in_the_local_zone_and_never_prints_a_zone_files_escapes() {
-    // v0.0.16 (c9bc4876): an entry's header is read in the zone `TZ` names,
-    // and its abbreviation is shown only when it is a plain token
-    // (`local_time.zig:102-124@481104fd`). `TZ` may name any file; this
-    // one's abbreviation is an OSC that would retitle the terminal. The
-    // header shows the offset instead, and the name's bytes nowhere.
+fn ctrl_o_reads_its_times_in_the_local_zone_and_never_prints_a_zone_files_escapes() {
+    // A time is read in the zone `TZ` names (`local_time.zig@v0.0.21`), and
+    // `TZ` may name any file: this one's abbreviation is an OSC that would
+    // retitle the terminal, and its bytes are nowhere on the page.
     use support::fake_gateway::{content_only, finish, sse_body, tool_call, Reply};
     let sandbox = Sandbox::new();
     let pty = Pty::open();
@@ -9413,11 +9420,25 @@ fn ctrl_o_reads_its_headers_in_the_local_zone_and_never_prints_a_zone_files_esca
         last_hidden_frame(text)
             .is_some_and(|frame| frame.contains(FULL_FOOTER) && frame.contains("Read notes.txt"))
     });
-    let frame = last_hidden_frame(&text).expect("the wait returns on a complete frame");
-    assert!(
-        frame.contains(" +0530 \u{b7} Tool"),
-        "the call's header: {frame:?}"
-    );
+    // Half past or half to: the minutes under the call are not UTC's.
+    let shown = Screen::of(24, 80, &text);
+    let row = shown.find("Read notes.txt").expect("the call") + 1;
+    let time = shown.row_text(row);
+    let minutes = |clock: &str| -> i64 {
+        let parts: Vec<i64> = clock
+            .trim()
+            .split(':')
+            .map(|part| part.parse().expect("a number"))
+            .collect();
+        parts[0] * 60 + parts[1]
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("a clock")
+        .as_secs();
+    let local = i64::try_from(now / 60).expect("minutes") + 5 * 60 + 30;
+    let ago = (local - minutes(&time)).rem_euclid(24 * 60);
+    assert!(ago < 5, "{ago} minutes from {time:?} at +05:30");
     assert!(
         !text.contains("XQZ"),
         "the zone's name reached the terminal: {text:?}"
@@ -12441,10 +12462,9 @@ fn a_prompt_typed_behind_a_provider_switch_is_titled_by_the_provider_switched_to
     // session and provider in force then (`collectPendingPromptCredential`,
     // `vercel-labs/fx@c1db9191 src/core/app/app_auth_runtime.zig:1840-1842`;
     // `finalizePendingSubmission` -> `snapshotPrompt`, `src/main.zig:1238-1266`,
-    // `:1479-1481`). Here: on llmux, which names no title model, the switch
-    // to the Gateway and a prompt typed before the switch is made. Red
-    // before: the prompt asked at the keystroke, of llmux -- nothing -- and
-    // the session the Gateway answered in kept its derived title.
+    // `:1479-1481`). Here: on llmux, the switch to the Gateway and a prompt
+    // typed before the switch is made. Red before: the prompt asked at the
+    // keystroke, of llmux.
     let gateway = FakeGateway::start(vec![support::fake_gateway::Reply::Sse(
         support::fake_gateway::content_only(&["MARKER-AFTER-THE-SWITCH"]),
     )])
@@ -12476,6 +12496,7 @@ fn a_prompt_typed_behind_a_provider_switch_is_titled_by_the_provider_switched_to
         asked[0].json()["prompt"][1]["content"][0]["text"],
         "fix the renderer after the switch"
     );
+    assert!(daemon.title_requests().is_empty(), "llmux was sent it too");
     session.type_bytes(&[0x04]);
     assert_eq!(session.wait_exit().code(), Some(0));
 }
@@ -14710,7 +14731,8 @@ fn compact_replaces_the_older_turn_in_every_later_request_and_a_resume_keeps_it(
     // The notes request writes no frame of its own: the local usage ledger
     // that kept its cost is retired (US-U5), as upstream's is (`a41fc2d4`).
     // The checkpoint follows the second turn's conclusion, and the log holds
-    // one `usage_recorded` per turn.
+    // one `usage_recorded` per turn, beside the one that each of its three
+    // requests has for Ctrl-O. The notes were no turn's, and have none.
     let frames = session_frames(&sandbox);
     let at = frames
         .iter()
@@ -14722,13 +14744,12 @@ fn compact_replaces_the_older_turn_in_every_later_request_and_a_resume_keeps_it(
         "{}",
         frames[at - 1]
     );
-    assert_eq!(
-        frames
-            .iter()
-            .filter(|frame| frame["event"]["kind"] == "usage_recorded")
-            .count(),
-        2
-    );
+    let (requests, turns): (Vec<_>, Vec<_>) = frames
+        .iter()
+        .map(|frame| &frame["event"])
+        .filter(|event| event["kind"] == "usage_recorded")
+        .partition(|event| event["call"].is_object());
+    assert_eq!((requests.len(), turns.len()), (3, 2));
 
     // The checkpoint covers the first turn and keeps its exact texts.
     let frame = checkpoints(&sandbox).remove(0);
@@ -14786,7 +14807,9 @@ fn compact_replaces_the_older_turn_in_every_later_request_and_a_resume_keeps_it(
             "{word:?} on the full transcript: {full:?}"
         );
     }
-    assert_eq!(full.matches(COMPACTED).count(), 1, "{full:?}");
+    // The page has no marks before its lines, but the time.
+    let compacted = COMPACTED.trim_start_matches("\u{2713} ");
+    assert_eq!(full.matches(compacted).count(), 1, "{full:?}");
     session.type_bytes(&[0x0f]);
     session.wait_until("the band back on the primary plane", |text| {
         text.rfind(LEAVES_ALTERNATE)
@@ -15544,6 +15567,7 @@ fn session_recorded_at_nought(sandbox: &Sandbox, reply: &str) -> String {
             output_tokens: Some(5),
             turn_output_tokens: Some(5),
             counted: None,
+            call: None,
         },
         SessionEvent::TurnConcluded {
             outcome: TurnConclusion::Final {
@@ -16372,15 +16396,19 @@ fn ctrl_c_stops_an_automatic_compaction_and_its_turn_and_the_log_says_the_turn_s
         .iter()
         .position(|frame| frame["event"]["text"] == "second question")
         .expect("the stopped turn's prompt was recorded");
-    // The notes request was stopped after it was sent, so it may have reached
-    // a model (`ambiguous_delivery`, `session_usage.zig:43-53@c1db9191`): the
-    // turn writes its frame -- no totals, its summary row's output -- and,
+    // The notes request was stopped after it was sent: its own frame, then,
+    // since it may have reached
+    // a model (`ambiguous_delivery`, `session_usage.zig:43-53@c1db9191`), the
+    // turn's -- no totals, its summary row's output -- and,
     // with the ledger retired (US-U5), nothing about what it cost.
-    let usage = &frames[asked + 1]["event"];
+    let call = &frames[asked + 1]["event"]["call"];
+    assert_eq!(call["notes"], true, "{call}");
+    assert_eq!(call["end"]["kind"], "stopped", "{call}");
+    let usage = &frames[asked + 2]["event"];
     assert_eq!(usage["kind"], "usage_recorded", "{usage}");
     assert!(usage.get("unaccounted").is_none(), "{usage}");
     assert!(usage["turn_output_tokens"].is_u64(), "{usage}");
-    let concluded = &frames[asked + 2]["event"];
+    let concluded = &frames[asked + 3]["event"];
     assert_eq!(concluded["kind"], "turn_concluded", "{concluded}");
     assert_eq!(concluded["outcome"]["kind"], "interrupted");
     // The sentence the user was shown, and whose stop it was in a field of
@@ -16838,6 +16866,81 @@ fn a_title_the_gateway_is_slow_to_name_never_holds_up_the_turn() {
     assert_eq!(session.wait_exit().code(), Some(0));
 }
 
+#[test]
+fn a_llmux_session_is_titled_by_its_own_model_and_named_again_by_a_bare_rename() {
+    use support::fake_llmux::{anthropic_answer, described_catalog, CatalogModel, FakeLlmux};
+    let daemon = FakeLlmux::start(vec![support::fake_gateway::Reply::Sse(anthropic_answer(
+        &["MARKER-ANSWERED"],
+    ))])
+    .with_catalog(described_catalog(&[CatalogModel {
+        id: "m-1",
+        aliases: &[],
+        efforts: &["low", "high"],
+        max_context: Some(1_000_000),
+    }]))
+    .with_title("\"Fix the renderer\"");
+    let sandbox = Sandbox::new();
+    let pty = Pty::open();
+    pty.resize(24, 100);
+    let mut session = Session::spawn_without_taking_the_terminal(&pty, {
+        let mut command = sandbox.command_with_llmux(&daemon);
+        command.env("XFX_TUI", "1");
+        command.env_remove("TMUX");
+        command
+    });
+    session.wait_for(READY);
+    session.type_bytes(b"/rename\r");
+    session.wait_for("nothing to name yet: send a message first");
+    session.type_bytes(b"it draws every row twice\r");
+    session.wait_for("MARKER-ANSWERED");
+    session.wait_for("\u{1b}]0;Fix the renderer\u{1b}\\");
+    assert_eq!(daemon.title_requests().len(), 1);
+
+    // The turn's own row comes after the runtime has published what was said in
+    // it, which is what the next title is asked from.
+    session.wait_until("the turn's end", |text| {
+        Screen::painted(text, 24, 100).is_some_and(|screen| {
+            (1..=24).any(|row| {
+                let row = screen.row_text(row).trim().to_string();
+                row.starts_with(|first: char| first.is_ascii_digit()) && row.contains("s (\u{2191}")
+            })
+        })
+    });
+    session.type_bytes(b"/rename\r");
+    session.wait_for("naming the session from its recent messages");
+    session.wait_for("renamed to \"Fix the renderer\"");
+
+    let turn = daemon.only_message_request().json();
+    let asked = daemon.title_requests();
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    let [first, again] = [asked[0].json(), asked[1].json()];
+    for request in [&first, &again] {
+        assert_eq!(request["model"], turn["model"]);
+        assert_eq!(request["max_tokens"], 1024);
+        assert!(request.get("tools").is_none(), "{request}");
+        assert_eq!(request["messages"].as_array().map(Vec::len), Some(1));
+    }
+    let said = |request: &Value| request["messages"][0].to_string();
+    assert!(said(&first).contains("\"it draws every row twice\""));
+    assert!(
+        said(&again).contains("User: it draws every row twice\\n\\nAssistant: MARKER-ANSWERED"),
+        "{again}"
+    );
+    // The catalog has answered by the end of a turn.
+    assert_eq!(again["output_config"]["effort"], "low", "{again}");
+    // The second is the person's own, which a log says with no source.
+    let named = serde_json::json!({"kind": "session_renamed", "title": "Fix the renderer"});
+    let mut generated = named.clone();
+    generated["source"] = "generated".into();
+    let deadline = Instant::now() + WAIT;
+    while renames_on_disk(&sandbox).len() < 2 && Instant::now() < deadline {
+        std::thread::sleep(IDLE_POLL);
+    }
+    assert_eq!(renames_on_disk(&sandbox), [generated, named]);
+    session.type_bytes(&[0x04]);
+    assert_eq!(session.wait_exit().code(), Some(0));
+}
+
 // -- /skills and `$` -----------------------------------------------------------
 
 /// A sandbox for a case that searches the skills for `searched`, whose whole
@@ -17289,21 +17392,20 @@ fn a_rule_remembered_before_the_first_prompt_decides_that_prompts_call_without_a
 /// hand, as the one that just answered may still be.
 fn open_the_fork_menu(session: &Session) {
     let deadline = Instant::now() + WAIT;
-    let busy = "/fork is available once the current turn finishes";
-    let menu = |text: &str| {
-        Screen::painted(text, 40, 120).is_some_and(|screen| screen.find("enter fork").is_some())
+    let menu = || {
+        let text = session.text();
+        Screen::painted(&text, 40, 120).is_some_and(|screen| screen.find("enter fork").is_some())
     };
     loop {
-        let refusals = session.text().matches(busy).count();
         session.type_bytes(b"/fork\r");
-        let text = session.wait_until("the Fork menu, or `/fork` refused", |text| {
-            menu(text) || text.matches(busy).count() > refusals
-        });
-        if menu(&text) {
-            return;
+        let answered = Instant::now() + std::time::Duration::from_millis(500);
+        while Instant::now() < answered {
+            if menu() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert!(Instant::now() < deadline, "the turn never ended");
-        std::thread::sleep(std::time::Duration::from_millis(50));
     }
 }
 
@@ -17335,19 +17437,16 @@ fn forked_from(sandbox: &Sandbox, id: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Remembers a deny for one exact call before the first prompt, has the second
-/// turn's model make that call -- refused by the rule -- then forks before the
-/// second prompt and sends it again in the fork, whose model makes the same
-/// call. Answers the five requests the turns sent, oldest first: the fork's
-/// tool result is the last.
-///
-/// The fork keeps the first turn, so the rule was in force at the cut: fx
-/// v0.0.16's fork holds it (its `set permissions` line is among the lines
-/// 2..S `openFork` copies, `src/core/session_manager/session.zig:1744-1747`,
-/// `copyFolded`, `:1837-1868@481104fd`).
-fn a_denied_call_made_again_in_a_fork(
+/// Remembers `decision` for one exact call before the first prompt, has the
+/// second turn's model make that call -- which the rule answers -- then forks
+/// before the second prompt and sends it again in the fork, whose model makes
+/// the same call. Answers the five requests the turns sent, oldest first: the
+/// fork's tool result is the last. A call a person is asked about ends no turn,
+/// so none was.
+fn a_call_made_again_in_a_fork(
     sandbox: &Sandbox,
     mode: &str,
+    decision: &str,
     remember: &str,
     tool: &str,
     input: Value,
@@ -17372,6 +17471,7 @@ fn a_denied_call_made_again_in_a_fork(
     command.env("XFX_PERMISSION_MODE", mode);
     let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
     session.wait_for(READY);
+    let question = format!("Remember {decision} for this saved session?");
     session.type_bytes(format!("\x1b[200~{remember}\x1b[201~").as_bytes());
     // The paste is whole in the composer before Enter: a key that follows
     // its end marker in the same read is ignored, not pressed.
@@ -17382,28 +17482,23 @@ fn a_denied_call_made_again_in_a_fork(
         &[],
     );
     session.type_bytes(b"\r");
-    on_screen(
-        &session,
-        (40, 120),
-        &["Remember deny for this saved session?"],
-        &[],
-    );
+    on_screen(&session, (40, 120), &[&question], &[]);
     session.type_bytes(b"\r");
     on_screen(
         &session,
         (40, 120),
         &["saved-session permission rule updated"],
-        &["Remember deny for this saved session?"],
+        &[&question],
     );
     session.type_bytes(b"first prompt\r");
     session.wait_for_answer("MARKER-ONE");
     session.type_bytes(b"second prompt\r");
     session.wait_for_answer("MARKER-TWO");
 
-    // The menu opens on the newest prompt: Enter forks before it, keeping the
-    // first turn, and puts it back in the composer.
+    // The newest prompt is over the row the menu opens on: Enter forks before
+    // it, keeping the first turn, and puts it back in the composer.
     open_the_fork_menu(&session);
-    session.type_bytes(b"\r");
+    session.type_bytes(b"\x1b[A\r");
     on_screen(
         &session,
         (40, 120),
@@ -17452,12 +17547,13 @@ fn tool_result_of(request: &support::fake_gateway::CapturedRequest, id: &str) ->
 fn a_remembered_deny_still_refuses_its_write_in_a_fork_in_auto() {
     // `auto` admits a write inside the workspace on its own; a remembered deny
     // is what stops this one, in the source and -- because the fork carries
-    // the source's remembered denies -- in the fork. Red before: the fork's
+    // the source's rules -- in the fork. Red before: the fork's
     // directory had no `permissions.json`, so `auto` wrote `b.txt`.
     let sandbox = Sandbox::new();
-    let requests = a_denied_call_made_again_in_a_fork(
+    let requests = a_call_made_again_in_a_fork(
         &sandbox,
         "auto",
+        "deny",
         r#"/permissions remember deny write_file {"path":"b.txt","content":"y"}"#,
         "write_file",
         serde_json::json!({"path": "b.txt", "content": "y"}),
@@ -17489,9 +17585,10 @@ fn a_remembered_deny_still_refuses_its_read_in_a_fork_in_ask() {
     // to the model from the fork.
     let sandbox = Sandbox::new();
     std::fs::write(sandbox.workspace.join("secret.txt"), "hunter2\n").expect("the secret");
-    let requests = a_denied_call_made_again_in_a_fork(
+    let requests = a_call_made_again_in_a_fork(
         &sandbox,
         "ask",
+        "deny",
         r#"/permissions remember deny read_file {"path":"secret.txt"}"#,
         "read_file",
         serde_json::json!({"path": "secret.txt"}),
@@ -17515,6 +17612,94 @@ fn a_remembered_deny_still_refuses_its_read_in_a_fork_in_ask() {
             .all(|request| !request.body.contains("hunter2")),
         "the fork read what the source's remembered deny refused"
     );
+}
+
+#[test]
+fn a_remembered_allow_runs_its_command_in_a_fork_without_a_question() {
+    // `ask` asks about every command, so only the source's rule can let this
+    // one by in the fork. Red before: the fork held no allow and asked.
+    let sandbox = Sandbox::new();
+    let requests = a_call_made_again_in_a_fork(
+        &sandbox,
+        "ask",
+        "allow",
+        r#"/permissions remember allow terminal {"action":"exec","command":"echo ran >> made.txt"}"#,
+        "terminal",
+        serde_json::json!({"action": "exec", "command": "echo ran >> made.txt"}),
+    );
+    for (request, id) in [(2, "in-source"), (4, "in-fork")] {
+        let result = tool_result_of(&requests[request], id);
+        assert_ne!(result["output"]["type"], "execution-denied", "{result}");
+    }
+    let made = std::fs::read_to_string(sandbox.workspace.join("made.txt")).expect("it ran");
+    assert_eq!(
+        made, "ran\nran\n",
+        "once in the source and once in the fork"
+    );
+}
+
+#[test]
+fn a_session_another_window_is_working_in_is_forked_with_f_and_goes_on_there() {
+    use support::fake_gateway::{content_only, Reply};
+    let (still_running, release) = Reply::held(Reply::Sse(content_only(&["MARKER-THEIRS"])));
+    let gateway = FakeGateway::start(vec![
+        Reply::Sse(content_only(&["MARKER-ONE"])),
+        still_running,
+        Reply::Sse(content_only(&["MARKER-MINE"])),
+    ]);
+    let sandbox = Sandbox::new();
+    let size = (40, 120);
+    let open = || {
+        let pty = Pty::open();
+        pty.resize(40, 120);
+        let command = tui_with(&sandbox, &gateway);
+        let session = Session::spawn_without_taking_the_terminal(&pty, command);
+        session.wait_for(READY);
+        (pty, session)
+    };
+    let (_theirs, mut first) = open();
+    first.type_bytes(b"first question\r");
+    first.wait_for("MARKER-ONE");
+    wait_for_conclusions(&sandbox, 1);
+    first.type_bytes(b"their next question\r");
+    let deadline = Instant::now() + WAIT;
+    while gateway.request_count() < 2 && Instant::now() < deadline {
+        std::thread::sleep(IDLE_POLL);
+    }
+    let [source] = sandbox.session_ids().try_into().expect("one session");
+
+    let (_mine, mut second) = open();
+    second.type_bytes(b"/resume\r");
+    on_screen(&second, size, &["Sessions 1", "first question"], &[]);
+    second.type_bytes(b"\r");
+    let busy = "This session is open in another xfx. Fork it, or close it there and retry.";
+    let keys = "enter retry     f fork     esc back";
+    on_screen(&second, size, &[busy, keys], &[]);
+    second.type_bytes(b"f");
+    on_screen(
+        &second,
+        size,
+        &[
+            "MARKER-ONE",
+            "session forked: first question (fork)",
+            "Resume the original session with:",
+            &format!("xfx --resume {source}"),
+        ],
+        &["their next question", busy],
+    );
+    let ids = sandbox.session_ids();
+    let made = ids.iter().find(|id| **id != source).expect("a fork");
+    assert_eq!(forked_from(&sandbox, made).as_deref(), Some(&*source));
+    // The other window's turn ends as if nothing had happened.
+    release.store(true, std::sync::atomic::Ordering::SeqCst);
+    first.wait_for("MARKER-THEIRS");
+    second.type_bytes(b"my question\r");
+    second.wait_for("MARKER-MINE");
+    let asked = gateway.requests()[2].json().to_string();
+    assert!(asked.contains("first question"), "{asked}");
+    assert!(!asked.contains("their next question"), "{asked}");
+    assert_eq!(second.quit().code(), Some(0));
+    assert_eq!(first.quit().code(), Some(0));
 }
 
 #[test]
@@ -17575,7 +17760,7 @@ fn a_fork_of_a_fork_keeps_the_deny_and_a_revoke_there_spends_its_own_generation(
     let fork_from = |session: &Session, from: &str, marker: &str| -> String {
         let known = sandbox.session_ids();
         open_the_fork_menu(session);
-        session.type_bytes(b"\r");
+        session.type_bytes(b"\x1b[A\r");
         let deadline = Instant::now() + WAIT;
         let made = loop {
             let fresh: Vec<String> = sandbox
@@ -17594,7 +17779,8 @@ fn a_fork_of_a_fork_keeps_the_deny_and_a_revoke_there_spends_its_own_generation(
             session,
             (40, 120),
             &[
-                &format!("original session xfx --resume {from}"),
+                "Resume the original session with:",
+                &format!("xfx --resume {from}"),
                 "second prompt",
             ],
             &["enter fork"],

@@ -211,7 +211,7 @@ pub const SLASH_REGISTRY: &[SlashSpec] = &[
         command: Slash::Rename,
         name: "/rename",
         aliases: &[],
-        summary: "rename the current session",
+        summary: "rename the session, or name it again from recent messages",
         category: "Session",
         has_args: true,
     },
@@ -219,11 +219,10 @@ pub const SLASH_REGISTRY: &[SlashSpec] = &[
         command: Slash::Fork,
         name: "/fork",
         aliases: &[],
-        // fx v0.0.16's row (`vercel-labs/fx@481104fd
-        // src/builtins/commands.zig:449`, commit `e4348723`): after `/rename`,
+        // fx v0.0.21's row (`src/builtins/commands.zig:1064`): after `/rename`,
         // and nothing after the name -- `/fork 2` is not the command
         // (`command_router.zig:253-256`).
-        summary: "fork the session before a prompt",
+        summary: "fork the session as it is, or before a prompt",
         category: "Session",
         has_args: false,
     },
@@ -643,16 +642,15 @@ pub const RESUME_ON_THE_LINE_SHELL: &str = "xfx: /resume picks a saved session i
 /// What `/fork` says on this surface.
 ///
 /// Upstream's `/fork` is a menu of the session's prompts in its footer, and
-/// what it forks to is a session it switches to with the chosen prompt back in
-/// its composer (`openForkMenu`, `forkBeforeSelectedPrompt`,
-/// `vercel-labs/fx@481104fd src/core/app/app_session_runtime.zig:2072-2127`).
-/// This shell has no footer for the menu and no draft to put a prompt back
-/// into: it reads a finished line at a time. It says where the menu is, as
+/// what it forks to is a session it switches to, with the chosen prompt back in
+/// its composer (`openForkMenu`, `forkAtSelection`, `app_session_runtime.zig`
+/// v0.0.21). This shell has no footer for the menu and no draft to put a prompt
+/// back into: it reads a finished line at a time. It says where the menu is, as
 /// `/resume` says where its picker is, rather than forking at a point the user
 /// did not pick; it writes nothing.
-pub const FORK_ON_THE_LINE_SHELL: &str = "xfx: /fork picks the prompt to fork the session \
-     before in the full-screen shell, and this line-oriented shell has no menu; without \
-     XFX_TUI=0, xfx opens the full-screen one";
+pub const FORK_ON_THE_LINE_SHELL: &str = "xfx: /fork picks where to fork the session in the \
+     full-screen shell, and this line-oriented shell has no menu; without XFX_TUI=0, xfx opens \
+     the full-screen one";
 
 /// What `/fast` and `/ultrafast` say on this surface.
 ///
@@ -692,10 +690,31 @@ pub const IMAGES_ON_THE_LINE_SHELL: &str = "xfx: /image, /images and /paste atta
 /// words both shells use.
 pub(crate) fn title_refusal(problem: TitleError) -> &'static str {
     match problem {
-        TitleError::Empty => "usage: /rename <title>",
-        TitleError::TooLong => "title is too long",
+        TitleError::Empty => "usage: /rename [title]",
+        TitleError::TooLong => "title is too long (at most 240 bytes)",
+        TitleError::Multiline => "title must be one line",
         TitleError::NotPrintable => "title must be printable text",
     }
+}
+
+/// What `/rename` with no title says on this surface. In the full-screen shell
+/// a model answers it while the person goes on; this one reads a line at a
+/// time and has nowhere to say so later.
+pub const RENAME_ON_THE_LINE_SHELL: &str = "xfx: /rename with no title names the session from its \
+     recent messages in the full-screen shell, and this line-oriented shell takes the title: \
+     /rename <title>";
+
+/// The title a person typed after `/rename`, without one pair of quotes around
+/// the whole of it (`validateTitle`, `session_display_metadata.zig` v0.0.21).
+/// Not in [`validate_title`], which a saved title is read back by: one that an
+/// earlier build wrote may have them.
+pub(crate) fn typed_title(raw: &str) -> Result<&str, TitleError> {
+    let raw = raw.trim_matches([' ', '\t', '\r', '\n']);
+    let unquoted = ['"', '\''].into_iter().find_map(|quote| {
+        let inner = raw.strip_prefix(quote)?.strip_suffix(quote)?;
+        (!inner.contains(quote)).then_some(inner)
+    });
+    validate_title(unquoted.unwrap_or(raw))
 }
 
 /// Gives `conversation`'s session the title `title`, already validated
@@ -1713,7 +1732,10 @@ pub async fn run(
                     // something to keep, and a session renamed before anything
                     // was asked in it is kept (`discardableOnClose`,
                     // `app_session_runtime.zig:5702-5720`).
-                    Slash::Rename => match validate_title(&argument) {
+                    Slash::Rename => match typed_title(&argument) {
+                        Err(TitleError::Empty) => {
+                            writeln!(io::stderr(), "{RENAME_ON_THE_LINE_SHELL}")?;
+                        }
                         Err(problem) => {
                             writeln!(io::stderr(), "xfx: {}", title_refusal(problem))?;
                         }

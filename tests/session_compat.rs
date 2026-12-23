@@ -818,7 +818,11 @@ fn forking_a_session_the_preview_wrote_leaves_it_as_the_preview_left_it() {
             .count();
         let source = xfx::session::SessionId::parse(id).expect("an id");
         let fork = store
-            .fork(&source, turns, preview.workspace_of(id))
+            .fork(
+                &source,
+                xfx::session::ForkAt::Before(turns),
+                preview.workspace_of(id),
+            )
             .unwrap_or_else(|err| panic!("{id}: {err}"));
         let fork_id = fork.id().to_string();
         drop(fork);

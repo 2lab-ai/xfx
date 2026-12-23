@@ -57,8 +57,8 @@ use folder::Standing;
 pub use folder::{Elsewhere, Moved};
 
 use super::event::{
-    new_identifier, system_now_ms, EventEnvelope, RecordedImage, RecordedToolCall, SessionEvent,
-    SteerSource, TurnConclusion, EVENT_SCHEMA_VERSION,
+    new_identifier, system_now_ms, EventEnvelope, ModelCall, RecordedImage, RecordedToolCall,
+    SessionEvent, SteerSource, TurnConclusion, EVENT_SCHEMA_VERSION,
 };
 
 /// The directory beside a session's log that holds the copies of its images.
@@ -834,10 +834,11 @@ impl HistoryTurn {
         }
     }
 
-    /// Adds a step recorded in frame `seq`.
-    fn push_step(&mut self, seq: u64, step: TurnStep) {
+    /// Adds a step recorded in `envelope`'s frame.
+    fn push_step(&mut self, envelope: &EventEnvelope, step: TurnStep) {
         self.steps.push(step);
-        self.seqs.steps.push(seq);
+        self.seqs.steps.push(envelope.seq);
+        self.seqs.steps_at_ms.push(envelope.timestamp_ms);
     }
 
     /// The turn from its step `first` on: its message and images, and the
@@ -846,6 +847,8 @@ impl HistoryTurn {
         let first = first.min(self.steps.len());
         let mut seqs = self.seqs.clone();
         seqs.steps = seqs.steps.get(first..).unwrap_or_default().to_vec();
+        seqs.steps_at_ms = seqs.steps_at_ms.get(first..).unwrap_or_default().to_vec();
+        seqs.calls.clear();
         HistoryTurn {
             user: self.user.clone(),
             images: self.images.clone(),
@@ -863,6 +866,8 @@ impl HistoryTurn {
         let end = end.min(self.steps.len());
         let mut seqs = self.seqs.clone();
         seqs.steps.truncate(end);
+        seqs.steps_at_ms.truncate(end);
+        seqs.calls.clear();
         if let Some(last) = seqs.steps.last() {
             seqs.last = *last;
         }
@@ -936,6 +941,12 @@ pub struct TurnSeqs {
     /// Each step's frame, in [`HistoryTurn::steps`] order: where a checkpoint
     /// that cuts inside the turn falls among them.
     pub steps: Vec<u64>,
+    /// When each of them was written, in the same order.
+    pub steps_at_ms: Vec<i64>,
+    /// The requests the turn made, in order, each with how many steps were
+    /// written before it. They are no steps: the model is told nothing of
+    /// them, and a checkpoint covers none.
+    pub calls: Vec<(usize, ModelCall)>,
 }
 
 /// The compaction in force: which turns it covers and what replaces them in
@@ -1080,6 +1091,8 @@ impl DurableState {
         if let Some(turn) = self.turns.get_mut(self.in_log) {
             turn.steps = Vec::new();
             turn.seqs.steps = Vec::new();
+            turn.seqs.steps_at_ms = Vec::new();
+            turn.seqs.calls = Vec::new();
             self.in_log += 1;
         }
     }
@@ -1756,7 +1769,9 @@ pub enum TitleError {
     Empty,
     /// Over [`MAX_RENAMED_TITLE_BYTES`].
     TooLong,
-    /// A control character: a line break, a tab, an escape, a DEL.
+    /// A line break inside it.
+    Multiline,
+    /// Any other control character: a tab, an escape, a DEL.
     NotPrintable,
 }
 
@@ -1779,6 +1794,9 @@ pub fn validate_title(raw: &str) -> Result<&str, TitleError> {
     }
     if title.len() > MAX_RENAMED_TITLE_BYTES {
         return Err(TitleError::TooLong);
+    }
+    if title.contains(['\r', '\n']) {
+        return Err(TitleError::Multiline);
     }
     if title.bytes().any(|byte| byte < 0x20 || byte == 0x7f) {
         return Err(TitleError::NotPrintable);
@@ -2944,15 +2962,10 @@ impl SessionStore {
         };
         let floor = manifest.event_log_bytes.saturating_sub(load.bytes);
         let mut state = DurableState::empty();
-        // Where each turn that has its steps began, oldest first.
-        let mut began: VecDeque<u64> = VecDeque::new();
+        let mut held = Held::default();
         let read = self.read_log(id, &manifest, cancelled, &mut |at, envelope| {
             if matches!(envelope.event, SessionEvent::UserMessage { .. }) {
-                while began.len() >= load.turns && began.front().is_some_and(|at| *at < floor) {
-                    began.pop_front();
-                    state.leave_in_log();
-                }
-                began.push_back(at);
+                held.begin(&mut state, at, floor, load.turns);
             }
             apply(&mut state, &envelope).map_err(corrupt)
         })?;
@@ -3111,6 +3124,22 @@ struct ReadLog {
 struct Load {
     bytes: u64,
     turns: usize,
+}
+
+/// Where in a log each turn that has its steps in a state began, oldest first.
+#[derive(Default)]
+struct Held(VecDeque<u64>);
+
+impl Held {
+    /// A turn begins at byte `at`: those that began before `floor` leave their
+    /// steps in the log, but for the newest, `turns` of them with this one.
+    fn begin(&mut self, state: &mut DurableState, at: u64, floor: u64, turns: usize) {
+        while self.0.len() >= turns && self.0.front().is_some_and(|began| *began < floor) {
+            self.0.pop_front();
+            state.leave_in_log();
+        }
+        self.0.push_back(at);
+    }
 }
 
 /// Retain which counts were absent until replay has checked the digest,
@@ -3637,6 +3666,16 @@ impl TurnJournal for SessionRecorder {
     // keeps the result.
     fn presented(&mut self, _call_id: &str, _tool: &str, _text: &str) {}
 
+    fn called(&mut self, call: &ModelCall) {
+        self.commit(SessionEvent::UsageRecorded {
+            input_tokens: None,
+            output_tokens: None,
+            turn_output_tokens: None,
+            counted: None,
+            call: Some(Box::new(call.clone())),
+        });
+    }
+
     fn state(&self) -> Option<&DurableState> {
         Some(SessionRecorder::state(self))
     }
@@ -3970,7 +4009,7 @@ fn apply(state: &mut DurableState, envelope: &EventEnvelope) -> Result<(), Strin
                 seqs: TurnSeqs {
                     opened: envelope.seq,
                     last: envelope.seq,
-                    steps: Vec::new(),
+                    ..TurnSeqs::default()
                 },
             });
         }
@@ -4000,7 +4039,7 @@ fn apply(state: &mut DurableState, envelope: &EventEnvelope) -> Result<(), Strin
             let sealed = !(raw_content.is_empty() && responses_state.is_empty());
             let model = sealed.then(|| model.clone().unwrap_or_else(|| state.model.clone()));
             open_turn(state, "an assistant step", envelope.seq)?.push_step(
-                envelope.seq,
+                envelope,
                 TurnStep::Assistant {
                     text: text.clone(),
                     tool_calls: tool_calls.clone(),
@@ -4021,7 +4060,7 @@ fn apply(state: &mut DurableState, envelope: &EventEnvelope) -> Result<(), Strin
             change,
         } => {
             open_turn(state, "a tool result", envelope.seq)?.push_step(
-                envelope.seq,
+                envelope,
                 TurnStep::ToolResult {
                     call_id: call_id.clone(),
                     tool: tool.clone(),
@@ -4063,7 +4102,7 @@ fn apply(state: &mut DurableState, envelope: &EventEnvelope) -> Result<(), Strin
             // way a `UserMessage` is reduced would push a new turn and leave
             // the rest of the batch's results with no call ahead of them.
             open_turn(state, "an approval amendment", envelope.seq)?.push_step(
-                envelope.seq,
+                envelope,
                 TurnStep::ToolFeedback {
                     call_id: call_id.clone(),
                     text: text.clone(),
@@ -4080,7 +4119,7 @@ fn apply(state: &mut DurableState, envelope: &EventEnvelope) -> Result<(), Strin
                 source => *source,
             };
             let text = text.clone();
-            turn.push_step(envelope.seq, TurnStep::Steered { text, source });
+            turn.push_step(envelope, TurnStep::Steered { text, source });
         }
         SessionEvent::PermissionGrantRecorded { tool, target } => {
             let grant = Grant::new(tool.clone(), target.clone());
@@ -4101,6 +4140,7 @@ fn apply(state: &mut DurableState, envelope: &EventEnvelope) -> Result<(), Strin
             output_tokens,
             turn_output_tokens,
             counted,
+            call,
         } => {
             state.context_used = input_tokens.filter(|used| *used > 0).or(state.context_used);
             if let Some(counted) = counted {
@@ -4122,7 +4162,15 @@ fn apply(state: &mut DurableState, envelope: &EventEnvelope) -> Result<(), Strin
             // totals, as it always has. What its summary row said, where the
             // frame kept it; an older frame's answering step otherwise, which
             // is what the row said when that binary wrote it.
+            let provider = state.provider.clone().unwrap_or_default();
             if let Some(turn) = state.turns.last_mut().filter(|turn| turn.outcome.is_none()) {
+                if let Some(call) = call {
+                    let call = ModelCall {
+                        provider,
+                        ..(**call).clone()
+                    };
+                    turn.seqs.calls.push((turn.steps.len(), call));
+                }
                 if let Some(output) = turn_output_tokens.or(*output_tokens) {
                     turn.timing.output_tokens = Some(
                         turn.timing
@@ -4781,6 +4829,72 @@ mod tests {
     }
 
     #[test]
+    fn a_turns_calls_stand_where_it_made_them_with_the_provider_of_the_moment() {
+        let step = |text: &str| SessionEvent::AssistantMessage {
+            text: text.to_string(),
+            tool_calls: Vec::new(),
+            raw_content: Vec::new(),
+            responses_state: Vec::new(),
+            wire: None,
+            model: None,
+        };
+        let on = |provider: &str| SessionEvent::PreferencesChanged {
+            model: None,
+            permission_mode: None,
+            provider: Some(provider.to_string()),
+            effort: None,
+            fast_mode: None,
+            ultrafast_mode: None,
+        };
+        let call = |model: &str| SessionEvent::UsageRecorded {
+            input_tokens: None,
+            output_tokens: None,
+            turn_output_tokens: None,
+            counted: None,
+            call: Some(Box::new(ModelCall {
+                model: model.to_string(),
+                input_tokens: Some(9),
+                ..ModelCall::default()
+            })),
+        };
+        let ends = SessionEvent::TurnConcluded {
+            outcome: TurnConclusion::Final {
+                finish_reason: "stop".to_string(),
+                steps: 1,
+            },
+        };
+        let state = reduce(vec![
+            started(),
+            on("gateway"),
+            SessionEvent::UserMessage {
+                text: "ask".to_string(),
+            },
+            call("a"),
+            step("one"),
+            on("llmux"),
+            call("b"),
+            step("two"),
+            ends,
+            // One outside a turn is nobody's.
+            call("c"),
+        ])
+        .expect("a well-formed log");
+        let turn = &state.turns[0];
+        let calls: Vec<(usize, &str, &str)> = turn
+            .seqs
+            .calls
+            .iter()
+            .map(|(steps, call)| (*steps, call.provider.as_str(), call.model.as_str()))
+            .collect();
+        assert_eq!(calls, [(0, "gateway", "a"), (1, "llmux", "b")]);
+        assert_eq!(turn.steps.len(), 2);
+        assert_eq!(turn.seqs.steps_at_ms.len(), 2);
+        // It counts for nothing the session adds up: the turn's own frame does.
+        assert_eq!((state.total_input_tokens, state.context_used), (0, None));
+        assert_eq!(turn.timing.output_tokens, None);
+    }
+
+    #[test]
     fn the_provider_is_the_last_one_the_log_named_and_none_for_an_older_log() {
         // An older log names none, and nothing later makes one up.
         let older = reduce(vec![
@@ -5038,12 +5152,14 @@ mod tests {
                 output_tokens: Some(4),
                 turn_output_tokens: None,
                 counted: None,
+                call: None,
             },
             SessionEvent::UsageRecorded {
                 input_tokens: None,
                 output_tokens: Some(1),
                 turn_output_tokens: None,
                 counted: None,
+                call: None,
             },
         ])
         .expect("reduces");
@@ -5489,6 +5605,7 @@ mod tests {
             output_tokens: None,
             turn_output_tokens: Some(tokens),
             counted: None,
+            call: None,
         };
         let steered = SessionEvent::Steered {
             text: "in French".to_string(),
@@ -5774,6 +5891,7 @@ mod tests {
             validate_title(&"\u{ac00}".repeat(81)),
             Err(TitleError::TooLong)
         );
+        assert_eq!(validate_title("a\nb"), Err(TitleError::Multiline));
         assert_eq!(validate_title("a\tb"), Err(TitleError::NotPrintable));
         assert_eq!(
             validate_title("a\u{1b}]2;x\u{7}"),
@@ -5804,6 +5922,7 @@ mod tests {
                 output_tokens: Some(40),
                 turn_output_tokens: None,
                 counted: None,
+                call: None,
             },
             SessionEvent::TurnConcluded {
                 outcome: TurnConclusion::Final {
@@ -5859,6 +5978,7 @@ mod tests {
             output_tokens: Some(output),
             turn_output_tokens: turn,
             counted: None,
+            call: None,
         };
         let concluded = || SessionEvent::TurnConcluded {
             outcome: TurnConclusion::Final {
@@ -6201,7 +6321,11 @@ mod tests {
                 .resume_without_waiting(&Selector::Id(id.clone()), &workspace, Elsewhere::Refuse)
                 .expect_err("nothing to resume"),
         );
-        unavailable(store.fork(&id, 1, &workspace).expect_err("nothing to fork"));
+        unavailable(
+            store
+                .fork(&id, fork::ForkAt::Now, &workspace)
+                .expect_err("nothing to fork"),
+        );
         // Its paths name nowhere a write could land: below a file.
         assert!(store.profile_dir().starts_with("/dev/null"));
         assert!(!store.session_dir(&id).exists());
@@ -7359,6 +7483,7 @@ mod tests {
                 output_tokens: None,
                 turn_output_tokens: None,
                 counted,
+                call: None,
             };
             [user("asked"), answer("said"), usage, concluded()]
         };
@@ -7968,6 +8093,7 @@ mod tests {
                 opened: seq,
                 last: seq + 4,
                 steps: vec![seq + 1, seq + 2, seq + 3],
+                ..TurnSeqs::default()
             },
         };
         let mut state = DurableState::empty_for_tests();
@@ -8102,6 +8228,7 @@ mod carry_tests;
 
 /// A new session that starts from an earlier prompt of another (`/fork`).
 mod fork;
+pub use fork::ForkAt;
 
 /// The folder a session works in, and what opening it from another one does.
 mod folder;
