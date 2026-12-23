@@ -24,7 +24,7 @@ is lost, and what scrolled off is left as it is.
 |---|---|---|
 | A key while six commands print | 0.2 to 0.9 ms at 10, 100 and 500 finished rows, 0.3 to 13 ms at the 95th percentile | Nothing |
 | A key while an answer streams | 0.2 to 0.9 ms, 0.3 to 10 ms | Nothing |
-| A key while a call arrives every 50 ms, 500 rows in one group | 4.3 and 5.2 ms at the 95th percentile on a quiet machine, over 16 ms in 4 of 7 runs beside other work | A changed file is found by its name: 1.5 and 2.9 ms, over in 2 of 7 |
+| A key while a call arrives every 50 ms, 500 rows in one group | 4.3 and 5.2 ms at the 95th percentile on a quiet machine, over 16 ms in 6 of 9 runs beside other work | A changed file is found by its name: 1.5 and 2.9 ms, over in 3 of 9 |
 | Page Up and Page Down on Ctrl+O | 2 to 3 ms of the screen thread at 100, 2,000 and 10,000 entries | Nothing |
 | Ctrl+O on a 256 KiB result | 6 to 9 ms to open, 2 to 4 ms a page | Nothing |
 | A window that changes size | Up to eleven lines of an answer lost for good, the rest cut or run on | The document on the screen is written again |
@@ -53,7 +53,8 @@ scoreboards and no screens: there `h1-resize` had 1 of 3, `p5-input-at-resize` 1
 
 The scenarios of an answer that streams, which the blank row over a paragraph could have moved, are as the stream unit left
 them: `streaming` 2 of 2, `interrupt` 12 of 12, `p5-submit-preview-full` 8 of 8, `p5-transcript-cancel` 6 of 7,
-`notice-midstream` 1 of 4, and `interrupt2` 8 of 9, where the hint of a second Ctrl+C had timed out on a loaded machine.
+`notice-midstream` 1 of 4, `interrupt2` 9 of 9. That last one had 8, and once 2, on a loaded machine, where its second
+Escape comes too late: the base had the same 2 then, and 9 when the after had 9.
 
 `resize-document` is new: prose, a list, a table, a code panel and a rule, taller than the screen. It goes narrower,
 shorter, wider and back, idle, under a menu, inside an answer whose stream is held, and under a question.
@@ -119,15 +120,16 @@ millions, and the CPU of the screen thread a frame. The floor is the same measur
 The row the brief asks about is 500 rows in one group with calls arriving. Its paired runs, 95th percentile of a key, the
 two quiet ones first:
 
-| Load at the start | 4 | 5 | 26 | 31 | 32 | 39 | 61 | 68 | 72 |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| Before | 5.2 ms | 4.3 ms | 11.3 ms | 9.7 ms | 19.5 ms | 53.4 ms | 151.1 ms | 18.6 ms | 4.7 ms |
-| After | 2.9 ms | 1.5 ms | 6.3 ms | 6.1 ms | 8.9 ms | 22.0 ms | 105.4 ms | 9.2 ms | 3.4 ms |
-| Work before | 65 M | 54 M | 73 M | 61 M | 64 M | 66 M | 234 M | 77 M | 67 M |
-| Work after | 43 M | 37 M | 47 M | 43 M | 42 M | 40 M | 106 M | 48 M | 44 M |
+| Load at the start | 4 | 5 | 26 | 31 | 32 | 39 | 59 | 59 | 61 | 68 | 72 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Before | 5.2 ms | 4.3 ms | 11.3 ms | 9.7 ms | 19.5 ms | 53.4 ms | 40.3 ms | 25.5 ms | 151.1 ms | 18.6 ms | 4.7 ms |
+| After | 2.9 ms | 1.5 ms | 6.3 ms | 6.1 ms | 8.9 ms | 22.0 ms | 27.3 ms | 13.0 ms | 105.4 ms | 9.2 ms | 3.4 ms |
+| Work before | 65 M | 54 M | 73 M | 61 M | 64 M | 66 M | 67 M | 61 M | 234 M | 77 M | 67 M |
+| Work after | 43 M | 37 M | 47 M | 43 M | 42 M | 40 M | 38 M | 42 M | 106 M | 48 M | 44 M |
 
-The load does not order them: it is a mean over a minute, and what a key meets is the moment. The seven busy runs are
-of four pairs of builds, each with the units that had joined the 1.0 line by then in both.
+The load does not order them: it is a mean over a minute, and what a key meets is the moment. The nine busy runs are
+of five pairs of builds. The two at 59 are of the last one, `000e0009c`: the quiet runs were made two commits before it, and
+the work of a key is the same.
 
 At a load of 970 the build this branch started from showed no key within 20 s. What is left is even: a profile of the
 screen thread has it asleep 91 % of the time, and the rest spread over the text of the rows. A group is laid out on each of
