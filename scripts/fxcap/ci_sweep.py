@@ -145,7 +145,7 @@ def read_core(path):
 
 def reading_index(units):
     """Every name a scenario goes by -- its unit's, and each binary's file
-    (`compact-inturn-fx` is the unit `compact-inturn`) -- to its unit."""
+    (`<base>-fx` is the unit `<base>`) -- to its unit."""
     index = {}
     for u in units:
         for name in (u.name, u.fx.name, u.xfx.name):

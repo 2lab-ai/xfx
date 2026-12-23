@@ -183,7 +183,8 @@ impl McpArgs {
         let count = self.matching.len();
         if count > 0 {
             self.selected %= count;
-            self.window_start = edge_start(self.window_start, count, self.selected, MOST_ROWS);
+            let items = self.item_rows(MOST_ROWS);
+            self.window_start = edge_start(self.window_start, count, self.selected, items);
         } else {
             self.selected = 0;
             self.window_start = 0;
@@ -241,7 +242,7 @@ impl McpArgs {
                         self.window_start,
                         self.matching.len(),
                         self.selected,
-                        MOST_ROWS,
+                        self.item_rows(MOST_ROWS),
                     );
                 }
                 None => self.lost = true,
@@ -263,6 +264,17 @@ impl McpArgs {
         }
     }
 
+    /// How many of `height` rows are completions: a list that overflows them
+    /// gives its last one to `↓ N more` (`visibleRowsWithMore`,
+    /// `src/core/shared/list_window.zig` v0.0.21).
+    fn item_rows(&self, height: u16) -> u16 {
+        if self.matching.len() > usize::from(height) && height > 1 {
+            height - 1
+        } else {
+            height
+        }
+    }
+
     /// Its rows, top first, exactly `height` of them, on a screen `cols` wide
     /// with the rows anchored at cell `anchor`.
     pub(crate) fn rows(
@@ -274,8 +286,9 @@ impl McpArgs {
     ) -> Vec<String> {
         let available = usize::from(cols).saturating_sub(usize::from(anchor));
         let count = self.matching.len();
-        let start = edge_start(self.window_start, count, self.selected, height);
-        let end = (start + usize::from(height)).min(count);
+        let items = self.item_rows(height);
+        let start = edge_start(self.window_start, count, self.selected, items);
+        let end = (start + usize::from(items)).min(count);
         let in_view: Vec<(&str, &str)> = self.matching[start..end]
             .iter()
             .map(|&index| {
@@ -304,19 +317,30 @@ impl McpArgs {
                 )
             })
             .collect();
+        if items < height && end < count && available > 0 {
+            painted.push(format!(
+                "{}{}{}{}",
+                " ".repeat(usize::from(anchor)),
+                palette.dim(),
+                clipped(&format!("\u{2193} {} more", count - end), available),
+                palette.reset()
+            ));
+        }
         painted.resize(usize::from(height), String::new());
         painted
     }
 
-    /// Moves the mark `delta` rows on, wrapping at either end, and says
-    /// whether there was a row to move to (`advanceSelection`).
-    pub(crate) fn step_by(&mut self, delta: i64) -> bool {
+    /// Moves the mark `delta` rows on, wrapping at either end, in a list
+    /// `height` rows high, and says whether there was a row to move to
+    /// (`advanceSelectionWithin`).
+    pub(crate) fn step_by(&mut self, delta: i64, height: u16) -> bool {
         let count = self.matching.len();
         if count == 0 {
             return false;
         }
         self.selected = advanced(self.selected, count, delta);
-        self.window_start = edge_start(self.window_start, count, self.selected, MOST_ROWS);
+        let items = self.item_rows(height);
+        self.window_start = edge_start(self.window_start, count, self.selected, items);
         true
     }
 
@@ -452,8 +476,9 @@ mod tests {
 
     #[test]
     fn the_rows_are_fxs_under_the_argument() {
-        // `fx-p5-mcp-verbs-40x120-complete-args`: six verbs in view at column
-        // 7, the text column as wide as the widest in view and two more.
+        // `fx-p5-ctrlo-mcp-args-40x120-open` v0.0.21: five verbs in view at
+        // column 7, the text column as wide as the widest in view and two
+        // more, and how many follow.
         let args = open("/mcp ");
         assert_eq!(
             plain(args.rows(120, 7, 6, PALETTE)),
@@ -463,7 +488,7 @@ mod tests {
                 "       add     add a server",
                 "       remove  remove a server and its login",
                 "       login   sign in to an HTTP server",
-                "       logout  sign out of an HTTP server",
+                "       \u{2193} 3 more",
             ]
         );
         assert_eq!(
@@ -512,13 +537,28 @@ mod tests {
     #[test]
     fn the_mark_wraps_and_the_window_follows_it() {
         let mut args = open("/mcp ");
-        assert!(args.step_by(-1));
+        assert!(args.step_by(-1, 6));
         assert_eq!(args.chosen(), Some("/mcp reject"));
         let rows = plain(args.rows(120, 7, 6, PALETTE));
-        assert_eq!(rows[5], "       reject   reject a project server");
-        assert_eq!(rows[0], "       add      add a server");
-        assert!(args.step_by(1));
+        assert_eq!(rows[4], "       reject   reject a project server");
+        assert_eq!(rows[0], "       remove   remove a server and its login");
+        assert_eq!(rows[5], "", "nothing follows the last");
+        // Up again, inside the rows in view: the window stays.
+        assert!(args.step_by(-1, 6));
+        assert_eq!(plain(args.rows(120, 7, 6, PALETTE)), rows);
+        assert!(args.step_by(2, 6));
         assert_eq!(args.chosen(), Some("/mcp list"));
+        // A list that fits, and one row, have none.
+        assert_eq!(
+            plain(args.rows(120, 7, 8, PALETTE))[7].trim(),
+            "reject   reject a project server"
+        );
+        assert_eq!(
+            plain(args.rows(120, 7, 1, PALETTE)),
+            ["       list  configured servers"]
+        );
+        // And it is cut to the cells there are.
+        assert_eq!(plain(args.rows(10, 7, 3, PALETTE))[2], "       \u{2193} 6");
     }
 
     #[test]
@@ -528,7 +568,7 @@ mod tests {
         assert!(!args.due(now));
         assert!(args.due(now + REFRESH));
         assert!(!args.refresh(verbs(), now));
-        args.step_by(1);
+        args.step_by(1, 6);
         let mut entries = verbs();
         entries[10].1 = "retrying".into();
         assert!(args.refresh(entries, now));
@@ -545,7 +585,7 @@ mod tests {
         // and Enter would have run that.
         let now = Instant::now();
         let mut args = McpArgs::open("/mcp remove ", verbs(), now).unwrap();
-        assert!(args.step_by(1));
+        assert!(args.step_by(1, 6));
         assert_eq!(args.chosen(), Some("/mcp remove remote"));
         let entries: Vec<(String, String)> = verbs()
             .into_iter()

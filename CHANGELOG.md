@@ -42,6 +42,15 @@ upstream `fx`.** What is and is not implemented lives in
 
 ### Fixed
 
+- Closing a menu gives back what you had typed, with its pictures and pasted
+  text. Escape and Ctrl+C close every menu, and so does Ctrl+D when nothing is
+  typed in it. None of them quits xfx any more, and Ctrl+O no longer hides a menu.
+- `/model <id> <level>` works before the model list has loaded, and a refused level
+  says which ones the model has. The columns under `/model ` follow the text
+  however it got there, so a pasted line works too. They start on the level and
+  speed in use, and the footer shows no speed before you choose one.
+- `/usage` and `/effort` search as you type. `Ctrl+R` reads `/usage` again.
+- On exit the command that resumes the session has a line to itself.
 - A busy provider, a lost connection or a cut answer no longer ends the turn. The
   request goes again after 1, 2, 4, 8, 16 and then 30 seconds, and the row says
   why and which try it is. A cut answer is replaced by the whole one. Escape
@@ -101,6 +110,12 @@ upstream `fx`.** What is and is not implemented lives in
   name, and `<br>` starts a new line in a cell.
 - The numbers of a list line up from 1 to 999, what is nested in an item moves
   with its number, and a wrapped list item in a quote continues under its text.
+- A question of the model's keeps its line breaks and shows Markdown, and so does
+  each choice's description. A question taller than the screen is cut short and
+  its choices scroll, where it was refused before.
+- An empty custom answer to a question is no longer sent. The field stays open.
+- Ctrl+J, the composer's new line, no longer answers a question, a permission
+  question or a rule's confirmation. Only Enter does.
 
 ### Changed
 
@@ -114,6 +129,9 @@ upstream `fx`.** What is and is not implemented lives in
   dropped; one that was written stays.
 - `xfx ask --json` writes `assistant_restarted` when an answer was cut and starts
   over. Its `discarded` is the text to drop. `final` holds only the whole answer.
+- While xfx compacts, the row says how far it has come and for how long, as in
+  `Compacting 23% (53s)`, and one line in the transcript says how long it took.
+  A turn's own time no longer counts it.
 - A turn has no step limit unless `max_agent_steps` or `XFX_MAX_AGENT_STEPS`
   sets one. The default was 25. A goal run from the command line stops after 200
   steps when neither is set.

@@ -73,8 +73,6 @@ pub(crate) enum MenuAction {
     Down,
     /// Put the marked choice's command in the composer. Enter.
     Use,
-    /// Close it. Escape.
-    Close,
 }
 
 impl MenuAction {
@@ -88,7 +86,6 @@ impl MenuAction {
             Action::Up | Action::ControlK => Some(Self::Up),
             Action::Down | Action::ControlJ => Some(Self::Down),
             Action::Submit => Some(Self::Use),
-            Action::Escape => Some(Self::Close),
             _ => None,
         }
     }
@@ -371,14 +368,9 @@ fn action_row(
     row
 }
 
-/// What the hint row says while the picker is up, on a screen `cols` wide: the
-/// widest of [`KEY_HELP`] that fits, and the narrowest when none does.
+/// What the hint row says while the menu is up, on a screen `cols` wide.
 pub(crate) fn key_help(cols: u16) -> &'static str {
-    KEY_HELP
-        .iter()
-        .copied()
-        .find(|candidate| cells(candidate) <= usize::from(cols))
-        .unwrap_or(KEY_HELP[KEY_HELP.len() - 1])
+    super::picker::keys_that_fit(&KEY_HELP, cols)
 }
 
 #[cfg(test)]

@@ -489,9 +489,9 @@ pub(crate) enum UiEvent {
         notice: super::notice::Notice,
         access: Option<crate::workspace::access::WorkspaceAccess>,
     },
-    /// Where a compaction is: begun, sending its notes request, or over
-    /// ([`super::compaction`]). The band's row only -- upstream writes
-    /// nothing of a compaction into the transcript. Not terminal: an
+    /// Where a compaction is: begun, how far its notes have come, or over
+    /// ([`super::compaction`]). The band's row, and one line in the
+    /// transcript for one that succeeded. Not terminal: an
     /// automatic one ends inside a turn, and a manual one ends no turn.
     Compaction(super::compaction::Update),
     /// The runtime cannot continue. **Terminal.**
@@ -1487,7 +1487,7 @@ pub(crate) enum TurnWork {
     Workspace(crate::workspace::access::Action),
     /// `/compact`: compact the conversation, between turns. Work because it
     /// asks the model for notes and writes the session's log; answered with
-    /// [`UiEvent::Compaction`] updates and nothing in the transcript.
+    /// [`UiEvent::Compaction`] updates.
     Compact,
 }
 

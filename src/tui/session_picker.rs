@@ -265,8 +265,6 @@ pub(crate) enum FolderAnswer {
     Restart,
     /// `n`: the session is opened here, and works here from then on.
     Here,
-    /// Escape: back to the list.
-    Back,
     /// No answer. The question takes no text, so what is typed or pasted at
     /// it does not change the search, and with it the row it is about.
     None,
@@ -297,9 +295,6 @@ pub(crate) enum SessionAction {
     Scope,
     /// Resume the marked session. Enter.
     Resume,
-    /// Close it and empty the search (`cancelSessionMenu`,
-    /// `app_input_runtime.zig:3300-3307`). Escape.
-    Close,
 }
 
 impl SessionAction {
@@ -313,7 +308,6 @@ impl SessionAction {
             Action::PageDown => Some(Self::Page(true)),
             Action::Tab | Action::BackTab => Some(Self::Scope),
             Action::Submit => Some(Self::Resume),
-            Action::Escape => Some(Self::Close),
             _ => None,
         }
     }
@@ -558,7 +552,7 @@ impl SessionPicker {
 
     /// The session of another folder the picker asks about, and what `event`
     /// answers. `None` when it asks nothing, or for a key that leaves the
-    /// question: a move, the other scope, the way out of the session.
+    /// question: Escape, a move, the other scope, the way out of the session.
     pub(crate) fn answers(&self, event: &Input) -> Option<(String, FolderAnswer)> {
         let Some((id, ResumeFailure::OtherFolder)) = &self.failure else {
             return None;
@@ -566,9 +560,9 @@ impl SessionPicker {
         let answer = match event {
             Input::Action(Action::Submit) | Input::Text('y' | 'Y') => FolderAnswer::Restart,
             Input::Text('n' | 'N') => FolderAnswer::Here,
-            Input::Action(Action::Escape) => FolderAnswer::Back,
             Input::Action(
-                Action::Up
+                Action::Escape
+                | Action::Up
                 | Action::Down
                 | Action::PageUp
                 | Action::PageDown
@@ -584,6 +578,11 @@ impl SessionPicker {
         Some((id.clone(), answer))
     }
 
+    /// Whether it asks where to open the marked session.
+    pub(crate) fn asks_folder(&self) -> bool {
+        matches!(self.failure, Some((_, ResumeFailure::OtherFolder)))
+    }
+
     /// Escape at the question: the list, as it was.
     pub(crate) fn drop_question(&mut self) {
         self.failure = None;
@@ -593,6 +592,11 @@ impl SessionPicker {
     pub(crate) fn resuming(&mut self, id: String) {
         self.failure = None;
         self.pending = Some(id);
+    }
+
+    /// Whether a session chosen here is on its way in.
+    pub(crate) fn is_resuming(&self) -> bool {
+        self.pending.is_some()
     }
 
     /// The runtime could not resume `id`: the row under the header says why,
@@ -1107,14 +1111,12 @@ fn age(updated_at_ms: i64, now_ms: i64) -> String {
 impl SessionPicker {
     /// What the hint row says while the picker is up, on a screen `cols` wide.
     pub(crate) fn key_help(&self, cols: u16) -> &'static str {
-        let rows: &[&'static str] = match self.failure {
-            Some((_, ResumeFailure::OtherFolder)) => &FOLDER_HELP,
-            _ => &KEY_HELP,
+        let keys: &[&'static str] = if self.asks_folder() {
+            &FOLDER_HELP
+        } else {
+            &KEY_HELP
         };
-        rows.iter()
-            .copied()
-            .find(|candidate| cells(candidate) <= usize::from(cols))
-            .unwrap_or(rows[rows.len() - 1])
+        super::picker::keys_that_fit(keys, cols)
     }
 }
 
@@ -1696,10 +1698,7 @@ mod tests {
             SessionAction::of(Action::Submit),
             Some(SessionAction::Resume)
         );
-        assert_eq!(
-            SessionAction::of(Action::Escape),
-            Some(SessionAction::Close)
-        );
+        assert_eq!(SessionAction::of(Action::Escape), None);
         assert_eq!(SessionAction::of(Action::Backspace), None);
     }
 
@@ -1747,14 +1746,19 @@ mod tests {
             (Input::Action(Action::Submit), FolderAnswer::Restart),
             (Input::Text('y'), FolderAnswer::Restart),
             (Input::Text('n'), FolderAnswer::Here),
-            (Input::Action(Action::Escape), FolderAnswer::Back),
             (Input::Text('x'), FolderAnswer::None),
             (Input::Action(Action::Backspace), FolderAnswer::None),
             (Input::Action(Action::PasteStart), FolderAnswer::None),
         ] {
             assert_eq!(picker.answers(&event), Some(("s14".to_string(), answer)));
         }
-        for leaves in [Action::Down, Action::Tab, Action::Cancel, Action::Eof] {
+        for leaves in [
+            Action::Escape,
+            Action::Down,
+            Action::Tab,
+            Action::Cancel,
+            Action::Eof,
+        ] {
             assert_eq!(picker.answers(&Input::Action(leaves)), None);
         }
         // A move goes back to the list.

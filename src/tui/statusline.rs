@@ -112,8 +112,6 @@ pub(crate) enum MenuAction {
     /// Flip the marked row. Enter, Left and Right: with two values each,
     /// cycling either way is a flip (`cycleChange`, `settings_catalog.zig:332-341`).
     Flip,
-    /// Close it. Escape.
-    Close,
 }
 
 impl MenuAction {
@@ -130,7 +128,6 @@ impl MenuAction {
             Action::Up | Action::ControlK => Some(Self::Up),
             Action::Down | Action::ControlJ => Some(Self::Down),
             Action::Submit | Action::Left | Action::Right => Some(Self::Flip),
-            Action::Escape => Some(Self::Close),
             _ => None,
         }
     }
@@ -287,14 +284,9 @@ fn value_column(cols: u16) -> usize {
     (indent + widest + COLUMN_GAP).min(usize::from(cols))
 }
 
-/// What the hint row says while the picker is up, on a screen `cols` wide: the
-/// widest of [`KEY_HELP`] that fits, and the narrowest when none does.
+/// What the hint row says while the menu is up, on a screen `cols` wide.
 pub(crate) fn key_help(cols: u16) -> &'static str {
-    KEY_HELP
-        .iter()
-        .copied()
-        .find(|candidate| cells(candidate) <= usize::from(cols))
-        .unwrap_or(KEY_HELP[KEY_HELP.len() - 1])
+    super::picker::keys_that_fit(&KEY_HELP, cols)
 }
 
 /// The session title as the footer shows it: its control characters dropped
@@ -789,7 +781,7 @@ mod tests {
         for flip in [Action::Submit, Action::Left, Action::Right] {
             assert_eq!(MenuAction::of(flip), Some(MenuAction::Flip), "{flip:?}");
         }
-        assert_eq!(MenuAction::of(Action::Escape), Some(MenuAction::Close));
+        assert_eq!(MenuAction::of(Action::Escape), None);
         for other in [
             Action::Tab,
             Action::Backspace,

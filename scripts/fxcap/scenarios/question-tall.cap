@@ -1,0 +1,50 @@
+# A question taller than the screen: it is cut short before a choice gives up a
+# row, and the choices scroll with the mark. Then a batch whose custom answer
+# is sent empty and of blanks alone, which answers nothing.
+gateway question-tall.json
+wait 3
+type read it
+key Enter
+until shown enter answer
+wait 1
+snap tall
+resize 14x120
+wait 1.5
+snap short
+key Down Down Down
+wait 0.4
+snap short-down3
+key Up Up Up Up
+wait 0.4
+snap short-other
+type typed
+wait 0.4
+snap short-typed
+resize 40x120
+wait 1.5
+snap back
+key Enter
+wait 2.5
+snap answered
+type name it
+key Enter
+until shown enter answer
+wait 1
+key 3
+wait 0.4
+key Enter
+wait 0.6
+snap empty
+key Space Space
+wait 0.4
+key Enter
+wait 0.6
+snap blanks
+type ok
+key Enter
+wait 0.6
+snap next
+key 1
+wait 2.5
+snap named
+gwlog

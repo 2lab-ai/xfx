@@ -970,6 +970,10 @@ pub struct TurnTiming {
     pub started_at_ms: i64,
     /// The `turn_concluded` frame's, for a turn that has one.
     pub concluded_at_ms: Option<i64>,
+    /// How much of the time between was spent on compactions, which the
+    /// turn's summary row leaves out: from the frame before each checkpoint
+    /// to the checkpoint.
+    pub compacted_ms: i64,
     /// Out as the turn's summary row said it (`turn_output_tokens`), or, on
     /// a frame from before that was kept, what the provider reported for the
     /// answering step. `None` when its `usage_recorded` frame said neither or
@@ -4238,6 +4242,10 @@ fn apply(state: &mut DurableState, envelope: &EventEnvelope) -> Result<(), Strin
                 compacted: compacted.clone(),
                 count,
             });
+            if let Some(turn) = state.turns.last_mut().filter(|turn| turn.outcome.is_none()) {
+                let spent = envelope.timestamp_ms - state.updated_at_ms;
+                turn.timing.compacted_ms += spent.max(0);
+            }
         }
     }
 
@@ -5823,6 +5831,7 @@ mod tests {
             TurnTiming {
                 started_at_ms: 1_002,
                 concluded_at_ms: Some(1_004),
+                compacted_ms: 0,
                 output_tokens: Some(40),
             }
         );
@@ -5831,6 +5840,7 @@ mod tests {
             TurnTiming {
                 started_at_ms: 1_005,
                 concluded_at_ms: Some(1_006),
+                compacted_ms: 0,
                 output_tokens: None,
             }
         );
@@ -7684,6 +7694,10 @@ mod tests {
         events.push(concluded());
         let state = reduce(events).expect("the turn's later frames are taken");
         assert_eq!(state.checkpoint.as_ref().map(|c| c.covered_turns), Some(1));
+        // The frame before the checkpoint to the checkpoint, and only of the
+        // turn it stopped: `frame` stamps them a millisecond apart.
+        let compacted: Vec<_> = state.turns.iter().map(|t| t.timing.compacted_ms).collect();
+        assert_eq!(compacted, [0, 1]);
         assert_eq!(
             state
                 .history_messages(Wire::VercelGateway, &state.model)

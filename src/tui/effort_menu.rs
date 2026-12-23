@@ -70,7 +70,7 @@ const CURRENT: &str = "current";
 const KEY_HELP: [&str; 5] = [
     "\u{2191}\u{2193} navigate     enter use     esc close",
     "\u{2191}\u{2193} navigate  enter use  esc close",
-    "\u{2191}\u{2193} move  enter  esc",
+    "\u{2191}\u{2193} move  enter use  esc",
     "enter use  esc close",
     "enter esc",
 ];
@@ -93,8 +93,6 @@ pub(crate) enum EffortAction {
     /// Apply the marked level (`submitEffortMenuSelection`,
     /// `app_input_runtime.zig:2876-2884`). Enter.
     Use,
-    /// Close it (`cancelEffortMenu`, `:2869-2873`). Escape.
-    Close,
 }
 
 impl EffortAction {
@@ -110,7 +108,6 @@ impl EffortAction {
             Action::PageUp => Some(Self::Page(false)),
             Action::PageDown => Some(Self::Page(true)),
             Action::Submit => Some(Self::Use),
-            Action::Escape => Some(Self::Close),
             _ => None,
         }
     }
@@ -179,11 +176,6 @@ impl EffortMenu {
     /// cannot apply one model's level to another and name it for the second.
     pub(crate) fn is_for(&self, provider: ProviderId, model: &str) -> bool {
         self.provider == provider && self.id == model
-    }
-
-    /// Search query currently filtering the levels.
-    pub(crate) fn query(&self) -> &str {
-        &self.query
     }
 
     /// Applies a shared fuzzy Filter to level labels. Clearing restores the
@@ -301,7 +293,7 @@ impl EffortMenu {
         if indices.is_empty() && !self.query.is_empty() {
             let row = usize::from(layout.first_item_row).min(rows.len().saturating_sub(1));
             rows[row] = super::frame::clip(
-                &format!("{}no matching levels{}", palette.dim(), palette.reset()),
+                &format!("{}No levels found.{}", palette.dim(), palette.reset()),
                 cols,
             )
             .to_string();
@@ -350,7 +342,7 @@ impl EffortMenu {
     /// `Effort N` and the model (`composeHeaderRow`, `:90-106`).
     fn header(&self, cols: u16, palette: Palette) -> String {
         let width = usize::from(cols);
-        let title = format!("Effort {}", self.options.len());
+        let title = format!("Effort {}", self.filtered_indices().len());
         let mut row = format!(
             "{}{}{}",
             palette.subtitle(),
@@ -367,13 +359,10 @@ impl EffortMenu {
         row
     }
 
-    /// The widest level's label, in cells (`labelColumnWidth`, `:108-112`).
+    /// The widest listed level's label, in cells (`labelColumnWidth`,
+    /// `:108-112`).
     fn widest_label(&self) -> usize {
-        self.options
-            .iter()
-            .map(|option| cells(option.display()))
-            .max()
-            .unwrap_or(0)
+        self.levels().into_iter().map(cells).max().unwrap_or(0)
     }
 
     /// Where everything goes in `row_budget` rows (`Layout.build`, `:24-35`).
@@ -470,14 +459,9 @@ fn row_budget(terminal_rows: u16, input_extra: u16) -> u16 {
         .clamp(1, MOST_ROWS)
 }
 
-/// What the hint row says while the menu is up, on a screen `cols` wide: the
-/// widest of [`KEY_HELP`] that fits, and the narrowest when none does.
+/// What the hint row says while the menu is up, on a screen `cols` wide.
 pub(crate) fn key_help(cols: u16) -> &'static str {
-    KEY_HELP
-        .iter()
-        .copied()
-        .find(|candidate| cells(candidate) <= usize::from(cols))
-        .unwrap_or(KEY_HELP[KEY_HELP.len() - 1])
+    super::picker::keys_that_fit(&KEY_HELP, cols)
 }
 
 #[cfg(test)]
@@ -732,7 +716,7 @@ mod tests {
             key_help(38),
             "\u{2191}\u{2193} navigate  enter use  esc close"
         );
-        assert_eq!(key_help(32), "\u{2191}\u{2193} move  enter  esc");
+        assert_eq!(key_help(32), "\u{2191}\u{2193} move  enter use  esc");
         assert_eq!(key_help(18), "enter esc");
     }
 
@@ -741,7 +725,7 @@ mod tests {
         assert_eq!(EffortAction::of(Action::Up), Some(EffortAction::Up));
         assert_eq!(EffortAction::of(Action::ControlJ), Some(EffortAction::Down));
         assert_eq!(EffortAction::of(Action::Submit), Some(EffortAction::Use));
-        assert_eq!(EffortAction::of(Action::Escape), Some(EffortAction::Close));
+        assert_eq!(EffortAction::of(Action::Escape), None);
         assert_eq!(EffortAction::of(Action::Tab), None);
         assert_eq!(EffortAction::of(Action::Backspace), None);
     }
@@ -755,7 +739,6 @@ mod tests {
         assert!(menu.levels().is_empty());
         assert!(menu.set_query(""));
         assert_eq!(menu.selected(), &Effort::Named("high".to_string()));
-        assert_eq!(menu.query(), "");
     }
 
     #[test]
@@ -764,5 +747,28 @@ mod tests {
         menu.set_query("missing");
         assert!(menu.levels().is_empty());
         assert_eq!(menu.options.len(), 5);
+    }
+
+    #[test]
+    fn an_empty_result_says_so_in_every_size_and_goes_with_the_search() {
+        // The header counts what the search finds, and the message is the row
+        // a short or narrow band keeps.
+        let mut menu = astra(&Effort::Named("high".to_string()));
+        menu.set_query("absent");
+        let height = menu.height(40, 0);
+        let rows = menu.rows(100, height, PALETTE);
+        assert_eq!(plain(&rows[0]), "Effort 0  openai/gpt-6-astra");
+        assert_eq!(plain(rows.last().expect("rows")), "No levels found.");
+        assert!(!menu.step_by(1, 3), "there is no row to move to");
+        for height in 1..=height {
+            for width in 1..=24 {
+                let rows = menu.rows(width, height, PALETTE);
+                assert_eq!(rows.len(), usize::from(height));
+                assert!(rows.iter().all(|row| cells(row) <= usize::from(width)));
+            }
+        }
+        menu.set_query("hi");
+        assert_eq!(menu.levels(), ["high", "xhigh"]);
+        assert_eq!(menu.selected(), &Effort::Named("high".to_string()));
     }
 }

@@ -304,8 +304,8 @@ jobs:
         run: ./scripts/check-tui-preflight-cost.sh
 
       # The `@` picker searches its whole index again on every keystroke, on
-      # the thread that paints, so one keystroke's search is held to the 8 ms
-      # frame over fx's own 100,000-entry benchmark. Measured here for the
+      # the thread that paints, so one keystroke's search is held to fx's 16 ms
+      # over fx's own 100,000-entry benchmark. Measured here for the
       # same reasons as the output check: release, and alone. The script
       # prints the load beside the figures.
       - name: The @ search still fits inside a frame

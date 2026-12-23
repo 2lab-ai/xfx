@@ -25,8 +25,8 @@
 //!
 //! The launch probe follows that order rather than joining it: only once the
 //! terminal is raw can a `CSI 6n` be asked and its answer read back off
-//! standard input, which is what tells the session how much of the shell's
-//! output to push above the band (see [`probe`]). The palette's own question
+//! standard input, which is what tells the session where the shell's output
+//! ends (see [`probe`]). The palette's own question
 //! rides in the same write and the same read ([`theme`]), so the launch spends
 //! one deadline rather than two.
 //!
@@ -71,6 +71,15 @@ pub fn should_run(cli: &Cli) -> bool {
 
 /// Runs the TUI on the calling thread, which must be the process's main thread.
 pub fn run_blocking(cli: Cli) -> ExitCode {
+    /// Runs last, after whatever a session or its failure still had to say on
+    /// the terminal, and on a panic's way out as well.
+    struct LetGo;
+    impl Drop for LetGo {
+        fn drop(&mut self) {
+            term::let_go();
+        }
+    }
+    let _last = LetGo;
     let (resume, bash_only) = match cli.command {
         Command::Interactive { resume, bash_only } => (resume, bash_only),
         _ => (None, false),
@@ -138,8 +147,8 @@ fn start_over(config: &crate::config::RuntimeConfig, id: &str) -> ExitCode {
 /// How a session that ran to its end left.
 struct Exit {
     code: ExitCode,
-    /// Upstream's way back in (`formatResumeHandoff`, `render.zig:795-810`):
-    /// the line that names the session to resume, written to standard output
+    /// Upstream's way back in (`formatResumeHandoff`, `render.zig:964@v0.0.21`):
+    /// the lines that name the session to resume, written to standard output
     /// once the terminal has been given back. `None` for a session with nothing
     /// to come back to ([`worker::Worker::resumable`]).
     handoff: Option<String>,
@@ -325,6 +334,7 @@ fn session(
     // The terminal is back, so the signals go back too -- before `wakeup` is
     // dropped, because the handlers were handed its write end and outlive it.
     signals::release();
+    signals::let_go_on_death();
     // The first failure wins, and the restore was attempted either way: a
     // screen error that happened while xfx still had the terminal is the one
     // worth reporting, and a terminal left raw is worse than either.
@@ -446,9 +456,9 @@ fn hold(
         announce(tmux)?;
     }
 
-    // Where the shell left the cursor decides how much of its output has to be
-    // pushed above the band, and how big the screen is decides where the band
-    // goes. Both are measured here, after the mode set and before anything is
+    // Where the shell left the cursor decides which row the session starts on,
+    // and how big the screen is decides where the band goes. Both are measured
+    // here, after the mode set and before anything is
     // drawn, for the same reason the handler installation is: they read and
     // write, either can fail, and a failure inside `hold` travels back through
     // the caller's restore instead of escaping above it with the terminal still
@@ -472,35 +482,25 @@ fn hold(
     // locked session sets no global.
     let theme_locked = theme::decided(env_theme.as_deref());
     let ask_background = !theme_locked;
-    // The longer of the two deadlines when both questions are on the wire,
-    // because they are waited for in one read; the cursor's own when the
-    // palette is already settled.
-    let deadline = if ask_background {
-        probe::DEADLINE.max(theme::DEADLINE)
-    } else {
-        probe::DEADLINE
-    };
     let mut cursor = probe::CursorProbe::new();
-    // The profile's `startup_scrollback`, read once: whether the launch pushes
-    // the shell's output away or starts under it ([`probe::launch_origin`]).
-    let scrollback = config.startup_scrollback;
+    // What the launch keeps free under its start: a resume has no welcome.
+    let reserve = if replay.is_some() {
+        0
+    } else {
+        probe::STARTUP_BODY_ROWS
+    };
     let screen = settle_screen(
         || {
-            let reply = cursor.read_reply(ask_background, Instant::now() + deadline)?;
+            let reply = cursor.read_reply(ask_background, Instant::now() + probe::DEADLINE)?;
             let (rows, columns) = term::window_size();
-            // A terminal that does not answer within the deadline is treated as
-            // row 1 -- xfx starts at the bottom of what it can prove rather
-            // than painting over something it cannot see.
-            let cursor_row = reply.map_or(UNKNOWN_CURSOR_ROW, |(row, column)| {
-                probe::start_row(row, column, rows)
-            });
+            let cursor_row = reply.map(|(row, column)| probe::start_row(row, column, rows));
             Ok(Screen {
                 cursor_row,
                 rows,
                 columns,
             })
         },
-        |screen| push_scrollback(screen, scrollback),
+        |screen| push_scrollback(screen, reserve),
         signals::take_winch,
     )?;
 
@@ -552,10 +552,10 @@ fn hold(
     band.invalidate(geometry.rows, geometry.cols);
 
     let mut shell = shell::Shell::new(config, geometry, palette, theme_locked, worker.handle());
-    // The rows above the session's first are the shell's: with
-    // `startup_scrollback` off the band floats under them rather than on the
-    // first row (`initViewportWithReservedRows`, `app_lifecycle.zig:961`).
-    shell.document_landed(u32::from(origin(&screen, scrollback).row - 1));
+    // The rows above the session's first are the shell's, and the band floats
+    // under them (`initViewportWithReservedRows`,
+    // `app_lifecycle.zig:875@v0.0.21`).
+    shell.document_landed(u32::from(origin(&screen, reserve).row - 1));
     shell.set_ultra_marker(theme::ultra_marker(
         colorterm.as_deref(),
         term_program.as_deref(),
@@ -641,7 +641,10 @@ fn open(
 struct Screen {
     /// The row the shell left the cursor on, one-based -- or the one under it,
     /// when the cursor was past the first column ([`probe::start_row`]).
-    cursor_row: u16,
+    ///
+    /// `None` when nobody can say: the terminal did not answer, or was resized
+    /// through every measurement of it.
+    cursor_row: Option<u16>,
     rows: u16,
     columns: u16,
 }
@@ -650,16 +653,7 @@ struct Screen {
 /// settling.
 const MEASUREMENTS: usize = 3;
 
-/// The cursor row a launch uses when it cannot know where the cursor is.
-///
-/// The top of the screen, because it is the reading that claims the least:
-/// nothing is above row 1, so nothing is pushed and nothing is scrolled on a
-/// guess. It is what a terminal that never answers `CSI 6n` gets, and what a
-/// launch that could not be measured without a resize landing in the middle of
-/// it gets too.
-const UNKNOWN_CURSOR_ROW: u16 = 1;
-
-/// Measures the screen and pushes the shell's output above the band into
+/// Measures the screen and pushes what has to make room for the launch into
 /// scrollback, **as one transaction**.
 ///
 /// The launch reads two numbers -- where the cursor is, and how big the screen
@@ -682,13 +676,12 @@ const UNKNOWN_CURSOR_ROW: u16 = 1;
 /// * A resize *during a push* is the one a measurement-only check misses. The
 ///   push cannot be taken back -- those rows are in the terminal's scrollback
 ///   now -- but it can be **repeated**, and repeating it is safe in the only
-///   direction that matters: everything above the old cursor has already left
-///   the screen, so a second push moves blank rows. Pushing more than was there
-///   costs blank rows; pushing less opens the band on top of the shell's own
-///   output.
+///   direction that matters: the next one is computed from where the cursor is
+///   then. Pushing more than was needed costs rows that are still in
+///   scrollback; pushing less opens the band on top of the shell's own output.
 /// * The **last** attempt gets the reading that assumes the worst -- the cursor
-///   treated as being on the bottom row, so the whole screen goes into
-///   scrollback -- and is still post-checked like every other one. A final push
+///   treated as being on the bottom row, so the most a launch can need is
+///   pushed -- and is still post-checked like every other one. A final push
 ///   that returned unchecked would hand back a geometry the flag had already
 ///   invalidated, and the push it was computed from would be the one thing
 ///   nothing downstream can repair: the loop would re-solve the band on the
@@ -702,7 +695,7 @@ const UNKNOWN_CURSOR_ROW: u16 = 1;
 ///
 /// **When even the last attempt is invalidated, the launch claims nothing.** It
 /// takes one fresh measurement for the geometry, consumes the flag with it, and
-/// reports [`UNKNOWN_CURSOR_ROW`] -- pushing nothing further, because every
+/// reports the cursor unknown -- pushing nothing further, because every
 /// number it has about what is on that screen has been contradicted. That is
 /// the one path on which xfx may open its band over rows the shell wrote, and
 /// it is still the safe side of the trade: a push computed from numbers already
@@ -734,7 +727,7 @@ fn settle_screen(
         if attempt == MEASUREMENTS {
             // The last word xfx gets, so it is the one that assumes the least
             // about what survived.
-            screen.cursor_row = screen.rows;
+            screen.cursor_row = Some(screen.rows);
         }
         push(&screen)?;
         if !resized() {
@@ -745,23 +738,22 @@ fn settle_screen(
     }
     let mut screen = sample()?;
     resized();
-    screen.cursor_row = UNKNOWN_CURSOR_ROW;
+    screen.cursor_row = None;
     Ok(screen)
 }
 
-/// Scrolls the shell's output above the band into scrollback, on the screen:
-/// all of it, or -- with `startup_scrollback` off -- only what leaves the
-/// launch too few rows under its start.
+/// Scrolls into scrollback what of the shell's output leaves the launch fewer
+/// than `reserve` rows under its start.
 ///
 /// The amount lives in [`probe::launch_origin`] and the mechanics in
 /// [`probe::push_lines`], against a writer it is handed, so that what the push
 /// does to a screen is a test rather than a claim; this hands it the real one.
 /// Nothing is erased here -- what leaves the top of the screen goes into the
 /// terminal's own scrollback, where the user can still reach it.
-fn push_scrollback(screen: &Screen, scrollback: bool) -> io::Result<()> {
+fn push_scrollback(screen: &Screen, reserve: u16) -> io::Result<()> {
     probe::push_lines(
         &mut deliver::RawTty::stdout(),
-        origin(screen, scrollback).push,
+        origin(screen, reserve).push,
         screen.rows,
         screen.columns,
     )
@@ -770,10 +762,10 @@ fn push_scrollback(screen: &Screen, scrollback: bool) -> io::Result<()> {
 /// Where the launch on `screen` starts, and what it pushes to start there
 /// ([`probe::launch_origin`]), against the document rows a band at the bottom
 /// of that screen leaves.
-fn origin(screen: &Screen, scrollback: bool) -> probe::Origin {
+fn origin(screen: &Screen, reserve: u16) -> probe::Origin {
     let content_bottom = layout::solve(screen.rows, screen.columns, layout::INITIAL_INPUT_ROWS)
         .map_or(screen.rows, |geometry| geometry.content_bottom);
-    probe::launch_origin(screen.cursor_row, screen.rows, content_bottom, scrollback)
+    probe::launch_origin(screen.cursor_row, content_bottom, reserve)
 }
 
 /// Announces the session on the wire.
@@ -1062,7 +1054,7 @@ mod tests {
 
     fn screen(cursor_row: u16, rows: u16) -> Screen {
         Screen {
-            cursor_row,
+            cursor_row: Some(cursor_row),
             rows,
             columns: 80,
         }
@@ -1126,11 +1118,11 @@ mod tests {
     }
 
     #[test]
-    fn the_last_attempt_pushes_the_whole_screen_and_is_checked_like_the_others() {
+    fn the_last_attempt_takes_the_cursor_for_the_bottom_row_and_is_checked_like_the_others() {
         // Two attempts lost to resizes during their pushes, and a third that
         // settles. The third gets the reading that assumes the worst -- the
-        // cursor on the bottom row, so the whole screen goes to scrollback --
-        // and is still post-checked, which is what lets it return at all.
+        // cursor on the bottom row, which the most is pushed for -- and is
+        // still post-checked, which is what lets it return at all.
         let launch = Launch::new(
             &[screen(7, 24), screen(11, 40), screen(3, 50)],
             &[false, false, true, false, true, false, false],
@@ -1147,7 +1139,7 @@ mod tests {
     #[test]
     fn a_resize_during_the_final_push_is_never_returned_as_a_settled_screen() {
         // The case an unchecked final push hides. All three attempts are lost,
-        // the third while its whole-screen push is on the wire -- so the
+        // the third while its push is on the wire -- so the
         // geometry that push was computed from is already contradicted, and
         // returning it would hand the band numbers the flag has invalidated
         // *and* leave the loop to take that flag and drop it.
@@ -1163,7 +1155,7 @@ mod tests {
              the flag had already contradicted"
         );
         assert_eq!(
-            settled.cursor_row, UNKNOWN_CURSOR_ROW,
+            settled.cursor_row, None,
             "a launch that could not settle still claimed to know what was \
              above the cursor"
         );
@@ -1188,7 +1180,7 @@ mod tests {
         );
         let settled = launch.settle().expect("settle");
         assert_eq!((settled.rows, settled.columns), (30, 80));
-        assert_eq!(settled.cursor_row, UNKNOWN_CURSOR_ROW);
+        assert_eq!(settled.cursor_row, None);
         assert!(
             launch.pushes().is_empty(),
             "the launch scrolled a screen it had no valid measurement of: {:?}",
@@ -1233,7 +1225,7 @@ mod tests {
                 "with resizes {resizes:?} the band would be solved from a screen \
                  the launch had already re-measured"
             );
-            if settled.cursor_row != UNKNOWN_CURSOR_ROW {
+            if settled.cursor_row.is_some() {
                 assert_eq!(
                     launch.pushes().last().copied(),
                     Some(settled),

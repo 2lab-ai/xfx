@@ -150,7 +150,7 @@ const UNKNOWN_PANIC: &str = "a turn panicked with a payload that is not text";
 /// than send it at a speed the user did not choose. xfx's words, with the way
 /// out in them.
 const ULTRAFAST_UNAVAILABLE: &str =
-    "Ultra mode is unavailable for this model; run /ultrafast off or choose a model that offers it";
+    "Ultrafast mode is unavailable for this model; run /ultrafast off or choose a model that offers it";
 
 /// What a turn in Ultra mode says, once, when a response's finish did not
 /// confirm the Ultra tier (`orchestrator.zig:8015-8022`): upstream's words,
@@ -4276,9 +4276,9 @@ async fn run_turn(
 /// `context_compaction` target, `input_interrupt_runtime.zig:77-90`): the
 /// notes request is cancelled with the work's own token, and what was queued
 /// behind it goes with it. The ending is sent through `send_terminal`, so a
-/// cancellation cannot drop the one event that clears the row. Nothing about
-/// a compaction is written into the transcript, which is upstream's tested
-/// contract (`tui-compaction-activity.test.ts:228-241`).
+/// cancellation cannot drop the one event that clears the row. The transcript
+/// gets the one line of a compaction that succeeded, and nothing else about it
+/// (`assertCompactionQuiet`, `tui-compaction-activity.test.ts:319-343@v0.0.21`).
 async fn run_compact(
     state: &mut Runtime,
     events: &Sender<UiEvent>,
@@ -4339,7 +4339,11 @@ async fn compact_between_turns(
             Origin::Manual,
             "ContextCompactionUnavailable",
         );
-        return Feedback::NotStarted;
+        return if state.provider.is_none() {
+            Feedback::NoCredential
+        } else {
+            Feedback::NotStarted
+        };
     }
     if let Some(open) = state.conversation.as_mut() {
         open.recorder.conclude_left_turn();
@@ -4368,11 +4372,23 @@ fn transaction_failed(context: Context, stage: &str, origin: Origin, err: &str) 
     }
 }
 
+/// Tells the band how far a compaction's notes have come, from inside the
+/// stream that brings them: the thread waits for room, as it does for a turn's
+/// text (`bridge`'s sink), and a stopped compaction waits for nothing.
+fn tell_notes(
+    events: &Sender<UiEvent>,
+    token: &tokio_util::sync::CancellationToken,
+    progress: compact::Progress,
+) {
+    let told = UiEvent::Compaction(Update::Notes(progress));
+    let _ = bridge::park_on(bridge::send_ui(events, token, told));
+}
+
 /// Plans, asks for, and saves one compaction of the open conversation, and
 /// says how it ended. The band is told when it begins -- an automatic one
 /// only once something has been chosen, as upstream's progress starts at
-/// `.chosen` (`compactor.zig:181-184`) -- and when the notes request is about
-/// to go.
+/// `.chosen` (`compactor.zig:181-184`) -- how far its notes have come, and
+/// when it is being saved.
 async fn compact_conversation(
     state: &mut Runtime,
     size: Size,
@@ -4410,14 +4426,6 @@ async fn compact_conversation(
         )
         .await;
     }
-    if plan.needs_model() {
-        let _ = bridge::send_ui(
-            events,
-            &turn.token,
-            UiEvent::Compaction(Update::Summarizing),
-        )
-        .await;
-    }
     // Between turns no turn is waiting to know whether a notes request
     // was spent: nothing reads it after.
     let spent = compact::Spent::default();
@@ -4445,6 +4453,7 @@ async fn compact_conversation(
             // Between turns there is no request to follow
             // (`app_agent_runtime.zig:1112-1129`).
             conversation: None,
+            progress: &|progress| tell_notes(events, &turn.token, progress),
         };
         compact::finish(&plan, &caller).await
     };
@@ -4464,6 +4473,7 @@ async fn compact_conversation(
         transaction_failed(context, "summary", origin, "Cancelled");
         return Feedback::Cancelled;
     }
+    bridge::try_send_terminal(events, UiEvent::Compaction(Update::Saving));
     let before = conversation.recorder.state().last_event_seq;
     let removed_turns = plan.turn_count();
     conversation.recorder.commit(event);
@@ -4936,7 +4946,7 @@ async fn await_catalog_for_window(
 /// request the provider refused as too large, once
 /// (`orchestrator.zig:7286-7322`, `:8099-8124`). The turns before the one in
 /// progress are compacted; the turn goes on with the compacted form in place
-/// of them, on its own clock, and the row says `Compacting` meanwhile.
+/// of them, its clock held meanwhile, and the row says how far it has come.
 ///
 /// One that began and did not finish ends the turn: the row keeps the
 /// sentence and the turn's conclusion says nothing more, as upstream keeps
@@ -5190,14 +5200,6 @@ impl crate::agent::StepCompactor for TurnCompactor {
             UiEvent::Compaction(Update::Began { automatic: true }),
         )
         .await;
-        if plan.needs_model() {
-            let _ = bridge::send_ui(
-                &self.events,
-                &self.token,
-                UiEvent::Compaction(Update::Summarizing),
-            )
-            .await;
-        }
         let finished = {
             let efforts = |name: &str| {
                 self.efforts
@@ -5216,6 +5218,7 @@ impl crate::agent::StepCompactor for TurnCompactor {
                 // After a refusal the conversation no longer fits
                 // (`orchestrator.zig:7390-7393`).
                 conversation: (!check.overflow).then_some((check.conversation, &self.options)),
+                progress: &|progress| tell_notes(&self.events, &self.token, progress),
             };
             compact::finish(&plan, &caller).await
         };
@@ -5234,6 +5237,7 @@ impl crate::agent::StepCompactor for TurnCompactor {
                 return Err(Self::ended_turn(&failure));
             }
         };
+        bridge::try_send_terminal(&self.events, UiEvent::Compaction(Update::Saving));
         let before = check
             .journal
             .state()
@@ -6893,8 +6897,7 @@ fn fast_unavailable(state: &Runtime) -> bool {
 /// in Ultra mode -- that a response's finish did not confirm the Ultra tier
 /// (`orchestrator.zig:8015-8022`; the tier is the Gateway's own word,
 /// [`crate::gateway::protocol::Completion::service_tier`]). After the
-/// response, as upstream checks it once the stream has completed, so the
-/// sentence lands ahead of the line the answer's presenter still holds.
+/// response, as upstream checks it once the stream has completed.
 struct ServedUltra<'a> {
     provider: &'a dyn crate::gateway::Provider,
     ultrafast: bool,

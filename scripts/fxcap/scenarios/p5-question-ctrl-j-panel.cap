@@ -1,9 +1,7 @@
 # Phase 5 QUESTION-CTRL-J: C-j at a model question that arrives while
-# `/status` is open. fx v0.0.16's question takes every raw byte before any
-# menu does (`routeActiveModalInput`, app_input_runtime.zig:1136-1160@481104fd,
-# ahead of the MCP menu and the compact menus at :1186-1216, whose C-j is the
-# next row, :1205; the picker's C-j yields to it, :1110-1116), so C-j answers
-# the question, `Thorough`, and the panel comes back as it was.
+# `/status` is open. The question takes the key before the panel under it, whose
+# C-j is the next row, and since fx v0.0.19 it does nothing with it
+# (c7bd101f67): the question stays up and the panel stays where it was.
 fx: env FX_AUTO_UPGRADE=0
 gateway p5-question-ctrl-j-panel-turns.json
 wait 4
