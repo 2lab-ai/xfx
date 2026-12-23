@@ -1480,11 +1480,10 @@ impl Resumption {
         let scope = conversation_scope(config).map_err(io::Error::other)?;
         let store = open_store(config)?;
         // No home, nothing to continue: upstream's launch asks for its store
-        // as required when it resumes and stops at `HomeNotSet`
-        // (`initializePersistence`, `app_session_runtime.zig:1443-1445@481104fd`),
-        // which it prints as `fx: HomeNotSet`.
+        // as required when it resumes and stops without one
+        // (`initializePersistence`, `app_session_runtime.zig:1218-1232@1790ba8e6`).
         if store.is_unsaved() {
-            return Err(io::Error::other(HOME_NOT_SET));
+            return Err(io::Error::other(crate::app::HOME_NOT_SET));
         }
         match store.resume(selector, &config.workspace_root) {
             Ok(resumed) => Ok(Opened::Session(Box::new(Self {
@@ -1648,10 +1647,6 @@ impl Resumption {
 pub(crate) fn unauthenticated(config: &RuntimeConfig) -> Option<ProviderId> {
     (!crate::provider::credential_ready(config.provider, config)).then_some(config.provider)
 }
-
-/// Why `xfx --resume` opened nothing with no usable `HOME`: upstream's error
-/// name, as its launch prints it.
-const HOME_NOT_SET: &str = "HomeNotSet";
 
 /// Opens the session store this session records into: the profile's, or --
 /// with no usable `HOME` (`crate::config::home_dir`) -- one that records in

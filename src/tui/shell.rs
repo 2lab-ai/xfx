@@ -663,15 +663,18 @@ const PASTE_OVER_A_PANEL: &str = "paste not added while a menu is open; paste ag
 /// rather than left for the user to discover in what the model answers.
 const RECALL_UNNUMBERED: &str = "no paste numbers left; the recalled blocks are words now";
 
+/// What a launch with no usable `HOME` says of its session.
+const NOT_SAVED: &str = "Sessions are not saved: HOME is not set, so xfx has no folder to keep \
+                         them in. This chat cannot be resumed.";
+
 /// What a line that names no command -- or names one with something after it
 /// that the command does not take -- is answered with: upstream's own
 /// sentence, an error under the topic `command` (`app_commands.zig:2162-2169`).
 const UNKNOWN_COMMAND: &str = "Unknown command. Try /help.";
 
-/// What `/provider` says while a turn is running or a prompt is waiting for
-/// one, under the topic `provider`: upstream's own sentence
-/// (`provider_busy_message`, `app_auth_runtime.zig:30`, written at
-/// `:430-439`). When that is is [`Shell::provider_work_busy`].
+/// What `/provider` says in the status line while a turn is running or a prompt
+/// is waiting for one: upstream's own sentence (`provider_busy_message`,
+/// `app_auth_runtime.zig:2574@1790ba8e6`). When that is is [`Shell::provider_work_busy`].
 const PROVIDER_BUSY: &str =
     "Provider switching is unavailable until active and queued work finishes.";
 
@@ -4088,6 +4091,16 @@ impl Shell {
                 "permissions",
                 format!("{refusal}; fix it, then /allowlist reads it again"),
             ));
+        }
+    }
+
+    /// With no profile a session has nowhere to be kept, and the launch says so
+    /// before anything is typed into it (`writeSessionsUnsavedNotice`,
+    /// `app_session_runtime.zig:1199-1215@1790ba8e6`), so a chat that cannot be
+    /// opened again is never found out later.
+    pub(crate) fn not_saved(&mut self) {
+        if self.unsaved {
+            self.announce(notice::Notice::warning("session", NOT_SAVED));
         }
     }
 
@@ -31725,29 +31738,64 @@ mod tests {
     }
 
     #[test]
-    fn trace_that_the_clipboard_refused_says_where_the_file_is_as_an_error() {
-        // `format_trace_notice`'s `copy_failed` (`app_commands.zig:85`) on
-        // macOS, where a file copy was tried; everywhere else nothing is tried
-        // and the report is `saved`, as upstream's e2e splits it
-        // (`tui-command-permissions.test.ts:1722-1726`).
+    fn trace_that_the_clipboard_refused_says_where_the_file_is_in_the_document() {
+        // `tracePathLine` (`app_commands.zig:166-176@1790ba8e6`): the status
+        // line says that the copy failed, and goes; the path stays.
         let tool = crate::clipboard::fake::FakeTool::keeping();
         tool.fail();
         let dir = tempfile::tempdir().expect("a report directory");
-        // Wide enough that the sentence and the path it names are one row.
         let mut shell = shell(24, 250);
         shell.traces = Traces::new(tool.clipboard(), dir.path().to_path_buf());
         shell.route_bytes(b"/trace\r");
-        let document = copy_settled(&mut shell);
-        let (path, _) = the_report(dir.path());
-        let expected = if cfg!(target_os = "macos") {
-            said(notice::Notice::error(
-                "",
-                crate::trace::Disposition::CopyFailed(path).sentence(),
-            ))
-        } else {
-            traced(24, 250, &path)
-        };
-        assert_eq!(document, expected);
+        trace_settled(&mut shell, dir.path(), false);
+    }
+
+    #[test]
+    fn a_failure_is_said_as_a_person_reads_it_and_under_no_topic() {
+        for (failure, said) in [
+            (
+                "request failed: ContextCapacityExceeded",
+                "Request failed: context capacity exceeded",
+            ),
+            (
+                "request failed: image exceeds the 20 MiB limit (ImageTooLarge)",
+                "Request failed: image exceeds the 20 MiB limit (ImageTooLarge)",
+            ),
+            (
+                "xfx: the Gateway returned HTTP 400: Synthetic bad request",
+                "The Gateway returned HTTP 400: Synthetic bad request",
+            ),
+            (
+                crate::image::CAPABILITY_UNKNOWN,
+                crate::image::CAPABILITY_UNKNOWN,
+            ),
+            ("", ""),
+        ] {
+            let mut shell = shell(24, 200);
+            turn_running(&mut shell, b"ask\r");
+            let _ = shell.document();
+            shell.apply(UiEvent::TurnEnded {
+                failure: Some(failure.to_string()),
+            });
+            assert_eq!(
+                shell.released(),
+                self::said(notice::Notice::error("", said)),
+                "{failure:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_launch_with_no_home_says_that_the_session_is_not_saved() {
+        let mut shell = shell(24, 140);
+        shell.not_saved();
+        assert_eq!(shell.document(), Vec::<String>::new());
+        shell.unsaved = true;
+        shell.not_saved();
+        assert_eq!(
+            shell.document(),
+            said(notice::Notice::warning("session", NOT_SAVED))
+        );
     }
 
     #[test]

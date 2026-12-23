@@ -1650,7 +1650,10 @@ fn with_no_usable_home_the_session_runs_unsaved_and_writes_nothing() {
         on_screen(
             &session,
             size,
-            &["! history: durable prompt history unavailable"],
+            &[
+                "! session: Sessions are not saved: HOME is not set, so xfx has no folder to keep them in. This chat",
+                "! history: durable prompt history unavailable",
+            ],
             &[],
         );
         session.type_bytes(b"hello\r");
@@ -1791,8 +1794,8 @@ fn with_no_usable_home_an_attached_files_copy_never_lands_under_a_relative_tmpdi
 
 #[test]
 fn with_no_usable_home_a_resume_has_nothing_to_continue() {
-    // fx's launch, asked to resume with no store, prints `fx: HomeNotSet`
-    // and exits 1 (`p5-lifecycle-relhome-resume`); nothing is made.
+    // fx's launch, asked to resume with no store, prints `fx: home not set`
+    // and exits 1. xfx says it as `xfx sessions` does (`p5-lifecycle-relhome-resume`); nothing is made.
     let sandbox = Sandbox::new();
     std::fs::create_dir_all(sandbox.workspace.join("relative/home"))
         .expect("the folder a relative HOME names");
@@ -1810,7 +1813,9 @@ fn with_no_usable_home_a_resume_has_nothing_to_continue() {
     let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
     assert_eq!(session.wait_exit().code(), Some(1));
     assert!(
-        session.settled_text().contains("xfx: HomeNotSet"),
+        session
+            .settled_text()
+            .contains("xfx: HOME is not set to an absolute path"),
         "{}",
         session.text()
     );

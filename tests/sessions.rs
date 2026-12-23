@@ -1721,7 +1721,7 @@ fn a_relative_or_empty_home_is_no_home_and_nothing_is_written_anywhere() {
                 (
                     Some(1),
                     "",
-                    format!("xfx {kind}: HOME is not set\n").as_str()
+                    format!("xfx {kind}: HOME is not set to an absolute path\n").as_str()
                 ),
                 "`xfx {kind}` with HOME={home:?} is upstream's refusal"
             );
@@ -1751,7 +1751,7 @@ fn a_relative_or_empty_home_is_no_home_and_nothing_is_written_anywhere() {
         assert!(
             doctor
                 .stdout
-                .contains("cannot read the session store: HOME is not set"),
+                .contains("cannot read the session store: HOME is not set to an absolute path"),
             "HOME={home:?}: {}",
             doctor.stdout
         );
