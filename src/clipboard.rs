@@ -6,14 +6,15 @@
 //!
 //! - **What** is copied: [`last_reply`], the last assistant step that said
 //!   anything, exactly as the model wrote it (`lastAssistantReply`,
-//!   `src/core/session/session.zig:2067-2079`). The markdown, not the document
+//!   `src/core/session/session.zig:2067-2079`), or since v0.0.21 a block of the
+//!   newest [`replies`] by its name ([`wanted`]). The markdown, not the document
 //!   it was rendered into: no gutter, no colour, no line break added.
 //! - **How**: [`Clipboard::copy`], `pbcopy` on macOS and `xclip -selection
 //!   clipboard` on Linux, found on `PATH`, fed the bytes on its standard input
 //!   and judged by its exit status alone (`src/core/hosts/native.zig:15-52`,
 //!   `:229-242`).
-//! - **What is said** about it: [`NO_REPLY`], [`COPIED`] and [`COPY_FAILED`],
-//!   under the topic [`TOPIC`].
+//! - **What is said** about it: [`NO_REPLY`], [`NO_TARGET`], [`COPIED`],
+//!   [`COPY_FAILED`] and [`STILL_COPYING`].
 //!
 //! **Where** it runs is each shell's own business. The line shell copies on
 //! its read loop, which waits for a line anyway; the TUI hands the copy to a
@@ -34,9 +35,6 @@ use std::time::{Duration, Instant};
 
 use crate::session::{DurableState, TurnStep};
 
-/// The topic every `/copy` notice is filed under (`app_commands.zig:1978`).
-pub const TOPIC: &str = "clipboard";
-
 /// What `/copy` says when the conversation has no reply in it
 /// (`app_commands.zig:1979`).
 pub const NO_REPLY: &str = "No assistant reply to copy.";
@@ -51,6 +49,37 @@ pub const COPIED: &str = "Copied to clipboard.";
 /// and so does this: which of them it was is a fact about the machine, not
 /// something the user can act on from inside a session.
 pub const COPY_FAILED: &str = "Failed to copy to clipboard.";
+
+/// What `/copy` says about a name no block of the newest replies has
+/// (`src/core/app/app_commands.zig:2050@1790ba8e6`), and what it adds where a
+/// list shows them.
+pub const NO_TARGET: &str = "Copy target not found.";
+pub const SEE_TARGETS: &str = "Type /copy followed by a space to see targets.";
+
+/// What a `/copy` says while the one before it is on its way (`:1996`).
+pub const STILL_COPYING: &str = "/copy is still running. Wait for it to finish.";
+
+/// Why `/copy` has nothing to put on the clipboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoCopy {
+    NoReply,
+    NoTarget,
+}
+
+/// What `/copy <target>` copies out of `replies`, newest first: the newest one
+/// for no target or `all`, and else the block of that name
+/// ([`crate::markdown::copy_targets`]).
+pub fn wanted<R: AsRef<str>>(replies: &[R], target: &str) -> Result<String, NoCopy> {
+    let newest = replies.first().ok_or(NoCopy::NoReply)?;
+    if matches!(target, "" | "all") {
+        return Ok(newest.as_ref().to_string());
+    }
+    crate::markdown::copy_targets::collect(replies)
+        .into_iter()
+        .find(|block| block.name == target)
+        .map(|block| block.text)
+        .ok_or(NoCopy::NoTarget)
+}
 
 /// How many of the newest replies `/copy` offers the blocks of
 /// (`max_copy_replies`, `src/core/input/picker_state.zig:47@1790ba8e6`).
@@ -773,6 +802,21 @@ mod tests {
         assert_eq!(found, ["four", "three", "two"]);
         assert_eq!(recorded.reply(), Some("four"));
         assert_eq!(replies(Recorded::new().recorder.state()).count(), 0);
+    }
+
+    #[test]
+    fn a_target_is_a_block_by_its_whole_name_and_none_is_the_newest_reply() {
+        let replies = ["# One\n\n```\ncode\n```\n", "# Two\n"];
+        for all in ["", "all"] {
+            assert_eq!(wanted(&replies, all).as_deref(), Ok(replies[0]));
+        }
+        assert_eq!(wanted(&replies, "code_code").as_deref(), Ok("code\n"));
+        assert_eq!(wanted(&replies, "heading_two").as_deref(), Ok("# Two\n"));
+        for none in ["code", "ALL", "heading_three"] {
+            assert_eq!(wanted(&replies, none), Err(NoCopy::NoTarget), "{none}");
+        }
+        let none: [&str; 0] = [];
+        assert_eq!(wanted(&none, "code"), Err(NoCopy::NoReply));
     }
 
     #[test]

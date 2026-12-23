@@ -87,7 +87,7 @@ use super::bridge::{
 };
 use super::clipboard_image::ClipboardReads;
 use super::compaction::{self, Compaction};
-use super::copy::Copies;
+use super::copy::{self, Copies, Offer};
 use super::drafts::{Drafts, Holder, Look};
 use super::edit_history::{Delta, EditHistory};
 use super::editor::{self, Editor, Lent, Step as EditorStep};
@@ -1584,6 +1584,10 @@ pub(crate) struct Shell {
     /// second while `/mcp `'s is up ([`Self::settle_mcp_args`]). The slash
     /// menu's kind: [`Self::dismissed`] closes it.
     mcp_args: Option<McpArgs>,
+    /// What a `/copy` line can take ([`super::copy::Offer`]): a view of the
+    /// composer, settled with it ([`Self::reconcile_copy`]) and held to the
+    /// conversation's replies ([`Self::settle_offer`]).
+    offer: Option<Offer>,
     /// What that row says, as of the last settle, or `None` while there is no
     /// work to say anything about.
     ///
@@ -2540,6 +2544,8 @@ enum Slot<'a> {
     Provider(&'a ProviderPicker),
     /// `/mcp `'s argument completions: the same, under `/mcp `'s argument.
     McpArgs(&'a McpArgs),
+    /// The blocks a `/copy` line can take: the same, under its argument.
+    Copy(&'a Offer),
     /// The `@` file picker. It owns nothing but rows either.
     Files(&'a FilePicker),
     /// A completion menu for what the composer holds. It owns nothing but rows.
@@ -2848,6 +2854,7 @@ impl Shell {
             provider_picker: None,
             provider_dismissed: false,
             mcp_args: None,
+            offer: None,
             activity_row: None,
             activity_more: Vec::new(),
             handoff: None,
@@ -3149,6 +3156,12 @@ impl Shell {
                 Some(Slot::McpArgs(args)) => args.rows(
                     self.geometry.cols,
                     self.anchor_at(args.token_start()),
+                    self.geometry.panel,
+                    self.palette,
+                ),
+                Some(Slot::Copy(offer)) => offer.rows(
+                    self.anchor_at(offer.at()),
+                    self.geometry.cols,
                     self.geometry.panel,
                     self.palette,
                 ),
@@ -3683,6 +3696,9 @@ impl Shell {
         // leaves the slot, and Enter submits what was typed.
         if let Some(args) = self.mcp_args.as_ref().filter(|args| args.visible()) {
             return Some(Slot::McpArgs(args));
+        }
+        if let Some(offer) = self.offer.as_ref().filter(|offer| offer.visible()) {
+            return Some(Slot::Copy(offer));
         }
         // The `/model` column before the `@` word, as upstream asks
         // (`inlinePickerTriggerKind`, `picker_state.zig:233-242`) -- and the
@@ -7659,6 +7675,7 @@ impl Shell {
                 | Slot::Column
                 | Slot::Provider(_)
                 | Slot::McpArgs(_)
+                | Slot::Copy(_)
                 | Slot::Files(_)
                 | Slot::Menu(_),
             )
@@ -9362,7 +9379,8 @@ impl Shell {
     /// and a slash word that ends a draft ([`inline_completion`]).
     fn completion_kind(&self) -> Option<Trigger> {
         let text = self.editor.text();
-        if model_column::shaped_line(text) || provider_picker::is_query(text) {
+        if model_column::shaped_line(text) || provider_picker::is_query(text) || copy::is_line(text)
+        {
             return None;
         }
         let caret = self.editor.caret();
@@ -9527,6 +9545,18 @@ impl Shell {
             self.file_picker = None;
             self.provider_picker = None;
             self.mcp_args = None;
+            self.offer = None;
+            return;
+        }
+        // A `/copy` line is its list's alone (`rawFilePickerQuery`,
+        // `inlinePickerTriggerKind`, `src/core/input/picker_state.zig
+        // @1790ba8e6`).
+        if self.reconcile_copy() {
+            self.picker = None;
+            self.file_picker = None;
+            self.provider_picker = None;
+            self.mcp_args = None;
+            let _ = self.dismissed.admits(None);
             return;
         }
         // The `/provider` column next: a draft that is its argument is its
@@ -9665,6 +9695,80 @@ impl Shell {
         } else {
             self.picker = Picker::open(query, self.skills.skills());
         }
+    }
+
+    /// Settles the list under a `/copy` line for the draft, and says whether
+    /// the draft is one. Built again when the text changed and only then, so a
+    /// caret move leaves the mark, and what Escape put away, as they are.
+    fn reconcile_copy(&mut self) -> bool {
+        let text = self.editor.text();
+        if self.offer.as_ref().is_none_or(|open| open.text() != text) {
+            let replies =
+                (copy::is_line(text) && !self.recalled_slash).then(|| self.work.replies());
+            self.offer = Offer::of(text, replies);
+        }
+        self.offer.is_some()
+    }
+
+    /// Takes the rows of a `/copy` list away once the replies it names are not
+    /// the newest any more ([`Offer::follow`]).
+    fn settle_offer(&mut self) {
+        if let Some(offer) = self.offer.as_mut() {
+            if offer.follow(&self.work.replies()) {
+                self.render.request(Reason::Modal);
+            }
+        }
+    }
+
+    /// Offers one keystroke to the list under a `/copy` line, and says whether
+    /// it was taken (`app_input_runtime.zig:2665`, `:2779@1790ba8e6`): the
+    /// arrows, `C-j`, `C-k` and a page move the mark at any height of the
+    /// composer, Tab writes the marked name, and Escape puts the list away.
+    /// Enter writes it too and is not taken, so the line is then sent -- but
+    /// one that names a block of replies that have changed since is not.
+    fn offer_to_copy(&mut self, event: &Input) -> bool {
+        let Input::Action(action) = event else {
+            return false;
+        };
+        self.settle_offer();
+        let page = i64::from(layout::input_row_limit(self.geometry.rows));
+        let height = self.geometry.panel;
+        let Some(offer) = self.offer.as_mut() else {
+            return false;
+        };
+        if *action == Action::Submit {
+            match offer.enter() {
+                copy::Enter::AsTyped => return false,
+                copy::Enter::Marked(line) => {
+                    self.replace_word(&line);
+                    return false;
+                }
+                copy::Enter::Refused => self.refit(),
+            }
+        } else if !offer.visible() {
+            return false;
+        } else {
+            match action {
+                Action::Up | Action::ControlK => offer.step_by(-1, height),
+                Action::Down | Action::ControlJ => offer.step_by(1, height),
+                Action::PageUp => offer.step_by(-page, height),
+                Action::PageDown => offer.step_by(page, height),
+                Action::Tab => {
+                    if let Some(line) = offer.completion() {
+                        self.replace_word(&line);
+                    }
+                }
+                Action::Escape => {
+                    offer.hide();
+                    self.gestures.other_key();
+                    self.refit();
+                    self.render.request(Reason::Footer);
+                }
+                _ => return false,
+            }
+        }
+        self.render.request(Reason::Modal);
+        true
     }
 
     /// Settles `/mcp `'s argument completions for the draft, and says
@@ -11505,6 +11609,7 @@ impl Shell {
         self.settle_mcp();
         self.settle_mcp_menu(now);
         self.settle_mcp_args(now);
+        self.settle_offer();
         if self.status_note.as_mut().is_some_and(|note| note.over(now)) {
             self.status_note = None;
             self.render.request(Reason::Footer);
@@ -11897,10 +12002,10 @@ impl Shell {
             }
         }
         while let Some(copied) = self.copies.finished() {
-            self.announce(if copied {
-                notice::Notice::neutral(clipboard::TOPIC, clipboard::COPIED)
+            self.note(if copied {
+                notice::Notice::neutral("", clipboard::COPIED)
             } else {
-                notice::Notice::error(clipboard::TOPIC, clipboard::COPY_FAILED)
+                notice::Notice::error("", clipboard::COPY_FAILED)
             });
         }
     }
@@ -13031,6 +13136,7 @@ impl Shell {
             || self.offer_to_usage(event)
             || self.offer_to_skills(event)
             || self.offer_to_column(event)
+            || self.offer_to_copy(event)
             || self.offer_to_files(event)
             || self.offer_to_picker(event)
             || self.offer_to_provider_picker(event)
@@ -13118,6 +13224,7 @@ impl Shell {
             && self.sessions.is_none()
             && self.provider_picker.is_none()
             && self.mcp_args.is_none()
+            && self.offer.is_none()
     }
 
     fn consume_inputs(&mut self, events: Vec<Input>, now: Instant) {
@@ -15923,28 +16030,32 @@ impl CommandHandlers for Shell {
         ));
     }
 
-    /// Upstream's `commandCopyLast` (`app_commands.zig:1974-2001`): the
-    /// conversation's last reply onto the clipboard, raw.
+    /// Upstream's `commandCopyLast` (`src/core/app/app_commands.zig:2028
+    /// @1790ba8e6`): the conversation's last reply onto the clipboard, raw, or
+    /// the block of the newest ones that `target` names
+    /// ([`clipboard::wanted`]). Each answer is a note in the status line.
     ///
-    /// The reply is the one the runtime last published
+    /// The replies are the ones the runtime last published
     /// ([`WorkHandle::replies`]) -- read at once, so a `/copy` typed while a
     /// turn is running copies the reply before it, as upstream's does, rather
-    /// than waiting for that turn. "Nothing to copy" is said here; how the
-    /// copy went is said when its thread says so ([`Self::settle_copies`]).
-    fn copy(&mut self) {
-        let Some(reply) = self.work.replies().first().cloned() else {
-            self.announce(notice::Notice::neutral(
-                clipboard::TOPIC,
-                clipboard::NO_REPLY,
-            ));
-            return;
+    /// than waiting for that turn. How the copy went is said when its thread
+    /// says so ([`Self::settle_copies`]).
+    fn copy(&mut self, target: &str) {
+        let refused = match clipboard::wanted(&self.work.replies(), target) {
+            Ok(_) if self.copies.running() => notice::Notice::warning("", clipboard::STILL_COPYING),
+            Ok(text) => {
+                if self.copies.start(text.into()) {
+                    return;
+                }
+                notice::Notice::error("", clipboard::COPY_FAILED)
+            }
+            Err(clipboard::NoCopy::NoReply) => notice::Notice::neutral("", clipboard::NO_REPLY),
+            Err(clipboard::NoCopy::NoTarget) => notice::Notice::error(
+                "",
+                format!("{} {}", clipboard::NO_TARGET, clipboard::SEE_TARGETS),
+            ),
         };
-        if !self.copies.start(reply) {
-            self.announce(notice::Notice::error(
-                clipboard::TOPIC,
-                clipboard::COPY_FAILED,
-            ));
-        }
+        self.note(refused);
     }
 
     /// Upstream's `commandUndoLast` (`app_commands.zig:1242-1290`): the
@@ -17556,7 +17667,8 @@ impl Shell {
         // character past leading blanks is `/`), so a recalled
         // `/mcp VERB NAME` keeps them closed too.
         self.recalled_slash = self.completion_kind() == Some(Trigger::Slash)
-            || mcp_args::query_of(self.editor.text()).is_some();
+            || mcp_args::query_of(self.editor.text()).is_some()
+            || copy::is_line(self.editor.text());
         // A `/fork` still waiting for its answer is left behind with the
         // draft it was typed from: upstream's menu, open by now, would have
         // taken this Up ([`Self::close_fork_menu`]). The menu itself cannot be
@@ -17911,7 +18023,7 @@ impl Shell {
             | Some(Slot::Usage(_))
             | Some(Slot::Skills(_))
             | Some(Slot::Provider(_))
-            | Some(Slot::McpArgs(_))
+            | Some(Slot::McpArgs(_) | Slot::Copy(_))
             | Some(Slot::Files(_))
             | None => 0,
         };
@@ -17939,7 +18051,7 @@ impl Shell {
             Some(Slot::Provider(_)) => {
                 ProviderPicker::height(rows, input_rows.saturating_sub(1) + u16::from(activity))
             }
-            Some(Slot::McpArgs(_)) => {
+            Some(Slot::McpArgs(_) | Slot::Copy(_)) => {
                 McpArgs::height(rows, input_rows.saturating_sub(1) + u16::from(activity))
             }
             // Upstream's budget for the `@` list (`filePickerReservedRows`,
@@ -30413,7 +30525,7 @@ mod tests {
         );
     }
 
-    /// Turns the loop until a `/copy` or a `/trace` that is running on its own
+    /// Turns the loop until a `/trace` that is running on its own
     /// thread has said how it went, and hands back what the document gained.
     ///
     /// [`START_PATIENCE`], because the fake tools are fresh scripts and macOS
@@ -30435,103 +30547,132 @@ mod tests {
         }
     }
 
-    #[test]
-    fn copy_with_no_reply_says_so_and_copies_nothing() {
-        // `fx-basic-40x120-copy-empty.txt`: `* clipboard: No assistant reply
-        // to copy.`, and no echo of `/copy` above it.
+    /// The same for a `/copy`, whose answer is a note in the status line.
+    fn copy_said(shell: &mut Fixture) -> String {
+        let deadline = Instant::now() + START_PATIENCE;
+        loop {
+            shell.settle_band(Instant::now());
+            if let Some(said) = noted(shell) {
+                assert!(shell.document().is_empty(), "{said:?} is a notice too");
+                return said;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the copy never said how it went in {START_PATIENCE:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// A shell whose model has said `replies`, newest first, and the clipboard
+    /// it copies to.
+    fn copying(replies: &[&str]) -> (Fixture, crate::clipboard::fake::FakeTool) {
         let tool = crate::clipboard::fake::FakeTool::keeping();
         let mut shell = shell(24, 80);
         shell.copies = Copies::new(tool.clipboard());
-        shell.route_bytes(b"/copy\r");
-        assert_eq!(
-            shell.document(),
-            said(notice::Notice::neutral(
-                "clipboard",
-                "No assistant reply to copy."
-            ))
+        shell.work.replied(replies);
+        (shell, tool)
+    }
+
+    /// The rows under a `/copy ` line, past the column its argument is in.
+    fn copy_rows(shell: &Fixture) -> Vec<String> {
+        assert!(
+            matches!(shell.slot(), Some(Slot::Copy(_))),
+            "no list under {:?}",
+            shell.editor.text()
         );
+        column(shell)
+            .iter()
+            .filter(|row| !row.is_empty())
+            .map(|row| {
+                let past = row.strip_prefix("        ").expect("under the argument");
+                assert!(!past.starts_with(' '), "{row:?}");
+                past.to_string()
+            })
+            .collect()
+    }
+
+    /// A reply with a paragraph, a command and a table.
+    const PIECES: &str =
+        "Run this first:\n\n```sh\necho one\n```\n\n| name | size |\n|---|---|\n| a | 1 |\n";
+    const PIECE_NAMES: [&str; 4] = [
+        "all",
+        "paragraph_run_this_first",
+        "cmd_echo_one",
+        "table_name_size",
+    ];
+
+    #[test]
+    fn copy_with_no_reply_says_so_and_copies_nothing() {
+        // `fx-copy-40x120-copy-empty.txt`: a note, no echo of `/copy` -- and
+        // the same whatever it was asked for (`-copy-now`).
+        let (mut shell, tool) = copying(&[]);
+        for line in [&b"/copy\r"[..], b"/copy now\r"] {
+            shell.route_bytes(line);
+            assert_eq!(copy_said(&mut shell), "No assistant reply to copy.");
+        }
         assert_eq!(tool.copied(), None, "a copy ran with nothing to copy");
         assert!(shell.sent.try_recv().is_err(), "/copy reached the runtime");
     }
 
     #[test]
     fn copy_puts_the_raw_reply_on_the_clipboard_and_then_says_so() {
-        // `fx-sessions-40x120-copy.txt` and its `od -c`: the markdown exactly
-        // as the model wrote it, backticks kept, no line break added -- and a
-        // tab the screen showed as a space (`bridge::inert`) is a tab here.
+        // The markdown exactly as the model wrote it, backticks kept, no line
+        // break added -- and a tab the screen showed as a space
+        // (`bridge::inert`) is a tab here.
         let reply = "ALPHA answer line one.\n\nSecond paragraph with `code`.\tTAB";
-        let tool = crate::clipboard::fake::FakeTool::keeping();
-        let mut shell = shell(24, 80);
-        shell.copies = Copies::new(tool.clipboard());
-        shell.work.replied(&[reply]);
-        shell.route_bytes(b"/copy\r");
-        assert_eq!(
-            copy_settled(&mut shell),
-            said(notice::Notice::neutral("clipboard", "Copied to clipboard."))
-        );
-        assert_eq!(
-            tool.copied().expect("the clipboard tool was fed"),
-            reply.as_bytes()
-        );
+        let (mut shell, tool) = copying(&[reply, "an older one"]);
+        for line in [&b"/copy\r"[..], b"/copy \r", b"/copy all\r"] {
+            shell.route_bytes(line);
+            assert_eq!(copy_said(&mut shell), "Copied to clipboard.");
+            assert_eq!(
+                tool.copied().expect("the clipboard tool was fed"),
+                reply.as_bytes()
+            );
+            std::fs::remove_file(tool.path("copied")).expect("what it kept");
+            assert!(shell.editor.is_empty());
+        }
         assert!(shell.sent.try_recv().is_err(), "/copy reached the runtime");
     }
 
     #[test]
-    fn copy_that_the_clipboard_refused_is_an_error_notice() {
-        // `fx-sessions-40x120-copy-fail.txt`: the fake `pbcopy` exited 1.
-        let tool = crate::clipboard::fake::FakeTool::keeping();
+    fn copy_that_the_clipboard_refused_or_that_reached_none_says_so() {
+        let (mut shell, tool) = copying(&["reply"]);
         tool.fail();
-        let mut shell = shell(24, 80);
-        shell.copies = Copies::new(tool.clipboard());
-        shell.work.replied(&["reply"]);
         shell.route_bytes(b"/copy\r");
-        assert_eq!(
-            copy_settled(&mut shell),
-            said(notice::Notice::error(
-                "clipboard",
-                "Failed to copy to clipboard."
-            ))
-        );
-    }
-
-    #[test]
-    fn copy_with_nowhere_to_copy_to_is_an_error_notice() {
+        assert_eq!(copy_said(&mut shell), "Failed to copy to clipboard.");
         // A test's shell reaches no clipboard at all (`super::copy::NOWHERE`),
         // which is also what a machine without the tool looks like.
-        let mut shell = shell(24, 80);
+        let mut shell = super::tests::shell(24, 80);
         shell.work.replied(&["reply"]);
         shell.route_bytes(b"/copy\r");
-        assert_eq!(
-            copy_settled(&mut shell),
-            said(notice::Notice::error(
-                "clipboard",
-                "Failed to copy to clipboard."
-            ))
-        );
+        assert_eq!(copy_said(&mut shell), "Failed to copy to clipboard.");
     }
 
     #[test]
-    fn copy_takes_no_argument() {
-        // `registry.zig:59-68`: `/copy` matches exactly, so `/copy now` is a
-        // command nobody has -- and nothing is copied.
-        let tool = crate::clipboard::fake::FakeTool::keeping();
+    fn a_second_copy_waits_for_the_first_to_end() {
+        // Two at once could leave the older one on the clipboard
+        // (`copyReply`, `src/core/app/app_commands.zig:1989@1790ba8e6`).
+        let tool = crate::clipboard::fake::FakeTool::running(&format!(
+            "{}cat > \"${{0%/*}}/copied\"",
+            crate::clipboard::fake::FakeTool::gate()
+        ));
         let mut shell = shell(24, 80);
         shell.copies = Copies::new(tool.clipboard());
-        shell.work.replied(&["reply"]);
-        shell.route_bytes(b"/copy now\r");
+        shell.work.replied(&["first"]);
+        shell.route_bytes(b"/copy\r");
+        shell.work.replied(&["second"]);
+        shell.route_bytes(b"/copy\r");
         assert_eq!(
-            shell.document(),
-            said(notice::Notice::error(
-                "command",
-                "Unknown command. Try /help."
-            ))
+            noted(&mut shell).as_deref(),
+            Some("/copy is still running. Wait for it to finish.")
         );
-        shell.settle_band(Instant::now());
-        assert_eq!(tool.copied(), None, "`/copy now` copied");
-        assert!(
-            shell.sent.try_recv().is_err(),
-            "`/copy now` reached the runtime"
-        );
+        tool.open();
+        assert_eq!(copy_said(&mut shell), "Copied to clipboard.");
+        assert_eq!(tool.copied().as_deref(), Some(&b"first"[..]));
+        shell.route_bytes(b"/copy\r");
+        assert_eq!(copy_said(&mut shell), "Copied to clipboard.");
+        assert_eq!(tool.copied().as_deref(), Some(&b"second"[..]));
     }
 
     #[test]
@@ -30540,26 +30681,182 @@ mod tests {
         // history it already has. Here every place in the queue is taken, and
         // the copy still runs: it is not work, so it neither queues behind a
         // turn nor is refused for want of a place.
-        let tool = crate::clipboard::fake::FakeTool::keeping();
-        let mut shell = shell(24, 80);
-        shell.copies = Copies::new(tool.clipboard());
+        let (mut shell, tool) = copying(&[]);
         shell.route_bytes(b"first\r");
         shell.route_bytes(b"second\r");
         assert_eq!(shell.work.outstanding(), super::super::worker::WORK_LIMIT);
         let _ = shell.document();
-        shell.work.replied(&["the answer before these two"]);
-        shell.route_bytes(b"/copy\r");
-        assert_eq!(
-            copy_settled(&mut shell),
-            said(notice::Notice::neutral("clipboard", "Copied to clipboard."))
-        );
-        assert_eq!(
-            tool.copied().as_deref(),
-            Some("the answer before these two".as_bytes())
-        );
+        shell.work.replied(&[PIECES]);
+        shell.route_bytes(b"/copy cmd");
+        assert_eq!(copy_rows(&shell), ["cmd_echo_one"]);
+        shell.route_bytes(b"\r");
+        assert_eq!(copy_said(&mut shell), "Copied to clipboard.");
+        assert_eq!(tool.copied().as_deref(), Some(&b"echo one\n"[..]));
         assert_eq!(shell.picks_up(), TurnWork::Submit("first".to_string()));
         assert_eq!(shell.picks_up(), TurnWork::Submit("second".to_string()));
         assert!(shell.sent.try_recv().is_err(), "/copy reached the runtime");
+    }
+
+    #[test]
+    fn a_copy_line_lists_the_blocks_of_the_newest_replies_under_its_argument() {
+        // `fx-copy-targets-40x120-targets`, `-targets-down`, `-targets-tab`
+        // and `-copied`.
+        let (mut shell, tool) = copying(&[PIECES, "# Older\n"]);
+        shell.route_bytes(b"/copy ");
+        let every: Vec<&str> = PIECE_NAMES.into_iter().chain(["heading_older"]).collect();
+        assert_eq!(copy_rows(&shell), every);
+        let styled = |shell: &Fixture, name: &str| {
+            let rows = menu(shell);
+            let row = rows.iter().find(|row| row.contains(name)).expect("its row");
+            row.trim_start().to_string()
+        };
+        let marked = |name: &str| format!("{}{name}{}", PALETTE.subtitle(), PALETTE.reset());
+        assert_eq!(styled(&shell, "all"), marked("all"));
+        down(&mut shell, 2);
+        assert_eq!(styled(&shell, "cmd_echo_one"), marked("cmd_echo_one"));
+        assert_eq!(
+            styled(&shell, "all"),
+            format!("{}all{}", PALETTE.dim(), PALETTE.reset())
+        );
+        shell.route_bytes(b"\t");
+        assert_eq!(shell.editor.text(), "/copy cmd_echo_one");
+        assert_eq!(copy_rows(&shell), ["cmd_echo_one"]);
+        shell.route_bytes(b"\r");
+        assert_eq!(copy_said(&mut shell), "Copied to clipboard.");
+        assert_eq!(tool.copied().as_deref(), Some(&b"echo one\n"[..]));
+        assert!(shell.editor.is_empty());
+        assert!(shell.sent.try_recv().is_err(), "/copy reached the runtime");
+    }
+
+    #[test]
+    fn enter_takes_the_marked_block_and_a_name_that_is_none_copies_nothing() {
+        let (mut shell, tool) = copying(&[PIECES]);
+        // By a part of its name, as the list finds it (`-table`).
+        shell.route_bytes(b"/copy table\r");
+        assert_eq!(copy_said(&mut shell), "Copied to clipboard.");
+        assert_eq!(
+            tool.copied().as_deref(),
+            Some(&b"| name | size |\n|---|---|\n| a | 1 |\n"[..])
+        );
+        // The row the arrows moved to, past either end.
+        shell.route_bytes(b"/copy ");
+        shell.route_bytes(b"\x1b[A\x1b[A");
+        shell.route_bytes(b"\r");
+        assert_eq!(copy_said(&mut shell), "Copied to clipboard.");
+        assert_eq!(tool.copied().as_deref(), Some(&b"echo one\n"[..]));
+        // `-nosuch`: the list says so, and so does Enter.
+        std::fs::remove_file(tool.path("copied")).expect("what it kept");
+        shell.route_bytes(b"/copy nosuch");
+        assert_eq!(copy_rows(&shell), ["no matching copy targets"]);
+        shell.route_bytes(b"\r");
+        assert_eq!(
+            noted(&mut shell).as_deref(),
+            Some("Copy target not found. Type /copy followed by a space to see targets.")
+        );
+        assert_eq!(tool.copied(), None);
+        assert!(shell.editor.is_empty());
+        assert!(shell.sent.try_recv().is_err(), "/copy reached the runtime");
+    }
+
+    #[test]
+    fn a_name_of_replies_that_changed_is_refused_until_the_line_is_edited() {
+        // `reconcileCopySnapshot`, `src/core/input/picker_state.zig:410
+        // @1790ba8e6`: the number after a name can be another block's once a
+        // reply lands, so a name picked before it copies nothing.
+        let changed = "copy targets changed or unavailable; edit to refresh";
+        let (old, new) = ("```\nsame\nold\n```\n", "```\nsame\nnew\n```\n");
+        let (mut shell, tool) = copying(&[old, old]);
+        shell.route_bytes(b"/copy code_same_2");
+        shell.work.replied(&[new, old, old]);
+        shell.route_bytes(b"\r");
+        assert_eq!(shell.editor.text(), "/copy code_same_2");
+        assert_eq!(copy_rows(&shell), [changed]);
+        // Tab writes nothing either, and Enter goes on being refused.
+        shell.route_bytes(b"\t\r");
+        assert_eq!(shell.editor.text(), "/copy code_same_2");
+        // The rows say so on their own, and an edit reads the replies again.
+        shell.route_bytes(b"\x7f");
+        assert_eq!(
+            copy_rows(&shell),
+            ["code_same", "code_same_2", "code_same_3"]
+        );
+        shell.work.replied(&[old]);
+        shell.settle_band(Instant::now());
+        assert_eq!(copy_rows(&shell), [changed]);
+        // Closed, it is still the line it was: Enter shows why it does nothing.
+        escape(&mut shell);
+        assert!(shell.slot().is_none());
+        shell.route_bytes(b"\r");
+        assert_eq!(copy_rows(&shell), [changed]);
+        assert_eq!(noted(&mut shell), None);
+        assert_eq!(tool.copied(), None);
+        // A bare `/copy` names no block, so it copies what is newest now.
+        shell.route_bytes(b"\x15/copy");
+        shell.work.replied(&[new]);
+        shell.route_bytes(b"\r");
+        assert_eq!(copy_said(&mut shell), "Copied to clipboard.");
+        assert_eq!(tool.copied().as_deref(), Some(new.as_bytes()));
+        assert!(shell.sent.try_recv().is_err(), "/copy reached the runtime");
+    }
+
+    #[test]
+    fn the_copy_list_opens_for_the_command_that_runs_and_for_nothing_else() {
+        let (mut shell, _tool) = copying(&[PIECES]);
+        // Under a bare `/copy` too, where the argument would begin.
+        shell.route_bytes(b"/copy");
+        assert!(matches!(shell.slot(), Some(Slot::Copy(_))));
+        assert_eq!(column(&shell)[0], "       all");
+        // An `@` there is a part of the name (`rawFilePickerQuery`).
+        shell.route_bytes(b" @src");
+        assert_eq!(copy_rows(&shell), ["no matching copy targets"]);
+        assert!(shell.file_picker.is_none());
+        for not in ["/COPY ", "/copying", "/cop", "say /copy "] {
+            shell.route_bytes(b"\x15");
+            shell.route_bytes(not.as_bytes());
+            assert!(!matches!(shell.slot(), Some(Slot::Copy(_))), "{not:?}");
+        }
+        // Escape puts it away until the line changes, whatever the change is,
+        // and Enter then sends the line as it was typed.
+        shell.route_bytes(b"\x15/copy table");
+        escape(&mut shell);
+        assert!(shell.slot().is_none());
+        assert_eq!(shell.editor.text(), "/copy table");
+        shell.route_bytes(b"_");
+        assert_eq!(copy_rows(&shell), ["table_name_size"]);
+        shell.route_bytes(b"\x7f");
+        escape(&mut shell);
+        shell.route_bytes(b"\r");
+        assert_eq!(
+            noted(&mut shell).as_deref(),
+            Some("Copy target not found. Type /copy followed by a space to see targets.")
+        );
+        // A line the history put back shows none until it is edited, so Up
+        // goes on to the one before it.
+        shell.route_bytes(b"\x1b[A");
+        assert_eq!(shell.editor.text(), "/copy table");
+        assert!(shell.slot().is_none());
+    }
+
+    #[test]
+    fn a_list_longer_than_its_six_rows_follows_the_mark_and_wraps() {
+        let reply: String = (0..9).map(|index| format!("# part {index}\n")).collect();
+        let (mut shell, _tool) = copying(&[&reply]);
+        shell.route_bytes(b"/copy ");
+        assert_eq!(copy_rows(&shell).len(), 6);
+        down(&mut shell, 6);
+        assert_eq!(copy_rows(&shell)[0], "heading_part_0");
+        assert_eq!(copy_rows(&shell)[5], "heading_part_5");
+        shell.route_bytes(b"\x1b[6~");
+        assert_eq!(copy_rows(&shell)[5], "heading_part_8");
+        down(&mut shell, 1);
+        assert_eq!(copy_rows(&shell)[0], "all");
+    }
+
+    #[test]
+    fn a_reply_puts_no_control_byte_of_its_own_in_the_list() {
+        let (mut shell, _tool) = copying(&["# \u{1b}[31mred\u{7} \u{202e}one\n"]);
+        shell.route_bytes(b"/copy ");
+        assert_eq!(copy_rows(&shell), ["all", "heading_31mred_one"]);
     }
 
     // -----------------------------------------------------------------------
@@ -51713,7 +52010,7 @@ mod tests {
         shell.route_bytes(b"\x0f");
         shell.work.replied(&[FAMILY_RAW]);
         shell.route_bytes(b"/copy\r");
-        let _ = copy_settled(&mut shell);
+        let _ = copy_said(&mut shell);
         assert_eq!(
             tool.copied().expect("the clipboard tool was fed"),
             FAMILY_RAW.as_bytes()

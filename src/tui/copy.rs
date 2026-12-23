@@ -19,12 +19,18 @@
 //! is started with every owned signal blocked
 //! ([`super::signals::spawn_unsignalled`]), so no handler ever runs on it.
 
+use std::cell::Cell;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use super::fuzzy_match::{Filter, LabelMatches};
+use super::model_column;
+use super::picker::{advanced, edge_start};
+use super::theme::Palette;
 use crate::clipboard::{Clipboard, Stop};
+use crate::markdown::copy_targets;
 
 /// The name each copy's thread is given, for a debugger or a panic message.
 const THREAD_NAME: &str = "xfx-clipboard";
@@ -148,6 +154,8 @@ pub(crate) struct Copies {
     /// Cloned into each copy's thread, which sends one outcome and ends.
     done: Sender<bool>,
     outcomes: Receiver<bool>,
+    /// A `/copy` started and has not said yet how it went.
+    running: Cell<bool>,
     /// The same for a composer selection's copies (Super+C and Super+X),
     /// apart from `/copy`'s because the two are answered differently: a
     /// `/copy` says how it went, and a selection's copy says nothing
@@ -176,6 +184,7 @@ impl Copies {
             errands: Errands::default(),
             done,
             outcomes,
+            running: Cell::new(false),
             selection_done,
             selections,
         }
@@ -205,11 +214,19 @@ impl Copies {
     pub(crate) fn start(&self, reply: Arc<str>) -> bool {
         let clipboard = self.clipboard.clone();
         let done = self.done.clone();
-        self.errands.spawn(THREAD_NAME, move |stop| {
+        let started = self.errands.spawn(THREAD_NAME, move |stop| {
             // Nobody left to tell is a session that has ended, and the
             // clipboard was written for it all the same.
             let _ = done.send(clipboard.copy_until(&reply, stop));
-        })
+        });
+        self.running.set(started);
+        started
+    }
+
+    /// Whether a `/copy` is on its way. A second one beside it could end first
+    /// and leave the older text on the clipboard.
+    pub(crate) fn running(&self) -> bool {
+        self.running.get()
     }
 
     /// How one copy that has finished went -- `true` when the clipboard has
@@ -218,8 +235,184 @@ impl Copies {
     /// In the order they finished, which for two copies of one reply is the
     /// only order there is to tell apart.
     pub(crate) fn finished(&self) -> Option<bool> {
-        self.outcomes.try_recv().ok()
+        let copied = self.outcomes.try_recv().ok()?;
+        self.running.set(false);
+        Some(copied)
     }
+}
+
+/// What the list says in place of its rows once the replies are other ones, and
+/// when no name matches (`picker_presentation.zig:1100@1790ba8e6`).
+const CHANGED: &str = "copy targets changed or unavailable; edit to refresh";
+const NO_MATCH: &str = "no matching copy targets";
+
+/// Where the target begins in `text`, if `text` is a `/copy` line
+/// (`rawCopyPickerQuery`, `src/core/input/picker_state.zig:394@1790ba8e6`):
+/// lower case, as the command is, and nothing or a space after it.
+fn target_at(text: &str) -> Option<usize> {
+    let line = text.trim_start_matches([' ', '\t']);
+    let rest = line.strip_prefix("/copy")?;
+    match rest.chars().next() {
+        None => Some(text.len()),
+        Some(' ') => Some(text.len() - rest.len() + 1),
+        Some(_) => None,
+    }
+}
+
+/// Whether `text` is a `/copy` line: the list's, and so never an `@` word or a
+/// slash word as well.
+pub(crate) fn is_line(text: &str) -> bool {
+    target_at(text).is_some()
+}
+
+/// The list under a `/copy` line: the blocks of the newest replies that its
+/// text finds ([`copy_targets`]).
+///
+/// Built again at every change of the text, and **bound to the replies it was
+/// built from**: a name says which block is meant only among them -- after
+/// another reply `code_same_2` can be another block -- so once they are other
+/// ones the list has no rows, and a name copies nothing until the next edit.
+#[derive(Debug)]
+pub(crate) struct Offer {
+    text: String,
+    /// Where the target begins in [`Self::text`].
+    at: usize,
+    /// The replies the names are of. `None` for a line the history put back and
+    /// nobody has edited: it has no list, and Enter sends it as it is.
+    replies: Option<Arc<[Arc<str>]>>,
+    changed: bool,
+    /// Put away by Escape until the next edit.
+    hidden: bool,
+    /// What the text finds, in the order of the replies.
+    names: Vec<String>,
+    marked: usize,
+    /// The first row in view, as the last move left it.
+    window: usize,
+    moved: bool,
+}
+
+impl Offer {
+    /// The list for `text` over `replies`, if it is a `/copy` line.
+    pub(crate) fn of(text: &str, replies: Option<Arc<[Arc<str>]>>) -> Option<Self> {
+        let at = target_at(text)?;
+        let every: Vec<String> = copy_targets::collect(replies.as_deref().unwrap_or_default())
+            .into_iter()
+            .map(|target| target.name)
+            .collect();
+        let found = Filter::new(LabelMatches::new(&every, &text[at..]), every.len());
+        let names: Vec<String> = (0..every.len())
+            .filter(|at| found.keeps(*at))
+            .map(|at| every[at].clone())
+            .collect();
+        // A name typed out whole is the one marked.
+        let typed = text[at..].trim_matches([' ', '\t']);
+        let marked = names
+            .iter()
+            .position(|name| name.eq_ignore_ascii_case(typed))
+            .unwrap_or(0);
+        Some(Self {
+            text: text.to_string(),
+            at,
+            hidden: replies.is_none(),
+            replies,
+            changed: false,
+            window: edge_start(0, names.len(), marked, model_column::MOST_ROWS),
+            names,
+            marked,
+            moved: false,
+        })
+    }
+
+    pub(crate) fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// The byte of [`Self::text`] its rows hang under.
+    pub(crate) fn at(&self) -> usize {
+        self.at
+    }
+
+    pub(crate) fn visible(&self) -> bool {
+        !self.hidden
+    }
+
+    pub(crate) fn hide(&mut self) {
+        self.hidden = true;
+    }
+
+    /// Holds the list to the conversation's replies `now`, and says whether
+    /// they are other ones since the last look.
+    pub(crate) fn follow(&mut self, now: &Arc<[Arc<str>]>) -> bool {
+        let Some(bound) = self.replies.as_ref().filter(|_| !self.changed) else {
+            return false;
+        };
+        if Arc::ptr_eq(bound, now) || bound == now {
+            return false;
+        }
+        self.changed = true;
+        self.names.clear();
+        true
+    }
+
+    /// What Enter does with the line (`app_input_runtime.zig:2779@1790ba8e6`).
+    pub(crate) fn enter(&mut self) -> Enter {
+        let typed = !self.text[self.at..].trim_matches([' ', '\t']).is_empty();
+        if !typed && !(self.visible() && self.moved) {
+            return Enter::AsTyped;
+        }
+        if self.changed {
+            self.hidden = false;
+            return Enter::Refused;
+        }
+        match self.completion() {
+            Some(line) if self.visible() => Enter::Marked(line),
+            _ => Enter::AsTyped,
+        }
+    }
+
+    /// The line with the marked name written out.
+    pub(crate) fn completion(&self) -> Option<String> {
+        let name = self.names.get(self.marked)?;
+        Some(format!("/copy {name}"))
+    }
+
+    /// Moves the mark `delta` rows on, past either end to the other, in a list
+    /// `height` rows high.
+    pub(crate) fn step_by(&mut self, delta: i64, height: u16) {
+        self.moved = true;
+        self.marked = advanced(self.marked, self.names.len(), delta);
+        self.window = edge_start(self.window, self.names.len(), self.marked, height);
+    }
+
+    /// Its rows, exactly `height` of them, from the cell `anchor` on of a
+    /// screen `cols` wide.
+    pub(crate) fn rows(
+        &self,
+        anchor: u16,
+        cols: u16,
+        height: u16,
+        palette: Palette,
+    ) -> Vec<String> {
+        model_column::painted(
+            &self.names,
+            (self.marked, self.window),
+            if self.changed { CHANGED } else { NO_MATCH },
+            (anchor, cols),
+            height,
+            palette,
+        )
+    }
+}
+
+/// What Enter does with a `/copy` line ([`Offer::enter`]).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Enter {
+    /// The line is sent as it stands: it names no block, or one nobody offers.
+    AsTyped,
+    /// This line is sent in its place, with the marked name.
+    Marked(String),
+    /// Nothing is sent: the replies changed since the name was picked.
+    Refused,
 }
 
 #[cfg(test)]
