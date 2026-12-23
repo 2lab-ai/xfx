@@ -866,7 +866,7 @@ scenarios = ["skills"]
 snaps = ["*"]
 fx_row = '^» skills: xfx reads skills from \.xfx/skills and \.agents/skills in the workspace, and from ~/\.agents/skills\.$'
 xfx_row = '^» skills: xfx workspace roots are auto-discovered from \.xfx/skills and skills/\.$'
-reason = "xfx reads skills from its own folders and from .claude/skills, which fx stopped reading, so /skills path names other folders."
+reason = "xfx reads skills from its own folders, `.xfx/skills` and `skills/`, and from no other agent's. fx reads `.agents/skills` too, so /skills path names other folders."
 owner = "user decision 1.0 scope"
 resolution = "the owner keeps the item left out for good, or it is built"
 expires = "date:2027-06-23"
@@ -1374,20 +1374,6 @@ expires = "date:2027-06-23"
 source = ["docs/parity.md:383"]
 
 [[divergence]]
-id = "own-steer-waits"
-class = "user-decision"
-pins = ["v0.0.21"]
-scenarios = ["interrupt-steer"]
-snaps = ["steer-tool", "steer-done", "end.full"]
-fx_row = '^● Still running sleep, echo$|^  after steer\.$|^  <wall> \(↑2 ↓80\)$'
-xfx_row = '^● Ran sleep, echo ✓$|^  after steer\.$|^  Ran 1 command · <wall> \(↑2 ↓80\)$|^  spare\.$|^  <wall> \(↑3 ↓40\)$'
-reason = "Words sent while the model waits for a command. fx ends the wait, so they reach the model at once and the command goes on beside it. In xfx they go with the command's result, when it ends or its wait is over."
-owner = "user decision xfx 1.0 differences"
-resolution = "the owner keeps the difference for good, or takes the form of fx"
-expires = "date:2027-06-23"
-source = ["docs/parity.md:384"]
-
-[[divergence]]
 id = "own-tool-search"
 class = "user-decision"
 pins = ["v0.0.21"]
@@ -1399,7 +1385,7 @@ reason = "Ctrl+O shows what each tool returned. xfx's search says what a tool is
 owner = "user decision xfx 1.0 differences"
 resolution = "the owner keeps the difference for good, or takes the form of fx"
 expires = "date:2027-06-23"
-source = ["docs/parity.md:385"]
+source = ["docs/parity.md:384"]
 
 [[divergence]]
 id = "own-page-start"
@@ -1414,7 +1400,7 @@ reason = "fx's Ctrl+O page has a row more under each command, `action: run`. The
 owner = "user decision xfx 1.0 differences"
 resolution = "the owner keeps the difference for good, or takes the form of fx"
 expires = "date:2027-06-23"
-source = ["docs/parity.md:386"]
+source = ["docs/parity.md:385"]
 
 [[divergence]]
 id = "own-taller-question"
@@ -1428,7 +1414,7 @@ reason = "The question of a command names the whole command again in what `alway
 owner = "user decision xfx 1.0 differences"
 resolution = "the owner takes the wider grant of fx, or keeps this one for good"
 expires = "date:2027-06-23"
-source = [".prd/09-v1-scope.md:102", "docs/parity.md:387"]
+source = [".prd/09-v1-scope.md:102", "docs/parity.md:386"]
 
 [[divergence]]
 id = "own-skill-ghost"
@@ -1442,7 +1428,7 @@ reason = "The rest of a skill's name after a `$` word. With no list on the scree
 owner = "user decision xfx 1.0 differences"
 resolution = "the owner keeps the difference for good, or takes the form of fx"
 expires = "date:2027-06-23"
-source = ["docs/parity.md:388"]
+source = ["docs/parity.md:387"]
 
 [[divergence]]
 id = "own-mcp-first-use"
@@ -1456,7 +1442,7 @@ reason = "The same difference while the server hangs: fx connects to it for the 
 owner = "user decision xfx 1.0 differences"
 resolution = "the owner keeps the difference for good, or takes the form of fx"
 expires = "date:2027-06-23"
-source = ["docs/parity.md:389"]
+source = ["docs/parity.md:388"]
 
 [[divergence]]
 id = "own-cancelled-colour"
@@ -1470,7 +1456,7 @@ reason = "The words after `Cancelled` are dim in xfx, as what a call was about i
 owner = "user decision xfx 1.0 differences"
 resolution = "the owner keeps the difference for good, or takes the form of fx"
 expires = "date:2027-06-23"
-source = ["docs/parity.md:390"]
+source = ["docs/parity.md:389"]
 
 [[divergence]]
 id = "own-trace-file"
@@ -1484,7 +1470,7 @@ reason = "The file /trace writes, when there is no clipboard: a report for a per
 owner = "user decision xfx 1.0 differences"
 resolution = "the owner keeps the difference for good, or takes the form of fx"
 expires = "date:2027-06-23"
-source = [".prd/09-v1-scope.md:87", "docs/parity.md:391"]
+source = [".prd/09-v1-scope.md:87", "docs/parity.md:390"]
 
 [[divergence]]
 id = "own-trace-folder"
@@ -1498,7 +1484,7 @@ reason = "A folder for temporary files that is not there. fx keeps its traces in
 owner = "user decision xfx 1.0 differences"
 resolution = "the owner keeps the difference for good, or takes the form of fx"
 expires = "date:2027-06-23"
-source = ["docs/parity.md:392"]
+source = ["docs/parity.md:391"]
 
 [[divergence]]
 id = "own-refusal-in-full"
@@ -1511,7 +1497,7 @@ reason = "What the model was told of a command the person declined. xfx names th
 owner = "user decision xfx 1.0 differences"
 resolution = "the owner keeps the difference for good, or takes the form of fx"
 expires = "date:2027-06-23"
-source = ["docs/parity.md:393"]
+source = ["docs/parity.md:392"]
 
 [[divergence]]
 id = "named-in-a-review"
@@ -1525,7 +1511,7 @@ reason = "A control character in a change that waits for an answer. xfx writes i
 owner = "user decision xfx 1.0 differences"
 resolution = "fx writes a change so that no two read alike"
 expires = "date:2027-06-23"
-source = ["docs/parity.md:394"]
+source = ["docs/parity.md:393"]
 
 [[divergence]]
 id = "own-caret-at-the-end"
@@ -1539,7 +1525,7 @@ reason = "Where the caret stands behind the last letter of a note: a cell of its
 owner = "user decision xfx 1.0 differences"
 resolution = "the owner keeps the difference for good, or takes the form of fx"
 expires = "date:2027-06-23"
-source = ["docs/parity.md:395"]
+source = ["docs/parity.md:394"]
 
 [[divergence]]
 id = "own-no-home-words"
@@ -1553,7 +1539,7 @@ reason = "Why a session cannot be resumed without a home folder. xfx says what i
 owner = "user decision xfx 1.0 differences"
 resolution = "the owner keeps the difference for good, or takes the form of fx"
 expires = "date:2027-06-23"
-source = ["docs/parity.md:396"]
+source = ["docs/parity.md:395"]
 
 [[divergence]]
 id = "readable-in-any-theme"
@@ -1567,7 +1553,7 @@ reason = "A theme file whose words have nearly the colour of the background. fx 
 owner = "user decision xfx 1.0 differences"
 resolution = "the owner keeps the difference for good, or takes the form of fx"
 expires = "date:2027-06-23"
-source = [".prd/09-v1-scope.md:63", "docs/parity.md:397"]
+source = [".prd/09-v1-scope.md:63", "docs/parity.md:396"]
 
 [[divergence]]
 id = "chosen-row-without-colours"
@@ -1581,7 +1567,7 @@ reason = "Without colours fx leaves nothing on the chosen row of the list of fil
 owner = "user decision xfx 1.0 differences"
 resolution = "the owner keeps the difference for good, or takes the form of fx"
 expires = "date:2027-06-23"
-source = [".prd/09-v1-scope.md:62", "docs/parity.md:398"]
+source = [".prd/09-v1-scope.md:62", "docs/parity.md:397"]
 
 [[divergence]]
 id = "own-approval-waits"
@@ -1594,7 +1580,7 @@ reason = "An answer that arrives with the question itself, before the question w
 owner = "user decision xfx 1.0 differences"
 resolution = "fx waits at every question"
 expires = "date:2027-06-23"
-source = ["docs/parity.md:399"]
+source = ["docs/parity.md:398"]
 
 [[divergence]]
 id = "own-rows-after-a-menu"
@@ -1608,7 +1594,7 @@ reason = "The rows a closed menu or question gives back, and a list on a screen 
 owner = "user decision xfx 1.0 differences"
 resolution = "the owner keeps the difference for good, or takes the form of fx"
 expires = "date:2027-06-23"
-source = ["docs/parity.md:400"]
+source = ["docs/parity.md:399"]
 
 [[divergence]]
 id = "own-flag-pairs"
@@ -1622,7 +1608,7 @@ reason = "Three letters of flags in a row. xfx reads them two by two from the le
 owner = "user decision xfx 1.0 differences"
 resolution = "the owner keeps the difference for good, or takes the form of fx"
 expires = "date:2027-06-23"
-source = ["docs/parity.md:401"]
+source = ["docs/parity.md:400"]
 
 [[divergence]]
 id = "own-suspend-row"
@@ -1635,7 +1621,7 @@ reason = "Ctrl+Z. fx clears its last rows before it stops, xfx leaves the compos
 owner = "user decision xfx 1.0 differences"
 resolution = "the owner keeps the difference for good, or takes the form of fx"
 expires = "date:2027-06-23"
-source = ["docs/parity.md:402"]
+source = ["docs/parity.md:401"]
 
 # --- causes -----------------------------------------------------------------
 #

@@ -59,6 +59,18 @@ class Approvals(unittest.TestCase):
                 self.assertEqual(d["pins"], [PIN])
                 self.assertEqual(d["whole_snap"], d["id"] in WHOLE)
 
+    def test_the_parity_file_gives_the_same_reason_on_the_line_that_is_cited(self):
+        with open(os.path.join(REPO, "docs", "parity.md"), encoding="utf-8") as f:
+            lines = f.read().split("\n")
+        rows = {m[1]: (at, m[2]) for at, line in enumerate(lines, 1) if (m := re.match(r"\| `([a-z0-9-]+)` \| (.*) \|$", line))}
+        for d in self.active:
+            if d["id"] not in rows:
+                continue
+            with self.subTest(d["id"]):
+                at, reason = rows[d["id"]]
+                self.assertEqual(d["reason"], reason)
+                self.assertIn("docs/parity.md:%d" % at, d["source"])
+
     def test_each_covers_its_row_and_nothing_with_a_word_changed(self):
         by_id = {d["id"]: d for d in self.active}
         for name, row in self.rows.items():
