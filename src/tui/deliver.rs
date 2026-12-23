@@ -25,8 +25,13 @@
 //! shows them, or a line discipline is back. Nothing in this module may be read
 //! as any of those.
 
+use std::cell::{Cell, RefCell};
 use std::io;
 use std::os::fd::{BorrowedFd, RawFd};
+use std::time::{Duration, Instant};
+
+use super::gesture::EXIT_WINDOW;
+use super::input::{Action, Decoder, Input};
 
 /// What became of a vector that did not go out whole.
 #[derive(Debug)]
@@ -203,22 +208,55 @@ fn classify(delivered: usize, cause: io::Error) -> Emit {
 /// second lifetime to reason about on every exit path. Constructed per write
 /// site, held for no longer than the call, and carrying no state of its own --
 /// there is nothing here for two of them to disagree about.
-pub(crate) struct RawTty {
+pub(crate) struct RawTty<'a> {
     fd: RawFd,
+    /// Who waits when the terminal takes nothing: the `write` itself for a
+    /// `None`, which a launch and a restore have, whose bytes fit in what a
+    /// terminal queues.
+    stalled: Option<&'a Stalled>,
 }
 
-impl RawTty {
+impl<'a> RawTty<'a> {
     /// The descriptor the mode set, the band and the restore all go to.
     pub(crate) fn stdout() -> Self {
         Self {
             fd: libc::STDOUT_FILENO,
+            stalled: None,
         }
     }
-}
 
-impl RawTty {
-    /// The syscall itself, with nothing in front of it.
+    /// The same, for a session's frames: a terminal that takes none of one is
+    /// waited for by `stalled`, which still hears a Ctrl+C.
+    pub(crate) fn heard_by(stalled: &'a Stalled) -> Self {
+        Self {
+            fd: libc::STDOUT_FILENO,
+            stalled: Some(stalled),
+        }
+    }
+
     fn write_now(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let Some(stalled) = self.stalled else {
+            return self.write_piece(bytes);
+        };
+        let mut sent = 0;
+        while sent < bytes.len() {
+            let piece = &bytes[sent..bytes.len().min(sent + PIECE)];
+            let wrote = stalled
+                .wait_for_room(self.fd)
+                .and_then(|()| self.write_piece(piece));
+            match wrote {
+                Ok(0) => break,
+                Ok(count) => sent += count,
+                // What went out is counted, and the next call fails again.
+                Err(_) if sent > 0 => break,
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(sent)
+    }
+
+    /// The syscall itself, with nothing in front of it.
+    fn write_piece(&mut self, bytes: &[u8]) -> io::Result<usize> {
         // SAFETY: the descriptor is the process's own standard output, which it
         // holds for its whole life; `borrow_raw` takes no ownership of it.
         let fd = unsafe { BorrowedFd::borrow_raw(self.fd) };
@@ -226,7 +264,7 @@ impl RawTty {
     }
 }
 
-impl RawWrite for RawTty {
+impl RawWrite for RawTty<'_> {
     fn write_once(&mut self, bytes: &[u8]) -> io::Result<usize> {
         // The one point a build asked for a torn frame produces one, and it is
         // here rather than in the band: what the restoration matrix needs is a
@@ -251,9 +289,235 @@ impl RawWrite for RawTty {
     }
 }
 
-impl Sink for RawTty {
+impl Sink for RawTty<'_> {
     fn emit(&mut self, bytes: &[u8]) -> Result<(), Emit> {
         emit_counted(self, bytes)
+    }
+}
+
+/// The most a terminal with room is offered at once: a `write` this small
+/// never waits behind a [`has_room`] that said yes. macOS says it at 256
+/// bytes queued or fewer and stops a writer past 1024; Linux says it while a
+/// block of 256 is free.
+const PIECE: usize = 256;
+
+/// How long a terminal may take nothing before its keys are read here. One
+/// that is only busy catches up inside it, and its keys stay where they are.
+const BUSY: Duration = Duration::from_millis(100);
+
+/// How long an exit's frames wait for a terminal that takes nothing.
+const LEAVING: Duration = Duration::from_millis(500);
+
+/// The most keys kept for the loop. Past it they stay in the terminal.
+const MOST_KEYS: usize = 64 * 1024;
+
+/// What a session does while its terminal takes no output.
+///
+/// A `write` to a terminal that reads nothing -- a frozen window, a stopped
+/// relay, a dead link -- does not return, and the loop that would have read
+/// the Ctrl+C meant to end it is the one that is writing. So a frame goes out
+/// in [`PIECE`]s with room asked for ahead of each, and while there is none
+/// this waits instead, for as long as it takes: a terminal that pauses for a
+/// minute has its session back after it. Two Ctrl+C inside the exit window
+/// ([`EXIT_WINDOW`]), as at a composer, end the session.
+///
+/// The keys it reads to hear them are kept in order for the loop
+/// ([`Self::take_keys`]), which reads them once the frame is out, exactly when
+/// it would have.
+#[derive(Default)]
+pub(crate) struct Stalled {
+    keys: RefCell<Vec<u8>>,
+    /// Whether the loop's decoder is inside a paste, where a Ctrl+C is text.
+    pasting: Cell<bool>,
+    leaving: Cell<bool>,
+    interrupted: Cell<bool>,
+    /// An exit gave up on the terminal, so nothing more waits for it.
+    gone: Cell<bool>,
+}
+
+impl Stalled {
+    /// Says where the loop's decoder is, ahead of a frame.
+    pub(crate) fn follow(&self, pasting: bool) {
+        self.pasting.set(pasting);
+    }
+
+    /// Whether Ctrl+C ended the session here.
+    pub(crate) fn interrupted(&self) -> bool {
+        self.interrupted.get()
+    }
+
+    /// The session is over: what it still writes waits [`LEAVING`], once.
+    pub(crate) fn leave(&self) {
+        self.leaving.set(true);
+    }
+
+    pub(crate) fn has_keys(&self) -> bool {
+        !self.keys.borrow().is_empty()
+    }
+
+    /// Moves the oldest kept keys into `buffer`, and says how many.
+    pub(crate) fn take_keys(&self, buffer: &mut [u8]) -> usize {
+        let mut keys = self.keys.borrow_mut();
+        let count = keys.len().min(buffer.len());
+        buffer[..count].copy_from_slice(&keys[..count]);
+        keys.drain(..count);
+        count
+    }
+
+    fn wait_for_room(&self, screen: RawFd) -> io::Result<()> {
+        // A `write` to a terminal somebody left non-blocking does return, and
+        // the loop's own budget for a screen that refuses is what ends that.
+        if has_room(screen, Duration::ZERO) || non_blocking(screen) {
+            return Ok(());
+        }
+        if self.leaving.get() || self.interrupted.get() {
+            let patience = if self.gone.get() || self.interrupted.get() {
+                Duration::ZERO
+            } else {
+                LEAVING
+            };
+            if has_room(screen, patience) {
+                return Ok(());
+            }
+            self.gone.set(true);
+            return Err(no_room());
+        }
+        if has_room(screen, BUSY) {
+            return Ok(());
+        }
+        self.listen(libc::STDIN_FILENO, screen)
+    }
+
+    /// Waits for room on `screen` and reads `keyboard` meanwhile.
+    fn listen(&self, keyboard: RawFd, screen: RawFd) -> io::Result<()> {
+        // A decoder of its own, put where the loop's is: the keys kept go to
+        // the loop's from their first byte.
+        let mut decoder = Decoder::new();
+        let mut events = Vec::new();
+        if self.pasting.get() {
+            for byte in b"\x1b[200~" {
+                decoder.feed(*byte, Instant::now(), &mut events);
+            }
+        }
+        let mut pressed: Option<Instant> = None;
+        loop {
+            let keyboard = (self.keys.borrow().len() < MOST_KEYS).then_some(keyboard);
+            let (typed, room) = match ready(keyboard, screen, None) {
+                Ok(ready) => ready,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            };
+            if room {
+                return Ok(());
+            }
+            let Some(keyboard) = keyboard.filter(|_| typed) else {
+                continue;
+            };
+            let mut buffer = [0u8; 128];
+            // SAFETY: standard input is the process's own for its whole life;
+            // `borrow_raw` takes no ownership of it.
+            let keyboard = unsafe { BorrowedFd::borrow_raw(keyboard) };
+            let read = match rustix::io::read(keyboard, &mut buffer) {
+                // No writer is left on the terminal, so no reader is either.
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(read) => read,
+                Err(rustix::io::Errno::INTR | rustix::io::Errno::WOULDBLOCK) => continue,
+                Err(err) => return Err(err.into()),
+            };
+            self.keys.borrow_mut().extend_from_slice(&buffer[..read]);
+            let now = Instant::now();
+            for byte in &buffer[..read] {
+                decoder.feed(*byte, now, &mut events);
+            }
+            for event in events.drain(..) {
+                if event != Input::Action(Action::Cancel) {
+                    pressed = None;
+                } else if pressed.is_some_and(|first| now.duration_since(first) < EXIT_WINDOW) {
+                    self.interrupted.set(true);
+                    return Err(no_room());
+                } else {
+                    pressed = Some(now);
+                }
+            }
+        }
+    }
+}
+
+fn non_blocking(fd: RawFd) -> bool {
+    // SAFETY: a read of one descriptor's flags, which a closed one refuses.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    flags >= 0 && flags & libc::O_NONBLOCK != 0
+}
+
+/// Why a frame was given up on.
+fn no_room() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        "the terminal has stopped taking output",
+    )
+}
+
+/// Whether the terminal at `fd` takes bytes, now or within `patience`: what
+/// is asked first by whoever may not wait as long as a `write` would. A
+/// descriptor that cannot be asked is answered for by the `write` itself.
+pub(crate) fn has_room(fd: RawFd, patience: Duration) -> bool {
+    let deadline = Instant::now() + patience;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match ready(None, fd, Some(left)) {
+            Ok((_, room)) => return room,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return true,
+        }
+    }
+}
+
+/// Waits until `read` has something to read or `write` takes bytes, and says
+/// which. No `timeout` waits without one.
+///
+/// `select(2)`, which a signal handler may call, and which macOS answers for
+/// a terminal where its `poll(2)` need not.
+fn ready(read: Option<RawFd>, write: RawFd, timeout: Option<Duration>) -> io::Result<(bool, bool)> {
+    // `FD_SET` on a descriptor at or past `FD_SETSIZE` writes outside the set.
+    if [read.unwrap_or(0), write]
+        .iter()
+        .any(|fd| *fd < 0 || *fd as usize >= libc::FD_SETSIZE)
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let mut timeout = timeout.map(|timeout| libc::timeval {
+        tv_sec: libc::time_t::try_from(timeout.as_secs()).unwrap_or(libc::time_t::MAX),
+        // Under a million by construction, on both of the field's widths.
+        tv_usec: timeout.subsec_micros() as libc::suseconds_t,
+    });
+    // SAFETY: both sets are zeroed before use and every descriptor in them was
+    // just range-checked; `timeout` is owned here and lives across the call,
+    // and a null one waits without a deadline.
+    unsafe {
+        let mut readable: libc::fd_set = std::mem::zeroed();
+        let mut writable: libc::fd_set = std::mem::zeroed();
+        libc::FD_ZERO(&mut readable);
+        libc::FD_ZERO(&mut writable);
+        if let Some(read) = read {
+            libc::FD_SET(read, &mut readable);
+        }
+        libc::FD_SET(write, &mut writable);
+        let waited = libc::select(
+            read.unwrap_or(0).max(write) + 1,
+            &mut readable,
+            &mut writable,
+            std::ptr::null_mut(),
+            timeout
+                .as_mut()
+                .map_or(std::ptr::null_mut(), |timeout| timeout),
+        );
+        if waited < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok((
+            read.is_some_and(|read| libc::FD_ISSET(read, &readable)),
+            libc::FD_ISSET(write, &writable),
+        ))
     }
 }
 
@@ -386,6 +650,34 @@ mod tests {
 
     fn broke() -> io::Error {
         io::Error::from_raw_os_error(libc::EIO)
+    }
+
+    /// A full terminal somebody left non-blocking refuses by itself, and the
+    /// loop's budget for that ends the session: it is not waited for here.
+    #[test]
+    fn a_full_descriptor_left_non_blocking_refuses_instead_of_being_waited_for() {
+        use std::os::fd::AsRawFd;
+
+        let (_unread, full) = crate::process::pipe().expect("a pipe");
+        let flags = rustix::fs::fcntl_getfl(&full).expect("its flags");
+        rustix::fs::fcntl_setfl(&full, flags | rustix::fs::OFlags::NONBLOCK).expect("non-blocking");
+        while rustix::io::write(&full, &[0; 512]).is_ok() {}
+        let (say, said) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let stalled = Stalled::default();
+            let mut terminal = RawTty {
+                fd: full.as_raw_fd(),
+                stalled: Some(&stalled),
+            };
+            let _ = say.send(terminal.emit(&[0; 512]));
+        });
+        let refused = said
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the terminal was waited for");
+        assert!(
+            matches!(&refused, Err(Emit::ZeroProgress(err)) if err.kind() == io::ErrorKind::WouldBlock),
+            "{refused:?}"
+        );
     }
 
     #[test]

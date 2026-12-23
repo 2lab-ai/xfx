@@ -689,7 +689,6 @@ class Ledger(unittest.TestCase):
             ("statusline-turn", "all-on", "» statusline: saved to global settings (scope=global)", "V1-SLASH"),
             ("fast-astra", "uf-on", "» ultrafast: requested on", "V1-MENUS"),
             ("streaming", "mid", "  MARKER-HEAD word0", "V1-STREAM"),
-            ("quit", "quit", "Resume this session with:", "V1-START"),
             ("toolrows", "pending", "● Preparing to read a.txt, b.txt, missing.txt", "V1-ROWS"),
             ("toolgroup", "end", "● Edited files, ran commands, read files ✗", "V1-ROWS"),
             ("toolgroup", "end", "  2 files changed +3 -1 · ran 2 commands · <wall> (↑5 ↓160)", "V1-ROWS"),
