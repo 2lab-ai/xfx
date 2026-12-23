@@ -77,9 +77,9 @@ upstream `fx`.** What is and is not implemented lives in
 - `auto`, the default mode, asks you instead of refusing. What it does not run by
   itself, such as your tests, is the question `ask` puts, with a line that says
   why, so a `/goal` can finish in the default mode. It runs nothing new by
-  itself, and with no terminal to ask on it still refuses. A script that runs
-  `xfx ask` on a terminal now waits for an answer; `< /dev/null` keeps the
-  refusal.
+  itself, and with no terminal to ask on it still refuses. `--json` asks nobody,
+  on a terminal either, unless the run is in `ask` mode. Plain output on a
+  terminal now waits for your answer; `< /dev/null` keeps the refusal.
 - `xfx ask --json` writes `assistant_restarted` when an answer was cut and starts
   over. Its `discarded` is the text to drop. `final` holds only the whole answer.
 - A turn has no step limit unless `max_agent_steps` or `XFX_MAX_AGENT_STEPS`

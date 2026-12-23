@@ -19,7 +19,7 @@ Facts as of [v0.3.0](https://github.com/2lab-ai/xfx/releases/tag/v0.3.0), releas
 | **Asks before changes** | In `ask` mode, xfx asks before every file change and every command, and reads files without asking. Rules you saved and earlier "always" answers still apply. Without a terminal to ask on, it refuses the change. Turn it on with `XFX_PERMISSION_MODE=ask`, or type `/permissions ask` inside xfx, which saves it. ([Safety](#safety-in-plain-terms)) |
 | **Other modes** | `auto`, the default, edits ordinary workspace files and runs reporting-only commands without asking, and asks about the rest, unless one of your rules says otherwise. With no terminal to ask on it refuses the rest. `yolo` skips the permission checks. There is no OS sandbox in any mode. ([Safety](#safety-in-plain-terms)) |
 | **Model backends** | Two: Vercel AI Gateway in the cloud, the default, with your own key or token; or [llmux](https://github.com/2lab-ai/llmux), a model proxy running on your own computer. llmux is optional. `xfx setup gateway` and `xfx setup llmux` switch between them. ([Backends](#backends)) |
-| **JSON output** | `xfx ask --json "..."` prints one JSON event per line (JSONL) and ends with a `final` or an `error` event. ([event list](docs/parity.md#output-and-ui)) |
+| **JSON output** | `xfx ask --json "..."` prints one JSON event per line (JSONL) and ends with a `final` or an `error` event. It asks nobody, on a terminal either, unless the run is in `ask` mode: what needs an answer is refused. ([event list](docs/parity.md#output-and-ui)) |
 | **Resuming** | `xfx ask --resume last "..."` continues the latest session of this workspace; `xfx --resume last` opens it in the full-screen interface. ([Run](#run)) |
 | **Size** | One executable, written in Rust: 12.0 to 13.6 MB depending on the platform, from a 5.7 to 6.1 MB download. ([release files](https://github.com/2lab-ai/xfx/releases/tag/v0.3.0)) |
 | **Cost** | [Apache-2.0](LICENSE), free to install. Model use is billed by the provider you connect. |
@@ -131,7 +131,7 @@ Read this before using `--auto` or `--yolo` on a repository you care about.
   package-manager build or test families, nothing that compiles or runs your
   project's code. **It asks you about the rest**, with the question `ask` puts
   and a line that says why. With no terminal it refuses the rest, as `ask`
-  does. No other model reviews a command and no sandbox holds it, so read what
+  does, and with `--json` too. No other model reviews a command and no sandbox holds it, so read what
   you approve. A directory added
   with `--add-dir` or `/workspace add` is a root like the workspace, and `auto`
   writes there as it does in the workspace -- except the files that decide what

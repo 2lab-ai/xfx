@@ -2078,6 +2078,94 @@ fn auto_asks_on_a_terminal_in_the_line_shell_an_ask_and_a_goal() {
     }
 }
 
+#[test]
+fn json_output_on_a_terminal_asks_nobody_unless_the_run_is_in_ask_mode() {
+    // `xfx ask --json "..." | reader` typed at a terminal has a terminal on
+    // stdin and stderr. A script reads that output, so nobody is asked and the
+    // refusal is the one a run without a terminal gets; fx asks in JSON output
+    // only where the caller says so (`commands.zig:430@v0.0.21`).
+    let command = serde_json::json!({ "action": "exec", "command": "touch marker" });
+    let control = serde_json::json!({ "path": ".xfx.json", "content": "{}\n" });
+    let held = "`touch marker` is not admitted in auto mode because it changes the filesystem; ask the user to approve it, or use a command that only reads";
+    let nobody = "no one can answer a permission prompt here";
+    for (args, mode, tool, input, refusal) in [
+        (
+            &["ask", "--auto", "--json", "--no-save", "run it"][..],
+            None,
+            "terminal",
+            &command,
+            Some(held),
+        ),
+        (
+            &["goal", "--json", "run it"][..],
+            None,
+            "terminal",
+            &command,
+            Some(held),
+        ),
+        (
+            &["ask", "--yolo", "--json", "--no-save", "run it"][..],
+            None,
+            "write_file",
+            &control,
+            Some(nobody),
+        ),
+        (
+            &["ask", "--json", "--no-save", "run it"][..],
+            Some("ask"),
+            "terminal",
+            &command,
+            None,
+        ),
+    ] {
+        let gateway = FakeGateway::start(vec![
+            Reply::Sse(sse_body(&[
+                support::fake_gateway::tool_call("call-0", tool, input.clone()),
+                support::fake_gateway::finish("tool-calls"),
+            ])),
+            Reply::Sse(content_only(&["MARKER-DONE\n[goal:complete]"])),
+        ]);
+        let sandbox = Sandbox::new();
+        let pty = Pty::open();
+        let mut run = sandbox.command_with(&gateway);
+        run.args(args);
+        if let Some(mode) = mode {
+            run.env("XFX_PERMISSION_MODE", mode);
+        }
+        let mut session = Session::spawn_piping_stdout(&pty, run);
+        let mut stdout = session.child.stdout.take().expect("the pipe");
+        if refusal.is_none() {
+            session.wait_for("[n] no");
+            session.type_line("y");
+        }
+        assert_eq!(session.wait_exit().code(), Some(0), "{args:?}");
+        let mut printed = String::new();
+        std::io::Read::read_to_string(&mut stdout, &mut printed).expect("read the pipe");
+        let events: Vec<Value> = printed
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("one JSON event a line"))
+            .collect();
+        let ends: Vec<&Value> = events
+            .iter()
+            .filter(|event| event["kind"] == "final" || event["kind"] == "error")
+            .collect();
+        assert_eq!(ends.len(), 1, "{args:?}: {printed}");
+        assert_eq!(ends[0]["kind"], "final", "{args:?}");
+        assert_eq!(events.last(), Some(ends[0]), "{args:?}");
+        let told = request_body(&gateway, 1).to_string();
+        if let Some(refusal) = refusal {
+            assert!(told.contains(refusal), "{args:?}: {told}");
+            assert!(!session.text().contains("xfx wants to"), "{args:?}");
+        }
+        assert_eq!(
+            sandbox.workspace.join("marker").exists(),
+            refusal.is_none(),
+            "{args:?}"
+        );
+        assert!(!sandbox.workspace.join(".xfx.json").exists(), "{args:?}");
+    }
+}
+
 /// What xfx writes immediately before every line-mode question: attributes
 /// off, then the scroll region reset with the cursor saved and restored
 /// around it (`DECSTBM` homes the cursor). Whatever another writer left in

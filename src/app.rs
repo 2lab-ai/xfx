@@ -631,8 +631,15 @@ async fn run_ask(
     // unreachable from the binary.
     watch_for_interrupt(cancel.clone());
 
-    let mut permissions =
-        permission_session(mode, LiveRules::new(config.permission.effective().clone()));
+    let rules = LiveRules::new(config.permission.effective().clone());
+    // A script reads JSON, on a terminal too, so it is refused rather than
+    // asked, unless the run is in the mode whose whole point is to ask. fx asks
+    // there only with `--prompt-permissions` (`commands.zig:430@v0.0.21`).
+    let mut permissions = if request.json && mode != PermissionMode::Ask {
+        PermissionSession::new(mode).with_live_rules(rules)
+    } else {
+        permission_session(mode, rules)
+    };
     // The prompt has to state the scope it is actually selling. When this turn
     // is being recorded, an "always" answer outlives the process and will be
     // reused by any later `ask --resume-id <id>`, so the id goes into the
