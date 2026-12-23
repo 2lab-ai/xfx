@@ -872,6 +872,11 @@ fn auto_with_somebody_to_ask_admits_nothing_new_and_asks_about_nothing_it_admits
             json!({ "path": outside.path().join("b.txt"), "content": "b\n" }),
             "outside",
         ),
+        (
+            "write_file",
+            json!({ "path": ".git/config", "content": "[core]\n" }),
+            "metadata",
+        ),
     ] {
         let refused = fails(&context, tool, input);
         assert!(refused.contains(says), "{refused}");
@@ -5352,10 +5357,10 @@ fn auto_mode_without_a_terminal_refuses_the_command_and_still_ends_the_turn() {
         .find(|event| event["kind"] == "tool_result")
         .expect("a result");
     assert_eq!(refused["ok"], json!(false));
-    let detail = refused["detail"].as_str().expect("a detail");
+    let told = gateway.requests()[1].json().to_string();
     assert!(
-        detail.starts_with("terminal was not permitted: `touch marker` is not admitted in auto mode because it changes the filesystem; ask the user to approve it"),
-        "{detail}"
+        told.contains("terminal was not permitted: `touch marker` is not admitted in auto mode because it changes the filesystem; ask the user to approve it, or use a command that only reads\""),
+        "{told}"
     );
     assert!(!sandbox.workspace.join("marker").exists());
 }
