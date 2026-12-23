@@ -594,15 +594,6 @@ xfx_row = '^  \S+$'
 why = "Under NO_COLOR fx v0.0.21 leaves nothing on the chosen row of the `@` list, which it marks by two colours alone, so nobody can see what Enter takes. xfx draws it bold there, as every other list's is."
 
 [[cause]]
-id = "v21-partial-line"
-kind = "unit"
-owner = "V1-STREAM"
-scenarios = ["streaming"]
-snaps = ["mid"]
-whole_snap = true
-why = "fx draws the line being written with its formatting. xfx waits for the line's end, so the rows under it stand higher."
-
-[[cause]]
 id = "v21-fork-at-the-end"
 kind = "unit"
 owner = "V1-FORK"

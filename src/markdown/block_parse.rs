@@ -59,6 +59,55 @@ pub(super) fn closes_code_fence(line: &[u8], open: CodeFence) -> bool {
     tu::is_blank_markdown_line(&line[fence.indent + fence.run..])
 }
 
+/// Whether an unfinished `line` is block marks and blanks alone: what they
+/// open -- a list, a heading, a rule, bold text -- is the text after them to
+/// decide, so they show nothing until it comes (`opensWithBlockMarkersOnly`,
+/// `assistant_presentation.zig:1175-1201@v0.0.21`).
+///
+/// Digits alone too, which upstream shows: they may be a list's number, and a
+/// row that comes, goes at the dot and comes back moves the rows under it.
+pub(super) fn is_block_markers_only(line: &[u8]) -> bool {
+    let mut rest = tu::trim_spaces(line);
+    while !rest.is_empty() {
+        let marker = block_marker_length(rest);
+        if marker == 0 {
+            return false;
+        }
+        rest = tu::left_trim(&rest[marker..]);
+    }
+    true
+}
+
+/// The length of the block mark `text` starts with, or 0: a mark's byte, a
+/// list's number with its dot, a literal bullet, a footnote's label with its
+/// colon.
+fn block_marker_length(text: &[u8]) -> usize {
+    if b"-=*#>|`_+~:".contains(&text[0]) {
+        return 1;
+    }
+    if text.starts_with(LITERAL_BULLET) {
+        return LITERAL_BULLET.len();
+    }
+    let digits = text.iter().take_while(|byte| byte.is_ascii_digit()).count();
+    if digits > 0 {
+        return match text.get(digits) {
+            None => digits,
+            Some(b'.' | b')') if matches!(text.get(digits + 1), None | Some(b' ' | b'\t')) => {
+                digits + 1
+            }
+            Some(_) => 0,
+        };
+    }
+    if text.starts_with(b"[^") {
+        if let Some(close) = tu::index_of_scalar_pos(text, 2, b']') {
+            if close > 2 && text.get(close + 1) == Some(&b':') {
+                return close + 2;
+            }
+        }
+    }
+    0
+}
+
 fn is_code_fence(line: &[u8]) -> bool {
     code_fence_marker(line).is_some()
 }
@@ -309,10 +358,11 @@ pub(super) struct ParsedUnorderedList<'a> {
     pub(super) content: &'a [u8],
 }
 
+const LITERAL_BULLET: &[u8] = "\u{2022}".as_bytes();
+
 /// Accepts Markdown `-`, `*`, and `+` markers plus a literal bullet so model
 /// output that already uses `•` gets the same styling and wrap continuation.
 pub(super) fn parse_unordered_list(line: &[u8]) -> Option<ParsedUnorderedList<'_>> {
-    const LITERAL_BULLET: &[u8] = "\u{2022}".as_bytes();
     let mut i = 0;
     while i < line.len() && (line[i] == b' ' || line[i] == b'\t') {
         i += 1;

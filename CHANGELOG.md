@@ -16,6 +16,8 @@ upstream `fx`.** What is and is not implemented lives in
   screen shows each one as you move through the list. Enter keeps it, Esc goes back.
 - Your own themes go in `~/.xfx/themes`, in fx's format or VS Code's. An edit shows
   within two seconds, and one xfx cannot read says what is wrong and changes nothing.
+- An answer shows word by word, with its bold, code and links, while the line is
+  still being written. A paragraph appeared only when it ended.
 - `/goal` and `xfx goal` keep working on a task until the model closes it, needs
   input or stops making progress, and say which it was. `xfx goal` takes the
   permission flags of `xfx ask`: `--auto`, `--full-access`, `--yolo`, `--add-dir`.
