@@ -9650,13 +9650,10 @@ fn a_stop_and_resume_at_a_question_puts_the_review_back_on_a_plane_of_its_own() 
 
     session.stop_with(Signal::TSTP, "the child to really stop");
     // The handler gave the plane back on its way down: that is what makes the
-    // retake below necessary rather than decorative.
-    assert_eq!(
-        session.text().matches(LEAVES_ALTERNATE).count(),
-        1,
-        "the stop handler did not give the plane back: {:?}",
-        session.text()
-    );
+    // retake below necessary rather than decorative. Its bytes are read by a
+    // thread that may still be behind the stop.
+    let down = session.wait_for_count(LEAVES_ALTERNATE, 1);
+    assert_eq!(down.matches(LEAVES_ALTERNATE).count(), 1, "{down:?}");
 
     session.signal(Signal::CONT);
     // Response-only, and the claim: a second enter, which only the resume can
