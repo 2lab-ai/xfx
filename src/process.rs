@@ -306,6 +306,33 @@ fn clean_signals(command: &mut Command) {
     }
 }
 
+/// Makes `command`'s child ignore `signals` from before its `exec`, which keeps
+/// an ignored signal ignored: there is no moment at which one ends it.
+#[cfg(unix)]
+pub(crate) fn ignoring(command: &mut Command, signals: &'static [libc::c_int]) {
+    use std::os::unix::process::CommandExt;
+
+    // SAFETY: as in [`clean_signals`], with `SIG_IGN`.
+    let ignore = unsafe {
+        let mut ignore: libc::sigaction = std::mem::zeroed();
+        ignore.sa_sigaction = libc::SIG_IGN;
+        libc::sigemptyset(&mut ignore.sa_mask);
+        ignore
+    };
+    // SAFETY: as in [`clean_signals`], which runs before this one and has
+    // emptied the mask. The list is a constant.
+    unsafe {
+        command.pre_exec(move || {
+            for signal in signals {
+                if libc::sigaction(*signal, &ignore, std::ptr::null_mut()) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+}
+
 /// Puts `SIGCHLD` back to its default, whatever xfx was started with.
 ///
 /// Run first in `main`. An ignored `SIGCHLD` -- which, unlike the ignores the
