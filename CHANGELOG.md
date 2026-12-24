@@ -9,7 +9,7 @@ upstream `fx`.** What is and is not implemented lives in
 
 ## [Unreleased]
 
-## [1.0.0] - 2026-12-24
+## [1.0.0] - 2026-12-25
 
 xfx keeps working on a task until it is done. A busy provider, a lost connection, a long
 command or a cut answer no longer ends the turn, text you did not send comes back after a

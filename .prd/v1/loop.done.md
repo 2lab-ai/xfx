@@ -141,3 +141,19 @@ Slow runners and a crowd of runs on one machine also showed tests that asked for
 come to yet. They wait for the thing itself now, and were repeated in a crowd. A debug build looks a
 crash's names up in all of its debug information, which passed the 3 s a record may take, so a debug build has
 30 s. A release has 3 s as before.
+
+## R9 — closed
+
+What the preview of the candidate showed. Block R8 is on `main` as `402e101c6` (#139).
+
+### Closed rows
+
+| ID | Status | Scope | Verification Evidence | Last Measured |
+|---|---|---|---|---|
+| V1-REASON | ✅ | Why the turn's last call failed is written after the turn's end too | The comparison of #138 with the `main` before it: 111 scenarios, 754 pairs, 55 better, 1 worse. `p5-mcp-errdata` had lost the reason. A row that could not be written at that moment was owed and nothing asked for the write. `a_last_failures_reason_that_could_not_be_written_at_the_turns_end_is_written_after_it` failed with the same screen | 2026-12-25 |
+
+### Round section
+
+The scene did not fail again in 96 runs on one machine, nor in any of 16,384 orders of the events and frames
+around the turn's end. Those tests drew once more after the end, which the program does only when something asks
+for it.
