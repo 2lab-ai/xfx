@@ -622,6 +622,18 @@ impl Session {
         }
     }
 
+    /// Leaves with Ctrl-D once no turn runs, under which that key does nothing:
+    /// an answer is on the screen before its turn has ended.
+    pub fn leave(&mut self) -> ExitStatus {
+        self.wait_until("the turn to end", |text| {
+            !text
+                .rsplit_once("\u{1b}]7501;state=")
+                .is_some_and(|(_, last)| last.starts_with("working"))
+        });
+        self.type_bytes(&[0x04]);
+        self.wait_exit()
+    }
+
     /// Waits for the process to exit and returns its status.
     pub fn wait_exit(&mut self) -> ExitStatus {
         if let Some(status) = self.exited {

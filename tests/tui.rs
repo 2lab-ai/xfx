@@ -761,8 +761,7 @@ fn the_tui_positively_enters_raw_mode_and_owns_the_normal_buffer() {
 
     assert_raw(modes(&pty));
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 
     // Read after the child was reaped and the pty drained, because the three
     // claims below are about bytes the TUI must *never* write and a snapshot
@@ -803,8 +802,7 @@ fn a_normal_exit_gives_the_terminal_back_byte_for_byte() {
     // session that had nothing to clear -- which is the *next* test.
     session.wait_for(FRAME_END);
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 
     assert_eq!(before, modes(&pty), "the terminal was left changed");
     let text = session.settled_text();
@@ -947,8 +945,7 @@ fn the_session_reports_its_status_between_frames_and_clears_it_on_the_way_out() 
         );
     }
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     let text = session.settled_text();
     nothing_reported_after(&text, RESTORE);
 }
@@ -1059,8 +1056,7 @@ fn quit_after_a_conversation_names_the_session_and_resume_continues_it() {
     // (`handleSemanticCtrlD`, `app_input_runtime.zig:1745-1754`).
     wait_for_conclusions(&sandbox, 2);
     at_rest(&second);
-    second.type_bytes(&[0x04]);
-    assert_eq!(second.wait_exit().code(), Some(0));
+    assert_eq!(second.leave().code(), Some(0));
     let text = second.settled_text();
     assert!(
         after_the_restore(&text).contains(&line),
@@ -1373,8 +1369,7 @@ fn a_profile_that_goes_bad_after_the_launch_is_a_panel_row_not_a_refusal() {
     );
     session.type_bytes(b"\x1b");
     on_screen(&session, (40, 120), &[], &["couldn't be read"]);
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 #[test]
@@ -1505,8 +1500,7 @@ fn under_tmux_the_kitty_keyboard_push_is_omitted() {
     command.env("TMUX", "/tmp/tmux-1000/default,1234,0");
     let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
     session.wait_for(READY);
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     let text = session.settled_text();
     assert!(
         !text.contains("\u{1b}[>1u"),
@@ -1532,8 +1526,7 @@ fn without_the_variable_a_bare_xfx_is_the_tui() {
     let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
     session.wait_for(READY);
     assert_raw(modes(&pty));
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     assert!(
         session.settled_text().contains(MODE_SET),
         "a bare xfx on a terminal did not take it"
@@ -1846,8 +1839,7 @@ fn any_value_but_zero_is_the_tui() {
     let mut session = Session::spawn_without_taking_the_terminal(&pty, command);
     session.wait_for(READY);
     assert_raw(modes(&pty));
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 #[test]
@@ -2385,8 +2377,7 @@ fn a_command_the_tui_runs_keeps_a_sigint_ignore_and_only_that() {
             "started with SIGINT {}, the command said {said:?}",
             if kept { "ignored" } else { "at its default" }
         );
-        session.type_bytes(&[0x04]);
-        assert_eq!(session.wait_exit().code(), Some(0));
+        assert_eq!(session.leave().code(), Some(0));
     }
 }
 
@@ -2662,8 +2653,7 @@ fn the_launch_probe_asks_where_the_cursor_is_and_does_not_eat_the_answer() {
     // The reply was consumed, not routed: the session is still alive and still
     // leaves on Ctrl-D, which a decoder desynchronized by six stray bytes
     // would not do.
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 #[test]
@@ -2924,8 +2914,7 @@ fn the_terminal_is_asked_for_its_background_and_a_light_answer_changes_the_palet
     // `text()` with no band row in it to have a colour at all.
     session.wait_for(FRAME_END);
     let light_band = session.text();
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 
     let pty = Pty::open_silent();
     pty.resize(24, 80);
@@ -2937,8 +2926,7 @@ fn the_terminal_is_asked_for_its_background_and_a_light_answer_changes_the_palet
     session.type_bytes(b"\x1b[2;1R");
     session.wait_for(FRAME_END);
     let dark_band = session.text();
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     let dark_band_settled = session.settled_text();
 
     assert!(
@@ -3147,8 +3135,7 @@ fn a_theme_notification_repaints_the_band_with_no_keystroke_behind_it() {
         "a notification reached the screen instead of being consumed: {back:?}"
     );
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     assert_eq!(before, modes(&pty), "the terminal was left changed");
 }
 
@@ -3238,8 +3225,7 @@ fn the_launch_asks_for_the_background_then_the_mode_and_the_cursor_report_fences
     session.type_bytes(b"\x1b]11;rgb:0000/0000/0000\x1b\\");
     session.type_bytes(b"\x1b[2;1R");
     session.wait_for(FRAME_END);
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 
     // The other half of the same conditional: a session whose palette the user
     // decided asks neither question. Read after the child was reaped, because
@@ -3253,8 +3239,7 @@ fn the_launch_asks_for_the_background_then_the_mode_and_the_cursor_report_fences
     session.wait_for(PROBE);
     session.type_bytes(b"\x1b[2;1R");
     session.wait_for(FRAME_END);
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     let settled = session.settled_text();
     assert!(
         !settled.contains(MODE_PROBE),
@@ -3287,8 +3272,7 @@ fn a_notification_that_answers_the_launch_decides_the_palette_the_first_frame_pa
     session.type_bytes(b"\x1b[?997;2n");
     session.type_bytes(b"\x1b[2;1R");
     let answered = sgr_runs(&session.wait_for(FRAME_END));
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 
     let pty = Pty::open_silent();
     pty.resize(24, 80);
@@ -3300,8 +3284,7 @@ fn a_notification_that_answers_the_launch_decides_the_palette_the_first_frame_pa
     session.wait_for(MODE_PROBE);
     session.type_bytes(b"\x1b[2;1R");
     let unanswered = sgr_runs(&session.wait_for(FRAME_END));
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 
     assert!(
         !unanswered.is_empty(),
@@ -3589,8 +3572,7 @@ fn a_command_learns_whether_the_terminal_is_light_only_when_the_terminal_said_so
         let said = std::fs::read_to_string(sandbox.workspace.join("told.txt"))
             .expect("the command ran and wrote what it was told");
         assert_eq!(said, told, "{answer:?} {set:?} {reported:?}");
-        session.type_bytes(&[0x04]);
-        assert_eq!(session.wait_exit().code(), Some(0));
+        assert_eq!(session.leave().code(), Some(0));
     }
 }
 
@@ -3650,8 +3632,7 @@ fn the_band_is_painted_under_the_welcome_inside_one_synchronized_frame() {
     session.wait_for(READY);
     session.wait_for(FRAME_END);
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 
     // Counted on the settled terminal rather than on a live snapshot: "no frame
     // was left open" is a claim about the whole session, and a snapshot taken
@@ -3769,8 +3750,7 @@ fn the_hint_row_says_what_mode_and_which_model_a_turn_will_use() {
     session.wait_for_answer("MARKER-HINT");
     session.wait_for(&format!("ask · opus 4-7{HINT_END}"));
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 
     let text = session.settled_text();
     // The two things this row deliberately does not say, on the settled stream
@@ -3805,8 +3785,7 @@ fn a_session_with_no_credential_is_told_so_before_it_spends_a_prompt() {
             .is_some_and(|screen| screen.above_hint(0) == HINT_WITHOUT_A_CREDENTIAL)
     });
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 // ---------------------------------------------------------------------------
@@ -4177,8 +4156,7 @@ fn the_composer_stops_growing_at_half_the_content_area() {
     session.type_bytes(&[0x0d]);
     session.wait_for("state=error");
     session.type_bytes(&[0x03]);
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 
     // And what was submitted is in the terminal's own document, above the band:
     // upstream's card, the text in bold behind the rail -- so eighteen of the
@@ -4244,8 +4222,7 @@ fn a_pasted_block_with_newlines_a_cancel_byte_and_an_escape_is_exactly_one_promp
     // ordinary characters they are, and changed nothing else.
     assert_eq!(sent, "first line\nsecond line\n[Athird line");
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 #[test]
@@ -4292,8 +4269,7 @@ fn a_paste_whose_end_marker_shares_a_read_with_enter_is_kept_and_submits_nothing
     session.wait_for_answer("MARKER-PRIOR");
     assert_eq!(user_messages(&gateway.only_request().json()), ["priornew"]);
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 /// About a mebibyte of clipboard on a terminal that does not strip an end
@@ -5110,8 +5086,7 @@ fn hostile_paste_types_nothing(pause: std::time::Duration, before: &[usize]) {
         session.wait_for_answer("MARKER-UNPACED");
         assert_eq!(user_messages(&gateway.only_request().json()), ["xz"]);
 
-        session.type_bytes(&[0x04]);
-        assert_eq!(session.wait_exit().code(), Some(0));
+        assert_eq!(session.leave().code(), Some(0));
         Ok(())
     });
 }
@@ -5154,8 +5129,7 @@ fn a_mebibyte_of_hostile_clipboard_written_unpaced_answers_no_approval() {
             std::fs::read_to_string(&notes).expect("read back"),
             "beta\n"
         );
-        session.type_bytes(&[0x04]);
-        assert_eq!(session.wait_exit().code(), Some(0));
+        assert_eq!(session.leave().code(), Some(0));
         Ok(())
     });
 }
@@ -5210,8 +5184,7 @@ fn an_enter_one_read_behind_a_paste_s_end_marker_is_behind_it_too() {
         [format!("prior{body}")]
     );
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 #[test]
@@ -5254,8 +5227,7 @@ fn a_very_large_paste_collapses_on_screen_and_expands_on_submit() {
     );
     assert_eq!(sent, block, "the block was not sent as it was pasted");
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 #[test]
@@ -5343,8 +5315,7 @@ fn a_collapsed_paste_is_one_unit_to_the_keys_and_comes_back_renumbered() {
         recalled
     );
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 #[test]
@@ -5506,8 +5477,7 @@ fn a_submitted_prompt_runs_one_turn_and_the_answer_lands_in_the_document() {
         "the composer's text never reached the wire: {sent:?}"
     );
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     assert_eq!(sandbox.session_ids().len(), 1, "the turn was not recorded");
 }
 
@@ -6433,8 +6403,7 @@ fn an_interrupt_drops_the_steer_that_was_waiting_rather_than_delivering_it() {
         &["\u{250b} change tone"],
     );
     assert!(matches!(session.state(), Wait::Running));
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     assert_eq!(
         gateway.request_count(),
         1,
@@ -6489,8 +6458,7 @@ fn the_interrupt_that_stopped_one_turn_does_not_end_the_session_on_the_next() {
     );
 
     // And the session is still a session: it leaves the ordinary way.
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 /// One answer of more rows than a small screen holds, from `head` to `tail`:
@@ -6619,8 +6587,7 @@ fn a_streamed_answer_grows_the_document_only_inside_the_update_that_paints_the_b
             .is_some_and(|end| text.rfind(FRAME_END).is_some_and(|frame| frame > end))
     });
     at_rest(&session);
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 
     let text = session.settled_text();
     let first = text.find(FRAME_BEGIN).expect("a first frame");
@@ -6691,8 +6658,7 @@ fn an_escape_sequence_in_an_answer_reaches_the_terminal_disarmed() {
     session.type_bytes(b"say something dangerous\r");
     session.wait_for_answer("-AFTER");
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     let text = session.settled_text();
     // The answer is there, with its escape bytes shown as text.
     assert!(
@@ -6892,8 +6858,7 @@ fn a_double_escape_clears_the_composer_and_warns_before_it_does() {
         Screen::painted(text, 24, 80).is_some_and(|screen| screen.above_hint(2) == "\u{2503}")
     });
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 #[test]
@@ -7068,8 +7033,7 @@ fn the_retired_names_are_in_no_list_and_setup_says_what_to_use() {
         });
     }
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     assert_eq!(
         gateway.request_count(),
         0,
@@ -7190,8 +7154,7 @@ fn a_slash_word_opens_a_menu_that_completes_without_taking_the_caret() {
         Screen::painted(text, 24, 80).is_some_and(|screen| screen.find(&version).is_some())
     });
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     assert_eq!(
         gateway.request_count(),
         0,
@@ -7274,8 +7237,7 @@ fn a_reset_hands_the_screen_to_scrollback_and_starts_a_fresh_conversation() {
 
         session.type_bytes(b"and now\r");
         session.wait_for_answer("MARKER-AFTER-THE-RESET");
-        session.type_bytes(&[0x04]);
-        assert_eq!(session.wait_exit().code(), Some(0));
+        assert_eq!(session.leave().code(), Some(0));
         // An absence, so asked of everything the terminal will ever receive
         // ([`Session::settled_text`]) rather than of a snapshot taken while
         // the session was still writing.
@@ -7322,8 +7284,7 @@ fn a_reset_mid_turn_cancels_the_turn_rather_than_waiting_for_it() {
     session.type_bytes(b"second\r");
     session.wait_for_answer("MARKER-AFTER-THE-RESET");
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     // No cancelled notice -- neither the line a stop writes nor the failure
     // the cancelled turn concluded with -- and nothing of the cancelled turn
     // reached the fresh screen: upstream's reset says nothing. Absences, so
@@ -7412,8 +7373,7 @@ fn undo_takes_back_the_newest_change_one_at_a_time_and_a_reset_leaves_the_rest()
         "the reset's fresh conversation took back the old one's change"
     );
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     assert_eq!(
         gateway.request_count(),
         5,
@@ -7471,8 +7431,7 @@ fn an_undo_typed_while_a_turn_runs_takes_back_what_was_newest_then_once_the_turn
     );
     assert!(!file.exists(), "the undo was dropped with the turn");
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 /// A turn that writes `a.txt`, runs a three-second command, then changes
@@ -7586,8 +7545,7 @@ fn a_change_the_turn_makes_after_an_undo_is_typed_is_not_the_one_taken_back() {
     );
     assert!(!second.exists());
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 #[test]
@@ -7623,8 +7581,7 @@ fn an_undo_typed_before_the_turn_changed_the_same_file_again_takes_nothing_back(
     );
     assert_eq!(std::fs::read_to_string(&first).expect("restored"), "one\n");
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 #[test]
@@ -7676,8 +7633,7 @@ fn status_counts_the_turn_the_live_conversation_just_held() {
         .and_then(|count| count.parse::<u64>().ok());
     assert!(drawn.is_some_and(|rows| rows > 3), "{text:?}");
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     assert_eq!(gateway.request_count(), 1, "a command reached the provider");
 }
 
@@ -7906,8 +7862,7 @@ fn usage_reads_the_gateways_report_only_while_open_and_draws_its_names_inert() {
         ("GET", "/coding-agent/v1/credits")
     );
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     assert_eq!(gateway.request_count(), 4);
     assert!(!session.settled_text().contains(support::sandbox::TEST_KEY));
 }
@@ -7942,8 +7897,7 @@ fn quitting_with_a_usage_fetch_in_flight_cancels_it_and_exits_promptly() {
     session.type_bytes(&[0x1b]);
     on_screen(&session, (40, 120), &["glm-5.2"], &["fetching usage"]);
     let quitting = std::time::Instant::now();
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     assert!(
         quitting.elapsed() < std::time::Duration::from_secs(5),
         "the exit waited {:?} for the fetch",
@@ -8022,8 +7976,7 @@ fn credits_while_a_turn_runs_with_the_queue_full_is_answered_after_a_ctrl_c() {
         ("GET", "/coding-agent/v1/credits")
     );
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 /// No provider was chosen, so the Gateway's key goes nowhere: not with the
@@ -8065,8 +8018,7 @@ fn an_unreadable_provider_sends_the_key_nowhere_beside_the_turn_it_refuses() {
         &["MARKER-TITLE", "balance=42.17"],
     );
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     assert!(!session.settled_text().contains(support::sandbox::TEST_KEY));
 }
 
@@ -8105,8 +8057,7 @@ fn a_session_resumed_under_an_unreadable_provider_asks_the_gateway_nothing() {
     first.type_bytes(b"count this\r");
     first.wait_for_answer("MARKER-DEFERRED");
     wait_for_the_turn_to_conclude(&sandbox);
-    first.type_bytes(&[0x04]);
-    assert_eq!(first.wait_exit().code(), Some(0));
+    assert_eq!(first.leave().code(), Some(0));
     let ids = sandbox.session_ids();
     assert_eq!(ids.len(), 1, "{ids:?}");
     // Counted once the count has held still for half a second, so a request
@@ -8138,8 +8089,7 @@ fn a_session_resumed_under_an_unreadable_provider_asks_the_gateway_nothing() {
     let asked = sent(&gateway.requests()[before..]);
     assert!(asked.is_empty(), "the Gateway was asked: {asked:?}");
 
-    second.type_bytes(&[0x04]);
-    assert_eq!(second.wait_exit().code(), Some(0));
+    assert_eq!(second.leave().code(), Some(0));
 }
 
 #[test]
@@ -8221,8 +8171,7 @@ fn ask_mode_asks_in_the_band_and_a_yes_lets_the_edit_through() {
         std::fs::read_to_string(&notes).expect("read back"),
         "beta\n"
     );
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 #[test]
@@ -8290,8 +8239,7 @@ fn a_goal_in_the_default_mode_asks_about_the_tests_it_runs_and_ends_complete() {
     assert!(sandbox.workspace.join("second.txt").exists());
     assert_eq!(gateway.requests().len(), 3);
     at_rest(&session);
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 /// Writes `profile` as the sandbox's settings, in an owner-only profile
@@ -8385,8 +8333,7 @@ fn a_rule_that_asks_before_a_read_puts_the_read_band_up_in_auto_and_a_no_is_deni
     );
     assert!(!requests[1].body.contains("hunter2"), "the file was read");
     at_rest(&session);
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 /// The tool names a captured request offered the model.
@@ -8441,8 +8388,7 @@ fn a_tool_a_global_deny_covers_is_left_out_of_the_request_until_allowlist_lets_i
     for back in ["write_file", "edit_file", "create_folder"] {
         assert!(second.contains(&back.to_string()), "{second:?}");
     }
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 /// Every frame of every session log in the sandbox, oldest first.
@@ -8493,8 +8439,7 @@ fn an_always_answered_in_the_band_is_written_where_a_resume_will_read_it() {
         "beta\n"
     );
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 
     let granted: Vec<Value> = recorded_frames(&sandbox)
         .into_iter()
@@ -8544,8 +8489,7 @@ fn a_refusal_in_the_band_leaves_the_file_alone() {
         text.contains("1 denied"),
         "the turn was told no and the header did not count it: {text:?}"
     );
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 #[test]
@@ -8656,8 +8600,7 @@ fn the_thinking_clock_is_frozen_while_the_panel_is_up() {
 
     session.type_bytes(b"3");
     session.wait_for_answer("the edit is done");
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 #[test]
@@ -8701,8 +8644,7 @@ fn ctrl_c_at_a_question_denies_only_the_call_and_the_turn_goes_on() {
         "Ctrl-C at a question stopped the turn: {:?}",
         session.text()
     );
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 #[test]
@@ -8828,8 +8770,7 @@ fn escape_at_a_question_denies_the_call_stops_the_turn_and_drops_the_queue() {
     );
     // And it never reached its own conclusion. Settled rather than snapshotted,
     // because this is a claim about something that must *never* appear.
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     let text = session.settled_text();
     assert!(
         !text.contains("the edit is done"),
@@ -9170,8 +9111,7 @@ fn a_change_too_big_for_the_band_is_reviewed_on_a_screen_of_its_own_and_the_band
             })
         },
     );
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 
     let settled = session.settled_text();
     assert_eq!(
@@ -9694,8 +9634,7 @@ fn a_stop_and_resume_at_a_question_puts_the_review_back_on_a_plane_of_its_own() 
         "the question that survived a stop did not let the edit through"
     );
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     let settled = session.settled_text();
     assert_eq!(
         settled.matches(ENTERS_ALTERNATE).count(),
@@ -9760,8 +9699,7 @@ fn a_stop_no_handler_answered_leaves_the_review_on_the_plane_it_is_already_on() 
         "the question that survived an uncatchable stop did not let the edit through"
     );
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     let settled = session.settled_text();
     assert_eq!(
         settled.matches(ENTERS_ALTERNATE).count(),
@@ -9800,8 +9738,7 @@ fn a_small_change_is_still_asked_in_the_band_and_takes_no_plane() {
         "beta\n"
     );
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     let settled = session.settled_text();
     assert!(
         !settled.contains(ENTERS_ALTERNATE),
@@ -9824,8 +9761,7 @@ fn an_ordinary_exit_leaves_no_independent_diagnostic_behind() {
     let pty = Pty::open();
     let mut session = Session::spawn_without_taking_the_terminal(&pty, tui(&sandbox));
     session.wait_for(READY);
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 
     assert!(
         !sandbox
@@ -9920,8 +9856,7 @@ mod faults {
         // And what follows is a live session rather than a survivor: it still
         // announces, still leaves on Ctrl-D, and still gives the terminal back.
         session.wait_for(READY);
-        session.type_bytes(&[0x04]);
-        assert_eq!(session.wait_exit().code(), Some(0));
+        assert_eq!(session.leave().code(), Some(0));
 
         let text = session.settled_text();
         // The two restores are distinguishable, which is what makes this
@@ -11310,8 +11245,7 @@ fn a_resize_leaves_the_band_under_a_document_that_does_not_fill_the_screen() {
         );
     }
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 #[test]
@@ -11347,8 +11281,7 @@ fn every_size_puts_the_composer_over_the_rule_and_the_hint_under_it() {
         );
     }
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 #[test]
@@ -11434,8 +11367,7 @@ fn a_resize_writes_the_answer_again_at_the_new_width_and_once() {
         assert_eq!(rows.count(), 1, "{marker} is not on the screen once");
     }
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 #[test]
@@ -11485,8 +11417,7 @@ fn a_resize_while_a_question_is_up_keeps_the_question_and_the_decision_still_lan
         "the decision no longer reaches the runtime after a resize"
     );
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 #[test]
@@ -11532,8 +11463,7 @@ fn a_burst_of_winches_costs_one_frame() {
         "eight winches for one gesture cost {frames} whole-band repaints"
     );
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 #[test]
@@ -11712,8 +11642,7 @@ fn a_screen_too_small_for_the_band_keeps_the_question_and_asks_it_again_after_it
         "the decision no longer reaches the runtime"
     );
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 #[test]
@@ -11852,8 +11781,7 @@ fn switching_provider_sends_the_next_prompt_only_to_the_new_fixture() {
     session.type_bytes(b"say the marker\r");
     session.wait_for_answer("MARKER-THE-DAEMON-ANSWERED");
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 
     // The whole of scenario 18: exactly one data-plane request, and it reached
     // the daemon that was switched to.
@@ -11931,8 +11859,7 @@ fn a_provider_switch_keeps_the_conversation_and_the_next_request_carries_it_in_t
     session.wait_for_answer("MARKER-THE-DAEMON-ANSWERED");
     wait_for_conclusions(&sandbox, 2);
     at_rest(&session);
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 
     // Upstream's sentence, and nothing after it.
     let text = session.settled_text();
@@ -12067,8 +11994,7 @@ fn a_switch_off_llmux_sends_its_text_and_calls_and_leaves_the_signed_thinking_be
     session.wait_for_answer("MARKER-THE-GATEWAY-AGAIN");
     wait_for_conclusions(&sandbox, 3);
     at_rest(&session);
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 
     let text = session.settled_text();
     assert!(
@@ -12149,8 +12075,7 @@ fn after_a_switch_the_context_meter_keeps_the_tokens_against_the_new_providers_w
     session.type_bytes(b"/provider llmux\r");
     session.wait_for("Switched to llmux with");
     on_screen(&session, (24, 120), &["\u{b7} 12k/200k 6%"], &[]);
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     assert_eq!(daemon.message_requests().len(), 0, "a turn ran");
 }
 
@@ -12203,8 +12128,7 @@ fn after_a_model_change_on_llmux_no_block_the_earlier_model_signed_is_sent() {
     session.wait_for_answer("MARKER-M2-AGAIN");
     wait_for_conclusions(&sandbox, 3);
     at_rest(&session);
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 
     let requests = daemon.message_requests();
     assert_eq!(requests.len(), 4);
@@ -12287,8 +12211,7 @@ fn a_session_switched_to_llmux(
     session.wait_for_answer("MARKER-DAEMON-SECOND");
     wait_for_conclusions(sandbox, 2);
     at_rest(&session);
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     let ids = sandbox.session_ids();
     assert_eq!(ids.len(), 1, "the switch opened a session");
     let asked = daemon.message_requests();
@@ -12361,8 +12284,7 @@ fn a_session_that_switched_provider_resumes_on_the_provider_it_recorded_whatever
     second.wait_for_answer("MARKER-DAEMON-RESUMED");
     wait_for_conclusions(&sandbox, 3);
     at_rest(&second);
-    second.type_bytes(&[0x04]);
-    assert_eq!(second.wait_exit().code(), Some(0));
+    assert_eq!(second.leave().code(), Some(0));
 
     let requests = daemon.message_requests();
     assert_eq!(requests.len(), 3);
@@ -12453,8 +12375,7 @@ fn a_session_resumed_onto_a_provider_with_nothing_to_authenticate_with_says_so_a
     second.type_bytes(b"third question\r");
     second.wait_for_count(missing, 2);
     let_go_of_what_was_not_sent(&second, (24, 120));
-    second.type_bytes(&[0x04]);
-    assert_eq!(second.wait_exit().code(), Some(0));
+    assert_eq!(second.leave().code(), Some(0));
     // The warning's topic, and the hint row's lead for a session with
     // nothing to authenticate with.
     let text = second.settled_text();
@@ -12606,8 +12527,7 @@ fn a_prompt_typed_behind_a_provider_switch_is_titled_by_the_provider_switched_to
         "fix the renderer after the switch"
     );
     assert!(daemon.title_requests().is_empty(), "llmux was sent it too");
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 #[test]
@@ -12693,8 +12613,7 @@ fn the_model_menu_lists_the_daemons_models_and_a_choice_is_saved_for_the_next_la
         before,
         "choosing the current provider rewrote the profile"
     );
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 
     // Written for this provider, beside what setup recorded.
     assert_eq!(
@@ -12714,8 +12633,7 @@ fn the_model_menu_lists_the_daemons_models_and_a_choice_is_saved_for_the_next_la
     });
     again.wait_for(READY);
     on_screen(&again, (24, 80), &["auto \u{b7} plain-model"], &[]);
-    again.type_bytes(&[0x04]);
-    assert_eq!(again.wait_exit().code(), Some(0));
+    assert_eq!(again.leave().code(), Some(0));
 
     // The restart, with a layer above the profile in force. `XFX_MODEL`
     // outranks the file, so the report has to *say so* -- a setup that wrote a
@@ -12739,8 +12657,7 @@ fn the_model_menu_lists_the_daemons_models_and_a_choice_is_saved_for_the_next_la
     restarted.wait_for("XFX_MODEL");
     restarted.wait_for("outranks the profile");
     restarted.wait_for("Switched to llmux with");
-    restarted.type_bytes(&[0x04]);
-    assert_eq!(restarted.wait_exit().code(), Some(0));
+    assert_eq!(restarted.leave().code(), Some(0));
 
     // And the write really happened underneath the override.
     assert_eq!(sandbox.settings().expect("a profile")["provider"], "llmux");
@@ -12783,8 +12700,7 @@ fn a_model_the_daemons_catalog_does_not_list_is_applied_and_the_next_turn_uses_i
     session.wait_for_answer("MARKER-A-UNLISTED-ANSWERED");
     session.type_bytes(b"/model m\r");
     session.wait_for("Switched to m-1 (effort: default, speed: normal)");
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 
     let request = daemon.only_message_request().json();
     assert_eq!(
@@ -12937,8 +12853,7 @@ fn a_bare_model_on_the_gateway_lists_its_catalog_asked_with_the_turns_key() {
     session.wait_for("Switched to anthropic/claude-opus-5 (effort: default, speed: fast)");
     session.type_bytes(b"say something\r");
     session.wait_for_answer("MARKER-A-MODEL-MENU-ANSWERED");
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 
     let asked = gateway.catalog_requests();
     // Read once, at launch; the menu and the query used that read.
@@ -13045,8 +12960,7 @@ fn slash_sound_saves_both_switches_and_moves_what_the_next_turn_rings() {
     session.wait_for_answer("QUIET-THREE");
     session.type_bytes(b"/version\r");
     session.wait_for("version:");
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 
     // Read once the writer is gone, so an absence is an absence: one bell, and
     // it is between `sound: on` and `sound: off`, which are said nowhere else
@@ -13095,8 +13009,7 @@ fn a_permission_question_rings_the_bell_when_it_opens() {
     session.type_bytes(b"1");
     session.wait_for_answer("the edit is done");
     session.wait_until("the turn's bell", |text| bells(text) >= 2);
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     let text = session.settled_text();
     assert_eq!(bells(&text), 2, "one for the question, one for the end");
     let asked = text.find(PERMISSION_TITLE).expect("the question");
@@ -13123,8 +13036,7 @@ fn xfx_sound_off_keeps_a_session_silent() {
     session.wait_for_answer("the edit is done");
     session.type_bytes(b"/version\r");
     session.wait_for("version:");
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     assert_eq!(bells(&session.settled_text()), 0);
     assert_eq!(
         sandbox.settings(),
@@ -13203,8 +13115,7 @@ fn the_effort_column_sends_its_level_to_the_gateway_and_the_next_launch_keeps_it
     session.wait_for("Switched to fake/model-a (effort: default, speed: normal)");
     session.type_bytes(b"say more\r");
     session.wait_for_answer("MARKER-B-EFFORT-ANSWERED");
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 
     let requests = gateway.requests();
     assert_eq!(requests.len(), 2, "{requests:?}");
@@ -13243,8 +13154,7 @@ fn the_effort_column_sends_its_level_to_the_gateway_and_the_next_launch_keeps_it
     on_screen(&again, (40, 120), &["\u{2503} /model qqq/unlisted"], &[]);
     again.type_bytes(b"\r");
     again.wait_for("Switched to qqq/unlisted (effort: low, speed: normal)");
-    again.type_bytes(&[0x04]);
-    assert_eq!(again.wait_exit().code(), Some(0));
+    assert_eq!(again.leave().code(), Some(0));
 }
 
 #[test]
@@ -13331,8 +13241,7 @@ fn the_speed_column_and_the_switches_ride_as_upstreams_provider_options() {
     );
     session.type_bytes(b"say more\r");
     session.wait_for_answer("MARKER-B-FAST-ANSWERED");
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 
     let requests = gateway.requests();
     assert_eq!(requests.len(), 2, "{requests:?}");
@@ -13364,8 +13273,7 @@ fn the_speed_column_and_the_switches_ride_as_upstreams_provider_options() {
         &["auto \u{b7} gpt-6-astra \u{b7} \u{26a1}\u{fe0e}"],
         &[],
     );
-    again.type_bytes(&[0x04]);
-    assert_eq!(again.wait_exit().code(), Some(0));
+    assert_eq!(again.leave().code(), Some(0));
 }
 
 #[test]
@@ -13451,8 +13359,7 @@ fn a_save_that_fails_is_said_once_for_fast_and_for_effort() {
     let count = |lead: &str| rows.iter().filter(|row| row.starts_with(lead)).count();
     assert_eq!(count("\u{2717} fast:"), 1, "{rows:#?}");
     assert_eq!(count("\u{2717} effort:"), 1, "{rows:#?}");
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 #[test]
@@ -13490,8 +13397,7 @@ fn a_level_chosen_on_llmux_rides_as_output_config_effort() {
     session.wait_for("Switched to claude-fable-5[1m] (effort: max, speed: normal)");
     session.type_bytes(b"say something\r");
     session.wait_for_answer("MARKER-A-LLMUX-EFFORT");
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     let request = daemon.only_message_request().json();
     assert_eq!(request["model"], "claude-fable-5[1m]");
     assert_eq!(
@@ -13562,8 +13468,7 @@ fn slash_copy_puts_the_reply_on_the_clipboard_as_the_model_wrote_it() {
     session.type_bytes(b"/copy\r");
     on_screen(&session, (24, 80), &["Failed to copy to clipboard."], &[]);
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 /// The text of every assistant message in a captured Gateway request body.
@@ -13651,8 +13556,7 @@ fn a_reply_a_terminal_draws_wider_is_named_on_the_screen_and_kept_as_written_eve
     ] {
         assert!(report.contains(&needle), "{needle:?} is not in:\n{report}");
     }
-    first.type_bytes(&[0x04]);
-    assert_eq!(first.wait_exit().code(), Some(0));
+    assert_eq!(first.leave().code(), Some(0));
 
     // A resume: the replayed answer is named on the screen, and `/copy`
     // copies the reply the log holds.
@@ -13685,8 +13589,7 @@ fn a_reply_a_terminal_draws_wider_is_named_on_the_screen_and_kept_as_written_eve
     );
     wait_for_conclusions(&sandbox, 2);
     at_rest(&second);
-    second.type_bytes(&[0x04]);
-    assert_eq!(second.wait_exit().code(), Some(0));
+    assert_eq!(second.leave().code(), Some(0));
 }
 
 #[test]
@@ -13737,8 +13640,7 @@ fn a_code_panels_label_a_terminal_draws_wider_is_named_on_the_screen_and_kept_as
         clipboard.copied().expect("the clipboard was written"),
         reply.as_bytes()
     );
-    first.type_bytes(&[0x04]);
-    assert_eq!(first.wait_exit().code(), Some(0));
+    assert_eq!(first.leave().code(), Some(0));
 
     let pty = Pty::open();
     pty.resize(40, 120);
@@ -13768,8 +13670,7 @@ fn a_code_panels_label_a_terminal_draws_wider_is_named_on_the_screen_and_kept_as
     );
     wait_for_conclusions(&sandbox, 2);
     at_rest(&second);
-    second.type_bytes(&[0x04]);
-    assert_eq!(second.wait_exit().code(), Some(0));
+    assert_eq!(second.leave().code(), Some(0));
 }
 
 // -- /image, /images, /paste --------------------------------------------------
@@ -13859,8 +13760,7 @@ fn an_attached_image_is_a_file_part_on_the_gateway_and_rides_with_the_history_ev
     session.wait_for_answer("MARKER-AGAIN");
     wait_for_conclusions(&sandbox, 2);
     at_rest(&session);
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 
     // The first request: the text keeps the token, the file part follows with
     // the bytes upstream sent for the same file.
@@ -13941,8 +13841,7 @@ fn an_attached_image_is_a_file_part_on_the_gateway_and_rides_with_the_history_ev
     second.wait_for_answer("MARKER-RESUMED");
     wait_for_conclusions(&sandbox, 3);
     at_rest(&second);
-    second.type_bytes(&[0x04]);
-    assert_eq!(second.wait_exit().code(), Some(0));
+    assert_eq!(second.leave().code(), Some(0));
     assert_eq!(
         file_parts(&gateway.requests()[2].json()),
         [("image/png".to_string(), SHOT_PNG_BASE64.to_string())]
@@ -13992,8 +13891,7 @@ fn an_image_path_pasted_or_typed_into_a_prompt_is_attached_where_it_stood() {
         ],
         &["shot.png,"],
     );
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 
     let requests = gateway.requests();
     assert_eq!(
@@ -14040,8 +13938,7 @@ fn a_badge_numbered_like_words_in_its_prompt_is_sent_and_logged_under_a_fresh_nu
         &["\u{2503} [Image 2] duplicate [Image #1]"],
         &[],
     );
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     let body = gateway.requests()[0].json();
     assert_eq!(user_messages(&body), ["[Image #2] duplicate [Image #1]"]);
     assert_eq!(file_parts(&body).len(), 1);
@@ -14106,8 +14003,7 @@ fn read_file_of_an_image_shows_it_to_the_model_on_every_later_request() {
     session.wait_for_answer("MARKER-AGAIN");
     wait_for_conclusions(&sandbox, 2);
     at_rest(&session);
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 
     let requests = gateway.requests();
     assert_eq!(requests.len(), 3);
@@ -14157,8 +14053,7 @@ fn a_model_the_catalog_lists_without_vision_is_told_why_the_tool_image_is_not_th
     session.wait_for_answer("MARKER-SEEN");
     wait_for_conclusions(&sandbox, 1);
     at_rest(&session);
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     let requests = gateway.requests();
     let (output, files) = tool_image_parts(&requests[1].json());
     assert!(files.is_empty(), "the image was sent: {}", requests[1].body);
@@ -14216,8 +14111,7 @@ fn an_image_wider_than_a_request_permits_is_withheld_with_upstreams_note_on_ever
         &["\u{2503} [Image 1] describe"],
         &["not sent"],
     );
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 
     let ids = sandbox.session_ids();
     assert_eq!(ids.len(), 1);
@@ -14290,8 +14184,7 @@ fn a_model_the_catalog_does_not_vouch_for_is_refused_before_any_request() {
         // stays on the screen.
         assert_eq!(gateway.catalog_requests().len(), 1);
         clear_what_came_back(&session, (40, 120), "[Image 2] what is in this image?");
-        session.type_bytes(&[0x04]);
-        assert_eq!(session.wait_exit().code(), Some(0));
+        assert_eq!(session.leave().code(), Some(0));
         assert!(!session.text().contains("UNREACHABLE"));
     }
 }
@@ -14321,8 +14214,7 @@ fn a_session_holding_an_image_is_refused_on_a_model_nobody_vouches_for_even_with
     session.wait_for_answer("MARKER-WITH-IMAGE");
     wait_for_conclusions(&sandbox, 1);
     at_rest(&session);
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     let ids = sandbox.session_ids();
     assert_eq!(ids.len(), 1);
 
@@ -14349,8 +14241,7 @@ fn a_session_holding_an_image_is_refused_on_a_model_nobody_vouches_for_even_with
     );
     assert_eq!(second.request_count(), 0, "a request was sent");
     clear_what_came_back(&again, (40, 120), "just words this time");
-    again.type_bytes(&[0x04]);
-    assert_eq!(again.wait_exit().code(), Some(0));
+    assert_eq!(again.leave().code(), Some(0));
 }
 
 #[test]
@@ -14400,8 +14291,7 @@ fn an_answer_and_a_call_cut_at_the_output_limit_say_so_on_the_screen() {
     assert_eq!(daemon.message_requests().len(), 2);
     assert!(!sandbox.workspace.join("a.md").exists());
     at_rest(&session);
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 #[test]
@@ -14446,8 +14336,7 @@ fn llmux_is_sent_anthropics_image_block_and_its_refusal_is_reported_as_it_said_i
     session.type_bytes(b"again\r");
     session.wait_for("The llmux daemon returned HTTP 400: invalid_request_error");
     clear_what_came_back(&session, (40, 120), "again");
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 #[test]
@@ -14524,8 +14413,7 @@ fn paste_reads_the_clipboard_through_the_tool_on_the_path_and_badges_it() {
     );
     // And the empty composer's Ctrl-D leaves.
     session.type_bytes(&[0x15, 0x7f, 0x15]);
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     assert_eq!(gateway.request_count(), 0);
 }
 
@@ -14731,8 +14619,7 @@ fn slash_trace_writes_a_private_report_and_copies_the_file_rather_than_its_text(
     }
     assert_eq!(clipboard.reports().len(), asked + 1);
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     assert_eq!(gateway.request_count(), 1, "/trace sent a request");
 }
 
@@ -16607,8 +16494,7 @@ fn a_quit_right_after_slash_trace_leaves_a_whole_report_or_none_and_no_clipboard
 
     session.type_bytes(b"/trace\r");
     let quit = Instant::now();
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     let took = quit.elapsed();
     assert!(
         took < std::time::Duration::from_secs(4),
@@ -16723,8 +16609,7 @@ fn a_copy_running_at_the_end_is_given_up_after_the_last_frame_and_before_the_res
         "the copy was not fed the reply"
     );
 
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     assert!(!alive(tool), "the copy's tool outlived the session");
     let text = session.settled_text();
 
@@ -16798,8 +16683,7 @@ fn a_return_typed_before_the_session_is_a_newline_in_the_composer_as_upstreams_i
     assert_eq!(gateway.request_count(), 0, "the early Return sent the line");
     session.type_bytes(b"second\r");
     session.wait_for_answer("MARKER-EARLY-RETURN-ANSWERED");
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     let requests = gateway.requests();
     assert_eq!(requests.len(), 1, "{requests:?}");
     assert!(
@@ -16832,8 +16716,7 @@ fn what_was_typed_before_the_session_took_the_terminal_is_in_the_composer() {
     on_screen(&session, (24, 80), &["\u{2503} typed early"], &[]);
     session.type_bytes(b" and late\r");
     session.wait_for_answer("MARKER-TYPED-EARLY-ANSWERED");
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     let requests = gateway.requests();
     assert_eq!(requests.len(), 1, "{requests:?}");
     assert!(
@@ -16926,8 +16809,7 @@ fn a_fresh_sessions_first_prompt_is_titled_by_a_model_in_the_window_and_the_log(
             "source": "generated"
         })]
     );
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 #[test]
@@ -16956,8 +16838,7 @@ fn with_session_titles_off_nothing_is_asked_and_the_prompt_titles_the_session() 
     session.type_bytes(b"keep my own words\r");
     session.wait_for_answer("MARKER-UNTITLED");
     session.wait_for("\u{1b}]0;keep my own words\u{1b}\\");
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     assert!(
         gateway.title_requests().is_empty(),
         "a title was asked for with the switch off"
@@ -17002,8 +16883,7 @@ fn a_title_the_gateway_is_slow_to_name_never_holds_up_the_turn() {
     assert_eq!(gateway.title_requests().len(), 1, "no title was asked for");
     release.store(true, std::sync::atomic::Ordering::SeqCst);
     session.wait_for("\u{1b}]0;Held Then Given\u{1b}\\");
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 #[test]
@@ -17077,8 +16957,7 @@ fn a_llmux_session_is_titled_by_its_own_model_and_named_again_by_a_bare_rename()
         std::thread::sleep(IDLE_POLL);
     }
     assert_eq!(renames_on_disk(&sandbox), [generated, named]);
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 // -- /skills and `$` -----------------------------------------------------------
@@ -17281,8 +17160,7 @@ fn a_dollar_token_sends_upstreams_catalog_and_the_skills_whole_instructions() {
     );
     wait_for_conclusions(&sandbox, 1);
     at_rest(&session);
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 
     let body = gateway.requests()[0].json();
     assert_eq!(user_messages(&body), ["$demo run it"]);
@@ -17421,8 +17299,7 @@ fn slash_skills_lists_installs_from_a_local_directory_and_never_from_the_network
                 && screen.find("$foo").is_none()
         })
     });
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 }
 
 #[test]
@@ -17500,8 +17377,7 @@ fn a_rule_remembered_before_the_first_prompt_decides_that_prompts_call_without_a
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
     };
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 
     assert!(
         !sandbox.workspace.join("b.txt").exists(),
@@ -17664,8 +17540,7 @@ fn a_call_made_again_in_a_fork(
         assert!(Instant::now() < deadline, "the fork's turn never concluded");
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
     let requests = gateway.requests();
     assert_eq!(requests.len(), 5, "one request per reply");
     requests
@@ -17926,7 +17801,7 @@ fn a_fork_of_a_fork_keeps_the_deny_and_a_revoke_there_spends_its_own_generation(
             &["enter fork"],
         );
         session.type_bytes(b"\r");
-        session.wait_for(marker);
+        session.wait_for_answer(marker);
         made
     };
     let fork1 = fork_from(&session, &source, "MARKER-F1");
@@ -17942,8 +17817,7 @@ fn a_fork_of_a_fork_keeps_the_deny_and_a_revoke_there_spends_its_own_generation(
         r#"/permissions remember deny write_file {"path":"c.txt","content":"z"}"#,
         "Remember deny for this saved session?",
     );
-    session.type_bytes(&[0x04]);
-    assert_eq!(session.wait_exit().code(), Some(0));
+    assert_eq!(session.leave().code(), Some(0));
 
     // The deny reached the fork of the fork and refused its call.
     let requests = gateway.requests();
@@ -18342,35 +18216,44 @@ mod unsent_text {
         // A command that ends when the test says so, or by itself in time.
         let command = "for n in $(seq 300); do [ -e go ] && break; sleep 0.1; done";
         let input = serde_json::json!({ "action": "exec", "command": command });
-        let gateway = FakeGateway::start(vec![
-            Reply::Sse(sse_body(&[
-                tool_call("t1", "terminal", input),
-                finish("tool-calls"),
-            ])),
-            Reply::Sse(content_only(&["MARKER-AFTER"])),
-        ]);
-        let sandbox = Sandbox::new();
-        let yolo = || {
+        let all = "also the tests\n\nand the docs\n\nhalf a thought";
+        // Two prompts for the turn that runs, which takes them a second after
+        // the command began, and words not sent at all. A run so slow that the
+        // turn has them before the kill asks nothing of this test.
+        let left_behind = || {
+            let gateway = FakeGateway::start(vec![
+                Reply::Sse(sse_body(&[
+                    tool_call("t1", "terminal", input.clone()),
+                    finish("tool-calls"),
+                ])),
+                Reply::Sse(content_only(&["MARKER-AFTER"])),
+            ]);
+            let sandbox = Sandbox::new();
             let mut command = tui_with(&sandbox, &gateway);
             command.env("XFX_PERMISSION_MODE", "yolo");
-            command
+            let (_pty, first) = open(command);
+            first.type_bytes(b"first question\r");
+            on_screen(&first, SIZE, &["Running seq, sleep"], &[]);
+            first.type_bytes(b"also the tests\r");
+            first.type_bytes(b"and the docs\r");
+            first.type_bytes(b"half a thought");
+            let deadline = Instant::now() + WAIT;
+            let kept_all = || drafts(&sandbox).iter().any(|(_, text)| text == all);
+            while !kept_all() && gateway.request_count() == 1 {
+                assert!(Instant::now() < deadline, "{:?}", drafts(&sandbox));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            killed(first);
+            std::fs::write(sandbox.workspace.join("go"), "").expect("let the command end");
+            (kept_all() && gateway.request_count() == 1).then_some((sandbox, gateway))
         };
-        let (_pty, first) = open(yolo());
-        first.type_bytes(b"first question\r");
-        on_screen(&first, SIZE, &["Running seq, sleep"], &[]);
-        // Two prompts for the turn that runs, which takes them once the
-        // command is over, and words not sent at all.
-        first.type_bytes(b"also the tests\r");
-        kept(&sandbox, &["also the tests"]);
-        first.type_bytes(b"and the docs\r");
-        first.type_bytes(b"half a thought");
-        let all = "also the tests\n\nand the docs\n\nhalf a thought";
-        kept(&sandbox, &[all]);
-        killed(first);
-        std::fs::write(sandbox.workspace.join("go"), "").expect("let the command end");
+        let (sandbox, gateway) = (0..10)
+            .find_map(|_| left_behind())
+            .expect("the turn took the prompts before the kill, ten times");
 
         let id = sandbox.session_ids().remove(0);
-        let mut command = yolo();
+        let mut command = tui_with(&sandbox, &gateway);
+        command.env("XFX_PERMISSION_MODE", "yolo");
         command.arg("--resume").arg(&id);
         let (_pty, mut back) = open(command);
         let shown = [
