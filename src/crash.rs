@@ -27,8 +27,9 @@ use crate::provider::profile::replace_private_file;
 use crate::trace::{clipped, generated_stamp, mask_secrets, one_line};
 
 /// The longest a crash waits for its record. A disk that does not answer
-/// costs this and no more.
-const DEADLINE: Duration = Duration::from_secs(3);
+/// costs this and no more. A debug build looks the names of its stack up in all
+/// of its debug information, which alone can take a loaded machine longer.
+const DEADLINE: Duration = Duration::from_secs(if cfg!(debug_assertions) { 30 } else { 3 });
 
 /// The most of a message, of a name and of a stack that is kept.
 const MAX_MESSAGE: usize = 512;

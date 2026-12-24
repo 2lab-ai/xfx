@@ -112,3 +112,32 @@ The last units of the 1.0 line. The third slice, block R6, is on `main` as `7177
 
 Built on 2026-12-23 and later, each on a branch of its own from the slice before it, reviewed
 and merged one by one.
+
+## R8 — closed
+
+The release itself. Block R7 is on `main` as `d205f1dd6` (#138).
+
+### Closed rows
+
+| ID | Status | Scope | Verification Evidence | Last Measured |
+|---|---|---|---|---|
+| V1-MERGE | ✅ | #138, hosted CI green at its exact head | Run 51562684785 at `f33c80f95`, all five jobs: Linux on both processors, macOS on both. Reviews below. | 2026-12-24 |
+
+### Round section
+
+The last reviews, and what became of each finding:
+
+| Finding | End |
+|---|---|
+| A second Ctrl-C at a turn's end leaves the shell marking pastes | Real, in three forms. The marking is taken back twice, each time after the terminal has read it, and a lock is held over each look and write. 0 of 600 runs in a crowd, 2 of 192 before |
+| A key without an end takes the rest of a JSON refusal with it, so a used-up allowance reads as a passing fault | Real. The string is masked by itself and the body stays JSON |
+| A kill within 300 ms of a turn taking a prompt brings that prompt back | Real. The file is written at once when a prompt is sent or taken. One within the moment of that write can still bring it back, in the composer, never sent by itself (`08-v1.md`, Draft contract) |
+| A prompt a failed turn gives back is lost by an exit before the next tick | Real, found by a test on a slow runner. The exit keeps it |
+| The changelog's heading for the release | Refuted: the release notes are cut from it by its tag, and a rehearsal did |
+| A signal to a command's group before its guard has read its first line ends the guard, and the command goes on when xfx is killed | Real, found on a slow runner. The guard ignores those signals from before its `exec` |
+| A second Ctrl-C while the terminal is drained has no test of its own | Accepted. The crowd test ends in every way a turn can, and the wait takes no lock and ends after 400 ms |
+
+Slow runners and a crowd of runs on one machine also showed tests that asked for something the machine had not
+come to yet. They wait for the thing itself now, and were repeated in a crowd. A debug build looks a
+crash's names up in all of its debug information, which passed the 3 s a record may take, so a debug build has
+30 s. A release has 3 s as before.

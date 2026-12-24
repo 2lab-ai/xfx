@@ -23,5 +23,4 @@ machine-wide lock, and at most one of them owns `src/tui/shell.rs`.
 | ID | Status | Branch | Scope and next evidence |
 |---|---|---|---|
 | V1-QA | 🟡 | — | Measured, see [Receipt](receipts/ledger/README.md). Left: every gate once more at the exact release commit. |
-| V1-MERGE | 🟡 | #138 | Hosted CI green at the exact head. Reviews closed. |
-| V1-SHIP | 🔴 | — | Preview, install, real-profile run, v1.0.0, Homebrew, install check. |
+| V1-SHIP | 🟡 | — | Preview, install, real-profile run, v1.0.0, Homebrew, install check. |

@@ -11009,7 +11009,9 @@ mod faults {
 
             let text = session.settled_text();
             let restored = text.find(RESTORE).expect("the exit restored");
-            let said = text.find(SAVED).expect("the line that names the file");
+            let said = text
+                .find(SAVED)
+                .unwrap_or_else(|| panic!("{fault}: no line names the file: {text:?}"));
             assert!(restored < said, "{fault}: said on a raw terminal: {text:?}");
             assert_eq!(text.matches("crash report").count(), 1, "{fault}: {text:?}");
             assert_eq!(before, modes(&pty), "{fault}");
