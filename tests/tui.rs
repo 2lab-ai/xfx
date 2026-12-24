@@ -970,10 +970,12 @@ fn an_ask_on_a_terminal_reports_no_program_status() {
     let text = session.settled_text();
     assert!(text.contains("MARKER-ASKED"), "the answer: {text:?}");
     // It asks for paste marks while it runs, once, and gives them back last, as
-    // `fx ask` does (`beginRunPasteMode`, `cli_ask.zig@v0.0.21`). Nothing else.
+    // `fx ask` does (`beginRunPasteMode`, `cli_ask.zig@v0.0.21`) -- twice, for a
+    // Ctrl-C can make the system drop the first. Nothing else.
     let inside = text
         .strip_prefix("\u{1b}[?2004h")
         .and_then(|text| text.strip_suffix("\u{1b}[?2004l"))
+        .map(|text| text.trim_end_matches("\u{1b}[?2004l"))
         .unwrap_or_else(|| panic!("the paste marks are not around the run: {text:?}"));
     assert!(!inside.contains("\u{1b}[?2004"), "{text:?}");
     assert_no_mode_bytes(inside);
