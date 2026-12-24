@@ -2508,17 +2508,38 @@ const ONE_TRY: Retry = Retry {
     cap: Duration::from_millis(1),
 };
 
+/// A session with a [`stubborn_server`] named `slow` whose handshake's time is
+/// over and whose teardown runs, and that server's process id. A machine so
+/// loaded that the server is killed before it has said who it is gets another
+/// one with more time.
+fn in_a_teardown(home: &Home) -> (Arc<McpRuntime>, i32) {
+    let pid_file = home.dir.path().join("pid");
+    let said = || -> Option<i32> { std::fs::read_to_string(&pid_file).ok()?.trim().parse().ok() };
+    for timeout in [200, 2_000, 15_000] {
+        let mut server = stubborn_server("slow", &pid_file);
+        server.startup_timeout_ms = timeout;
+        config::add_profile_server(&home.profile(), server).expect("saved");
+        let runtime = home.runtime();
+        runtime.set_retry(ONE_TRY);
+        runtime.start_and_wait(WAIT);
+        let deadline = Instant::now() + WAIT;
+        while said().is_none() && runtime.views()[0].connection == Connection::Connecting {
+            assert!(Instant::now() < deadline, "the try never ended");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if let Some(pid) = said() {
+            std::thread::sleep(Duration::from_millis(u64::from(timeout) + 150));
+            return (runtime, pid);
+        }
+        runtime.shutdown();
+    }
+    panic!("the server never started");
+}
+
 #[test]
 fn a_reload_during_a_failed_handshakes_teardown_returns_only_once_the_child_is_gone() {
     let home = Home::new();
-    let pid_file = home.dir.path().join("pid");
-    config::add_profile_server(&home.profile(), stubborn_server("slow", &pid_file)).expect("saved");
-    let runtime = home.runtime();
-    runtime.set_retry(ONE_TRY);
-    runtime.start_and_wait(WAIT);
-    let pid = pid_written(&pid_file);
-    // Past the 200 ms timeout, inside the teardown that follows it.
-    std::thread::sleep(Duration::from_millis(350));
+    let (runtime, pid) = in_a_teardown(&home);
     assert!(config::remove_profile_server(&home.profile(), "slow").expect("removed"));
     runtime.reload(super::runtime::Origin::Transcript);
     assert!(
@@ -2532,13 +2553,7 @@ fn a_reload_during_a_failed_handshakes_teardown_returns_only_once_the_child_is_g
 #[test]
 fn the_end_of_a_session_during_a_failed_handshakes_teardown_waits_for_the_child() {
     let home = Home::new();
-    let pid_file = home.dir.path().join("pid");
-    config::add_profile_server(&home.profile(), stubborn_server("slow", &pid_file)).expect("saved");
-    let runtime = home.runtime();
-    runtime.set_retry(ONE_TRY);
-    runtime.start_and_wait(WAIT);
-    let pid = pid_written(&pid_file);
-    std::thread::sleep(Duration::from_millis(350));
+    let (runtime, pid) = in_a_teardown(&home);
     runtime.shutdown();
     assert!(!running(pid), "the session ended with the child alive");
     assert!(!group_left(pid), "its group outlived the session");
