@@ -18720,6 +18720,9 @@ impl Shell {
     fn unrecorded_text(&self, last: bool) -> String {
         let kept =
             |entry: &HistoryEntry| kept_text(entry.text(), &Entities::recalled(entry.entities()));
+        // Those on their way back to the composer too, at the exit, which no
+        // tick comes after ([`Self::settle_draft`]).
+        let coming_back = self.given_back.iter().filter(|_| last);
         let waiting = self
             .waiting_prompts()
             .filter(|prompt| prompt.waited())
@@ -18727,6 +18730,7 @@ impl Shell {
         self.unrecorded
             .iter()
             .filter(|_| !last)
+            .chain(coming_back)
             .map(kept)
             .chain(self.steers.iter().map(|(_, prompt, _)| prompt.clone()))
             .chain(waiting.map(kept))
@@ -18746,6 +18750,7 @@ impl Shell {
         let (holder, text) = self.own_draft();
         // By their numbers, so a pasted prompt is not read once a tick.
         let begun = self.unrecorded.is_some() && !last;
+        let coming_back = last && !self.given_back.is_empty();
         let steers: Vec<u64> = self.steers.iter().map(|(id, _, _)| *id).collect();
         let waiting: Vec<usize> = self
             .waiting_prompts()
@@ -18755,8 +18760,12 @@ impl Shell {
         let look = Look {
             holder,
             revision: self.draft_revision,
-            sent: hash_of(&(begun, &steers, &waiting)),
-            empty: text.is_empty() && !begun && steers.is_empty() && waiting.is_empty(),
+            sent: hash_of(&(begun, &steers, &waiting, coming_back)),
+            empty: text.is_empty()
+                && !begun
+                && !coming_back
+                && steers.is_empty()
+                && waiting.is_empty(),
         };
         let due = self.drafts.due(session.as_ref(), look, now, last);
         if due {
@@ -66462,6 +66471,24 @@ mod tests {
         assert_eq!(
             drafts_on_disk(home.path()),
             of_session(SESSION_A, "the last words")
+        );
+    }
+
+    #[test]
+    fn the_exit_keeps_a_prompt_that_is_on_its_way_back_to_the_composer() {
+        let home = tempfile::tempdir().expect("a home");
+        let mut shell = keeping(home.path(), None);
+        in_session(&mut shell, home.path(), Some(SESSION_A));
+        turn_running(&mut shell, b"look at the notes\r");
+        shell.route_bytes(b"and then");
+        shell.apply(UiEvent::TurnEnded {
+            failure: Some("the provider refused it".to_string()),
+        });
+        // Before the next tick, which puts it in the composer.
+        shell.keep_last_draft();
+        assert_eq!(
+            drafts_on_disk(home.path()),
+            of_session(SESSION_A, "look at the notes\n\nand then")
         );
     }
 

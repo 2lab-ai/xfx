@@ -8048,7 +8048,7 @@ fn an_unreadable_provider_sends_the_key_nowhere_beside_the_turn_it_refuses() {
 
     session.type_bytes(b"hello there\r");
     on_screen(&session, (40, 120), &["provider=rejected"], &[]);
-    clear_what_came_back(&session, (40, 120), "hello there");
+    let_go_of_what_was_not_sent(&session, (40, 120));
     session.type_bytes(b"/credits\r");
     on_screen(&session, (40, 120), &["credits: "], &[]);
 
@@ -12452,7 +12452,7 @@ fn a_session_resumed_onto_a_provider_with_nothing_to_authenticate_with_says_so_a
     second.wait_for(missing);
     second.type_bytes(b"third question\r");
     second.wait_for_count(missing, 2);
-    clear_what_came_back(&second, (24, 120), "third question");
+    let_go_of_what_was_not_sent(&second, (24, 120));
     second.type_bytes(&[0x04]);
     assert_eq!(second.wait_exit().code(), Some(0));
     // The warning's topic, and the hint row's lead for a session with
@@ -18199,8 +18199,27 @@ fn a_paste_with_enter_behind_its_marker_on_page_ten_of_twenty_is_kept_and_answer
 /// Waits for the prompt a failed turn gave back to stand in the composer, and
 /// clears it (`.prd/08-v1.md`, "Draft contract").
 fn clear_what_came_back(session: &Session, size: (usize, usize), prompt: &str) {
-    on_screen(session, size, &[&format!("\u{2503} {prompt}")], &[]);
+    // The prompt's card in the document looks the same, so the last such row is
+    // asked, which is the composer's.
+    let (rows, cols) = size;
+    session.wait_until(&format!("{prompt:?} back in the composer"), |text| {
+        Screen::painted(text, rows, cols).is_some_and(|screen| {
+            (0..rows)
+                .rev()
+                .map(|row| screen.row_text(row))
+                .find(|row| row.starts_with('\u{2503}'))
+                .is_some_and(|row| row.contains(prompt))
+        })
+    });
     session.type_bytes(&[0x15]);
+}
+
+/// Lets go of a prompt that never left, at the row that asks about it. The row
+/// is gone before the next key, which would be Escape's Alt otherwise.
+fn let_go_of_what_was_not_sent(session: &Session, size: (usize, usize)) {
+    on_screen(session, size, &["Enter to send again"], &[]);
+    session.type_bytes(&[0x1b]);
+    on_screen(session, size, &[], &["Enter to send again"]);
 }
 
 /// The composer's text that was not sent, kept over a crash, a quit and a

@@ -111,6 +111,7 @@ fx v0.0.21.
   not when the model has none.
 - `/skills` and the list after `/allowlist add tool ` and `/sound ` no longer offer
   what xfx refuses.
+- A prompt that a failed turn gives back is kept when you leave at that moment.
 - A second Ctrl+C at the moment a turn of `xfx ask` or the line shell ended could leave
   the terminal marking pastes for your shell.
 - Escape twice clears the draft only when nothing was typed in between.
