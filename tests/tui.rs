@@ -18218,8 +18218,9 @@ mod unsent_text {
         let input = serde_json::json!({ "action": "exec", "command": command });
         let all = "also the tests\n\nand the docs\n\nhalf a thought";
         // Two prompts for the turn that runs, which takes them a second after
-        // the command began, and words not sent at all. A run so slow that the
-        // turn has them before the kill asks nothing of this test.
+        // the command began, and words not sent at all. In a run so slow that
+        // the turn has them first, they are the log's: only the words stay, and
+        // it is tried again for the kill before.
         let left_behind = || {
             let gateway = FakeGateway::start(vec![
                 Reply::Sse(sse_body(&[
@@ -18242,6 +18243,9 @@ mod unsent_text {
             while !kept_all() && gateway.request_count() == 1 {
                 assert!(Instant::now() < deadline, "{:?}", drafts(&sandbox));
                 std::thread::sleep(Duration::from_millis(5));
+            }
+            if gateway.request_count() > 1 {
+                kept(&sandbox, &["half a thought"]);
             }
             killed(first);
             std::fs::write(sandbox.workspace.join("go"), "").expect("let the command end");

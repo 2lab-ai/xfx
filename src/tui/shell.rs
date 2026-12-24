@@ -66422,6 +66422,26 @@ mod tests {
     }
 
     #[test]
+    fn a_prompt_the_log_has_leaves_the_file_at_once_and_what_is_typed_stays() {
+        let home = tempfile::tempdir().expect("a home");
+        let mut shell = keeping(home.path(), Some(SESSION_A));
+        turn_running(&mut shell, b"edit the notes\r");
+        shell.route_bytes(b"half");
+        let mut now = Instant::now();
+        for _ in 0..2 {
+            now += Duration::from_secs(1);
+            drafts_settled(&mut shell, now);
+        }
+        let kept = |text: &str| of_session(SESSION_A, text);
+        assert_eq!(drafts_on_disk(home.path()), kept("edit the notes\n\nhalf"));
+        // A kill from here on would send it a second time, so what is typed
+        // does not have to be still first.
+        shell.apply(UiEvent::Recorded);
+        drafts_settled(&mut shell, now);
+        assert_eq!(drafts_on_disk(home.path()), kept("half"));
+    }
+
+    #[test]
     fn a_prompt_that_waits_for_its_turn_is_kept_until_the_log_has_it() {
         let home = tempfile::tempdir().expect("a home");
         let mut shell = keeping(home.path(), Some(SESSION_A));

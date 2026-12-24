@@ -1201,7 +1201,7 @@ impl Interrupts {
             // Asked twice: the first request is still being honored somewhere
             // and the user has decided not to wait for it.
             Activity::Running { cancelled: true } => {
-                crate::permission::decision_line::leave_paste_marks();
+                crate::permission::decision_line::leave_paste_marks_for_good();
                 std::process::exit(INTERRUPTED_EXIT_CODE)
             }
             Activity::Idle { consecutive } if consecutive >= 1 => {

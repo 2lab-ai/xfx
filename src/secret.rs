@@ -88,9 +88,32 @@ impl Drop for Json {
 /// What a provider said of a failure, without a key in it that is not xfx's:
 /// one that stands before another can quote that one's. xfx's own is looked for
 /// by its value ([`error_detail`]), these by their shape.
+///
+/// JSON stays JSON, for what the refusal means is read out of it: a key that is
+/// cut short, as a private one with no end, is looked for to the end of the
+/// text, and that is past its string's quote.
 pub(crate) fn without_foreign_keys(said: String) -> String {
     let said = Secret(said);
-    crate::trace::mask_secrets(&said.0).into_owned()
+    let masked = crate::trace::mask_secrets(&said.0).into_owned();
+    let json = |text: &str| serde_json::from_str(text).map(Json).ok();
+    let Some(mut whole) = json(&said.0).filter(|_| json(&masked).is_none()) else {
+        return masked;
+    };
+    mask_strings(&mut whole.0);
+    whole.0.to_string()
+}
+
+fn mask_strings(value: &mut serde_json::Value) {
+    use serde_json::Value;
+    match value {
+        Value::String(text) => {
+            let masked = crate::trace::mask_secrets(text).into_owned();
+            drop(Secret(std::mem::replace(text, masked)));
+        }
+        Value::Array(items) => items.iter_mut().for_each(mask_strings),
+        Value::Object(object) => object.values_mut().for_each(mask_strings),
+        _ => {}
+    }
 }
 
 /// Normalize JSON before masking. Otherwise a later JSON decode, e.g.
@@ -158,6 +181,27 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
+
+    #[test]
+    fn a_refusal_that_was_json_is_json_without_its_keys() {
+        let body = r#"{"error":{"type":"insufficient_quota","message":"no -----BEGIN PRIVATE KEY-----\nABCDEF"},"n":[1,"sk-ant-api03-AAAABBBBCCCCDDDDEEEEFFFF"]}"#;
+        let said = without_foreign_keys(body.to_string());
+        let json: serde_json::Value = serde_json::from_str(&said).expect(&said);
+        assert_eq!(json["error"]["type"], "insufficient_quota");
+        assert_eq!(json["n"][0], 1);
+        assert!(
+            !said.contains("ABCDEF") && !said.contains("AAAABBBB"),
+            "{said}"
+        );
+        // What needs none of it is what the provider wrote, to the byte.
+        for same in [r#"{ "b": 1, "a": "words" }"#, "no key, no JSON"] {
+            assert_eq!(without_foreign_keys(same.to_string()), same);
+        }
+        assert!(
+            !without_foreign_keys("-----BEGIN PRIVATE KEY-----\nABCDEF".to_string())
+                .contains("ABCDEF")
+        );
+    }
 
     /// Inspect the owned bytes *before* deallocation. Reading a freed
     /// allocation to prove it was cleared would be undefined behaviour.

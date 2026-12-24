@@ -17,7 +17,7 @@
 use std::io;
 
 #[cfg(unix)]
-pub(crate) use on_unix::{ask, followed, leave_paste_marks, mark_pastes, submitted};
+pub(crate) use on_unix::{ask, followed, leave_paste_marks_for_good, mark_pastes, submitted};
 
 /// What a paste starts and ends with, from a terminal asked to mark it.
 #[cfg(unix)]
@@ -117,7 +117,7 @@ pub(crate) fn followed() -> bool {
 pub(crate) fn mark_pastes() {}
 
 #[cfg(not(unix))]
-pub(crate) fn leave_paste_marks() {}
+pub(crate) fn leave_paste_marks_for_good() {}
 
 #[cfg(not(unix))]
 pub(crate) fn submitted(line: Vec<u8>) -> Option<String> {
@@ -158,15 +158,24 @@ mod on_unix {
     /// The one terminal's.
     static MARKS: Marks = Marks::new();
 
+    /// Held while the terminal is asked to mark or to stop, so that a second
+    /// Ctrl-C, which ends xfx from a thread of its own, never comes between a
+    /// look at [`MARKS`] and the write that follows it. A signal's handler may
+    /// take no lock and goes without.
+    static TERMINAL: Mutex<()> = Mutex::new(());
+
+    fn terminal() -> MutexGuard<'static, ()> {
+        TERMINAL.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Whether the terminal marks pastes for xfx.
     pub(super) struct Marks {
         /// It is to: a question asks for it again.
         on: AtomicBool,
-        /// It was asked to, and what asks it to stop is not written yet. Three
-        /// can end it -- the turn, a second Ctrl-C on a thread of its own and a
-        /// signal -- and the last two end the process: one that came between
-        /// another's look at `on` and its write would leave the terminal
-        /// marking pastes for the shell after xfx. Said twice it does nothing.
+        /// It was asked to, and what asks it to stop is not written yet. A
+        /// signal that ends the process between the turn's look at `on` and
+        /// its write would leave the terminal marking pastes for the shell
+        /// after xfx. Said twice it does nothing.
         owed: AtomicBool,
     }
 
@@ -205,9 +214,13 @@ mod on_unix {
         let mut input = io::stdin().lock();
         let mut stderr = io::stderr();
         let before = drop_waiting(&mut input);
-        if MARKS.on.load(Ordering::Acquire) {
-            // Again, for a shell that took the mode back while xfx was stopped.
-            stderr.write_all(MARK_PASTES.as_bytes())?;
+        {
+            let _held = terminal();
+            if MARKS.on.load(Ordering::Acquire) {
+                // Again, for a shell that took the mode back while xfx was
+                // stopped.
+                stderr.write_all(MARK_PASTES.as_bytes())?;
+            }
         }
         stderr.write_all(question.as_bytes())?;
         stderr.flush()?;
@@ -320,6 +333,7 @@ mod on_unix {
             return None;
         }
         let owned = ENDING.map(|signal| own(signal).then_some(signal));
+        let _held = terminal();
         MARKS.begin();
         let _ = io::stderr().write_all(MARK_PASTES.as_bytes());
         Some(PasteMarks { owned })
@@ -333,7 +347,9 @@ mod on_unix {
 
     impl Drop for PasteMarks {
         fn drop(&mut self) {
+            let held = terminal();
             leave_paste_marks();
+            drop(held);
             for signal in self.owned.iter().flatten() {
                 // SAFETY: the default disposition, which is what was there.
                 unsafe { libc::signal(*signal, libc::SIG_DFL) };
@@ -341,8 +357,16 @@ mod on_unix {
         }
     }
 
-    /// Asks the terminal to stop, if it was asked: for an exit no drop sees.
-    pub(crate) fn leave_paste_marks() {
+    /// [`leave_paste_marks`], for an exit no drop sees. The terminal is never let
+    /// go of: a turn that begins meanwhile waits for the process to end, and
+    /// does not ask it to mark again.
+    pub(crate) fn leave_paste_marks_for_good() {
+        std::mem::forget(terminal());
+        leave_paste_marks();
+    }
+
+    /// Asks the terminal to stop, if it was asked. The caller holds it.
+    fn leave_paste_marks() {
         MARKS.end(|| {
             // A Ctrl-C makes the system throw away what the terminal has not
             // read, and nothing tells that from its having read it. So it is
