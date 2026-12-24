@@ -2906,9 +2906,21 @@ fn stubborn_set(home: &Home, count: usize) -> Vec<PathBuf> {
     files
 }
 
+/// The ids the servers of `files` wrote, once every one of them is its
+/// server's to stop: one that has said its id may not be yet, and a stop then
+/// leaves the close to the try.
 #[cfg(feature = "fault-injection")]
-fn pids_written(files: &[PathBuf]) -> Vec<i32> {
-    files.iter().map(|file| pid_written(file)).collect()
+fn handed_over(
+    arrived: &std::sync::mpsc::Receiver<super::runtime::Hold>,
+    files: &[PathBuf],
+) -> Vec<i32> {
+    files
+        .iter()
+        .map(|file| {
+            arrives(arrived, super::runtime::Hold::HandedOver);
+            pid_written(file)
+        })
+        .collect()
 }
 
 #[cfg(feature = "fault-injection")]
@@ -2930,10 +2942,11 @@ fn the_end_of_a_session_stops_what_a_reload_it_outwaited_was_still_retiring() {
     let home = Home::new();
     let files = stubborn_set(&home, 3);
     let runtime = home.runtime();
-    let (hook, arrived, release) = hooked(&[Hold::StopWaiting], Hold::StopClosing);
+    let (hook, arrived, release) =
+        hooked(&[Hold::HandedOver, Hold::StopWaiting], Hold::StopClosing);
     runtime.set_hold(hook);
     runtime.start_and_wait(WAIT);
-    let pids = pids_written(&files);
+    let pids = handed_over(&arrived, &files);
     remove_all(&home, 3);
     let reloaded = {
         let runtime = Arc::clone(&runtime);
@@ -2964,10 +2977,11 @@ fn a_second_stop_of_a_server_waits_for_the_first_ones_close() {
     let home = Home::new();
     let files = stubborn_set(&home, 1);
     let runtime = home.runtime();
-    let (hook, arrived, release) = hooked(&[Hold::StopWaiting], Hold::StopClosing);
+    let (hook, arrived, release) =
+        hooked(&[Hold::HandedOver, Hold::StopWaiting], Hold::StopClosing);
     runtime.set_hold(hook);
     runtime.start_and_wait(WAIT);
-    let pid = pids_written(&files)[0];
+    let pid = handed_over(&arrived, &files)[0];
     remove_all(&home, 1);
     let reloaded = {
         let runtime = Arc::clone(&runtime);
@@ -2995,10 +3009,10 @@ fn a_reload_marks_every_server_it_drops_before_it_closes_any() {
     let home = Home::new();
     let files = stubborn_set(&home, 2);
     let runtime = home.runtime();
-    let (hook, arrived, release) = hooked(&[], Hold::StopClosing);
+    let (hook, arrived, release) = hooked(&[Hold::HandedOver], Hold::StopClosing);
     runtime.set_hold(hook);
     runtime.start_and_wait(WAIT);
-    let pids = pids_written(&files);
+    let pids = handed_over(&arrived, &files);
     remove_all(&home, 2);
     let reloaded = {
         let runtime = Arc::clone(&runtime);

@@ -188,3 +188,8 @@ What Phase 4 had left open. Block R9 is on `main` as `5083d79db` (#140).
 
 The last one was reproduced on git 2.56.1 with the options `auto` gives git. With every other program a
 configuration can name armed in the nested repository, nothing else ran.
+
+The guard starts between a server and its hand-over to xfx, which made that a few milliseconds later. Three tests took a
+server that had written its id for one that a stop takes, and failed on both hosted Linux machines. They wait for the
+hand-over now. With a hand-over made 0.7 s late, the old ones fail with the same words and the new ones pass. A stop
+before the hand-over leaves the close to the try and waits for it, which has a test of its own.

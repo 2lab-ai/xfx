@@ -169,6 +169,8 @@ impl Opening {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Hold {
     BeforeHandOver,
+    /// Its process is the server's now, and a stop takes it from there.
+    HandedOver,
     BeforeOwnClose,
     /// A stop has taken connections and is about to close them.
     StopClosing,
@@ -1546,6 +1548,8 @@ impl McpRuntime {
         if !server.hand_over(&transport) {
             return Ok(());
         }
+        #[cfg(all(test, feature = "fault-injection"))]
+        self.held(Hold::HandedOver);
         // `_opening` is held to the end of the try, its own teardown
         // included: a stop that finds nothing to close waits for it.
         let result = self.handshake(server, &transport, &left);
